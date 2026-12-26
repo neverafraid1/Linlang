@@ -1,31 +1,53 @@
-//! Repository for api_keys table.
+//! Repository for `api_keys` table.
 
+use chrono::Utc;
 use emby_core::error::AppResult;
+use sea_orm::{
+    ActiveValue::{NotSet, Set},
+    ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+    sea_query::Expr,
+};
 use sqlx::PgPool;
 
-use crate::models::ApiKeyRow;
+use crate::{
+    entities::api_keys::{ActiveModel, Column, Entity as ApiKeys, Model},
+    models::ApiKeyRow,
+    orm::{orm_db, orm_err},
+};
 
-const SELECT_COLS: &str = r#"
-    id, key, name, user_id, created_at, last_used_at,
-    app_version, reported_device_id, device_id, device_name, ip_address
-"#;
+fn model_to_row(m: Model) -> ApiKeyRow {
+    ApiKeyRow {
+        id: m.id,
+        key: m.key,
+        name: m.name,
+        user_id: m.user_id,
+        created_at: m.created_at.with_timezone(&Utc),
+        last_used_at: m.last_used_at.map(|dt| dt.with_timezone(&Utc)),
+        app_version: m.app_version,
+        reported_device_id: m.reported_device_id,
+        device_id: m.device_id,
+        device_name: m.device_name,
+        ip_address: m.ip_address,
+    }
+}
 
 pub async fn count_all(pool: &PgPool) -> AppResult<i64> {
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_keys")
-        .fetch_one(pool)
-        .await?;
-    Ok(count)
+    let count = ApiKeys::find()
+        .count(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(count as i64)
 }
 
 pub async fn list_page(pool: &PgPool, offset: i64, limit: i64) -> AppResult<Vec<ApiKeyRow>> {
-    let rows = sqlx::query_as::<_, ApiKeyRow>(trusted_sql!(
-        "SELECT {SELECT_COLS} FROM api_keys ORDER BY id ASC OFFSET $1 LIMIT $2"
-    ))
-    .bind(offset)
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
+    let rows = ApiKeys::find()
+        .order_by_asc(Column::Id)
+        .offset(Some(offset.max(0) as u64))
+        .limit(Some(limit.max(0) as u64))
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(rows.into_iter().map(model_to_row).collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -39,55 +61,58 @@ pub async fn insert(
     device_name: &str,
     ip_address: &str,
 ) -> AppResult<()> {
-    sqlx::query(
-        r#"INSERT INTO api_keys
-              (key, name, app_version, reported_device_id, device_id, device_name, ip_address)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)"#,
-    )
-    .bind(key)
-    .bind(name)
-    .bind(app_version)
-    .bind(reported_device_id)
-    .bind(device_id)
-    .bind(device_name)
-    .bind(ip_address)
-    .execute(pool)
-    .await?;
+    let model = ActiveModel {
+        id: NotSet,
+        key: Set(key.to_owned()),
+        name: Set(name.to_owned()),
+        user_id: Set(None),
+        created_at: NotSet,
+        last_used_at: Set(None),
+        app_version: Set(app_version.to_owned()),
+        reported_device_id: Set(Some(reported_device_id.to_owned())),
+        device_id: Set(Some(device_id)),
+        device_name: Set(Some(device_name.to_owned())),
+        ip_address: Set(ip_address.to_owned()),
+    };
+    ApiKeys::insert(model)
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
     Ok(())
 }
 
 pub async fn delete_by_key(pool: &PgPool, key: &str) -> AppResult<u64> {
-    let rows = sqlx::query("DELETE FROM api_keys WHERE key = $1")
-        .bind(key)
-        .execute(pool)
-        .await?
-        .rows_affected();
-    Ok(rows)
+    let res = ApiKeys::delete_many()
+        .filter(Column::Key.eq(key))
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(res.rows_affected)
 }
 
 pub async fn delete_by_id(pool: &PgPool, id: i64) -> AppResult<Vec<String>> {
-    let deleted_keys =
-        sqlx::query_scalar::<_, String>("DELETE FROM api_keys WHERE id = $1 RETURNING key")
-            .bind(id)
-            .fetch_all(pool)
-            .await?;
-    Ok(deleted_keys)
+    let deleted = ApiKeys::delete_many()
+        .filter(Column::Id.eq(id))
+        .exec_with_returning(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(deleted.into_iter().map(|m| m.key).collect())
 }
 
 pub async fn get_by_key(pool: &PgPool, key: &str) -> AppResult<Option<ApiKeyRow>> {
-    let row = sqlx::query_as::<_, ApiKeyRow>(trusted_sql!(
-        "SELECT {SELECT_COLS} FROM api_keys WHERE key = $1"
-    ))
-    .bind(key)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
+    let row = ApiKeys::find_by_id(key)
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(row.map(model_to_row))
 }
 
 pub async fn touch_last_used(pool: &PgPool, key: &str) -> AppResult<()> {
-    sqlx::query("UPDATE api_keys SET last_used_at = NOW() WHERE key = $1")
-        .bind(key)
-        .execute(pool)
-        .await?;
+    ApiKeys::update_many()
+        .col_expr(Column::LastUsedAt, Expr::current_timestamp())
+        .filter(Column::Key.eq(key))
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
     Ok(())
 }

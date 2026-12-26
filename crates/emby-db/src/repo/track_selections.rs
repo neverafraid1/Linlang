@@ -1,19 +1,50 @@
-//! Repository for user_track_selections table.
+//! Repository for `user_track_selections` table.
 //! Stores per-user semantic audio/subtitle track memory scoped to item or series.
 
 use chrono::{DateTime, Utc};
 use emby_core::error::AppResult;
+use sea_orm::{
+    ActiveValue::Set, ColumnTrait, Condition, DerivePartialModel, EntityTrait, QueryFilter,
+    prelude::DateTimeWithTimeZone, sea_query::OnConflict,
+};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+use crate::{
+    entities::user_track_selections::{ActiveModel, Column, Entity as UserTrackSelections},
+    orm::{orm_db, orm_err},
+};
+
+#[derive(Debug, Clone)]
 pub struct UserTrackSelectionRow {
     pub scope_type: String,
     pub scope_id: i64,
     pub track_type: String,
     pub selection: Value,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, DerivePartialModel)]
+#[sea_orm(entity = "UserTrackSelections")]
+struct TrackSelectionPartial {
+    scope_type: String,
+    scope_id: i64,
+    track_type: String,
+    selection: Value,
+    updated_at: DateTimeWithTimeZone,
+}
+
+impl From<TrackSelectionPartial> for UserTrackSelectionRow {
+    fn from(p: TrackSelectionPartial) -> Self {
+        Self {
+            scope_type: p.scope_type,
+            scope_id: p.scope_id,
+            track_type: p.track_type,
+            selection: p.selection,
+            updated_at: p.updated_at.with_timezone(&Utc),
+        }
+    }
 }
 
 /// Upserts a remembered track selection for the item scope and, when present,
@@ -26,32 +57,41 @@ pub async fn upsert_for_item_and_series(
     track_type: &str,
     selection: &Value,
 ) -> AppResult<()> {
-    let mut scope_types = Vec::with_capacity(2);
-    let mut scope_ids = Vec::with_capacity(2);
-    scope_types.push("item");
-    scope_ids.push(item_id);
+    let now = Utc::now().fixed_offset();
+    let mut models = Vec::with_capacity(2);
+    models.push(ActiveModel {
+        user_id: Set(user_id),
+        scope_type: Set("item".to_owned()),
+        scope_id: Set(item_id),
+        track_type: Set(track_type.to_owned()),
+        selection: Set(selection.clone()),
+        updated_at: Set(now),
+    });
     if let Some(sid) = series_id {
-        scope_types.push("series");
-        scope_ids.push(sid);
+        models.push(ActiveModel {
+            user_id: Set(user_id),
+            scope_type: Set("series".to_owned()),
+            scope_id: Set(sid),
+            track_type: Set(track_type.to_owned()),
+            selection: Set(selection.clone()),
+            updated_at: Set(now),
+        });
     }
 
-    sqlx::query(
-        r#"INSERT INTO user_track_selections
-               (user_id, scope_type, scope_id, track_type, selection, updated_at)
-           SELECT $1, scopes.scope_type, scopes.scope_id, $4, $5, NOW()
-           FROM UNNEST($2::text[], $3::bigint[]) AS scopes(scope_type, scope_id)
-           ON CONFLICT (user_id, scope_type, scope_id, track_type)
-           DO UPDATE SET
-               selection = EXCLUDED.selection,
-               updated_at = NOW()"#,
-    )
-    .bind(user_id)
-    .bind(&scope_types)
-    .bind(&scope_ids)
-    .bind(track_type)
-    .bind(selection)
-    .execute(pool)
-    .await?;
+    UserTrackSelections::insert_many(models)
+        .on_conflict(
+            OnConflict::columns([
+                Column::UserId,
+                Column::ScopeType,
+                Column::ScopeId,
+                Column::TrackType,
+            ])
+            .update_columns([Column::Selection, Column::UpdatedAt])
+            .to_owned(),
+        )
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
     Ok(())
 }
 
@@ -63,35 +103,27 @@ pub async fn get_for_playback(
     item_id: i64,
     series_id: Option<i64>,
 ) -> AppResult<Vec<UserTrackSelectionRow>> {
-    let rows = if let Some(series_id) = series_id {
-        sqlx::query_as(
-            r#"SELECT scope_type, scope_id, track_type, selection, updated_at
-               FROM user_track_selections
-               WHERE user_id = $1
-                 AND (
-                     (scope_type = 'item' AND scope_id = $2)
-                     OR (scope_type = 'series' AND scope_id = $3)
-                 )"#,
+    let item_cond = Condition::all()
+        .add(Column::ScopeType.eq("item"))
+        .add(Column::ScopeId.eq(item_id));
+    let scope_cond = if let Some(sid) = series_id {
+        Condition::any().add(item_cond).add(
+            Condition::all()
+                .add(Column::ScopeType.eq("series"))
+                .add(Column::ScopeId.eq(sid)),
         )
-        .bind(user_id)
-        .bind(item_id)
-        .bind(series_id)
-        .fetch_all(pool)
-        .await?
     } else {
-        sqlx::query_as(
-            r#"SELECT scope_type, scope_id, track_type, selection, updated_at
-               FROM user_track_selections
-               WHERE user_id = $1
-                 AND scope_type = 'item'
-                 AND scope_id = $2"#,
-        )
-        .bind(user_id)
-        .bind(item_id)
-        .fetch_all(pool)
-        .await?
+        item_cond
     };
-    Ok(rows)
+
+    let rows = UserTrackSelections::find()
+        .filter(Column::UserId.eq(user_id))
+        .filter(scope_cond)
+        .into_partial_model::<TrackSelectionPartial>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(rows.into_iter().map(Into::into).collect())
 }
 
 /// Deletes remembered track selections for a user, optionally restricted to a
@@ -101,17 +133,10 @@ pub async fn delete_for_user(
     user_id: Uuid,
     track_type: Option<&str>,
 ) -> AppResult<u64> {
-    let result = if let Some(track_type) = track_type {
-        sqlx::query("DELETE FROM user_track_selections WHERE user_id = $1 AND track_type = $2")
-            .bind(user_id)
-            .bind(track_type)
-            .execute(pool)
-            .await?
-    } else {
-        sqlx::query("DELETE FROM user_track_selections WHERE user_id = $1")
-            .bind(user_id)
-            .execute(pool)
-            .await?
-    };
-    Ok(result.rows_affected())
+    let mut del = UserTrackSelections::delete_many().filter(Column::UserId.eq(user_id));
+    if let Some(track_type) = track_type {
+        del = del.filter(Column::TrackType.eq(track_type));
+    }
+    let res = del.exec(&orm_db(pool)).await.map_err(orm_err)?;
+    Ok(res.rows_affected)
 }

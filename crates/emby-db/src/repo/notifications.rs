@@ -1,18 +1,21 @@
 //! Persistence for Emby-compatible notification / webhook subscriptions.
 
+use chrono::Utc;
 use emby_core::error::AppResult;
+use sea_orm::{
+    ActiveValue::{NotSet, Set},
+    ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
+    sea_query::OnConflict,
+};
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::models::UserNotificationRow;
-
-const SELECT_COLUMNS: &str = r#"
-    id, notifier_key, friendly_name, enabled, user_id,
-    user_ids, device_ids, library_ids, event_ids,
-    is_self_notification, group_items, options, custom_headers,
-    created_at, updated_at
-"#;
+use crate::{
+    entities::user_notifications::{ActiveModel, Column, Entity as UserNotifications, Model},
+    models::UserNotificationRow,
+    orm::{orm_db, orm_err},
+};
 
 #[derive(Debug, Clone)]
 pub struct UpsertUserNotification {
@@ -31,100 +34,119 @@ pub struct UpsertUserNotification {
     pub custom_headers: JsonValue,
 }
 
+fn model_to_row(m: Model) -> UserNotificationRow {
+    UserNotificationRow {
+        id: m.id,
+        notifier_key: m.notifier_key,
+        friendly_name: m.friendly_name,
+        enabled: m.enabled,
+        user_id: m.user_id,
+        user_ids: m.user_ids,
+        device_ids: m.device_ids,
+        library_ids: m.library_ids,
+        event_ids: m.event_ids,
+        is_self_notification: m.is_self_notification,
+        group_items: m.group_items,
+        options: m.options,
+        custom_headers: m.custom_headers,
+        created_at: m.created_at.with_timezone(&Utc),
+        updated_at: m.updated_at.with_timezone(&Utc),
+    }
+}
+
 pub async fn list_all(pool: &PgPool) -> AppResult<Vec<UserNotificationRow>> {
-    let sql = trusted_sql!(
-        "SELECT {SELECT_COLUMNS} FROM user_notifications ORDER BY created_at ASC, id ASC"
-    );
-    let rows = sqlx::query_as::<_, UserNotificationRow>(sql)
-        .fetch_all(pool)
-        .await?;
-    Ok(rows)
+    let rows = UserNotifications::find()
+        .order_by_asc(Column::CreatedAt)
+        .order_by_asc(Column::Id)
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(rows.into_iter().map(model_to_row).collect())
 }
 
 pub async fn list_by_user(pool: &PgPool, user_id: Uuid) -> AppResult<Vec<UserNotificationRow>> {
-    let sql = trusted_sql!(
-        "SELECT {SELECT_COLUMNS} FROM user_notifications \
-         WHERE user_id = $1 \
-         ORDER BY created_at ASC, id ASC"
-    );
-    let rows = sqlx::query_as::<_, UserNotificationRow>(sql)
-        .bind(user_id)
-        .fetch_all(pool)
-        .await?;
-    Ok(rows)
+    let rows = UserNotifications::find()
+        .filter(Column::UserId.eq(user_id))
+        .order_by_asc(Column::CreatedAt)
+        .order_by_asc(Column::Id)
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(rows.into_iter().map(model_to_row).collect())
 }
 
 pub async fn list_enabled_webhooks(pool: &PgPool) -> AppResult<Vec<UserNotificationRow>> {
-    let sql = trusted_sql!(
-        "SELECT {SELECT_COLUMNS} FROM user_notifications \
-         WHERE notifier_key = 'webhooks' AND enabled = TRUE \
-         ORDER BY created_at ASC, id ASC"
-    );
-    let rows = sqlx::query_as::<_, UserNotificationRow>(sql)
-        .fetch_all(pool)
-        .await?;
-    Ok(rows)
+    let rows = UserNotifications::find()
+        .filter(Column::NotifierKey.eq("webhooks"))
+        .filter(Column::Enabled.eq(true))
+        .order_by_asc(Column::CreatedAt)
+        .order_by_asc(Column::Id)
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(rows.into_iter().map(model_to_row).collect())
 }
 
 pub async fn get_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<UserNotificationRow>> {
-    let sql = trusted_sql!("SELECT {SELECT_COLUMNS} FROM user_notifications WHERE id = $1");
-    let row = sqlx::query_as::<_, UserNotificationRow>(sql)
-        .bind(id)
-        .fetch_optional(pool)
-        .await?;
-    Ok(row)
+    let row = UserNotifications::find_by_id(id)
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(row.map(model_to_row))
 }
 
 pub async fn upsert(
     pool: &PgPool,
     entry: &UpsertUserNotification,
 ) -> AppResult<UserNotificationRow> {
-    let sql = trusted_sql!(
-        r#"INSERT INTO user_notifications (
-               id, notifier_key, friendly_name, enabled, user_id,
-               user_ids, device_ids, library_ids, event_ids,
-               is_self_notification, group_items, options, custom_headers
-           )
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-           ON CONFLICT (id) DO UPDATE SET
-               notifier_key = EXCLUDED.notifier_key,
-               friendly_name = EXCLUDED.friendly_name,
-               enabled = EXCLUDED.enabled,
-               user_id = EXCLUDED.user_id,
-               user_ids = EXCLUDED.user_ids,
-               device_ids = EXCLUDED.device_ids,
-               library_ids = EXCLUDED.library_ids,
-               event_ids = EXCLUDED.event_ids,
-               is_self_notification = EXCLUDED.is_self_notification,
-               group_items = EXCLUDED.group_items,
-               options = EXCLUDED.options,
-               custom_headers = EXCLUDED.custom_headers,
-               updated_at = NOW()
-           RETURNING {SELECT_COLUMNS}"#
-    );
-    let row = sqlx::query_as::<_, UserNotificationRow>(sql)
-        .bind(entry.id)
-        .bind(&entry.notifier_key)
-        .bind(&entry.friendly_name)
-        .bind(entry.enabled)
-        .bind(entry.user_id)
-        .bind(&entry.user_ids)
-        .bind(&entry.device_ids)
-        .bind(&entry.library_ids)
-        .bind(&entry.event_ids)
-        .bind(entry.is_self_notification)
-        .bind(entry.group_items)
-        .bind(&entry.options)
-        .bind(&entry.custom_headers)
-        .fetch_one(pool)
-        .await?;
-    Ok(row)
+    let model = ActiveModel {
+        id: Set(entry.id),
+        notifier_key: Set(entry.notifier_key.clone()),
+        friendly_name: Set(entry.friendly_name.clone()),
+        enabled: Set(entry.enabled),
+        user_id: Set(entry.user_id),
+        user_ids: Set(entry.user_ids.clone()),
+        device_ids: Set(entry.device_ids.clone()),
+        library_ids: Set(entry.library_ids.clone()),
+        event_ids: Set(entry.event_ids.clone()),
+        is_self_notification: Set(entry.is_self_notification),
+        group_items: Set(entry.group_items),
+        options: Set(entry.options.clone()),
+        custom_headers: Set(entry.custom_headers.clone()),
+        created_at: NotSet,
+        updated_at: Set(Utc::now().fixed_offset()),
+    };
+    let saved = UserNotifications::insert(model)
+        .on_conflict(
+            OnConflict::column(Column::Id)
+                .update_columns([
+                    Column::NotifierKey,
+                    Column::FriendlyName,
+                    Column::Enabled,
+                    Column::UserId,
+                    Column::UserIds,
+                    Column::DeviceIds,
+                    Column::LibraryIds,
+                    Column::EventIds,
+                    Column::IsSelfNotification,
+                    Column::GroupItems,
+                    Column::Options,
+                    Column::CustomHeaders,
+                    Column::UpdatedAt,
+                ])
+                .to_owned(),
+        )
+        .exec_with_returning(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(model_to_row(saved))
 }
 
 pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<bool> {
-    let result = sqlx::query("DELETE FROM user_notifications WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await?;
-    Ok(result.rows_affected() > 0)
+    let res = UserNotifications::delete_many()
+        .filter(Column::Id.eq(id))
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(res.rows_affected > 0)
 }

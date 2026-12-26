@@ -7,10 +7,22 @@ use std::sync::Arc;
 
 use emby_core::error::{AppError, AppResult};
 use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, RuntimeErr,
-    SqlxPostgresConnector, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, ExprTrait,
+    RuntimeErr, SqlxPostgresConnector, TransactionTrait,
+    sea_query::{Expr, extension::postgres::PgFunc},
 };
 use sqlx::PgPool;
+
+/// Builds a typed PostgreSQL `column = ANY($1)` expression that preserves
+/// constant 1-parameter prepared-statement cache arity across variable-length slices.
+#[inline]
+pub(crate) fn col_eq_any<C, V>(col: C, values: V) -> Expr
+where
+    C: ColumnTrait,
+    V: Into<Expr>,
+{
+    ExprTrait::eq(Expr::col((col.entity_name(), col)), PgFunc::any(values))
+}
 
 /// Zero-allocation SeaORM wrapper around the existing [`PgPool`].
 ///
@@ -50,7 +62,6 @@ pub async fn begin_tx(pool: &PgPool) -> AppResult<DbTransaction> {
 
 impl DbTransaction {
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn conn(&self) -> &DatabaseTransaction {
         &self.0
     }

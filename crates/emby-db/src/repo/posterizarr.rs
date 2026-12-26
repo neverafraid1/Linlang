@@ -1,5 +1,16 @@
+//! Asset candidate lookup for Posterizarr artwork companion folders.
+
 use emby_core::error::AppResult;
+use sea_orm::{
+    ColumnTrait, Condition, DerivePartialModel, EntityTrait, JoinType, QueryFilter, QueryOrder,
+    QuerySelect, RelationTrait, sea_query::Expr,
+};
 use sqlx::PgPool;
+
+use crate::{
+    entities::{media_entities, media_versions},
+    orm::{col_eq_any, orm_db, orm_err},
+};
 
 pub struct AssetLookup<'a> {
     pub library_id: i64,
@@ -13,8 +24,109 @@ pub struct AssetLookup<'a> {
     pub episode: Option<i32>,
 }
 
+#[derive(Debug, DerivePartialModel)]
+#[sea_orm(entity = "media_entities::Entity")]
+struct TargetCandidatePartial {
+    id: i64,
+    primary_version_id: Option<i64>,
+    is_locked: bool,
+}
+
+async fn resolve_target_candidates(
+    db: &sea_orm::DatabaseConnection,
+    library_id: i64,
+    root_type: &str,
+    root_entity_ids: &[i64],
+    key: &AssetLookup<'_>,
+) -> AppResult<Vec<TargetCandidatePartial>> {
+    if root_entity_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut target_ids: Vec<i64> = if key.item_type == root_type {
+        root_entity_ids.to_vec()
+    } else {
+        Vec::new()
+    };
+
+    if key.item_type == "Season" || key.item_type == "Episode" {
+        let mut child_query = media_entities::Entity::find()
+            .select_only()
+            .column(media_entities::Column::Id)
+            .join(
+                JoinType::InnerJoin,
+                media_entities::Relation::MediaVersions1.def(),
+            );
+        // Join series version via `child.series_id = sv.id` where `sv.entity_id = ANY(root_entity_ids)`.
+        let _ = &mut child_query;
+        let child_cond = if key.item_type == "Season" {
+            match key.season {
+                Some(s) => Condition::all().add(media_entities::Column::IndexNumber.eq(s)),
+                None => Condition::all().add(Expr::val(false)),
+            }
+        } else {
+            match (key.season, key.episode) {
+                (Some(s), Some(ep)) => Condition::all()
+                    .add(media_entities::Column::ParentIndexNumber.eq(s))
+                    .add(media_entities::Column::IndexNumber.eq(ep)),
+                _ => Condition::all().add(Expr::val(false)),
+            }
+        };
+        let series_version_ids = media_versions::Entity::find()
+            .select_only()
+            .column(media_versions::Column::Id)
+            .filter(col_eq_any(
+                media_versions::Column::EntityId,
+                root_entity_ids.to_vec(),
+            ))
+            .into_tuple::<i64>()
+            .all(db)
+            .await
+            .map_err(orm_err)?;
+
+        if !series_version_ids.is_empty() {
+            let children = media_entities::Entity::find()
+                .select_only()
+                .column(media_entities::Column::Id)
+                .filter(media_entities::Column::LibraryId.eq(library_id))
+                .filter(media_entities::Column::Type.eq(key.item_type))
+                .filter(col_eq_any(
+                    media_entities::Column::SeriesId,
+                    series_version_ids,
+                ))
+                .filter(child_cond)
+                .into_tuple::<i64>()
+                .all(db)
+                .await
+                .map_err(orm_err)?;
+            target_ids.extend(children);
+        }
+    }
+
+    target_ids.sort_unstable();
+    target_ids.dedup();
+    if target_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut candidates = media_entities::Entity::find()
+        .filter(col_eq_any(media_entities::Column::Id, target_ids))
+        .into_partial_model::<TargetCandidatePartial>()
+        .all(db)
+        .await
+        .map_err(orm_err)?;
+
+    candidates.sort_by(|a, b| {
+        let a_ready = !a.is_locked && a.primary_version_id.is_some();
+        let b_ready = !b.is_locked && b.primary_version_id.is_some();
+        b_ready.cmp(&a_ready).then_with(|| a.id.cmp(&b.id))
+    });
+    candidates.truncate(3);
+    Ok(candidates)
+}
+
 async fn find_indexed_assets(
-    pool: &PgPool,
+    db: &sea_orm::DatabaseConnection,
     key: &AssetLookup<'_>,
     root_type: &str,
 ) -> AppResult<Option<Vec<(i64, i64)>>> {
@@ -32,92 +144,45 @@ async fn find_indexed_assets(
         return Ok(None);
     }
 
-    let (roots_sql, param3, param4) = match (tmdb.as_deref(), tvdb.as_deref()) {
-        (Some(tmdb_id), Some(tvdb_id)) => (
-            r#"SELECT DISTINCT e.id, e.library_id
-               FROM media_entities e
-               WHERE e.library_id = $1 AND e.type = $2
-                 AND EXISTS (
-                     SELECT 1 FROM media_entity_provider_ids p
-                     WHERE p.entity_id = e.id
-                       AND lower(p.provider) = 'tmdb'
-                       AND lower(p.external_id) = $3
-                 )
-                 AND EXISTS (
-                     SELECT 1 FROM media_entity_provider_ids p
-                     WHERE p.entity_id = e.id
-                       AND lower(p.provider) = 'tvdb'
-                       AND lower(p.external_id) = $4
-                 )"#,
-            tmdb_id,
-            tvdb_id,
-        ),
-        (Some(tmdb_id), None) => (
-            r#"SELECT DISTINCT e.id, e.library_id
-               FROM media_entities e
-               WHERE e.library_id = $1 AND e.type = $2
-                 AND EXISTS (
-                     SELECT 1 FROM media_entity_provider_ids p
-                     WHERE p.entity_id = e.id
-                       AND lower(p.provider) = $3
-                       AND lower(p.external_id) = $4
-                 )"#,
-            "tmdb",
-            tmdb_id,
-        ),
-        (None, Some(tvdb_id)) => (
-            r#"SELECT DISTINCT e.id, e.library_id
-               FROM media_entities e
-               WHERE e.library_id = $1 AND e.type = $2
-                 AND EXISTS (
-                     SELECT 1 FROM media_entity_provider_ids p
-                     WHERE p.entity_id = e.id
-                       AND lower(p.provider) = $3
-                       AND lower(p.external_id) = $4
-                 )"#,
-            "tvdb",
-            tvdb_id,
-        ),
-        (None, None) => return Ok(None),
-    };
+    let mut root_query = media_entities::Entity::find()
+        .select_only()
+        .column(media_entities::Column::Id)
+        .filter(media_entities::Column::LibraryId.eq(key.library_id))
+        .filter(media_entities::Column::Type.eq(root_type));
 
-    let sql = trusted_sql!(
-        r#"WITH roots AS ({roots_sql}),
-        targets AS (
-            SELECT id FROM roots WHERE $5::text = $2
-            UNION
-            SELECT child.id FROM roots r
-            JOIN media_versions sv ON sv.entity_id = r.id
-            JOIN media_entities child ON child.series_id = sv.id AND child.library_id = r.library_id
-            WHERE child.type = $5 AND (
-                ($5 = 'Season' AND child.index_number = $6)
-                OR ($5 = 'Episode' AND child.parent_index_number = $6 AND child.index_number = $7)
-            )
-        )
-        SELECT e.primary_version_id, e.id, e.is_locked
-        FROM targets t
-        JOIN media_entities e ON e.id = t.id
-        ORDER BY (NOT e.is_locked AND e.primary_version_id IS NOT NULL) DESC, e.id ASC
-        LIMIT 3"#
-    );
-    let rows = sqlx::query_as::<_, (Option<i64>, i64, bool)>(sql)
-        .bind(key.library_id)
-        .bind(root_type)
-        .bind(param3)
-        .bind(param4)
-        .bind(key.item_type)
-        .bind(key.season)
-        .bind(key.episode)
-        .fetch_all(pool)
-        .await?;
-    if rows.is_empty() {
+    if let Some(tmdb_id) = tmdb {
+        root_query = root_query.filter(Expr::cust_with_values(
+            "EXISTS (SELECT 1 FROM media_entity_provider_ids p \
+             WHERE p.entity_id = media_entities.id \
+               AND lower(p.provider) = 'tmdb' \
+               AND lower(p.external_id) = $1)",
+            [tmdb_id],
+        ));
+    }
+    if let Some(tvdb_id) = tvdb {
+        root_query = root_query.filter(Expr::cust_with_values(
+            "EXISTS (SELECT 1 FROM media_entity_provider_ids p \
+             WHERE p.entity_id = media_entities.id \
+               AND lower(p.provider) = 'tvdb' \
+               AND lower(p.external_id) = $1)",
+            [tvdb_id],
+        ));
+    }
+
+    let root_ids = root_query
+        .into_tuple::<i64>()
+        .all(db)
+        .await
+        .map_err(orm_err)?;
+
+    let candidates =
+        resolve_target_candidates(db, key.library_id, root_type, &root_ids, key).await?;
+    if candidates.is_empty() {
         return Ok(None);
     }
-    let unlocked = rows
+    let unlocked = candidates
         .into_iter()
-        .filter_map(|(primary_version_id, entity_id, is_locked)| {
-            (!is_locked).then_some((primary_version_id?, entity_id))
-        })
+        .filter_map(|c| (!c.is_locked).then_some((c.primary_version_id?, c.id)))
         .take(2)
         .collect();
     Ok(Some(unlocked))
@@ -125,64 +190,93 @@ async fn find_indexed_assets(
 
 // Return at most two best candidates. The caller rejects ambiguous matches.
 pub async fn find_assets(pool: &PgPool, key: &AssetLookup<'_>) -> AppResult<Vec<(i64, i64)>> {
+    let db = orm_db(pool);
     let root_type = if key.item_type == "Movie" {
         "Movie"
     } else {
         "Series"
     };
-    if let Some(indexed) = find_indexed_assets(pool, key, root_type).await? {
+    if let Some(indexed) = find_indexed_assets(&db, key, root_type).await? {
         return Ok(indexed);
     }
-    let rows = sqlx::query_as::<_, (i64, i64)>(
-        r#"WITH roots AS (
-            SELECT DISTINCT e.id, e.library_id
-            FROM media_entities e
-            JOIN media_versions v ON v.entity_id = e.id
-            WHERE e.library_id = $1 AND e.type = $2
-              AND (NOT $10::boolean OR NOT EXISTS (
-                  SELECT 1 FROM media_entity_provider_ids p WHERE p.entity_id = e.id
-              ))
-              AND ($3::text IS NULL OR e.provider_ids->>'Tmdb' = $3
-                   OR (NOT $10::boolean AND e.provider_ids->>'Tmdb' IS NULL))
-              AND ($4::text IS NULL OR e.provider_ids->>'Tvdb' = $4
-                   OR (NOT $10 AND e.provider_ids->>'Tvdb' IS NULL))
-              AND ($10 OR (
-                $5::text <> '' AND (
-                  lower(e.name) IN (lower($5), lower($6))
-                  OR lower(e.name || ' (' || e.production_year || ')') = lower($6)
-                  OR lower(regexp_replace(
-                    CASE WHEN e.type = 'Movie'
-                         THEN regexp_replace(v.path, '/[^/]+$', '')
-                         ELSE rtrim(v.path, '/') END, '^.*/', ''
-                  )) IN (lower($5), lower($6))
-                )
-              ))
-        ), targets AS (
-            SELECT id FROM roots WHERE $7::text = $2
-            UNION
-            SELECT child.id FROM roots r
-            JOIN media_versions sv ON sv.entity_id = r.id
-            JOIN media_entities child ON child.series_id = sv.id AND child.library_id = r.library_id
-            WHERE child.type = $7 AND (
-                ($7 = 'Season' AND child.index_number = $8)
-                OR ($7 = 'Episode' AND child.parent_index_number = $8 AND child.index_number = $9)
-            )
+
+    let mut fallback = media_entities::Entity::find()
+        .select_only()
+        .column(media_entities::Column::Id)
+        .distinct()
+        .join(
+            JoinType::InnerJoin,
+            media_versions::Relation::MediaEntities2.def().rev(),
         )
-        SELECT e.primary_version_id, e.id FROM targets t JOIN media_entities e ON e.id = t.id
-        WHERE NOT e.is_locked AND e.primary_version_id IS NOT NULL
-        LIMIT 2"#,
-    )
-    .bind(key.library_id)
-    .bind(root_type)
-    .bind(key.tmdb)
-    .bind(key.tvdb)
-    .bind(key.folder)
-    .bind(key.title)
-    .bind(key.item_type)
-    .bind(key.season)
-    .bind(key.episode)
-    .bind(key.tagged)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
+        .filter(media_entities::Column::LibraryId.eq(key.library_id))
+        .filter(media_entities::Column::Type.eq(root_type));
+
+    if key.tagged {
+        fallback = fallback.filter(Expr::cust(
+            "NOT EXISTS (SELECT 1 FROM media_entity_provider_ids p WHERE p.entity_id = media_entities.id)",
+        ));
+    }
+
+    match (key.tmdb, key.tagged) {
+        (Some(tmdb), true) => {
+            fallback = fallback.filter(Expr::cust_with_values(
+                "media_entities.provider_ids->>'Tmdb' = $1",
+                [tmdb.to_owned()],
+            ));
+        }
+        (Some(tmdb), false) => {
+            fallback = fallback.filter(Expr::cust_with_values(
+                "(media_entities.provider_ids->>'Tmdb' = $1 OR media_entities.provider_ids->>'Tmdb' IS NULL)",
+                [tmdb.to_owned()],
+            ));
+        }
+        (None, _) => {}
+    }
+
+    match (key.tvdb, key.tagged) {
+        (Some(tvdb), true) => {
+            fallback = fallback.filter(Expr::cust_with_values(
+                "media_entities.provider_ids->>'Tvdb' = $1",
+                [tvdb.to_owned()],
+            ));
+        }
+        (Some(tvdb), false) => {
+            fallback = fallback.filter(Expr::cust_with_values(
+                "(media_entities.provider_ids->>'Tvdb' = $1 OR media_entities.provider_ids->>'Tvdb' IS NULL)",
+                [tvdb.to_owned()],
+            ));
+        }
+        (None, _) => {}
+    }
+
+    if !key.tagged {
+        if key.folder.is_empty() {
+            return Ok(Vec::new());
+        }
+        fallback = fallback.filter(Expr::cust_with_values(
+            "(lower(media_entities.name) IN (lower($1), lower($2)) \
+              OR lower(media_entities.name || ' (' || media_entities.production_year || ')') = lower($2) \
+              OR lower(regexp_replace( \
+                   CASE WHEN media_entities.type = 'Movie' \
+                        THEN regexp_replace(media_versions.path, '/[^/]+$', '') \
+                        ELSE rtrim(media_versions.path, '/') END, '^.*/', '' \
+                 )) IN (lower($1), lower($2)))",
+            [key.folder.to_owned(), key.title.to_owned()],
+        ));
+    }
+
+    let root_ids = fallback
+        .order_by_asc(media_entities::Column::Id)
+        .into_tuple::<i64>()
+        .all(&db)
+        .await
+        .map_err(orm_err)?;
+
+    let candidates =
+        resolve_target_candidates(&db, key.library_id, root_type, &root_ids, key).await?;
+    Ok(candidates
+        .into_iter()
+        .filter_map(|c| (!c.is_locked).then_some((c.primary_version_id?, c.id)))
+        .take(2)
+        .collect())
 }

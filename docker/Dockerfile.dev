@@ -35,6 +35,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --profile minimal --default-toolchain stable --component rustfmt,clippy \
-    && rustc --version && cargo --version
+    && cargo install sea-orm-cli --version 2.0.4 --locked --no-default-features --features codegen,sqlx-postgres,runtime-tokio \
+    && rustc --version && cargo --version && sea-orm-cli --version
 
 WORKDIR /workspace

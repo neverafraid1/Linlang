@@ -67,3 +67,5 @@ mod virtual_libraries_test;
 mod external_lists_test;
 // Pure-Rust library & collection cover generator (templates, fonts, batch, manual-cover protection)
 mod cover_generator_test;
+// SeaORM 2.0 foundation, 42-table entity coverage, and Batch 1 repository regressions
+mod seaorm_foundation_test;

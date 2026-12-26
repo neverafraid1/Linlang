@@ -47,6 +47,9 @@ pub enum AppError {
     #[error("数据库错误: {0}")]
     DatabaseError(#[from] sqlx::Error),
 
+    #[error("数据库错误: {0}")]
+    OrmDatabaseError(String),
+
     #[error("媒体探测错误: {path} - {reason}")]
     MediaProbeError { path: String, reason: String },
 
@@ -112,7 +115,9 @@ impl IntoResponse for AppError {
                 (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
             }
             AppError::InternalError(_) => (StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
-            AppError::DatabaseError(_) => (StatusCode::INTERNAL_SERVER_ERROR, "DatabaseError"),
+            AppError::DatabaseError(_) | AppError::OrmDatabaseError(_) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "DatabaseError")
+            }
             AppError::MediaProbeError { .. } => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "MediaProbeError")
             }
@@ -125,6 +130,7 @@ impl IntoResponse for AppError {
             // belong in server logs, not in responses visible to clients.
             AppError::InternalError(_)
             | AppError::DatabaseError(_)
+            | AppError::OrmDatabaseError(_)
             | AppError::MediaProbeError { .. }
             | AppError::TranscodeError(_)
             | AppError::IoError(_) => {
@@ -198,6 +204,15 @@ mod tests {
         assert_eq!(value["message"], "Internal server error");
         assert!(!String::from_utf8_lossy(&body).contains("/private/media"));
         assert!(!String::from_utf8_lossy(&body).contains("secret"));
+
+        let orm_resp =
+            AppError::OrmDatabaseError("SELECT secret FROM users".into()).into_response();
+        assert_eq!(orm_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let orm_body = to_bytes(orm_resp.into_body(), usize::MAX).await.unwrap();
+        let orm_json: serde_json::Value = serde_json::from_slice(&orm_body).unwrap();
+        assert_eq!(orm_json["error_code"], "DatabaseError");
+        assert_eq!(orm_json["message"], "Internal server error");
+        assert!(!String::from_utf8_lossy(&orm_body).contains("secret"));
     }
 
     #[tokio::test]

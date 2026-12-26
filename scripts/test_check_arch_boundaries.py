@@ -442,6 +442,37 @@ const EXAMPLE: &str = r#"#[allow(clippy::cognitive_complexity)]"#;
         self.write(path, attribute * (limit + 1) + "fn f() {}")
         self.assert_violation(path, limit + 1, CEILING_RULE)
 
+    def test_sea_orm_encapsulated_strictly_in_emby_db(self) -> None:
+        self.write("crates/emby-db/Cargo.toml", "[dependencies]\nsqlx.workspace = true\nsea-orm.workspace = true")
+        self.write("crates/emby-db/src/lib.rs", "use sea_orm::EntityTrait;")
+        self.assert_clean()
+
+        for crate, rule in (
+            ("emby-app", "emby-app-manifest"),
+            ("emby-api", "emby-api-manifest"),
+            ("emby-core", "lower-crate-dag"),
+            ("emby-server", "emby-server-manifest"),
+        ):
+            manifest = f"crates/{crate}/Cargo.toml"
+            previous = (self.root / manifest).read_text(encoding="utf-8") if (self.root / manifest).exists() else None
+            self.write(manifest, "[dependencies]\nsea-orm = { workspace = true }")
+            self.assert_violation(manifest, 2, rule)
+            if previous is None:
+                (self.root / manifest).unlink()
+            else:
+                (self.root / manifest).write_text(previous, encoding="utf-8")
+
+        for crate, rule in (
+            ("emby-app", "emby-app-no-http"),
+            ("emby-api", "emby-api-no-sqlx"),
+            ("emby-core", "non-db-no-sea-orm"),
+            ("emby-server", "non-db-no-sea-orm"),
+        ):
+            src_path = f"crates/{crate}/src/leak.rs"
+            self.write(src_path, "use sea_orm::EntityTrait;")
+            self.assert_violation(src_path, 1, rule)
+            (self.root / src_path).unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,20 +24,29 @@ LOWER_CRATES = (
     "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner",
     "emby-metadata", "emby-clouddrive",
 )
+NON_DB_LOWER_CRATES = tuple(crate for crate in LOWER_CRATES if crate != "emby-db")
 DEPENDENCY_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
 MANIFEST_RULES = {
     "emby-app": (
-        "emby-app-manifest", {"axum", "tower", "tower-http", "emby-api", "linlang-server"},
+        "emby-app-manifest",
+        {"axum", "tower", "tower-http", "emby-api", "linlang-server", "sea-orm"},
     ),
-    "emby-api": ("emby-api-manifest", {"sqlx", "flate2", "tar", "quick-xml", "linlang-server"}),
+    "emby-api": (
+        "emby-api-manifest",
+        {"sqlx", "sea-orm", "flate2", "tar", "quick-xml", "linlang-server"},
+    ),
+    "emby-server": ("emby-server-manifest", {"sea-orm"}),
+    "emby-db": ("lower-crate-dag", {"emby-app", "emby-api", "linlang-server"}),
     **{
-        crate: ("lower-crate-dag", {"emby-app", "emby-api", "linlang-server"})
-        for crate in LOWER_CRATES
+        crate: ("lower-crate-dag", {"emby-app", "emby-api", "linlang-server", "sea-orm"})
+        for crate in NON_DB_LOWER_CRATES
     },
 }
 SOURCE_RULES = {
-    "emby-api": ("emby-api-no-sqlx", {"sqlx"}),
-    "emby-app": ("emby-app-no-http", {"axum", "tower", "tower_http"}),
+    "emby-api": ("emby-api-no-sqlx", {"sqlx", "sea_orm"}),
+    "emby-app": ("emby-app-no-http", {"axum", "tower", "tower_http", "sea_orm"}),
+    "emby-server": ("non-db-no-sea-orm", {"sea_orm"}),
+    **{crate: ("non-db-no-sea-orm", {"sea_orm"}) for crate in NON_DB_LOWER_CRATES},
 }
 
 

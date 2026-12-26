@@ -45,6 +45,15 @@ strsim = "0.11"
 
 # Database
 sqlx = { version = "0.9", features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "migrate"] }
+sea-orm = { version = "2.0.4", default-features = false, features = [
+    "sqlx-postgres",
+    "runtime-tokio",
+    "macros",
+    "postgres-array",
+    "with-chrono",
+    "with-json",
+    "with-uuid",
+] }
 
 # Error handling
 thiserror = "2"

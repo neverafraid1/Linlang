@@ -24,6 +24,16 @@ where
     ExprTrait::eq(Expr::col((col.entity_name(), col)), PgFunc::any(values))
 }
 
+/// Builds a typed PostgreSQL `column <> ALL($1)` expression for excluding a slice of IDs.
+#[inline]
+pub(crate) fn col_ne_all<C, V>(col: C, values: V) -> Expr
+where
+    C: ColumnTrait,
+    V: Into<Expr>,
+{
+    ExprTrait::ne(Expr::col((col.entity_name(), col)), PgFunc::all(values))
+}
+
 /// Zero-allocation SeaORM wrapper around the existing [`PgPool`].
 ///
 /// `SqlxPostgresConnector::from_sqlx_postgres_pool` wraps a cheap `Arc::clone`

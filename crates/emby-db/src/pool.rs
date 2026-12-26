@@ -61,3 +61,23 @@ pub async fn reset_public_schema(database_url: &str) -> Result<(), sqlx::Error> 
     conn.close().await?;
     Ok(())
 }
+
+/// Runs a non-transactional PostgreSQL maintenance statement (`ANALYZE` /
+/// `VACUUM (ANALYZE)`) on a dedicated short-lived connection with OLTP
+/// 1-second slow-statement logging disabled, keeping long catalog sampling off
+/// the request pool.
+pub(crate) async fn execute_unlogged_maintenance_sql(
+    pool: &PgPool,
+    sql: &'static str,
+) -> Result<(), sqlx::Error> {
+    use sqlx::{ConnectOptions, Connection, Executor};
+
+    let options = (*pool.connect_options())
+        .clone()
+        .disable_statement_logging();
+    let mut conn = options.connect().await?;
+    let res = conn.execute(sql).await;
+    let _ = conn.close().await;
+    res?;
+    Ok(())
+}

@@ -458,3 +458,409 @@ async fn db_transaction_rolls_back_settings_and_tasks_when_library_patch_fails()
 
     let _ = libraries::delete(&pool, vlib_id).await;
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
+    use emby_db::models::ScrapeQueueItem;
+    use emby_db::repo::{
+        activity::{self, LockFreeMaintenanceOp},
+        import_jobs, items, libraries,
+        scrape_tracking::{self, ScrapeResult},
+        users,
+    };
+
+    let _app = crate::common::TestApp::spawn().await;
+    let pool = crate::common::test_pool().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+
+    // 1. import_jobs lifecycle
+    let job_id = Uuid::new_v4();
+    let created = import_jobs::create_with_id(&pool, job_id, "Libraries", "https://emby.invalid")
+        .await
+        .unwrap();
+    assert_eq!(created.state, "Queued");
+    assert!(import_jobs::mark_running(&pool, job_id).await.unwrap());
+    assert!(!import_jobs::mark_running(&pool, job_id).await.unwrap());
+
+    let tracked_libs = [
+        import_jobs::ImportLibrary {
+            source_library_id: "lib_pending",
+            name: "Pending Lib",
+            collection_type: "movies",
+        },
+        import_jobs::ImportLibrary {
+            source_library_id: "lib_running",
+            name: "Running Lib",
+            collection_type: "tvshows",
+        },
+        import_jobs::ImportLibrary {
+            source_library_id: "lib_done",
+            name: "Done Lib",
+            collection_type: "movies",
+        },
+    ];
+    import_jobs::register_libraries(&pool, job_id, &tracked_libs)
+        .await
+        .unwrap();
+    // Duplicate registration must be a no-op
+    import_jobs::register_libraries(&pool, job_id, &tracked_libs[..1])
+        .await
+        .unwrap();
+
+    import_jobs::mark_library_running(&pool, job_id, "lib_running")
+        .await
+        .unwrap();
+    import_jobs::mark_library_completed(&pool, job_id, "lib_done")
+        .await
+        .unwrap();
+
+    let summary = json!({"movies": 3});
+    import_jobs::update(
+        &pool,
+        job_id,
+        import_jobs::ProgressUpdate {
+            phase: "importing",
+            current_name: Some("Film A"),
+            current_type: Some("Movie"),
+            processed: 3,
+            total: 10,
+            imported: 2,
+            skipped: 1,
+            failed: 0,
+            message: "正在导入",
+            done: false,
+            cancelled: false,
+            error: None,
+            summary_json: Some(&summary),
+        },
+    )
+    .await
+    .unwrap();
+
+    let cancel_progress = import_jobs::ProgressUpdate {
+        phase: "cancelled",
+        current_name: None,
+        current_type: None,
+        processed: 4,
+        total: 10,
+        imported: 3,
+        skipped: 1,
+        failed: 0,
+        message: "用户取消导入",
+        done: true,
+        cancelled: true,
+        error: None,
+        summary_json: None,
+    };
+    assert!(
+        import_jobs::finish_cancelled_with_progress(&pool, job_id, &cancel_progress)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !import_jobs::finish_cancelled_with_progress(&pool, job_id, &cancel_progress)
+            .await
+            .unwrap()
+    );
+
+    let listed = import_jobs::list(&pool).await.unwrap();
+    let job_row = listed.iter().find(|j| j.id == job_id).unwrap();
+    assert_eq!(job_row.state, "Cancelled");
+    assert_eq!(job_row.imported, 3);
+    assert_eq!(job_row.summary_json, summary);
+    assert!(job_row.completed_at.is_some());
+
+    let lib_rows = import_jobs::list_libraries(&pool, &[job_id]).await.unwrap();
+    assert_eq!(lib_rows.len(), 3);
+    assert_eq!(
+        lib_rows
+            .iter()
+            .find(|l| l.source_library_id == "lib_done")
+            .unwrap()
+            .state,
+        "Completed"
+    );
+    assert_eq!(
+        lib_rows
+            .iter()
+            .find(|l| l.source_library_id == "lib_pending")
+            .unwrap()
+            .state,
+        "Cancelled"
+    );
+    assert_eq!(
+        lib_rows
+            .iter()
+            .find(|l| l.source_library_id == "lib_running")
+            .unwrap()
+            .state,
+        "Cancelled"
+    );
+    assert!(import_jobs::delete_finished(&pool, job_id).await.unwrap());
+
+    // Run `cancel_interrupted` (startup-wide sweep of all Queued/Running jobs)
+    // against an isolated disposable `*_test` database so concurrent
+    // `emby_migration_test` suites sharing `TestApp` are never cancelled.
+    {
+        let base_url = crate::common::test_database_url();
+        let slash = base_url.rfind('/').unwrap();
+        let admin_url = format!("{}/postgres", &base_url[..slash]);
+        let iso_db_name = format!("linlang_cancel_iso_{suffix}_test");
+        let iso_url = format!("{}/{iso_db_name}", &base_url[..slash]);
+        let admin_pool = emby_db::pool::create_pool(&admin_url, 1).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE {iso_db_name}"
+        )))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+        let iso_pool = emby_db::pool::create_pool(&iso_url, 2).await.unwrap();
+        emby_db::pool::run_migrations(&iso_pool).await.unwrap();
+
+        let interrupted_id = Uuid::new_v4();
+        import_jobs::create_with_id(&iso_pool, interrupted_id, "Users", "https://emby.invalid")
+            .await
+            .unwrap();
+        assert_eq!(import_jobs::cancel_interrupted(&iso_pool).await.unwrap(), 1);
+        assert!(
+            import_jobs::delete_finished(&iso_pool, interrupted_id)
+                .await
+                .unwrap()
+        );
+
+        iso_pool.close().await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {iso_db_name} WITH (FORCE)"
+        )))
+        .execute(&admin_pool)
+        .await;
+        admin_pool.close().await;
+    }
+
+    // 2. scrape_tracking lifecycle
+    let lib_id = libraries::insert(
+        &pool,
+        &format!("ScrapeLib_{suffix}"),
+        "movies",
+        &json!([format!("/tmp/scrapelib_{suffix}")]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let mut movie =
+        crate::common::empty_media_insert(format!("ScrapeMovie_{suffix}"), "Movie", lib_id);
+    movie.path = Some(format!("/tmp/scrapelib_{suffix}/ScrapeMovie.mkv"));
+    movie.production_year = Some(2026);
+    let item_id = items::insert(&pool, &movie).await.unwrap();
+    let entity_id = items::entity_id_for_version(&pool, item_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let queued = scrape_tracking::enqueue_scrape_queue_items(
+        &pool,
+        &[ScrapeQueueItem {
+            item_id,
+            library_id: lib_id,
+            item_type: "Movie".into(),
+            name: movie.name.clone(),
+            production_year: Some(2026),
+            media_path: None,
+            nfo_path: Some("/tmp/movie.nfo".into()),
+            image_paths: vec!["/tmp/poster.jpg".into()],
+            force_title_search: false,
+            is_new: true,
+            ..Default::default()
+        }],
+    )
+    .await
+    .unwrap();
+    assert_eq!(queued, 1);
+    // Re-enqueue with force_title_search=true, is_new=false -> must OR both flags to true
+    scrape_tracking::enqueue_scrape_queue_items(
+        &pool,
+        &[ScrapeQueueItem {
+            item_id,
+            library_id: lib_id,
+            item_type: "Movie".into(),
+            name: movie.name.clone(),
+            production_year: Some(2026),
+            media_path: None,
+            nfo_path: None,
+            image_paths: vec![],
+            force_title_search: true,
+            is_new: false,
+            ..Default::default()
+        }],
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        scrape_tracking::count_pending_scrape_queue(&pool)
+            .await
+            .unwrap()
+            >= 1
+    );
+    assert!(
+        scrape_tracking::next_due_delay_secs(&pool)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        scrape_tracking::scrape_queue_item_due(&pool, item_id)
+            .await
+            .unwrap()
+    );
+
+    let due_items = scrape_tracking::list_due_scrape_queue_items(&pool, 100)
+        .await
+        .unwrap();
+    let due_entry = due_items.iter().find(|i| i.item_id == item_id).unwrap();
+    assert_eq!(due_entry.media_path, movie.path);
+    assert!(due_entry.force_title_search);
+    assert!(due_entry.is_new);
+    assert!(
+        scrape_tracking::list_due_scrapes_excluding_libraries(&pool, 100, &[lib_id])
+            .await
+            .unwrap()
+            .iter()
+            .all(|i| i.item_id != item_id)
+    );
+
+    scrape_tracking::finish_scrape_attempt(
+        &pool,
+        item_id,
+        ScrapeResult::Failed("https://u:secret@example.org/?api_key=12345 failed"),
+    )
+    .await
+    .unwrap();
+    assert!(
+        scrape_tracking::is_scrape_in_backoff(&pool, entity_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !scrape_tracking::scrape_queue_item_due(&pool, item_id)
+            .await
+            .unwrap()
+    );
+    let states = scrape_tracking::get_entity_scrape_states(&pool, &[entity_id])
+        .await
+        .unwrap();
+    let st = states.get(&entity_id).unwrap();
+    assert_eq!(st.status.as_deref(), Some("failed"));
+    assert!(!st.error.as_deref().unwrap_or_default().contains("12345"));
+    let (q_cnt, fail_cnt, no_match_cnt) = scrape_tracking::scrape_counts(&pool, Some(lib_id))
+        .await
+        .unwrap();
+    assert_eq!((q_cnt, fail_cnt, no_match_cnt), (1, 1, 0));
+
+    assert_eq!(
+        scrape_tracking::retry_failed_scrapes(&pool, Some(lib_id), Some("failed"))
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        !scrape_tracking::is_scrape_in_backoff(&pool, entity_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        scrape_tracking::scrape_queue_item_due(&pool, item_id)
+            .await
+            .unwrap()
+    );
+
+    scrape_tracking::record_scrape_outcome(&pool, entity_id, "ok", Some("ignored"), None)
+        .await
+        .unwrap();
+    scrape_tracking::complete_scrape_queue_item(&pool, item_id)
+        .await
+        .unwrap();
+    assert!(
+        !scrape_tracking::scrape_queue_item_due(&pool, item_id)
+            .await
+            .unwrap()
+    );
+
+    // 3. activity lifecycle
+    let uid = users::insert(
+        &pool,
+        &format!("act_u_{suffix}"),
+        "hash",
+        &json!({"IsAdministrator": false}),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let act1 = activity::insert(
+        &pool,
+        &format!("Login_{suffix}"),
+        "AuthenticationSucceeded",
+        Some(uid),
+        None,
+        "Info",
+        Some("short"),
+        Some("overview"),
+    )
+    .await
+    .unwrap();
+    users::delete(&pool, uid).await.unwrap();
+    let act2 = activity::insert_for_deleted_user(
+        &pool,
+        &format!("Deleted_{suffix}"),
+        "UserDeleted",
+        uid,
+        "Info",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let (entries, total) = activity::get_entries(
+        &pool,
+        0,
+        Some(50),
+        Some(Utc::now() - Duration::minutes(5)),
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(total >= 2);
+    let e1 = entries.iter().find(|e| e.id == act1).unwrap();
+    let e2 = entries.iter().find(|e| e.id == act2).unwrap();
+    assert!(e1.activity_user_id.is_some());
+    assert_eq!(e1.activity_user_id, e2.activity_user_id);
+    assert_eq!(e2.user_id, None);
+
+    let (_unbounded, zero_total) = activity::get_entries(&pool, 0, None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(zero_total, 0);
+
+    let _ =
+        activity::delete_older_than_batched(&pool, Utc::now() - Duration::days(3650), 100, None)
+            .await
+            .unwrap();
+    let _ = activity::should_run_lock_free_maintenance_op(
+        &pool,
+        LockFreeMaintenanceOp::AnalyzeActivityLog,
+    )
+    .await
+    .unwrap();
+    assert!(
+        activity::run_lock_free_maintenance_op(
+            &pool,
+            LockFreeMaintenanceOp::VacuumAnalyzeActivityLog
+        )
+        .await
+        .unwrap()
+    );
+
+    let _ = libraries::delete(&pool, lib_id).await;
+}

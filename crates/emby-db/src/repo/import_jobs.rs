@@ -1,13 +1,35 @@
 //! Persistent status for detached Emby import operations.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use emby_core::error::AppResult;
+use sea_orm::{
+    ActiveValue::{NotSet, Set},
+    ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    prelude::DateTimeWithTimeZone,
+    sea_query::{Expr, OnConflict},
+};
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::{FromRow, PgPool};
+use sqlx::PgPool;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, FromRow, Serialize)]
+use crate::{
+    entities::{
+        emby_import_job_libraries::{
+            ActiveModel as JobLibActiveModel, Column as LibCol, Entity as EmbyImportJobLibraries,
+            Model as JobLibModel,
+        },
+        emby_import_jobs::{
+            ActiveModel as JobActiveModel, Column as JobCol, Entity as EmbyImportJobs,
+            Model as JobModel,
+        },
+    },
+    orm::{col_eq_any, orm_db, orm_err},
+};
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct EmbyImportJobRow {
     pub id: Uuid,
@@ -30,7 +52,32 @@ pub struct EmbyImportJobRow {
     pub completed_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone, FromRow, Serialize)]
+impl From<JobModel> for EmbyImportJobRow {
+    fn from(m: JobModel) -> Self {
+        Self {
+            id: m.id,
+            scope: m.scope,
+            source_url: m.source_url,
+            state: m.state,
+            phase: m.phase,
+            current_name: m.current_name,
+            current_type: m.current_type,
+            processed: m.processed,
+            total: m.total,
+            imported: m.imported,
+            skipped: m.skipped,
+            failed: m.failed,
+            message: m.message,
+            error: m.error,
+            summary_json: m.summary_json,
+            created_at: m.created_at.with_timezone(&Utc),
+            started_at: m.started_at.map(|dt| dt.with_timezone(&Utc)),
+            completed_at: m.completed_at.map(|dt| dt.with_timezone(&Utc)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct EmbyImportJobLibraryRow {
     pub job_id: Uuid,
@@ -39,6 +86,19 @@ pub struct EmbyImportJobLibraryRow {
     pub collection_type: String,
     pub state: String,
     pub error: Option<String>,
+}
+
+impl From<JobLibModel> for EmbyImportJobLibraryRow {
+    fn from(m: JobLibModel) -> Self {
+        Self {
+            job_id: m.job_id,
+            source_library_id: m.source_library_id,
+            name: m.name,
+            collection_type: m.collection_type,
+            state: m.state,
+            error: m.error,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -71,39 +131,59 @@ pub async fn create_with_id(
     scope: &str,
     source_url: &str,
 ) -> AppResult<EmbyImportJobRow> {
-    Ok(sqlx::query_as(
-        r#"INSERT INTO emby_import_jobs (id, scope, source_url, message)
-           VALUES ($1, $2, $3, '等待后台任务启动')
-           RETURNING id, scope, source_url, state, phase, current_name, current_type,
-                     processed, total, imported, skipped, failed, message, error,
-                     summary_json, created_at, started_at, completed_at"#,
-    )
-    .bind(id)
-    .bind(scope)
-    .bind(source_url)
-    .fetch_one(pool)
-    .await?)
+    let db = orm_db(pool);
+    let inserted = EmbyImportJobs::insert(JobActiveModel {
+        id: Set(id),
+        scope: Set(scope.to_owned()),
+        source_url: Set(source_url.to_owned()),
+        message: Set("等待后台任务启动".to_owned()),
+        state: NotSet,
+        phase: NotSet,
+        current_name: NotSet,
+        current_type: NotSet,
+        processed: NotSet,
+        total: NotSet,
+        imported: NotSet,
+        skipped: NotSet,
+        failed: NotSet,
+        error: NotSet,
+        created_at: NotSet,
+        started_at: NotSet,
+        completed_at: NotSet,
+        summary_json: NotSet,
+    })
+    .exec_with_returning(&db)
+    .await
+    .map_err(orm_err)?;
+    Ok(inserted.into())
 }
 
 pub async fn mark_running(pool: &PgPool, id: Uuid) -> AppResult<bool> {
-    let affected = sqlx::query(
-        "UPDATE emby_import_jobs SET state = 'Running', started_at = NOW(), message = '后台导入正在启动' WHERE id = $1 AND state = 'Queued'",
-    )
-    .bind(id)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    Ok(affected > 0)
+    let db = orm_db(pool);
+    let res = EmbyImportJobs::update_many()
+        .col_expr(JobCol::State, Expr::val("Running"))
+        .col_expr(JobCol::StartedAt, Expr::current_timestamp())
+        .col_expr(JobCol::Message, Expr::val("后台导入正在启动"))
+        .filter(JobCol::Id.eq(id))
+        .filter(JobCol::State.eq("Queued"))
+        .exec(&db)
+        .await
+        .map_err(orm_err)?;
+    Ok(res.rows_affected > 0)
 }
 
 pub async fn mark_failed(pool: &PgPool, id: Uuid, error: &str) -> AppResult<()> {
-    sqlx::query(
-        "UPDATE emby_import_jobs SET state = 'Failed', error = $2, message = $2, completed_at = NOW() WHERE id = $1 AND state IN ('Queued', 'Running')",
-    )
-    .bind(id)
-    .bind(error)
-    .execute(pool)
-    .await?;
+    let db = orm_db(pool);
+    EmbyImportJobs::update_many()
+        .col_expr(JobCol::State, Expr::val("Failed"))
+        .col_expr(JobCol::Error, Expr::val(Some(error.to_owned())))
+        .col_expr(JobCol::Message, Expr::val(error.to_owned()))
+        .col_expr(JobCol::CompletedAt, Expr::current_timestamp())
+        .filter(JobCol::Id.eq(id))
+        .filter(JobCol::State.is_in(["Queued", "Running"]))
+        .exec(&db)
+        .await
+        .map_err(orm_err)?;
     Ok(())
 }
 
@@ -137,50 +217,50 @@ async fn cancel_jobs(
     message: &str,
     progress: Option<&ProgressUpdate<'_>>,
 ) -> AppResult<u64> {
-    let mut transaction = pool.begin().await?;
-    let affected = sqlx::query(
-        r#"UPDATE emby_import_jobs
-              SET state = 'Cancelled',
-                  phase = 'cancelled',
-                  current_name = NULL,
-                  current_type = NULL,
-                  message = $2,
-                  error = $3,
-                  processed = COALESCE($4, processed),
-                  total = COALESCE($5, total),
-                  imported = COALESCE($6, imported),
-                  skipped = COALESCE($7, skipped),
-                  failed = COALESCE($8, failed),
-                  summary_json = COALESCE($9, summary_json),
-                  completed_at = NOW()
-            WHERE ($1::uuid IS NULL OR id = $1)
-              AND state IN ('Queued', 'Running')"#,
-    )
-    .bind(id)
-    .bind(message)
-    .bind(error)
-    .bind(progress.map(|p| progress_count(p.processed)))
-    .bind(progress.map(|p| progress_count(p.total)))
-    .bind(progress.map(|p| progress_count(p.imported)))
-    .bind(progress.map(|p| progress_count(p.skipped)))
-    .bind(progress.map(|p| progress_count(p.failed)))
-    .bind(progress.and_then(|p| p.summary_json))
-    .execute(&mut *transaction)
-    .await?
-    .rows_affected();
-    if id.is_none() || affected > 0 {
-        sqlx::query(
-            r#"UPDATE emby_import_job_libraries
-                  SET state = 'Cancelled', error = $2
-                WHERE ($1::uuid IS NULL OR job_id = $1)
-                  AND state IN ('Pending', 'Running')"#,
-        )
-        .bind(id)
-        .bind(error.unwrap_or(message))
-        .execute(&mut *transaction)
-        .await?;
+    let db = orm_db(pool);
+    let tx = db.begin().await.map_err(orm_err)?;
+
+    let mut job_upd = EmbyImportJobs::update_many()
+        .col_expr(JobCol::State, Expr::val("Cancelled"))
+        .col_expr(JobCol::Phase, Expr::val("cancelled"))
+        .col_expr(JobCol::CurrentName, Expr::val(Option::<String>::None))
+        .col_expr(JobCol::CurrentType, Expr::val(Option::<String>::None))
+        .col_expr(JobCol::Message, Expr::val(message.to_owned()))
+        .col_expr(JobCol::Error, Expr::val(error.map(str::to_owned)))
+        .col_expr(JobCol::CompletedAt, Expr::current_timestamp())
+        .filter(JobCol::State.is_in(["Queued", "Running"]));
+
+    if let Some(p) = progress {
+        job_upd = job_upd
+            .col_expr(JobCol::Processed, Expr::val(progress_count(p.processed)))
+            .col_expr(JobCol::Total, Expr::val(progress_count(p.total)))
+            .col_expr(JobCol::Imported, Expr::val(progress_count(p.imported)))
+            .col_expr(JobCol::Skipped, Expr::val(progress_count(p.skipped)))
+            .col_expr(JobCol::Failed, Expr::val(progress_count(p.failed)));
+        if let Some(summary) = p.summary_json {
+            job_upd = job_upd.col_expr(JobCol::SummaryJson, Expr::val(summary.clone()));
+        }
     }
-    transaction.commit().await?;
+    if let Some(job_id) = id {
+        job_upd = job_upd.filter(JobCol::Id.eq(job_id));
+    }
+
+    let affected = job_upd.exec(&tx).await.map_err(orm_err)?.rows_affected;
+    if id.is_none() || affected > 0 {
+        let mut lib_upd = EmbyImportJobLibraries::update_many()
+            .col_expr(LibCol::State, Expr::val("Cancelled"))
+            .col_expr(
+                LibCol::Error,
+                Expr::val(Some(error.unwrap_or(message).to_owned())),
+            )
+            .filter(LibCol::State.is_in(["Pending", "Running"]));
+        if let Some(job_id) = id {
+            lib_upd = lib_upd.filter(LibCol::JobId.eq(job_id));
+        }
+        lib_upd.exec(&tx).await.map_err(orm_err)?;
+    }
+
+    tx.commit().await.map_err(orm_err)?;
     Ok(affected)
 }
 
@@ -200,45 +280,56 @@ pub async fn update(pool: &PgPool, id: Uuid, progress: ProgressUpdate<'_>) -> Ap
     } else {
         "Running"
     };
-    sqlx::query(
-        r#"UPDATE emby_import_jobs
-           SET state = $2, phase = $3, current_name = $4, current_type = $5,
-               processed = $6, total = $7, imported = $8, skipped = $9, failed = $10,
-               message = $11, error = $12,
-               summary_json = COALESCE($14, summary_json),
-               completed_at = CASE WHEN $13 THEN NOW() ELSE NULL END
-           WHERE id = $1
-             AND state IN ('Queued', 'Running')"#,
-    )
-    .bind(id)
-    .bind(state)
-    .bind(progress.phase)
-    .bind(progress.current_name)
-    .bind(progress.current_type)
-    .bind(progress_count(progress.processed))
-    .bind(progress_count(progress.total))
-    .bind(progress_count(progress.imported))
-    .bind(progress_count(progress.skipped))
-    .bind(progress_count(progress.failed))
-    .bind(progress.message)
-    .bind(progress.error)
-    .bind(progress.done)
-    .bind(progress.summary_json)
-    .execute(pool)
-    .await?;
+    let completed_expr = if progress.done {
+        Expr::current_timestamp()
+    } else {
+        Expr::val(Option::<DateTimeWithTimeZone>::None)
+    };
+
+    let db = orm_db(pool);
+    let mut upd = EmbyImportJobs::update_many()
+        .col_expr(JobCol::State, Expr::val(state))
+        .col_expr(JobCol::Phase, Expr::val(progress.phase.to_owned()))
+        .col_expr(
+            JobCol::CurrentName,
+            Expr::val(progress.current_name.map(str::to_owned)),
+        )
+        .col_expr(
+            JobCol::CurrentType,
+            Expr::val(progress.current_type.map(str::to_owned)),
+        )
+        .col_expr(
+            JobCol::Processed,
+            Expr::val(progress_count(progress.processed)),
+        )
+        .col_expr(JobCol::Total, Expr::val(progress_count(progress.total)))
+        .col_expr(
+            JobCol::Imported,
+            Expr::val(progress_count(progress.imported)),
+        )
+        .col_expr(JobCol::Skipped, Expr::val(progress_count(progress.skipped)))
+        .col_expr(JobCol::Failed, Expr::val(progress_count(progress.failed)))
+        .col_expr(JobCol::Message, Expr::val(progress.message.to_owned()))
+        .col_expr(JobCol::Error, Expr::val(progress.error.map(str::to_owned)))
+        .col_expr(JobCol::CompletedAt, completed_expr)
+        .filter(JobCol::Id.eq(id))
+        .filter(JobCol::State.is_in(["Queued", "Running"]));
+
+    if let Some(summary) = progress.summary_json {
+        upd = upd.col_expr(JobCol::SummaryJson, Expr::val(summary.clone()));
+    }
+    upd.exec(&db).await.map_err(orm_err)?;
     Ok(())
 }
 
 pub async fn list(pool: &PgPool) -> AppResult<Vec<EmbyImportJobRow>> {
-    Ok(sqlx::query_as(
-        r#"SELECT id, scope, source_url, state, phase, current_name, current_type,
-                  processed, total, imported, skipped, failed, message, error,
-                  summary_json, created_at, started_at, completed_at
-           FROM emby_import_jobs
-           ORDER BY created_at DESC"#,
-    )
-    .fetch_all(pool)
-    .await?)
+    let db = orm_db(pool);
+    let rows = EmbyImportJobs::find()
+        .order_by_desc(JobCol::CreatedAt)
+        .all(&db)
+        .await
+        .map_err(orm_err)?;
+    Ok(rows.into_iter().map(Into::into).collect())
 }
 
 pub async fn register_libraries(
@@ -249,27 +340,45 @@ pub async fn register_libraries(
     if libraries.is_empty() {
         return Ok(());
     }
-    let source_library_ids: Vec<&str> = libraries.iter().map(|l| l.source_library_id).collect();
-    let names: Vec<&str> = libraries.iter().map(|l| l.name).collect();
-    let collection_types: Vec<&str> = libraries.iter().map(|l| l.collection_type).collect();
-    sqlx::query(
-        r#"WITH active_job AS (
-               SELECT id FROM emby_import_jobs
-               WHERE id = $1 AND state IN ('Queued', 'Running') FOR UPDATE
-           )
-           INSERT INTO emby_import_job_libraries
-               (job_id, source_library_id, name, collection_type)
-           SELECT active_job.id, source_library_id, name, collection_type
-           FROM active_job CROSS JOIN UNNEST($2::text[], $3::text[], $4::text[])
-                AS entries(source_library_id, name, collection_type)
-           ON CONFLICT (job_id, source_library_id) DO NOTHING"#,
-    )
-    .bind(job_id)
-    .bind(&source_library_ids)
-    .bind(&names)
-    .bind(&collection_types)
-    .execute(pool)
-    .await?;
+    let db = orm_db(pool);
+    let tx = db.begin().await.map_err(orm_err)?;
+    let active_job = EmbyImportJobs::find_by_id(job_id)
+        .filter(JobCol::State.is_in(["Queued", "Running"]))
+        .lock_exclusive()
+        .select_only()
+        .column(JobCol::Id)
+        .into_tuple::<Uuid>()
+        .one(&tx)
+        .await
+        .map_err(orm_err)?;
+
+    if active_job.is_some() {
+        let mut seen = HashSet::with_capacity(libraries.len());
+        let models: Vec<JobLibActiveModel> = libraries
+            .iter()
+            .filter(|lib| seen.insert(lib.source_library_id))
+            .map(|lib| JobLibActiveModel {
+                job_id: Set(job_id),
+                source_library_id: Set(lib.source_library_id.to_owned()),
+                name: Set(lib.name.to_owned()),
+                collection_type: Set(lib.collection_type.to_owned()),
+                state: NotSet,
+                error: NotSet,
+            })
+            .collect();
+        if !models.is_empty() {
+            EmbyImportJobLibraries::insert_many(models)
+                .on_conflict(
+                    OnConflict::columns([LibCol::JobId, LibCol::SourceLibraryId])
+                        .do_nothing()
+                        .to_owned(),
+                )
+                .exec_without_returning(&tx)
+                .await
+                .map_err(orm_err)?;
+        }
+    }
+    tx.commit().await.map_err(orm_err)?;
     Ok(())
 }
 
@@ -305,16 +414,16 @@ async fn update_library_state(
     state: &str,
     error: Option<&str>,
 ) -> AppResult<()> {
-    sqlx::query(
-        r#"UPDATE emby_import_job_libraries SET state = $3, error = $4
-           WHERE job_id = $1 AND source_library_id = $2 AND state IN ('Pending', 'Running')"#,
-    )
-    .bind(job_id)
-    .bind(source_library_id)
-    .bind(state)
-    .bind(error)
-    .execute(pool)
-    .await?;
+    let db = orm_db(pool);
+    EmbyImportJobLibraries::update_many()
+        .col_expr(LibCol::State, Expr::val(state.to_owned()))
+        .col_expr(LibCol::Error, Expr::val(error.map(str::to_owned)))
+        .filter(LibCol::JobId.eq(job_id))
+        .filter(LibCol::SourceLibraryId.eq(source_library_id))
+        .filter(LibCol::State.is_in(["Pending", "Running"]))
+        .exec(&db)
+        .await
+        .map_err(orm_err)?;
     Ok(())
 }
 
@@ -325,15 +434,14 @@ pub async fn list_libraries(
     if job_ids.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(sqlx::query_as(
-        r#"SELECT job_id, source_library_id, name, collection_type, state, error
-           FROM emby_import_job_libraries
-           WHERE job_id = ANY($1)
-           ORDER BY name"#,
-    )
-    .bind(job_ids)
-    .fetch_all(pool)
-    .await?)
+    let db = orm_db(pool);
+    let rows = EmbyImportJobLibraries::find()
+        .filter(col_eq_any(LibCol::JobId, job_ids.to_vec()))
+        .order_by_asc(LibCol::Name)
+        .all(&db)
+        .await
+        .map_err(orm_err)?;
+    Ok(rows.into_iter().map(Into::into).collect())
 }
 
 /// A detached job cannot safely resume because its API key intentionally is
@@ -350,12 +458,12 @@ pub async fn cancel_interrupted(pool: &PgPool) -> AppResult<u64> {
 }
 
 pub async fn delete_finished(pool: &PgPool, job_id: Uuid) -> AppResult<bool> {
-    let affected = sqlx::query(
-        "DELETE FROM emby_import_jobs WHERE id = $1 AND state IN ('Completed', 'Failed', 'Cancelled')",
-    )
-    .bind(job_id)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    Ok(affected > 0)
+    let db = orm_db(pool);
+    let res = EmbyImportJobs::delete_many()
+        .filter(JobCol::Id.eq(job_id))
+        .filter(JobCol::State.is_in(["Completed", "Failed", "Cancelled"]))
+        .exec(&db)
+        .await
+        .map_err(orm_err)?;
+    Ok(res.rows_affected > 0)
 }

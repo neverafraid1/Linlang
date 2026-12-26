@@ -2,48 +2,74 @@
 
 use chrono::{DateTime, Utc};
 use emby_core::error::AppResult;
-use sqlx::{Executor, PgPool, Postgres, QueryBuilder};
+use sea_orm::{
+    ActiveValue::{NotSet, Set},
+    ColumnTrait, DbBackend, EntityTrait, FromQueryResult, Order, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, Statement,
+    prelude::DateTimeWithTimeZone,
+    sea_query::{OnConflict, Query},
+};
+use sqlx::PgPool;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::models::ActivityLogRow;
+use crate::{
+    entities::{
+        activity_log::{
+            ActiveModel as ActivityActiveModel, Column as ActCol, Entity as ActivityLog,
+            Model as ActivityModel,
+        },
+        activity_log_user_ids::{
+            ActiveModel as UserMapActiveModel, Column as UserMapCol, Entity as ActivityLogUserIds,
+        },
+    },
+    models::ActivityLogRow,
+    orm::{orm_db, orm_err},
+    pool::execute_unlogged_maintenance_sql,
+};
 
-const SELECT_COLS: &str = r#"
-    entry.id,
-    entry.name,
-    entry.type as "type",
-    entry.user_id,
-    entry.activity_user_id,
-    entry.item_id,
-    entry.date,
-    entry.severity,
-    entry.short_overview,
-    entry.overview
-"#;
+fn model_to_row(m: ActivityModel) -> ActivityLogRow {
+    ActivityLogRow {
+        id: m.id,
+        name: m.name,
+        r#type: m.r#type,
+        user_id: m.user_id,
+        activity_user_id: m.activity_user_id,
+        item_id: m.item_id,
+        date: m.date.with_timezone(&Utc),
+        severity: m.severity,
+        short_overview: m.short_overview,
+        overview: m.overview,
+    }
+}
 
 async fn resolve_activity_user_id(pool: &PgPool, uid: Uuid) -> AppResult<Option<i64>> {
-    if let Some(existing) = sqlx::query_scalar::<_, i64>(
-        "SELECT activity_user_id FROM activity_log_user_ids WHERE user_id = $1",
-    )
-    .bind(uid)
-    .fetch_optional(pool)
-    .await?
+    let db = orm_db(pool);
+    if let Some(existing) = ActivityLogUserIds::find_by_id(uid)
+        .one(&db)
+        .await
+        .map_err(orm_err)?
     {
-        return Ok(Some(existing));
+        return Ok(Some(existing.activity_user_id));
     }
-    sqlx::query(
-        "INSERT INTO activity_log_user_ids (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING",
+    ActivityLogUserIds::insert(UserMapActiveModel {
+        user_id: Set(uid),
+        activity_user_id: NotSet,
+    })
+    .on_conflict(
+        OnConflict::column(UserMapCol::UserId)
+            .do_nothing()
+            .to_owned(),
     )
-    .bind(uid)
-    .execute(pool)
-    .await?;
-    let resolved = sqlx::query_scalar::<_, i64>(
-        "SELECT activity_user_id FROM activity_log_user_ids WHERE user_id = $1",
-    )
-    .bind(uid)
-    .fetch_optional(pool)
-    .await?;
-    Ok(resolved)
+    .exec_without_returning(&db)
+    .await
+    .map_err(orm_err)?;
+
+    let resolved = ActivityLogUserIds::find_by_id(uid)
+        .one(&db)
+        .await
+        .map_err(orm_err)?;
+    Ok(resolved.map(|r| r.activity_user_id))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -114,23 +140,23 @@ async fn insert_row(
     short_overview: Option<&str>,
     overview: Option<&str>,
 ) -> AppResult<i64> {
-    let id: i64 = sqlx::query_scalar(
-        r#"INSERT INTO activity_log
-                (name, type, user_id, activity_user_id, item_id, severity, short_overview, overview)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-           RETURNING id"#,
-    )
-    .bind(name)
-    .bind(log_type)
-    .bind(user_id)
-    .bind(activity_user_id)
-    .bind(item_id)
-    .bind(severity)
-    .bind(short_overview)
-    .bind(overview)
-    .fetch_one(pool)
-    .await?;
-    Ok(id)
+    let db = orm_db(pool);
+    let inserted = ActivityLog::insert(ActivityActiveModel {
+        id: NotSet,
+        name: Set(name.to_owned()),
+        r#type: Set(log_type.to_owned()),
+        user_id: Set(user_id),
+        activity_user_id: Set(activity_user_id),
+        item_id: Set(item_id),
+        date: NotSet,
+        severity: Set(severity.to_owned()),
+        short_overview: Set(short_overview.map(str::to_owned)),
+        overview: Set(overview.map(str::to_owned)),
+    })
+    .exec_with_returning(&db)
+    .await
+    .map_err(orm_err)?;
+    Ok(inserted.id)
 }
 
 pub async fn get_entries(
@@ -140,39 +166,34 @@ pub async fn get_entries(
     min_date: Option<DateTime<Utc>>,
     include_total: bool,
 ) -> AppResult<(Vec<ActivityLogRow>, i64)> {
-    // Keep the two predicate shapes separate.  PostgreSQL can then use the
-    // date index for filtered requests even after prepared-statement planning
-    // would otherwise choose a generic plan for `($1 IS NULL OR date >= $1)`.
-    // Emby only exposes a total when the caller supplied Limit.  Avoid an
-    // otherwise needless full-table count for the unbounded export form.
+    // Keep the two predicate shapes separate so PostgreSQL can use the date
+    // index for filtered requests, and skip the count query when Emby does not
+    // expose a total (unbounded export without Limit).
+    let db = orm_db(pool);
     let total: i64 = if !include_total {
         0
-    } else if let Some(min_date) = min_date {
-        sqlx::query_scalar("SELECT COUNT(*) FROM activity_log WHERE date >= $1")
-            .bind(min_date)
-            .fetch_one(pool)
-            .await?
     } else {
-        sqlx::query_scalar("SELECT COUNT(*) FROM activity_log")
-            .fetch_one(pool)
-            .await?
+        let mut count_q = ActivityLog::find();
+        if let Some(min_date) = min_date {
+            count_q = count_q.filter(ActCol::Date.gte(DateTimeWithTimeZone::from(min_date)));
+        }
+        i64::try_from(count_q.count(&db).await.map_err(orm_err)?).unwrap_or(i64::MAX)
     };
 
-    let mut query = QueryBuilder::<Postgres>::new("SELECT ");
-    query.push(SELECT_COLS).push(" FROM activity_log entry");
+    let mut query = ActivityLog::find();
     if let Some(min_date) = min_date {
-        query.push(" WHERE entry.date >= ").push_bind(min_date);
+        query = query.filter(ActCol::Date.gte(DateTimeWithTimeZone::from(min_date)));
     }
-    query.push(" ORDER BY entry.date DESC, entry.id DESC");
+    query = query
+        .order_by_desc(ActCol::Date)
+        .order_by_desc(ActCol::Id)
+        .offset(u64::try_from(start_index.max(0)).unwrap_or(u64::MAX));
     if let Some(limit) = limit {
-        query.push(" LIMIT ").push_bind(limit);
+        query = query.limit(u64::try_from(limit.max(0)).unwrap_or(u64::MAX));
     }
-    query.push(" OFFSET ").push_bind(start_index);
-    let rows = query
-        .build_query_as::<ActivityLogRow>()
-        .fetch_all(pool)
-        .await?;
-    Ok((rows, total))
+
+    let rows = query.all(&db).await.map_err(orm_err)?;
+    Ok((rows.into_iter().map(model_to_row).collect(), total))
 }
 
 /// Deletes expired `activity_log` rows in bounded batches, checking optional
@@ -184,30 +205,33 @@ pub async fn delete_older_than_batched(
     batch_size: i64,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> AppResult<u64> {
-    let batch_size = batch_size.clamp(100, 10_000);
+    let clamped = batch_size.clamp(100, 10_000);
+    let batch_limit = u64::try_from(clamped).unwrap_or(100);
+    let cutoff_tz = DateTimeWithTimeZone::from(cutoff);
+    let db = orm_db(pool);
     let mut total_deleted: u64 = 0;
+
     loop {
         if cancel_rx.is_some_and(|rx| *rx.borrow()) {
             break;
         }
-        let res = sqlx::query(
-            r#"WITH doomed AS (
-                   SELECT id
-                   FROM activity_log
-                   WHERE date < $1
-                   ORDER BY date ASC, id ASC
-                   LIMIT $2
-               )
-               DELETE FROM activity_log
-               WHERE id IN (SELECT id FROM doomed)"#,
-        )
-        .bind(cutoff)
-        .bind(batch_size)
-        .execute(pool)
-        .await?;
-        let deleted = res.rows_affected();
+        let subquery = Query::select()
+            .column(ActCol::Id)
+            .from(ActivityLog)
+            .and_where(ActCol::Date.lt(cutoff_tz))
+            .order_by(ActCol::Date, Order::Asc)
+            .order_by(ActCol::Id, Order::Asc)
+            .limit(batch_limit)
+            .to_owned();
+
+        let res = ActivityLog::delete_many()
+            .filter(ActCol::Id.in_subquery(subquery))
+            .exec(&db)
+            .await
+            .map_err(orm_err)?;
+        let deleted = res.rows_affected;
         total_deleted = total_deleted.saturating_add(deleted);
-        if (deleted as i64) < batch_size {
+        if deleted < batch_limit {
             break;
         }
     }
@@ -263,6 +287,11 @@ impl LockFreeMaintenanceOp {
     }
 }
 
+#[derive(Debug, FromQueryResult)]
+struct MaintenanceNeededRow {
+    should_run: bool,
+}
+
 /// Returns `true` when `op` should execute:
 /// - `VACUUM (ANALYZE)` on high-churn ephemeral tables always runs;
 /// - pure `ANALYZE` on catalog tables runs only when statistics have never been
@@ -275,7 +304,10 @@ pub async fn should_run_lock_free_maintenance_op(
     let Some(table_name) = op.analyze_only_table() else {
         return Ok(true);
     };
-    let should_run: bool = sqlx::query_scalar(
+    let db = orm_db(pool);
+    // arch-guard: allow-raw-sql(PostgreSQL pg_stat_user_tables system catalog freshness check)
+    let row = MaintenanceNeededRow::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
         r#"SELECT COALESCE(
                (
                    SELECT (last_analyze IS NULL AND last_autoanalyze IS NULL)
@@ -288,12 +320,13 @@ pub async fn should_run_lock_free_maintenance_op(
                       AND relname = $1
                ),
                FALSE
-           )"#,
-    )
-    .bind(table_name)
-    .fetch_one(pool)
-    .await?;
-    Ok(should_run)
+           ) AS should_run"#,
+        [table_name.into()],
+    ))
+    .one(&db)
+    .await
+    .map_err(orm_err)?;
+    Ok(row.is_some_and(|r| r.should_run))
 }
 
 /// Executes a single lock-free PostgreSQL maintenance statement outside any
@@ -306,17 +339,9 @@ pub async fn run_lock_free_maintenance_op(
     pool: &PgPool,
     op: LockFreeMaintenanceOp,
 ) -> AppResult<bool> {
-    use sqlx::{ConnectOptions, Connection};
-
     if !should_run_lock_free_maintenance_op(pool, op).await? {
         return Ok(false);
     }
-    let options = (*pool.connect_options())
-        .clone()
-        .disable_statement_logging();
-    let mut conn = options.connect().await?;
-    let res = conn.execute(op.sql()).await;
-    let _ = conn.close().await;
-    res?;
+    execute_unlogged_maintenance_sql(pool, op.sql()).await?;
     Ok(true)
 }

@@ -6,10 +6,10 @@ use std::collections::HashMap;
 use chrono::Utc;
 use emby_core::error::AppResult;
 use sea_orm::{
-    ActiveValue::Set, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
-    sea_query::OnConflict,
+    ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect,
+    TransactionTrait, sea_query::OnConflict,
 };
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::PgPool;
 
 use crate::{
     DbTransaction,
@@ -66,21 +66,13 @@ pub async fn set(pool: &PgPool, key: &str, value: &str) -> AppResult<()> {
 }
 
 /// Upsert a single setting inside an opaque [`DbTransaction`].
-pub async fn set_in_tx(tx: &DbTransaction, key: &str, value: &str) -> AppResult<()> {
+pub async fn set_tx(tx: &DbTransaction, key: &str, value: &str) -> AppResult<()> {
     set_on(tx.conn(), key, value).await
 }
 
-/// Temporary compatibility shim for callers migrating to [`DbTransaction`] in Task 5.
-pub async fn set_tx(tx: &mut Transaction<'_, Postgres>, key: &str, value: &str) -> AppResult<()> {
-    sqlx::query(
-        "INSERT INTO server_settings (key, value, updated_at) VALUES ($1, $2, NOW()) \
-         ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()",
-    )
-    .bind(key)
-    .bind(value)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
+/// Alias for [`set_tx`].
+pub async fn set_in_tx(tx: &DbTransaction, key: &str, value: &str) -> AppResult<()> {
+    set_tx(tx, key, value).await
 }
 
 /// Atomically upsert (`Some(value)`) and/or delete (`None`) settings in a
@@ -94,7 +86,6 @@ pub async fn apply_batch(pool: &PgPool, updates: &[(&str, Option<&str>)]) -> App
         if let Some(value) = value {
             set_on(&tx, key, value).await?;
         } else {
-            use sea_orm::ColumnTrait;
             ServerSettings::delete_many()
                 .filter(Column::Key.eq(key))
                 .exec(&tx)

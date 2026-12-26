@@ -5,7 +5,7 @@
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Timelike, Utc};
 use emby_core::error::{AppError, AppResult};
 use futures_util::TryStreamExt;
-use sqlx::{FromRow, PgPool, Postgres, QueryBuilder, Transaction};
+use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
 use std::collections::BTreeMap;
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -729,12 +729,23 @@ pub async fn remove_ignored_user(pool: &PgPool, user_id_raw: &str) -> AppResult<
 }
 
 pub async fn replace_ignored_users_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &crate::DbTransaction,
     user_ids: &[String],
 ) -> AppResult<()> {
-    sqlx::query("DELETE FROM playback_reporting_ignored_users")
-        .execute(&mut **tx)
-        .await?;
+    use crate::{
+        entities::playback_reporting_ignored_users::{ActiveModel, Column, Entity as IgnoredUsers},
+        orm::orm_err,
+    };
+    use sea_orm::{
+        ActiveValue::{NotSet, Set},
+        EntityTrait,
+        sea_query::OnConflict,
+    };
+
+    IgnoredUsers::delete_many()
+        .exec(tx.conn())
+        .await
+        .map_err(orm_err)?;
     let mut normalized: Vec<String> = user_ids
         .iter()
         .map(|id| normalize_user_id_raw(id))
@@ -743,14 +754,22 @@ pub async fn replace_ignored_users_tx(
     normalized.sort();
     normalized.dedup();
     if !normalized.is_empty() {
-        sqlx::query(
-            r#"INSERT INTO playback_reporting_ignored_users (user_id_raw)
-               SELECT UNNEST($1::TEXT[])
-               ON CONFLICT (user_id_raw) DO NOTHING"#,
-        )
-        .bind(&normalized)
-        .execute(&mut **tx)
-        .await?;
+        let models: Vec<ActiveModel> = normalized
+            .into_iter()
+            .map(|raw| ActiveModel {
+                user_id_raw: Set(raw),
+                created_at: NotSet,
+            })
+            .collect();
+        IgnoredUsers::insert_many(models)
+            .on_conflict(
+                OnConflict::column(Column::UserIdRaw)
+                    .do_nothing()
+                    .to_owned(),
+            )
+            .exec(tx.conn())
+            .await
+            .map_err(orm_err)?;
     }
     Ok(())
 }

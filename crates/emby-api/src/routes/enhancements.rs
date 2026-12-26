@@ -169,11 +169,11 @@ async fn update_enhancements(
     // libraries atomically inside one PostgreSQL transaction. Only update
     // in-memory runtime config, dynamic concurrency gates, and caches after
     // the transaction commits.
-    let mut tx = state.db.begin().await?;
+    let tx = emby_db::begin_tx(&state.db).await?;
     if let Some((ref sanitized, ref serialized)) = global_update {
-        emby_db::repo::settings::set_tx(&mut tx, ENHANCEMENTS_SETTING_KEY, serialized).await?;
+        emby_db::repo::settings::set_tx(&tx, ENHANCEMENTS_SETTING_KEY, serialized).await?;
         emby_db::repo::tasks::sync_catch_up_default_trigger_tx(
-            &mut tx,
+            &tx,
             sanitized.enable_episode_catch_up,
         )
         .await?;
@@ -181,7 +181,7 @@ async fn update_enhancements(
 
     let mut libraries_changed = false;
     for (lib_id, patch) in resolved_patches {
-        let updated = emby_db::repo::libraries::update_locked_with_tx(&mut tx, lib_id, |row| {
+        let updated = emby_db::repo::libraries::update_locked_with_tx(&tx, lib_id, |row| {
             if row.is_virtual() {
                 return Err(AppError::ValidationError(
                     "虚拟媒体库不支持媒体增强扫描配置".into(),

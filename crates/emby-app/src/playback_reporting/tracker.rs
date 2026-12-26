@@ -97,10 +97,10 @@ impl PlaybackReportingState {
             ))
         })?;
 
-        let mut tx = pool.begin().await?;
-        emby_db::repo::settings::set_tx(&mut tx, PLAYBACK_REPORTING_SETTING_KEY, &json).await?;
+        let tx = emby_db::begin_tx(pool).await?;
+        emby_db::repo::settings::set_tx(&tx, PLAYBACK_REPORTING_SETTING_KEY, &json).await?;
         if let Some(ignored) = ignored_user_ids {
-            emby_db::repo::playback_reporting::replace_ignored_users_tx(&mut tx, ignored).await?;
+            emby_db::repo::playback_reporting::replace_ignored_users_tx(&tx, ignored).await?;
         }
         tx.commit().await?;
 

@@ -405,3 +405,56 @@ async fn devices_upsert_session_device_preserves_identity_and_merges_options() {
     );
     let _ = users::delete(&pool, uid).await;
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn db_transaction_rolls_back_settings_and_tasks_when_library_patch_fails() {
+    use emby_core::error::AppError;
+    use emby_db::repo::{libraries, settings, tasks};
+
+    let _app = crate::common::TestApp::spawn().await;
+    let pool = crate::common::test_pool().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+
+    tasks::ensure_builtin_tasks(&pool).await.unwrap();
+    tasks::set_triggers(&pool, tasks::REFRESH_RECENT_EPISODES_TASK_ID, json!([]))
+        .await
+        .unwrap();
+
+    let setting_key = format!("seaorm_tx_rollback_{suffix}");
+    let vlib_id = libraries::insert(
+        &pool,
+        &format!("VirtualRollback_{suffix}"),
+        "movies",
+        &json!([]),
+        &json!({ "LinlangVirtualLibrary": { "rule": {} } }),
+    )
+    .await
+    .unwrap();
+
+    let tx = emby_db::begin_tx(&pool).await.unwrap();
+    settings::set_tx(&tx, &setting_key, "staged_value")
+        .await
+        .unwrap();
+    tasks::sync_catch_up_default_trigger_tx(&tx, true)
+        .await
+        .unwrap();
+    let patch_err = libraries::update_locked_with_tx(&tx, vlib_id, |row| {
+        if row.is_virtual() {
+            return Err(AppError::ValidationError("reject virtual".into()));
+        }
+        Ok(Some((None, Some(json!({})))))
+    })
+    .await;
+    assert!(matches!(patch_err, Err(AppError::ValidationError(_))));
+    tx.rollback().await.unwrap();
+
+    assert_eq!(settings::get(&pool, &setting_key).await.unwrap(), None);
+    let catchup = tasks::get_by_id(&pool, tasks::REFRESH_RECENT_EPISODES_TASK_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(catchup.triggers, json!([]));
+
+    let _ = libraries::delete(&pool, vlib_id).await;
+}

@@ -1,15 +1,41 @@
-//! Repository for libraries table.
+//! Repository for `libraries` table.
 
+use chrono::Utc;
 use emby_core::error::AppResult;
+use sea_orm::{
+    ActiveValue::{NotSet, Set},
+    ColumnTrait, Condition, ConnectionTrait, DbBackend, EntityTrait, JoinType, QueryFilter,
+    QueryOrder, QuerySelect, RelationTrait, Statement, TransactionTrait,
+    sea_query::Expr,
+};
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
 
-use crate::models::LibraryRow;
-
-const SELECT_COLS: &str = r#"id, name, type as "type", paths, options, created_at, last_scan_at"#;
+use crate::{
+    DbTransaction,
+    entities::{
+        collections, images,
+        libraries::{ActiveModel, Column, Entity as Libraries, Model, Relation},
+        media_entities, media_versions,
+    },
+    models::LibraryRow,
+    orm::{col_eq_any, orm_db, orm_err},
+};
 
 pub const SYSTEM_BOXSETS_OPTION_KEY: &str = "LinlangSystemBoxsets";
 const SYSTEM_BOXSETS_ADVISORY_LOCK_KEY: i64 = 781_920_451;
+
+fn model_to_row(m: Model) -> LibraryRow {
+    LibraryRow {
+        id: m.id,
+        name: m.name,
+        r#type: m.r#type,
+        paths: m.paths,
+        options: m.options,
+        created_at: m.created_at.with_timezone(&Utc),
+        last_scan_at: m.last_scan_at.map(|dt| dt.with_timezone(&Utc)),
+    }
+}
 
 pub fn is_boxsets_library(lib: &LibraryRow) -> bool {
     lib.r#type.eq_ignore_ascii_case("boxsets")
@@ -26,54 +52,63 @@ pub fn is_system_boxsets_library(lib: &LibraryRow) -> bool {
 }
 
 pub async fn get_all(pool: &PgPool) -> AppResult<Vec<LibraryRow>> {
-    let rows = sqlx::query_as::<_, LibraryRow>(trusted_sql!(
-        "SELECT {SELECT_COLS} FROM libraries ORDER BY name"
-    ))
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
+    let rows = Libraries::find()
+        .order_by_asc(Column::Name)
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(rows.into_iter().map(model_to_row).collect())
 }
 
 pub async fn list_ids(pool: &PgPool) -> AppResult<Vec<i64>> {
-    let ids = sqlx::query_scalar("SELECT id FROM libraries ORDER BY name")
-        .fetch_all(pool)
-        .await?;
-    Ok(ids)
+    Libraries::find()
+        .select_only()
+        .column(Column::Id)
+        .order_by_asc(Column::Name)
+        .into_tuple::<i64>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)
 }
 
 pub async fn list_ids_and_types(pool: &PgPool) -> AppResult<Vec<(i64, bool)>> {
-    let rows = sqlx::query_as::<_, (i64, bool)>(
-        r#"SELECT id,
-                  (LOWER(type) = 'boxsets'
-                   AND (CASE WHEN jsonb_typeof(options->'LinlangSystemBoxsets') = 'boolean'
-                             THEN (options->>'LinlangSystemBoxsets')::boolean
-                             ELSE FALSE END) IS TRUE
-                   AND (CASE WHEN jsonb_typeof(paths) = 'array'
-                             THEN jsonb_array_length(paths) = 0
-                             ELSE FALSE END)) AS is_system_boxsets
-             FROM libraries
-            ORDER BY name"#,
-    )
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
+    let rows = get_all(pool).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let is_sys = is_system_boxsets_library(&row);
+            (row.id, is_sys)
+        })
+        .collect())
+}
+
+async fn has_any_collections<C: ConnectionTrait>(conn: &C) -> AppResult<bool> {
+    let first = collections::Entity::find()
+        .select_only()
+        .column(collections::Column::Id)
+        .into_tuple::<i64>()
+        .one(conn)
+        .await
+        .map_err(orm_err)?;
+    Ok(first.is_some())
+}
+
+async fn find_first_boxsets_library<C: ConnectionTrait>(conn: &C) -> AppResult<Option<LibraryRow>> {
+    let row = Libraries::find()
+        .filter(Expr::cust("LOWER(type) = 'boxsets'"))
+        .order_by_asc(Column::Id)
+        .one(conn)
+        .await
+        .map_err(orm_err)?;
+    Ok(row.map(model_to_row))
 }
 
 /// Lazily materializes the top-level Emby `CollectionType: "boxsets"` ("合集")
 /// library row once at least one collection exists in `collections`.
-///
-/// Returns `(Some(row), created)` when a `boxsets` library exists or was newly
-/// inserted, or `(None, false)` when `collections` is empty so empty databases
-/// remain clean.
 pub async fn ensure_system_boxsets_library(pool: &PgPool) -> AppResult<(Option<LibraryRow>, bool)> {
-    let existing = sqlx::query_as::<_, LibraryRow>(trusted_sql!(
-        "SELECT {SELECT_COLS} FROM libraries WHERE LOWER(type) = 'boxsets' ORDER BY id ASC LIMIT 1"
-    ))
-    .fetch_optional(pool)
-    .await?;
-    let has_collections: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM collections)")
-        .fetch_one(pool)
-        .await?;
+    let db = orm_db(pool);
+    let existing = find_first_boxsets_library(&db).await?;
+    let has_collections = has_any_collections(&db).await?;
     if let Some(row) = existing {
         if !has_collections && is_system_boxsets_library(&row) {
             return Ok((None, false));
@@ -84,50 +119,48 @@ pub async fn ensure_system_boxsets_library(pool: &PgPool) -> AppResult<(Option<L
         return Ok((None, false));
     }
 
-    let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(SYSTEM_BOXSETS_ADVISORY_LOCK_KEY)
-        .execute(&mut *tx)
-        .await?;
+    let tx = db.begin().await.map_err(orm_err)?;
+    // arch-guard: allow-raw-sql(PostgreSQL transaction-scoped advisory lock pg_advisory_xact_lock)
+    let lock_stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT pg_advisory_xact_lock($1)",
+        [SYSTEM_BOXSETS_ADVISORY_LOCK_KEY.into()],
+    );
+    tx.execute_raw(lock_stmt).await.map_err(orm_err)?;
 
-    if let Some(row) = sqlx::query_as::<_, LibraryRow>(trusted_sql!(
-        "SELECT {SELECT_COLS} FROM libraries WHERE LOWER(type) = 'boxsets' ORDER BY id ASC LIMIT 1"
-    ))
-    .fetch_optional(&mut *tx)
-    .await?
-    {
-        tx.commit().await?;
+    if let Some(row) = find_first_boxsets_library(&tx).await? {
+        tx.commit().await.map_err(orm_err)?;
         return Ok((Some(row), false));
     }
 
-    let still_has_collections: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM collections)")
-            .fetch_one(&mut *tx)
-            .await?;
-    if !still_has_collections {
-        tx.commit().await?;
+    if !has_any_collections(&tx).await? {
+        tx.commit().await.map_err(orm_err)?;
         return Ok((None, false));
     }
 
-    let system_options = serde_json::json!({ SYSTEM_BOXSETS_OPTION_KEY: true });
-    let created = sqlx::query_as::<_, LibraryRow>(trusted_sql!(
-        "INSERT INTO libraries (name, type, paths, options) VALUES ('合集', 'boxsets', '[]'::jsonb, $1) RETURNING {SELECT_COLS}"
-    ))
-    .bind(&system_options)
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok((Some(created), true))
+    let model = ActiveModel {
+        id: NotSet,
+        name: Set("合集".to_owned()),
+        r#type: Set("boxsets".to_owned()),
+        paths: Set(serde_json::json!([])),
+        options: Set(serde_json::json!({ SYSTEM_BOXSETS_OPTION_KEY: true })),
+        created_at: NotSet,
+        last_scan_at: NotSet,
+    };
+    let created = Libraries::insert(model)
+        .exec_with_returning(&tx)
+        .await
+        .map_err(orm_err)?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok((Some(model_to_row(created)), true))
 }
 
 pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<LibraryRow>> {
-    let row = sqlx::query_as::<_, LibraryRow>(trusted_sql!(
-        "SELECT {SELECT_COLS} FROM libraries WHERE id = $1"
-    ))
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
+    let row = Libraries::find_by_id(id)
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(row.map(model_to_row))
 }
 
 pub async fn insert(
@@ -137,16 +170,20 @@ pub async fn insert(
     paths: &JsonValue,
     options: &JsonValue,
 ) -> AppResult<i64> {
-    let id: i64 = sqlx::query_scalar(
-        "INSERT INTO libraries (name, type, paths, options) VALUES ($1,$2,$3,$4) RETURNING id",
-    )
-    .bind(name)
-    .bind(library_type)
-    .bind(paths)
-    .bind(options)
-    .fetch_one(pool)
-    .await?;
-    Ok(id)
+    let model = ActiveModel {
+        id: NotSet,
+        name: Set(name.to_owned()),
+        r#type: Set(library_type.to_owned()),
+        paths: Set(paths.clone()),
+        options: Set(options.clone()),
+        created_at: NotSet,
+        last_scan_at: NotSet,
+    };
+    let res = Libraries::insert(model)
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(res.last_insert_id)
 }
 
 pub async fn update(
@@ -156,19 +193,20 @@ pub async fn update(
     paths: Option<&JsonValue>,
     options: Option<&JsonValue>,
 ) -> AppResult<()> {
-    sqlx::query(
-        r#"UPDATE libraries SET
-               name = COALESCE($2, name),
-               paths = COALESCE($3, paths),
-               options = COALESCE($4, options)
-           WHERE id = $1"#,
-    )
-    .bind(id)
-    .bind(name)
-    .bind(paths)
-    .bind(options)
-    .execute(pool)
-    .await?;
+    if name.is_none() && paths.is_none() && options.is_none() {
+        return Ok(());
+    }
+    let mut upd = Libraries::update_many().filter(Column::Id.eq(id));
+    if let Some(name) = name {
+        upd = upd.col_expr(Column::Name, Expr::val(name.to_owned()));
+    }
+    if let Some(paths) = paths {
+        upd = upd.col_expr(Column::Paths, Expr::val(paths.clone()));
+    }
+    if let Some(options) = options {
+        upd = upd.col_expr(Column::Options, Expr::val(options.clone()));
+    }
+    upd.exec(&orm_db(pool)).await.map_err(orm_err)?;
     Ok(())
 }
 
@@ -179,26 +217,19 @@ pub async fn update_virtual_library(
     collection_type: &str,
     options: &JsonValue,
 ) -> AppResult<bool> {
-    let result = sqlx::query(
-        r#"UPDATE libraries
-           SET name = $2,
-               type = $3,
-               paths = '[]'::jsonb,
-               options = $4
-           WHERE id = $1"#,
-    )
-    .bind(id)
-    .bind(name)
-    .bind(collection_type)
-    .bind(options)
-    .execute(pool)
-    .await?;
-    Ok(result.rows_affected() > 0)
+    let res = Libraries::update_many()
+        .col_expr(Column::Name, Expr::val(name.to_owned()))
+        .col_expr(Column::Type, Expr::val(collection_type.to_owned()))
+        .col_expr(Column::Paths, Expr::val(serde_json::json!([])))
+        .col_expr(Column::Options, Expr::val(options.clone()))
+        .filter(Column::Id.eq(id))
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(res.rows_affected > 0)
 }
 
 /// Merge a public options replacement with state owned by the server.
-/// Path edits supply their own rebuilt PathInfos. Only the migration writer
-/// (which uses insert/update directly) may assign an import identity.
 pub fn merge_library_options(previous: &JsonValue, mut replacement: JsonValue) -> JsonValue {
     let Some(options) = replacement.as_object_mut() else {
         return previous.clone();
@@ -225,105 +256,129 @@ pub fn merge_library_options(previous: &JsonValue, mut replacement: JsonValue) -
     replacement
 }
 
+async fn update_locked_on<C, F>(conn: &C, id: i64, mutate: F) -> AppResult<Option<bool>>
+where
+    C: ConnectionTrait,
+    F: FnOnce(&LibraryRow) -> AppResult<Option<(Option<JsonValue>, Option<JsonValue>)>>,
+{
+    let Some(model) = Libraries::find_by_id(id)
+        .lock_exclusive()
+        .one(conn)
+        .await
+        .map_err(orm_err)?
+    else {
+        return Ok(None);
+    };
+    let row = model_to_row(model);
+    let Some((paths, options)) = mutate(&row)? else {
+        return Ok(Some(false));
+    };
+    let options = options.map(|replacement| merge_library_options(&row.options, replacement));
+    if paths.is_some() || options.is_some() {
+        let mut upd = Libraries::update_many().filter(Column::Id.eq(id));
+        if let Some(paths) = paths {
+            upd = upd.col_expr(Column::Paths, Expr::val(paths));
+        }
+        if let Some(options) = options {
+            upd = upd.col_expr(Column::Options, Expr::val(options));
+        }
+        upd.exec(conn).await.map_err(orm_err)?;
+    }
+    Ok(Some(true))
+}
+
 /// Atomically read, mutate, and persist a library's `paths` and/or `options`
-/// JSONB columns under a `FOR UPDATE` row lock inside an existing transaction.
-///
-/// Returns `Ok(None)` when the library row does not exist; `Ok(Some(changed))`
-/// when found (where `changed` is `false` if `mutate` returned `Ok(None)`).
+/// JSONB columns under a `FOR UPDATE` row lock inside an existing [`DbTransaction`].
 pub async fn update_locked_with_tx<F>(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &DbTransaction,
     id: i64,
     mutate: F,
 ) -> AppResult<Option<bool>>
 where
     F: FnOnce(&LibraryRow) -> AppResult<Option<(Option<JsonValue>, Option<JsonValue>)>>,
 {
-    let Some(row) = sqlx::query_as::<_, LibraryRow>(trusted_sql!(
-        "SELECT {SELECT_COLS} FROM libraries WHERE id = $1 FOR UPDATE"
-    ))
-    .bind(id)
-    .fetch_optional(&mut **tx)
-    .await?
-    else {
-        return Ok(None);
-    };
-    let Some((paths, options)) = mutate(&row)? else {
-        return Ok(Some(false));
-    };
-    let options = options.map(|replacement| merge_library_options(&row.options, replacement));
-    sqlx::query(
-        r#"UPDATE libraries SET
-               paths = COALESCE($2, paths),
-               options = COALESCE($3, options)
-           WHERE id = $1"#,
-    )
-    .bind(id)
-    .bind(paths)
-    .bind(options)
-    .execute(&mut **tx)
-    .await?;
-    Ok(Some(true))
+    update_locked_on(tx.conn(), id, mutate).await
 }
 
 /// Atomically read, mutate, and persist a library's `paths` and/or `options`
-/// JSONB columns under a `FOR UPDATE` row lock so concurrent path/option edits
-/// cannot lose updates.
-///
-/// Returns `Ok(None)` when the library row does not exist; `Ok(Some(changed))`
-/// when found (where `changed` is `false` if `mutate` returned `Ok(None)`).
+/// JSONB columns under a `FOR UPDATE` row lock.
 pub async fn update_locked_with<F>(pool: &PgPool, id: i64, mutate: F) -> AppResult<Option<bool>>
 where
     F: FnOnce(&LibraryRow) -> AppResult<Option<(Option<JsonValue>, Option<JsonValue>)>>,
 {
-    let mut tx = pool.begin().await?;
-    let outcome = update_locked_with_tx(&mut tx, id, mutate).await?;
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let outcome = update_locked_on(&tx, id, mutate).await?;
     if outcome == Some(true) {
-        tx.commit().await?;
+        tx.commit().await.map_err(orm_err)?;
     } else {
-        tx.rollback().await?;
+        tx.rollback().await.map_err(orm_err)?;
     }
     Ok(outcome)
 }
 
 pub async fn touch_scan(pool: &PgPool, id: i64) -> AppResult<()> {
-    sqlx::query("UPDATE libraries SET last_scan_at = NOW() WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await?;
+    Libraries::update_many()
+        .col_expr(Column::LastScanAt, Expr::current_timestamp())
+        .filter(Column::Id.eq(id))
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
     Ok(())
 }
 
-/// Atomically delete a library together with its polymorphic `images` rows
-/// (both `'Library'` cover art and `'Entity'` artwork for media entities in
-/// this library), returning removed paths for post-commit file cleanup.
+/// Atomically delete a library together with its polymorphic `images` rows.
 pub async fn delete(pool: &PgPool, id: i64) -> AppResult<Vec<String>> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SELECT id FROM libraries WHERE id = $1 FOR UPDATE")
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    let entity_ids: Vec<i64> =
-        sqlx::query_scalar("SELECT id FROM media_entities WHERE library_id = $1 ORDER BY id")
-            .bind(id)
-            .fetch_all(&mut *tx)
-            .await?;
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    Libraries::find_by_id(id)
+        .select_only()
+        .column(Column::Id)
+        .lock_exclusive()
+        .into_tuple::<i64>()
+        .one(&tx)
+        .await
+        .map_err(orm_err)?;
+
+    let entity_ids = media_entities::Entity::find()
+        .select_only()
+        .column(media_entities::Column::Id)
+        .filter(media_entities::Column::LibraryId.eq(id))
+        .order_by_asc(media_entities::Column::Id)
+        .into_tuple::<i64>()
+        .all(&tx)
+        .await
+        .map_err(orm_err)?;
+
     // Delete library first (cascading media_entities) before deleting polymorphic
     // `images` rows so the global `media_entities -> images` lock order holds.
-    sqlx::query("DELETE FROM libraries WHERE id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    let removed_images: Vec<String> = sqlx::query_scalar(
-        r#"DELETE FROM images
-           WHERE (owner_type = 'Library' AND owner_id = $1)
-              OR (owner_type = 'Entity' AND owner_id = ANY($2))
-           RETURNING path"#,
-    )
-    .bind(id)
-    .bind(&entity_ids)
-    .fetch_all(&mut *tx)
-    .await?;
-    tx.commit().await?;
+    Libraries::delete_many()
+        .filter(Column::Id.eq(id))
+        .exec(&tx)
+        .await
+        .map_err(orm_err)?;
+
+    let lib_images_cond = Condition::all()
+        .add(images::Column::OwnerType.eq("Library"))
+        .add(images::Column::OwnerId.eq(id));
+    let images_cond = if entity_ids.is_empty() {
+        lib_images_cond
+    } else {
+        Condition::any().add(lib_images_cond).add(
+            Condition::all()
+                .add(images::Column::OwnerType.eq("Entity"))
+                .add(col_eq_any(images::Column::OwnerId, entity_ids)),
+        )
+    };
+
+    let removed_images = images::Entity::delete_many()
+        .filter(images_cond)
+        .exec_with_returning(&tx)
+        .await
+        .map_err(orm_err)?
+        .into_iter()
+        .map(|m| m.path)
+        .collect();
+
+    tx.commit().await.map_err(orm_err)?;
     Ok(removed_images)
 }
 
@@ -331,11 +386,13 @@ pub async fn get_options_and_type_for_version(
     pool: &PgPool,
     version_id: i64,
 ) -> AppResult<Option<(JsonValue, String)>> {
-    let row = sqlx::query_as::<_, (JsonValue, String)>(
-        "SELECT l.options, l.type FROM libraries l JOIN media_versions version ON version.library_id = l.id WHERE version.id = $1",
-    )
-    .bind(version_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
+    Libraries::find()
+        .select_only()
+        .columns([Column::Options, Column::Type])
+        .join(JoinType::InnerJoin, Relation::MediaVersions.def())
+        .filter(media_versions::Column::Id.eq(version_id))
+        .into_tuple::<(JsonValue, String)>()
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)
 }

@@ -3,9 +3,21 @@
 use chrono::{DateTime, Datelike, Duration, Utc};
 use emby_core::error::{AppError, AppResult};
 use emby_core::state::{AppState, FsEvent, FsEventKind};
+use sea_orm::{
+    ActiveValue::{NotSet, Set},
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, FromQueryResult, QueryFilter,
+    QueryOrder, QuerySelect, TransactionTrait,
+    sea_query::{Expr, LockBehavior, LockType, OnConflict},
+};
 use serde_json::{Value, json};
-use sqlx::{FromRow, PgPool, Postgres, Transaction};
+use sqlx::PgPool;
 use tokio::sync::{mpsc, watch};
+
+use crate::{
+    DbTransaction,
+    entities::scheduled_tasks::{ActiveModel, Column, Entity as ScheduledTasks, Model},
+    orm::{col_eq_any, orm_db, orm_err},
+};
 
 pub const REFRESH_LIBRARY_TASK_KEY: &str = "RefreshLibrary";
 pub const INTRO_MARKERS_TASK_KEY: &str = "markers";
@@ -34,10 +46,7 @@ const CATCH_UP_DEFAULT_INTERVAL_TICKS: i64 = 432_000_000_000; // 12 hours
 const TICKS_PER_HOUR: i64 = 36_000_000_000;
 const TICKS_PER_DAY: i64 = 864_000_000_000;
 
-const TASK_SELECT_COLS: &str = "id, key, name, description, category, state, current_progress, \
-    last_execution_result, triggers, is_hidden, started_at, next_run_at";
-
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub struct ScheduledTaskRow {
     pub id: String,
     pub key: String,
@@ -51,6 +60,23 @@ pub struct ScheduledTaskRow {
     pub is_hidden: bool,
     pub started_at: Option<DateTime<Utc>>,
     pub next_run_at: Option<DateTime<Utc>>,
+}
+
+fn model_to_row(m: Model) -> ScheduledTaskRow {
+    ScheduledTaskRow {
+        id: m.id,
+        key: m.key,
+        name: m.name,
+        description: m.description,
+        category: m.category,
+        state: m.state,
+        current_progress: m.current_progress,
+        last_execution_result: m.last_execution_result,
+        triggers: m.triggers,
+        is_hidden: m.is_hidden,
+        started_at: m.started_at.map(|dt| dt.with_timezone(&Utc)),
+        next_run_at: m.next_run_at.map(|dt| dt.with_timezone(&Utc)),
+    }
 }
 
 struct BuiltinTask {
@@ -176,70 +202,88 @@ fn builtin_task_triggers(task: &BuiltinTask) -> Value {
     (task.default_triggers)()
 }
 
-pub async fn ensure_builtin_tasks(pool: &PgPool) -> AppResult<()> {
-    let mut tx = pool.begin().await?;
-    ensure_builtin_tasks_tx(&mut tx).await?;
-    tx.commit().await?;
+async fn ensure_builtin_tasks_on<C: ConnectionTrait>(conn: &C) -> AppResult<()> {
+    let models: Vec<ActiveModel> = BUILTIN_TASKS
+        .iter()
+        .map(|task| ActiveModel {
+            id: Set(task.id.to_owned()),
+            key: Set(task.key.to_owned()),
+            name: Set(task.name.to_owned()),
+            description: Set(Some(task.description.to_owned())),
+            category: Set(Some(task.category.to_owned())),
+            state: NotSet,
+            current_progress: NotSet,
+            last_execution_result: NotSet,
+            triggers: Set(builtin_task_triggers(task)),
+            is_hidden: Set(false),
+            started_at: NotSet,
+            next_run_at: NotSet,
+        })
+        .collect();
+
+    ScheduledTasks::insert_many(models)
+        .on_conflict(
+            OnConflict::column(Column::Id)
+                .update_columns([
+                    Column::Key,
+                    Column::Name,
+                    Column::Description,
+                    Column::Category,
+                ])
+                .to_owned(),
+        )
+        .exec(conn)
+        .await
+        .map_err(orm_err)?;
     Ok(())
 }
 
-pub async fn ensure_builtin_tasks_tx(tx: &mut Transaction<'_, Postgres>) -> AppResult<()> {
-    for task in BUILTIN_TASKS {
-        sqlx::query(
-            r#"INSERT INTO scheduled_tasks
-                (id, key, name, description, category, is_hidden, triggers)
-               VALUES ($1, $2, $3, $4, $5, FALSE, $6)
-               ON CONFLICT (id) DO UPDATE
-               SET key = EXCLUDED.key,
-                   name = EXCLUDED.name,
-                   description = EXCLUDED.description,
-                   category = EXCLUDED.category"#,
-        )
-        .bind(task.id)
-        .bind(task.key)
-        .bind(task.name)
-        .bind(task.description)
-        .bind(task.category)
-        .bind(builtin_task_triggers(&task))
-        .execute(&mut **tx)
-        .await?;
-    }
+pub async fn ensure_builtin_tasks(pool: &PgPool) -> AppResult<()> {
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    ensure_builtin_tasks_on(&tx).await?;
+    tx.commit().await.map_err(orm_err)?;
     Ok(())
+}
+
+pub async fn ensure_builtin_tasks_tx(tx: &DbTransaction) -> AppResult<()> {
+    ensure_builtin_tasks_on(tx.conn()).await
 }
 
 /// Synchronize the managed 12-hour interval trigger for `RefreshRecentEpisodes`
 /// when toggled from Media Enhancements, without overwriting user-defined
 /// custom schedules configured in Scheduled Tasks.
-pub async fn sync_catch_up_default_trigger_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    enabled: bool,
-) -> AppResult<()> {
-    ensure_builtin_tasks_tx(tx).await?;
+pub async fn sync_catch_up_default_trigger_tx(tx: &DbTransaction, enabled: bool) -> AppResult<()> {
+    let conn = tx.conn();
+    ensure_builtin_tasks_on(conn).await?;
     let managed_default = interval_triggers(CATCH_UP_DEFAULT_INTERVAL_TICKS);
     if enabled {
-        let next_run_at = next_run_after(&managed_default, Utc::now());
-        sqlx::query(
-            r#"UPDATE scheduled_tasks
-               SET triggers = $2,
-                   next_run_at = CASE WHEN state = 'Idle' THEN $3 ELSE next_run_at END
-               WHERE id = $1 AND triggers = '[]'::jsonb"#,
-        )
-        .bind(REFRESH_RECENT_EPISODES_TASK_ID)
-        .bind(&managed_default)
-        .bind(next_run_at)
-        .execute(&mut **tx)
-        .await?;
+        let next_run_at = next_run_after(&managed_default, Utc::now()).map(|dt| dt.fixed_offset());
+        ScheduledTasks::update_many()
+            .col_expr(Column::Triggers, Expr::val(managed_default))
+            .col_expr(
+                Column::NextRunAt,
+                Expr::cust_with_values(
+                    "CASE WHEN state = 'Idle' THEN $1 ELSE next_run_at END",
+                    [next_run_at],
+                ),
+            )
+            .filter(Column::Id.eq(REFRESH_RECENT_EPISODES_TASK_ID))
+            .filter(Column::Triggers.eq(json!([])))
+            .exec(conn)
+            .await
+            .map_err(orm_err)?;
     } else {
-        sqlx::query(
-            r#"UPDATE scheduled_tasks
-               SET triggers = '[]'::jsonb,
-                   next_run_at = NULL
-               WHERE id = $1 AND triggers = $2"#,
-        )
-        .bind(REFRESH_RECENT_EPISODES_TASK_ID)
-        .bind(&managed_default)
-        .execute(&mut **tx)
-        .await?;
+        ScheduledTasks::update_many()
+            .col_expr(Column::Triggers, Expr::val(json!([])))
+            .col_expr(
+                Column::NextRunAt,
+                Expr::val(Option::<sea_orm::prelude::DateTimeWithTimeZone>::None),
+            )
+            .filter(Column::Id.eq(REFRESH_RECENT_EPISODES_TASK_ID))
+            .filter(Column::Triggers.eq(managed_default))
+            .exec(conn)
+            .await
+            .map_err(orm_err)?;
     }
     Ok(())
 }
@@ -249,23 +293,20 @@ pub async fn list(
     is_hidden: Option<bool>,
     is_enabled: Option<bool>,
 ) -> AppResult<Vec<ScheduledTaskRow>> {
-    // A missing trigger means that a task is not scheduled, not that it is
-    // disabled. Emby still includes those tasks for IsEnabled=true (for
-    // example, Detect Episode Intros); Linlang currently has no disabled task
-    // state, so only an explicit false excludes the built-in tasks.
-    let include_enabled_tasks = is_enabled_filter_includes_builtin_tasks(is_enabled);
-    let rows = sqlx::query_as(trusted_sql!(
-        r#"SELECT {TASK_SELECT_COLS}
-           FROM scheduled_tasks
-           WHERE ($1::BOOLEAN IS NULL OR is_hidden = $1)
-             AND $2::BOOLEAN
-           ORDER BY name, id"#
-    ))
-    .bind(is_hidden)
-    .bind(include_enabled_tasks)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
+    if !is_enabled_filter_includes_builtin_tasks(is_enabled) {
+        return Ok(Vec::new());
+    }
+    let mut query = ScheduledTasks::find();
+    if let Some(hidden) = is_hidden {
+        query = query.filter(Column::IsHidden.eq(hidden));
+    }
+    let rows = query
+        .order_by_asc(Column::Name)
+        .order_by_asc(Column::Id)
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(rows.into_iter().map(model_to_row).collect())
 }
 
 fn is_enabled_filter_includes_builtin_tasks(is_enabled: Option<bool>) -> bool {
@@ -273,25 +314,20 @@ fn is_enabled_filter_includes_builtin_tasks(is_enabled: Option<bool>) -> bool {
 }
 
 pub async fn get_by_id(pool: &PgPool, id: &str) -> AppResult<Option<ScheduledTaskRow>> {
-    let row = sqlx::query_as(trusted_sql!(
-        r#"SELECT {TASK_SELECT_COLS}
-           FROM scheduled_tasks WHERE id = $1"#
-    ))
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
+    let row = ScheduledTasks::find_by_id(id)
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(row.map(model_to_row))
 }
 
 pub async fn get_by_key(pool: &PgPool, key: &str) -> AppResult<Option<ScheduledTaskRow>> {
-    let row = sqlx::query_as(trusted_sql!(
-        r#"SELECT {TASK_SELECT_COLS}
-           FROM scheduled_tasks WHERE key = $1"#
-    ))
-    .bind(key)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
+    let row = ScheduledTasks::find()
+        .filter(Column::Key.eq(key))
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(row.map(model_to_row))
 }
 
 pub enum StartTaskResult {
@@ -307,23 +343,31 @@ enum StartTaskKeyResult {
 }
 
 async fn start_returning_key(pool: &PgPool, id: &str) -> AppResult<StartTaskKeyResult> {
-    if let Some(key) = sqlx::query_scalar::<_, String>(
-        r#"UPDATE scheduled_tasks
-           SET state = 'Running', current_progress = 0, started_at = NOW(), next_run_at = NULL
-           WHERE id = $1 AND state = 'Idle'
-           RETURNING key"#,
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?
-    {
-        return Ok(StartTaskKeyResult::Started(key));
+    let db = orm_db(pool);
+    let updated = ScheduledTasks::update_many()
+        .col_expr(Column::State, Expr::val("Running"))
+        .col_expr(Column::CurrentProgress, Expr::val(Some(0.0_f32)))
+        .col_expr(Column::StartedAt, Expr::current_timestamp())
+        .col_expr(
+            Column::NextRunAt,
+            Expr::val(Option::<sea_orm::prelude::DateTimeWithTimeZone>::None),
+        )
+        .filter(Column::Id.eq(id))
+        .filter(Column::State.eq("Idle"))
+        .exec_with_returning(&db)
+        .await
+        .map_err(orm_err)?;
+    if let Some(started) = updated.into_iter().next() {
+        return Ok(StartTaskKeyResult::Started(started.key));
     }
-    let exists =
-        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM scheduled_tasks WHERE id = $1)")
-            .bind(id)
-            .fetch_one(pool)
-            .await?;
+    let exists = ScheduledTasks::find_by_id(id)
+        .select_only()
+        .column(Column::Id)
+        .into_tuple::<String>()
+        .one(&db)
+        .await
+        .map_err(orm_err)?
+        .is_some();
     Ok(if exists {
         StartTaskKeyResult::NotIdle
     } else {
@@ -344,7 +388,6 @@ async fn reserve_task_slot<'a>(
     }
 }
 
-// No suspension point between a successful claim and publishing its event.
 fn enqueue_claimed_task(state: &AppState, key: String, permit: mpsc::Permit<'_, FsEvent>) {
     state.track_claimed_task(&key);
     permit.send(FsEvent {
@@ -362,7 +405,6 @@ pub async fn dispatch_by_id(state: &AppState, id: &str) -> AppResult<StartTaskRe
         .await?
         .ok_or_else(stopping)?;
     ensure_builtin_tasks(&state.db).await?;
-    // Cover the claim query until enqueue installs the per-key guard.
     let _claiming = state.track_active_job();
     if *shutdown.borrow() {
         return Err(stopping());
@@ -383,20 +425,25 @@ pub enum CancelTaskResult {
 }
 
 pub async fn request_cancel(pool: &PgPool, id: &str) -> AppResult<CancelTaskResult> {
-    if let Some(key) = sqlx::query_scalar::<_, String>(
-        "UPDATE scheduled_tasks SET state = 'Cancelling' WHERE id = $1 AND state = 'Running' RETURNING key",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?
-    {
-        return Ok(CancelTaskResult::CancelRequested(key));
+    let db = orm_db(pool);
+    let updated = ScheduledTasks::update_many()
+        .col_expr(Column::State, Expr::val("Cancelling"))
+        .filter(Column::Id.eq(id))
+        .filter(Column::State.eq("Running"))
+        .exec_with_returning(&db)
+        .await
+        .map_err(orm_err)?;
+    if let Some(cancelling) = updated.into_iter().next() {
+        return Ok(CancelTaskResult::CancelRequested(cancelling.key));
     }
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM scheduled_tasks WHERE id = $1)")
-            .bind(id)
-            .fetch_one(pool)
-            .await?;
+    let exists = ScheduledTasks::find_by_id(id)
+        .select_only()
+        .column(Column::Id)
+        .into_tuple::<String>()
+        .one(&db)
+        .await
+        .map_err(orm_err)?
+        .is_some();
     if exists {
         Ok(CancelTaskResult::NotRunning)
     } else {
@@ -555,18 +602,19 @@ fn next_run_after(triggers: &Value, from: DateTime<Utc>) -> Option<DateTime<Utc>
 }
 
 pub async fn set_triggers(pool: &PgPool, id: &str, triggers: Value) -> AppResult<bool> {
-    let next_run_at = next_run_after(&triggers, Utc::now());
-    let updated =
-        sqlx::query("UPDATE scheduled_tasks SET triggers = $2, next_run_at = $3 WHERE id = $1")
-            .bind(id)
-            .bind(triggers)
-            .bind(next_run_at)
-            .execute(pool)
-            .await?;
-    Ok(updated.rows_affected() == 1)
+    let next_run_at = next_run_after(&triggers, Utc::now()).map(|dt| dt.fixed_offset());
+    let updated = ScheduledTasks::update_many()
+        .col_expr(Column::Triggers, Expr::val(triggers))
+        .col_expr(Column::NextRunAt, Expr::val(next_run_at))
+        .filter(Column::Id.eq(id))
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(updated.rows_affected == 1)
 }
 
 pub async fn initialize_next_runs(pool: &PgPool) -> AppResult<()> {
+    let db = orm_db(pool);
     for task in list(pool, None, None).await? {
         if task.state != "Idle" {
             continue;
@@ -581,18 +629,23 @@ pub async fn initialize_next_runs(pool: &PgPool) -> AppResult<()> {
         let Some(next_run_at) = next_run_at else {
             continue;
         };
-        sqlx::query("UPDATE scheduled_tasks SET next_run_at = $2 WHERE id = $1 AND state = 'Idle'")
-            .bind(task.id)
-            .bind(next_run_at)
-            .execute(pool)
-            .await?;
+        ScheduledTasks::update_many()
+            .col_expr(
+                Column::NextRunAt,
+                Expr::val(Some(next_run_at.fixed_offset())),
+            )
+            .filter(Column::Id.eq(task.id))
+            .filter(Column::State.eq("Idle"))
+            .exec(&db)
+            .await
+            .map_err(orm_err)?;
     }
     Ok(())
 }
 
 /// A process restart cannot resume an in-memory scanner or marker detector.
-/// Preserve that fact in task history instead of leaving a stale Running state.
 pub async fn recover_interrupted_tasks(pool: &PgPool) -> AppResult<()> {
+    let db = orm_db(pool);
     for task in list(pool, None, None).await? {
         if task.state != "Running" && task.state != "Cancelling" {
             continue;
@@ -607,18 +660,21 @@ pub async fn recover_interrupted_tasks(pool: &PgPool) -> AppResult<()> {
             "Id": task.id,
             "ErrorMessage": "SERVER_SHUTDOWN: The server restarted before this task completed.",
         });
-        let next_run_at = next_run_after(&task.triggers, end_time);
-        sqlx::query(
-            r#"UPDATE scheduled_tasks
-               SET state = 'Idle', current_progress = NULL, started_at = NULL,
-                   last_execution_result = $2, next_run_at = $3
-               WHERE id = $1 AND state IN ('Running', 'Cancelling')"#,
-        )
-        .bind(task.id)
-        .bind(result)
-        .bind(next_run_at)
-        .execute(pool)
-        .await?;
+        let next_run_at = next_run_after(&task.triggers, end_time).map(|dt| dt.fixed_offset());
+        ScheduledTasks::update_many()
+            .col_expr(Column::State, Expr::val("Idle"))
+            .col_expr(Column::CurrentProgress, Expr::val(Option::<f32>::None))
+            .col_expr(
+                Column::StartedAt,
+                Expr::val(Option::<sea_orm::prelude::DateTimeWithTimeZone>::None),
+            )
+            .col_expr(Column::LastExecutionResult, Expr::val(Some(result)))
+            .col_expr(Column::NextRunAt, Expr::val(next_run_at))
+            .filter(Column::Id.eq(task.id))
+            .filter(Column::State.is_in(["Running", "Cancelling"]))
+            .exec(&db)
+            .await
+            .map_err(orm_err)?;
     }
     Ok(())
 }
@@ -631,8 +687,6 @@ pub async fn dispatch_due_tasks(
     let Some(first) = reserve_task_slot(state, shutdown).await? else {
         return Ok(());
     };
-    // Never wait for additional capacity while holding a slot. The next
-    // scheduler pass picks up any remaining due rows.
     let mut permits = vec![first];
     while permits.len() < BUILTIN_TASKS.len()
         && let Ok(permit) = state.fs_event_tx.try_reserve()
@@ -652,54 +706,83 @@ async fn take_due_tasks(
     shutdown: &mut watch::Receiver<bool>,
     limit: i64,
 ) -> AppResult<Vec<String>> {
-    // Dropping an autocommit UPDATE could leave Running rows without their
-    // returned keys. Allow shutdown to roll back only before COMMIT begins.
     let (tx, started) = tokio::select! {
         biased;
         _ = shutdown.wait_for(|&stopping| stopping) => return Ok(Vec::new()),
         result = claim_due_tasks(pool, limit) => result?,
     };
-    tx.commit().await?;
+    tx.commit().await.map_err(orm_err)?;
     Ok(started)
 }
 
 async fn claim_due_tasks(
     pool: &PgPool,
     limit: i64,
-) -> AppResult<(Transaction<'static, Postgres>, Vec<String>)> {
-    let mut tx = pool.begin().await?;
-    let started = sqlx::query_scalar(
-        r#"WITH claimed AS (
-               SELECT id
-               FROM scheduled_tasks
-               WHERE state = 'Idle' AND next_run_at <= NOW()
-               ORDER BY next_run_at, id
-               LIMIT $1
-               FOR UPDATE SKIP LOCKED
-           )
-           UPDATE scheduled_tasks target
-           SET state = 'Running', current_progress = 0, started_at = NOW(), next_run_at = NULL
-           FROM claimed
-           WHERE target.id = claimed.id
-           RETURNING target.key"#,
-    )
-    .bind(limit)
-    .fetch_all(&mut *tx)
-    .await?;
-    Ok((tx, started))
+) -> AppResult<(DatabaseTransaction, Vec<String>)> {
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let claimed_ids = ScheduledTasks::find()
+        .select_only()
+        .column(Column::Id)
+        .filter(Column::State.eq("Idle"))
+        .filter(Expr::cust("next_run_at <= NOW()"))
+        .order_by_asc(Column::NextRunAt)
+        .order_by_asc(Column::Id)
+        .limit(Some(limit.max(0) as u64))
+        .lock_with_behavior(LockType::Update, LockBehavior::SkipLocked)
+        .into_tuple::<String>()
+        .all(&tx)
+        .await
+        .map_err(orm_err)?;
+
+    if claimed_ids.is_empty() {
+        return Ok((tx, Vec::new()));
+    }
+
+    let mut updated = ScheduledTasks::update_many()
+        .col_expr(Column::State, Expr::val("Running"))
+        .col_expr(Column::CurrentProgress, Expr::val(Some(0.0_f32)))
+        .col_expr(Column::StartedAt, Expr::current_timestamp())
+        .col_expr(
+            Column::NextRunAt,
+            Expr::val(Option::<sea_orm::prelude::DateTimeWithTimeZone>::None),
+        )
+        .filter(col_eq_any(Column::Id, claimed_ids.clone()))
+        .exec_with_returning(&tx)
+        .await
+        .map_err(orm_err)?;
+
+    // Preserve due claim order matching `claimed_ids`.
+    updated.sort_by_key(|m| {
+        claimed_ids
+            .iter()
+            .position(|cid| cid == &m.id)
+            .unwrap_or(usize::MAX)
+    });
+    let keys = updated.into_iter().map(|m| m.key).collect();
+    Ok((tx, keys))
+}
+
+#[derive(Debug, FromQueryResult)]
+struct DueDelayRow {
+    delay_secs: Option<f64>,
 }
 
 /// Returns seconds until the earliest idle scheduled task becomes due according
 /// to PostgreSQL's own clock, avoiding host/database clock-skew spin loops.
 pub async fn next_due_delay_secs(pool: &PgPool) -> AppResult<Option<f64>> {
-    let delay_secs = sqlx::query_scalar::<_, Option<f64>>(
-        r#"SELECT EXTRACT(EPOCH FROM (MIN(next_run_at) - NOW()))::double precision
-           FROM scheduled_tasks
-           WHERE state = 'Idle' AND next_run_at IS NOT NULL"#,
-    )
-    .fetch_one(pool)
-    .await?;
-    Ok(delay_secs)
+    let row = ScheduledTasks::find()
+        .select_only()
+        .column_as(
+            Expr::cust("EXTRACT(EPOCH FROM (MIN(next_run_at) - NOW()))::double precision"),
+            "delay_secs",
+        )
+        .filter(Column::State.eq("Idle"))
+        .filter(Column::NextRunAt.is_not_null())
+        .into_model::<DueDelayRow>()
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(row.and_then(|r| r.delay_secs))
 }
 
 pub async fn is_cancelling(pool: &PgPool, key: &str) -> AppResult<bool> {
@@ -709,13 +792,16 @@ pub async fn is_cancelling(pool: &PgPool, key: &str) -> AppResult<bool> {
 }
 
 pub async fn set_progress_by_key(pool: &PgPool, key: &str, progress: f32) -> AppResult<()> {
-    sqlx::query(
-        "UPDATE scheduled_tasks SET current_progress = $2 WHERE key = $1 AND state IN ('Running', 'Cancelling')",
-    )
-    .bind(key)
-    .bind(progress.clamp(0.0, 100.0))
-    .execute(pool)
-    .await?;
+    ScheduledTasks::update_many()
+        .col_expr(
+            Column::CurrentProgress,
+            Expr::val(Some(progress.clamp(0.0, 100.0))),
+        )
+        .filter(Column::Key.eq(key))
+        .filter(Column::State.is_in(["Running", "Cancelling"]))
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
     Ok(())
 }
 
@@ -757,22 +843,20 @@ async fn finish_task(
     error: Option<&str>,
     force_cancel: bool,
 ) -> AppResult<Option<TaskCompletion>> {
-    let mut tx = pool.begin().await?;
-    let Some(task) = sqlx::query_as::<_, ScheduledTaskRow>(trusted_sql!(
-        r#"SELECT {TASK_SELECT_COLS}
-           FROM scheduled_tasks
-           WHERE key = $1
-           FOR UPDATE"#
-    ))
-    .bind(key)
-    .fetch_optional(&mut *tx)
-    .await?
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let Some(model) = ScheduledTasks::find()
+        .filter(Column::Key.eq(key))
+        .lock_exclusive()
+        .one(&tx)
+        .await
+        .map_err(orm_err)?
     else {
-        tx.rollback().await?;
+        tx.rollback().await.map_err(orm_err)?;
         return Ok(None);
     };
+    let task = model_to_row(model);
     if task.state != "Running" && task.state != "Cancelling" {
-        tx.rollback().await?;
+        tx.rollback().await.map_err(orm_err)?;
         return Ok(None);
     }
 
@@ -785,7 +869,6 @@ async fn finish_task(
     } else {
         ("Completed", TaskCompletionStatus::Completed)
     };
-    // A regular completion racing a user cancel discards the worker error.
     let effective_error = error
         .filter(|_| force_cancel || !cancelled)
         .map(str::to_string);
@@ -800,19 +883,21 @@ async fn finish_task(
     if let Some(error_message) = effective_error.as_deref() {
         result["ErrorMessage"] = json!(error_message);
     }
-    let next_run_at = next_run_after(&task.triggers, end_time);
-    sqlx::query(
-        r#"UPDATE scheduled_tasks
-           SET state = 'Idle', current_progress = NULL, started_at = NULL,
-               last_execution_result = $2, next_run_at = $3
-           WHERE id = $1"#,
-    )
-    .bind(&task.id)
-    .bind(result)
-    .bind(next_run_at)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
+    let next_run_at = next_run_after(&task.triggers, end_time).map(|dt| dt.fixed_offset());
+    ScheduledTasks::update_many()
+        .col_expr(Column::State, Expr::val("Idle"))
+        .col_expr(Column::CurrentProgress, Expr::val(Option::<f32>::None))
+        .col_expr(
+            Column::StartedAt,
+            Expr::val(Option::<sea_orm::prelude::DateTimeWithTimeZone>::None),
+        )
+        .col_expr(Column::LastExecutionResult, Expr::val(Some(result)))
+        .col_expr(Column::NextRunAt, Expr::val(next_run_at))
+        .filter(Column::Id.eq(&task.id))
+        .exec(&tx)
+        .await
+        .map_err(orm_err)?;
+    tx.commit().await.map_err(orm_err)?;
     Ok(Some(TaskCompletion {
         id: task.id,
         key: task.key,

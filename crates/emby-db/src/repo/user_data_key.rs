@@ -318,6 +318,20 @@ pub async fn lock_udk_scopes_advisory(
     Ok(())
 }
 
+/// SeaORM `ConnectionTrait` counterpart of [`lock_udk_scopes_advisory`].
+pub(crate) async fn lock_udk_scopes_advisory_orm<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    scopes: &[String],
+) -> AppResult<()> {
+    let mut sorted = scopes.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    for scope in &sorted {
+        crate::repo::lock_text_advisory_orm(conn, scope).await?;
+    }
+    Ok(())
+}
+
 /// Live locked snapshot of a `media_versions` row and its canonical `media_entities` row
 /// acquired under Tier 2a (`media_versions FOR SHARE`) -> Tier 2c (`media_entities FOR SHARE`).
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -433,6 +447,151 @@ pub async fn resolve_single_version_data_key_locked(
     version_id: i64,
 ) -> AppResult<Option<String>> {
     let mut map = resolve_version_data_keys_locked(tx, &[version_id]).await?;
+    Ok(map.remove(&version_id))
+}
+
+#[derive(Debug, sea_orm::DerivePartialModel)]
+#[sea_orm(entity = "crate::entities::media_entities::Entity")]
+struct LockedEntityPartial {
+    id: i64,
+    user_data_key: String,
+    r#type: String,
+    provider_ids: JsonValue,
+    series_id: Option<i64>,
+    parent_index_number: Option<i32>,
+    index_number: Option<i32>,
+}
+
+async fn lock_version_entity_ids_orm<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    version_ids: &[i64],
+) -> AppResult<(Vec<(i64, i64)>, Vec<i64>)> {
+    use crate::{
+        entities::media_versions::{Column as VerCol, Entity as MediaVersions},
+        orm::{col_eq_any, orm_err},
+    };
+    use sea_orm::{EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+
+    if version_ids.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut unique_versions = version_ids.to_vec();
+    unique_versions.sort_unstable();
+    unique_versions.dedup();
+
+    // Tier 2a: lock versions in ascending ID order (`FOR SHARE`) and read live `entity_id`.
+    let version_entities: Vec<(i64, i64)> = MediaVersions::find()
+        .select_only()
+        .column(VerCol::Id)
+        .column(VerCol::EntityId)
+        .filter(col_eq_any(VerCol::Id, unique_versions))
+        .order_by_asc(VerCol::Id)
+        .lock_shared()
+        .into_tuple::<(i64, i64)>()
+        .all(conn)
+        .await
+        .map_err(orm_err)?;
+
+    let mut entity_ids: Vec<i64> = version_entities.iter().map(|(_, e)| *e).collect();
+    entity_ids.sort_unstable();
+    entity_ids.dedup();
+    Ok((version_entities, entity_ids))
+}
+
+async fn resolve_locked_version_entities_orm<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    version_ids: &[i64],
+) -> AppResult<HashMap<i64, LockedVersionEntity>> {
+    use crate::{
+        entities::media_entities::{Column as EntCol, Entity as MediaEntities},
+        orm::{col_eq_any, orm_err},
+    };
+    use sea_orm::{EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+
+    let (version_entities, entity_ids) = lock_version_entity_ids_orm(conn, version_ids).await?;
+    if entity_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    // Tier 2c: lock live entities in ascending ID order (`FOR SHARE`).
+    let entity_rows: HashMap<i64, LockedVersionEntity> = MediaEntities::find()
+        .filter(col_eq_any(EntCol::Id, entity_ids))
+        .order_by_asc(EntCol::Id)
+        .lock_shared()
+        .into_partial_model::<LockedEntityPartial>()
+        .all(conn)
+        .await
+        .map_err(orm_err)?
+        .into_iter()
+        .map(|p| {
+            (
+                p.id,
+                LockedVersionEntity {
+                    id: p.id,
+                    user_data_key: p.user_data_key,
+                    media_type: p.r#type,
+                    provider_ids: p.provider_ids,
+                    series_id: p.series_id,
+                    parent_index_number: p.parent_index_number,
+                    index_number: p.index_number,
+                },
+            )
+        })
+        .collect();
+
+    Ok(version_entities
+        .into_iter()
+        .filter_map(|(version_id, entity_id)| {
+            entity_rows
+                .get(&entity_id)
+                .map(|info| (version_id, info.clone()))
+        })
+        .collect())
+}
+
+/// SeaORM `ConnectionTrait` counterpart of [`resolve_version_data_keys_locked`],
+/// strictly obeying `Tier 2a (media_versions ORDER BY id FOR SHARE)` ->
+/// `Tier 2c (media_entities ORDER BY id FOR SHARE)`.
+pub(crate) async fn resolve_version_data_keys_locked_orm<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    version_ids: &[i64],
+) -> AppResult<HashMap<i64, String>> {
+    use crate::{
+        entities::media_entities::{Column as EntCol, Entity as MediaEntities},
+        orm::{col_eq_any, orm_err},
+    };
+    use sea_orm::{EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+
+    let (versions, entity_ids) = lock_version_entity_ids_orm(conn, version_ids).await?;
+    if entity_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let keys: HashMap<i64, String> = MediaEntities::find()
+        .select_only()
+        .column(EntCol::Id)
+        .column(EntCol::UserDataKey)
+        .filter(col_eq_any(EntCol::Id, entity_ids))
+        .order_by_asc(EntCol::Id)
+        .lock_shared()
+        .into_tuple::<(i64, String)>()
+        .all(conn)
+        .await
+        .map_err(orm_err)?
+        .into_iter()
+        .collect();
+
+    Ok(versions
+        .into_iter()
+        .filter_map(|(version, entity)| keys.get(&entity).map(|key| (version, key.clone())))
+        .collect())
+}
+
+/// SeaORM `ConnectionTrait` counterpart of [`resolve_single_version_data_key_locked`].
+#[allow(dead_code)]
+pub(crate) async fn resolve_single_version_data_key_locked_orm<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    version_id: i64,
+) -> AppResult<Option<String>> {
+    let mut map = resolve_version_data_keys_locked_orm(conn, &[version_id]).await?;
     Ok(map.remove(&version_id))
 }
 
@@ -1019,6 +1178,203 @@ pub async fn resolve_media_refs_locked(
         .flatten()
         .collect();
     let locked = resolve_locked_version_entities(tx, &version_ids).await?;
+    Ok(planned
+        .into_iter()
+        .map(|reference| reference.and_then(|r| r.resolve_locked(&locked)))
+        .collect())
+}
+
+#[derive(serde::Serialize)]
+struct DeferredQueryInput<'a> {
+    slot: i64,
+    media_type: &'a str,
+    provider: &'a str,
+    external_id: &'a str,
+    via_series: bool,
+    parent_idx: Option<i32>,
+    idx: Option<i32>,
+}
+
+#[derive(Debug, sea_orm::FromQueryResult)]
+struct LandedCandidateOrm {
+    slot: i64,
+    version_id: i64,
+    user_data_key: String,
+    provider_ids: JsonValue,
+    series_id: Option<i64>,
+    series_key: Option<String>,
+    series_provider_ids: Option<JsonValue>,
+    parent_index_number: Option<i32>,
+    index_number: Option<i32>,
+}
+
+async fn lock_deferred_scopes_orm<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    refs: &[ResolvedMediaRef],
+) -> AppResult<()> {
+    let mut scopes = Vec::new();
+    for r in refs {
+        let ResolvedMediaRef::DeferredProviderKey {
+            canonical_key,
+            media_type,
+            lookup_providers,
+            item_providers,
+            ..
+        } = r
+        else {
+            continue;
+        };
+        if let Some(scope) = cross_library_key_lock_scope(canonical_key) {
+            scopes.push(scope);
+        }
+        let scope_kind = if media_type == "Movie" {
+            "movie"
+        } else {
+            "show"
+        };
+        let providers = if lookup_providers.is_empty() {
+            item_providers
+        } else {
+            lookup_providers
+        };
+        for (provider, external_id) in providers {
+            if !provider.is_empty() && !external_id.is_empty() {
+                scopes.push(format!("udk:{scope_kind}:{provider}:{external_id}"));
+            }
+        }
+    }
+    if !scopes.is_empty() {
+        lock_udk_scopes_advisory_orm(conn, &scopes).await?;
+    }
+    Ok(())
+}
+
+async fn deferred_candidates_orm<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    refs: &[ResolvedMediaRef],
+) -> AppResult<HashMap<i64, Vec<MigrationTarget>>> {
+    use sea_orm::{DbBackend, FromQueryResult, Statement};
+
+    let mut inputs = Vec::new();
+    for (slot, reference) in refs.iter().enumerate() {
+        let ResolvedMediaRef::DeferredProviderKey {
+            media_type,
+            lookup_providers,
+            item_providers,
+            parent_index_number,
+            index_number,
+            ..
+        } = reference
+        else {
+            continue;
+        };
+        let child = matches!(media_type.as_str(), "Season" | "Episode");
+        let pairs = if child && lookup_providers.is_empty() {
+            item_providers
+        } else {
+            lookup_providers
+        };
+        let via_series = child && !lookup_providers.is_empty();
+        for (provider, id) in pairs {
+            inputs.push(DeferredQueryInput {
+                slot: slot as i64,
+                media_type: media_type.as_str(),
+                provider: provider.as_str(),
+                external_id: id.as_str(),
+                via_series,
+                parent_idx: *parent_index_number,
+                idx: *index_number,
+            });
+        }
+    }
+    if inputs.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let payload = serde_json::to_value(&inputs).map_err(|e| {
+        emby_core::error::AppError::InternalError(format!("serialize deferred query inputs: {e}"))
+    })?;
+    let sql = format!(
+        r#"WITH queries AS (
+               SELECT * FROM jsonb_to_recordset($1::jsonb)
+                 AS q(slot bigint, media_type text, provider text, external_id text,
+                      via_series boolean, parent_idx integer, idx integer)
+           ), hits AS (
+               SELECT q.slot, p.entity_id
+                 FROM queries q
+                 JOIN media_entity_provider_ids p
+                   ON p.media_type = q.media_type
+                  AND LOWER(p.provider) = q.provider
+                  AND LOWER(p.external_id) = q.external_id
+                WHERE NOT q.via_series
+               UNION ALL
+               SELECT q.slot, child.id
+                 FROM queries q
+                 JOIN media_entity_provider_ids p
+                   ON p.media_type = 'Series'
+                  AND LOWER(p.provider) = q.provider
+                  AND LOWER(p.external_id) = q.external_id
+                 JOIN media_versions parent ON parent.entity_id = p.entity_id
+                 JOIN media_entities child
+                   ON child.series_id = parent.id AND child.type = q.media_type
+                  AND child.index_number IS NOT DISTINCT FROM q.idx
+                  AND (q.media_type = 'Season'
+                       OR child.parent_index_number IS NOT DISTINCT FROM q.parent_idx)
+                WHERE q.via_series
+           )
+           SELECT hits.slot, e.primary_version_id AS version_id, {TARGET_COLUMNS}
+             FROM hits
+             JOIN media_entities e ON e.id = hits.entity_id
+             LEFT JOIN media_versions sv ON sv.id = e.series_id
+             LEFT JOIN media_entities se ON se.id = sv.entity_id
+            WHERE e.primary_version_id IS NOT NULL
+            ORDER BY hits.slot, e.date_created, e.id"#
+    );
+    // arch-guard: allow-raw-sql(PG18 jsonb_to_recordset provider and series-hierarchy deferred candidate lookup)
+    let landed = LandedCandidateOrm::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        sql,
+        [payload.into()],
+    ))
+    .all(conn)
+    .await
+    .map_err(crate::orm::orm_err)?;
+
+    let mut by_slot: HashMap<i64, Vec<MigrationTarget>> = HashMap::new();
+    for row in landed {
+        by_slot.entry(row.slot).or_default().push(MigrationTarget {
+            version_id: row.version_id,
+            user_data_key: row.user_data_key,
+            provider_ids: row.provider_ids,
+            series_id: row.series_id,
+            series_key: row.series_key,
+            series_provider_ids: row.series_provider_ids,
+            parent_index_number: row.parent_index_number,
+            index_number: row.index_number,
+        });
+    }
+    Ok(by_slot)
+}
+
+/// SeaORM `ConnectionTrait` counterpart of [`resolve_media_refs_locked`].
+#[allow(dead_code)]
+pub(crate) async fn resolve_media_refs_locked_orm<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    refs: &[ResolvedMediaRef],
+) -> AppResult<Vec<Option<ResolvedLockedKey>>> {
+    lock_deferred_scopes_orm(conn, refs).await?;
+    let landed = deferred_candidates_orm(conn, refs).await?;
+    let planned: Vec<_> = refs
+        .iter()
+        .enumerate()
+        .map(|(slot, r)| r.promote_deferred(landed.get(&(slot as i64)).map(Vec::as_slice)))
+        .collect();
+    let version_ids: Vec<_> = planned
+        .iter()
+        .flatten()
+        .flat_map(|r| r.lock_ids())
+        .flatten()
+        .collect();
+    let locked = resolve_locked_version_entities_orm(conn, &version_ids).await?;
     Ok(planned
         .into_iter()
         .map(|reference| reference.and_then(|r| r.resolve_locked(&locked)))

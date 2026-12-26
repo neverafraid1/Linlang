@@ -254,6 +254,61 @@ pub(crate) async fn lock_text_advisory_tx(
     Ok(())
 }
 
+pub(crate) async fn lock_text_advisory_orm<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    key: &str,
+) -> emby_core::error::AppResult<()> {
+    // arch-guard: allow-raw-sql(PostgreSQL transaction-scoped pg_advisory_xact_lock with hashtextextended)
+    conn.execute_raw(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DbBackend::Postgres,
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        [key.into()],
+    ))
+    .await
+    .map_err(crate::orm::orm_err)?;
+    Ok(())
+}
+
+/// Builds a composable SeaORM `Condition` enforcing `MaxParentalRating` and
+/// `BlockedTags` (inclusive or exclusive, preserving the partial GIN predicate
+/// on `media_entities.tags`) for the given SQL table/alias name.
+pub(crate) fn seaorm_visibility_condition(
+    alias: &str,
+    policy: VisibilityPolicy<'_>,
+) -> sea_orm::Condition {
+    use sea_orm::{Condition, ExprTrait, sea_query::Expr};
+
+    let mut cond = Condition::all();
+    if let Some(limit) = policy.parental_rating_limit {
+        if limit < 0 {
+            cond = cond.add(Expr::val(false));
+        } else {
+            cond = cond.add(ExprTrait::lte(
+                Expr::cust(items::inherited_parental_rating_value_sql(alias)),
+                Expr::val(limit),
+            ));
+        }
+    }
+    if let Some(tags) = normalize_policy_tags(policy.blocked_tags) {
+        if policy.tag_blocking_mode_inclusive {
+            cond = cond
+                .add(Expr::cust(format!(
+                    "jsonb_typeof({alias}.tags) = 'array' AND {alias}.tags <> '[]'::jsonb"
+                )))
+                .add(Expr::cust_with_values(
+                    format!("linlang_normalized_text_array({alias}.tags) ?| $1"),
+                    [sea_orm::Value::from(tags)],
+                ));
+        } else {
+            cond = cond.add(Expr::cust_with_values(
+                format!("NOT (linlang_normalized_text_array({alias}.tags) ?| $1)"),
+                [sea_orm::Value::from(tags)],
+            ));
+        }
+    }
+    cond
+}
+
 /// Matches items directly under `$parent` (including library-root Movies and
 /// Series whose `parent_id` is `NULL` and `library_id = $parent`), or
 /// recursively anywhere under that library, series, or season when `$recursive`

@@ -864,3 +864,235 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
 
     let _ = libraries::delete(&pool, lib_id).await;
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn scrobble_concurrent_overlapping_batches_do_not_deadlock() {
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    use emby_db::repo::{
+        items, libraries,
+        scrobble::{
+            self, BindingWriteError, RemoteResumeUpdate, RemoteUnwatchedUpdate,
+            RemoteWatchedUpdate, ScrobbleAccountOptionsUpdate,
+        },
+        users,
+    };
+
+    let _app = crate::common::TestApp::spawn().await;
+    let pool = crate::common::test_pool_with_size(8).await;
+    let suffix = Uuid::new_v4().simple().to_string();
+
+    let uid = users::insert(
+        &pool,
+        &format!("scrob_u_{suffix}"),
+        "hash",
+        &json!({"IsAdministrator": false}),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let lib_id = libraries::insert(
+        &pool,
+        &format!("ScrobLib_{suffix}"),
+        "movies",
+        &json!([format!("/tmp/scroblib_{suffix}")]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+
+    let mut movies: Vec<(i64, String)> = Vec::with_capacity(6);
+    for idx in 0..6 {
+        let mut ins =
+            crate::common::empty_media_insert(format!("ScrobFilm_{idx}_{suffix}"), "Movie", lib_id);
+        ins.path = Some(format!("/tmp/scroblib_{suffix}/Film_{idx}.mkv"));
+        ins.production_year = Some(2020 + idx);
+        ins.run_time_ticks = Some(72_000_000_000);
+        ins.provider_ids = json!({"Tmdb": format!("88{idx}_{suffix}")});
+        let vid = items::insert(&pool, &ins).await.unwrap();
+        movies.push((vid, String::new()));
+    }
+
+    let targets =
+        scrobble::resolve_media_targets(&pool, &movies.iter().map(|(v, _)| *v).collect::<Vec<_>>())
+            .await
+            .unwrap();
+    assert_eq!(targets.len(), 6);
+    for (vid, key_slot) in &mut movies {
+        *key_slot = targets
+            .iter()
+            .find(|t| t.version_id == *vid)
+            .unwrap()
+            .data_key
+            .clone();
+    }
+
+    // Initial connect + conflict re-upsert bumps binding_version and rejects stale writes.
+    let exp = Utc::now() + Duration::hours(2);
+    let acc1 = scrobble::upsert_tokens(&pool, uid, "trakt", Some("alice"), "acc_1", "ref_1", exp)
+        .await
+        .unwrap();
+    let acc2 = scrobble::upsert_tokens(
+        &pool,
+        uid,
+        "trakt",
+        Some("alice_rebound"),
+        "acc_2",
+        "ref_2",
+        exp,
+    )
+    .await
+    .unwrap();
+    assert!(acc2.binding_version > acc1.binding_version);
+    assert!(matches!(
+        scrobble::update_tokens_if_refresh_matches(
+            &pool,
+            uid,
+            "trakt",
+            acc1.binding_version,
+            "ref_2",
+            "acc_stale",
+            "ref_stale",
+            exp,
+        )
+        .await,
+        Err(BindingWriteError::StaleBinding)
+    ));
+
+    let rotated = scrobble::update_tokens_if_refresh_matches(
+        &pool,
+        uid,
+        "trakt",
+        acc2.binding_version,
+        "ref_2",
+        "acc_3",
+        "ref_3",
+        exp,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rotated.access_token, "acc_3");
+
+    let opted = scrobble::update_options(
+        &pool,
+        uid,
+        "trakt",
+        rotated.binding_version,
+        &ScrobbleAccountOptionsUpdate {
+            enabled: true,
+            scrobble_enabled: true,
+            sync_manual_playstate: true,
+            sync_favorites: true,
+            sync_collection: true,
+            import_watched_enabled: true,
+            import_playback_progress: true,
+            skip_unwatched_import: false,
+            excluded_library_ids: vec![],
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    let bv = opted.binding_version;
+
+    // 8 stress rounds of overlapping watched (ascending) vs resume (descending) batches.
+    let base_time = Utc::now() - Duration::hours(1);
+    for round in 0..8_i64 {
+        let barrier = Arc::new(Barrier::new(2));
+        let ts_resume = base_time + Duration::minutes(round * 2);
+        let ts_watch = base_time + Duration::minutes(round * 2 + 1);
+
+        let asc_watched: Vec<RemoteWatchedUpdate> = movies
+            .iter()
+            .map(|(vid, udk)| RemoteWatchedUpdate {
+                version_id: *vid,
+                expected_user_data_key: udk.clone(),
+                watched_at: Some(ts_watch),
+                plays: (round as i32) + 1,
+            })
+            .collect();
+        let desc_resume: Vec<RemoteResumeUpdate> = movies
+            .iter()
+            .rev()
+            .map(|(vid, udk)| RemoteResumeUpdate {
+                version_id: *vid,
+                expected_user_data_key: udk.clone(),
+                position_ticks: 12_000_000_000 + round * 1_000_000,
+                paused_at: ts_resume,
+            })
+            .collect();
+
+        let pool_a = pool.clone();
+        let bar_a = Arc::clone(&barrier);
+        let task_a = tokio::spawn(async move {
+            bar_a.wait().await;
+            scrobble::apply_remote_watched_batch(&pool_a, uid, "trakt", bv, &asc_watched).await
+        });
+
+        let pool_b = pool.clone();
+        let bar_b = Arc::clone(&barrier);
+        let task_b = tokio::spawn(async move {
+            bar_b.wait().await;
+            scrobble::apply_remote_resume_batch(&pool_b, uid, "trakt", bv, &desc_resume).await
+        });
+
+        let (res_a, res_b) = tokio::join!(task_a, task_b);
+        res_a.unwrap().expect("watched batch must not deadlock");
+        res_b.unwrap().expect("resume batch must not deadlock");
+    }
+
+    let synced_movies = scrobble::list_syncable_movies(&pool, uid, &[lib_id], None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(synced_movies.len(), 6);
+    assert!(synced_movies.iter().all(|m| m.played && m.play_count == 8));
+
+    // Verify unwatched reversal on first movie when observed timestamps match.
+    let first_synced = &synced_movies[0];
+    let unwatched_applied = scrobble::apply_remote_unwatched_batch(
+        &pool,
+        uid,
+        "trakt",
+        bv,
+        &[RemoteUnwatchedUpdate {
+            version_id: first_synced.version_id,
+            expected_user_data_key: first_synced.data_key.clone(),
+            observed_updated_at: first_synced.playback_position_updated_at,
+            observed_last_played_at: first_synced.last_played_date,
+        }],
+    )
+    .await
+    .unwrap();
+    assert_eq!(unwatched_applied, 1);
+
+    scrobble::update_sync_state(
+        &pool,
+        uid,
+        "trakt",
+        bv,
+        &json!({"movies": "ok"}),
+        &json!({"etag": "v1"}),
+        Utc::now(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        scrobble::list_active_user_ids(&pool)
+            .await
+            .unwrap()
+            .contains(&uid)
+    );
+    scrobble::disable_with_error(&pool, uid, "trakt", bv, "ref_3", "invalid_grant")
+        .await
+        .unwrap();
+    let revoked = scrobble::delete_returning_token(&pool, uid, "trakt")
+        .await
+        .unwrap();
+    assert_eq!(revoked.as_deref(), Some("acc_3"));
+
+    let _ = libraries::delete(&pool, lib_id).await;
+    let _ = users::delete(&pool, uid).await;
+}

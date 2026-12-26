@@ -259,3 +259,149 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
     let _ = libraries::delete(&pool, lib_id).await;
     let _ = users::delete(&pool, uid).await;
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn devices_upsert_session_device_preserves_identity_and_merges_options() {
+    use emby_db::repo::{devices, sessions, users};
+
+    let _app = crate::common::TestApp::spawn().await;
+    let pool = crate::common::test_pool().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+
+    let uid = users::insert(
+        &pool,
+        &format!("dev_u_{suffix}"),
+        "hash",
+        &json!({"IsAdministrator": false}),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+
+    let dev_id = format!("appletv_{suffix}");
+    devices::upsert_session_device(
+        &pool,
+        &dev_id,
+        Some("Apple TV"),
+        Some("Infuse"),
+        Some("8.1"),
+        Some(uid),
+        Some("DevUser"),
+        &json!({"a": 1, "b": 2}),
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+
+    // update_identity = false, update_options = true -> keep Apple TV / Infuse / 8.1, shallow-merge options
+    devices::upsert_session_device(
+        &pool,
+        &dev_id,
+        Some("Ignored Name"),
+        Some("Ignored App"),
+        Some("9.9"),
+        None,
+        None,
+        &json!({"b": 99, "c": 3}),
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let row = devices::find_by_identifier(&pool, &dev_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.name.as_deref(), Some("Apple TV"));
+    assert_eq!(row.app_name.as_deref(), Some("Infuse"));
+    assert_eq!(row.app_version.as_deref(), Some("8.1"));
+    assert_eq!(row.last_user_id, Some(uid));
+    assert_eq!(row.options, json!({"a": 1, "b": 99, "c": 3}));
+
+    // Lookup by numeric internal_id string fallback
+    let by_internal = devices::find_by_identifier(&pool, &row.internal_id.to_string())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(by_internal.id, dev_id);
+
+    // update_identity = true, update_options = false -> update name, preserve merged options
+    devices::upsert_session_device(
+        &pool,
+        &dev_id,
+        Some("Apple TV Living Room"),
+        None,
+        None,
+        None,
+        None,
+        &json!({"a": 0}),
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let row2 = devices::find_by_identifier(&pool, &dev_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row2.name.as_deref(), Some("Apple TV Living Room"));
+    assert_eq!(row2.app_name.as_deref(), Some("Infuse"));
+    assert_eq!(row2.options, json!({"a": 1, "b": 99, "c": 3}));
+
+    // Session + access token roundtrip, touch_batch, and delete_with_sessions
+    let sess_id = format!("sess_{suffix}");
+    let tok = format!("tok_{suffix}");
+    sessions::upsert_with_access_token(
+        &pool,
+        &sess_id,
+        Some(uid),
+        &dev_id,
+        Some("Apple TV"),
+        Some("Infuse"),
+        Some("8.1"),
+        Some("8.1"),
+        Some("127.0.0.1"),
+        &json!({"PlayableMediaTypes": ["Video"]}),
+        &tok,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sessions::get_by_token(&pool, &tok)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        sess_id
+    );
+    sessions::touch_batch(&pool, std::slice::from_ref(&sess_id))
+        .await
+        .unwrap();
+    assert!(
+        users::get_by_id(&pool, uid)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_activity_at
+            .is_some()
+    );
+
+    devices::delete_with_sessions(&pool, &dev_id).await.unwrap();
+    assert!(
+        devices::find_by_identifier(&pool, &dev_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        sessions::get_by_id(&pool, &sess_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let _ = users::delete(&pool, uid).await;
+}

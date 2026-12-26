@@ -1,69 +1,100 @@
-//! Repository for devices table.
+//! Repository for `devices` table.
 
+use std::collections::HashMap;
+
+use chrono::Utc;
 use emby_core::error::AppResult;
+use sea_orm::{
+    ActiveValue::{NotSet, Set},
+    ColumnTrait, EntityTrait, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+    TransactionTrait,
+    sea_query::{Expr, NullOrdering, OnConflict},
+};
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
-use std::collections::HashMap;
 use uuid::Uuid;
 
-use crate::models::DeviceRow;
+use crate::{
+    entities::{
+        devices::{ActiveModel, Column, Entity as Devices, Model},
+        sessions,
+    },
+    models::DeviceRow,
+    orm::{col_eq_any, orm_db, orm_err},
+};
 
-const SELECT_COLS: &str = "internal_id, id, name, custom_name, app_name, app_version, last_user_id, last_user_name, date_last_activity, is_disabled, options";
+fn model_to_row(m: Model) -> DeviceRow {
+    DeviceRow {
+        internal_id: m.internal_id,
+        id: m.id,
+        name: m.name,
+        custom_name: m.custom_name,
+        app_name: m.app_name,
+        app_version: m.app_version,
+        last_user_id: m.last_user_id,
+        last_user_name: m.last_user_name,
+        date_last_activity: m.date_last_activity.map(|dt| dt.with_timezone(&Utc)),
+        is_disabled: m.is_disabled,
+        options: m.options,
+    }
+}
 
 /// Look up a device by its client-reported string ID, falling back to its
 /// numeric `internal_id` when the identifier parses as an integer.
 pub async fn find_by_identifier(pool: &PgPool, identifier: &str) -> AppResult<Option<DeviceRow>> {
-    let reported = sqlx::query_as::<_, DeviceRow>(trusted_sql!(
-        "SELECT {SELECT_COLS} FROM devices WHERE id = $1 LIMIT 1"
-    ))
-    .bind(identifier)
-    .fetch_optional(pool)
-    .await?;
-    if reported.is_some() {
-        return Ok(reported);
+    let db = orm_db(pool);
+    if let Some(reported) = Devices::find_by_id(identifier)
+        .one(&db)
+        .await
+        .map_err(orm_err)?
+    {
+        return Ok(Some(model_to_row(reported)));
     }
 
     let Ok(internal_id) = identifier.trim().parse::<i64>() else {
         return Ok(None);
     };
-    let row = sqlx::query_as::<_, DeviceRow>(trusted_sql!(
-        "SELECT {SELECT_COLS} FROM devices WHERE internal_id = $1 LIMIT 1"
-    ))
-    .bind(internal_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
+    let row = Devices::find()
+        .filter(Column::InternalId.eq(internal_id))
+        .one(&db)
+        .await
+        .map_err(orm_err)?;
+    Ok(row.map(model_to_row))
 }
 
 pub async fn count_all(pool: &PgPool) -> AppResult<i64> {
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
-        .fetch_one(pool)
-        .await?;
-    Ok(count)
+    let count = Devices::find()
+        .count(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(count as i64)
 }
 
 pub async fn list_page(pool: &PgPool, offset: i64, limit: i64) -> AppResult<Vec<DeviceRow>> {
-    let rows = sqlx::query_as::<_, DeviceRow>(trusted_sql!(
-        "SELECT {SELECT_COLS} FROM devices ORDER BY date_last_activity DESC NULLS LAST, internal_id DESC OFFSET $1 LIMIT $2"
-    ))
-    .bind(offset)
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
+    let rows = Devices::find()
+        .order_by_with_nulls(Column::DateLastActivity, Order::Desc, NullOrdering::Last)
+        .order_by_desc(Column::InternalId)
+        .offset(Some(offset.max(0) as u64))
+        .limit(Some(limit.max(0) as u64))
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(rows.into_iter().map(model_to_row).collect())
 }
 
 pub async fn delete_with_sessions(pool: &PgPool, reported_device_id: &str) -> AppResult<()> {
-    let mut transaction = pool.begin().await?;
-    sqlx::query("DELETE FROM sessions WHERE device_id = $1")
-        .bind(reported_device_id)
-        .execute(&mut *transaction)
-        .await?;
-    sqlx::query("DELETE FROM devices WHERE id = $1")
-        .bind(reported_device_id)
-        .execute(&mut *transaction)
-        .await?;
-    transaction.commit().await?;
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    sessions::Entity::delete_many()
+        .filter(sessions::Column::DeviceId.eq(reported_device_id))
+        .exec(&tx)
+        .await
+        .map_err(orm_err)?;
+    Devices::delete_many()
+        .filter(Column::Id.eq(reported_device_id))
+        .exec(&tx)
+        .await
+        .map_err(orm_err)?;
+    tx.commit().await.map_err(orm_err)?;
     Ok(())
 }
 
@@ -72,11 +103,12 @@ pub async fn update_custom_name(
     reported_device_id: &str,
     custom_name: Option<&str>,
 ) -> AppResult<()> {
-    sqlx::query("UPDATE devices SET custom_name = $2 WHERE id = $1")
-        .bind(reported_device_id)
-        .bind(custom_name)
-        .execute(pool)
-        .await?;
+    Devices::update_many()
+        .col_expr(Column::CustomName, Expr::val(custom_name))
+        .filter(Column::Id.eq(reported_device_id))
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
     Ok(())
 }
 
@@ -84,11 +116,13 @@ pub async fn internal_id_by_reported_id(
     pool: &PgPool,
     reported_device_id: &str,
 ) -> AppResult<Option<i64>> {
-    let id = sqlx::query_scalar::<_, i64>("SELECT internal_id FROM devices WHERE id = $1")
-        .bind(reported_device_id)
-        .fetch_optional(pool)
-        .await?;
-    Ok(id)
+    Devices::find_by_id(reported_device_id)
+        .select_only()
+        .column(Column::InternalId)
+        .into_tuple::<i64>()
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)
 }
 
 pub async fn internal_ids_by_reported_ids(
@@ -98,12 +132,14 @@ pub async fn internal_ids_by_reported_ids(
     if reported_device_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows = sqlx::query_as::<_, (String, i64)>(
-        "SELECT id, internal_id FROM devices WHERE id = ANY($1)",
-    )
-    .bind(reported_device_ids)
-    .fetch_all(pool)
-    .await?;
+    let rows = Devices::find()
+        .select_only()
+        .columns([Column::Id, Column::InternalId])
+        .filter(col_eq_any(Column::Id, reported_device_ids.to_vec()))
+        .into_tuple::<(String, i64)>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
     Ok(rows.into_iter().collect())
 }
 
@@ -134,10 +170,13 @@ pub async fn upsert_activity(
 }
 
 pub async fn is_disabled(pool: &PgPool, device_id: &str) -> AppResult<bool> {
-    let disabled = sqlx::query_scalar::<_, bool>("SELECT is_disabled FROM devices WHERE id = $1")
-        .bind(device_id)
-        .fetch_optional(pool)
-        .await?
+    let disabled = Devices::find_by_id(device_id)
+        .select_only()
+        .column(Column::IsDisabled)
+        .into_tuple::<bool>()
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)?
         .unwrap_or(false);
     Ok(disabled)
 }
@@ -155,40 +194,69 @@ pub async fn upsert_session_device(
     update_identity: bool,
     update_options: bool,
 ) -> AppResult<()> {
-    sqlx::query(
-        r#"INSERT INTO devices
-              (id, name, app_name, app_version, last_user_id, last_user_name,
-               date_last_activity, is_disabled, options)
-           VALUES ($1, $2, $3, $4, $5, $6, NOW(), FALSE, $7)
-           ON CONFLICT (id) DO UPDATE SET
-               name = CASE WHEN $8 THEN COALESCE(EXCLUDED.name, devices.name) ELSE devices.name END,
-               app_name = CASE WHEN $8 THEN COALESCE(EXCLUDED.app_name, devices.app_name) ELSE devices.app_name END,
-               app_version = CASE WHEN $8 THEN COALESCE(EXCLUDED.app_version, devices.app_version) ELSE devices.app_version END,
-               last_user_id = COALESCE(EXCLUDED.last_user_id, devices.last_user_id),
-               last_user_name = COALESCE(EXCLUDED.last_user_name, devices.last_user_name),
-               date_last_activity = NOW(),
-               options = CASE WHEN $9 THEN devices.options || EXCLUDED.options ELSE devices.options END"#,
-    )
-    .bind(device_id)
-    .bind(device_name)
-    .bind(app_name)
-    .bind(app_version)
-    .bind(last_user_id)
-    .bind(last_user_name)
-    .bind(options)
-    .bind(update_identity)
-    .bind(update_options)
-    .execute(pool)
-    .await?;
+    let model = ActiveModel {
+        internal_id: NotSet,
+        id: Set(device_id.to_owned()),
+        name: Set(device_name.map(str::to_owned)),
+        custom_name: NotSet,
+        app_name: Set(app_name.map(str::to_owned)),
+        app_version: Set(app_version.map(str::to_owned)),
+        last_user_id: Set(last_user_id),
+        last_user_name: Set(last_user_name.map(str::to_owned)),
+        date_last_activity: Set(Some(Utc::now().fixed_offset())),
+        is_disabled: Set(false),
+        options: Set(options.clone()),
+    };
+
+    let mut conflict = OnConflict::column(Column::Id);
+    if update_identity {
+        conflict
+            .value(
+                Column::Name,
+                Expr::cust("COALESCE(EXCLUDED.name, devices.name)"),
+            )
+            .value(
+                Column::AppName,
+                Expr::cust("COALESCE(EXCLUDED.app_name, devices.app_name)"),
+            )
+            .value(
+                Column::AppVersion,
+                Expr::cust("COALESCE(EXCLUDED.app_version, devices.app_version)"),
+            );
+    }
+    conflict
+        .value(
+            Column::LastUserId,
+            Expr::cust("COALESCE(EXCLUDED.last_user_id, devices.last_user_id)"),
+        )
+        .value(
+            Column::LastUserName,
+            Expr::cust("COALESCE(EXCLUDED.last_user_name, devices.last_user_name)"),
+        )
+        .value(Column::DateLastActivity, Expr::current_timestamp());
+    if update_options {
+        conflict.value(
+            Column::Options,
+            Expr::cust("devices.options || EXCLUDED.options"),
+        );
+    }
+
+    Devices::insert(model)
+        .on_conflict(conflict.to_owned())
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::SELECT_COLS;
+    use sea_orm::Iden;
+
+    use crate::entities::devices::Column;
 
     #[test]
-    fn device_query_selects_persisted_internal_id() {
-        assert!(SELECT_COLS.starts_with("internal_id,"));
+    fn device_entity_exposes_persisted_internal_id_column() {
+        assert_eq!(Column::InternalId.to_string(), "internal_id");
     }
 }

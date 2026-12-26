@@ -1096,3 +1096,222 @@ async fn scrobble_concurrent_overlapping_batches_do_not_deadlock() {
     let _ = libraries::delete(&pool, lib_id).await;
     let _ = users::delete(&pool, uid).await;
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn seaorm_sqlstate_visibility_policy_and_udk_locked_orm_contracts() {
+    use emby_core::error::AppError;
+    use emby_db::repo::{
+        activity, api_keys, items, libraries, scrobble,
+        user_data_key::{
+            ResolvedMediaRef, resolve_media_refs_locked_in_tx,
+            resolve_single_version_data_key_locked_in_tx,
+        },
+        users,
+    };
+
+    let _app = crate::common::TestApp::spawn().await;
+    let pool = crate::common::test_pool().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+
+    // 1. Live PG18 SQLSTATE 23505 (unique_violation) and 23503 (foreign_key_violation)
+    //    must unwrap through `orm_err` into `AppError::DatabaseError(sqlx::Error::Database(_))`.
+    let dup_key = format!("sqlstate_dup_{suffix}");
+    api_keys::insert(&pool, &dup_key, "App", "1.0", "d1", 1, "Dev", "127.0.0.1")
+        .await
+        .unwrap();
+    let dup_err = api_keys::insert(&pool, &dup_key, "App", "1.0", "d1", 1, "Dev", "127.0.0.1")
+        .await
+        .unwrap_err();
+    match &dup_err {
+        AppError::DatabaseError(sqlx::Error::Database(pg_err)) => {
+            assert_eq!(pg_err.code().as_deref(), Some("23505"));
+        }
+        other => panic!("expected SQLSTATE 23505 DatabaseError, got {other:?}"),
+    }
+    let _ = api_keys::delete_by_key(&pool, &dup_key).await;
+
+    let fk_err = activity::insert(
+        &pool,
+        "FK check",
+        "Test",
+        Some(Uuid::new_v4()),
+        None,
+        "Info",
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    match &fk_err {
+        AppError::DatabaseError(sqlx::Error::Database(pg_err)) => {
+            assert_eq!(pg_err.code().as_deref(), Some("23503"));
+        }
+        other => panic!("expected SQLSTATE 23503 DatabaseError, got {other:?}"),
+    }
+
+    // 2. `seaorm_visibility_condition`: parental_rating_limit (including Series->Episode inheritance)
+    //    and `policy_tags` (`inclusive` partial-GIN `?|` & `exclusive` `NOT (... ?|)`).
+    let uid = users::insert(
+        &pool,
+        &format!("vis_u_{suffix}"),
+        "hash",
+        &json!({"IsAdministrator": false}),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let lib_id = libraries::insert(
+        &pool,
+        &format!("VisLib_{suffix}"),
+        "mixed",
+        &json!([format!("/tmp/vislib_{suffix}")]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+
+    let tmdb_pg = format!("9101_{suffix}");
+    let mut pg_movie =
+        crate::common::empty_media_insert(format!("PgAnime_{suffix}"), "Movie", lib_id);
+    pg_movie.official_rating = Some("PG".into()); // rating value = 5
+    pg_movie.tags = json!(["Anime", "Family"]);
+    pg_movie.provider_ids = json!({"Tmdb": tmdb_pg});
+    pg_movie.path = Some(format!("/tmp/vislib_{suffix}/pg.mkv"));
+    let (pg_vid, _) = items::insert_migrated_item(&pool, &pg_movie).await.unwrap();
+
+    let tmdb_r = format!("9102_{suffix}");
+    let mut r_movie =
+        crate::common::empty_media_insert(format!("RThriller_{suffix}"), "Movie", lib_id);
+    r_movie.official_rating = Some("R".into()); // rating value = 9
+    r_movie.tags = json!(["Thriller"]);
+    r_movie.provider_ids = json!({"Tmdb": tmdb_r});
+    r_movie.path = Some(format!("/tmp/vislib_{suffix}/r.mkv"));
+    let (r_vid, _) = items::insert_migrated_item(&pool, &r_movie).await.unwrap();
+
+    let tmdb_series = format!("9103_{suffix}");
+    let mut series =
+        crate::common::empty_media_insert(format!("Tv14Show_{suffix}"), "Series", lib_id);
+    series.is_folder = true;
+    series.official_rating = Some("TV-14".into()); // rating value = 8
+    series.provider_ids = json!({"Tmdb": tmdb_series});
+    series.path = Some(format!("/tmp/vislib_{suffix}/Show"));
+    let (series_vid, _) = items::insert_migrated_item(&pool, &series).await.unwrap();
+
+    let mut ep = crate::common::empty_media_insert(format!("Ep1_{suffix}"), "Episode", lib_id);
+    ep.series_id = Some(series_vid);
+    ep.parent_id = Some(series_vid);
+    ep.parent_index_number = Some(1);
+    ep.index_number = Some(2);
+    ep.official_rating = None; // inherits TV-14 (8) from parent Series
+    ep.tags = json!(["Anime"]);
+    ep.path = Some(format!("/tmp/vislib_{suffix}/Show/S01E02.mkv"));
+    let (ep_vid, _) = items::insert_migrated_item(&pool, &ep).await.unwrap();
+
+    assert!(
+        scrobble::list_syncable_movies(&pool, uid, &[lib_id], Some(-1), None, false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let pg_only = scrobble::list_syncable_movies(&pool, uid, &[lib_id], Some(5), None, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        pg_only.iter().map(|m| m.version_id).collect::<Vec<_>>(),
+        vec![pg_vid]
+    );
+    assert!(
+        scrobble::list_syncable_episodes(&pool, uid, &[lib_id], Some(5), None, false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let ep_allowed = scrobble::list_syncable_episodes(&pool, uid, &[lib_id], Some(8), None, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        ep_allowed.iter().map(|e| e.version_id).collect::<Vec<_>>(),
+        vec![ep_vid]
+    );
+
+    let anime_tags = vec!["anime".to_string()];
+    let inclusive_movies =
+        scrobble::list_syncable_movies(&pool, uid, &[lib_id], None, Some(&anime_tags), true)
+            .await
+            .unwrap();
+    assert_eq!(
+        inclusive_movies
+            .iter()
+            .map(|m| m.version_id)
+            .collect::<Vec<_>>(),
+        vec![pg_vid]
+    );
+    let exclusive_movies =
+        scrobble::list_syncable_movies(&pool, uid, &[lib_id], None, Some(&anime_tags), false)
+            .await
+            .unwrap();
+    assert_eq!(
+        exclusive_movies
+            .iter()
+            .map(|m| m.version_id)
+            .collect::<Vec<_>>(),
+        vec![r_vid]
+    );
+
+    // 3. `resolve_single_version_data_key_locked_in_tx` & `resolve_media_refs_locked_in_tx`
+    let tx = emby_db::begin_tx(&pool).await.unwrap();
+    let pg_udk = resolve_single_version_data_key_locked_in_tx(&tx, pg_vid)
+        .await
+        .unwrap()
+        .unwrap();
+    let ep_udk = resolve_single_version_data_key_locked_in_tx(&tx, ep_vid)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let deferred_unlanded_key = format!("movie:tmdb:unlanded_{suffix}");
+    let refs = vec![
+        ResolvedMediaRef::local(r_vid),
+        ResolvedMediaRef::DeferredProviderKey {
+            canonical_key: format!("movie:tmdb:{}", tmdb_pg.to_lowercase()),
+            media_type: "Movie".into(),
+            lookup_providers: vec![("tmdb".into(), tmdb_pg.to_lowercase())],
+            item_providers: vec![("tmdb".into(), tmdb_pg.to_lowercase())],
+            parent_index_number: None,
+            index_number: None,
+        },
+        ResolvedMediaRef::DeferredProviderKey {
+            canonical_key: ep_udk.clone(),
+            media_type: "Episode".into(),
+            lookup_providers: vec![("tmdb".into(), tmdb_series.to_lowercase())],
+            item_providers: vec![],
+            parent_index_number: Some(1),
+            index_number: Some(2),
+        },
+        ResolvedMediaRef::DeferredProviderKey {
+            canonical_key: deferred_unlanded_key.clone(),
+            media_type: "Movie".into(),
+            lookup_providers: vec![("tmdb".into(), format!("unlanded_{suffix}"))],
+            item_providers: vec![("tmdb".into(), format!("unlanded_{suffix}"))],
+            parent_index_number: None,
+            index_number: None,
+        },
+    ];
+    let resolved = resolve_media_refs_locked_in_tx(&tx, &refs).await.unwrap();
+    assert_eq!(resolved.len(), 4);
+    assert!(!resolved[0].as_ref().unwrap().is_deferred);
+    assert_eq!(resolved[1].as_ref().unwrap().data_key, pg_udk);
+    assert!(!resolved[1].as_ref().unwrap().is_deferred);
+    assert_eq!(resolved[2].as_ref().unwrap().data_key, ep_udk);
+    assert!(!resolved[2].as_ref().unwrap().is_deferred);
+    assert_eq!(
+        resolved[3].as_ref().unwrap().data_key,
+        deferred_unlanded_key
+    );
+    assert!(resolved[3].as_ref().unwrap().is_deferred);
+    tx.commit().await.unwrap();
+
+    let _ = libraries::delete(&pool, lib_id).await;
+    let _ = users::delete(&pool, uid).await;
+}

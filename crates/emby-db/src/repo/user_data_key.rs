@@ -586,13 +586,20 @@ pub(crate) async fn resolve_version_data_keys_locked_orm<C: sea_orm::ConnectionT
 }
 
 /// SeaORM `ConnectionTrait` counterpart of [`resolve_single_version_data_key_locked`].
-#[allow(dead_code)]
 pub(crate) async fn resolve_single_version_data_key_locked_orm<C: sea_orm::ConnectionTrait>(
     conn: &C,
     version_id: i64,
 ) -> AppResult<Option<String>> {
     let mut map = resolve_version_data_keys_locked_orm(conn, &[version_id]).await?;
     Ok(map.remove(&version_id))
+}
+
+/// Opaque [`crate::DbTransaction`] wrapper around [`resolve_single_version_data_key_locked_orm`].
+pub async fn resolve_single_version_data_key_locked_in_tx(
+    tx: &crate::DbTransaction,
+    version_id: i64,
+) -> AppResult<Option<String>> {
+    resolve_single_version_data_key_locked_orm(tx.conn(), version_id).await
 }
 
 /// Extracts normalized `(provider_lower, external_id_lower)` pairs for trusted
@@ -919,10 +926,7 @@ where
     }
 }
 
-async fn lock_deferred_scopes(
-    tx: &mut Transaction<'_, Postgres>,
-    refs: &[ResolvedMediaRef],
-) -> AppResult<()> {
+fn collect_deferred_lock_scopes(refs: &[ResolvedMediaRef]) -> Vec<String> {
     let mut scopes = Vec::new();
     for r in refs {
         let ResolvedMediaRef::DeferredProviderKey {
@@ -954,6 +958,50 @@ async fn lock_deferred_scopes(
             }
         }
     }
+    scopes
+}
+
+fn collect_deferred_query_inputs(refs: &[ResolvedMediaRef]) -> Vec<DeferredQueryInput<'_>> {
+    let mut inputs = Vec::new();
+    for (slot, reference) in refs.iter().enumerate() {
+        let ResolvedMediaRef::DeferredProviderKey {
+            media_type,
+            lookup_providers,
+            item_providers,
+            parent_index_number,
+            index_number,
+            ..
+        } = reference
+        else {
+            continue;
+        };
+        let child = matches!(media_type.as_str(), "Season" | "Episode");
+        let pairs = if child && lookup_providers.is_empty() {
+            item_providers
+        } else {
+            lookup_providers
+        };
+        let via_series = child && !lookup_providers.is_empty();
+        for (provider, id) in pairs {
+            inputs.push(DeferredQueryInput {
+                slot: slot as i64,
+                media_type: media_type.as_str(),
+                provider: provider.as_str(),
+                external_id: id.as_str(),
+                via_series,
+                parent_idx: *parent_index_number,
+                idx: *index_number,
+            });
+        }
+    }
+    inputs
+}
+
+async fn lock_deferred_scopes(
+    tx: &mut Transaction<'_, Postgres>,
+    refs: &[ResolvedMediaRef],
+) -> AppResult<()> {
+    let scopes = collect_deferred_lock_scopes(refs);
     if !scopes.is_empty() {
         lock_udk_scopes_advisory(tx, &scopes).await?;
     }
@@ -973,43 +1021,25 @@ async fn deferred_candidates(
     tx: &mut Transaction<'_, Postgres>,
     refs: &[ResolvedMediaRef],
 ) -> AppResult<HashMap<i64, Vec<MigrationTarget>>> {
-    let mut slots = Vec::new();
-    let mut types = Vec::new();
-    let mut providers = Vec::new();
-    let mut external_ids = Vec::new();
-    let mut via_series = Vec::new();
-    let mut parent_indices = Vec::new();
-    let mut indices = Vec::new();
-    for (slot, reference) in refs.iter().enumerate() {
-        let ResolvedMediaRef::DeferredProviderKey {
-            media_type,
-            lookup_providers,
-            item_providers,
-            parent_index_number,
-            index_number,
-            ..
-        } = reference
-        else {
-            continue;
-        };
-        let child = matches!(media_type.as_str(), "Season" | "Episode");
-        let pairs = if child && lookup_providers.is_empty() {
-            item_providers
-        } else {
-            lookup_providers
-        };
-        for (provider, id) in pairs {
-            slots.push(slot as i64);
-            types.push(media_type.clone());
-            providers.push(provider.clone());
-            external_ids.push(id.clone());
-            via_series.push(child && !lookup_providers.is_empty());
-            parent_indices.push(*parent_index_number);
-            indices.push(*index_number);
-        }
-    }
-    if slots.is_empty() {
+    let inputs = collect_deferred_query_inputs(refs);
+    if inputs.is_empty() {
         return Ok(HashMap::new());
+    }
+    let mut slots = Vec::with_capacity(inputs.len());
+    let mut types = Vec::with_capacity(inputs.len());
+    let mut providers = Vec::with_capacity(inputs.len());
+    let mut external_ids = Vec::with_capacity(inputs.len());
+    let mut via_series = Vec::with_capacity(inputs.len());
+    let mut parent_indices = Vec::with_capacity(inputs.len());
+    let mut indices = Vec::with_capacity(inputs.len());
+    for item in &inputs {
+        slots.push(item.slot);
+        types.push(item.media_type);
+        providers.push(item.provider);
+        external_ids.push(item.external_id);
+        via_series.push(item.via_series);
+        parent_indices.push(item.parent_idx);
+        indices.push(item.idx);
     }
 
     let landed = sqlx::query_as::<_, LandedCandidate>(trusted_sql!(
@@ -1212,37 +1242,7 @@ async fn lock_deferred_scopes_orm<C: sea_orm::ConnectionTrait>(
     conn: &C,
     refs: &[ResolvedMediaRef],
 ) -> AppResult<()> {
-    let mut scopes = Vec::new();
-    for r in refs {
-        let ResolvedMediaRef::DeferredProviderKey {
-            canonical_key,
-            media_type,
-            lookup_providers,
-            item_providers,
-            ..
-        } = r
-        else {
-            continue;
-        };
-        if let Some(scope) = cross_library_key_lock_scope(canonical_key) {
-            scopes.push(scope);
-        }
-        let scope_kind = if media_type == "Movie" {
-            "movie"
-        } else {
-            "show"
-        };
-        let providers = if lookup_providers.is_empty() {
-            item_providers
-        } else {
-            lookup_providers
-        };
-        for (provider, external_id) in providers {
-            if !provider.is_empty() && !external_id.is_empty() {
-                scopes.push(format!("udk:{scope_kind}:{provider}:{external_id}"));
-            }
-        }
-    }
+    let scopes = collect_deferred_lock_scopes(refs);
     if !scopes.is_empty() {
         lock_udk_scopes_advisory_orm(conn, &scopes).await?;
     }
@@ -1255,38 +1255,7 @@ async fn deferred_candidates_orm<C: sea_orm::ConnectionTrait>(
 ) -> AppResult<HashMap<i64, Vec<MigrationTarget>>> {
     use sea_orm::{DbBackend, FromQueryResult, Statement};
 
-    let mut inputs = Vec::new();
-    for (slot, reference) in refs.iter().enumerate() {
-        let ResolvedMediaRef::DeferredProviderKey {
-            media_type,
-            lookup_providers,
-            item_providers,
-            parent_index_number,
-            index_number,
-            ..
-        } = reference
-        else {
-            continue;
-        };
-        let child = matches!(media_type.as_str(), "Season" | "Episode");
-        let pairs = if child && lookup_providers.is_empty() {
-            item_providers
-        } else {
-            lookup_providers
-        };
-        let via_series = child && !lookup_providers.is_empty();
-        for (provider, id) in pairs {
-            inputs.push(DeferredQueryInput {
-                slot: slot as i64,
-                media_type: media_type.as_str(),
-                provider: provider.as_str(),
-                external_id: id.as_str(),
-                via_series,
-                parent_idx: *parent_index_number,
-                idx: *index_number,
-            });
-        }
-    }
+    let inputs = collect_deferred_query_inputs(refs);
     if inputs.is_empty() {
         return Ok(HashMap::new());
     }
@@ -1356,7 +1325,6 @@ async fn deferred_candidates_orm<C: sea_orm::ConnectionTrait>(
 }
 
 /// SeaORM `ConnectionTrait` counterpart of [`resolve_media_refs_locked`].
-#[allow(dead_code)]
 pub(crate) async fn resolve_media_refs_locked_orm<C: sea_orm::ConnectionTrait>(
     conn: &C,
     refs: &[ResolvedMediaRef],
@@ -1379,6 +1347,14 @@ pub(crate) async fn resolve_media_refs_locked_orm<C: sea_orm::ConnectionTrait>(
         .into_iter()
         .map(|reference| reference.and_then(|r| r.resolve_locked(&locked)))
         .collect())
+}
+
+/// Opaque [`crate::DbTransaction`] wrapper around [`resolve_media_refs_locked_orm`].
+pub async fn resolve_media_refs_locked_in_tx(
+    tx: &crate::DbTransaction,
+    refs: &[ResolvedMediaRef],
+) -> AppResult<Vec<Option<ResolvedLockedKey>>> {
+    resolve_media_refs_locked_orm(tx.conn(), refs).await
 }
 
 /// Merge `user_item_data`, `collection_items`, and `playlist_items` from `old_keys`

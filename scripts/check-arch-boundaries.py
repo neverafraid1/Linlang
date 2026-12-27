@@ -614,12 +614,12 @@ def sqlx_path(module, full, aliases):
     return None
 
 
-def sqlx_reference(words, pos, module, aliases):
+def sqlx_reference(words, pos, module, aliases, start):
     # Only resolve complete paths, e.g. std::io::Error must never match an
     # imported Error just because the last identifier is the same.
     if not words[pos].isidentifier():
         return None
-    if pos > 1 and words[pos - 1] == "::" and words[pos - 2].isidentifier():
+    if pos >= start + 2 and words[pos - 1] == "::" and words[pos - 2].isidentifier():
         return None
     full = rust_path(words, pos)
     resolved = sqlx_path(module, full, aliases)
@@ -653,6 +653,59 @@ def sqlx_aliases(src, files):
             return aliases
 
 
+def type_boundary(words, pairs, start, stops):
+    """Find a delimiter outside nested Rust types, including generic arguments."""
+    depth = 0
+    i = start
+    while i < len(words):
+        if not depth and words[i] in stops:
+            break
+        if words[i] == "<":
+            depth += 1
+        elif words[i] == ">" and words[i - 1] != "-" and depth:
+            depth -= 1
+        i = pairs.get(i, i) + 1
+    return i
+
+
+def field_ranges(words, pairs, opening):
+    """Split fields or variants, skipping attributes and test-only entries."""
+    i = opening + 1
+    while i < pairs[opening]:
+        start, attrs = attributes(words, pairs, i)
+        end = type_boundary(words, pairs, start, (",", ")", "}"))
+        if start < end and not any(test_only(attr) for _, _, attr in attrs):
+            yield start, end
+        i = end + 1
+
+
+def public_payload_types(words, pairs, kind, start):
+    """Tuple fields carry visibility. Enum payloads inherit it from the enum."""
+    if kind == "struct":
+        body = type_boundary(words, pairs, start, ("(", "{", ";", "where"))
+        if body not in pairs or words[body] != "(":
+            return
+        for field, end in field_ranges(words, pairs, body):
+            if words[field] != "pub":
+                continue
+            if field + 1 in pairs and words[field + 1] == "(":
+                # Distinguish pub(crate) from a public tuple like pub (crate::T, U).
+                inner = words[field + 2:pairs[field + 1]]
+                if inner[:1] == ["in"] or inner in (["crate"], ["super"], ["self"]):
+                    continue
+            yield field + 1, end
+        return
+
+    body = item_boundary(words, pairs, start)
+    if body not in pairs:
+        return
+    for variant, _ in field_ranges(words, pairs, body):
+        payload = variant + 1
+        if payload in pairs and words[payload] in ("(", "{"):
+            for field, end in field_ranges(words, pairs, payload):
+                yield field + (2 if words[payload] == "{" else 0), end
+
+
 def emby_db_violations(root: Path):
     src = root / "crates" / "emby-db" / "src"
     files = {}
@@ -673,7 +726,7 @@ def emby_db_violations(root: Path):
     sqlx = sqlx_aliases(src, files)
     for path, (words, lines, pairs, aliases, bindings) in files.items():
         module = module_name(src, path)
-        if path == src / "models.rs" or src / "repo" in path.parents:
+        if module and module[0] in ("models", "repo", "projections"):
             yield from migrated_repo_violations(path, module, words, lines, pairs, bindings, sqlx)
         if module and module[0] in ("entities", "entities_ext", "projections"):
             continue
@@ -719,6 +772,24 @@ def emby_db_violations(root: Path):
                         f"emby-db must not publicly re-export internal ORM item {joined}",
                     )
 
+        forbidden_types = sea_roots | INTERNAL_EMBY_DB_MODULES | forbidden_type_locals
+
+        def public_type_violations(start, end, context):
+            for pos in range(start, end):
+                resolved = sqlx_reference(words, pos, module, sqlx, start)
+                if resolved and resolved != ("sqlx", "PgPool"):
+                    yield (
+                        path, lines[pos], "emby-db-no-public-sqlx",
+                        f"emby-db public {context} must not expose SQLx types other than PgPool",
+                    )
+                    return
+                if words[pos] in forbidden_types:
+                    yield (
+                        path, lines[pos], "emby-db-no-public-sea-orm",
+                        f"emby-db public {context} must not expose `{words[pos]}`",
+                    )
+                    return
+
         i = 0
         while i < len(words):
             word = words[i]
@@ -757,38 +828,14 @@ def emby_db_violations(root: Path):
                         f"emby-db module `{words[k + 1]}` must stay pub(crate)",
                     )
                 elif words[k + 1:k + 2] == [":"]:
-                    # Public named field. Include paths nested inside generic arguments.
-                    depth = 0
-                    for pos in range(k + 2, len(words)):
-                        if words[pos] in (",", "}") and not depth:
-                            break
-                        depth += int(words[pos] == "<") - int(words[pos] == ">")
-                        resolved = sqlx_reference(words, pos, module, sqlx)
-                        if resolved and resolved != ("sqlx", "PgPool"):
-                            yield (
-                                path, lines[pos], "emby-db-no-public-sqlx",
-                                "emby-db public fields must not expose SQLx types other than PgPool",
-                            )
-                            break
+                    end = type_boundary(words, pairs, k + 2, (",", "}"))
+                    yield from public_type_violations(k + 2, end, "field")
+                elif kw in ("struct", "enum"):
+                    for start, end in public_payload_types(words, pairs, kw, k + 2):
+                        yield from public_type_violations(start, end, f"{kw} field")
                 elif kw in ("fn", "type", "const", "static", "trait"):
                     end = item_boundary(words, pairs, k + 1)
-                    for pos in range(k + 1, min(end, len(words))):
-                        tok = words[pos]
-                        resolved = sqlx_reference(words, pos, module, sqlx)
-                        if resolved and resolved != ("sqlx", "PgPool"):
-                            yield (
-                                path, lines[pos], "emby-db-no-public-sqlx",
-                                f"emby-db public {kw} signature must not expose SQLx types other than PgPool",
-                            )
-                            break
-                        if tok in sea_roots or tok in INTERNAL_EMBY_DB_MODULES or tok in forbidden_type_locals:
-                            yield (
-                                path,
-                                lines[pos],
-                                "emby-db-no-public-sea-orm",
-                                f"emby-db public {kw} signature must not expose `{tok}`",
-                            )
-                            break
+                    yield from public_type_violations(k + 1, end, f"{kw} signature")
                     i = pairs.get(end, end) + 1
                     continue
             i += 1
@@ -813,7 +860,7 @@ def tests_source_violations(root: Path):
 
 
 def migrated_repo_violations(path, module, words, lines, pairs, bindings, sqlx):
-    """The entire SQLx surface in repositories and models is the shared PgPool."""
+    """Only the shared SQLx PgPool may appear in repositories, projections and models."""
     violations = {}
     for full, _, line, _ in bindings:
         resolved = sqlx_path(module, full, sqlx)

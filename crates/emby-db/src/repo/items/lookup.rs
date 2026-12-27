@@ -3,7 +3,7 @@
 use emby_core::error::AppResult;
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend, ExprTrait,
-    FromQueryResult, JoinType, Order, Statement, TryGetableMany,
+    FromQueryResult, JoinType, Order, Statement,
     sea_query::{
         Alias, CaseStatement, Expr, Func, Query, SelectStatement,
         extension::postgres::{PgExpr, PgFunc},
@@ -20,11 +20,15 @@ use crate::{
         media_versions::{Column as VerCol, Entity as MediaVersions},
     },
     models::MediaItemRow,
-    orm::{col_eq_any, orm_db, orm_err},
+    orm::{
+        col_eq_any, fetch_optional_row, fetch_optional_value, fetch_rows, fetch_values, orm_db,
+        orm_err,
+    },
     projections::media_item::{
         apply_media_item_projection, fetch_media_items_from_select,
         fetch_media_items_from_statement, media_item_select_list_sql,
     },
+    repo::directory_like_pattern,
 };
 
 fn versions() -> SelectStatement {
@@ -69,28 +73,6 @@ async fn fetch_item(
     lite: bool,
 ) -> AppResult<Option<MediaItemRow>> {
     Ok(fetch_items(db, select.limit(1), lite).await?.pop())
-}
-
-async fn fetch_values<T: TryGetableMany>(
-    db: &DatabaseConnection,
-    query: &SelectStatement,
-) -> AppResult<Vec<T>> {
-    db.query_all(query)
-        .await
-        .map_err(orm_err)?
-        .into_iter()
-        .map(|row| row.try_get_many_by_index().map_err(orm_err))
-        .collect()
-}
-
-async fn fetch_rows<T: FromQueryResult>(
-    db: &DatabaseConnection,
-    query: &SelectStatement,
-) -> AppResult<Vec<T>> {
-    T::find_by_statement(DbBackend::Postgres.build(query))
-        .all(db)
-        .await
-        .map_err(orm_err)
 }
 
 pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<MediaItemRow>> {
@@ -428,10 +410,8 @@ impl MigrationSeasonTarget {
         query
             .order_by((MediaVersions, VerCol::Id), Order::Asc)
             .limit(1);
-        MigrationSeasonTargetQueryRow::find_by_statement(DbBackend::Postgres.build(&query))
-            .one(&orm_db(pool))
+        fetch_optional_row::<MigrationSeasonTargetQueryRow>(&orm_db(pool), &query)
             .await
-            .map_err(orm_err)
             .map(|row| row.map(Into::into))
     }
 }
@@ -794,12 +774,7 @@ async fn version_value<T: sea_orm::TryGetable>(
     query
         .column((MediaEntities, column))
         .and_where(VerCol::Id.eq(id));
-    db.query_one(&query)
-        .await
-        .map_err(orm_err)?
-        .map(|row| row.try_get_by_index(0))
-        .transpose()
-        .map_err(orm_err)
+    fetch_optional_value(db, &query).await
 }
 
 /// Returns whether the canonical entity backing `version_id` has `is_locked = TRUE`.
@@ -944,13 +919,7 @@ pub async fn entity_id_for_version(pool: &PgPool, version_id: i64) -> AppResult<
         .from(MediaVersions)
         .and_where(VerCol::Id.eq(version_id))
         .to_owned();
-    orm_db(pool)
-        .query_one(&query)
-        .await
-        .map_err(orm_err)?
-        .map(|row| row.try_get_by_index(0))
-        .transpose()
-        .map_err(orm_err)
+    fetch_optional_value(&orm_db(pool), &query).await
 }
 
 /// Resolve the canonical `user_data_key` for each requested version ID.
@@ -1890,28 +1859,6 @@ pub async fn list_recent_episodes_for_catch_up_page(
         .into_iter()
         .map(Into::into)
         .collect())
-}
-
-/// Escape a directory prefix for `LIKE $pattern ESCAPE '\'`, enforcing a
-/// trailing `/` boundary so `/media/Movies` never matches `/media/Movies2`.
-pub(crate) fn directory_like_pattern(dir_prefix: &str) -> String {
-    let trimmed = dir_prefix.trim_end_matches('/');
-    let base = if trimmed.is_empty() { "/" } else { trimmed };
-    let mut escaped = String::with_capacity(base.len() + 2);
-    for ch in base.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                escaped.push('\\');
-                escaped.push(ch);
-            }
-            _ => escaped.push(ch),
-        }
-    }
-    if !escaped.ends_with('/') {
-        escaped.push('/');
-    }
-    escaped.push('%');
-    escaped
 }
 
 fn paths_under_prefix(library_id: i64, dir_prefix: &str) -> SelectStatement {

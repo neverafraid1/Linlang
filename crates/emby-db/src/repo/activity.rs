@@ -5,7 +5,7 @@ use emby_core::error::AppResult;
 use sea_orm::{
     ActiveValue::{NotSet, Set},
     ColumnTrait, DbBackend, EntityTrait, FromQueryResult, Order, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Statement,
+    QueryOrder, QuerySelect, QueryTrait, Statement,
     prelude::DateTimeWithTimeZone,
     sea_query::{OnConflict, Query},
 };
@@ -13,6 +13,7 @@ use sqlx::PgPool;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+pub use crate::pool::LockFreeMaintenanceOp;
 use crate::{
     entities::{
         activity_log::{
@@ -24,8 +25,9 @@ use crate::{
         },
     },
     models::ActivityLogRow,
-    orm::{orm_db, orm_err},
-    pool::execute_unlogged_maintenance_sql,
+    orm::{fetch_optional, orm_db, orm_err},
+    pool::execute_lock_free_maintenance,
+    repo::pagination::derived_total_from_page,
 };
 
 fn model_to_row(m: ActivityModel) -> ActivityLogRow {
@@ -153,10 +155,10 @@ async fn insert_row(
         short_overview: Set(short_overview.map(str::to_owned)),
         overview: Set(overview.map(str::to_owned)),
     })
-    .exec_with_returning(&db)
+    .exec(&db)
     .await
     .map_err(orm_err)?;
-    Ok(inserted.id)
+    Ok(inserted.last_insert_id)
 }
 
 pub async fn get_entries(
@@ -166,33 +168,29 @@ pub async fn get_entries(
     min_date: Option<DateTime<Utc>>,
     include_total: bool,
 ) -> AppResult<(Vec<ActivityLogRow>, i64)> {
-    // Keep the two predicate shapes separate so PostgreSQL can use the date
-    // index for filtered requests, and skip the count query when Emby does not
-    // expose a total (unbounded export without Limit).
     let db = orm_db(pool);
-    let total: i64 = if !include_total {
-        0
-    } else {
-        let mut count_q = ActivityLog::find();
-        if let Some(min_date) = min_date {
-            count_q = count_q.filter(ActCol::Date.gte(DateTimeWithTimeZone::from(min_date)));
-        }
-        i64::try_from(count_q.count(&db).await.map_err(orm_err)?).unwrap_or(i64::MAX)
+    let start = start_index.max(0);
+    let limit = limit.map(|n| n.max(0));
+    let entries = || {
+        ActivityLog::find().apply_if(min_date, |q, date| {
+            q.filter(ActCol::Date.gte(DateTimeWithTimeZone::from(date)))
+        })
     };
-
-    let mut query = ActivityLog::find();
-    if let Some(min_date) = min_date {
-        query = query.filter(ActCol::Date.gte(DateTimeWithTimeZone::from(min_date)));
-    }
-    query = query
+    let rows = entries()
         .order_by_desc(ActCol::Date)
         .order_by_desc(ActCol::Id)
-        .offset(u64::try_from(start_index.max(0)).unwrap_or(u64::MAX));
-    if let Some(limit) = limit {
-        query = query.limit(u64::try_from(limit.max(0)).unwrap_or(u64::MAX));
-    }
-
-    let rows = query.all(&db).await.map_err(orm_err)?;
+        .offset(start as u64)
+        .limit(limit.map(|n| n as u64))
+        .all(&db)
+        .await
+        .map_err(orm_err)?;
+    let total = if !include_total {
+        0
+    } else if let Some(total) = derived_total_from_page(start, limit, rows.len()) {
+        total
+    } else {
+        i64::try_from(entries().count(&db).await.map_err(orm_err)?).unwrap_or(i64::MAX)
+    };
     Ok((rows.into_iter().map(model_to_row).collect(), total))
 }
 
@@ -238,59 +236,6 @@ pub async fn delete_older_than_batched(
     Ok(total_deleted)
 }
 
-/// Allowlisted lock-free PostgreSQL daily maintenance statements.
-///
-/// Strictly excludes blocking table-rewrite commands (`VACUUM FULL`, `REINDEX`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LockFreeMaintenanceOp {
-    AnalyzeMediaEntities,
-    AnalyzeMediaVersions,
-    AnalyzePersonLibraryCredits,
-    AnalyzeImages,
-    AnalyzeUserItemData,
-    AnalyzeActivityLog,
-    VacuumAnalyzeActivityLog,
-    VacuumAnalyzeSessions,
-    VacuumAnalyzePlaybackActivity,
-}
-
-impl LockFreeMaintenanceOp {
-    pub(crate) const fn sql(self) -> &'static str {
-        match self {
-            Self::AnalyzeMediaEntities => "ANALYZE media_entities",
-            Self::AnalyzeMediaVersions => "ANALYZE media_versions",
-            Self::AnalyzePersonLibraryCredits => "ANALYZE person_library_credits",
-            Self::AnalyzeImages => "ANALYZE images",
-            Self::AnalyzeUserItemData => "ANALYZE user_item_data",
-            Self::AnalyzeActivityLog => "ANALYZE activity_log",
-            Self::VacuumAnalyzeActivityLog => "VACUUM (ANALYZE) activity_log",
-            Self::VacuumAnalyzeSessions => "VACUUM (ANALYZE) sessions",
-            Self::VacuumAnalyzePlaybackActivity => "VACUUM (ANALYZE) playback_activity",
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        self.sql()
-    }
-
-    /// Returns the `public` table name for pure `ANALYZE` operations so daily
-    /// maintenance can skip expensive expression-index sampling when PostgreSQL
-    /// `autoanalyze` statistics are already fresh.
-    pub const fn analyze_only_table(self) -> Option<&'static str> {
-        match self {
-            Self::AnalyzeMediaEntities => Some("media_entities"),
-            Self::AnalyzeMediaVersions => Some("media_versions"),
-            Self::AnalyzePersonLibraryCredits => Some("person_library_credits"),
-            Self::AnalyzeImages => Some("images"),
-            Self::AnalyzeUserItemData => Some("user_item_data"),
-            Self::AnalyzeActivityLog => Some("activity_log"),
-            Self::VacuumAnalyzeActivityLog
-            | Self::VacuumAnalyzeSessions
-            | Self::VacuumAnalyzePlaybackActivity => None,
-        }
-    }
-}
-
 #[derive(Debug, FromQueryResult)]
 struct MaintenanceNeededRow {
     should_run: bool,
@@ -310,7 +255,7 @@ pub async fn should_run_lock_free_maintenance_op(
     };
     let db = orm_db(pool);
     // arch-guard: allow-raw-sql(PostgreSQL pg_stat_user_tables system catalog freshness check)
-    let row = MaintenanceNeededRow::find_by_statement(Statement::from_sql_and_values(
+    let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
         r#"SELECT COALESCE(
                (
@@ -326,10 +271,8 @@ pub async fn should_run_lock_free_maintenance_op(
                FALSE
            ) AS should_run"#,
         [table_name.into()],
-    ))
-    .one(&db)
-    .await
-    .map_err(orm_err)?;
+    );
+    let row = fetch_optional::<MaintenanceNeededRow>(&db, stmt).await?;
     Ok(row.is_some_and(|r| r.should_run))
 }
 
@@ -346,6 +289,6 @@ pub async fn run_lock_free_maintenance_op(
     if !should_run_lock_free_maintenance_op(pool, op).await? {
         return Ok(false);
     }
-    execute_unlogged_maintenance_sql(pool, op.sql()).await?;
+    execute_lock_free_maintenance(pool, op).await?;
     Ok(true)
 }

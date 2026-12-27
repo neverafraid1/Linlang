@@ -33,6 +33,14 @@ fi
 URL_QUERY=""
 if [[ "$BASE_DB_URL" == *\?* ]]; then
   URL_QUERY="?${BASE_DB_URL#*\?}"
+  # libpq accepts percent-encoded option names and can override the URL path.
+  python3 -c '
+import re, sys
+from urllib.parse import unquote
+
+if re.search(r"[?&](?:dbname|service)=", unquote(sys.stdin.read()), re.IGNORECASE):
+    sys.exit("Refusing libpq dbname/service query override in URL")
+' <<< "$URL_QUERY"
 fi
 BASE_NO_QUERY="${BASE_DB_URL%%\?*}"
 URL_PREFIX="${BASE_NO_QUERY%/*}"
@@ -59,7 +67,7 @@ db_created=0
 cleanup() {
   local status=$?
   if (( db_created )); then
-    psql "$ADMIN_URL" -q -v ON_ERROR_STOP=0 -c "DROP DATABASE IF EXISTS \"${TEMP_DB}\" WITH (FORCE);" >/dev/null 2>&1 || true
+    psql -X "$ADMIN_URL" -q -v ON_ERROR_STOP=0 -c "DROP DATABASE IF EXISTS \"${TEMP_DB}\" WITH (FORCE);" >/dev/null 2>&1 || true
   fi
   if (( status != 0 && backup_ready )); then
     mkdir -p "$GENERATED_DIR" && rm -f -- "$GENERATED_DIR"/*.rs || true
@@ -80,11 +88,17 @@ if (( ${#originals[@]} )); then
 fi
 backup_ready=1
 
-psql "$ADMIN_URL" -q -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"${TEMP_DB}\";"
+psql -X "$ADMIN_URL" -q -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"${TEMP_DB}\";"
 db_created=1
 
+ACTUAL_DB=$(psql -X "$CODEGEN_URL" -Atqc "SELECT current_database();")
+if [[ "$ACTUAL_DB" != "$TEMP_DB" ]]; then
+  echo "Refusing to migrate unexpected database '$ACTUAL_DB' (expected '$TEMP_DB')" >&2
+  exit 1
+fi
+
 for migration in migrations/*.sql; do
-  psql "$CODEGEN_URL" -q -1 -v ON_ERROR_STOP=1 -f "$migration" >/dev/null
+  psql -X "$CODEGEN_URL" -q -1 -v ON_ERROR_STOP=1 -f "$migration" >/dev/null
 done
 
 rm -f -- "$GENERATED_DIR"/*.rs

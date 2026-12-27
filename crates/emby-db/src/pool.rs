@@ -52,6 +52,29 @@ pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
     Ok(())
 }
 
+/// Verify the connected database before any ignored PostgreSQL test can migrate it.
+#[cfg(test)]
+pub(crate) async fn migrated_test_pool(
+    max_connections: u32,
+) -> Result<PgPool, Box<dyn std::error::Error>> {
+    use crate::orm::{fetch_optional_value, orm_db};
+    use sea_orm::sea_query::{Expr, Query};
+
+    let url = std::env::var("TEST_DATABASE_URL")?;
+    let pool = create_pool(&url, max_connections).await?;
+    let mut query = Query::select();
+    query.expr(Expr::cust("current_database()"));
+    let database = fetch_optional_value::<String>(&orm_db(&pool), &query)
+        .await?
+        .ok_or("current_database() returned no row")?;
+    assert!(
+        database.ends_with("_test"),
+        "Refusing to migrate non-test database {database}"
+    );
+    run_migrations(&pool).await?;
+    Ok(pool)
+}
+
 /// Drops and recreates the `public` schema using a dedicated short-lived
 /// connection so a full backup restore can load dumps from older migrations
 /// without failing on newer tables' foreign keys to `users(id)` etc.
@@ -66,21 +89,74 @@ pub async fn reset_public_schema(database_url: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// Allowlisted lock-free PostgreSQL daily maintenance statements.
+///
+/// Strictly excludes blocking table-rewrite commands (`VACUUM FULL`, `REINDEX`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockFreeMaintenanceOp {
+    AnalyzeMediaEntities,
+    AnalyzeMediaVersions,
+    AnalyzePersonLibraryCredits,
+    AnalyzeImages,
+    AnalyzeUserItemData,
+    AnalyzeActivityLog,
+    VacuumAnalyzeActivityLog,
+    VacuumAnalyzeSessions,
+    VacuumAnalyzePlaybackActivity,
+}
+
+impl LockFreeMaintenanceOp {
+    const fn sql(self) -> &'static str {
+        match self {
+            Self::AnalyzeMediaEntities => "ANALYZE media_entities",
+            Self::AnalyzeMediaVersions => "ANALYZE media_versions",
+            Self::AnalyzePersonLibraryCredits => "ANALYZE person_library_credits",
+            Self::AnalyzeImages => "ANALYZE images",
+            Self::AnalyzeUserItemData => "ANALYZE user_item_data",
+            Self::AnalyzeActivityLog => "ANALYZE activity_log",
+            Self::VacuumAnalyzeActivityLog => "VACUUM (ANALYZE) activity_log",
+            Self::VacuumAnalyzeSessions => "VACUUM (ANALYZE) sessions",
+            Self::VacuumAnalyzePlaybackActivity => "VACUUM (ANALYZE) playback_activity",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        self.sql()
+    }
+
+    /// Returns the `public` table name for pure `ANALYZE` operations so daily
+    /// maintenance can skip expensive expression-index sampling when PostgreSQL
+    /// `autoanalyze` statistics are already fresh.
+    pub const fn analyze_only_table(self) -> Option<&'static str> {
+        match self {
+            Self::AnalyzeMediaEntities => Some("media_entities"),
+            Self::AnalyzeMediaVersions => Some("media_versions"),
+            Self::AnalyzePersonLibraryCredits => Some("person_library_credits"),
+            Self::AnalyzeImages => Some("images"),
+            Self::AnalyzeUserItemData => Some("user_item_data"),
+            Self::AnalyzeActivityLog => Some("activity_log"),
+            Self::VacuumAnalyzeActivityLog
+            | Self::VacuumAnalyzeSessions
+            | Self::VacuumAnalyzePlaybackActivity => None,
+        }
+    }
+}
+
 /// Runs a non-transactional PostgreSQL maintenance statement (`ANALYZE` /
 /// `VACUUM (ANALYZE)`) on a dedicated short-lived connection with OLTP
 /// 1-second slow-statement logging disabled, keeping long catalog sampling off
 /// the request pool.
-pub(crate) async fn execute_unlogged_maintenance_sql(
+pub(crate) async fn execute_lock_free_maintenance(
     pool: &PgPool,
-    sql: &'static str,
-) -> Result<(), sqlx::Error> {
+    op: LockFreeMaintenanceOp,
+) -> AppResult<()> {
     use sqlx::{ConnectOptions, Connection, Executor};
 
     let options = (*pool.connect_options())
         .clone()
         .disable_statement_logging();
     let mut conn = options.connect().await?;
-    let res = conn.execute(sql).await;
+    let res = conn.execute(op.sql()).await;
     let _ = conn.close().await;
     res?;
     Ok(())

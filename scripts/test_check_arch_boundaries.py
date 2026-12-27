@@ -512,10 +512,11 @@ const EXAMPLE: &str = r#"#[allow(clippy::cognitive_complexity)]"#;
         self.assert_clean()
         (self.root / repo_file).unlink()
 
-    def test_sqlx_lockout_covers_models_and_every_repo_module(self) -> None:
+    def test_sqlx_lockout_covers_models_repos_and_projections(self) -> None:
         for relative in (
             "models.rs", "repo/mod.rs", "repo/future_feature.rs",
             "repo/future_feature/sub.rs", "repo/items/write/new_op.rs",
+            "projections/media_item.rs", "projections/future_feature/sub.rs",
         ):
             path = f"crates/emby-db/src/{relative}"
             for source in (
@@ -535,7 +536,7 @@ const EXAMPLE: &str = r#"#[allow(clippy::cognitive_complexity)]"#;
             self.write(path, "")
 
     def test_migrated_code_allows_only_sqlx_pgpool(self) -> None:
-        for relative in ("models.rs", "repo/feature.rs"):
+        for relative in ("models.rs", "repo/feature.rs", "projections/mod.rs"):
             path = f"crates/emby-db/src/{relative}"
             for source in (
                 "use sqlx as pg;",
@@ -636,6 +637,52 @@ pub fn read() -> std::result::Result<(), std::io::Error> { todo!() }""")
             with self.subTest(source=source):
                 self.write(path, source)
                 self.assert_violation(path, 1, "emby-db-no-public-sqlx")
+
+    def test_emby_db_validates_public_struct_fields_and_enum_payloads(self) -> None:
+        path = "crates/emby-db/src/lib.rs"
+        for declaration in (
+            "pub struct Wrapper(pub TYPE);",
+            "pub struct Mixed<T>(T, pub Result<(T, String), TYPE>);",
+            "pub struct Nested(pub (crate::Id, TYPE));",
+            "pub struct Named { pub value: Option<TYPE> }",
+            "pub enum Event { Empty, Tx(TYPE) }",
+            "pub enum Event { Named { id: u64, err: TYPE } }",
+        ):
+            for field_type, rule in (
+                ("sea_orm::DatabaseTransaction", "emby-db-no-public-sea-orm"),
+                ("TxAlias", "emby-db-no-public-sea-orm"),
+                ("crate::entities::users::Model", "emby-db-no-public-sea-orm"),
+                ("sqlx::Error", "emby-db-no-public-sqlx"),
+                ("::sqlx::Error", "emby-db-no-public-sqlx"),
+                ("Failure", "emby-db-no-public-sqlx"),
+            ):
+                with self.subTest(declaration=declaration, field_type=field_type):
+                    self.write(
+                        path,
+                        "use sea_orm::DatabaseTransaction as TxAlias;\n"
+                        "use sqlx::Error as Failure;\n" + declaration.replace("TYPE", field_type),
+                    )
+                    self.assert_violation(path, 3, rule)
+
+    def test_emby_db_reports_each_public_enum_payload_at_its_own_line(self) -> None:
+        path = "crates/emby-db/src/lib.rs"
+        self.write(path, """pub enum Event {
+    Tx(sea_orm::DatabaseTransaction),
+    Named { err: sqlx::Error },
+}""")
+        self.assert_violation(path, 2, "emby-db-no-public-sea-orm")
+        self.assert_violation(path, 3, "emby-db-no-public-sqlx")
+
+    def test_emby_db_allows_opaque_structs_and_public_pool_payloads(self) -> None:
+        self.write("crates/emby-db/src/lib.rs", """
+use sea_orm::DatabaseTransaction;
+pub struct DbTransaction(pub(crate) DatabaseTransaction);
+pub struct Mixed(pub (usize, sqlx::PgPool), sqlx::Error, pub(super) DatabaseTransaction);
+pub struct Named { pub r#type: String, pub pool: sqlx::PgPool, tx: DatabaseTransaction }
+pub(crate) enum Internal { Tx(DatabaseTransaction), Named { err: sqlx::Error } }
+pub enum Public { Tx(sqlx::PgPool), Named { pool: Option<sqlx::PgPool> } }
+""")
+        self.assert_clean()
 
     def test_emby_db_accepts_pool_and_private_sqlx_errors(self) -> None:
         self.write("crates/emby-db/src/repo/people.rs", """\

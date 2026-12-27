@@ -14,10 +14,10 @@ use sea_orm::{
     sea_query::{Expr, InsertStatement, LockType, Query},
 };
 
+pub(super) use crate::repo::locks::pin_library_key_share;
 use crate::{
     entities::{
         images,
-        libraries::{Column as LibCol, Entity as Libraries},
         media_entities::{Column as EntCol, Entity as MediaEntities},
         media_entity_provider_ids,
         media_presentations::{Column as PresCol, Entity as Presentations},
@@ -131,23 +131,6 @@ pub(super) async fn lock_version_scope_advisory(
     Err(AppError::InternalError(
         "Media version presentation changed repeatedly while acquiring locks".into(),
     ))
-}
-
-/// Take the insert's library FK lock before a cascade can reach media rows.
-pub(super) async fn pin_library_key_share(
-    tx: &DatabaseTransaction,
-    library_id: i64,
-) -> AppResult<()> {
-    Libraries::find_by_id(library_id)
-        .select_only()
-        .column(LibCol::Id)
-        .lock(LockType::KeyShare)
-        .into_tuple::<i64>()
-        .one(tx)
-        .await
-        .map_err(orm_err)?
-        .ok_or_else(|| AppError::NotFound(format!("Library {library_id} not found")))?;
-    Ok(())
 }
 
 pub(super) async fn entity_version_ids(
@@ -641,21 +624,8 @@ mod tests {
     }
 
     async fn seed_family() -> TestResult<(DatabaseConnection, Family)> {
-        let url = std::env::var("TEST_DATABASE_URL")?;
-        let pool = crate::pool::create_pool(&url, 5).await?;
+        let pool = crate::pool::migrated_test_pool(5).await?;
         let db = orm_db(&pool);
-        let mut active_db = Query::select();
-        active_db.expr(Expr::cust("current_database()"));
-        let active_db: String = db
-            .query_one(&active_db)
-            .await?
-            .ok_or("current_database() returned no row")?
-            .try_get_by_index(0)?;
-        assert!(
-            active_db.ends_with("_test"),
-            "refusing to run version_locks tests against non-_test database: {active_db}"
-        );
-        crate::pool::run_migrations(&pool).await?;
         let tx = db.begin().await?;
         let library = libraries::ActiveModel {
             name: Set(format!("Version locks {}", uuid::Uuid::new_v4())),

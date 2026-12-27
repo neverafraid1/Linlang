@@ -1,6 +1,6 @@
 //! Image record integrity and denormalized item image tags.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
 
 use emby_core::error::{AppError, AppResult};
@@ -30,7 +30,8 @@ use crate::{
         users,
     },
     models::{ImageRow, UserImageRow},
-    orm::{col_eq_any, orm_db, orm_err},
+    orm::{col_eq_any, col_in_scope, orm_db, orm_err},
+    repo::locks::lock_id_exists,
 };
 
 fn string_column(rows: Vec<QueryResult>) -> AppResult<Vec<String>> {
@@ -72,10 +73,12 @@ pub(crate) async fn unreferenced_paths_on<C: ConnectionTrait>(
     string_column(conn.query_all_raw(stmt).await.map_err(orm_err)?)
 }
 
+fn owner_scope(owner_type: &str, ids: Expr) -> Condition {
+    Condition::all().add(Col::OwnerType.eq(owner_type)).add(ids)
+}
+
 fn owner_filter(owner_type: &str, owner_id: i64) -> Condition {
-    Condition::all()
-        .add(Col::OwnerType.eq(owner_type))
-        .add(Col::OwnerId.eq(owner_id))
+    owner_scope(owner_type, Col::OwnerId.eq(owner_id))
 }
 
 fn owner_images(owner_type: &str, owner_id: i64, image_type: &str) -> Condition {
@@ -90,7 +93,7 @@ fn user_images_filter(user_id: Uuid, image_type: &str) -> Condition {
 
 // Keep DELETE RETURNING narrow even when removing an entire set of artwork.
 async fn delete_returning(
-    tx: &DatabaseTransaction,
+    conn: &impl ConnectionTrait,
     filter: Condition,
     column: impl ColumnTrait,
 ) -> AppResult<Vec<String>> {
@@ -99,7 +102,53 @@ async fn delete_returning(
         .cond_where(filter)
         .returning_col(column)
         .to_owned();
-    string_column(tx.query_all(&query).await.map_err(orm_err)?)
+    string_column(conn.query_all(&query).await.map_err(orm_err)?)
+}
+
+async fn delete_paths(
+    conn: &impl ConnectionTrait,
+    filter: Condition,
+    path: impl ColumnTrait,
+) -> AppResult<Vec<String>> {
+    let mut paths = delete_returning(conn, filter, path).await?;
+    paths.retain(|path| !path.is_empty());
+    Ok(paths)
+}
+
+/// Remove artwork for owners being deleted in the caller's transaction.
+pub(crate) async fn delete_owner_image_paths_on<C: ConnectionTrait>(
+    conn: &C,
+    owner_type: &str,
+    owner_ids: &[i64],
+) -> AppResult<Vec<String>> {
+    if owner_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The images_owner_type_check constraint stores item artwork as 'Entity'.
+    let owner_type = if owner_type == "item" {
+        "Entity"
+    } else {
+        owner_type
+    };
+    let filter = owner_scope(owner_type, col_eq_any(Col::OwnerId, owner_ids.to_vec()));
+    delete_paths(conn, filter, Col::Path).await
+}
+
+#[allow(dead_code)]
+pub(crate) async fn delete_entity_image_paths_on<C: ConnectionTrait>(
+    conn: &C,
+    entity_ids: &[i64],
+) -> AppResult<Vec<String>> {
+    delete_owner_image_paths_on(conn, "item", entity_ids).await
+}
+
+#[allow(dead_code)]
+pub(crate) async fn delete_user_avatar_paths_on<C: ConnectionTrait>(
+    conn: &C,
+    user_id: Uuid,
+) -> AppResult<Vec<String>> {
+    let filter = Condition::all().add(UserCol::UserId.eq(user_id));
+    delete_paths(conn, filter, UserCol::Path).await
 }
 
 #[derive(DerivePartialModel)]
@@ -238,18 +287,19 @@ async fn lock_entity_images_advisory(tx: &DatabaseTransaction, entity_id: i64) -
 }
 
 // FOR NO KEY UPDATE serializes writers without blocking unrelated FK checks.
-async fn lock_owner_row(
+async fn lock_owner_row<C: ColumnTrait>(
     tx: &DatabaseTransaction,
-    id: impl ColumnTrait,
+    id: C,
     value: impl Into<Value>,
 ) -> AppResult<bool> {
-    let query = Query::select()
-        .column(id)
-        .from(id.entity_name())
-        .and_where(id.eq(value))
-        .lock(LockType::NoKeyUpdate)
-        .to_owned();
-    Ok(tx.query_one(&query).await.map_err(orm_err)?.is_some())
+    lock_id_exists(
+        tx,
+        C::EntityName::default(),
+        id,
+        value,
+        LockType::NoKeyUpdate,
+    )
+    .await
 }
 
 /// Serialize mutations before reading indices, always locking the owner before its images.
@@ -375,8 +425,10 @@ pub async fn list_owner_image_tags(
     Images::find()
         .select_only()
         .columns([Col::OwnerId, Col::ImageType, Col::Tag])
-        .filter(Col::OwnerType.eq(owner_type))
-        .filter(col_eq_any(Col::OwnerId, owner_ids.to_vec()))
+        .filter(owner_scope(
+            owner_type,
+            col_in_scope(Col::OwnerId, owner_ids.iter().copied()),
+        ))
         .order_by_asc(Col::OwnerId)
         .order_by_asc(Col::ImageType)
         .order_by_asc(Col::ImageIndex)
@@ -782,54 +834,32 @@ pub async fn upsert_owner_image(
         size: size.into(),
         format: format.to_owned(),
     };
-    write_image(&tx, owner_type, owner_id, &image).await?;
+    Images::insert(image.active_model(owner_type, owner_id))
+        .on_conflict(
+            OnConflict::columns([
+                Col::OwnerType,
+                Col::OwnerId,
+                Col::ImageType,
+                Col::ImageIndex,
+            ])
+            .update_columns([
+                Col::Path,
+                Col::Tag,
+                Col::Width,
+                Col::Height,
+                Col::Size,
+                Col::Format,
+            ])
+            .to_owned(),
+        )
+        .exec_without_returning(&tx)
+        .await
+        .map_err(orm_err)?;
     if owner_type == "Entity" {
         sync_entity_image_tags_in_transaction(&tx, owner_id).await?;
     }
     tx.commit().await.map_err(orm_err)?;
     Ok(index)
-}
-
-async fn write_image(
-    tx: &DatabaseTransaction,
-    owner_type: &str,
-    owner_id: i64,
-    image: &StagedImage,
-) -> AppResult<()> {
-    Images::insert(ImageActiveModel {
-        owner_type: Set(owner_type.to_owned()),
-        owner_id: Set(owner_id),
-        image_type: Set(image.image_type.clone()),
-        image_index: Set(image.image_index),
-        path: Set(image.path.clone()),
-        tag: Set(image.tag.clone()),
-        width: Set(image.width),
-        height: Set(image.height),
-        size: Set(image.size),
-        format: Set(Some(image.format.clone())),
-        ..Default::default()
-    })
-    .on_conflict(
-        OnConflict::columns([
-            Col::OwnerType,
-            Col::OwnerId,
-            Col::ImageType,
-            Col::ImageIndex,
-        ])
-        .update_columns([
-            Col::Path,
-            Col::Tag,
-            Col::Width,
-            Col::Height,
-            Col::Size,
-            Col::Format,
-        ])
-        .to_owned(),
-    )
-    .exec_without_returning(tx)
-    .await
-    .map_err(orm_err)?;
-    Ok(())
 }
 
 pub struct StagedImage {
@@ -843,31 +873,57 @@ pub struct StagedImage {
     pub format: String,
 }
 
+impl StagedImage {
+    fn active_model(&self, owner_type: &str, owner_id: i64) -> ImageActiveModel {
+        ImageActiveModel {
+            owner_type: Set(owner_type.to_owned()),
+            owner_id: Set(owner_id),
+            image_type: Set(self.image_type.clone()),
+            image_index: Set(self.image_index),
+            path: Set(self.path.clone()),
+            tag: Set(self.tag.clone()),
+            width: Set(self.width),
+            height: Set(self.height),
+            size: Set(self.size),
+            format: Set(Some(self.format.clone())),
+            ..Default::default()
+        }
+    }
+}
+
 /// Replace only types with successful downloads and publish their tags atomically.
 pub async fn replace_entity_images(
     pool: &PgPool,
     entity_id: i64,
     images: &[StagedImage],
 ) -> AppResult<Vec<String>> {
+    // Sequential upserts kept the last download for each slot.
+    let mut slots = BTreeMap::new();
+    for image in images {
+        slots.insert((image.image_type.as_str(), image.image_index), image);
+    }
+    let mut types: Vec<_> = slots.keys().map(|(kind, _)| (*kind).to_owned()).collect();
+    types.dedup();
+
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     if !lock_image_owner_exists(&tx, "Entity", entity_id).await? {
         return Err(orm_err(sea_orm::DbErr::RecordNotFound(
             "image owner".into(),
         )));
     }
-    let types: Vec<_> = images
-        .iter()
-        .map(|image| image.image_type.clone())
-        .collect();
     let paths = delete_returning(
         &tx,
-        owner_filter("Entity", entity_id).add(col_eq_any(Col::ImageType, types)),
+        owner_filter("Entity", entity_id).add(col_in_scope(Col::ImageType, types)),
         Col::Path,
     )
     .await?;
-    for image in images {
-        write_image(&tx, "Entity", entity_id, image).await?;
-    }
+    let models = slots
+        .into_values()
+        .map(|image| image.active_model("Entity", entity_id));
+    Images::insert_many(models)
+        .exec_without_returning(&tx)
+        .await
+        .map_err(orm_err)?;
     sync_entity_image_tags_in_transaction(&tx, entity_id).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok(paths)

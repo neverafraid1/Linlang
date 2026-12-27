@@ -3,15 +3,15 @@
 macro_rules! query_result {
     (
         $(#[$attr:meta])*
-        pub struct $name:ident { $(pub $field:ident: $ty:ty,)* }
+        pub struct $name:ident { $($fvis:vis $field:ident: $fty:ty,)* }
         $(#[$decoder:meta])*
         struct $query:ident;
     ) => {
         $(#[$attr])*
-        pub struct $name { $(pub $field: $ty,)* }
+        pub struct $name { $($fvis $field: $fty,)* }
 
         $(#[$decoder])*
-        struct $query { $($field: $ty,)* }
+        struct $query { $($field: $fty,)* }
 
         impl From<$query> for $name {
             fn from(row: $query) -> Self {
@@ -42,6 +42,11 @@ pub(crate) fn escape_like(value: &str) -> String {
 /// match (`%escaped%` with `ESCAPE '\'`).
 pub(crate) fn escape_like_substring(value: &str) -> String {
     format!("%{}%", escape_like(value))
+}
+
+/// Match descendants with a slash boundary, including the root pattern `/%`.
+pub(crate) fn directory_like_pattern(directory: &str) -> String {
+    format!("{}/%", escape_like(directory.trim_end_matches('/')))
 }
 
 fn chinese_search_terms(term: &str, enabled: bool) -> [Option<String>; 2] {
@@ -189,6 +194,7 @@ pub mod images;
 pub mod import_jobs;
 pub mod items;
 pub mod libraries;
+pub(crate) mod locks;
 pub mod notifications;
 pub mod pagination;
 pub mod people;

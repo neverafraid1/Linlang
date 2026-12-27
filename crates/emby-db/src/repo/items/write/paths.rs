@@ -17,7 +17,7 @@ use crate::{
         metadata_scrape_queue::{Column as QueueCol, Entity as MetadataScrapeQueue},
     },
     orm::{col_eq_any, col_ne_all, orm_db, orm_err},
-    repo::items::lookup::directory_like_pattern,
+    repo::directory_like_pattern,
 };
 
 /// Result of an in-place same-library path migration for a renamed file or directory.

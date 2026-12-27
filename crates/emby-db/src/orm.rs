@@ -9,8 +9,9 @@ use chrono::{DateTime, Utc};
 use emby_core::error::{AppError, AppResult};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr,
-    ExprTrait, RuntimeErr, SqlxPostgresConnector, Statement, TransactionTrait,
-    sea_query::{Alias, Expr, extension::postgres::PgFunc},
+    ExprTrait, FromQueryResult, RuntimeErr, SqlxPostgresConnector, Statement, TransactionTrait,
+    TryGetableMany, Value,
+    sea_query::{Alias, Expr, SelectStatement, SimpleExpr, extension::postgres::PgFunc},
 };
 use sqlx::PgPool;
 
@@ -32,6 +33,23 @@ where
     V: Into<Expr>,
 {
     ExprTrait::eq(Expr::col((col.entity_name(), col)), PgFunc::any(values))
+}
+
+/// A singleton equality lets PostgreSQL use the ordered suffix of a composite
+/// index even under a generic plan. Larger scopes share a single array bind.
+pub(crate) fn col_in_scope<C, T, I>(col: C, values: I) -> SimpleExpr
+where
+    C: ColumnTrait,
+    T: Into<Value> + Clone,
+    I: IntoIterator<Item = T>,
+    Vec<T>: Into<Expr>,
+{
+    let values: Vec<_> = values.into_iter().collect();
+    match values.as_slice() {
+        [] => Expr::cust("FALSE"),
+        [single] => col.eq(single.clone()),
+        _ => col_eq_any(col, values),
+    }
 }
 
 /// Alias-qualified counterpart of [`col_eq_any`] for self-joined table aliases.
@@ -63,6 +81,59 @@ where
 #[inline]
 pub(crate) fn orm_db(pool: &PgPool) -> DatabaseConnection {
     SqlxPostgresConnector::from_sqlx_postgres_pool(pool.clone())
+}
+
+pub(crate) async fn fetch_all<R: FromQueryResult>(
+    conn: &impl ConnectionTrait,
+    stmt: Statement,
+) -> AppResult<Vec<R>> {
+    R::find_by_statement(stmt).all(conn).await.map_err(orm_err)
+}
+
+pub(crate) async fn fetch_optional<R: FromQueryResult>(
+    conn: &impl ConnectionTrait,
+    stmt: Statement,
+) -> AppResult<Option<R>> {
+    R::find_by_statement(stmt).one(conn).await.map_err(orm_err)
+}
+
+pub(crate) async fn fetch_rows<R: FromQueryResult>(
+    conn: &impl ConnectionTrait,
+    select: &SelectStatement,
+) -> AppResult<Vec<R>> {
+    fetch_all(conn, DbBackend::Postgres.build(select)).await
+}
+
+pub(crate) async fn fetch_optional_row<R: FromQueryResult>(
+    conn: &impl ConnectionTrait,
+    select: &SelectStatement,
+) -> AppResult<Option<R>> {
+    fetch_optional(conn, DbBackend::Postgres.build(select)).await
+}
+
+/// Decode a scalar or tuple by position, without requiring column aliases.
+pub(crate) async fn fetch_values<T: TryGetableMany>(
+    conn: &impl ConnectionTrait,
+    select: &SelectStatement,
+) -> AppResult<Vec<T>> {
+    conn.query_all(select)
+        .await
+        .map_err(orm_err)?
+        .into_iter()
+        .map(|row| row.try_get_many_by_index().map_err(orm_err))
+        .collect()
+}
+
+pub(crate) async fn fetch_optional_value<T: TryGetableMany>(
+    conn: &impl ConnectionTrait,
+    select: &SelectStatement,
+) -> AppResult<Option<T>> {
+    conn.query_one(select)
+        .await
+        .map_err(orm_err)?
+        .map(|row| row.try_get_many_by_index())
+        .transpose()
+        .map_err(orm_err)
 }
 
 /// Maps a [`sea_orm::DbErr`] into [`AppError`] while preserving `RowNotFound`
@@ -141,6 +212,29 @@ impl DbTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn col_in_scope_uses_false_equality_or_one_array_bind() {
+        use crate::entities::libraries::{Column, Entity};
+        use sea_orm::sea_query::Query;
+
+        for (ids, predicate) in [
+            (vec![], "FALSE"),
+            (vec![1_i64], r#""libraries"."id" = $1"#),
+            (vec![1, 2], r#""libraries"."id" = ANY($1)"#),
+        ] {
+            let mut select = Query::select();
+            select
+                .column(Column::Id)
+                .from(Entity)
+                .and_where(col_in_scope(Column::Id, ids));
+            let sql = DbBackend::Postgres.build(&select).sql;
+            assert_eq!(
+                sql,
+                format!(r#"SELECT "id" FROM "libraries" WHERE {predicate}"#)
+            );
+        }
+    }
 
     #[test]
     fn orm_err_preserves_row_not_found_and_sqlx_database_error() {

@@ -334,7 +334,7 @@ async fn run_activity_log_retention_prune(
 /// lock-free `VACUUM (ANALYZE)` across high-churn tables. Never executes
 /// table-locking `VACUUM FULL` or blocking `REINDEX`.
 pub(crate) async fn run_lock_free_pg_maintenance(pool: &emby_db::PgPool, activity_deleted: u64) {
-    use emby_db::repo::activity::LockFreeMaintenanceOp;
+    use emby_db::repo::activity::{LockFreeMaintenanceOp, run_lock_free_maintenance_op};
 
     let ops = [
         LockFreeMaintenanceOp::AnalyzeMediaEntities,
@@ -351,24 +351,25 @@ pub(crate) async fn run_lock_free_pg_maintenance(pool: &emby_db::PgPool, activit
         LockFreeMaintenanceOp::VacuumAnalyzePlaybackActivity,
     ];
     for op in ops {
+        let statement = op.label();
         let started = std::time::Instant::now();
-        match emby_db::repo::activity::run_lock_free_maintenance_op(pool, op).await {
+        match run_lock_free_maintenance_op(pool, op).await {
             Ok(true) => {
                 tracing::debug!(
-                    statement = op.label(),
+                    statement,
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "Completed lock-free PostgreSQL maintenance statement"
                 );
             }
             Ok(false) => {
                 tracing::debug!(
-                    statement = op.label(),
+                    statement,
                     "Skipped PostgreSQL ANALYZE because planner statistics are fresh"
                 );
             }
             Err(error) => {
                 warn!(
-                    statement = op.label(),
+                    statement,
                     %error,
                     "Lock-free PostgreSQL maintenance statement failed"
                 );

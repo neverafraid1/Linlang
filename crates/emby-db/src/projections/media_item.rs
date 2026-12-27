@@ -375,15 +375,7 @@ mod tests {
         use sea_orm::{ColumnTrait, ConnectionTrait, ExprTrait, Statement, sea_query::Expr};
         use serde_json::json;
 
-        let url = std::env::var("TEST_DATABASE_URL")?;
-        let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-        assert!(
-            options
-                .get_database()
-                .is_some_and(|name| name.ends_with("_test"))
-        );
-        let pool = crate::pool::create_pool(&url, 2).await?;
-        crate::pool::run_migrations(&pool).await?;
+        let pool = crate::pool::migrated_test_pool(2).await?;
         let tx = crate::begin_tx(&pool).await?;
         // arch-guard: allow-raw-sql(PG18 test fixture inserts two versions in one data-modifying CTE)
         let seed = Statement::from_string(

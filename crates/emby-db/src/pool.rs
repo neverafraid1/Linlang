@@ -78,17 +78,14 @@ pub(crate) async fn migrated_test_pool(
 /// Open a single session with a private copy of the scheduled tasks table for application tests.
 #[cfg(feature = "test-support")]
 pub async fn scheduled_task_test_pool(url: &str) -> AppResult<PgPool> {
-    scheduled_task_test_pool_for_db(url, "linlang_ci_app_test").await
-}
-
-#[cfg(feature = "test-support")]
-async fn scheduled_task_test_pool_for_db(url: &str, allowed_db: &str) -> AppResult<PgPool> {
     use emby_core::error::AppError;
 
+    const SCHEDULED_TASK_TEST_DB: &str = "linlang_ci_app_test";
+
     let connect_options = PgConnectOptions::from_str(url)?;
-    if !allowed_db.ends_with("_test") || connect_options.get_database() != Some(allowed_db) {
+    if connect_options.get_database() != Some(SCHEDULED_TASK_TEST_DB) {
         return Err(AppError::ValidationError(format!(
-            "Scheduled task tests require an explicit connection to {allowed_db}"
+            "Scheduled task tests require an explicit connection to {SCHEDULED_TASK_TEST_DB}"
         )));
     }
 
@@ -103,9 +100,9 @@ async fn scheduled_task_test_pool_for_db(url: &str, allowed_db: &str) -> AppResu
         let database: String = sqlx::query_scalar("SELECT current_database()")
             .fetch_one(&prep_pool)
             .await?;
-        if database != allowed_db {
+        if database != SCHEDULED_TASK_TEST_DB {
             return Err(AppError::ValidationError(format!(
-                "Refusing to migrate {database} for scheduled task tests on {allowed_db}"
+                "Refusing to migrate {database}, expected {SCHEDULED_TASK_TEST_DB}"
             )));
         }
         run_migrations(&prep_pool).await
@@ -264,6 +261,7 @@ mod tests {
             "postgres://invalid.invalid:1/",
             "postgres://linlang_ci_app_test:pass@invalid.invalid:1",
             "postgres://invalid.invalid:1/LINLANG_CI_APP_TEST",
+            "",
             "not a PostgreSQL URL",
         ] {
             // Validation must finish on the first poll, before DNS or TCP can block.
@@ -272,21 +270,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires disposable PostgreSQL 18"]
+    #[ignore = "requires disposable linlang_ci_app_test PostgreSQL 18"]
     async fn scheduled_task_test_pool_creates_isolated_session_temp_table() -> TestResult {
         let url = std::env::var("TEST_DATABASE_URL")?;
-        let options = PgConnectOptions::from_str(&url)?;
-        let db_name = options.get_database().ok_or("missing test database name")?;
-        assert!(db_name.ends_with("_test"), "refusing database {db_name}");
-        let open_pool = async || {
-            if db_name == "linlang_ci_app_test" {
-                scheduled_task_test_pool(&url).await
-            } else {
-                scheduled_task_test_pool_for_db(&url, db_name).await
-            }
-        };
-        let pool_a = open_pool().await?;
-        let pool_b = open_pool().await?;
+        let pool_a = scheduled_task_test_pool(&url).await?;
+        let pool_b = scheduled_task_test_pool(&url).await?;
         let public = migrated_test_pool(2).await?;
         let suffix = uuid::Uuid::new_v4();
         let task = TaskDefinition {

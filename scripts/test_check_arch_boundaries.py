@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
+import os
 import pathlib
+import re
 import sys
 import tempfile
 import tomllib
@@ -18,6 +21,34 @@ ROUTES = f"{API}/src/routes"
 CEILING_RULE = "emby-api-route-complexity-ceiling"
 DOCKER_RULE = "dockerfile-workspace-members"
 DOCKERFILE = "docker/Dockerfile"
+B15_BASELINE = "scripts/b15-boundaries.json"
+W0_DEPENDENCIES = {
+    "emby-dto": (),
+    "emby-core": ("emby-dto",),
+    "emby-db": ("emby-core",),
+    "emby-scanner": ("emby-core",),
+    "emby-media": ("emby-core", "emby-dto"),
+    "emby-metadata": ("emby-core", "emby-db", "emby-scanner"),
+    "emby-clouddrive": ("emby-dto",),
+    "emby-app": (
+        "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner", "emby-metadata",
+    ),
+    "emby-api": (
+        "emby-app", "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner",
+        "emby-metadata", "emby-clouddrive",
+    ),
+    "linlang-server": (
+        "emby-app", "emby-core", "emby-db", "emby-media", "emby-scanner", "emby-metadata",
+        "emby-clouddrive", "emby-api",
+    ),
+}
+W0_TEST_DEPENDENCIES = (
+    "emby-app", "emby-api", "emby-clouddrive", "emby-core", "emby-db", "emby-media",
+    "emby-metadata",
+)
+W0_PRODUCTION_EDGES = {
+    (source, target) for source, targets in W0_DEPENDENCIES.items() for target in targets
+}
 
 
 def load_guard_module():
@@ -74,6 +105,410 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         self.assertEqual(status, 1, output)
         self.assertIn(f"{path}:{line}: {rule}: ", output)
         self.assertEqual(output.count(f": {rule}: "), 1, output)
+
+    def write_b15_workspace(self, *, baseline: bool = False) -> None:
+        """Opt into the complete W0 graph without changing the minimal legacy fixture."""
+        members = {name: f"crates/{name}" for name in W0_DEPENDENCIES}
+        members["linlang-server"] = "crates/emby-server"
+        members["emby-integration-tests"] = "tests"
+        self.write("Cargo.toml", f"""[workspace]
+resolver = "2"
+members = {json.dumps(list(members.values()))}
+[workspace.dependencies]""")
+        for name, member in members.items():
+            targets = W0_TEST_DEPENDENCIES if member == "tests" else W0_DEPENDENCIES[name]
+            manifest = [
+                "[package]", f'name = "{name}"', 'version = "0.1.0"', 'edition = "2024"',
+                "[dependencies]",
+            ]
+            for target in targets:
+                path = pathlib.Path(os.path.relpath(members[target], member)).as_posix()
+                manifest.append(f'{target} = {{ path = "{path}" }}')
+            self.write(f"{member}/Cargo.toml", "\n".join(manifest))
+            if name == "linlang-server":
+                self.write(f"{member}/src/main.rs", "fn main() {}")
+            else:
+                self.write(f"{member}/src/lib.rs", "")
+
+        self.write("crates/emby-core/src/lib.rs", "pub mod state;")
+        self.write("crates/emby-core/src/state/mod.rs", """pub struct AppState {
+    pub db: u32,
+    pub config: u32,
+    epoch: u32,
+}""")
+        self.write(f"{API}/src/lib.rs", "pub mod state;\npub mod routes;")
+        self.write(f"{API}/src/state/mod.rs", """use emby_core::state::AppState;
+pub struct ApiState {
+    pub inner: AppState,
+    pub sessions: u32,
+    secret: u32,
+}""")
+        routers = ("items", "sessions", "images", "library", "taxonomy")
+        self.write(f"{ROUTES}/mod.rs", "\n".join(f"mod {name};" for name in routers))
+        for name in routers:
+            self.write(f"{ROUTES}/{name}/mod.rs", "")
+        (self.root / "scripts").mkdir()
+        if baseline:
+            self.write_b15_baseline()
+
+    def write_b15_baseline(self) -> None:
+        output = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(output):
+            try:
+                status = self.guard.main(["--root", str(self.root), "--write-b15-baseline"])
+            except SystemExit as error:
+                status = error.code
+        self.assertEqual(status, 0, output.getvalue())
+        self.assertTrue((self.root / B15_BASELINE).is_file(), output.getvalue())
+
+    def append_fixture(self, relative: str, declarations: str) -> int:
+        """Return the first line of the added declarations for diagnostic checks."""
+        source = (self.root / relative).read_text(encoding="utf-8")
+        self.write(relative, source + declarations)
+        return source.count("\n") + 1
+
+    def b15_failure(self) -> str:
+        status, output = self.run_guard()
+        self.assertEqual(status, 1, output)
+        return output
+
+    def assert_b15_diagnostic(
+        self, output: str, path: str, line: int, rule: str, *details: str
+    ) -> None:
+        prefix = f"{path}:{line}: {rule}: "
+        self.assertRegex(output, rf"(?m)^{re.escape(prefix)}.*" + ".*".join(map(re.escape, details)))
+
+    def test_b15_resolves_workspace_alias_target_and_optional_edges(self) -> None:
+        self.write_b15_workspace()
+        self.append_fixture("Cargo.toml", """database = { package = "emby-db", version = "0.1.0" }
+scan = { path = "crates/emby-scanner" }
+unused = { package = "emby-metadata", path = "crates/emby-metadata" }""")
+        source = "emby-clouddrive"
+        path = f"crates/{source}/Cargo.toml"
+        original = W0_PRODUCTION_EDGES | {
+            ("emby-integration-tests", target) for target in W0_TEST_DEPENDENCIES
+        }
+        self.assertEqual(self.guard.workspace_edges(self.root), original)
+        self.write_b15_baseline()
+        first = self.append_fixture(path, """\
+media = { package = "emby-media", path = "../emby-media", optional = true }
+database = { workspace = true }
+scan = { workspace = true }
+[target.'cfg(unix)'.build-dependencies]
+alias = { package = "emby-app", path = "../emby-app" }""")
+        targets = {0: "emby-media", 1: "emby-db", 2: "emby-scanner", 4: "emby-app"}
+        packages = self.guard.workspace_packages(self.root)
+        self.assertEqual(set(packages), {*W0_DEPENDENCIES, "emby-integration-tests"})
+        self.assertEqual(
+            self.guard.workspace_edges(self.root),
+            original | {(source, target) for target in targets.values()},
+        )
+        output = self.b15_failure()
+        for offset, target in targets.items():
+            with self.subTest(target=target):
+                self.assertEqual(packages[target], self.root / "crates" / target)
+                self.assert_b15_diagnostic(
+                    output, path, first + offset, "b15-dependency", source, target
+                )
+
+    def test_b15_resolves_path_package_name_instead_of_directory_name(self) -> None:
+        self.write_b15_workspace()
+        packages = self.guard.workspace_packages(self.root)
+        self.assertEqual(packages["linlang-server"], self.root / "crates/emby-server")
+        self.assertNotIn("emby-server", packages)
+        self.append_fixture("Cargo.toml", 'server = { path = "crates/emby-server" }')
+        self.write_b15_baseline()
+        path = "crates/emby-core/Cargo.toml"
+        manifest = (self.root / path).read_text(encoding="utf-8")
+        line = manifest.count("\n") + 1
+        for declaration in (
+            'emby-server = { path = "../emby-server" }',
+            "server = { workspace = true }",
+        ):
+            with self.subTest(declaration=declaration):
+                self.write(path, manifest + declaration)
+                edges = self.guard.workspace_edges(self.root)
+                self.assertEqual(
+                    {target for pkg, target in edges if pkg == "emby-core"},
+                    {"emby-dto", "linlang-server"},
+                )
+                self.assert_b15_diagnostic(
+                    self.b15_failure(), path, line, "b15-dependency", "emby-core", "linlang-server"
+                )
+
+    def test_b15_rejects_unknown_production_member(self) -> None:
+        self.write_b15_workspace(baseline=True)
+        workspace = (self.root / "Cargo.toml").read_text(encoding="utf-8")
+        self.write("Cargo.toml", workspace.replace('"tests"', '"crates/emby-mystery", "tests"'))
+        path = "crates/emby-mystery/Cargo.toml"
+        self.write(path, '[package]\nname = "emby-mystery"\nversion = "0.1.0"')
+        self.write("crates/emby-mystery/src/lib.rs", "")
+        self.assert_b15_diagnostic(self.b15_failure(), path, 2, "b15-workspace-member", "emby-mystery")
+
+    def test_b15_rejects_reverse_test_dependency(self) -> None:
+        self.write_b15_workspace(baseline=True)
+        target = "emby-integration-tests"
+        self.assertEqual(self.guard.workspace_packages(self.root)[target], self.root / "tests")
+        for source, declaration in (
+            ("emby-core", 'suite = { path = "../../tests" }'),
+            ("emby-db", """[dev-dependencies]
+suite = { package = "emby-integration-tests", path = "../../tests" }"""),
+        ):
+            with self.subTest(source=source):
+                path = f"crates/{source}/Cargo.toml"
+                line = self.append_fixture(path, declaration) + declaration.count("\n")
+                self.assertIn((source, target), self.guard.workspace_edges(self.root))
+                self.assert_b15_diagnostic(
+                    self.b15_failure(), path, line, "b15-dependency", source, target
+                )
+
+    def test_b15_rejects_production_dependency_on_server(self) -> None:
+        self.write_b15_workspace(baseline=True)
+        path = "crates/emby-core/Cargo.toml"
+        first = self.append_fixture(path, """[dev-dependencies]
+server = { package = "linlang-server", path = "../emby-server" }""")
+        self.assert_b15_diagnostic(
+            self.b15_failure(), path, first + 1, "b15-dependency", "emby-core", "linlang-server"
+        )
+
+    def test_b15_detects_dependency_cycle_with_full_path(self) -> None:
+        cycles = self.guard.dependency_cycles({("a", "b"), ("b", "c"), ("c", "a")})
+        self.assertEqual(cycles, [["a", "b", "c", "a"]])
+        self.write_b15_workspace(baseline=True)
+        self.append_fixture("crates/emby-core/Cargo.toml", 'emby-db = { path = "../emby-db" }')
+        self.assertRegex(
+            self.b15_failure(),
+            r"(?m)^.*Cargo\.toml:\d+: b15-dependency-cycle: .*emby-core -> emby-db -> emby-core",
+        )
+
+    def test_b15_state_access_baseline_rejects_new_field_use(self) -> None:
+        self.write_b15_workspace()
+        self.append_fixture(f"{API}/src/state/mod.rs", """impl std::ops::Deref for ApiState {
+    type Target = AppState;
+    fn deref(&self) -> &AppState { &self.inner }
+}""")
+        path = f"{ROUTES}/items/mod.rs"
+        source = """use emby_core::state::AppState;
+use crate::state::ApiState;
+fn load(state: &AppState) { let _ = state.db; }"""
+        self.write(path, source)
+        old_key = "emby-api / routes::items / load / AppState / db"
+        self.assertEqual(self.guard.collect_state_uses(self.root)[old_key], 1)
+        self.write_b15_baseline()
+        baseline = self.root / B15_BASELINE
+        saved = baseline.read_bytes()
+        snapshot = json.loads(saved)
+        self.assertCountEqual(snapshot["state_fields"]["AppState"], ["db", "config", "epoch"])
+        self.assertCountEqual(snapshot["state_fields"]["ApiState"], ["inner", "sessions", "secret"])
+        self.assertEqual(snapshot["state_uses"][old_key]["count"], 1)
+
+        # Detect even a byte-for-byte rewrite by the default command.
+        os.utime(baseline, (0, 0))
+        modified = baseline.stat().st_mtime_ns
+        self.assert_clean()
+        self.assertEqual(baseline.stat().st_mtime_ns, modified)
+        self.write(path, "// Move the same access to a different line.\n\n" + source)
+        self.assert_clean()
+        self.assertEqual(self.guard.collect_state_uses(self.root)[old_key], 1)
+
+        first = self.append_fixture(path, """fn direct(state: &AppState) { let _ = state.config; }
+fn via_deref(state: &ApiState) { let _ = state.db; }
+fn explicit(state: &ApiState) { let _ = state.inner.config; }
+fn sessions(state: &ApiState) { let _ = state.sessions; }""")
+        uses = self.guard.collect_state_uses(self.root)
+        output = self.b15_failure()
+        for offset, access in enumerate((
+            "direct / AppState / config", "via_deref / AppState / db",
+            "explicit / AppState / config", "sessions / ApiState / sessions",
+        )):
+            with self.subTest(access=access):
+                key = f"emby-api / routes::items / {access}"
+                self.assertEqual(uses[key], 1)
+                self.assert_b15_diagnostic(output, path, first + offset, "b15-state-use", key)
+        self.assertEqual(baseline.read_bytes(), saved)
+        self.assertEqual(baseline.stat().st_mtime_ns, modified)
+
+    def test_b15_route_edges_resolve_super_grouped_imports_and_reexports(self) -> None:
+        self.write_b15_workspace(baseline=True)
+        path = f"{ROUTES}/sessions/mod.rs"
+        nested = f"{ROUTES}/sessions/detail.rs"
+        self.write(path, """mod detail;
+use super::images as img;
+use crate::routes::{items::load, taxonomy::{self, tag as t}};
+pub use crate::routes::images::save_remote_image;
+pub(super) use super::library::stable_tag;
+fn show() {
+    crate::routes::items::lookup();
+    super::images::thumbnail();
+    img::helper();
+    taxonomy::search();
+}""")
+        self.write(nested, "fn cover() { super::super::images::cover(); }")
+        expected = {
+            "sessions / items / load": (path, 3),
+            "sessions / taxonomy / tag": (path, 3),
+            "sessions / images / save_remote_image": (path, 4),
+            "sessions / library / stable_tag": (path, 5),
+            "sessions / items / lookup": (path, 7),
+            "sessions / images / thumbnail": (path, 8),
+            "sessions / images / helper": (path, 9),
+            "sessions / taxonomy / search": (path, 10),
+            "sessions / images / cover": (nested, 1),
+        }
+        self.assertEqual(self.guard.collect_route_edges(self.root), {key: 1 for key in expected})
+        output = self.b15_failure()
+        for key, (file, line) in expected.items():
+            with self.subTest(key=key):
+                self.assert_b15_diagnostic(output, file, line, "b15-route-edge", key)
+
+    def test_b15_route_edges_ignore_same_router_helpers(self) -> None:
+        self.write_b15_workspace()
+        self.assertEqual(self.guard.collect_route_edges(self.root), {})
+        self.write_b15_baseline()
+        self.write(f"{ROUTES}/items/mod.rs", """mod helper;
+mod dto;
+mod detail;
+fn shared() {}""")
+        self.write(f"{ROUTES}/items/helper.rs", "pub(super) fn foo() {}")
+        self.write(f"{ROUTES}/items/dto.rs", "pub(super) fn bar() {}")
+        self.write(f"{ROUTES}/items/detail.rs", """use super::helper::foo;
+use crate::routes::items::dto::bar;
+use super::super::items::shared;
+pub(in crate::routes::items) fn baz() {
+    super::helper::foo();
+    crate::routes::items::dto::bar();
+    foo();
+    bar();
+    shared();
+}""")
+        self.assertEqual(self.guard.collect_route_edges(self.root), {})
+        self.assert_clean()
+
+    def test_b15_baseline_allows_removal_but_not_replacement(self) -> None:
+        self.write_b15_workspace()
+        path = f"{ROUTES}/items/mod.rs"
+        old = "let _ = state.db; crate::routes::images::load();"
+        new = "let _ = state.config; crate::routes::images::save();"
+
+        def write_handler(body: str) -> None:
+            self.write(path, f"""use emby_core::state::AppState;
+fn show(state: &AppState) {{ {body} }}""")
+
+        write_handler(old)
+        self.write_b15_baseline()
+        saved = (self.root / B15_BASELINE).read_bytes()
+        self.assert_clean()
+        state = "emby-api / routes::items / show / AppState / "
+        route = "items / images / "
+        self.assertEqual(self.guard.collect_state_uses(self.root), {state + "db": 1})
+        self.assertEqual(self.guard.collect_route_edges(self.root), {route + "load": 1})
+        write_handler("")
+        self.assertEqual(self.guard.collect_state_uses(self.root), {})
+        self.assertEqual(self.guard.collect_route_edges(self.root), {})
+        self.assert_clean()
+        self.assertEqual((self.root / B15_BASELINE).read_bytes(), saved)
+
+        for body, field, symbol, count in (
+            (new, "config", "save", 1),
+            (old + " " + old, "db", "load", 2),
+        ):
+            with self.subTest(body=body):
+                write_handler(body)
+                self.assertEqual(self.guard.collect_state_uses(self.root), {state + field: count})
+                self.assertEqual(self.guard.collect_route_edges(self.root), {route + symbol: count})
+                output = self.b15_failure()
+                self.assert_b15_diagnostic(output, path, 2, "b15-state-use", state + field)
+                self.assert_b15_diagnostic(output, path, 2, "b15-route-edge", route + symbol)
+
+    def test_b15_ignores_comments_strings_and_test_only_modules(self) -> None:
+        self.write_b15_workspace(baseline=True)
+        path = f"{ROUTES}/items/mod.rs"
+        self.write(path, r'''use emby_core::state::AppState;
+fn live(state: &AppState) {
+    // state.db; use crate::routes::images::line;
+    /* outer /* nested */ state.db; use crate::routes::images::block; */
+    let _ = "state.db; use crate::routes::images::quoted;";
+    let _ = r##"state.db; use crate::routes::images::raw;"##;
+}
+#[cfg(test)] mod tests {
+    use super::AppState;
+    use crate::routes::images::inline;
+    fn read(state: &AppState) { let _ = state.db; }
+}
+#[test] fn sync_test() {
+    use crate::routes::images::sync;
+    let state: &AppState = todo!();
+    let _ = state.db;
+}
+#[tokio::test] async fn async_test() {
+    use crate::routes::images::asynchronous;
+    let state: &AppState = todo!();
+    let _ = state.db;
+}
+#[cfg(test)] mod test_helpers;''')
+        self.write(f"{ROUTES}/items/test_helpers.rs", """use emby_core::state::AppState;
+use crate::routes::images::external;
+fn read(state: &AppState) { let _ = state.db; }""")
+        self.assertEqual(self.guard.collect_state_uses(self.root), {})
+        self.assertEqual(self.guard.collect_route_edges(self.root), {})
+        self.assert_clean()
+
+        # The same external file is in scope when its declaration loses the gate.
+        self.write(path, "mod test_helpers;")
+        self.assertEqual(self.guard.collect_state_uses(self.root), {
+            "emby-api / routes::items::test_helpers / read / AppState / db": 1,
+        })
+        self.assertEqual(self.guard.collect_route_edges(self.root), {"items / images / external": 1})
+
+    def test_repository_b15_baseline_snapshot_is_complete_and_portable(self) -> None:
+        root = self.guard.ROOT
+        path = root / B15_BASELINE
+        self.assertTrue(path.is_file(), path)
+        raw = path.read_bytes().decode("utf-8")
+        snapshot = json.loads(raw)
+        self.assertEqual(raw, json.dumps(snapshot, sort_keys=True, ensure_ascii=False, indent=2) + "\n")
+        self.assertNotIn(str(root), raw)
+        self.assertNotRegex(raw, r'"(?:/|[A-Za-z]:[\\/])')
+
+        for crate, name, count in (("emby-core", "AppState", 61), ("emby-api", "ApiState", 34)):
+            source = (root / "crates" / crate / "src/state/mod.rs").read_text(encoding="utf-8")
+            body = source.split(f"pub struct {name} {{", 1)[1].split("\n}", 1)[0]
+            fields = re.findall(r"^    (?:pub(?:\(crate\))? )?(\w+):", body, re.MULTILINE)
+            self.assertEqual(len(fields), count)
+            self.assertCountEqual(snapshot["state_fields"][name], fields)
+
+        self.assertEqual(len(snapshot["production_packages"]), 10)
+        self.assertCountEqual(snapshot["production_packages"], W0_DEPENDENCIES)
+        self.assertEqual(len(snapshot["production_edges"]), 31)
+        self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
+        audit = snapshot["manual_audit"]
+        self.assertIsInstance(audit["limitations"], list)
+        self.assertTrue(audit["limitations"])
+        self.assertIsInstance(audit["candidates"], dict)
+        for site, reasons in audit["candidates"].items():
+            self.assertEqual(len(site.split(" / ")), 3, site)
+            self.assertIsInstance(reasons, list)
+            self.assertTrue(reasons, site)
+        for section in ("state_uses", "route_edges"):
+            self.assertTrue(snapshot[section])
+            for key, entry in snapshot[section].items():
+                self.assertGreater(entry["count"], 0, key)
+                self.assertTrue(entry["wave"], key)
+        pairs = set()
+        for key in snapshot["route_edges"]:
+            source, target, symbol = key.split(" / ")
+            self.assertTrue(symbol, key)
+            pairs.add((source, target))
+        for left, right in (
+            ("items", "sessions"), ("items", "taxonomy"), ("items", "images"),
+            ("items", "external_lists"), ("external_lists", "virtual_libraries"),
+            ("images", "taxonomy"), ("images", "external_lists"), ("images", "library"),
+            ("virtual_libraries", "library"),
+        ):
+            with self.subTest(left=left, right=right):
+                self.assertIn((left, right), pairs)
+                self.assertIn((right, left), pairs)
+        self.assertEqual(list(self.guard.b15_violations(root)), [])
 
     def test_clean_workspace(self) -> None:
         self.write(f"{APP}/Cargo.toml", """\

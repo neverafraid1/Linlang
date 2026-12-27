@@ -4,13 +4,16 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shlex
 import sys
 import tomllib
+from collections import ChainMap, defaultdict
 from itertools import pairwise
 from pathlib import Path
+from typing import NamedTuple
 
 try:
     from rust_lex import (
@@ -24,6 +27,46 @@ except ModuleNotFoundError:  # Loaded from the repository root by unittest.
 ROOT = Path(__file__).resolve().parents[1]
 # Post-extraction baseline in crates/emby-api/src/routes/ (down from 12 to 7).
 MAX_API_ROUTE_COMPLEXITY_EXEMPTIONS = 7
+B15_BASELINE = "scripts/b15-boundaries.json"
+B15_PRODUCTION_MEMBERS = {
+    "emby-dto": "crates/emby-dto",
+    "emby-core": "crates/emby-core",
+    "emby-db": "crates/emby-db",
+    "emby-scanner": "crates/emby-scanner",
+    "emby-media": "crates/emby-media",
+    "emby-metadata": "crates/emby-metadata",
+    "emby-clouddrive": "crates/emby-clouddrive",
+    "emby-app": "crates/emby-app",
+    "emby-api": "crates/emby-api",
+    "linlang-server": "crates/emby-server",
+}
+B15_ALLOWED_INTERNAL = {
+    "emby-dto": set(),
+    "emby-core": {"emby-dto"},
+    "emby-db": {"emby-core"},
+    "emby-scanner": {"emby-core"},
+    "emby-media": {"emby-core", "emby-dto"},
+    "emby-metadata": {"emby-core", "emby-db", "emby-scanner"},
+    "emby-clouddrive": {"emby-dto"},
+    "emby-app": {
+        "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner", "emby-metadata",
+    },
+    "emby-api": {
+        "emby-app", "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner",
+        "emby-metadata", "emby-clouddrive",
+    },
+    "linlang-server": {
+        "emby-app", "emby-core", "emby-db", "emby-media", "emby-scanner", "emby-metadata",
+        "emby-clouddrive", "emby-api",
+    },
+}
+B15_TEST_MEMBERS = {"emby-integration-tests": "tests"}
+B15_ALLOWED_TEST_INTERNAL = {
+    "emby-integration-tests": {
+        "emby-app", "emby-api", "emby-clouddrive", "emby-core", "emby-db", "emby-media",
+        "emby-metadata",
+    },
+}
 LOWER_CRATES = (
     "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner",
     "emby-metadata", "emby-clouddrive",
@@ -97,17 +140,29 @@ def dependency_line(source: str, keys: tuple[str, ...]) -> int:
     return 1
 
 
-def dependencies(manifest: dict, inherited: dict):
-    """Resolve package aliases while keeping the local key for diagnostics."""
+def dependencies(
+    manifest: dict, inherited: dict, *,
+    manifest_dir: Path | None = None, workspace_root: Path | None = None,
+):
+    """Retain the local declaration keys even when Cargo resolves a different package."""
     scopes = [((), manifest)]
     for target, tables in manifest.get("target", {}).items():
         scopes.append((("target", target), tables))
     for prefix, scope in scopes:
         for table in DEPENDENCY_TABLES:
             for name, spec in scope.get(table, {}).items():
+                base = manifest_dir
                 if isinstance(spec, dict) and spec.get("workspace"):
                     spec = inherited.get(name, spec)
-                package = spec.get("package", name) if isinstance(spec, dict) else name
+                    base = workspace_root
+                package = name
+                if isinstance(spec, dict):
+                    package = spec.get("package", name)
+                    if base is not None and "path" in spec:
+                        target = base / spec["path"] / "Cargo.toml"
+                        if target.is_file():
+                            data = tomllib.loads(target.read_text(encoding="utf-8"))
+                            package = data.get("package", {}).get("name", package)
                 yield (*prefix, table, name), package
 
 
@@ -119,6 +174,101 @@ def workspace_members(root: Path, patterns: list[str]):
                 yield manifest.parent.relative_to(root).as_posix()
         else:
             yield member
+
+
+def workspace_directories(root: Path, workspace: dict) -> list[str]:
+    members = set(workspace_members(root, workspace.get("members", [])))
+    members.difference_update(workspace_members(root, workspace.get("exclude", [])))
+    return sorted(members)
+
+
+def workspace_manifests(root: Path):
+    data = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+    workspace = data.get("workspace", {})
+    for directory in workspace_directories(root, workspace):
+        path = root / directory / "Cargo.toml"
+        source = path.read_text(encoding="utf-8") if path.is_file() else ""
+        manifest = tomllib.loads(source)
+        name = manifest.get("package", {}).get("name")
+        yield name, path, source, manifest, workspace.get("dependencies", {})
+
+
+def workspace_packages(root: Path) -> dict[str, Path]:
+    return {name: path.parent for name, path, *_ in workspace_manifests(root) if name}
+
+
+def internal_dependencies(root, members):
+    packages = {name for name, *_ in members if name}
+    for name, path, source, manifest, inherited in members:
+        if not name:
+            continue
+        for keys, target in dependencies(
+            manifest, inherited, manifest_dir=path.parent, workspace_root=root,
+        ):
+            if target in packages:
+                yield (name, target), path, dependency_line(source, keys)
+
+
+def workspace_edges(root: Path) -> set[tuple[str, str]]:
+    return {edge for edge, _, _ in internal_dependencies(root, list(workspace_manifests(root)))}
+
+
+def dependency_cycles(edges: set[tuple[str, str]]) -> list[list[str]]:
+    """Enumerate simple directed cycles, visiting each only from its smallest node."""
+    successors = defaultdict(list)
+    for source, target in sorted(edges):
+        successors[source].append(target)
+    cycles = []
+
+    def visit(node):
+        for target in successors.get(node, ()):
+            if target == start:
+                cycles.append([*path, start])
+            elif target > start and target not in path:
+                path.append(target)
+                visit(target)
+                path.pop()
+
+    for start in successors:
+        path = [start]
+        visit(start)
+    return cycles
+
+
+def workspace_violations(root: Path, members, declarations):
+    rule = "b15-workspace-member"
+    expected = B15_PRODUCTION_MEMBERS | B15_TEST_MEMBERS
+    registered = set()
+    for name, path, source, _, _ in members:
+        directory = path.parent.relative_to(root).as_posix()
+        line = dependency_line(source, ("package", "name"))
+        if not name:
+            yield path, line, rule, f"missing member manifest or package.name for {directory}"
+        elif name not in expected:
+            yield path, line, rule, f"unregistered workspace package {name} at {directory}"
+        elif directory != expected[name]:
+            yield path, line, rule, f"{name} must be at {expected[name]}, found {directory}"
+        else:
+            registered.add(name)
+    for name in sorted(expected.keys() - registered):
+        yield root / "Cargo.toml", 1, rule, f"missing workspace member {name} at {expected[name]}"
+
+    allowed = B15_ALLOWED_INTERNAL | B15_ALLOWED_TEST_INTERNAL
+    locations = {}
+    for (source, target), path, line in declarations:
+        locations.setdefault((source, target), (path, line))
+        if target in allowed.get(source, ()):
+            continue
+        reason = ""
+        if target == "linlang-server":
+            reason = " (reverse dependency on the server)"
+        elif target in B15_TEST_MEMBERS:
+            reason = " (reverse dependency on the integration tests)"
+        yield path, line, "b15-dependency", f"{source} must not depend on {target}{reason}"
+
+    for cycle in dependency_cycles(set(locations)):
+        path, line = locations[cycle[0], cycle[1]]
+        yield path, line, "b15-dependency-cycle", f"dependency cycle detected: {' -> '.join(cycle)}"
 
 
 def docker_cache_inputs(path: Path):
@@ -161,9 +311,7 @@ def dockerfile_violations(root: Path, workspace: dict):
         yield path, 1, rule, "missing cargo build for dependency cache"
         return
     copies, stubs = inputs
-    members = set(workspace_members(root, workspace.get("members", [])))
-    members.difference_update(workspace_members(root, workspace.get("exclude", [])))
-    for member in sorted(members):
+    for member in workspace_directories(root, workspace):
         manifest = (f"{member}/Cargo.toml", f"{member}/")
         if manifest not in copies:
             yield path, 1, rule, f"missing COPY {manifest[0]} {manifest[1]} before first cargo build"
@@ -195,7 +343,9 @@ def manifest_violations(root: Path):
         except tomllib.TOMLDecodeError as error:
             yield path, 1, rule, f"invalid Cargo manifest: {error}"
             continue
-        for keys, package in dependencies(manifest, inherited):
+        for keys, package in dependencies(
+            manifest, inherited, manifest_dir=path.parent, workspace_root=root,
+        ):
             name = keys[-1]
             if name in forbidden or package in forbidden:
                 line = dependency_line(source, keys)
@@ -210,7 +360,9 @@ def manifest_violations(root: Path):
         except tomllib.TOMLDecodeError as error:
             yield tests_manifest, 1, "tests-manifest", f"invalid Cargo manifest: {error}"
         else:
-            for keys, package in dependencies(manifest, inherited):
+            for keys, package in dependencies(
+                manifest, inherited, manifest_dir=tests_manifest.parent, workspace_root=root,
+            ):
                 name = keys[-1]
                 if name == "sea-orm" or package == "sea-orm":
                     line = dependency_line(source, keys)
@@ -911,6 +1063,580 @@ def raw_sql_violations(path, words, lines, guards):
         prev_call_line = line
 
 
+# B-15 uses lexical evidence only. Keep positions for diagnostics, never for matching.
+STATE_SOURCES = {
+    "AppState": "crates/emby-core/src/state/mod.rs",
+    "ApiState": "crates/emby-api/src/state/mod.rs",
+}
+Location = tuple[Path, int]
+Occurrences = dict[str, list[Location]]
+
+
+class RustFile(NamedTuple):
+    words: list[str]
+    lines: list[int]
+    pairs: dict[int, int]
+
+
+def active_rust(words, lines, pairs) -> RustFile:
+    """Remove attributes and test-only items while preserving original source lines."""
+    active, numbers = [], []
+    i = 0
+    while i < len(words):
+        if words[i] == "#":
+            end, attrs = attributes(words, pairs, i)
+            if attrs:
+                if any(test_only(a) or a[:3] == ["tokio", "::", "test"] for _, _, a in attrs):
+                    end = skip_test_item(words, pairs, end, attrs[0][1])
+                i = end
+                continue
+        active.append(words[i])
+        numbers.append(lines[i])
+        i += 1
+    return RustFile(active, numbers, delimiter_pairs(active))
+
+
+def production_sources(src: Path) -> dict[Path, RustFile]:
+    files, modules = {}, {}
+    for path in sorted(src.rglob("*.rs")):
+        words, lines = lex(path.read_text(encoding="utf-8"))
+        pairs = delimiter_pairs(words)
+        directory = path.parent
+        if path.name != "mod.rs" and path not in (src / "lib.rs", src / "main.rs"):
+            directory = path.with_suffix("")
+        modules[path] = list(module_declarations(words, pairs, directory, path.parent))
+        files[path] = RustFile(words, lines, pairs)
+    excluded = test_only_modules(src, modules)
+    return {path: active_rust(*file) for path, file in files.items() if path not in excluded}
+
+
+def struct_fields(file: RustFile):
+    """Yield named structs and field positions, independent of field visibility."""
+    words, _, pairs = file
+    for i, word in enumerate(words):
+        if word != "struct" or i + 1 >= len(words):
+            continue
+        body = type_boundary(words, pairs, i + 2, ("(", "{", ";"))
+        if body not in pairs or words[body] != "{":
+            continue
+        fields = {}
+        for start, end in field_ranges(words, pairs, body):
+            colon = type_boundary(words, pairs, start, (":", ",", "}"))
+            if start < colon < end:
+                fields[words[colon - 1]] = (colon - 1, words[colon + 1:end])
+        yield words[i + 1], fields
+
+
+def state_declarations(root: Path) -> dict[str, dict[str, Location]]:
+    result = {}
+    for name, relative in STATE_SOURCES.items():
+        path = root / relative
+        if not path.is_file():
+            continue
+        words, lines = lex(path.read_text(encoding="utf-8"))
+        file = active_rust(words, lines, delimiter_pairs(words))
+        for struct, fields in struct_fields(file):
+            if struct == name:
+                result[name] = {key: (path, file.lines[pos]) for key, (pos, _) in fields.items()}
+    return result
+
+
+def receiver_type(tokens):
+    """Peel references, lifetimes, paths and transparent wrappers."""
+    i = 0
+    while i < len(tokens):
+        if tokens[i] in ("&", "mut", "::"):
+            i += 1
+        elif tokens[i] == "'":
+            i += 2
+        elif tokens[i].isidentifier():
+            path = rust_path(tokens, i)
+            i += len(path) * 2 - 1
+            if path[-1] not in ("Arc", "Box", "State") or tokens[i:i + 1] != ["<"]:
+                return path[-1]
+            i += 1
+        else:
+            break
+    return None
+
+
+def state_containers(files):
+    """Follow crate-local field chains such as PostScan.scan -> LibraryScan.state."""
+    containers = defaultdict(dict)
+    for file in files.values():
+        for struct, fields in struct_fields(file):
+            for name, (_, tokens) in fields.items():
+                kind = receiver_type(tokens)
+                if kind:
+                    containers[struct][name] = kind
+    return containers
+
+
+def impl_type(words, pairs, start):
+    # impl<'a> Trait<T> for Context<'a> where ...
+    if words[start:start + 1] == ["<"]:
+        start = type_boundary(words, pairs, start + 1, (">",)) + 1
+    stop = type_boundary(words, pairs, start, ("for", "where", "{", ";"))
+    if words[stop:stop + 1] == ["for"]:
+        start = stop + 1
+    return receiver_type(words[start:item_boundary(words, pairs, start)])
+
+
+def function_parameters(file, opening, owner):
+    words, _, pairs = file
+    bindings = {}
+    for start, end in field_ranges(words, pairs, opening):
+        colon = type_boundary(words, pairs, start, (":", ",", ")"))
+        pattern = words[start:colon]
+        if "self" in pattern:
+            bindings["self"] = owner
+        elif pattern and colon < end:
+            # State(value): State<ApiState> binds value inside the handler.
+            name = pattern[-2] if pattern[-1] == ")" and len(pattern) >= 3 else pattern[-1]
+            kind = receiver_type(words[colon + 1:end])
+            bindings[name] = owner if kind == "Self" else kind
+    return bindings
+
+
+def field_type(kind, field, containers):
+    if kind == "ApiState" and field == "inner":
+        return "AppState"
+    return containers.get(kind, {}).get(field)
+
+
+def initializer_type(words, pairs, start, bindings, containers, owner):
+    """Infer simple constructors and borrows/clones of already typed receivers."""
+    i = start
+    while i < len(words) and words[i] in ("&", "mut", "*"):
+        i += 1
+    if i >= len(words) or not words[i].isidentifier():
+        return None
+    path = rust_path(words, i)
+    i += 2 * len(path) - 1
+    if path[-1] in ("new", "clone") and len(path) > 1 and i in pairs:
+        kind = path[-2]
+        if kind in ("Arc", "Box"):
+            kind = initializer_type(words, pairs, i + 1, bindings, containers, owner)
+        i = pairs[i] + 1
+    elif words[i:i + 1] == ["{"]:
+        kind = path[-1]
+    else:
+        kind = bindings.get(path[0])
+    if kind == "Self":
+        kind = owner
+    while kind and words[i:i + 1] == ["."] and i + 1 < len(words):
+        field = words[i + 1]
+        i += 2
+        if i in pairs and words[i] == "(":
+            if field != "clone" and not field.startswith("with_"):
+                return None
+            i = pairs[i] + 1
+        else:
+            kind = field_type(kind, field, containers)
+    return kind
+
+
+def statement_end(words, pairs, start):
+    """Skip balanced expressions and grouped imports up to the outer semicolon."""
+    while start < len(words) and words[start] not in (";", "}"):
+        start = pairs.get(start, start) + 1
+    return start
+
+
+def local_binding(file, start, bindings, containers, owner):
+    words, _, pairs = file
+    sep = type_boundary(words, pairs, start, (":", "=", ";", "}"))
+    if sep >= len(words) or words[sep] not in (":", "="):
+        return None
+    if words[start] == "(":
+        # AppState::new returns (state, activity_rx, playback_progress_rx).
+        name = start + 1
+    elif words[start:start + 2] == ["State", "("]:
+        name = start + 2
+    elif words[start + 1:start + 2] == ["{"]:
+        name = start
+    elif words[sep - 1].isidentifier():
+        name = sep - 1
+    else:
+        return None
+    if words[name] == "mut":
+        name += 1
+    if words[sep] == ":":
+        stop = type_boundary(words, pairs, sep + 1, ("=", ";"))
+        kind = receiver_type(words[sep + 1:stop])
+    else:
+        kind = initializer_type(words, pairs, sep + 1, bindings, containers, owner)
+    # A shadowing let does not take effect inside its own initializer.
+    end = statement_end(words, pairs, sep + 1)
+    if words[end:end + 1] == [";"]:
+        if words[start + 1:start + 2] == ["{"] and start + 1 in pairs:
+            struct = containers.get(words[start], {})
+            fields = {}
+            for a, b in field_ranges(words, pairs, start + 1):
+                if a < b and words[a] in struct and words[b - 1].isidentifier():
+                    fields[words[b - 1]] = struct[words[a]]
+            return end, fields
+        return end, {words[name]: kind}
+    return None
+
+
+def method_call(words, field):
+    return words[field + 1:field + 2] == ["("] or words[field + 1:field + 3] == ["::", "<"]
+
+
+def state_access(words, pos, bindings, containers, fields):
+    """Resolve a field at pos, including ctx.state.inner.db and ApiState autoderef."""
+    first = pos - 2
+    while first >= 2 and words[first - 1] == ".":
+        first -= 2
+    kind = bindings.get(words[first])
+    for i in range(first + 2, pos, 2):
+        kind = field_type(kind, words[i], containers)
+    field = words[pos]
+    if kind == "ApiState":
+        if (field == "inner" and words[pos + 1:pos + 2] == ["."] and pos + 2 < len(words)
+                and words[pos + 2] in fields["AppState"] and not method_call(words, pos + 2)):
+            return None  # Attribute the chained access to the actual AppState field.
+        if field in fields["ApiState"]:
+            return kind
+        kind = "AppState"
+    if kind == "AppState" and field in fields[kind]:
+        return kind
+    return None
+
+
+def scan_state_file(file, path, module, containers, fields, uses, candidates):
+    words, lines, pairs = file
+    names = fields["ApiState"].keys() | fields["AppState"].keys()
+    scopes, bodies, pending = [], {}, {}
+    owner, function, bindings = None, None, {}
+    for i, word in enumerate(words):
+        if i in pending:
+            bindings.update(pending.pop(i))
+        if word == "impl" and function is None:
+            body = item_boundary(words, pairs, i + 1)
+            if body in pairs and body not in bodies:
+                bodies[body] = (impl_type(words, pairs, i + 1), None, {})
+        elif word == "fn" and i + 1 < len(words) and words[i + 1].isidentifier():
+            args = type_boundary(words, pairs, i + 2, ("(", ";", "{"))
+            if args in pairs and words[args] == "(":
+                body = item_boundary(words, pairs, pairs[args] + 1)
+                if body in pairs:
+                    params = function_parameters(file, args, owner)
+                    bodies[body] = (owner, words[i + 1], params)
+        elif word == "{":
+            scopes.append((owner, function, bindings))
+            if i in bodies:
+                owner, function, bindings = bodies.pop(i)
+            else:
+                bindings = bindings.copy()
+        elif word == "}" and scopes:
+            owner, function, bindings = scopes.pop()
+        elif function and word == "let" and words[i - 1] not in ("if", "while", "&"):
+            binding = local_binding(file, i + 1, bindings, containers, owner)
+            if binding:
+                end, names_by_binding = binding
+                pending[end] = names_by_binding
+        elif function and word in names and i >= 2 and words[i - 1] == "." and not method_call(words, i):
+            kind = state_access(words, i, bindings, containers, fields)
+            site = f"{module} / {function}"
+            if kind:
+                uses[f"{site} / {kind} / {word}"].append((path, lines[i]))
+            elif words[i - 2] == ")":
+                candidates[site].add(f"call result .{word}")
+            elif (words[i - 2].endswith("state") or words[i - 2] in ("app", "inner")) and word != "inner":
+                candidates[site].add(f"unresolved {words[i - 2]}.{word}")
+        elif function and word == "app_state" and words[i - 1] == ".":
+            candidates[f"{module} / {function}"].add("app_state() return type")
+
+
+def scan_sources(root, fields):
+    uses, routes, candidates = defaultdict(list), {}, defaultdict(set)
+    for package, member in workspace_packages(root).items():
+        if package in B15_TEST_MEMBERS:
+            continue
+        src = member / "src"
+        files = production_sources(src)
+        if package == "emby-api":
+            routes = route_occurrences(root, files)
+        containers = state_containers(files)
+        for path, file in files.items():
+            module = "::".join(module_name(src, path)) or path.stem
+            scan_state_file(file, path, f"{package} / {module}", containers, fields, uses, candidates)
+    return uses, routes, candidates
+
+
+def collect_state_uses(root: Path) -> dict[str, int]:
+    fields = state_declarations(root)
+    uses, _, _ = scan_sources(root, {name: fields.get(name, {}) for name in STATE_SOURCES})
+    return {key: len(sites) for key, sites in uses.items()}
+
+
+class RouteReference(NamedTuple):
+    path: Path
+    line: int
+    module: tuple[str, ...]
+    scope: ChainMap
+    full: tuple[str, ...]
+    local: str | None
+    public: bool
+
+
+def route_references(src, path, file, aliases):
+    """Keep imports and qualified uses in their own block or inline module scope."""
+    words, lines, pairs = file
+    module = module_name(src, path)
+    scope = ChainMap(aliases[module])
+    stack = []
+    i = 0
+    while i < len(words):
+        public = words[i] == "pub"
+        if public:
+            i += 1
+            if i in pairs and words[i] == "(":
+                i = pairs[i] + 1  # Skip the visibility restriction in pub(in crate::routes::...).
+            if i == len(words):
+                break
+        if words[i] == "use":
+            end = statement_end(words, pairs, i + 1)
+            for full, local, line in parse_use_tree(words, lines, pairs, i + 1, end):
+                yield RouteReference(path, line, module, scope, full, local, public)
+            i = end + 1
+        elif words[i] == "{":
+            stack.append((module, scope))
+            if i >= 2 and words[i - 2] == "mod":
+                module = (*module, words[i - 1])
+                scope = ChainMap(aliases[module])
+            else:
+                scope = scope.new_child()
+            i += 1
+        elif words[i] == "}" and stack:
+            module, scope = stack.pop()
+            i += 1
+        elif words[i].isidentifier() and words[i + 1:i + 2] == ["::"]:
+            full = rust_path(words, i)
+            if len(full) > 1:
+                yield RouteReference(path, lines[i], module, scope, full, None, False)
+            i += 2 * len(full) - 1
+        else:
+            i += 1
+
+
+def resolve_route(ref, aliases, seen=frozenset()):
+    """Follow local aliases on demand, including declarations later in the file."""
+    if id(ref) in seen:
+        return ()
+    full = ref.full
+    if full[0] == "crate":
+        return full[1:]
+    if full[0] in ("self", "super"):
+        base = ref.module
+        if full[0] == "self":
+            full = full[1:]
+        while full and full[0] == "super":
+            base, full = base[:-1], full[1:]
+        if not full or full[0] not in aliases[base]:
+            return base + full
+        binding = aliases[base][full[0]]
+    else:
+        binding = ref.scope.get(full[0])
+        if binding is None:
+            return ()
+    target = resolve_route(binding, aliases, seen | {id(ref)})
+    return target + full[1:] if target else ()
+
+
+def route_occurrences(root: Path, files=None) -> Occurrences:
+    src = root / B15_PRODUCTION_MEMBERS["emby-api"] / "src"
+    routes = src / "routes"
+    aliases = defaultdict(dict)
+    refs = []
+    if files is None:
+        files = production_sources(src)
+    for path, file in files.items():
+        if path.is_relative_to(routes) and path != routes / "mod.rs":
+            refs.extend(route_references(src, path, file, aliases))
+
+    for ref in refs:
+        if ref.local not in (None, "*", "_"):
+            ref.scope[ref.local] = ref
+
+    result = defaultdict(list)
+    for ref in refs:
+        full = resolve_route(ref, aliases)
+        if len(full) < 2 or full[0] != "routes" or full[1] in ("*", ref.module[1]):
+            continue
+        if len(full) == 2 and not (ref.local and ref.public):
+            continue
+        symbol = "::".join(full[2:]) or "self"
+        result[f"{ref.module[1]} / {full[1]} / {symbol}"].append((ref.path, ref.line))
+    return result
+
+
+def collect_route_edges(root: Path) -> dict[str, int]:
+    return {key: len(sites) for key, sites in route_occurrences(root).items()}
+
+
+CATALOG_PLAYBACK_MODULES = {
+    "items", "browse", "collections", "playlists", "views", "library", "virtual_libraries",
+    "external_lists", "taxonomy", "images", "access", "display", "misc", "sessions", "streaming",
+    "videos", "media_info", "subtitles", "encoding", "direct_link", "range", "playback_reporting",
+    "scrobble", "users", "devices", "cover_generator", "image_store", "media_read", "bif",
+    "item_dto", "library_helpers", "resource_ids", "smart_collections", "track_selection",
+    "user_helpers", "media_io",
+}
+
+
+def cleanup_wave(key: str) -> str:
+    parts = key.split(" / ")
+    if len(parts) == 3:
+        source, target, _ = parts
+        if source in CATALOG_PLAYBACK_MODULES or target in CATALOG_PLAYBACK_MODULES:
+            return "W3"
+        return "W4" if "metadata" in (source, target) else "W5"
+
+    package, module = parts[:2]
+    domain = module.removeprefix("routes::").split("::")[0]
+    if ((package == "emby-db" and module.startswith("repo::tasks"))
+            or (package == "linlang-server" and domain == "scheduled_tasks")
+            or parts[:3] == ["linlang-server", "workers", "start_scheduled_task_runner"]
+            or (package == "emby-api" and module.startswith("routes::system::tasks"))):
+        return "W1"
+    if (package == "emby-core" or (package == "emby-metadata" and domain == "provider")
+            or (package == "emby-api" and domain in ("middleware", "state"))):
+        return "W2"
+    if domain in CATALOG_PLAYBACK_MODULES:
+        return "W3"
+    if domain in ("metadata", "metadata_scrape", "opensubtitles", "scraper",
+                  "metadata_resume", "episode_catch_up"):
+        return "W4"
+    return "W5"
+
+
+def b15_snapshot(edges, fields, uses, routes, candidates):
+    def records(occurrences):
+        return {key: {"count": len(sites), "wave": cleanup_wave(key)}
+                for key, sites in occurrences.items()}
+
+    return {
+        "schema_version": 1,
+        "wave": "W0",
+        "production_packages": sorted(B15_PRODUCTION_MEMBERS),
+        "production_edges": sorted([a, b] for a, b in edges if a in B15_PRODUCTION_MEMBERS),
+        "test_packages": {
+            name: sorted(b for a, b in edges if a == name) for name in B15_TEST_MEMBERS
+        },
+        "state_fields": {name: sorted(fields[name]) for name in STATE_SOURCES},
+        "state_uses": records(uses),
+        "route_edges": records(routes),
+        "manual_audit": {
+            "limitations": [
+                "Review generic trait bounds such as ImageStoreContext and FromRef extractors.",
+                "Check untyped closure parameters, pattern bindings and macro-expanded field accesses.",
+                "Resolve cross-crate type aliases and same-named structs in different modules.",
+                "Check method-return receivers and indirect borrows with Rust type information.",
+                "Candidates flag state-like names and call results for review. Some belong to unrelated types.",
+            ],
+            "candidates": {site: sorted(reasons) for site, reasons in candidates.items()},
+        },
+    }
+
+
+def valid_b15_snapshot(data) -> bool:
+    """A malformed allowance must never disable a comparison or grant an unlimited count."""
+    def strings(value):
+        return isinstance(value, list) and all(isinstance(s, str) and s for s in value)
+
+    if not isinstance(data, dict) or data.get("wave") != "W0":
+        return False
+    if type(data.get("schema_version")) is not int or data["schema_version"] != 1:
+        return False
+    if data.get("production_packages") != sorted(B15_PRODUCTION_MEMBERS):
+        return False
+    edges = data.get("production_edges")
+    if not isinstance(edges, list) or not all(
+        strings(edge) and len(edge) == 2 and edge[1] in B15_ALLOWED_INTERNAL.get(edge[0], ())
+        for edge in edges
+    ):
+        return False
+    tests = data.get("test_packages")
+    if not isinstance(tests, dict) or tests.keys() != B15_TEST_MEMBERS.keys():
+        return False
+    for name, targets in tests.items():
+        if not strings(targets) or not set(targets) <= B15_ALLOWED_TEST_INTERNAL[name]:
+            return False
+    fields = data.get("state_fields")
+    if not isinstance(fields, dict) or fields.keys() != STATE_SOURCES.keys():
+        return False
+    if not all(strings(value) for value in fields.values()):
+        return False
+    for section, size in (("state_uses", 5), ("route_edges", 3)):
+        if not isinstance(data.get(section), dict):
+            return False
+        for key, record in data[section].items():
+            parts = key.split(" / ")
+            if len(parts) != size or not all(parts) or not isinstance(record, dict):
+                return False
+            if type(record.get("count")) is not int or record["count"] < 1:
+                return False
+            if record.get("wave") not in ("W1", "W2", "W3", "W4", "W5"):
+                return False
+    audit = data.get("manual_audit")
+    return (isinstance(audit, dict) and strings(audit.get("limitations")) and bool(audit["limitations"])
+            and isinstance(audit.get("candidates"), dict)
+            and all(strings(reasons) for reasons in audit["candidates"].values()))
+
+
+def b15_violations(root: Path, *, write_baseline: bool = False):
+    baseline = root / B15_BASELINE
+    try:
+        members = list(workspace_manifests(root))
+        declarations = list(internal_dependencies(root, members))
+    except (OSError, ValueError) as error:
+        yield root / "Cargo.toml", 1, "b15-workspace-member", f"cannot read workspace: {error}"
+        return
+    problems = list(workspace_violations(root, members, declarations))
+    yield from problems
+    fields = state_declarations(root)
+    for name in sorted(STATE_SOURCES.keys() - fields.keys()):
+        yield root / STATE_SOURCES[name], 1, "b15-state-field", f"missing {name} declaration"
+    if not write_baseline:
+        try:
+            saved = json.loads(baseline.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            yield baseline, getattr(error, "lineno", 1), "b15-baseline", f"cannot read baseline: {error}"
+            return
+        if not valid_b15_snapshot(saved):
+            yield baseline, 1, "b15-baseline", "invalid B-15 snapshot schema or workspace graph"
+            return
+    if fields.keys() != STATE_SOURCES.keys() or (write_baseline and problems):
+        return
+
+    uses, routes, candidates = scan_sources(root, fields)
+    if write_baseline:
+        edges = {edge for edge, _, _ in declarations}
+        snapshot = b15_snapshot(edges, fields, uses, routes, candidates)
+        baseline.parent.mkdir(parents=True, exist_ok=True)
+        baseline.write_text(
+            json.dumps(snapshot, sort_keys=True, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8", newline="\n",
+        )
+        return
+
+    for name, locations in fields.items():
+        for field, (path, line) in locations.items():
+            if field not in saved["state_fields"][name]:
+                yield path, line, "b15-state-field", f"unregistered state field {name}.{field}"
+    for section, rule, occurrences in (
+        ("state_uses", "b15-state-use", uses),
+        ("route_edges", "b15-route-edge", routes),
+    ):
+        for key, sites in occurrences.items():
+            allowed = saved[section].get(key, {}).get("count", 0)
+            for path, line in sites[allowed:]:
+                yield path, line, rule, f"{key} (found {len(sites)}, allowed {allowed})"
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -918,11 +1644,21 @@ def main(
 ) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT, help="workspace root")
-    root = parser.parse_args(argv).root
-    violations = [
-        *manifest_violations(root),
-        *source_violations(root, max_api_route_complexity_exemptions),
-    ]
+    parser.add_argument(
+        "--write-b15-baseline", action="store_true",
+        help="explicitly replace scripts/b15-boundaries.json with the current workspace snapshot",
+    )
+    args = parser.parse_args(argv)
+    root = args.root
+    try:
+        violations = list(manifest_violations(root))
+    except tomllib.TOMLDecodeError as error:
+        violations = [(root / "Cargo.toml", 1, "workspace-manifest", f"invalid manifest: {error}")]
+    violations.extend(source_violations(root, max_api_route_complexity_exemptions))
+    if (args.write_b15_baseline or root.resolve() == ROOT.resolve()
+            or (root / B15_BASELINE).is_file()
+            or ((root / "Cargo.toml").is_file() and (root / "crates/emby-server/Cargo.toml").is_file())):
+        violations.extend(b15_violations(root, write_baseline=args.write_b15_baseline and not violations))
     for path, line, rule, message in violations:
         relative = path.relative_to(root).as_posix()
         print(f"{relative}:{line}: {rule}: {message}", file=sys.stderr)

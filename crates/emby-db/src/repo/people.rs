@@ -1,37 +1,45 @@
 //! Canonical person metadata shared by cast credits in all libraries.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use chrono::{DateTime, Utc};
+use emby_core::error::{AppError, AppResult};
+use sea_orm::{
+    ActiveValue::Set,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend,
+    DbErr, EntityTrait, ExprTrait, FromQueryResult, JoinType, Order, QueryFilter, QuerySelect,
+    SelectExt, Statement, TransactionTrait,
+    sea_query::{
+        Alias, Asterisk, Expr, Func, OnConflict, PostgresQueryBuilder, Query, SelectStatement,
+        extension::postgres::{PgBinOper, PgExpr, PgFunc},
+    },
+};
 use serde_json::Value;
-use sqlx::{PgPool, Postgres, QueryBuilder};
-use std::collections::{HashMap, HashSet};
+use sqlx::PgPool;
 use uuid::Uuid;
 
-use emby_core::error::{AppError, AppResult};
-
-use crate::repo::{
-    VisibilityPolicy, can_use_bigram_index, escape_like_substring, normalize_policy_tags,
-    positional_policy_filter, push_normalized_tag_filter, push_parental_rating_filter,
-    search_patterns,
+use crate::{
+    entities::{
+        media_entities::{Column as EntityCol, Entity as MediaEntities},
+        people::{Column as Col, Entity as People},
+        person_credits::{Column as CreditCol, Entity as Credits},
+        person_library_credits::{Column as LibraryCreditCol, Entity as LibraryCredits},
+        user_person_data::{self, Column as UserCol, Entity as UserData},
+    },
+    entities_ext::{PersonCountDirtyIden as Dirty, PersonLibrarySetCountsIden as Counts},
+    orm::{alias_col_eq_any, col_eq_any, orm_db, orm_err},
+    projections::person::{
+        apply_person_projection, fetch_person_rows_from_select, fetch_person_rows_from_statement,
+        person_row_from_model, person_select_list_sql,
+    },
+    repo::{
+        VisibilityPolicy, can_use_bigram_index, escape_like_substring, normalize_policy_tags,
+        positional_policy_filter, seaorm_visibility_condition, search_index::person_search_text,
+        search_patterns,
+    },
 };
 
-const PERSON_SELECT: &str = r#"id, identity_key, name, overview, provider_ids, external_urls,
-    image_url, image_path, primary_image_tag,
-    premiere_date, production_locations,
-    metadata_refreshed_at, metadata_refresh_attempted_at,
-    date_created, date_modified"#;
-
-pub(crate) fn person_select_cols(alias: &str) -> String {
-    format!(
-        "{alias}.id, {alias}.identity_key, {alias}.name, {alias}.overview, \
-         {alias}.provider_ids, {alias}.external_urls, \
-         {alias}.image_url, {alias}.image_path, {alias}.primary_image_tag, \
-         {alias}.premiere_date, {alias}.production_locations, \
-         {alias}.metadata_refreshed_at, {alias}.metadata_refresh_attempted_at, \
-         {alias}.date_created, {alias}.date_modified"
-    )
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PersonRow {
     pub id: i64,
     pub identity_key: String,
@@ -67,190 +75,255 @@ pub struct PeopleFavoriteFilter<'a> {
     pub recursive: bool,
 }
 
-fn push_people_where(
-    qb: &mut QueryBuilder<Postgres>,
-    library_ids: &[i64],
-    policy: VisibilityPolicy<'_>,
-    favorite: Option<&PeopleFavoriteFilter<'_>>,
-    search_term: Option<&str>,
-    enable_chinese_search: bool,
-) {
-    if let Some(fav) = favorite {
-        qb.push(if fav.is_favorite {
-            " WHERE EXISTS ("
+fn person_col(col: Col) -> Expr {
+    Expr::col((Alias::new("person"), col))
+}
+
+fn has_entity_policy(policy: VisibilityPolicy<'_>) -> bool {
+    policy.parental_rating_limit.is_some() || normalize_policy_tags(policy.blocked_tags).is_some()
+}
+
+fn favorite_condition(user_id: Uuid) -> Condition {
+    Condition::all()
+        .add(UserCol::UserId.eq(user_id))
+        .add(Expr::col((UserData, UserCol::IsFavorite)).eq(Expr::Constant(true.into())))
+}
+
+fn entity_scope(filter: &PeopleFavoriteFilter<'_>) -> Condition {
+    let entity = Alias::new("entity");
+    let col = |column| Expr::col((entity.clone(), column));
+    let mut scope = Condition::all();
+    if let Some(ids) = filter.entity_ids {
+        scope = scope.add(alias_col_eq_any(
+            entity.clone(),
+            EntityCol::Id,
+            ids.to_vec(),
+        ));
+    }
+    if let Some(types) = filter.include_item_types.filter(|types| !types.is_empty()) {
+        let lowered = types
+            .iter()
+            .map(|t| t.to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        scope = scope.add(Func::lower(col(EntityCol::Type)).eq(PgFunc::any(lowered)));
+    }
+    if let Some(id) = filter.parent_id {
+        let mut parent = Condition::any().add(col(EntityCol::ParentId).eq(id));
+        if filter.recursive {
+            parent = parent
+                .add(col(EntityCol::LibraryId).eq(id))
+                .add(col(EntityCol::SeriesId).eq(id))
+                .add(col(EntityCol::SeasonId).eq(id));
         } else {
-            " WHERE NOT EXISTS ("
-        });
-        qb.push("SELECT 1 FROM user_person_data data WHERE data.user_id = ")
-            .push_bind(fav.user_id)
-            .push(" AND data.person_id = person.id AND data.is_favorite = TRUE) AND ");
-    } else {
-        qb.push(" WHERE ");
+            parent = parent.add(
+                col(EntityCol::ParentId)
+                    .is_null()
+                    .and(col(EntityCol::LibraryId).eq(id)),
+            );
+        }
+        scope = scope.add(parent);
+    }
+    scope
+}
+
+fn visible_credit(
+    library_ids: Option<&[i64]>,
+    policy: VisibilityPolicy<'_>,
+    favorite: Option<&PeopleFavoriteFilter<'_>>,
+) -> Expr {
+    let mut credit = Query::select();
+    credit
+        .expr(Expr::Constant(1.into()))
+        .from(Credits)
+        .and_where(Expr::col((Credits, CreditCol::IdentityKey)).eq(person_col(Col::IdentityKey)));
+    if let Some(ids) = library_ids {
+        credit.and_where(col_eq_any(CreditCol::LibraryId, ids.to_vec()));
     }
 
-    qb.push(
-        "EXISTS (SELECT 1 FROM person_credits AS credit \
-         JOIN media_entities AS entity ON entity.id = credit.entity_id \
-         WHERE credit.identity_key = person.identity_key \
-           AND credit.library_id = ANY(",
-    )
-    .push_bind(library_ids.to_vec())
-    .push(")");
+    // The credit foreign key guarantees existence. Only join the entity if
+    // we have predicates on it, keeping unrestricted probes index-only.
+    let visibility = seaorm_visibility_condition("entity", policy);
+    let scope = favorite.map(entity_scope).unwrap_or_else(Condition::all);
+    if !visibility.is_empty() || !scope.is_empty() {
+        let entity = Alias::new("entity");
+        credit
+            .join_as(
+                JoinType::InnerJoin,
+                MediaEntities,
+                entity.clone(),
+                Expr::col((entity, EntityCol::Id)).equals((Credits, CreditCol::EntityId)),
+            )
+            .cond_where(visibility)
+            .cond_where(scope);
+    }
+    Expr::exists(credit)
+}
 
+fn person_search(term: &str, chinese: bool) -> Condition {
+    let patterns: Vec<_> = search_patterns(term, chinese, escape_like_substring).collect();
+    let use_bigrams = can_use_bigram_index(&patterns);
+    let mut matches = Condition::any();
+    for search in patterns {
+        let mut branch = Condition::all();
+        if use_bigrams {
+            branch = branch.add(Expr::cust_with_values(
+                "linlang_search_bigrams(person.search_text) @> linlang_search_bigrams($1)",
+                [search.term],
+            ));
+        }
+        let predicate = if search.raw {
+            r"person.name ILIKE $1 ESCAPE E'\\'"
+        } else {
+            r"person.search_text LIKE $1 ESCAPE E'\\'"
+        };
+        matches = matches.add(branch.add(Expr::cust_with_values(predicate, [search.pattern])));
+    }
+    Condition::all()
+        .add(person_col(Col::SearchText).ne(Expr::Constant("".into())))
+        .add(matches)
+}
+
+fn scoped_people(
+    library_ids: Option<&[i64]>,
+    policy: VisibilityPolicy<'_>,
+    favorite: Option<&PeopleFavoriteFilter<'_>>,
+    search_term: Option<&str>,
+    enable_chinese_search: bool,
+) -> SelectStatement {
+    let mut select = Query::select();
+    select
+        .from_as(People, Alias::new("person"))
+        .and_where(visible_credit(library_ids, policy, favorite));
     if let Some(fav) = favorite {
-        if let Some(ids) = fav.entity_ids {
-            qb.push(" AND entity.id = ANY(")
-                .push_bind(ids.to_vec())
-                .push(")");
-        }
-        if let Some(types) = fav.include_item_types.filter(|t| !t.is_empty()) {
-            let lowered: Vec<String> = types.iter().map(|t| t.to_ascii_lowercase()).collect();
-            qb.push(" AND LOWER(entity.type) = ANY(")
-                .push_bind(lowered)
-                .push(")");
-        }
-        if let Some(parent_id) = fav.parent_id {
-            qb.push(" AND (entity.parent_id = ")
-                .push_bind(parent_id)
-                .push(" OR (entity.parent_id IS NULL AND entity.library_id = ")
-                .push_bind(parent_id)
-                .push(")");
-            if fav.recursive {
-                qb.push(" OR entity.library_id = ")
-                    .push_bind(parent_id)
-                    .push(" OR entity.series_id = ")
-                    .push_bind(parent_id)
-                    .push(" OR entity.season_id = ")
-                    .push_bind(parent_id);
-            }
-            qb.push(")");
-        }
+        let exists = Expr::exists(
+            Query::select()
+                .expr(Expr::Constant(1.into()))
+                .from(UserData)
+                .cond_where(favorite_condition(fav.user_id))
+                .and_where(Expr::col((UserData, UserCol::PersonId)).eq(person_col(Col::Id)))
+                .take(),
+        );
+        select.and_where(if fav.is_favorite {
+            exists
+        } else {
+            exists.not()
+        });
     }
-
-    push_parental_rating_filter(qb, "entity", policy.parental_rating_limit);
-    push_normalized_tag_filter(
-        qb,
-        "entity",
-        normalize_policy_tags(policy.blocked_tags),
-        policy.tag_blocking_mode_inclusive,
-    );
-    qb.push(")");
-
-    if let Some(term) = search_term.map(str::trim).filter(|v| !v.is_empty()) {
-        let patterns: Vec<_> =
-            search_patterns(term, enable_chinese_search, escape_like_substring).collect();
-        let use_bigram_index = can_use_bigram_index(&patterns);
-        qb.push(" AND (");
-        for (index, search) in patterns.into_iter().enumerate() {
-            if index > 0 {
-                qb.push(" OR ");
-            }
-            qb.push("(person.search_text <> '' AND ");
-            if use_bigram_index {
-                qb.push("linlang_search_bigrams(person.search_text) @> linlang_search_bigrams(")
-                    .push_bind(search.term)
-                    .push(") AND ");
-            }
-            qb.push(if search.raw {
-                "person.name ILIKE "
-            } else {
-                "person.search_text LIKE "
-            })
-            .push_bind(search.pattern)
-            .push(" ESCAPE '\\')");
-        }
-        qb.push(")");
+    if let Some(term) = search_term {
+        select.cond_where(person_search(term, enable_chinese_search));
     }
+    select
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn query_people_page(
-    pool: &PgPool,
-    library_ids: &[i64],
-    policy: VisibilityPolicy<'_>,
-    favorite: Option<&PeopleFavoriteFilter<'_>>,
-    search_term: Option<&str>,
-    enable_chinese_search: bool,
-    order_by: &str,
-    start: i64,
-    limit: i64,
-) -> AppResult<Vec<PersonRow>> {
-    let mut qb =
-        QueryBuilder::<Postgres>::new(format!("SELECT {PERSON_SELECT} FROM people AS person"));
-    push_people_where(
-        &mut qb,
-        library_ids,
-        policy,
-        favorite,
-        search_term,
-        enable_chinese_search,
-    );
-    qb.push(" ORDER BY ")
-        .push(order_by)
-        .push(" OFFSET ")
-        .push_bind(start.max(0))
-        .push(" LIMIT ")
-        .push_bind(limit.max(0));
-    Ok(qb.build_query_as::<PersonRow>().fetch_all(pool).await?)
-}
-
-async fn query_people_count(
-    pool: &PgPool,
-    library_ids: &[i64],
-    policy: VisibilityPolicy<'_>,
-    favorite: Option<&PeopleFavoriteFilter<'_>>,
-    search_term: Option<&str>,
-    enable_chinese_search: bool,
-) -> AppResult<i64> {
-    if library_ids.is_empty() {
-        return Ok(0);
+fn order_people(select: &mut SelectStatement, by_date: bool, descending: bool, mixed: bool) {
+    let direction = if descending { Order::Desc } else { Order::Asc };
+    if by_date {
+        select.order_by_expr(person_col(Col::DateCreated), direction.clone());
     }
-    let has_search = search_term.map(str::trim).is_some_and(|v| !v.is_empty());
-    let has_policy = policy.parental_rating_limit.is_some()
-        || normalize_policy_tags(policy.blocked_tags).is_some();
-    if favorite.is_none() && !has_search && !has_policy {
-        return Ok(sqlx::query_scalar(
-            r#"SELECT CASE
-                   WHEN NOT EXISTS (SELECT 1 FROM person_count_dirty LIMIT 1)
-                   THEN (
-                       SELECT COALESCE(SUM(identity_count), 0)::BIGINT
-                         FROM person_library_set_counts
-                        WHERE library_ids && $1
-                   )
-                   ELSE (
-                       SELECT COUNT(*)::BIGINT
-                         FROM (
-                             SELECT DISTINCT identity_key
-                               FROM person_library_credits
-                              WHERE library_id = ANY($1)
-                         ) plc
-                         JOIN people p ON p.identity_key = plc.identity_key
-                   )
-               END"#,
+    let name = if mixed {
+        Expr::cust(
+            r#"translate(person.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C""#,
         )
-        .bind(library_ids)
-        .fetch_one(pool)
-        .await?);
-    }
-    let mut qb = QueryBuilder::<Postgres>::new("SELECT COUNT(*) FROM people AS person");
-    push_people_where(
-        &mut qb,
-        library_ids,
-        policy,
-        favorite,
-        search_term,
-        enable_chinese_search,
-    );
-    Ok(qb.build_query_scalar().fetch_one(pool).await?)
+    } else {
+        Func::lower(person_col(Col::Name)).into()
+    };
+    // Standard date pages always break ties by ascending name and identity.
+    let tie = if by_date && !mixed {
+        Order::Asc
+    } else {
+        direction
+    };
+    select
+        .order_by_expr(name, tie.clone())
+        .order_by_expr(person_col(Col::IdentityKey), tie);
 }
 
-fn standard_people_order(sort_by_date_created: bool, descending: bool) -> &'static str {
-    match (sort_by_date_created, descending) {
-        (true, true) => "person.date_created DESC, lower(person.name), person.identity_key",
-        (true, false) => "person.date_created, lower(person.name), person.identity_key",
-        (false, true) => "lower(person.name) DESC, person.identity_key DESC",
-        (false, false) => "lower(person.name), person.identity_key",
-    }
+// Keep the dirty check and both counts in one MVCC snapshot. PostgreSQL
+// executes only the selected CASE branch, including under a generic plan.
+fn identity_count(library_ids: &[i64]) -> SelectStatement {
+    let dirty = Query::select()
+        .expr(Expr::Constant(1.into()))
+        .from(Dirty::Table)
+        .take();
+    let rollup = Query::select()
+        .expr(
+            Func::coalesce([
+                Expr::col(Counts::IdentityCount).sum(),
+                Expr::Constant(0.into()),
+            ])
+            .cast_as("bigint"),
+        )
+        .from(Counts::Table)
+        .and_where(Expr::col(Counts::LibraryIds).binary(PgBinOper::Overlap, library_ids.to_vec()))
+        .take();
+    let identities = Query::select()
+        .distinct()
+        .column(LibraryCreditCol::IdentityKey)
+        .from(LibraryCredits)
+        .and_where(col_eq_any(
+            LibraryCreditCol::LibraryId,
+            library_ids.to_vec(),
+        ))
+        .take();
+    let plc = Alias::new("plc");
+    let identity = (plc.clone(), LibraryCreditCol::IdentityKey);
+    // The covering index omits blank names, but identity_count includes
+    // them. Probe the unique key only on a miss to distinguish a blank
+    // canonical row from a credit awaiting materialization.
+    let canonical = Query::select()
+        .expr(Expr::Constant(1.into()))
+        .from(People)
+        .and_where(Expr::col((People, Col::IdentityKey)).equals(identity.clone()))
+        .take();
+    let live = Query::select()
+        .expr(Expr::col(Asterisk).count())
+        .from_subquery(identities, plc)
+        .join_as(
+            JoinType::LeftJoin,
+            People,
+            Alias::new("person"),
+            person_col(Col::IdentityKey)
+                .equals(identity)
+                .and(Expr::cust("BTRIM(person.name) <> ''")),
+        )
+        .and_where(
+            person_col(Col::IdentityKey)
+                .is_not_null()
+                .or(Expr::exists(canonical)),
+        )
+        .take();
+    Query::select()
+        .expr(Expr::case(Expr::exists(dirty).not(), rollup).finally(live))
+        .take()
+}
+
+async fn count_people(db: &DatabaseConnection, count: &SelectStatement) -> AppResult<i64> {
+    db.query_one(count)
+        .await
+        .map_err(orm_err)?
+        .ok_or_else(|| orm_err(DbErr::RecordNotFound("missing person count".into())))?
+        .try_get_by_index(0)
+        .map_err(orm_err)
+}
+
+async fn person_rows(
+    db: &DatabaseConnection,
+    mut select: SelectStatement,
+) -> AppResult<Vec<PersonRow>> {
+    apply_person_projection(&mut select, Alias::new("person"));
+    fetch_person_rows_from_select(db, &select).await
+}
+
+fn page_statement(mut select: SelectStatement, start: i64, limit: i64) -> Statement {
+    apply_person_projection(&mut select, Alias::new("person"));
+    // SeaQuery emits LIMIT first. The catalog plan probes replay OFFSET first.
+    let (sql, mut values) = select.build(PostgresQueryBuilder);
+    let offset_slot = values.0.len() + 1;
+    let sql = format!("{sql} OFFSET ${offset_slot} LIMIT ${}", offset_slot + 1);
+    values.0.push(Ord::max(start, 0).into());
+    values.0.push(limit.into());
+    // arch-guard: allow-raw-sql(PG18 OFFSET before LIMIT preserves the catalog plan replay bind order)
+    Statement::from_sql_and_values(DbBackend::Postgres, sql, values)
 }
 
 /// Query a page and optionally count it with the exact same scope.
@@ -276,41 +349,36 @@ pub async fn people_page(
     {
         return Ok((Vec::new(), 0));
     }
+    let db = orm_db(pool);
+    let term = search_term.map(str::trim).filter(|term| !term.is_empty());
+    let mut scope = scoped_people(
+        Some(library_ids),
+        policy,
+        favorite,
+        term,
+        enable_chinese_search,
+    );
+    let count = if !include_total_count {
+        None
+    } else if favorite.is_none() && term.is_none() && !has_entity_policy(policy) {
+        Some(identity_count(library_ids))
+    } else {
+        Some(scope.clone().expr(Expr::col(Asterisk).count()).take())
+    };
     let rows = if limit <= 0 {
         Vec::new()
     } else {
-        let mixed_order;
-        let order = if mixed && favorite.is_none() {
-            mixed_order = mixed_people_order(sort_by_date_created, descending);
-            &mixed_order[..]
-        } else {
-            standard_people_order(sort_by_date_created, descending)
-        };
-        query_people_page(
-            pool,
-            library_ids,
-            policy,
-            favorite,
-            search_term,
-            enable_chinese_search,
-            order,
-            start,
-            limit,
-        )
-        .await?
+        order_people(
+            &mut scope,
+            sort_by_date_created,
+            descending,
+            mixed && favorite.is_none(),
+        );
+        fetch_person_rows_from_statement(&db, page_statement(scope, start, limit)).await?
     };
-    let total = if include_total_count {
-        query_people_count(
-            pool,
-            library_ids,
-            policy,
-            favorite,
-            search_term,
-            enable_chinese_search,
-        )
-        .await?
-    } else {
-        0
+    let total = match count {
+        Some(query) => count_people(&db, &query).await?,
+        None => 0,
     };
     Ok((rows, total))
 }
@@ -321,27 +389,29 @@ pub async fn set_favorite(
     person_id: i64,
     is_favorite: bool,
 ) -> AppResult<()> {
-    sqlx::query(
-        r#"INSERT INTO user_person_data (user_id, person_id, is_favorite)
-           VALUES ($1, $2, $3)
-           ON CONFLICT (user_id, person_id) DO UPDATE SET is_favorite = EXCLUDED.is_favorite"#,
+    UserData::insert(user_person_data::ActiveModel {
+        user_id: Set(user_id),
+        person_id: Set(person_id),
+        is_favorite: Set(is_favorite),
+    })
+    .on_conflict(
+        OnConflict::columns([UserCol::UserId, UserCol::PersonId])
+            .update_column(UserCol::IsFavorite)
+            .to_owned(),
     )
-    .bind(user_id)
-    .bind(person_id)
-    .bind(is_favorite)
-    .execute(pool)
-    .await?;
+    .exec_with_returning(&orm_db(pool))
+    .await
+    .map_err(orm_err)?;
     Ok(())
 }
 
 pub async fn is_favorite(pool: &PgPool, user_id: Uuid, person_id: i64) -> AppResult<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM user_person_data WHERE user_id = $1 AND person_id = $2 AND is_favorite = TRUE)",
-    )
-    .bind(user_id)
-    .bind(person_id)
-    .fetch_one(pool)
-    .await?)
+    UserData::find()
+        .filter(favorite_condition(user_id))
+        .filter(UserCol::PersonId.eq(person_id))
+        .exists(&orm_db(pool))
+        .await
+        .map_err(orm_err)
 }
 
 /// Load favourite state for a displayed page of person IDs in one indexed query.
@@ -354,19 +424,16 @@ pub async fn favorite_ids(
     if person_ids.is_empty() {
         return Ok(HashSet::new());
     }
-    Ok(sqlx::query_scalar(
-        r#"SELECT person_id
-           FROM user_person_data
-          WHERE user_id = $1
-            AND is_favorite = TRUE
-            AND person_id = ANY($2)"#,
-    )
-    .bind(user_id)
-    .bind(person_ids)
-    .fetch_all(pool)
-    .await?
-    .into_iter()
-    .collect())
+    let ids = UserData::find()
+        .select_only()
+        .column(UserCol::PersonId)
+        .filter(favorite_condition(user_id))
+        .filter(col_eq_any(UserCol::PersonId, person_ids.to_vec()))
+        .into_tuple::<i64>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(ids.into_iter().collect())
 }
 
 /// Upsert every credit stub for one title in bounded batches, then load the
@@ -379,8 +446,7 @@ pub async fn upsert_stubs(pool: &PgPool, stubs: &[PersonStub]) -> AppResult<Vec<
         return Ok(Vec::new());
     }
 
-    let mut deduped: std::collections::BTreeMap<&str, PersonStub> =
-        std::collections::BTreeMap::new();
+    let mut deduped = BTreeMap::<&str, PersonStub>::new();
     for stub in stubs {
         deduped
             .entry(stub.identity_key.as_str())
@@ -406,21 +472,32 @@ pub async fn upsert_stubs(pool: &PgPool, stubs: &[PersonStub]) -> AppResult<Vec<
     }
     let ordered: Vec<PersonStub> = deduped.into_values().collect();
 
+    let db = orm_db(pool);
     for chunk in ordered.chunks(1_000) {
-        let mut query = QueryBuilder::<Postgres>::new(
-            "INSERT INTO people (identity_key, name, provider_ids, image_url, search_text) ",
-        );
-        query.push_values(chunk, |mut row, stub| {
-            let trimmed_name = stub.name.trim();
-            let search_text = crate::repo::search_index::person_search_text(trimmed_name);
-            row.push_bind(&stub.identity_key)
-                .push_bind(trimmed_name)
-                .push_bind(&stub.provider_ids)
-                .push_bind(&stub.image_url)
-                .push_bind(search_text);
-        });
-        query.push(
-            r#" ON CONFLICT (identity_key) DO UPDATE SET
+        // One JSONB value per stub preserves nullable URLs, including the
+        // distinction between an absent URL and an empty string.
+        let rows = chunk
+            .iter()
+            .map(|stub| {
+                let name = stub.name.trim();
+                serde_json::json!({
+                    "identity_key": stub.identity_key,
+                    "name": name,
+                    "provider_ids": stub.provider_ids,
+                    "image_url": stub.image_url,
+                    "search_text": person_search_text(name),
+                })
+            })
+            .collect::<Vec<_>>();
+        // arch-guard: allow-raw-sql(PG18 ordered UNNEST batch with conditional JSONB conflict merge)
+        let stmt = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"INSERT INTO people (identity_key, name, provider_ids, image_url, search_text)
+               SELECT stub->>'identity_key', stub->>'name', stub->'provider_ids',
+                      stub->>'image_url', stub->>'search_text'
+                 FROM UNNEST($1::jsonb[]) WITH ORDINALITY AS batch(stub, ord)
+                ORDER BY ord
+                ON CONFLICT (identity_key) DO UPDATE SET
                     name = CASE
                         WHEN BTRIM(people.name) = '' THEN EXCLUDED.name
                         ELSE people.name
@@ -436,42 +513,47 @@ pub async fn upsert_stubs(pool: &PgPool, stubs: &[PersonStub]) -> AppResult<Vec<
                    OR people.search_text = ''
                    OR people.provider_ids IS DISTINCT FROM people.provider_ids || EXCLUDED.provider_ids
                    OR (people.image_url IS NULL AND EXCLUDED.image_url IS NOT NULL)"#,
+            [rows.into()],
         );
-        query.build().execute(pool).await?;
+        db.execute_raw(stmt).await.map_err(orm_err)?;
     }
 
-    let identity_keys = ordered
-        .iter()
-        .map(|stub| stub.identity_key.clone())
+    let keys = ordered
+        .into_iter()
+        .map(|stub| stub.identity_key)
         .collect::<Vec<_>>();
-    Ok(sqlx::query_as(trusted_sql!(
-        "SELECT {PERSON_SELECT} FROM people WHERE identity_key = ANY($1)"
-    ))
-    .bind(identity_keys)
-    .fetch_all(pool)
-    .await?)
+    let mut select = Query::select();
+    select
+        .from_as(People, Alias::new("person"))
+        .and_where(alias_col_eq_any(
+            Alias::new("person"),
+            Col::IdentityKey,
+            keys,
+        ));
+    person_rows(&db, select).await
 }
 
 pub async fn get_by_identity(pool: &PgPool, identity_key: &str) -> AppResult<Option<PersonRow>> {
-    Ok(sqlx::query_as(trusted_sql!(
-        "SELECT {PERSON_SELECT} FROM people WHERE identity_key = $1"
-    ))
-    .bind(identity_key)
-    .fetch_optional(pool)
-    .await?)
+    People::find()
+        .filter(Col::IdentityKey.eq(identity_key))
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+        .map(|row| row.map(person_row_from_model))
 }
 
-fn visible_person_credit_sql(policy_filter: &str) -> String {
-    format!(
-        r#"EXISTS (
-               SELECT 1
-                 FROM person_credits AS credit
-                 JOIN media_entities AS entity ON entity.id = credit.entity_id
-                WHERE credit.identity_key = person.identity_key
-                  AND credit.library_id = ANY($2)
-                  AND {policy_filter}
-           )"#
-    )
+async fn visible_person(
+    pool: &PgPool,
+    library_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
+    predicate: Expr,
+) -> AppResult<Option<PersonRow>> {
+    let mut select = scoped_people(Some(library_ids), policy, None, None, false);
+    select
+        .and_where(predicate)
+        .order_by_expr(person_col(Col::IdentityKey), Order::Asc)
+        .limit(1);
+    Ok(person_rows(&orm_db(pool), select).await?.pop())
 }
 
 pub async fn get_by_identity_in_libraries(
@@ -480,27 +562,13 @@ pub async fn get_by_identity_in_libraries(
     library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
 ) -> AppResult<Option<PersonRow>> {
-    let (normalized_tags, policy_filter) = positional_policy_filter(
-        "entity",
-        3,
-        policy.blocked_tags,
-        policy.tag_blocking_mode_inclusive,
-    );
-    let visible_credit = visible_person_credit_sql(&policy_filter);
-    Ok(sqlx::query_as(trusted_sql!(
-        r#"SELECT {PERSON_SELECT}
-           FROM people AS person
-           WHERE person.identity_key = $1
-             AND {visible_credit}
-           LIMIT 1"#,
-    ))
-    .bind(identity_key)
-    .bind(library_ids)
-    .bind(policy.parental_rating_limit)
-    .bind(normalized_tags.as_deref())
-    .bind(policy.tag_blocking_mode_inclusive)
-    .fetch_optional(pool)
-    .await?)
+    visible_person(
+        pool,
+        library_ids,
+        policy,
+        person_col(Col::IdentityKey).eq(identity_key),
+    )
+    .await
 }
 
 pub async fn get_by_name_in_libraries(
@@ -509,28 +577,13 @@ pub async fn get_by_name_in_libraries(
     library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
 ) -> AppResult<Option<PersonRow>> {
-    let (normalized_tags, policy_filter) = positional_policy_filter(
-        "entity",
-        3,
-        policy.blocked_tags,
-        policy.tag_blocking_mode_inclusive,
-    );
-    let visible_credit = visible_person_credit_sql(&policy_filter);
-    Ok(sqlx::query_as(trusted_sql!(
-        r#"SELECT {PERSON_SELECT}
-           FROM people AS person
-           WHERE lower(person.name) = lower($1)
-             AND {visible_credit}
-           ORDER BY person.identity_key
-           LIMIT 1"#,
-    ))
-    .bind(name)
-    .bind(library_ids)
-    .bind(policy.parental_rating_limit)
-    .bind(normalized_tags.as_deref())
-    .bind(policy.tag_blocking_mode_inclusive)
-    .fetch_optional(pool)
-    .await?)
+    visible_person(
+        pool,
+        library_ids,
+        policy,
+        Func::lower(person_col(Col::Name)).eq(Func::lower(Expr::val(name))),
+    )
+    .await
 }
 
 fn dedup_lower_person_names(names: &[String]) -> Vec<String> {
@@ -565,44 +618,31 @@ pub async fn get_by_names_in_libraries(
         return Ok(Vec::new());
     }
 
-    let normalized_tags = normalize_policy_tags(policy.blocked_tags);
-    let has_entity_policy = policy.parental_rating_limit.is_some() || normalized_tags.is_some();
-    let person_cols = person_select_cols("person");
-    let inner_cols = person_select_cols("p");
-
-    if !has_entity_policy {
-        return Ok(sqlx::query_as(trusted_sql!(
-            r#"SELECT {person_cols}
-                 FROM UNNEST($1::text[]) AS req(lower_name)
-                 CROSS JOIN LATERAL (
-                     SELECT {inner_cols}
-                       FROM people AS p
-                      WHERE LOWER(p.name) = req.lower_name
-                        AND EXISTS (
-                            SELECT 1
-                              FROM person_credits AS credit
-                             WHERE credit.identity_key = p.identity_key
-                               AND credit.library_id = ANY($2)
-                        )
-                      ORDER BY p.identity_key ASC
-                      LIMIT 1
-                 ) AS person"#,
-        ))
-        .bind(lower_names)
-        .bind(library_ids)
-        .fetch_all(pool)
-        .await?);
-    }
-
-    let (normalized_tags, policy_filter) = positional_policy_filter(
-        "entity",
-        3,
-        policy.blocked_tags,
-        policy.tag_blocking_mode_inclusive,
-    );
-    Ok(sqlx::query_as(trusted_sql!(
+    let person_cols = person_select_list_sql("person");
+    let inner_cols = person_select_list_sql("p");
+    let mut params = vec![lower_names.into(), library_ids.to_vec().into()];
+    let (join, filter) = if has_entity_policy(policy) {
+        let (tags, predicate) = positional_policy_filter(
+            "entity",
+            3,
+            policy.blocked_tags,
+            policy.tag_blocking_mode_inclusive,
+        );
+        params.extend([
+            sea_orm::Value::from(policy.parental_rating_limit),
+            tags.into(),
+            policy.tag_blocking_mode_inclusive.into(),
+        ]);
+        (
+            "JOIN media_entities AS entity ON entity.id = credit.entity_id",
+            format!("AND {predicate}"),
+        )
+    } else {
+        ("", String::new())
+    };
+    let sql = format!(
         r#"SELECT {person_cols}
-             FROM UNNEST($1::text[]) AS req(lower_name)
+             FROM UNNEST($1::text[]) WITH ORDINALITY AS req(lower_name, ord)
              CROSS JOIN LATERAL (
                  SELECT {inner_cols}
                    FROM people AS p
@@ -610,22 +650,19 @@ pub async fn get_by_names_in_libraries(
                     AND EXISTS (
                         SELECT 1
                           FROM person_credits AS credit
-                          JOIN media_entities AS entity ON entity.id = credit.entity_id
+                          {join}
                          WHERE credit.identity_key = p.identity_key
                            AND credit.library_id = ANY($2)
-                           AND {policy_filter}
+                           {filter}
                     )
                   ORDER BY p.identity_key ASC
                   LIMIT 1
-             ) AS person"#,
-    ))
-    .bind(lower_names)
-    .bind(library_ids)
-    .bind(policy.parental_rating_limit)
-    .bind(normalized_tags.as_deref())
-    .bind(policy.tag_blocking_mode_inclusive)
-    .fetch_all(pool)
-    .await?)
+             ) AS person
+            ORDER BY req.ord"#
+    );
+    // arch-guard: allow-raw-sql(PG18 UNNEST WITH ORDINALITY and LATERAL top-one indexed name probes)
+    let stmt = Statement::from_sql_and_values(DbBackend::Postgres, sql, params);
+    fetch_person_rows_from_statement(&orm_db(pool), stmt).await
 }
 
 pub async fn list_in_libraries(
@@ -633,31 +670,9 @@ pub async fn list_in_libraries(
     library_ids: Option<&[i64]>,
     policy: VisibilityPolicy<'_>,
 ) -> AppResult<Vec<PersonRow>> {
-    let (normalized_tags, policy_filter) = positional_policy_filter(
-        "entity",
-        2,
-        policy.blocked_tags,
-        policy.tag_blocking_mode_inclusive,
-    );
-    Ok(sqlx::query_as(trusted_sql!(
-        r#"SELECT {PERSON_SELECT}
-           FROM people AS person
-           WHERE EXISTS (
-               SELECT 1
-                 FROM person_credits AS credit
-                 JOIN media_entities AS entity ON entity.id = credit.entity_id
-                WHERE credit.identity_key = person.identity_key
-                  AND ($1::bigint[] IS NULL OR credit.library_id = ANY($1))
-                  AND {policy_filter}
-           )
-           ORDER BY lower(person.name), person.identity_key"#,
-    ))
-    .bind(library_ids)
-    .bind(policy.parental_rating_limit)
-    .bind(normalized_tags.as_deref())
-    .bind(policy.tag_blocking_mode_inclusive)
-    .fetch_all(pool)
-    .await?)
+    let mut select = scoped_people(library_ids, policy, None, None, false);
+    order_people(&mut select, false, false, false);
+    person_rows(&orm_db(pool), select).await
 }
 
 /// Returns one client-facing page of people. Separates search vs non-search SQL
@@ -674,30 +689,22 @@ pub async fn list_page_in_libraries(
     start: i64,
     limit: i64,
 ) -> AppResult<Vec<PersonRow>> {
-    query_people_page(
+    let (rows, _) = people_page(
         pool,
         library_ids,
         policy,
         None,
         search_term,
         enable_chinese_search,
-        standard_people_order(sort_by_date_created, descending),
+        sort_by_date_created,
+        descending,
+        false,
         start,
         limit,
+        false,
     )
-    .await
-}
-
-fn mixed_people_order(sort_by_date_created: bool, descending: bool) -> String {
-    let direction = if descending { "DESC" } else { "ASC" };
-    let ascii_sort_name = "translate(person.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE \"C\"";
-    if sort_by_date_created {
-        format!(
-            "person.date_created {direction}, {ascii_sort_name} {direction}, person.identity_key {direction}"
-        )
-    } else {
-        format!("{ascii_sort_name} {direction}, person.identity_key {direction}")
-    }
+    .await?;
+    Ok(rows)
 }
 
 /// Resolves a person only when at least one visible library contains a
@@ -708,27 +715,7 @@ pub async fn get_by_id_in_libraries(
     library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
 ) -> AppResult<Option<PersonRow>> {
-    let (normalized_tags, policy_filter) = positional_policy_filter(
-        "entity",
-        3,
-        policy.blocked_tags,
-        policy.tag_blocking_mode_inclusive,
-    );
-    let visible_credit = visible_person_credit_sql(&policy_filter);
-    Ok(sqlx::query_as(trusted_sql!(
-        r#"SELECT {PERSON_SELECT}
-           FROM people AS person
-           WHERE person.id = $1
-             AND {visible_credit}
-           LIMIT 1"#,
-    ))
-    .bind(id)
-    .bind(library_ids)
-    .bind(policy.parental_rating_limit)
-    .bind(normalized_tags.as_deref())
-    .bind(policy.tag_blocking_mode_inclusive)
-    .fetch_optional(pool)
-    .await?)
+    visible_person(pool, library_ids, policy, person_col(Col::Id).eq(id)).await
 }
 
 /// Resolves a set of client-facing person IDs within the caller's visible
@@ -743,27 +730,15 @@ pub async fn get_by_ids_in_libraries(
     if ids.is_empty() || library_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let (normalized_tags, policy_filter) = positional_policy_filter(
-        "entity",
-        3,
-        policy.blocked_tags,
-        policy.tag_blocking_mode_inclusive,
-    );
-    let visible_credit = visible_person_credit_sql(&policy_filter);
-    Ok(sqlx::query_as(trusted_sql!(
-        r#"SELECT {PERSON_SELECT}
-           FROM people AS person
-           WHERE person.id = ANY($1)
-             AND {visible_credit}
-           ORDER BY person.id"#,
-    ))
-    .bind(ids)
-    .bind(library_ids)
-    .bind(policy.parental_rating_limit)
-    .bind(normalized_tags.as_deref())
-    .bind(policy.tag_blocking_mode_inclusive)
-    .fetch_all(pool)
-    .await?)
+    let mut select = scoped_people(Some(library_ids), policy, None, None, false);
+    select
+        .and_where(alias_col_eq_any(
+            Alias::new("person"),
+            Col::Id,
+            ids.to_vec(),
+        ))
+        .order_by_expr(person_col(Col::Id), Order::Asc);
+    person_rows(&orm_db(pool), select).await
 }
 
 /// Resolve the public IDs in an administrator's item edit in one round trip.
@@ -771,11 +746,14 @@ pub async fn identity_keys_by_ids(pool: &PgPool, ids: &[i64]) -> AppResult<HashM
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<(i64, String)> =
-        sqlx::query_as("SELECT id, identity_key FROM people WHERE id = ANY($1)")
-            .bind(ids)
-            .fetch_all(pool)
-            .await?;
+    let rows = People::find()
+        .select_only()
+        .columns([Col::Id, Col::IdentityKey])
+        .filter(col_eq_any(Col::Id, ids.to_vec()))
+        .into_tuple::<(i64, String)>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
     Ok(rows.into_iter().collect())
 }
 
@@ -817,9 +795,14 @@ const PERSON_CREDIT_PROJECTION_AGG_SQL: &str = r#"COALESCE(
 /// and `PrimaryImageTag` are read caches that can be regenerated from
 /// `people`.
 pub async fn cache_item_person_projection(pool: &PgPool, item_id: i64) -> AppResult<()> {
-    for _ in 0..4 {
-        let conflicted: bool = sqlx::query_scalar(trusted_sql!(
-            r#"WITH target AS MATERIALIZED (
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    cache_projection(&tx, item_id).await?;
+    tx.commit().await.map_err(orm_err)
+}
+
+async fn cache_projection(tx: &DatabaseTransaction, item_id: i64) -> AppResult<()> {
+    let sql = format!(
+        r#"WITH target AS MATERIALIZED (
                SELECT entity.id,
                       entity.people AS old_people,
                       (
@@ -852,10 +835,17 @@ pub async fn cache_item_person_projection(pool: &PgPool, item_id: i64) -> AppRes
                SELECT 1 FROM target
                WHERE old_people IS DISTINCT FROM new_people
            ) AND NOT EXISTS (SELECT 1 FROM updated)"#
-        ))
-        .bind(item_id)
-        .fetch_one(pool)
-        .await?;
+    );
+    for _ in 0..4 {
+        // arch-guard: allow-raw-sql(PG18 MATERIALIZED snapshot and optimistic JSONB projection retry)
+        let stmt = Statement::from_sql_and_values(DbBackend::Postgres, &sql, [item_id.into()]);
+        let conflicted: bool = tx
+            .query_one_raw(stmt)
+            .await
+            .map_err(orm_err)?
+            .ok_or_else(|| orm_err(DbErr::RecordNotFound("missing projection status".into())))?
+            .try_get_by_index(0)
+            .map_err(orm_err)?;
         if !conflicted {
             return Ok(());
         }
@@ -869,8 +859,24 @@ pub async fn cache_item_person_projection(pool: &PgPool, item_id: i64) -> AppRes
 /// refreshes its projection cache. This is used by the administrator metadata
 /// editor, whose People payload may introduce identities outside a scrape.
 pub async fn materialize_item_credits(pool: &PgPool, item_id: i64) -> AppResult<()> {
-    let inserted: Vec<(i64, String)> = sqlx::query_as(
-        r#"INSERT INTO people (identity_key, name, provider_ids, image_url)
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    insert_missing_credits(&tx, item_id).await?;
+    cache_projection(&tx, item_id).await?;
+    tx.commit().await.map_err(orm_err)
+}
+
+async fn insert_missing_credits(tx: &DatabaseTransaction, item_id: i64) -> AppResult<()> {
+    // arch-guard: allow-raw-sql(PG18 lock entity FOR NO KEY UPDATE and expand DISTINCT ON JSONB credits)
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r#"WITH target AS (
+               SELECT entity.people
+               FROM media_versions AS version
+               JOIN media_entities AS entity ON entity.id = version.entity_id
+               WHERE version.id = $1
+               FOR NO KEY UPDATE OF entity
+           )
+           INSERT INTO people (identity_key, name, provider_ids, image_url)
            SELECT DISTINCT ON (BTRIM(credit.value->>'Id'))
                   BTRIM(credit.value->>'Id'),
                   BTRIM(credit.value->>'Name'),
@@ -880,40 +886,39 @@ pub async fn materialize_item_credits(pool: &PgPool, item_id: i64) -> AppResult<
                       ELSE '{}'::jsonb
                   END,
                   NULLIF(BTRIM(credit.value->>'ImageUrl'), '')
-           FROM media_versions AS version
-           JOIN media_entities AS entity ON entity.id = version.entity_id
+           FROM target AS entity
            CROSS JOIN LATERAL jsonb_array_elements(
                CASE WHEN jsonb_typeof(entity.people) = 'array'
                     THEN entity.people ELSE '[]'::jsonb END
            ) AS credit(value)
-           WHERE version.id = $1
-             AND NULLIF(BTRIM(credit.value->>'Id'), '') IS NOT NULL
+           WHERE NULLIF(BTRIM(credit.value->>'Id'), '') IS NOT NULL
              AND NULLIF(BTRIM(credit.value->>'Name'), '') IS NOT NULL
            ORDER BY BTRIM(credit.value->>'Id')
            ON CONFLICT (identity_key) DO NOTHING
            RETURNING id, name"#,
-    )
-    .bind(item_id)
-    .fetch_all(pool)
-    .await?;
+        [item_id.into()],
+    );
+    let inserted = tx.query_all_raw(stmt).await.map_err(orm_err)?;
     if !inserted.is_empty() {
-        let ids: Vec<i64> = inserted.iter().map(|(id, _)| *id).collect();
-        let search_texts: Vec<String> = inserted
-            .iter()
-            .map(|(_, name)| crate::repo::search_index::person_search_text(name))
-            .collect();
-        sqlx::query(
+        let mut ids = Vec::with_capacity(inserted.len());
+        let mut texts = Vec::with_capacity(inserted.len());
+        for row in inserted {
+            let (id, name): (i64, String) = row.try_get_many_by_index().map_err(orm_err)?;
+            ids.push(id);
+            texts.push(person_search_text(&name));
+        }
+        // arch-guard: allow-raw-sql(PG18 UPDATE FROM UNNEST for all newly inserted person search keys)
+        let stmt = Statement::from_sql_and_values(
+            DbBackend::Postgres,
             r#"UPDATE people AS target
                SET search_text = updates.search_text
                FROM UNNEST($1::bigint[], $2::text[]) AS updates(id, search_text)
                WHERE target.id = updates.id"#,
-        )
-        .bind(&ids)
-        .bind(&search_texts)
-        .execute(pool)
-        .await?;
+            [ids.into(), texts.into()],
+        );
+        tx.execute_raw(stmt).await.map_err(orm_err)?;
     }
-    cache_item_person_projection(pool, item_id).await
+    Ok(())
 }
 
 /// Creates canonical person stubs for credits written before person metadata
@@ -930,14 +935,16 @@ pub async fn backfill_people_from_entity_credits(pool: &PgPool) -> AppResult<u64
     {
         return Ok(0);
     }
-
-    #[derive(sqlx::FromRow)]
+    #[derive(FromQueryResult)]
     struct MissingPerson {
         identity_key: String,
         name: String,
     }
 
-    let missing: Vec<MissingPerson> = sqlx::query_as(
+    let db = orm_db(pool);
+    // arch-guard: allow-raw-sql(PG18 DISTINCT ON selects the first canonical credit per missing identity)
+    let stmt = Statement::from_string(
+        DbBackend::Postgres,
         r#"SELECT DISTINCT ON (credit.identity_key)
                   credit.identity_key,
                   BTRIM(credit.name) AS name
@@ -947,60 +954,92 @@ pub async fn backfill_people_from_entity_credits(pool: &PgPool) -> AppResult<u64
              AND NULLIF(BTRIM(credit.identity_key), '') IS NOT NULL
              AND NULLIF(BTRIM(credit.name), '') IS NOT NULL
            ORDER BY credit.identity_key, credit.library_id, credit.entity_id"#,
-    )
-    .fetch_all(pool)
-    .await?;
-
+    );
+    let missing = MissingPerson::find_by_statement(stmt)
+        .all(&db)
+        .await
+        .map_err(orm_err)?;
     let mut inserted = 0;
     for chunk in missing.chunks(1_000) {
-        let mut query = QueryBuilder::<Postgres>::new(
-            "INSERT INTO people (identity_key, name, provider_ids, image_url, search_text) ",
-        );
-        query.push_values(chunk, |mut row, person| {
-            let search_text = crate::repo::search_index::person_search_text(&person.name);
-            row.push_bind(&person.identity_key)
-                .push_bind(&person.name)
-                .push_bind(serde_json::json!({}))
-                .push_bind(Option::<String>::None)
-                .push_bind(search_text);
-        });
-        query.push(" ON CONFLICT (identity_key) DO NOTHING");
-        inserted += query.build().execute(pool).await?.rows_affected();
+        let models = chunk
+            .iter()
+            .map(|person| crate::entities::people::ActiveModel {
+                identity_key: Set(person.identity_key.clone()),
+                name: Set(person.name.clone()),
+                search_text: Set(person_search_text(&person.name)),
+                ..Default::default()
+            });
+        inserted += People::insert_many(models)
+            .on_conflict(OnConflict::column(Col::IdentityKey).do_nothing().to_owned())
+            .exec_without_returning(&db)
+            .await
+            .map_err(orm_err)?;
     }
 
-    // Backfill `PublicId` / `PrimaryImageTag` on any entity credits whose
-    // denormalized cache predated the `people` rows.
-    sqlx::query(trusted_sql!(
-        r#"UPDATE media_entities AS entity
-           SET people = (
-               SELECT {PERSON_CREDIT_PROJECTION_AGG_SQL}
-               FROM jsonb_array_elements(entity.people) WITH ORDINALITY AS credit(value, ordinality)
-               LEFT JOIN people AS person
-                 ON person.identity_key = BTRIM(credit.value->>'Id')
-           )
-           WHERE jsonb_typeof(entity.people) = 'array'
-             AND jsonb_array_length(entity.people) > 0
-             AND EXISTS (
-                 SELECT 1
-                 FROM jsonb_array_elements(entity.people) AS credit(value)
-                 JOIN people AS person
-                   ON person.identity_key = BTRIM(credit.value->>'Id')
-                 WHERE NULLIF(BTRIM(credit.value->>'PublicId'), '') IS NULL
-             )"#
-    ))
-    .execute(pool)
-    .await?;
-
-    super::settings::set(pool, COMPLETION_SETTING, "complete").await?;
+    let tx = db.begin().await.map_err(orm_err)?;
+    repair_projections(&tx).await?;
+    super::settings::set_on(&tx, COMPLETION_SETTING, "complete").await?;
+    tx.commit().await.map_err(orm_err)?;
     Ok(inserted)
 }
 
-#[derive(Debug, Default, sqlx::FromRow)]
+async fn repair_projections(tx: &DatabaseTransaction) -> AppResult<()> {
+    let sql = format!(
+        r#"WITH targets AS (
+               SELECT entity.id, entity.people FROM media_entities AS entity
+               WHERE jsonb_typeof(entity.people) = 'array'
+                 AND EXISTS (
+                     SELECT 1
+                     FROM jsonb_array_elements(
+                         CASE WHEN jsonb_typeof(entity.people) = 'array'
+                              THEN entity.people ELSE '[]'::jsonb END
+                     ) AS credit(value)
+                     JOIN people AS person ON person.identity_key = BTRIM(credit.value->>'Id')
+                     WHERE NULLIF(BTRIM(credit.value->>'PublicId'), '') IS NULL
+                 )
+               ORDER BY entity.id
+               FOR NO KEY UPDATE
+           )
+           UPDATE media_entities AS entity
+           SET people = (
+               SELECT {PERSON_CREDIT_PROJECTION_AGG_SQL}
+               FROM jsonb_array_elements(targets.people) WITH ORDINALITY AS credit(value, ordinality)
+               LEFT JOIN people AS person ON person.identity_key = BTRIM(credit.value->>'Id')
+           )
+           FROM targets
+           WHERE entity.id = targets.id"#
+    );
+    // arch-guard: allow-raw-sql(PG18 ordered row locks and WITH ORDINALITY repair of legacy JSONB arrays)
+    let stmt = Statement::from_string(DbBackend::Postgres, sql);
+    tx.execute_raw(stmt).await.map_err(orm_err)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortraitSnapshot {
     pub identity_key: String,
     image_path: Option<String>,
     image_url: Option<String>,
     primary_image_tag: Option<String>,
+}
+
+#[derive(FromQueryResult)]
+struct PortraitSnapshotQueryRow {
+    identity_key: String,
+    image_path: Option<String>,
+    image_url: Option<String>,
+    primary_image_tag: Option<String>,
+}
+
+impl From<PortraitSnapshotQueryRow> for PortraitSnapshot {
+    fn from(row: PortraitSnapshotQueryRow) -> Self {
+        Self {
+            identity_key: row.identity_key,
+            image_path: row.image_path,
+            image_url: row.image_url,
+            primary_image_tag: row.primary_image_tag,
+        }
+    }
 }
 
 /// Atomically reserve missing or stale remote lookups in one batch. Concurrent
@@ -1014,21 +1053,41 @@ pub async fn claim_metadata_refreshes(
     if identity_keys.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(sqlx::query_as(
-        r#"UPDATE people
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let claims = claim_refreshes(&tx, identity_keys).await?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok(claims)
+}
+
+async fn claim_refreshes(
+    tx: &DatabaseTransaction,
+    identity_keys: &[String],
+) -> AppResult<Vec<PortraitSnapshot>> {
+    // arch-guard: allow-raw-sql(PG18 FOR UPDATE SKIP LOCKED batch claim with atomic snapshot RETURNING)
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r#"WITH eligible AS (
+               SELECT id FROM people
+               WHERE identity_key = ANY($1)
+                 AND (metadata_refreshed_at IS NULL
+                      OR metadata_refreshed_at < NOW() - INTERVAL '30 days')
+                 AND (metadata_refresh_attempted_at IS NULL
+                      OR metadata_refresh_attempted_at < NOW() - INTERVAL '1 hour')
+               ORDER BY identity_key
+               FOR UPDATE SKIP LOCKED
+           )
+           UPDATE people AS person
            SET metadata_refresh_attempted_at = NOW(), date_modified = NOW()
-           WHERE identity_key = ANY($1)
-             AND (
-                 (metadata_refreshed_at IS NULL
-                  AND (metadata_refresh_attempted_at IS NULL
-                       OR metadata_refresh_attempted_at < NOW() - INTERVAL '1 hour'))
-                 OR metadata_refreshed_at < NOW() - INTERVAL '30 days'
-             )
-           RETURNING identity_key, image_path, image_url, primary_image_tag"#,
-    )
-    .bind(identity_keys)
-    .fetch_all(pool)
-    .await?)
+           FROM eligible
+           WHERE person.id = eligible.id
+           RETURNING person.identity_key, person.image_path, person.image_url, person.primary_image_tag"#,
+        [identity_keys.to_vec().into()],
+    );
+    let rows = PortraitSnapshotQueryRow::find_by_statement(stmt)
+        .all(tx)
+        .await
+        .map_err(orm_err)?;
+    Ok(rows.into_iter().map(Into::into).collect())
 }
 
 /// Imports without a prior refresh claim can fill an empty portrait only.
@@ -1048,7 +1107,9 @@ pub async fn complete_metadata_refresh(
 ) -> AppResult<()> {
     let empty = PortraitSnapshot {
         identity_key: identity_key.to_owned(),
-        ..Default::default()
+        image_path: None,
+        image_url: None,
+        primary_image_tag: None,
     };
     let refresh = PersonMetadataRefresh {
         name,
@@ -1076,6 +1137,27 @@ pub struct PersonMetadataRefresh<'a> {
     pub primary_image_tag: Option<&'a str>,
 }
 
+async fn locked_portrait(
+    tx: &DatabaseTransaction,
+    key: &str,
+) -> AppResult<Option<PortraitSnapshot>> {
+    People::find()
+        .select_only()
+        .columns([
+            Col::IdentityKey,
+            Col::ImagePath,
+            Col::ImageUrl,
+            Col::PrimaryImageTag,
+        ])
+        .filter(Col::IdentityKey.eq(key))
+        .lock_exclusive()
+        .into_model::<PortraitSnapshotQueryRow>()
+        .one(tx)
+        .await
+        .map_err(orm_err)
+        .map(|row| row.map(Into::into))
+}
+
 /// Recheck the observed portrait under the row lock. An upload during the
 /// network request supersedes the artwork but leaves profile edits independent.
 pub async fn complete_claimed_metadata_refresh(
@@ -1084,52 +1166,48 @@ pub async fn complete_claimed_metadata_refresh(
     refresh: PersonMetadataRefresh<'_>,
 ) -> AppResult<()> {
     let trimmed_name = refresh.name.trim();
-    let search_text = crate::repo::search_index::person_search_text(trimmed_name);
-    sqlx::query(
-        r#"WITH locked AS (
-               SELECT id, (image_path IS NOT DISTINCT FROM $12
-                       AND image_url IS NOT DISTINCT FROM $13
-                       AND primary_image_tag IS NOT DISTINCT FROM $14) AS portrait_unchanged
-               FROM people WHERE identity_key = $1 FOR UPDATE
-           )
-           UPDATE people SET
-               name = $2,
-               search_text = $11,
-               overview = $3,
-               provider_ids = people.provider_ids || $4,
-               external_urls = $5,
-               premiere_date = COALESCE($6, people.premiere_date),
-               production_locations = CASE
-                   WHEN jsonb_typeof($7) = 'array' AND jsonb_array_length($7) > 0 THEN $7
-                   ELSE people.production_locations
-               END,
-               image_url = CASE WHEN locked.portrait_unchanged
-                   THEN COALESCE($8, people.image_url) ELSE people.image_url END,
-               image_path = CASE WHEN locked.portrait_unchanged
-                   THEN COALESCE($9, people.image_path) ELSE people.image_path END,
-               primary_image_tag = CASE WHEN locked.portrait_unchanged
-                   THEN COALESCE($10, people.primary_image_tag) ELSE people.primary_image_tag END,
-               metadata_refreshed_at = NOW(),
-               date_modified = NOW()
-           FROM locked WHERE people.id = locked.id"#,
-    )
-    .bind(&observed.identity_key)
-    .bind(trimmed_name)
-    .bind(refresh.overview)
-    .bind(refresh.provider_ids)
-    .bind(refresh.external_urls)
-    .bind(refresh.premiere_date)
-    .bind(refresh.production_locations)
-    .bind(refresh.image_url)
-    .bind(refresh.image_path)
-    .bind(refresh.primary_image_tag)
-    .bind(&search_text)
-    .bind(&observed.image_path)
-    .bind(&observed.image_url)
-    .bind(&observed.primary_image_tag)
-    .execute(pool)
-    .await?;
-    Ok(())
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let Some(current) = locked_portrait(&tx, &observed.identity_key).await? else {
+        return tx.commit().await.map_err(orm_err);
+    };
+    let mut update = People::update_many()
+        .filter(Col::IdentityKey.eq(&observed.identity_key))
+        .col_expr(Col::Name, Expr::val(trimmed_name))
+        .col_expr(Col::SearchText, Expr::val(person_search_text(trimmed_name)))
+        .col_expr(Col::Overview, Expr::val(refresh.overview))
+        .col_expr(
+            Col::ProviderIds,
+            Expr::col(Col::ProviderIds).concatenate(refresh.provider_ids.clone()),
+        )
+        .col_expr(Col::ExternalUrls, Expr::val(refresh.external_urls.clone()))
+        .col_expr(Col::MetadataRefreshedAt, Expr::current_timestamp())
+        .col_expr(Col::DateModified, Expr::current_timestamp());
+    if let Some(date) = refresh.premiere_date {
+        update = update.col_expr(Col::PremiereDate, Expr::val(date));
+    }
+    if refresh
+        .production_locations
+        .as_array()
+        .is_some_and(|locations| !locations.is_empty())
+    {
+        update = update.col_expr(
+            Col::ProductionLocations,
+            Expr::val(refresh.production_locations.clone()),
+        );
+    }
+    if &current == observed {
+        for (column, value) in [
+            (Col::ImageUrl, refresh.image_url),
+            (Col::ImagePath, refresh.image_path),
+            (Col::PrimaryImageTag, refresh.primary_image_tag),
+        ] {
+            if let Some(value) = value {
+                update = update.col_expr(column, Expr::val(value));
+            }
+        }
+    }
+    update.exec(&tx).await.map_err(orm_err)?;
+    tx.commit().await.map_err(orm_err)
 }
 
 /// Clear a stale local image reference only if it still points at the path
@@ -1140,25 +1218,24 @@ pub async fn clear_missing_local_image(
     identity_key: &str,
     missing_path: &str,
 ) -> AppResult<()> {
-    sqlx::query(
-        r#"UPDATE people
-           SET image_path = NULL, primary_image_tag = NULL, date_modified = NOW()
-           WHERE identity_key = $1 AND image_path = $2"#,
-    )
-    .bind(identity_key)
-    .bind(missing_path)
-    .execute(pool)
-    .await?;
+    People::update_many()
+        .filter(Col::IdentityKey.eq(identity_key))
+        .filter(Col::ImagePath.eq(missing_path))
+        .col_expr(Col::ImagePath, Expr::val(None::<String>))
+        .col_expr(Col::PrimaryImageTag, Expr::val(None::<String>))
+        .col_expr(Col::DateModified, Expr::current_timestamp())
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
     Ok(())
 }
 
 pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<PersonRow>> {
-    Ok(sqlx::query_as(trusted_sql!(
-        "SELECT {PERSON_SELECT} FROM people WHERE id = $1"
-    ))
-    .bind(id)
-    .fetch_optional(pool)
-    .await?)
+    People::find_by_id(id)
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+        .map(|row| row.map(person_row_from_model))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1178,65 +1255,55 @@ pub async fn set_local_image_if_unchanged(
     image_path: &str,
     primary_image_tag: &str,
 ) -> AppResult<ConditionalLocalImageUpdate> {
-    let mut tx = pool.begin().await?;
-    let previous = sqlx::query_scalar::<_, Option<String>>(
-        r#"WITH locked AS (
-               SELECT id, image_path, image_url, primary_image_tag
-               FROM people WHERE identity_key = $1 FOR UPDATE
-           )
-           UPDATE people AS person
-           SET image_path = $5, primary_image_tag = $6, date_modified = NOW()
-           FROM locked
-           WHERE person.id = locked.id
-             AND locked.image_path IS NOT DISTINCT FROM $2
-             AND locked.image_url IS NOT DISTINCT FROM $3
-             AND locked.primary_image_tag IS NOT DISTINCT FROM $4
-           RETURNING locked.image_path"#,
-    )
-    .bind(identity_key)
-    .bind(expected_image_path)
-    .bind(expected_image_url)
-    .bind(expected_primary_image_tag)
-    .bind(image_path)
-    .bind(primary_image_tag)
-    .fetch_optional(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(previous.map_or(
-        ConditionalLocalImageUpdate::Stale,
-        ConditionalLocalImageUpdate::Updated,
-    ))
+    let mut filter = Condition::all().add(Col::IdentityKey.eq(identity_key));
+    for (column, expected) in [
+        (Col::ImagePath, expected_image_path),
+        (Col::ImageUrl, expected_image_url),
+        (Col::PrimaryImageTag, expected_primary_image_tag),
+    ] {
+        filter = filter.add(match expected {
+            Some(value) => column.eq(value),
+            None => column.is_null(),
+        });
+    }
+    update_local_image(pool, filter, Some((image_path, primary_image_tag))).await
 }
 
-async fn set_local_image_by_column<'q, T>(
+// PostgreSQL 18 exposes the old row in RETURNING. The UPDATE rechecks the
+// snapshot predicate after waiting for any concurrent portrait writer.
+async fn update_local_image(
     pool: &PgPool,
-    column: &'static str,
-    key: T,
+    filter: Condition,
     image: Option<(&str, &str)>,
-) -> AppResult<Option<String>>
-where
-    T: sqlx::Encode<'q, Postgres> + sqlx::Type<Postgres> + Send + 'q,
-{
-    let previous = sqlx::query_scalar::<_, Option<String>>(trusted_sql!(
-        r#"WITH locked AS (
-               SELECT id, image_path FROM people WHERE {column} = $1 FOR UPDATE
-           )
-           UPDATE people AS person
-           SET image_path = $2,
-               image_url = CASE WHEN $2::text IS NULL THEN NULL ELSE person.image_url END,
-               primary_image_tag = $3,
-               date_modified = NOW()
-           FROM locked
-           WHERE person.id = locked.id
-           RETURNING locked.image_path"#
-    ))
-    .bind(key)
-    .bind(image.map(|(path, _)| path))
-    .bind(image.map(|(_, tag)| tag))
-    .fetch_optional(pool)
-    .await?
-    .flatten();
-    Ok(previous)
+) -> AppResult<ConditionalLocalImageUpdate> {
+    let mut update = Query::update();
+    update
+        .table(People)
+        .value(Col::ImagePath, image.map(|(path, _)| path))
+        .value(Col::PrimaryImageTag, image.map(|(_, tag)| tag))
+        .value(Col::DateModified, Expr::current_timestamp())
+        .cond_where(filter)
+        .returning_col((Alias::new("old"), Col::ImagePath));
+    if image.is_none() {
+        update.value(Col::ImageUrl, None::<String>);
+    }
+    match orm_db(pool).query_one(&update).await.map_err(orm_err)? {
+        Some(row) => Ok(ConditionalLocalImageUpdate::Updated(
+            row.try_get_by_index(0).map_err(orm_err)?,
+        )),
+        None => Ok(ConditionalLocalImageUpdate::Stale),
+    }
+}
+
+async fn set_local_image_by_column(
+    pool: &PgPool,
+    key: Expr,
+    image: Option<(&str, &str)>,
+) -> AppResult<Option<String>> {
+    match update_local_image(pool, Condition::all().add(key), image).await? {
+        ConditionalLocalImageUpdate::Updated(previous) => Ok(previous),
+        ConditionalLocalImageUpdate::Stale => Ok(None),
+    }
 }
 
 /// Persist a locally cached or uploaded primary portrait for a canonical person
@@ -1250,8 +1317,7 @@ pub async fn set_local_image(
 ) -> AppResult<Option<String>> {
     set_local_image_by_column(
         pool,
-        "identity_key",
-        identity_key,
+        Col::IdentityKey.eq(identity_key),
         Some((image_path, primary_image_tag)),
     )
     .await
@@ -1265,13 +1331,18 @@ pub async fn set_local_image_by_id(
     image_path: &str,
     primary_image_tag: &str,
 ) -> AppResult<Option<String>> {
-    set_local_image_by_column(pool, "id", person_id, Some((image_path, primary_image_tag))).await
+    set_local_image_by_column(
+        pool,
+        Col::Id.eq(person_id),
+        Some((image_path, primary_image_tag)),
+    )
+    .await
 }
 
 /// Clear a canonical person's local and remote primary image by primary ID,
 /// returning any previously stored local file path for post-commit cleanup.
 pub async fn clear_local_image_by_id(pool: &PgPool, person_id: i64) -> AppResult<Option<String>> {
-    set_local_image_by_column(pool, "id", person_id, None).await
+    set_local_image_by_column(pool, Col::Id.eq(person_id), None).await
 }
 
 #[cfg(test)]
@@ -1298,6 +1369,8 @@ mod tests {
 
 #[cfg(test)]
 mod scope_tests {
+    use sea_orm::{DbBackend, sea_query::Expr};
+
     #[test]
     fn person_facet_filter_embeds_scoped_entity_ids_when_present() {
         let filter = super::PeopleFavoriteFilter {
@@ -1308,16 +1381,44 @@ mod scope_tests {
             recursive: true,
             entity_ids: Some(&[101, 202]),
         };
-        let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT 1 FROM people AS person");
-        super::push_people_where(
-            &mut qb,
-            &[10, 20],
+        let mut select = super::scoped_people(
+            Some(&[10, 20]),
             Default::default(),
             Some(&filter),
             None,
             false,
         );
-        let sql = qb.sql().as_str().to_owned();
-        assert!(sql.contains("AND entity.id = ANY("));
+        select.expr(Expr::Constant(1.into()));
+        let sql = DbBackend::Postgres.build(&select).sql;
+        assert!(sql.contains(r#""entity"."id" = ANY("#), "{sql}");
+        assert!(sql.contains(r#""is_favorite" = TRUE"#), "{sql}");
+    }
+
+    #[test]
+    fn unfiltered_people_use_indexed_credit_probes_and_literal_sort_expression() {
+        let mut select = super::scoped_people(Some(&[1]), Default::default(), None, None, false);
+        select.expr(Expr::Constant(1.into()));
+        super::order_people(&mut select, false, true, true);
+        let sql = DbBackend::Postgres.build(&select).sql;
+        assert!(!sql.contains("media_entities"), "{sql}");
+        assert!(
+            sql.contains(r#"COLLATE "C" DESC, "person"."identity_key" DESC"#),
+            "{sql}"
+        );
+        let count = DbBackend::Postgres.build(&super::identity_count(&[1])).sql;
+        assert!(count.contains("BTRIM(person.name) <> ''"), "{count}");
+    }
+
+    #[test]
+    fn bigram_search_keeps_partial_index_predicate_literal() {
+        let mut select =
+            super::scoped_people(Some(&[1]), Default::default(), None, Some("小明"), true);
+        select.expr(Expr::Constant(1.into()));
+        let sql = DbBackend::Postgres.build(&select).sql;
+        assert!(sql.contains(r#""person"."search_text" <> ''"#), "{sql}");
+        assert!(
+            sql.contains("linlang_search_bigrams(person.search_text) @>"),
+            "{sql}"
+        );
     }
 }

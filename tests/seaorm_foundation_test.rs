@@ -1472,3 +1472,255 @@ async fn seaorm_sqlstate_visibility_policy_and_udk_locked_orm_contracts() {
     let _ = libraries::delete(&pool, lib_id).await;
     let _ = users::delete(&pool, uid).await;
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn udk_seaorm_migration_targets_content_key_merge_and_reidentify_vs_enrich()
+-> anyhow::Result<()> {
+    use crate::common::{empty_media_insert, insert_test_library, test_pool};
+    use emby_db::repo::{
+        items, libraries, playstate,
+        user_data_key::{
+            ResolvedMediaRef, migration_targets_for_versions, resolve_media_refs_locked_in_tx,
+        },
+        users,
+    };
+
+    let pool = test_pool().await;
+    let name = format!("udk-{}", Uuid::new_v4());
+    let user = users::insert(&pool, &name, "", &json!({}), &json!({})).await?;
+    let library = insert_test_library(&pool, &name, "mixed").await;
+    let mut movie = empty_media_insert("Film".into(), "Movie", library);
+    movie.path = Some(format!("/tmp/{name}/film.mkv"));
+    movie.provider_ids = json!({"Imdb": name});
+    let film = items::insert(&pool, &movie).await?;
+    let mut series = empty_media_insert("Show".into(), "Series", library);
+    series.path = Some(format!("/tmp/{name}/show"));
+    series.is_folder = true;
+    series.provider_ids = json!({"Tmdb": name});
+    let show = items::insert(&pool, &series).await?;
+    let mut season = empty_media_insert("Season 2".into(), "Season", library);
+    season.path = Some(format!("/tmp/{name}/show/S02"));
+    season.is_folder = true;
+    season.parent_id = Some(show);
+    season.series_id = Some(show);
+    season.index_number = Some(2);
+    let season_id = items::insert(&pool, &season).await?;
+    let mut episode = empty_media_insert("Episode 3".into(), "Episode", library);
+    episode.path = Some(format!("/tmp/{name}/show/S02/E03.mkv"));
+    episode.parent_id = Some(season_id);
+    episode.series_id = Some(show);
+    episode.parent_index_number = Some(2);
+    episode.index_number = Some(3);
+    let ep = items::insert(&pool, &episode).await?;
+
+    assert!(migration_targets_for_versions(&pool, &[]).await?.is_empty());
+    let targets =
+        migration_targets_for_versions(&pool, &[film, show, season_id, ep, ep, -1]).await?;
+    assert_eq!(targets.len(), 4);
+    let expected = [
+        (film, format!("movie:imdb:{name}")),
+        (show, format!("series:tmdb:{name}")),
+        (season_id, format!("season:tmdb:{name}:s2")),
+        (ep, format!("episode:tmdb:{name}:s2:e3")),
+    ];
+    for (id, key) in &expected {
+        assert_eq!(targets[id].version_id, *id);
+        assert_eq!(&targets[id].user_data_key, key);
+    }
+    // Locked validation also checks the captured parent key and provider IDs.
+    let child_ref = |id, kind: &str, parent, index| {
+        ResolvedMediaRef::local_target(
+            targets[&id].clone(),
+            kind.into(),
+            vec![],
+            vec![("tmdb".into(), name.clone())],
+            parent,
+            Some(index),
+        )
+    };
+    let refs = [
+        child_ref(season_id, "Season", None, 2),
+        child_ref(ep, "Episode", Some(2), 3),
+    ];
+    let tx = emby_db::begin_tx(&pool).await?;
+    let resolved = resolve_media_refs_locked_in_tx(&tx, &refs).await?;
+    tx.commit().await?;
+    assert_eq!(
+        resolved[0].as_ref().unwrap().data_key,
+        targets[&season_id].user_data_key
+    );
+    assert_eq!(
+        resolved[1].as_ref().unwrap().data_key,
+        targets[&ep].user_data_key
+    );
+
+    let film_key = &targets[&film].user_data_key;
+    check_udk_merge(&pool, user, film_key, ep, &targets[&ep].user_data_key).await?;
+
+    // Enrich an IMDb-only identity, then replace it with an unrelated work.
+    let update = async |tmdb: &str, replace_provider_ids| {
+        items::update_metadata(
+            &pool,
+            film,
+            &items::MediaItemUpdate {
+                provider_ids: Some(json!({"Tmdb": tmdb})),
+                replace_provider_ids,
+                ..Default::default()
+            },
+        )
+        .await
+    };
+    update(&name, false).await?;
+    let enriched = playstate::get(&pool, user, film).await?.unwrap();
+    assert_eq!(enriched.data_key, format!("movie:tmdb:{name}"));
+    assert!(enriched.is_favorite);
+    assert_eq!(enriched.play_count, 7);
+    update(&format!("other-{name}"), true).await?;
+    assert!(playstate::get(&pool, user, film).await?.is_none());
+    let preserved: Vec<String> = sqlx::query_scalar(
+        "SELECT data_key FROM user_item_data WHERE user_id = $1 AND is_favorite",
+    )
+    .bind(user)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(preserved, [enriched.data_key]);
+
+    // A manually absorbed, provisional secondary contributes its own state.
+    let mut copy = empty_media_insert("Other copy".into(), "Movie", library);
+    copy.path = Some(format!("/tmp/{name}/copy.mkv"));
+    let secondary = items::insert(&pool, &copy).await?;
+    playstate::mark_played(&pool, user, secondary, Utc::now()).await?;
+    assert!(matches!(
+        items::merge_versions_into_primary(&pool, film, &[secondary]).await?,
+        items::MergeVersionsResult::Merged(_)
+    ));
+    let absorbed = playstate::get(&pool, user, film).await?.unwrap();
+    assert_eq!(absorbed.data_key, format!("movie:tmdb:other-{name}"));
+    assert!(absorbed.played && !absorbed.is_favorite);
+
+    libraries::delete(&pool, library).await?;
+    users::delete(&pool, user).await?;
+    Ok(())
+}
+
+async fn check_udk_merge(
+    pool: &sqlx::PgPool,
+    user: Uuid,
+    film_key: &str,
+    episode: i64,
+    episode_key: &str,
+) -> anyhow::Result<()> {
+    use emby_db::repo::{collections, playlists, playstate, user_data_key::merge_content_keys};
+
+    let first = format!("first-{user}");
+    let second = format!("second-{user}");
+    let reset = format!("reset-{user}");
+    let recent = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    sqlx::query(
+        "INSERT INTO user_item_data
+            (user_id, data_key, play_count, is_favorite, played, last_played_date)
+         VALUES ($1, $2, 7, true, true, $6::timestamptz - interval '2 days'),
+                ($1, $3, 2, false, true, $6),
+                ($1, $4, 3, false, true, $6 - interval '1 day'),
+                ($1, $5, 9, false, true, $6)",
+    )
+    .bind(user)
+    .bind(&first)
+    .bind(&second)
+    .bind(film_key)
+    .bind(&reset)
+    .bind(recent)
+    .execute(pool)
+    .await?;
+    playstate::mark_unplayed(pool, user, episode).await?;
+    let collection = collections::insert(pool, &first, Some(user), false).await?;
+    sqlx::query(
+        "INSERT INTO collection_items (collection_id, data_key, sort_order)
+         VALUES ($1, $2, 5), ($1, $3, 1), ($1, $4, 3)",
+    )
+    .bind(collection)
+    .bind(&first)
+    .bind(&second)
+    .bind(film_key)
+    .execute(pool)
+    .await?;
+    let playlist = playlists::insert(pool, &first, user, None).await?;
+    sqlx::query(
+        "INSERT INTO playlist_items (playlist_id, entry_id, data_key)
+         VALUES ($1, 20, $2), ($1, 10, $3), ($1, 30, $2)",
+    )
+    .bind(playlist)
+    .bind(&first)
+    .bind(&second)
+    .execute(pool)
+    .await?;
+
+    // Pause on the last parent. Both parents must exclude SHARE but allow KEY SHARE.
+    let mut gate = pool.begin().await?;
+    let blocker =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM playlists WHERE id = $1 FOR SHARE")
+            .bind(playlist)
+            .fetch_one(&mut *gate)
+            .await?;
+    let old = [first, second, reset, film_key.to_owned()];
+    let new = [
+        film_key.to_owned(),
+        film_key.to_owned(),
+        episode_key.to_owned(),
+        episode_key.to_owned(),
+    ];
+    let (merged, checked) = tokio::join!(merge_content_keys(pool, &old, &new), async {
+        let (_, query) = crate::common::wait_for_blocked_query(&mut gate, blocker).await?;
+        assert!(
+            query.contains("playlists") && query.contains("FOR NO KEY UPDATE"),
+            "{query}"
+        );
+        let locks: (bool, bool, bool) = sqlx::query_as(
+            "SELECT EXISTS (SELECT FROM users WHERE id = $1 FOR UPDATE SKIP LOCKED),
+                    EXISTS (SELECT FROM collections WHERE id = $2 FOR SHARE SKIP LOCKED),
+                    EXISTS (SELECT FROM collections WHERE id = $2 FOR KEY SHARE SKIP LOCKED)",
+        )
+        .bind(user)
+        .bind(collection)
+        .fetch_one(&mut *gate)
+        .await?;
+        assert_eq!(locks, (false, false, true));
+        gate.rollback().await?;
+        anyhow::Ok(())
+    });
+    merged?;
+    checked?;
+
+    // The live film key must never itself be folded into the episode.
+    type WatchState = (String, i32, bool, bool, Option<chrono::DateTime<Utc>>);
+    let state: Vec<WatchState> = sqlx::query_as(
+        "SELECT data_key, play_count, is_favorite, played, last_played_date
+         FROM user_item_data WHERE user_id = $1 ORDER BY play_count",
+    )
+    .bind(user)
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(
+        state,
+        [
+            (episode_key.to_owned(), 0, false, false, None),
+            (film_key.to_owned(), 7, true, true, Some(recent)),
+        ]
+    );
+    let items: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT data_key, sort_order FROM collection_items WHERE collection_id = $1",
+    )
+    .bind(collection)
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(items, [(film_key.to_owned(), 1)]);
+    let entries: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT entry_id, data_key FROM playlist_items WHERE playlist_id = $1 ORDER BY entry_id",
+    )
+    .bind(playlist)
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(entries, [10, 20, 30].map(|id| (id, film_key.to_owned())));
+    Ok(())
+}

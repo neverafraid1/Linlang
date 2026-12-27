@@ -5,9 +5,28 @@
 //! favorites, ratings, collections, and playlists bind to logical content
 //! identity rather than volatile `media_versions(id)` rows.
 
+use crate::{
+    entities::{
+        collection_items::{Column as CollectionItemCol, Entity as CollectionItems},
+        collections::{Column as CollectionCol, Entity as Collections},
+        media_entities::{Column as EntCol, Entity as MediaEntities},
+        media_versions::{Column as VerCol, Entity as MediaVersions},
+        playlist_items::{Column as PlaylistItemCol, Entity as PlaylistItems},
+        playlists::{Column as PlaylistCol, Entity as Playlists},
+        user_item_data::{Column as DataCol, Entity as UserItemData},
+        users::{Column as UserCol, Entity as Users},
+    },
+    orm::{col_eq_any, orm_db, orm_err},
+};
 use emby_core::error::AppResult;
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, ExprTrait,
+    FromQueryResult, JoinType, Order, QueryFilter, QueryOrder, QuerySelect, Statement,
+    TransactionTrait,
+    sea_query::{Expr, IntoIden, LockType, Query, SelectStatement, TableRef, UnionType},
+};
 use serde_json::Value as JsonValue;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::PgPool;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -223,7 +242,7 @@ pub fn derive_entity_user_data_key_for_insert(
 ///   cross-library aliases over user edits).
 /// - Fallback destination (`entity:{id}`): NEVER merge.
 /// - Provisional fallback (`entity:{id}`) or valid alias transition under
-///   `KeySyncMode::Enrich`: returns candidate source keys (which `merge_content_keys_in_tx`
+///   `KeySyncMode::Enrich`: returns candidate source keys (which `merge_content_keys_in_tx_orm`
 ///   further restricts to keys with zero live `media_entities` references).
 pub fn collect_safe_merge_source_keys(
     entity_id: i64,
@@ -305,22 +324,8 @@ pub fn cross_library_scopes_for_provider_ids(
 
 /// Acquire Tier 1d cross-library `user_data_key` advisory locks in ascending
 /// lexicographic order BEFORE acquiring any Tier 2 row locks.
-pub(crate) async fn lock_udk_scopes_advisory(
-    tx: &mut Transaction<'_, Postgres>,
-    scopes: &[String],
-) -> AppResult<()> {
-    let mut sorted = scopes.to_vec();
-    sorted.sort();
-    sorted.dedup();
-    for scope in &sorted {
-        crate::repo::lock_text_advisory_tx(tx, scope).await?;
-    }
-    Ok(())
-}
-
-/// SeaORM `DatabaseTransaction` counterpart of [`lock_udk_scopes_advisory`].
 pub(crate) async fn lock_udk_scopes_advisory_orm(
-    tx: &sea_orm::DatabaseTransaction,
+    tx: &DatabaseTransaction,
     scopes: &[String],
 ) -> AppResult<()> {
     let mut sorted = scopes.to_vec();
@@ -357,15 +362,9 @@ struct LockedEntityPartial {
 }
 
 async fn lock_version_entity_ids_orm(
-    tx: &sea_orm::DatabaseTransaction,
+    tx: &DatabaseTransaction,
     version_ids: &[i64],
 ) -> AppResult<(Vec<(i64, i64)>, Vec<i64>)> {
-    use crate::{
-        entities::media_versions::{Column as VerCol, Entity as MediaVersions},
-        orm::{col_eq_any, orm_err},
-    };
-    use sea_orm::{EntityTrait, QueryFilter, QueryOrder, QuerySelect};
-
     if version_ids.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -393,15 +392,9 @@ async fn lock_version_entity_ids_orm(
 }
 
 async fn resolve_locked_version_entities_orm(
-    tx: &sea_orm::DatabaseTransaction,
+    tx: &DatabaseTransaction,
     version_ids: &[i64],
 ) -> AppResult<HashMap<i64, LockedVersionEntity>> {
-    use crate::{
-        entities::media_entities::{Column as EntCol, Entity as MediaEntities},
-        orm::{col_eq_any, orm_err},
-    };
-    use sea_orm::{EntityTrait, QueryFilter, QueryOrder, QuerySelect};
-
     let (version_entities, entity_ids) = lock_version_entity_ids_orm(tx, version_ids).await?;
     if entity_ids.is_empty() {
         return Ok(HashMap::new());
@@ -445,15 +438,9 @@ async fn resolve_locked_version_entities_orm(
 /// strictly obeying `Tier 2a (media_versions ORDER BY id FOR SHARE)` ->
 /// `Tier 2c (media_entities ORDER BY id FOR SHARE)`.
 pub(crate) async fn resolve_version_data_keys_locked_orm(
-    tx: &sea_orm::DatabaseTransaction,
+    tx: &DatabaseTransaction,
     version_ids: &[i64],
 ) -> AppResult<HashMap<i64, String>> {
-    use crate::{
-        entities::media_entities::{Column as EntCol, Entity as MediaEntities},
-        orm::{col_eq_any, orm_err},
-    };
-    use sea_orm::{EntityTrait, QueryFilter, QueryOrder, QuerySelect};
-
     let (versions, entity_ids) = lock_version_entity_ids_orm(tx, version_ids).await?;
     if entity_ids.is_empty() {
         return Ok(HashMap::new());
@@ -480,7 +467,7 @@ pub(crate) async fn resolve_version_data_keys_locked_orm(
 
 /// SeaORM `DatabaseTransaction` counterpart of [`resolve_single_version_data_key_locked`].
 pub(crate) async fn resolve_single_version_data_key_locked_orm(
-    tx: &sea_orm::DatabaseTransaction,
+    tx: &DatabaseTransaction,
     version_id: i64,
 ) -> AppResult<Option<String>> {
     let mut map = resolve_version_data_keys_locked_orm(tx, &[version_id]).await?;
@@ -531,7 +518,7 @@ pub fn has_trusted_provider_conflict(
 
 /// Local identity observed during resolution, including evidence that the
 /// source may lack (e.g. a direct Episode ID without a SeriesId).
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationTarget {
     pub version_id: i64,
     pub user_data_key: String,
@@ -543,9 +530,65 @@ pub struct MigrationTarget {
     index_number: Option<i32>,
 }
 
-const TARGET_COLUMNS: &str = "e.user_data_key, e.provider_ids, e.series_id,
-    se.user_data_key AS series_key, se.provider_ids AS series_provider_ids,
-    e.parent_index_number, e.index_number";
+#[derive(FromQueryResult)]
+struct MigrationTargetQueryRow {
+    version_id: i64,
+    user_data_key: String,
+    provider_ids: JsonValue,
+    series_id: Option<i64>,
+    series_key: Option<String>,
+    series_provider_ids: Option<JsonValue>,
+    parent_index_number: Option<i32>,
+    index_number: Option<i32>,
+}
+
+impl From<MigrationTargetQueryRow> for MigrationTarget {
+    fn from(row: MigrationTargetQueryRow) -> Self {
+        Self {
+            version_id: row.version_id,
+            user_data_key: row.user_data_key,
+            provider_ids: row.provider_ids,
+            series_id: row.series_id,
+            series_key: row.series_key,
+            series_provider_ids: row.series_provider_ids,
+            parent_index_number: row.parent_index_number,
+            index_number: row.index_number,
+        }
+    }
+}
+
+// Both optimistic migration snapshots and locked key sync resolve series_id
+// through the parent version, including children with no local Series.
+fn entity_identity_query() -> SelectStatement {
+    Query::select()
+        .columns(
+            [
+                EntCol::UserDataKey,
+                EntCol::ProviderIds,
+                EntCol::ParentIndexNumber,
+                EntCol::IndexNumber,
+            ]
+            .map(|col| (MediaEntities, col)),
+        )
+        .expr_as(
+            Expr::col(("se", EntCol::ProviderIds)),
+            "series_provider_ids",
+        )
+        .from(MediaEntities)
+        .join_as(
+            JoinType::LeftJoin,
+            MediaVersions,
+            "sv",
+            Expr::col(("sv", VerCol::Id)).equals((MediaEntities, EntCol::SeriesId)),
+        )
+        .join_as(
+            JoinType::LeftJoin,
+            MediaEntities,
+            "se",
+            Expr::col(("se", EntCol::Id)).equals(("sv", VerCol::EntityId)),
+        )
+        .take()
+}
 
 /// Capture local keys and TV hierarchy in one statement for the entire batch.
 /// The snapshot is optimistic until both versions and entities are locked.
@@ -556,18 +599,24 @@ pub async fn migration_targets_for_versions(
     if version_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows = sqlx::query_as::<_, MigrationTarget>(trusted_sql!(
-        r#"SELECT v.id AS version_id, {TARGET_COLUMNS}
-             FROM media_versions v
-             JOIN media_entities e ON e.id = v.entity_id
-             LEFT JOIN media_versions sv ON sv.id = e.series_id
-             LEFT JOIN media_entities se ON se.id = sv.entity_id
-            WHERE v.id = ANY($1)"#
-    ))
-    .bind(version_ids)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows.into_iter().map(|row| (row.version_id, row)).collect())
+    let mut query = entity_identity_query();
+    query
+        .expr_as(Expr::col((MediaVersions, VerCol::Id)), "version_id")
+        .column((MediaEntities, EntCol::SeriesId))
+        .expr_as(Expr::col(("se", EntCol::UserDataKey)), "series_key")
+        .inner_join(
+            MediaVersions,
+            Expr::col((MediaVersions, VerCol::EntityId)).equals((MediaEntities, EntCol::Id)),
+        )
+        .and_where(col_eq_any(VerCol::Id, version_ids.to_vec()));
+    let rows = MigrationTargetQueryRow::find_by_statement(DbBackend::Postgres.build(&query))
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.version_id, row.into()))
+        .collect())
 }
 
 impl MigrationTarget {
@@ -992,21 +1041,15 @@ struct DeferredQueryInput<'a> {
     idx: Option<i32>,
 }
 
-#[derive(Debug, sea_orm::FromQueryResult)]
+#[derive(FromQueryResult)]
 struct LandedCandidateOrm {
     slot: i64,
-    version_id: i64,
-    user_data_key: String,
-    provider_ids: JsonValue,
-    series_id: Option<i64>,
-    series_key: Option<String>,
-    series_provider_ids: Option<JsonValue>,
-    parent_index_number: Option<i32>,
-    index_number: Option<i32>,
+    #[sea_orm(nested)]
+    target: MigrationTargetQueryRow,
 }
 
 async fn lock_deferred_scopes_orm(
-    tx: &sea_orm::DatabaseTransaction,
+    tx: &DatabaseTransaction,
     refs: &[ResolvedMediaRef],
 ) -> AppResult<()> {
     let scopes = collect_deferred_lock_scopes(refs);
@@ -1017,11 +1060,9 @@ async fn lock_deferred_scopes_orm(
 }
 
 async fn deferred_candidates_orm(
-    tx: &sea_orm::DatabaseTransaction,
+    tx: &DatabaseTransaction,
     refs: &[ResolvedMediaRef],
 ) -> AppResult<HashMap<i64, Vec<MigrationTarget>>> {
-    use sea_orm::{DbBackend, FromQueryResult, Statement};
-
     let inputs = collect_deferred_query_inputs(refs);
     if inputs.is_empty() {
         return Ok(HashMap::new());
@@ -1029,8 +1070,7 @@ async fn deferred_candidates_orm(
     let payload = serde_json::to_value(&inputs).map_err(|e| {
         emby_core::error::AppError::InternalError(format!("serialize deferred query inputs: {e}"))
     })?;
-    let sql = format!(
-        r#"WITH queries AS (
+    let sql = r#"WITH queries AS (
                SELECT * FROM jsonb_to_recordset($1::jsonb)
                  AS q(slot bigint, media_type text, provider text, external_id text,
                       via_series boolean, parent_idx integer, idx integer)
@@ -1057,14 +1097,16 @@ async fn deferred_candidates_orm(
                        OR child.parent_index_number IS NOT DISTINCT FROM q.parent_idx)
                 WHERE q.via_series
            )
-           SELECT hits.slot, e.primary_version_id AS version_id, {TARGET_COLUMNS}
+           SELECT hits.slot, e.primary_version_id AS version_id,
+                  e.user_data_key, e.provider_ids, e.series_id,
+                  se.user_data_key AS series_key, se.provider_ids AS series_provider_ids,
+                  e.parent_index_number, e.index_number
              FROM hits
              JOIN media_entities e ON e.id = hits.entity_id
              LEFT JOIN media_versions sv ON sv.id = e.series_id
              LEFT JOIN media_entities se ON se.id = sv.entity_id
             WHERE e.primary_version_id IS NOT NULL
-            ORDER BY hits.slot, e.date_created, e.id"#
-    );
+            ORDER BY hits.slot, e.date_created, e.id"#;
     // arch-guard: allow-raw-sql(PG18 jsonb_to_recordset provider and series-hierarchy deferred candidate lookup)
     let landed = LandedCandidateOrm::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Postgres,
@@ -1073,27 +1115,18 @@ async fn deferred_candidates_orm(
     ))
     .all(tx)
     .await
-    .map_err(crate::orm::orm_err)?;
+    .map_err(orm_err)?;
 
     let mut by_slot: HashMap<i64, Vec<MigrationTarget>> = HashMap::new();
     for row in landed {
-        by_slot.entry(row.slot).or_default().push(MigrationTarget {
-            version_id: row.version_id,
-            user_data_key: row.user_data_key,
-            provider_ids: row.provider_ids,
-            series_id: row.series_id,
-            series_key: row.series_key,
-            series_provider_ids: row.series_provider_ids,
-            parent_index_number: row.parent_index_number,
-            index_number: row.index_number,
-        });
+        by_slot.entry(row.slot).or_default().push(row.target.into());
     }
     Ok(by_slot)
 }
 
 /// SeaORM `DatabaseTransaction` counterpart of [`resolve_media_refs_locked`].
 pub(crate) async fn resolve_media_refs_locked_orm(
-    tx: &sea_orm::DatabaseTransaction,
+    tx: &DatabaseTransaction,
     refs: &[ResolvedMediaRef],
 ) -> AppResult<Vec<Option<ResolvedLockedKey>>> {
     lock_deferred_scopes_orm(tx, refs).await?;
@@ -1130,30 +1163,13 @@ pub async fn merge_content_keys(
     old_keys: &[String],
     new_keys: &[String],
 ) -> AppResult<()> {
-    let mut tx = pool.begin().await?;
-    merge_content_keys_in_tx(&mut tx, old_keys, new_keys).await?;
-    tx.commit().await?;
-    Ok(())
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    merge_content_keys_in_tx_orm(&tx, old_keys, new_keys).await?;
+    tx.commit().await.map_err(orm_err)
 }
 
-/// Merge `user_item_data`, `collection_items`, and `playlist_items` from `old_keys`
-/// into `new_keys` inside an existing transaction (Tier 3 lock order: strictly after
-/// `media_entities` have already been updated to their new `user_data_key`).
-///
-/// Only migrates source keys that:
-/// 1. Have ZERO remaining live `media_entities` pointing to them (consistent
-///    across all three tables; prevents cross-library alias resurrection), and
-/// 2. Actually have rows in at least one state table (zero-lock fast path for
-///    fresh scrapes).
-pub(crate) async fn merge_content_keys_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    old_keys: &[String],
-    new_keys: &[String],
-) -> AppResult<()> {
+fn filter_key_pairs(old_keys: &[String], new_keys: &[String]) -> (Vec<String>, Vec<String>) {
     debug_assert_eq!(old_keys.len(), new_keys.len());
-    if old_keys.is_empty() {
-        return Ok(());
-    }
 
     let mut filtered_old = Vec::with_capacity(old_keys.len());
     let mut filtered_new = Vec::with_capacity(new_keys.len());
@@ -1168,13 +1184,10 @@ pub(crate) async fn merge_content_keys_in_tx(
             filtered_new.push(new_key.clone());
         }
     }
-    if filtered_old.is_empty() {
-        return Ok(());
-    }
+    (filtered_old, filtered_new)
+}
 
-    // Step 0: Filter once to inactive source keys that actually have stored rows.
-    let active_pairs: Vec<(String, String)> = sqlx::query_as(
-        r#"SELECT DISTINCT m.old_key, m.new_key
+const ACTIVE_PAIRS_SQL: &str = r#"SELECT DISTINCT m.old_key, m.new_key
              FROM UNNEST($1::text[], $2::text[]) AS m(old_key, new_key)
             WHERE m.old_key <> m.new_key
               AND NOT EXISTS (
@@ -1185,46 +1198,9 @@ pub(crate) async fn merge_content_keys_in_tx(
                   OR EXISTS (SELECT 1 FROM collection_items c WHERE c.data_key = m.old_key)
                   OR EXISTS (SELECT 1 FROM playlist_items p WHERE p.data_key = m.old_key)
               )
-            ORDER BY m.old_key, m.new_key"#,
-    )
-    .bind(&filtered_old)
-    .bind(&filtered_new)
-    .fetch_all(&mut **tx)
-    .await?;
+            ORDER BY m.old_key, m.new_key"#;
 
-    if active_pairs.is_empty() {
-        return Ok(());
-    }
-
-    let active_old: Vec<String> = active_pairs.iter().map(|(o, _)| o.clone()).collect();
-    let active_new: Vec<String> = active_pairs.iter().map(|(_, n)| n.clone()).collect();
-
-    // User deletion takes FOR UPDATE before locking collections and cascading
-    // to playstate. Serialize there first, even when updating an existing target
-    // would skip the FK check. Re-read the children below after any wait.
-    sqlx::query(
-        r#"SELECT id
-             FROM users
-            WHERE id IN (
-                SELECT user_id FROM user_item_data
-                 WHERE data_key = ANY($1) OR data_key = ANY($2)
-                UNION ALL
-                SELECT c.user_id FROM collections c
-                  JOIN collection_items ci ON ci.collection_id = c.id
-                 WHERE ci.data_key = ANY($1)
-                UNION ALL
-                SELECT p.user_id FROM playlists p
-                  JOIN playlist_items pi ON pi.playlist_id = p.id
-                 WHERE pi.data_key = ANY($1)
-            )
-            ORDER BY id
-              FOR KEY SHARE"#,
-    )
-    .bind(&active_old)
-    .bind(&active_new)
-    .execute(&mut **tx)
-    .await?;
-
+fn merge_playstate_sql() -> String {
     // 1a. Merge user_item_data rows strictly obeying Tier 3b ascending
     // `(user_id, data_key)` lock order:
     // - Lock ONLY inactive source rows (`data_key = ANY($1)`). Step 0 already
@@ -1262,7 +1238,7 @@ pub(crate) async fn merge_content_keys_in_tx(
 
     // Break timestamp ties using the source count, before MAX over siblings
     // replaces it with the aggregate. Newer resets still win by timestamp.
-    let migrated_user_rows: Vec<(Uuid, String)> = sqlx::query_as(trusted_sql!(
+    format!(
         r#"WITH raw_mapping AS (
                SELECT old_key, new_key
                  FROM UNNEST($1::text[], $2::text[]) AS m(old_key, new_key)
@@ -1328,52 +1304,134 @@ pub(crate) async fn merge_content_keys_in_tx(
            SELECT DISTINCT src.user_id, src.data_key
              FROM locked_sources src
             WHERE EXISTS (SELECT 1 FROM upserted)"#
-    ))
-    .bind(&active_old)
-    .bind(&active_new)
-    .fetch_all(&mut **tx)
-    .await?;
+    )
+}
 
-    // 1b. Delete ONLY the exact `(user_id, data_key)` source rows locked and
-    // fused by Step 1a so no concurrent user write can ever be deleted without
-    // first being merged.
-    if !migrated_user_rows.is_empty() {
-        let migrated_users: Vec<Uuid> = migrated_user_rows.iter().map(|(u, _)| *u).collect();
-        let migrated_keys: Vec<String> = migrated_user_rows.into_iter().map(|(_, k)| k).collect();
-        sqlx::query(
-            r#"DELETE FROM user_item_data u
+const DELETE_MIGRATED_PLAYSTATE_SQL: &str = r#"DELETE FROM user_item_data u
                 USING UNNEST($1::uuid[], $2::text[]) AS migrated(user_id, data_key)
                 WHERE u.user_id = migrated.user_id
-                  AND u.data_key = migrated.data_key"#,
-        )
-        .bind(&migrated_users)
-        .bind(&migrated_keys)
-        .execute(&mut **tx)
-        .await?;
-    }
+                  AND u.data_key = migrated.data_key"#;
 
-    // 2. Migrate collection_items obeying Tier 3a -> Tier 3b:
-    // Lock affected parent `collections` rows in ascending `id` order FIRST
-    // (aligning with `collections::add_items` and `collections::upsert_imported`,
-    // which lock the parent collection before touching `collection_items`), then
-    // re-read and migrate `collection_items` in ascending `(collection_id, data_key)` order.
-    let touched_collections: Vec<i64> = sqlx::query_scalar(
-        r#"SELECT id
-             FROM collections
-            WHERE id IN (
-                SELECT DISTINCT collection_id
-                  FROM collection_items
-                 WHERE data_key = ANY($1)
-            )
-            ORDER BY id
-              FOR SHARE"#,
-    )
-    .bind(&active_old)
-    .fetch_all(&mut **tx)
-    .await?;
-    if !touched_collections.is_empty() {
-        sqlx::query(
-            r#"WITH raw_mapping AS (
+/// Merge `user_item_data`, `collection_items`, and `playlist_items` from `old_keys`
+/// into `new_keys` inside an existing transaction (Tier 3 lock order: strictly after
+/// `media_entities` have already been updated to their new `user_data_key`).
+///
+/// Only migrates source keys that:
+/// 1. Have ZERO remaining live `media_entities` pointing to them (consistent
+///    across all three tables; prevents cross-library alias resurrection), and
+/// 2. Actually have rows in at least one state table (zero-lock fast path for
+///    fresh scrapes).
+pub(crate) async fn merge_content_keys_in_tx_orm(
+    tx: &DatabaseTransaction,
+    old_keys: &[String],
+    new_keys: &[String],
+) -> AppResult<()> {
+    let (old, new) = filter_key_pairs(old_keys, new_keys);
+    if old.is_empty() {
+        return Ok(());
+    }
+    // arch-guard: allow-raw-sql(Paired UNNEST filters inactive aliases with stored state in a single snapshot)
+    let statement = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        ACTIVE_PAIRS_SQL,
+        [old.into(), new.into()],
+    );
+    let pairs = tx.query_all_raw(statement).await.map_err(orm_err)?;
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    let (old, new): (Vec<String>, Vec<String>) = pairs
+        .into_iter()
+        .map(|row| row.try_get_many_by_index::<(String, String)>())
+        .collect::<Result<_, _>>()
+        .map_err(orm_err)?;
+
+    lock_content_key_owners(tx, &old, &new).await?;
+    merge_playstate_keys(tx, &old, &new).await?;
+    merge_collection_keys(tx, &old, &new).await?;
+    repoint_playlist_keys(tx, &old, &new).await
+}
+
+// User deletion locks users before cascading to collections and playstate.
+// Include existing targets even when the upsert would skip their FK check.
+// Lock the union in one global order, then re-read children after any wait.
+async fn lock_content_key_owners(
+    tx: &DatabaseTransaction,
+    old: &[String],
+    new: &[String],
+) -> AppResult<()> {
+    let collection_owners = Query::select()
+        .column((Collections, CollectionCol::UserId))
+        .from(Collections)
+        .inner_join(
+            CollectionItems,
+            Expr::col((CollectionItems, CollectionItemCol::CollectionId))
+                .equals((Collections, CollectionCol::Id)),
+        )
+        .and_where(col_eq_any(CollectionItemCol::DataKey, old.to_vec()))
+        .take();
+    let playlist_owners = Query::select()
+        .column((Playlists, PlaylistCol::UserId))
+        .from(Playlists)
+        .inner_join(
+            PlaylistItems,
+            Expr::col((PlaylistItems, PlaylistItemCol::PlaylistId))
+                .equals((Playlists, PlaylistCol::Id)),
+        )
+        .and_where(col_eq_any(PlaylistItemCol::DataKey, old.to_vec()))
+        .take();
+    let owners = Query::select()
+        .column(DataCol::UserId)
+        .from(UserItemData)
+        .and_where(
+            col_eq_any(DataCol::DataKey, old.to_vec())
+                .or(col_eq_any(DataCol::DataKey, new.to_vec())),
+        )
+        .union(UnionType::All, collection_owners)
+        .union(UnionType::All, playlist_owners)
+        .take();
+    let lock = Query::select()
+        .column(UserCol::Id)
+        .from(Users)
+        .and_where(UserCol::Id.in_subquery(owners))
+        .order_by(UserCol::Id, Order::Asc)
+        .lock(LockType::KeyShare)
+        .take();
+    tx.execute(&lock).await.map_err(orm_err)?;
+    Ok(())
+}
+
+async fn merge_playstate_keys(
+    tx: &DatabaseTransaction,
+    old: &[String],
+    new: &[String],
+) -> AppResult<()> {
+    // arch-guard: allow-raw-sql(PG18 ordered FOR UPDATE and windowed playstate merge with reset-aware ON CONFLICT)
+    let statement = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        merge_playstate_sql(),
+        [old.to_vec().into(), new.to_vec().into()],
+    );
+    let migrated = tx.query_all_raw(statement).await.map_err(orm_err)?;
+    if !migrated.is_empty() {
+        // Never delete a concurrent write that was absent from locked_sources.
+        let (users, keys): (Vec<Uuid>, Vec<String>) = migrated
+            .into_iter()
+            .map(|row| row.try_get_many_by_index::<(Uuid, String)>())
+            .collect::<Result<_, _>>()
+            .map_err(orm_err)?;
+        // arch-guard: allow-raw-sql(DELETE USING paired UNNEST removes only the exact locked and merged sources)
+        let delete = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            DELETE_MIGRATED_PLAYSTATE_SQL,
+            [users.into(), keys.into()],
+        );
+        tx.execute_raw(delete).await.map_err(orm_err)?;
+    }
+    Ok(())
+}
+
+const MERGE_COLLECTION_ITEMS_SQL: &str = r#"WITH raw_mapping AS (
                    SELECT old_key, new_key
                      FROM UNNEST($1::text[], $2::text[]) AS m(old_key, new_key)
                ),
@@ -1393,42 +1451,64 @@ pub(crate) async fn merge_content_keys_in_tx(
                    sort_order = EXCLUDED.sort_order,
                    added_at = EXCLUDED.added_at
                WHERE (EXCLUDED.sort_order, EXCLUDED.added_at)
-                   < (collection_items.sort_order, collection_items.added_at)"#,
-        )
-        .bind(&active_old)
-        .bind(&active_new)
-        .bind(&touched_collections)
-        .execute(&mut **tx)
-        .await?;
+                   < (collection_items.sort_order, collection_items.added_at)"#;
 
-        sqlx::query(
-            "DELETE FROM collection_items WHERE collection_id = ANY($1) AND data_key = ANY($2)",
-        )
-        .bind(&touched_collections)
-        .bind(&active_old)
-        .execute(&mut **tx)
-        .await?;
+async fn merge_collection_keys(
+    tx: &DatabaseTransaction,
+    old: &[String],
+    new: &[String],
+) -> AppResult<()> {
+    let parents = Query::select()
+        .column(CollectionItemCol::CollectionId)
+        .from(CollectionItems)
+        .and_where(col_eq_any(CollectionItemCol::DataKey, old.to_vec()))
+        .take();
+    let ids = Collections::find()
+        .select_only()
+        .column(CollectionCol::Id)
+        .filter(CollectionCol::Id.in_subquery(parents))
+        .order_by_asc(CollectionCol::Id)
+        .lock(LockType::NoKeyUpdate)
+        .into_tuple::<i64>()
+        .all(tx)
+        .await
+        .map_err(orm_err)?;
+    if ids.is_empty() {
+        return Ok(());
     }
 
-    // 3. Repoint playlist_items obeying Tier 3a -> Tier 3b: lock affected parent
-    // `playlists` rows in ascending `id` order before updating `playlist_items`.
-    let touched_playlists: Vec<i64> = sqlx::query_scalar(
-        r#"SELECT id
-             FROM playlists
-            WHERE id IN (
-                SELECT DISTINCT playlist_id
-                  FROM playlist_items
-                 WHERE data_key = ANY($1)
-            )
-            ORDER BY id
-              FOR SHARE"#,
-    )
-    .bind(&active_old)
-    .fetch_all(&mut **tx)
-    .await?;
-    if !touched_playlists.is_empty() {
-        sqlx::query(
-            r#"WITH raw_mapping AS (
+    // Serialize both sides of a collision before picking the earliest entry.
+    let lock = Query::select()
+        .column(CollectionItemCol::CollectionId)
+        .from(CollectionItems)
+        .and_where(col_eq_any(CollectionItemCol::CollectionId, ids.clone()))
+        .and_where(
+            col_eq_any(CollectionItemCol::DataKey, old.to_vec())
+                .or(col_eq_any(CollectionItemCol::DataKey, new.to_vec())),
+        )
+        .order_by(CollectionItemCol::CollectionId, Order::Asc)
+        .order_by_expr(Expr::cust(r#"data_key COLLATE "C""#), Order::Asc)
+        .lock_exclusive()
+        .take();
+    tx.execute(&lock).await.map_err(orm_err)?;
+
+    // arch-guard: allow-raw-sql(Paired UNNEST and DISTINCT ON fold collection collisions by sort_order and added_at)
+    let merge = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        MERGE_COLLECTION_ITEMS_SQL,
+        [old.to_vec().into(), new.to_vec().into(), ids.clone().into()],
+    );
+    tx.execute_raw(merge).await.map_err(orm_err)?;
+    CollectionItems::delete_many()
+        .filter(col_eq_any(CollectionItemCol::CollectionId, ids))
+        .filter(col_eq_any(CollectionItemCol::DataKey, old.to_vec()))
+        .exec(tx)
+        .await
+        .map_err(orm_err)?;
+    Ok(())
+}
+
+const REPOINT_PLAYLIST_ITEMS_SQL: &str = r#"WITH raw_mapping AS (
                    SELECT DISTINCT ON (old_key) old_key, new_key
                      FROM UNNEST($1::text[], $2::text[]) AS m(old_key, new_key)
                     ORDER BY old_key, new_key
@@ -1437,45 +1517,52 @@ pub(crate) async fn merge_content_keys_in_tx(
                   SET data_key = m.new_key
                  FROM raw_mapping m
                 WHERE p.playlist_id = ANY($3)
-                  AND p.data_key = m.old_key"#,
-        )
-        .bind(&active_old)
-        .bind(&active_new)
-        .bind(&touched_playlists)
-        .execute(&mut **tx)
-        .await?;
-    }
+                  AND p.data_key = m.old_key"#;
 
+async fn repoint_playlist_keys(
+    tx: &DatabaseTransaction,
+    old: &[String],
+    new: &[String],
+) -> AppResult<()> {
+    let parents = Query::select()
+        .column(PlaylistItemCol::PlaylistId)
+        .from(PlaylistItems)
+        .and_where(col_eq_any(PlaylistItemCol::DataKey, old.to_vec()))
+        .take();
+    let ids = Playlists::find()
+        .select_only()
+        .column(PlaylistCol::Id)
+        .filter(PlaylistCol::Id.in_subquery(parents))
+        .order_by_asc(PlaylistCol::Id)
+        .lock(LockType::NoKeyUpdate)
+        .into_tuple::<i64>()
+        .all(tx)
+        .await
+        .map_err(orm_err)?;
+    if !ids.is_empty() {
+        // arch-guard: allow-raw-sql(UPDATE FROM paired UNNEST chooses one destination per source without collapsing playlist entries)
+        let update = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            REPOINT_PLAYLIST_ITEMS_SQL,
+            [old.to_vec().into(), new.to_vec().into(), ids.into()],
+        );
+        tx.execute_raw(update).await.map_err(orm_err)?;
+    }
     Ok(())
 }
 
-/// Recompute and persist `media_entities.user_data_key` for an already-locked
-/// batch of entity IDs, then safely merge eligible user/collection/playlist keys
-/// according to `mode` and [`KeySyncExtra`].
-///
-/// Callers MUST have already locked all `entity_ids` in ascending UUID order
-/// (Tier 2c) before invoking this function.
-pub(crate) async fn sync_locked_entities_user_data_keys(
-    tx: &mut Transaction<'_, Postgres>,
-    entity_ids: &[i64],
-    extra: &KeySyncExtra,
-    mode: KeySyncMode,
-) -> AppResult<()> {
-    if entity_ids.is_empty() && extra.absorbed_source_keys.is_empty() {
-        return Ok(());
-    }
+#[derive(FromQueryResult)]
+struct EntityIdentityQueryRow {
+    id: i64,
+    media_type: String,
+    provider_ids: JsonValue,
+    user_data_key: String,
+    parent_index_number: Option<i32>,
+    index_number: Option<i32>,
+    series_provider_ids: Option<JsonValue>,
+}
 
-    #[derive(sqlx::FromRow)]
-    struct EntityIdentityRow {
-        id: i64,
-        r#type: String,
-        provider_ids: JsonValue,
-        user_data_key: String,
-        parent_index_number: Option<i32>,
-        index_number: Option<i32>,
-        series_provider_ids: Option<JsonValue>,
-    }
-
+fn key_sync_entity_ids(entity_ids: &[i64], extra: &KeySyncExtra) -> Vec<i64> {
     let mut all_query_ids = entity_ids.to_vec();
     for (_, target_id) in &extra.absorbed_source_keys {
         all_query_ids.push(*target_id);
@@ -1485,6 +1572,21 @@ pub(crate) async fn sync_locked_entities_user_data_keys(
     all_query_ids.sort_unstable();
     all_query_ids.dedup();
 
+    all_query_ids
+}
+
+struct KeySyncPlan {
+    update_ids: Vec<i64>,
+    update_keys: Vec<String>,
+    merge_old_keys: Vec<String>,
+    merge_new_keys: Vec<String>,
+}
+
+fn plan_key_sync(
+    rows: Vec<EntityIdentityQueryRow>,
+    extra: &KeySyncExtra,
+    mode: KeySyncMode,
+) -> KeySyncPlan {
     let repointed_set: HashSet<i64> = extra.repointed_descendant_ids.iter().copied().collect();
     let reidentify_set: HashSet<i64> = extra.reidentify_entity_ids.iter().copied().collect();
     let forbidden_set: HashSet<&str> = extra
@@ -1492,24 +1594,6 @@ pub(crate) async fn sync_locked_entities_user_data_keys(
         .iter()
         .map(String::as_str)
         .collect();
-
-    let rows: Vec<EntityIdentityRow> = sqlx::query_as(
-        r#"SELECT entity.id,
-                  entity.type AS "type",
-                  entity.provider_ids,
-                  entity.user_data_key,
-                  entity.parent_index_number,
-                  entity.index_number,
-                  series_entity.provider_ids AS series_provider_ids
-             FROM media_entities entity
-             LEFT JOIN media_versions series_version ON series_version.id = entity.series_id
-             LEFT JOIN media_entities series_entity ON series_entity.id = series_version.entity_id
-            WHERE entity.id = ANY($1)
-            ORDER BY entity.id"#,
-    )
-    .bind(&all_query_ids)
-    .fetch_all(&mut **tx)
-    .await?;
 
     let mut update_ids = Vec::new();
     let mut update_keys = Vec::new();
@@ -1520,7 +1604,7 @@ pub(crate) async fn sync_locked_entities_user_data_keys(
     for row in rows {
         let derived = derive_entity_user_data_keys(
             row.id,
-            &row.r#type,
+            &row.media_type,
             &row.provider_ids,
             row.series_provider_ids.as_ref(),
             row.parent_index_number,
@@ -1572,6 +1656,310 @@ pub(crate) async fn sync_locked_entities_user_data_keys(
         }
     }
 
+    KeySyncPlan {
+        update_ids,
+        update_keys,
+        merge_old_keys,
+        merge_new_keys,
+    }
+}
+
+/// Recompute and persist `media_entities.user_data_key` for an already-locked
+/// batch of entity IDs, then safely merge eligible user/collection/playlist keys
+/// according to `mode` and [`KeySyncExtra`].
+///
+/// Callers acquire `lock_udk_scopes_advisory_orm` before any row locks and
+/// lock all affected entities in ascending ID order (Tier 2c) before syncing.
+#[allow(
+    dead_code,
+    reason = "used by Wave 2 items/versions and items/write migrations"
+)]
+pub(crate) async fn sync_locked_entities_user_data_keys_orm(
+    tx: &DatabaseTransaction,
+    entity_ids: &[i64],
+    extra: &KeySyncExtra,
+    mode: KeySyncMode,
+) -> AppResult<()> {
+    if entity_ids.is_empty() && extra.absorbed_source_keys.is_empty() {
+        return Ok(());
+    }
+
+    let mut query = entity_identity_query();
+    query
+        .column((MediaEntities, EntCol::Id))
+        .expr_as(Expr::col((MediaEntities, EntCol::Type)), "media_type")
+        .and_where(col_eq_any(
+            EntCol::Id,
+            key_sync_entity_ids(entity_ids, extra),
+        ))
+        .order_by((MediaEntities, EntCol::Id), Order::Asc);
+    let rows = EntityIdentityQueryRow::find_by_statement(DbBackend::Postgres.build(&query))
+        .all(tx)
+        .await
+        .map_err(orm_err)?;
+    let plan = plan_key_sync(rows, extra, mode);
+
+    if !plan.update_ids.is_empty() {
+        // PostgreSQL expands these equal-length arrays in lockstep. Publish all
+        // changed keys before checking which aliases have no live references.
+        let changes = Query::select()
+            .expr_as(
+                Expr::cust_with_values("UNNEST($1::bigint[])", [plan.update_ids]),
+                "id",
+            )
+            .expr_as(
+                Expr::cust_with_values("UNNEST($1::text[])", [plan.update_keys]),
+                "new_key",
+            )
+            .take();
+        let update = Query::update()
+            .table(MediaEntities)
+            .value(EntCol::UserDataKey, Expr::col(("updated", "new_key")))
+            .from(TableRef::SubQuery(Box::new(changes), "updated".into_iden()))
+            .and_where(Expr::col((MediaEntities, EntCol::Id)).equals(("updated", "id")))
+            .and_where(Expr::cust(
+                "media_entities.user_data_key IS DISTINCT FROM updated.new_key",
+            ))
+            .to_owned();
+        tx.execute(&update).await.map_err(orm_err)?;
+    }
+    merge_content_keys_in_tx_orm(tx, &plan.merge_old_keys, &plan.merge_new_keys).await
+}
+
+/// Migrate absorbed provisional keys from deleted secondary entities into
+/// `target_entity_id`'s `user_data_key` (used by manual version merge AFTER the
+/// unused secondary entities have been deleted).
+#[allow(
+    dead_code,
+    reason = "used by Wave 2 items/versions and items/write migrations"
+)]
+pub(crate) async fn merge_absorbed_entity_keys_into_target_orm(
+    tx: &DatabaseTransaction,
+    source_keys: &[String],
+    target_entity_id: i64,
+) -> AppResult<()> {
+    if source_keys.is_empty() {
+        return Ok(());
+    }
+    let Some(target_key) = MediaEntities::find_by_id(target_entity_id)
+        .select_only()
+        .column(EntCol::UserDataKey)
+        .into_tuple::<String>()
+        .one(tx)
+        .await
+        .map_err(orm_err)?
+    else {
+        return Ok(());
+    };
+    let new_keys = vec![target_key; source_keys.len()];
+    merge_content_keys_in_tx_orm(tx, source_keys, &new_keys).await
+}
+
+// LEGACY_WAVE1_SHIM_START
+// Remove after Wave 2 switches items/versions and items/write to the ORM helpers.
+use sqlx::{Postgres, Transaction};
+
+/// Acquire Tier 1d cross-library `user_data_key` advisory locks in ascending
+/// lexicographic order BEFORE acquiring any Tier 2 row locks.
+#[allow(dead_code)]
+pub(crate) async fn lock_udk_scopes_advisory(
+    tx: &mut Transaction<'_, Postgres>,
+    scopes: &[String],
+) -> AppResult<()> {
+    let mut sorted = scopes.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    for scope in &sorted {
+        crate::repo::lock_text_advisory_tx(tx, scope).await?;
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub(crate) async fn merge_content_keys_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    old_keys: &[String],
+    new_keys: &[String],
+) -> AppResult<()> {
+    let (filtered_old, filtered_new) = filter_key_pairs(old_keys, new_keys);
+    if filtered_old.is_empty() {
+        return Ok(());
+    }
+
+    // Step 0: Filter once to inactive source keys that actually have stored rows.
+    let active_pairs: Vec<(String, String)> = sqlx::query_as(ACTIVE_PAIRS_SQL)
+        .bind(&filtered_old)
+        .bind(&filtered_new)
+        .fetch_all(&mut **tx)
+        .await?;
+
+    if active_pairs.is_empty() {
+        return Ok(());
+    }
+
+    let active_old: Vec<String> = active_pairs.iter().map(|(o, _)| o.clone()).collect();
+    let active_new: Vec<String> = active_pairs.iter().map(|(_, n)| n.clone()).collect();
+
+    // User deletion takes FOR UPDATE before locking collections and cascading
+    // to playstate. Serialize there first, even when updating an existing target
+    // would skip the FK check. Re-read the children below after any wait.
+    sqlx::query(
+        r#"SELECT id
+             FROM users
+            WHERE id IN (
+                SELECT user_id FROM user_item_data
+                 WHERE data_key = ANY($1) OR data_key = ANY($2)
+                UNION ALL
+                SELECT c.user_id FROM collections c
+                  JOIN collection_items ci ON ci.collection_id = c.id
+                 WHERE ci.data_key = ANY($1)
+                UNION ALL
+                SELECT p.user_id FROM playlists p
+                  JOIN playlist_items pi ON pi.playlist_id = p.id
+                 WHERE pi.data_key = ANY($1)
+            )
+            ORDER BY id
+              FOR KEY SHARE"#,
+    )
+    .bind(&active_old)
+    .bind(&active_new)
+    .execute(&mut **tx)
+    .await?;
+
+    let migrated_user_rows: Vec<(Uuid, String)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(merge_playstate_sql()))
+            .bind(&active_old)
+            .bind(&active_new)
+            .fetch_all(&mut **tx)
+            .await?;
+
+    // 1b. Delete ONLY the exact `(user_id, data_key)` source rows locked and
+    // fused by Step 1a so no concurrent user write can ever be deleted without
+    // first being merged.
+    if !migrated_user_rows.is_empty() {
+        let migrated_users: Vec<Uuid> = migrated_user_rows.iter().map(|(u, _)| *u).collect();
+        let migrated_keys: Vec<String> = migrated_user_rows.into_iter().map(|(_, k)| k).collect();
+        sqlx::query(DELETE_MIGRATED_PLAYSTATE_SQL)
+            .bind(&migrated_users)
+            .bind(&migrated_keys)
+            .execute(&mut **tx)
+            .await?;
+    }
+
+    // 2. Migrate collection_items obeying Tier 3a -> Tier 3b:
+    // Lock affected parent `collections` rows in ascending `id` order FIRST
+    // (aligning with `collections::add_items` and `collections::upsert_imported`,
+    // which lock the parent collection before touching `collection_items`), then
+    // re-read and migrate `collection_items` in ascending `(collection_id, data_key)` order.
+    let touched_collections: Vec<i64> = sqlx::query_scalar(
+        r#"SELECT id
+             FROM collections
+            WHERE id IN (
+                SELECT DISTINCT collection_id
+                  FROM collection_items
+                 WHERE data_key = ANY($1)
+            )
+            ORDER BY id
+              FOR SHARE"#,
+    )
+    .bind(&active_old)
+    .fetch_all(&mut **tx)
+    .await?;
+    if !touched_collections.is_empty() {
+        sqlx::query(MERGE_COLLECTION_ITEMS_SQL)
+            .bind(&active_old)
+            .bind(&active_new)
+            .bind(&touched_collections)
+            .execute(&mut **tx)
+            .await?;
+
+        sqlx::query(
+            "DELETE FROM collection_items WHERE collection_id = ANY($1) AND data_key = ANY($2)",
+        )
+        .bind(&touched_collections)
+        .bind(&active_old)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    // 3. Repoint playlist_items obeying Tier 3a -> Tier 3b: lock affected parent
+    // `playlists` rows in ascending `id` order before updating `playlist_items`.
+    let touched_playlists: Vec<i64> = sqlx::query_scalar(
+        r#"SELECT id
+             FROM playlists
+            WHERE id IN (
+                SELECT DISTINCT playlist_id
+                  FROM playlist_items
+                 WHERE data_key = ANY($1)
+            )
+            ORDER BY id
+              FOR SHARE"#,
+    )
+    .bind(&active_old)
+    .fetch_all(&mut **tx)
+    .await?;
+    if !touched_playlists.is_empty() {
+        sqlx::query(REPOINT_PLAYLIST_ITEMS_SQL)
+            .bind(&active_old)
+            .bind(&active_new)
+            .bind(&touched_playlists)
+            .execute(&mut **tx)
+            .await?;
+    }
+
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub(crate) async fn sync_locked_entities_user_data_keys(
+    tx: &mut Transaction<'_, Postgres>,
+    entity_ids: &[i64],
+    extra: &KeySyncExtra,
+    mode: KeySyncMode,
+) -> AppResult<()> {
+    if entity_ids.is_empty() && extra.absorbed_source_keys.is_empty() {
+        return Ok(());
+    }
+
+    let all_query_ids = key_sync_entity_ids(entity_ids, extra);
+    use sqlx::Row;
+    let rows = sqlx::query(
+        r#"SELECT entity.id,
+                  entity.type AS "type",
+                  entity.provider_ids,
+                  entity.user_data_key,
+                  entity.parent_index_number,
+                  entity.index_number,
+                  series_entity.provider_ids AS series_provider_ids
+             FROM media_entities entity
+             LEFT JOIN media_versions series_version ON series_version.id = entity.series_id
+             LEFT JOIN media_entities series_entity ON series_entity.id = series_version.entity_id
+            WHERE entity.id = ANY($1)
+            ORDER BY entity.id"#,
+    )
+    .bind(&all_query_ids)
+    .fetch_all(&mut **tx)
+    .await?
+    .iter()
+    .map(|row| {
+        Ok(EntityIdentityQueryRow {
+            id: row.try_get("id")?,
+            media_type: row.try_get("type")?,
+            provider_ids: row.try_get("provider_ids")?,
+            user_data_key: row.try_get("user_data_key")?,
+            parent_index_number: row.try_get("parent_index_number")?,
+            index_number: row.try_get("index_number")?,
+            series_provider_ids: row.try_get("series_provider_ids")?,
+        })
+    })
+    .collect::<Result<Vec<_>, sqlx::Error>>()?;
+
+    let KeySyncPlan {
+        update_ids,
+        update_keys,
+        merge_old_keys,
+        merge_new_keys,
+    } = plan_key_sync(rows, extra, mode);
     if !update_ids.is_empty() {
         sqlx::query(
             r#"UPDATE media_entities entity
@@ -1593,9 +1981,7 @@ pub(crate) async fn sync_locked_entities_user_data_keys(
     Ok(())
 }
 
-/// Migrate absorbed provisional keys from deleted secondary entities into
-/// `target_entity_id`'s `user_data_key` (used by manual version merge AFTER the
-/// unused secondary entities have been deleted).
+#[allow(dead_code)]
 pub(crate) async fn merge_absorbed_entity_keys_into_target(
     tx: &mut Transaction<'_, Postgres>,
     source_keys: &[String],
@@ -1623,6 +2009,8 @@ pub(crate) async fn merge_absorbed_entity_keys_into_target(
     let new_keys = vec![target_key; old_keys.len()];
     merge_content_keys_in_tx(tx, &old_keys, &new_keys).await
 }
+
+// LEGACY_WAVE1_SHIM_END
 
 #[cfg(test)]
 mod tests {
@@ -1876,6 +2264,37 @@ mod tests {
             collect_safe_merge_source_keys(id, "movie:tmdb:111", &reset_keys, KeySyncMode::Enrich)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn key_sync_isolates_reidentified_and_forbidden_sources_during_absorption() {
+        let rows = || {
+            Vec::from([1, 2].map(|id| EntityIdentityQueryRow {
+                id,
+                media_type: "Movie".into(),
+                user_data_key: format!("movie:imdb:tt{id}"),
+                provider_ids: json!({"Imdb": format!("tt{id}"), "Tmdb": id.to_string()}),
+                parent_index_number: None,
+                index_number: None,
+                series_provider_ids: None,
+            }))
+        };
+        let extra = KeySyncExtra {
+            absorbed_source_keys: vec![("entity:3".into(), 1), ("movie:imdb:tt4".into(), 1)],
+            reidentify_entity_ids: vec![2],
+            forbidden_source_keys: vec!["movie:imdb:tt4".into()],
+            ..Default::default()
+        };
+        let enrich = plan_key_sync(rows(), &extra, KeySyncMode::Enrich);
+        assert_eq!(enrich.update_ids, [1, 2]);
+        assert_eq!(enrich.update_keys, ["movie:tmdb:1", "movie:tmdb:2"]);
+        assert_eq!(enrich.merge_old_keys, ["movie:imdb:tt1", "entity:3"]);
+        assert_eq!(enrich.merge_new_keys, ["movie:tmdb:1", "movie:tmdb:1"]);
+
+        let reidentify = plan_key_sync(rows(), &extra, KeySyncMode::Reidentify);
+        assert_eq!(reidentify.update_keys, enrich.update_keys);
+        assert!(reidentify.merge_old_keys.is_empty());
+        assert!(reidentify.merge_new_keys.is_empty());
     }
 
     #[test]

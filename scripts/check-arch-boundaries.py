@@ -10,10 +10,11 @@ import re
 import shlex
 import sys
 import tomllib
-from collections import ChainMap, defaultdict, deque
+from collections import ChainMap, Counter, defaultdict, deque
 from itertools import chain, pairwise
 from pathlib import Path
 from typing import NamedTuple
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 try:
     from rust_lex import (
@@ -28,6 +29,45 @@ ROOT = Path(__file__).resolve().parents[1]
 # Post-extraction baseline in crates/emby-api/src/routes/ (down from 12 to 7).
 MAX_API_ROUTE_COMPLEXITY_EXEMPTIONS = 7
 B15_BASELINE = "scripts/b15-boundaries.json"
+B15_PG18_LEDGER = "scripts/b15-pg18-tests.json"
+PG18_RULE = "b15-pg18-ledger"
+B15_W1_PG18_MIGRATION_ORIGINS = {
+    "dropped_manual_dispatch_on_full_queue_leaves_task_idle",
+    "startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_slots",
+    "shutdown_settles_claims_still_in_the_event_queue",
+    "server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel_webhook",
+}
+B15_SERVER_PG18_ORIGINS = {
+    "crates/emby-server/src/scanner_service.rs": {
+        "full_scan_reconcile_aborts_when_mount_backoff_recorded_even_with_mass_delete",
+        "settings_retry_recovers_strict_limits_before_enabling_deletions",
+    },
+    "crates/emby-server/src/tests.rs": {
+        *B15_W1_PG18_MIGRATION_ORIGINS,
+        "empty_minority_mount_blocks_realtime_and_full_library_deletion",
+        "full_and_incremental_scans_defer_pending_rename_destination",
+        "full_scan_aborts_when_mount_sentinel_file_missing",
+        "full_scan_blocks_reconcile_on_partial_submount_loss",
+        "full_scan_blocks_reconcile_when_mount_becomes_empty",
+        "full_scan_deletions_count_toward_rolling_ceiling_for_subsequent_scan",
+        "full_scan_preserves_rename_into_already_scanned_directory",
+        "full_scan_respects_tripped_realtime_delete_breaker_below_min_items",
+        "graceful_shutdown_flushes_buffered_playback_progress_and_activity",
+        "import_jobs_cancel_interrupted_marks_cancelled_with_server_shutdown",
+        "import_shutdown_persists_final_snapshot_and_library_errors",
+        "mount_loss_during_full_scan_preserves_existing_library_items",
+        "native_media_to_non_media_rename_uses_filtered_delete_protection",
+        "native_rename_event_preserves_version_id_and_managed_subtitles",
+        "real_scanner_keeps_distinct_provider_same_name_series_separate_and_updates_renamed_season_paths",
+        "realtime_directory_delete_enforces_ratio_protection_and_preserves_index",
+        "realtime_single_file_delete_burst_trips_circuit_breaker",
+        "realtime_tv_series_and_season_directory_delete_enforces_descendant_protection",
+        "rescan_preserves_uploaded_managed_subtitles_while_syncing_sibling_subtitles",
+        "scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silence",
+        "small_empty_mount_requires_explicit_mass_delete_override",
+        "watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only",
+    },
+}
 B15_PRODUCTION_MEMBERS = {
     "emby-dto": "crates/emby-dto",
     "emby-core": "crates/emby-core",
@@ -2203,6 +2243,377 @@ def b15_violations(root: Path, *, write_baseline: bool = False):
                 )
 
 
+def excluded_ignored_test(reason: str, body: list[str]) -> bool:
+    reason = reason.lower()
+    if any(marker in reason for marker in ("redis", "clouddrive", "live local")):
+        return True
+    markers = (
+        "linlang_backup_test_database_url", "linlang_backup_test", "pg_dump", "pg_restore",
+        "redis_test_url", "clouddrive_live_url",
+    )
+    evidence = reason + " " + " ".join(body).lower()
+    return any(marker in evidence for marker in markers)
+
+
+def ignored_test_items(file: RustFile, directory: Path, path_base: Path, module=(), i=0):
+    """Yield relative module declarations and ignored functions, skipping other bodies."""
+    words, _, pairs = file
+    while i < len(words) and words[i] != "}":
+        i, attrs = attributes(words, pairs, i)
+        if attrs and attrs[0][1]:
+            continue
+        if i >= len(words):
+            break
+        i = declaration_keyword(words, after_visibility(words, pairs, i))
+        if i + 2 < len(words) and words[i] == "mod":
+            name, delimiter = words[i + 1:i + 3]
+            child = (*module, name)
+            if delimiter == "{":
+                base = directory / name
+                yield from ignored_test_items(file, base, base, child, i + 3)
+            elif delimiter == ";":
+                for path, _ in module_paths(attrs, directory, path_base, name, False):
+                    yield child, path, False
+            i = pairs.get(i + 2, i + 2) + 1
+            continue
+        if words[i:i + 1] == ["fn"] and (signature := function_signature(words, pairs, i)):
+            _, body = signature
+            paths = [a[:a.index("(")] if "(" in a else a for _, _, a in attrs]
+            ignore = next((a for _, _, a in attrs if a[:1] == ["ignore"]), None)
+            if ignore and any(p == ["test"] or p[-2:] == ["::", "test"] for p in paths):
+                reason = ignore[2] if ignore[1:2] == ["="] and len(ignore) == 3 else ""
+                excluded = excluded_ignored_test(reason, words[body + 1:pairs[body]])
+                yield (*module, words[i + 1]), None, excluded
+            i = pairs[body] + 1
+        else:
+            i = pairs.get(i, i) + 1
+
+
+def ignored_test_inventory(member: Path | None) -> tuple[set[str], set[str]]:
+    """Resolve external module names before assigning fallback paths to standalone files."""
+    pg, excluded = set(), set()
+    if member is None or not (member / "src").is_dir():
+        return pg, excluded
+    src = member / "src"
+    roots = {src / "lib.rs", src / "main.rs"}
+    items, referenced = {}, set()
+    for path in sorted(src.rglob("*.rs")):
+        words, lines = lex(path.read_text(encoding="utf-8"))
+        file = RustFile(words, lines, delimiter_pairs(words))
+        directory = path.parent if path in roots or path.name == "mod.rs" else path.with_suffix("")
+        items[path] = list(ignored_test_items(file, directory, path.parent))
+        referenced.update(child for _, child, _ in items[path] if child is not None)
+
+    def visit(path, prefix, ancestors):
+        if path in ancestors or path not in items:
+            return
+        for suffix, child, skip in items[path]:
+            if child is None:
+                (excluded if skip else pg).add("::".join(prefix + suffix))
+            else:
+                visit(child, prefix + suffix, ancestors | {path})
+
+    for path in (items.keys() - referenced) | roots:
+        visit(path, () if path in roots else module_name(src, path), set())
+    return pg - excluded, excluded
+
+
+def collect_ignored_pg_tests(root: Path, package: str) -> set[str]:
+    return ignored_test_inventory(workspace_packages(root).get(package))[0]
+
+
+def workflow_fields(lines):
+    """Read direct mapping keys only, retaining the indented body of each field."""
+    fields = {}
+    if lines:
+        indent = len(lines[0]) - len(lines[0].lstrip())
+        for line in lines:
+            if line[indent:].startswith(" "):
+                body.append(line)
+            else:
+                key, _, value = line.strip().partition(":")
+                body = []
+                fields[key.strip("'\"")] = value.strip(), body
+    return fields
+
+
+def pg18_steps(source):
+    """Read the pg18-integration steps, keeping each run paired with its own environment."""
+    lines = [s for s in source.splitlines() if s.strip() and not s.lstrip().startswith("#")]
+    for key in ("jobs", "pg18-integration", "steps"):
+        _, lines = workflow_fields(lines).get(key, ("", []))
+    steps = []
+    for line in lines:
+        if line.lstrip().startswith("- ") and line.index("-") == lines[0].index("-"):
+            steps.append([line.replace("- ", "  ", 1)])
+        elif steps:
+            steps[-1].append(line)
+
+    for step in steps:
+        fields = workflow_fields(step)
+        if "run" not in fields or fields.get("if", ("",))[0] == "false":
+            continue
+        inline, block = fields.get("env", ("", []))
+        if inline.startswith("{") and inline.endswith("}"):
+            block = [pair.strip() for pair in inline[1:-1].split(",")]
+        env = {
+            key: value.partition(" #")[0].strip().strip("'\"")
+            for key, (value, _) in workflow_fields(block).items()
+        }
+        command, block = fields["run"]
+        if command.startswith(("|", ">")):
+            separator = " " if command.startswith(">") else "\n"
+            command = separator.join(line.strip() for line in block)
+        elif command.startswith(("'", '"')):
+            command = command.strip(command[0])
+        yield env, command
+
+
+def shell_commands(script):
+    for line in script.replace("\\\n", " ").splitlines():
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = True
+        args = []
+        for word in lexer:
+            if word in (";", "&&", "||", "|", "&"):
+                if args:
+                    yield args
+                args = []
+            else:
+                args.append(word)
+        if args:
+            yield args
+
+
+def postgres_database(url: str) -> str:
+    parsed = urlsplit(url)
+    if parsed.scheme not in ("postgres", "postgresql"):
+        return ""
+    name = unquote(parsed.path.removeprefix("/"))
+    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+        if key in ("database", "dbname") and value != name:
+            return ""
+    return name
+
+
+class Pg18Command(NamedTuple):
+    package: str
+    database: str
+    filters: tuple[str, ...]
+    exact: bool
+    skips: tuple[str, ...]
+
+    def matches(self, name: str, patterns: tuple[str, ...]) -> bool:
+        return any(name == pattern if self.exact else pattern in name for pattern in patterns)
+
+    def selects(self, name: str) -> bool:
+        return (not self.filters or self.matches(name, self.filters)) and not self.matches(name, self.skips)
+
+
+def cargo_ignored_tests(args, env):
+    """Cargo's positional test name and libtest's filters are passed to the same harness."""
+    if "--" not in args:
+        return
+    split = args.index("--")
+    cargo, harness = args[:split], args[split + 1:]
+    if "--no-run" in cargo or "--list" in harness:
+        return
+    if not {"--ignored", "--include-ignored"}.intersection(harness):
+        return
+    packages, filters, skips = [], [], []
+    values = {"-j", "--jobs", "--features", "-F", "--manifest-path", "--target", "--target-dir",
+              "--profile", "--color", "--bin", "--test", "--example", "--bench", "--config",
+              "--test-threads", "--format", "--logfile", "-Z"}
+    for flags, is_cargo in ((cargo, True), (harness, False)):
+        words = iter(flags)
+        for word in words:
+            flag, eq, value = word.partition("=")
+            if is_cargo and flag in ("-p", "--package"):
+                packages.append(value if eq else next(words, ""))
+            elif not is_cargo and flag == "--skip":
+                skips.append(value if eq else next(words, ""))
+            elif flag in values and not eq:
+                next(words, None)
+            elif not word.startswith("-"):
+                filters.append(word)
+    database = postgres_database(env.get("TEST_DATABASE_URL", ""))
+    for package in packages:
+        yield Pg18Command(package, database, tuple(filters), "--exact" in harness, tuple(skips))
+
+
+def pg18_ci(source):
+    databases, commands = set(), []
+    for env, script in pg18_steps(source):
+        loops = {}
+        for args in shell_commands(script):
+            if args[0] == "for" and args[2:3] == ["in"]:
+                loops[args[1]] = args[3:]
+                continue
+            if args[0] == "done":
+                loops.clear()
+                continue
+            if args[0] == "do":
+                args = args[1:]
+            local = env.copy()
+            if args[:1] == ["env"]:
+                args = args[1:]
+            while args and "=" in args[0]:
+                key, value = args.pop(0).split("=", 1)
+                local[key] = value
+            if args[:2] == ["cargo", "test"]:
+                commands.extend(cargo_ignored_tests(args[2:], local))
+            elif args[:1] == ["createdb"] or (args[:2] == ["docker", "exec"] and "createdb" in args):
+                opts = iter(args[args.index("createdb") + 1:])
+                for word in opts:
+                    if word in ("-U", "--username", "-T", "--template", "-h", "--host",
+                                "-p", "--port", "-O", "--owner", "-E", "--encoding", "--maintenance-db"):
+                        next(opts, None)
+                    elif not word.startswith("-"):
+                        if word.startswith("$"):
+                            databases.update(loops.get(word[1:].strip("{}"), []))
+                        else:
+                            databases.add(word)
+                        break
+    return databases, commands
+
+
+def nonempty(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def named_fields(entry, *keys):
+    return isinstance(entry, dict) and all(nonempty(entry.get(key)) for key in keys)
+
+
+def pg18_group_errors(groups, destinations, inventory, databases, commands):
+    for name, group in groups.items():
+        if (not nonempty(name) or not named_fields(group, "package", "database")
+                or group.get("environment") != "TEST_DATABASE_URL" or "filter" not in group
+                or (group["filter"] is not None and not nonempty(group["filter"]))):
+            yield f"invalid ci_group {name!r}"
+            continue
+        package, database, selector = group["package"], group["database"], group["filter"]
+        if (not database.endswith("_test")
+                or database.lower() in ("linlang_ci_test", "linlang_backup_test", "linger_live_test")):
+            yield f"{name}: {database} is not a disposable PG18 test database"
+        if database not in databases:
+            yield f"{name}: pg18-integration does not create {database}"
+        runs = [c for c in commands if c.package == package and c.database == database
+                and (selector is None or selector in c.filters)]
+        if not runs:
+            yield f"{name}: no matching ignored CI tests for {package} on {database} (filter {selector!r})"
+        for owner, test in destinations[name]:
+            if owner != package:
+                yield f"{name}: expected package {package}, found {owner} for {test}"
+            if selector and selector not in test:
+                yield f"{name}: filter {selector!r} misses {test}"
+            if runs and not any(c.selects(test) for c in runs):
+                yield f"{name}: CI filters do not run {test}"
+
+    # A second, broader invocation is still unsafe even if one step covers the ledger correctly.
+    for command in commands:
+        _, excluded = inventory(command.package)
+        if excluded and (not command.filters
+                         or any(command.matches(t, command.filters) for t in excluded)):
+            yield f"{command.package}: CI must filter out ignored backup/live-service tests"
+
+
+def pg18_registration_errors(data, inventory, destinations):
+    counts = Counter()
+    origins, registered = set(), set()
+    for index, entry in enumerate(data["tests"]):
+        if (not named_fields(entry, "origin_package", "origin_file", "origin_test")
+                or entry.get("kind") != "pg18" or entry.get("environment") != "TEST_DATABASE_URL"
+                or not isinstance(entry.get("destinations"), list) or not entry["destinations"]
+                or ("notes" in entry and not nonempty(entry["notes"]))):
+            yield f"invalid PG18 entry tests[{index}]"
+            continue
+        package, path, name = entry["origin_package"], entry["origin_file"], entry["origin_test"]
+        origin = package, path, name
+        if origin in origins:
+            yield f"duplicate origin {package} {path} {name}"
+        origins.add(origin)
+        counts[path] += 1
+        for dest in entry["destinations"]:
+            if not named_fields(dest, "package", "test", "ci_group"):
+                yield f"{name}: invalid destination"
+                continue
+            owner, test, group = dest["package"], dest["test"], dest["ci_group"]
+            if (owner, test) in registered:
+                yield f"duplicate destination {owner} {test}"
+            registered.add((owner, test))
+            if group not in data["ci_groups"]:
+                yield f"{name}: unknown ci_group {group!r}"
+            destinations[group].append((owner, test))
+            pg, excluded = inventory(owner)
+            if test in excluded:
+                yield f"{owner} {test}: backup/live-service tests must not be registered as PG18"
+            elif test not in pg:
+                yield f"{name}: missing ignored PG18 test {owner} {test}"
+
+    expected = {path: len(names) for path, names in B15_SERVER_PG18_ORIGINS.items()}
+    if (data.get("origin_counts") != expected or counts != expected
+            or any(type(n) is not int for n in data["origin_counts"].values())):
+        yield f"origin_counts and registered tests must match {expected}"
+    for path, names in B15_SERVER_PG18_ORIGINS.items():
+        for name in sorted(names):
+            if ("linlang-server", path, name) not in origins:
+                yield f"missing frozen server origin {path} {name}"
+    migrations = data.get("w1_migration_origins")
+    if (not isinstance(migrations, list) or not all(map(nonempty, migrations))
+            or Counter(migrations) != Counter(B15_W1_PG18_MIGRATION_ORIGINS)):
+        yield "w1_migration_origins must contain exactly the four frozen W1 task origins"
+
+    for test in sorted(inventory("linlang-server")[0]):
+        if ("linlang-server", test) not in registered:
+            yield f"unregistered ignored server PG18 test {test}"
+
+    documented = set()
+    for entry in data.get("excluded_tests", []):
+        if not named_fields(entry, "package", "test", "environment"):
+            yield "invalid excluded_tests entry"
+            continue
+        owner, test = entry["package"], entry["test"]
+        if ((owner, test) in documented or test not in inventory(owner)[1]
+                or entry["environment"] == "TEST_DATABASE_URL"):
+            yield f"invalid or duplicate excluded test {owner} {test}"
+        documented.add((owner, test))
+
+
+def pg18_ledger_violations(root: Path):
+    path = root / B15_PG18_LEDGER
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        yield path, getattr(error, "lineno", 1), PG18_RULE, f"cannot read ledger: {error}"
+        return
+    if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
+            or data["schema_version"] != 1 or data.get("wave") != "W0"
+            or not isinstance(data.get("tests"), list) or not isinstance(data.get("ci_groups"), dict)
+            or not data["ci_groups"] or not isinstance(data.get("excluded_tests", []), list)):
+        yield path, 1, PG18_RULE, "invalid PG18 ledger schema"
+        return
+
+    try:
+        packages = workspace_packages(root)
+        inventories = {}
+
+        def inventory(package):
+            if package not in inventories:
+                inventories[package] = ignored_test_inventory(packages.get(package))
+            return inventories[package]
+
+        destinations = defaultdict(list)
+        for error in pg18_registration_errors(data, inventory, destinations):
+            yield path, 1, PG18_RULE, error
+        workflow = root / ".github/workflows/ci.yml"
+        databases, commands = pg18_ci(workflow.read_text(encoding="utf-8"))
+        for error in pg18_group_errors(data["ci_groups"], destinations, inventory, databases, commands):
+            yield path, 1, PG18_RULE, error
+    except (OSError, ValueError) as error:
+        yield path, 1, PG18_RULE, f"cannot check PG18 workspace or workflow: {error}"
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -2225,6 +2636,8 @@ def main(
             or (root / B15_BASELINE).is_file()
             or ((root / "Cargo.toml").is_file() and (root / "crates/emby-server/Cargo.toml").is_file())):
         violations.extend(b15_violations(root, write_baseline=args.write_b15_baseline and not violations))
+    if root.resolve() == ROOT.resolve() or (root / B15_PG18_LEDGER).is_file():
+        violations.extend(pg18_ledger_violations(root))
     for path, line, rule, message in violations:
         relative = path.relative_to(root).as_posix()
         print(f"{relative}:{line}: {rule}: {message}", file=sys.stderr)

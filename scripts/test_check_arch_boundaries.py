@@ -49,6 +49,55 @@ W0_TEST_DEPENDENCIES = (
 W0_PRODUCTION_EDGES = {
     (source, target) for source, targets in W0_DEPENDENCIES.items() for target in targets
 }
+PG18_LEDGER = "scripts/b15-pg18-tests.json"
+CI_WORKFLOW = ".github/workflows/ci.yml"
+SERVER_TESTS = "crates/emby-server/src/tests.rs"
+SCANNER_SERVICE = "crates/emby-server/src/scanner_service.rs"
+APP_PG18_TESTS = f"{APP}/src/tasks/pg18.rs"
+STARTUP_ORIGIN = "startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_slots"
+W1_MIGRATION_ORIGINS = (
+    "dropped_manual_dispatch_on_full_queue_leaves_task_idle",
+    STARTUP_ORIGIN,
+    "shutdown_settles_claims_still_in_the_event_queue",
+    "server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel_webhook",
+)
+W0_SCANNER_ORIGINS = (
+    "full_scan_reconcile_aborts_when_mount_backoff_recorded_even_with_mass_delete",
+    "settings_retry_recovers_strict_limits_before_enabling_deletions",
+)
+W0_SERVER_ORIGINS = (
+    *W1_MIGRATION_ORIGINS,
+    "empty_minority_mount_blocks_realtime_and_full_library_deletion",
+    "full_and_incremental_scans_defer_pending_rename_destination",
+    "full_scan_aborts_when_mount_sentinel_file_missing",
+    "full_scan_blocks_reconcile_on_partial_submount_loss",
+    "full_scan_blocks_reconcile_when_mount_becomes_empty",
+    "full_scan_deletions_count_toward_rolling_ceiling_for_subsequent_scan",
+    "full_scan_preserves_rename_into_already_scanned_directory",
+    "full_scan_respects_tripped_realtime_delete_breaker_below_min_items",
+    "graceful_shutdown_flushes_buffered_playback_progress_and_activity",
+    "import_jobs_cancel_interrupted_marks_cancelled_with_server_shutdown",
+    "import_shutdown_persists_final_snapshot_and_library_errors",
+    "mount_loss_during_full_scan_preserves_existing_library_items",
+    "native_media_to_non_media_rename_uses_filtered_delete_protection",
+    "native_rename_event_preserves_version_id_and_managed_subtitles",
+    "real_scanner_keeps_distinct_provider_same_name_series_separate_and_updates_renamed_season_paths",
+    "realtime_directory_delete_enforces_ratio_protection_and_preserves_index",
+    "realtime_single_file_delete_burst_trips_circuit_breaker",
+    "realtime_tv_series_and_season_directory_delete_enforces_descendant_protection",
+    "rescan_preserves_uploaded_managed_subtitles_while_syncing_sibling_subtitles",
+    "scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silence",
+    "small_empty_mount_requires_explicit_mass_delete_override",
+    "watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only",
+)
+
+
+def pg18_test(name: str) -> str:
+    return f"""#[tokio::test(flavor = "current_thread")]
+#[ignore]
+async fn {name}() {{
+    let _ = std::env::var("TEST_DATABASE_URL");
+}}"""
 
 
 def load_guard_module():
@@ -177,6 +226,126 @@ pub struct ApiState {
     ) -> None:
         prefix = f"{path}:{line}: {rule}: "
         self.assertRegex(output, rf"(?m)^{re.escape(prefix)}.*" + ".*".join(map(re.escape, details)))
+
+    def write_pg18_config(self, ledger: dict) -> None:
+        """Give each declared CI group a matching step and a disposable database."""
+        self.write(PG18_LEDGER, json.dumps(ledger, indent=2))
+        groups = ledger["ci_groups"]
+        databases = " ".join(group["database"] for group in groups.values())
+        workflow = f"""on: [push]
+jobs:
+  pg18-integration:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: linlang_ci_test
+          POSTGRES_USER: linlang
+          POSTGRES_PASSWORD: password
+        ports:
+          - 5432:5432
+    steps:
+      - name: Create isolated test databases
+        env:
+          POSTGRES_CONTAINER: ${{{{ job.services.postgres.id }}}}
+        run: |
+          for db in {databases}; do
+            docker exec "$POSTGRES_CONTAINER" createdb -U linlang -T linlang_ci_test "$db"
+          done"""
+        for group in groups.values():
+            package = group["package"]
+            selector = f" {group['filter']}" if group["filter"] else ""
+            command = f"cargo test --package {package} --locked{selector} -- --ignored"
+            # A filter ending in :: cannot precede a space in a plain YAML scalar.
+            if selector:
+                command = f"|\n          {command}"
+            workflow += f"""
+
+      - name: Test {package} against PostgreSQL 18
+        env:
+          TEST_DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/{group['database']}
+        run: {command}"""
+        self.write(CI_WORKFLOW, workflow)
+
+    def write_pg18_workspace(self) -> dict:
+        self.write_b15_workspace(baseline=True)
+        self.append_fixture("crates/emby-server/src/main.rs", """mod scanner_service;
+#[cfg(test)]
+mod tests;""")
+        self.write(SERVER_TESTS, "\n\n".join(pg18_test(name) for name in W0_SERVER_ORIGINS))
+        scanner_tests = "\n\n".join(f"""    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn {name}() {{
+        let _ = std::env::var("TEST_DATABASE_URL");
+    }}""" for name in W0_SCANNER_ORIGINS)
+        self.write(SCANNER_SERVICE, f"#[cfg(test)]\nmod tests {{\n{scanner_tests}\n}}")
+
+        tests = []
+        for path, module, origins in (
+            (SCANNER_SERVICE, "scanner_service::tests", W0_SCANNER_ORIGINS),
+            (SERVER_TESTS, "tests", W0_SERVER_ORIGINS),
+        ):
+            for name in origins:
+                tests.append({
+                    "origin_package": "linlang-server",
+                    "origin_file": path,
+                    "origin_test": name,
+                    "destinations": [{
+                        "package": "linlang-server", "test": f"{module}::{name}", "ci_group": "server",
+                    }],
+                    "kind": "pg18",
+                    "environment": "TEST_DATABASE_URL",
+                })
+        ledger = {
+            "schema_version": 1,
+            "wave": "W0",
+            "origin_counts": {SCANNER_SERVICE: 2, SERVER_TESTS: 26},
+            "ci_groups": {
+                "server": {
+                    "package": "linlang-server", "database": "linlang_ci_server_test",
+                    "filter": None, "environment": "TEST_DATABASE_URL",
+                },
+            },
+            "w1_migration_origins": list(W1_MIGRATION_ORIGINS),
+            "tests": tests,
+        }
+        self.write_pg18_config(ledger)
+        return ledger
+
+    def move_startup_to_app(self, ledger: dict, *names: str) -> dict:
+        server = (self.root / SERVER_TESTS).read_text(encoding="utf-8")
+        self.write(SERVER_TESTS, server.replace(pg18_test(STARTUP_ORIGIN), ""))
+        self.append_fixture(f"{APP}/src/lib.rs", "mod tasks;")
+        self.write(f"{APP}/src/tasks/mod.rs", "#[cfg(test)]\nmod pg18;")
+        self.write(APP_PG18_TESTS, "\n\n".join(pg18_test(name) for name in names))
+        entry = next(test for test in ledger["tests"] if test["origin_test"] == STARTUP_ORIGIN)
+        entry["destinations"] = [
+            {"package": "emby-app", "test": f"tasks::pg18::{name}", "ci_group": "app"}
+            for name in names
+        ]
+        ledger["ci_groups"]["app"] = {
+            "package": "emby-app", "database": "linlang_ci_app_test",
+            "filter": "tasks::pg18::", "environment": "TEST_DATABASE_URL",
+        }
+        self.write_pg18_config(ledger)
+        return entry
+
+    def assert_ignored_pg_tests(self, package: str, expected: set[str]) -> None:
+        collect = getattr(self.guard, "collect_ignored_pg_tests", None)
+        self.assertIsNotNone(collect, "missing collect_ignored_pg_tests(root, package)")
+        self.assertEqual(collect(self.root, package), expected)
+
+    def assert_pg18_violation(self) -> None:
+        status, output = self.run_guard()
+        self.assertIn(": b15-pg18-ledger: ", output)
+        self.assertEqual(status, 1, output)
+        violations = list(self.guard.pg18_ledger_violations(self.root))
+        self.assertTrue(violations)
+        for path, line, rule, message in violations:
+            self.assertEqual(rule, "b15-pg18-ledger")
+            relative = path.relative_to(self.root).as_posix()
+            self.assert_b15_diagnostic(output, relative, line, rule, message)
 
     def test_b15_resolves_workspace_alias_target_and_optional_edges(self) -> None:
         self.write_b15_workspace()
@@ -1107,6 +1276,185 @@ fn read(state: &AppState) { let _ = state.db; }""")
             "emby-api / routes::items::test_helpers / read / AppState / db": 1,
         })
         self.assertEqual(self.guard.collect_route_edges(self.root), {"items / images / external": 1})
+
+    def test_b15_pg18_ledger_rejects_disappeared_test(self) -> None:
+        ledger = self.write_pg18_workspace()
+        self.assert_clean()
+        expected = {f"tests::{name}" for name in W0_SERVER_ORIGINS}
+        expected.update(f"scanner_service::tests::{name}" for name in W0_SCANNER_ORIGINS)
+        self.assertEqual(len(expected), 28)
+        self.assert_ignored_pg_tests("linlang-server", expected)
+        self.assertEqual(list(self.guard.pg18_ledger_violations(self.root)), [])
+
+        # Choose an origin outside W1 so its removal cannot trip the W1 list check.
+        name = "watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only"
+        source = (self.root / SERVER_TESTS).read_text(encoding="utf-8")
+        original = pg18_test(name)
+        for case, replacement in (
+            ("deleted", ""),
+            ("no longer ignored", original.replace("#[ignore]\n", "")),
+            ("renamed", original.replace(name, "renamed_test")),
+        ):
+            with self.subTest(case=case):
+                self.write(SERVER_TESTS, source.replace(original, replacement))
+                self.assert_pg18_violation()
+
+        self.write(SERVER_TESTS, source.replace(original, ""))
+        ledger["tests"] = [test for test in ledger["tests"] if test["origin_test"] != name]
+        self.write_pg18_config(ledger)
+        self.assert_pg18_violation()
+
+        # Lowering the declared count must not erase a historical origin either.
+        ledger["origin_counts"][SERVER_TESTS] -= 1
+        self.write_pg18_config(ledger)
+        self.assert_pg18_violation()
+
+    def test_b15_pg18_ledger_rejects_duplicate_destination(self) -> None:
+        ledger = self.write_pg18_workspace()
+        self.assert_clean()
+        first, second = ledger["tests"][:2]
+        # Keep every original destination covered in both cases.
+        destinations = first["destinations"]
+        destinations.append(second["destinations"][0])
+        self.write_pg18_config(ledger)
+        self.assert_pg18_violation()
+
+        destinations[1] = destinations[0]
+        self.write_pg18_config(ledger)
+        self.assert_pg18_violation()
+
+    def test_b15_pg18_ledger_requires_matching_ci_group(self) -> None:
+        ledger = self.write_pg18_workspace()
+        entry = self.move_startup_to_app(ledger, STARTUP_ORIGIN)
+        self.assert_clean()
+        destination = entry["destinations"][0]
+        destination["ci_group"] = "unknown"
+        self.write_pg18_config(ledger)
+        self.assert_pg18_violation()
+
+        destination["ci_group"] = "server"
+        self.write_pg18_config(ledger)
+        self.assert_pg18_violation()
+
+        destination["ci_group"] = "app"
+        self.write_pg18_config(ledger)
+        workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
+        for case, changed in (
+            ("no filter", workflow.replace(" tasks::pg18::", "")),
+            ("wrong filter", workflow.replace("tasks::pg18::", "tasks::other::")),
+            ("missing step", workflow.rsplit("      - name:", 1)[0]),
+            ("template database", workflow.replace("/linlang_ci_app_test", "/linlang_ci_test")),
+        ):
+            with self.subTest(case=case):
+                self.write(CI_WORKFLOW, changed)
+                self.assert_pg18_violation()
+
+        # Even matching CI and ledger filters must select the destination.
+        ledger["ci_groups"]["app"]["filter"] = "tasks::other::"
+        self.write_pg18_config(ledger)
+        self.assert_pg18_violation()
+
+    def test_b15_pg18_ledger_excludes_backup_and_live_services(self) -> None:
+        ledger = self.write_pg18_workspace()
+        self.append_fixture(f"{APP}/src/lib.rs", "mod backup;")
+        self.write(f"{APP}/src/backup/mod.rs", "#[cfg(test)]\nmod tests;")
+        self.write(f"{APP}/src/backup/tests.rs", """#[test]
+#[ignore = "Requires disposable PostgreSQL 18 + pg_dump/pg_restore 18"]
+fn postgres_dump_restore_and_automatic_rollback() {
+    let _ = std::env::var("LINLANG_BACKUP_TEST_DATABASE_URL");
+}""")
+        self.append_fixture("crates/emby-core/src/lib.rs", "mod cache;")
+        self.write("crates/emby-core/src/cache.rs", """#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    #[ignore = "requires REDIS_TEST_URL"]
+    async fn critical_prefix_flush_does_not_delete_neighboring_namespaces() {
+        let _ = std::env::var("REDIS_TEST_URL");
+    }
+}""")
+        self.append_fixture("crates/emby-clouddrive/src/lib.rs", "mod client;")
+        self.write("crates/emby-clouddrive/src/client.rs", """#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    #[ignore = "live local CloudDrive2 read-only wire probe; set CLOUDDRIVE_LIVE_URL"]
+    async fn live_clouddrive2_readonly_system_info_and_auth_probe() {
+        let _ = std::env::var("CLOUDDRIVE_LIVE_URL");
+    }
+}""")
+        self.assert_clean()
+        excluded = {
+            "emby-app": "backup::tests::postgres_dump_restore_and_automatic_rollback",
+            "emby-core": "cache::tests::critical_prefix_flush_does_not_delete_neighboring_namespaces",
+            "emby-clouddrive": "client::tests::live_clouddrive2_readonly_system_info_and_auth_probe",
+        }
+        for package in excluded:
+            self.assert_ignored_pg_tests(package, set())
+
+        destinations = ledger["tests"][0]["destinations"]
+        for package, test in excluded.items():
+            with self.subTest(package=package):
+                group = package.removeprefix("emby-")
+                ledger["ci_groups"][group] = {
+                    "package": package, "database": f"linlang_ci_{group}_test",
+                    "filter": test, "environment": "TEST_DATABASE_URL",
+                }
+                destinations.append({"package": package, "test": test, "ci_group": group})
+                self.write_pg18_config(ledger)
+                self.assert_pg18_violation()
+            destinations.pop()
+            del ledger["ci_groups"][group]
+
+        self.move_startup_to_app(ledger, STARTUP_ORIGIN)
+        self.assert_ignored_pg_tests("emby-app", {f"tasks::pg18::{STARTUP_ORIGIN}"})
+        self.assert_clean()
+
+        # Dropping both filters would also run the destructive backup test.
+        ledger["ci_groups"]["app"]["filter"] = None
+        self.write_pg18_config(ledger)
+        self.assert_pg18_violation()
+
+    def test_b15_pg18_ledger_supports_split_test(self) -> None:
+        ledger = self.write_pg18_workspace()
+        first = "startup_recovers_interrupted_tasks"
+        second = "scheduler_claims_only_reserved_slots"
+        self.move_startup_to_app(ledger, first, second)
+        self.assert_clean()
+        self.write(APP_PG18_TESTS, pg18_test(first))
+        self.assert_pg18_violation()
+
+    def test_repository_b15_pg18_ledger_is_complete_and_portable(self) -> None:
+        root = self.guard.ROOT
+        path = root / PG18_LEDGER
+        self.assertTrue(path.is_file(), path)
+        raw = path.read_bytes().decode("utf-8")
+        ledger = json.loads(raw)
+        self.assertEqual(raw, json.dumps(ledger, sort_keys=True, ensure_ascii=False, indent=2) + "\n")
+        self.assertNotIn(str(root), raw)
+        self.assertNotRegex(raw, r'"(?:/|[A-Za-z]:[\\/])')
+
+        tests = ledger["tests"]
+        self.assertEqual(len(tests), 28)
+        self.assertEqual(ledger["origin_counts"], {SERVER_TESTS: 26, SCANNER_SERVICE: 2})
+        self.assertCountEqual(
+            [(entry["origin_file"], entry["origin_test"]) for entry in tests],
+            [(SERVER_TESTS, name) for name in W0_SERVER_ORIGINS]
+            + [(SCANNER_SERVICE, name) for name in W0_SCANNER_ORIGINS],
+        )
+        self.assertCountEqual(ledger["w1_migration_origins"], W1_MIGRATION_ORIGINS)
+        destinations = [
+            dest for entry in tests for dest in entry["destinations"]
+            if dest["package"] == "linlang-server"
+        ]
+        self.assertEqual(len(destinations), 28)
+        self.assertEqual(
+            self.guard.collect_ignored_pg_tests(root, "linlang-server"),
+            {dest["test"] for dest in destinations},
+        )
+        self.assertEqual(len(ledger["excluded_tests"]), 5)
+        for package in ("emby-app", "emby-core", "emby-clouddrive"):
+            with self.subTest(package=package):
+                self.assertEqual(self.guard.collect_ignored_pg_tests(root, package), set())
+        self.assertEqual(list(self.guard.pg18_ledger_violations(root)), [])
 
     def test_repository_b15_baseline_snapshot_is_complete_and_portable(self) -> None:
         root = self.guard.ROOT

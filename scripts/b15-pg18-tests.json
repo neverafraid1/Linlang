@@ -1,0 +1,448 @@
+{
+  "ci_groups": {
+    "server": {
+      "database": "linlang_ci_server_test",
+      "environment": "TEST_DATABASE_URL",
+      "filter": null,
+      "package": "linlang-server"
+    }
+  },
+  "excluded_tests": [
+    {
+      "environment": "LINLANG_BACKUP_TEST_DATABASE_URL",
+      "package": "emby-app",
+      "test": "backup::tests::postgres_dump_restore_and_automatic_rollback"
+    },
+    {
+      "environment": "REDIS_TEST_URL",
+      "package": "emby-core",
+      "test": "cache::tests::critical_prefix_flush_does_not_delete_neighboring_namespaces"
+    },
+    {
+      "environment": "REDIS_TEST_URL",
+      "package": "emby-core",
+      "test": "cache::tests::index_scores_follow_payload_ttl_and_expired_members_are_pruned"
+    },
+    {
+      "environment": "REDIS_TEST_URL",
+      "package": "emby-core",
+      "test": "cache::tests::indexed_value_write_and_invalidation_are_consistent"
+    },
+    {
+      "environment": "CLOUDDRIVE_LIVE_URL",
+      "package": "emby-clouddrive",
+      "test": "client::tests::live_clouddrive2_readonly_system_info_and_auth_probe"
+    }
+  ],
+  "origin_counts": {
+    "crates/emby-server/src/scanner_service.rs": 2,
+    "crates/emby-server/src/tests.rs": 26
+  },
+  "schema_version": 1,
+  "tests": [
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "scanner_service::tests::full_scan_reconcile_aborts_when_mount_backoff_recorded_even_with_mass_delete"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/scanner_service.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "full_scan_reconcile_aborts_when_mount_backoff_recorded_even_with_mass_delete"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "scanner_service::tests::settings_retry_recovers_strict_limits_before_enabling_deletions"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/scanner_service.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "settings_retry_recovers_strict_limits_before_enabling_deletions"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::dropped_manual_dispatch_on_full_queue_leaves_task_idle"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "notes": "Migrate to emby-app::tasks::pg18 in W1.",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "dropped_manual_dispatch_on_full_queue_leaves_task_idle"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::empty_minority_mount_blocks_realtime_and_full_library_deletion"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "empty_minority_mount_blocks_realtime_and_full_library_deletion"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::full_and_incremental_scans_defer_pending_rename_destination"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "full_and_incremental_scans_defer_pending_rename_destination"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::full_scan_aborts_when_mount_sentinel_file_missing"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "full_scan_aborts_when_mount_sentinel_file_missing"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::full_scan_blocks_reconcile_on_partial_submount_loss"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "full_scan_blocks_reconcile_on_partial_submount_loss"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::full_scan_blocks_reconcile_when_mount_becomes_empty"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "full_scan_blocks_reconcile_when_mount_becomes_empty"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::full_scan_deletions_count_toward_rolling_ceiling_for_subsequent_scan"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "full_scan_deletions_count_toward_rolling_ceiling_for_subsequent_scan"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::full_scan_preserves_rename_into_already_scanned_directory"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "full_scan_preserves_rename_into_already_scanned_directory"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::full_scan_respects_tripped_realtime_delete_breaker_below_min_items"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "full_scan_respects_tripped_realtime_delete_breaker_below_min_items"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::graceful_shutdown_flushes_buffered_playback_progress_and_activity"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "graceful_shutdown_flushes_buffered_playback_progress_and_activity"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::import_jobs_cancel_interrupted_marks_cancelled_with_server_shutdown"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "import_jobs_cancel_interrupted_marks_cancelled_with_server_shutdown"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::import_shutdown_persists_final_snapshot_and_library_errors"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "import_shutdown_persists_final_snapshot_and_library_errors"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::mount_loss_during_full_scan_preserves_existing_library_items"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "mount_loss_during_full_scan_preserves_existing_library_items"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::native_media_to_non_media_rename_uses_filtered_delete_protection"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "native_media_to_non_media_rename_uses_filtered_delete_protection"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::native_rename_event_preserves_version_id_and_managed_subtitles"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "native_rename_event_preserves_version_id_and_managed_subtitles"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::real_scanner_keeps_distinct_provider_same_name_series_separate_and_updates_renamed_season_paths"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "real_scanner_keeps_distinct_provider_same_name_series_separate_and_updates_renamed_season_paths"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::realtime_directory_delete_enforces_ratio_protection_and_preserves_index"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "realtime_directory_delete_enforces_ratio_protection_and_preserves_index"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::realtime_single_file_delete_burst_trips_circuit_breaker"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "realtime_single_file_delete_burst_trips_circuit_breaker"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::realtime_tv_series_and_season_directory_delete_enforces_descendant_protection"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "realtime_tv_series_and_season_directory_delete_enforces_descendant_protection"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::rescan_preserves_uploaded_managed_subtitles_while_syncing_sibling_subtitles"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "rescan_preserves_uploaded_managed_subtitles_while_syncing_sibling_subtitles"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silence"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "notes": "Stay in linlang-server. Update task terminal-state assertion call sites at crates/emby-server/src/tests.rs:3775-3815 in W1.",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silence"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel_webhook"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "notes": "Migrate to emby-app::tasks::pg18 in W1.",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel_webhook"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::shutdown_settles_claims_still_in_the_event_queue"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "notes": "Migrate to emby-app::tasks::pg18 in W1.",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "shutdown_settles_claims_still_in_the_event_queue"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::small_empty_mount_requires_explicit_mass_delete_override"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "small_empty_mount_requires_explicit_mass_delete_override"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_slots"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "notes": "Migrate to emby-app::tasks::pg18 in W1.",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_slots"
+    },
+    {
+      "destinations": [
+        {
+          "ci_group": "server",
+          "package": "linlang-server",
+          "test": "tests::watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only"
+        }
+      ],
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "origin_file": "crates/emby-server/src/tests.rs",
+      "origin_package": "linlang-server",
+      "origin_test": "watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only"
+    }
+  ],
+  "w1_migration_origins": [
+    "dropped_manual_dispatch_on_full_queue_leaves_task_idle",
+    "startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_slots",
+    "shutdown_settles_claims_still_in_the_event_queue",
+    "server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel_webhook"
+  ],
+  "wave": "W0"
+}

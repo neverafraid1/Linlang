@@ -1,27 +1,28 @@
-//! Lightweight episode-browse fast path for `/Shows/{id}/Episodes`.
-//!
-//! Standard show episode browsing (`ItemProjection::ShowBrowse` with typical
-//! `Fields=Overview,PrimaryImageAspectRatio`) discards heavy JSONB columns such
-//! as `people`, `media_sources`, `media_streams`, `chapters`, `genres`,
-//! `studios`, `tags`, `external_urls`, `remote_trailers`, and `locked_fields`.
-//! Replacing those columns with `'[]'::jsonb` placeholders in SQL avoids wide
-//! TOAST reads on the 9 unreferenced JSONB columns (`people`, `media_streams`,
-//! `chapters`, `genres`, `studios`, `tags`, `external_urls`, `remote_trailers`,
-//! `locked_fields`) and eliminates network transfer and multi-pass JSON
-//! deserialization of all 10 wide columns while keeping `MediaItemRow` decoding
-//! and `media_source_run_time_ticks` identical to `SELECT_COLS`.
-
-use emby_core::error::{AppError, AppResult};
-use sqlx::{PgPool, Postgres, QueryBuilder};
-
+//! Lightweight episode browsing retains scalar metadata and runtime while the
+//! shared lite projection omits the ten wide JSONB columns.
 use super::{
-    ItemQuery, PagedResult, SELECT_COLS_EPISODE_LITE,
-    sort::{SortKey, SortSpec, SqlSortTerm, projected_sort_order_parts},
+    ItemQuery, PagedResult, derived_total_from_page,
+    query::{effective_item_query_limit, hierarchy_scope, visibility},
+    sort::{SortKey, SortSpec, SqlSortTerm, apply_projected_sort_orders},
 };
-use crate::models::MediaItemRow;
-use crate::repo::{normalize_policy_tags, push_normalized_tag_filter, push_parental_rating_filter};
-
-const MAX_EPISODE_BROWSE_LIMIT: i64 = 100_000;
+use crate::{
+    entities::{
+        media_entities::{Column as EntCol, Entity as MediaEntities},
+        media_versions::Entity as MediaVersions,
+    },
+    models::MediaItemRow,
+    orm::{alias_col_eq_any, orm_db, orm_err},
+    projections::media_item::{apply_media_item_projection, fetch_media_items_from_select},
+    repo::visibility::seaorm_visibility_condition,
+};
+use emby_core::error::AppResult;
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, DbErr, ExprTrait, JoinType,
+    sea_query::{
+        Alias, Asterisk, CommonTableExpression, Expr, Func, Query, SelectStatement, WithClause,
+    },
+};
+use sqlx::PgPool;
 
 fn is_standard_episode_sort(sort_spec: &SortSpec) -> bool {
     !sort_spec.clauses.is_empty()
@@ -66,48 +67,108 @@ pub fn can_use_episode_browse_fast_path(q: &ItemQuery) -> bool {
     is_standard_episode_sort(&sort_spec)
 }
 
-fn push_episode_browse_filters(qb: &mut QueryBuilder<Postgres>, q: &ItemQuery) {
-    if let Some(ref ids) = q.library_ids {
-        if ids.is_empty() {
-            qb.push(" AND FALSE");
-        } else {
-            qb.push(" AND media_items.library_id = ANY(")
-                .push_bind(ids.clone())
-                .push(")");
-        }
+fn episode_scope(q: &ItemQuery) -> SelectStatement {
+    let mut select = Query::select();
+    select
+        .from_as(MediaEntities, "media_items")
+        .and_where(Expr::cust("media_items.type = 'Episode'"))
+        .and_where(Expr::col(("media_items", EntCol::PrimaryVersionId)).is_not_null());
+    if let Some(ids) = &q.library_ids {
+        select.and_where(alias_col_eq_any(
+            Alias::new("media_items"),
+            EntCol::LibraryId,
+            ids.clone(),
+        ));
     }
-    if let Some(series_id) = q.series_id {
-        qb.push(" AND media_items.series_id = ")
-            .push_bind(series_id);
-    }
-    if let Some(season_id) = q.season_id {
-        qb.push(" AND (media_items.season_id = ")
-            .push_bind(season_id)
-            .push(" OR media_items.parent_id = ")
-            .push_bind(season_id)
-            .push(")");
-    }
-    if let Some(parent_index_number) = q.parent_index_number {
-        qb.push(" AND media_items.parent_index_number = ")
-            .push_bind(parent_index_number);
-    }
-    push_parental_rating_filter(qb, "media_items", q.parental_rating_limit);
-    push_normalized_tag_filter(
-        qb,
-        "media_items",
-        normalize_policy_tags(q.policy_blocked_tags.as_deref()),
-        q.policy_tag_blocking_mode_inclusive,
-    );
+    select
+        .cond_where(hierarchy_scope(q))
+        .cond_where(seaorm_visibility_condition("media_items", visibility(q)));
+    select
 }
 
-use super::derived_total_from_page;
+fn episode_page(q: &ItemQuery, start: i64, limit: Option<i64>) -> SelectStatement {
+    let sort = SortSpec::parse(q.sort_by.as_deref(), q.sort_order.as_deref());
+    let terms = sort.sql_terms(true, false, q.enable_pinyin_sort);
+    let mut page = episode_scope(q);
+    let paged = start > 0 || limit.is_some();
+    if paged {
+        page.expr_as(
+            Expr::col(("media_items", EntCol::Id)),
+            "_selected_entity_id",
+        )
+        .expr_as(
+            Expr::col(("media_items", EntCol::PrimaryVersionId)),
+            "_selected_version_id",
+        );
+    }
+    for (i, term) in terms.iter().enumerate() {
+        let mut expr = Expr::cust(term.expr.clone());
+        if paged {
+            let alias = Alias::new(SqlSortTerm::alias(i));
+            page.expr_as(expr.clone(), alias.clone());
+            if !term.is_plain_column {
+                expr = Expr::col(alias);
+            }
+        }
+        term.apply_order_to_select(&mut page, expr);
+    }
+    page.order_by(
+        ("media_items", EntCol::Id),
+        sort.primary_direction.sea_order(),
+    );
+    let mut select = if paged {
+        page.offset(start as u64);
+        if let Some(limit) = limit {
+            page.limit(limit as u64);
+        }
+        let cte = CommonTableExpression::new()
+            .table_name("page")
+            .query(page)
+            .to_owned();
+        let mut outer = Query::select();
+        outer
+            .with_cte(WithClause::new().cte(cte).to_owned())
+            .from("page")
+            .join_as(
+                JoinType::InnerJoin,
+                MediaVersions,
+                "version",
+                Expr::col(("version", "id")).equals(("page", "_selected_version_id")),
+            )
+            .join_as(
+                JoinType::InnerJoin,
+                MediaEntities,
+                "media_items",
+                Expr::col(("media_items", "id")).equals(("page", "_selected_entity_id")),
+            );
+        apply_projected_sort_orders(
+            &mut outer,
+            &terms,
+            Some(Alias::new("page")),
+            Expr::col(("page", "_selected_entity_id")),
+            sort.primary_direction,
+        );
+        outer
+    } else {
+        page.join_as(
+            JoinType::InnerJoin,
+            MediaVersions,
+            "version",
+            Expr::col(("version", "id")).equals(("media_items", EntCol::PrimaryVersionId)),
+        );
+        page
+    };
+    apply_media_item_projection(
+        &mut select,
+        Alias::new("media_items"),
+        Alias::new("version"),
+        true,
+    );
+    select
+}
 
-/// Executes a lightweight, collapsed episode listing for a series or season
-/// using [`SELECT_COLS_EPISODE_LITE`], enforcing visibility, parental-rating,
-/// tag-policy, and primary-version collapse rules while skipping redundant
-/// `SELECT COUNT(*)` queries whenever the total is known from the page.
-///
-/// Falls back transparently to [`super::query_items`] if `q` is not eligible.
+/// Browse visible primary episodes. Unsupported filters fall back to the
+/// general catalog query, preserving the caller's projection.
 pub async fn query_episodes_lite(
     pool: &PgPool,
     q: &ItemQuery,
@@ -115,7 +176,7 @@ pub async fn query_episodes_lite(
     if !can_use_episode_browse_fast_path(q) {
         return super::query_items(pool, q).await;
     }
-    if q.library_ids.as_deref().is_some_and(|ids| ids.is_empty())
+    if q.library_ids.as_deref().is_some_and(<[i64]>::is_empty)
         || q.parental_rating_limit.is_some_and(|limit| limit < 0)
     {
         return Ok(PagedResult {
@@ -123,127 +184,33 @@ pub async fn query_episodes_lite(
             total_count: 0,
         });
     }
-
-    let sort_spec = SortSpec::parse(q.sort_by.as_deref(), q.sort_order.as_deref());
-    let sql_terms = sort_spec.sql_terms(true, false, q.enable_pinyin_sort);
-    let primary_dir = sort_spec.primary_direction.sql();
-    let start_index = q.start_index.max(0);
-    let effective_limit = q
-        .limit
-        .map(|limit| limit.clamp(0, MAX_EPISODE_BROWSE_LIMIT));
-
-    if effective_limit == Some(0) {
-        if q.skip_total_count {
-            return Ok(PagedResult {
-                items: Vec::new(),
-                total_count: 0,
-            });
-        }
-        let total_count = count_episodes(pool, q).await?;
-        return Ok(PagedResult {
-            items: Vec::new(),
-            total_count,
-        });
-    }
-
-    let rows: Vec<MediaItemRow> = if start_index == 0 && effective_limit.is_none() {
-        let mut select_qb = QueryBuilder::<Postgres>::new(format!(
-            "SELECT {SELECT_COLS_EPISODE_LITE} \
-             FROM media_entities media_items \
-             JOIN media_versions version ON version.id = media_items.primary_version_id \
-             WHERE media_items.type = 'Episode' \
-               AND media_items.primary_version_id IS NOT NULL"
-        ));
-        push_episode_browse_filters(&mut select_qb, q);
-        let mut order_parts = Vec::with_capacity(sql_terms.len() + 1);
-        for term in &sql_terms {
-            order_parts.push(term.order_by_expr(&term.expr));
-        }
-        order_parts.push(format!("media_items.id {primary_dir}"));
-        select_qb.push(" ORDER BY ");
-        select_qb.push(order_parts.join(", "));
-        select_qb
-            .build_query_as::<MediaItemRow>()
-            .fetch_all(pool)
-            .await
-            .map_err(AppError::DatabaseError)?
+    let db = orm_db(pool);
+    let start = Ord::max(q.start_index, 0);
+    let limit = effective_item_query_limit(q);
+    let items = if limit == Some(0) {
+        Vec::new()
     } else {
-        let projected_sort_cols = sql_terms
-            .iter()
-            .enumerate()
-            .map(|(index, term)| format!(", {} AS {}", term.expr, SqlSortTerm::alias(index)))
-            .collect::<String>();
-        let mut select_qb = QueryBuilder::<Postgres>::new(format!(
-            "WITH page AS (\
-             SELECT media_items.id AS _selected_entity_id, \
-                    media_items.primary_version_id AS _selected_version_id\
-                    {projected_sort_cols} \
-             FROM media_entities media_items \
-             WHERE media_items.type = 'Episode' \
-               AND media_items.primary_version_id IS NOT NULL"
-        ));
-        push_episode_browse_filters(&mut select_qb, q);
-        let mut inner_order_parts = Vec::with_capacity(sql_terms.len() + 1);
-        for (index, term) in sql_terms.iter().enumerate() {
-            let expr = if !term.is_plain_column {
-                SqlSortTerm::alias(index)
-            } else {
-                term.expr.clone()
-            };
-            inner_order_parts.push(term.order_by_expr(&expr));
-        }
-        inner_order_parts.push(format!("media_items.id {primary_dir}"));
-        select_qb.push(" ORDER BY ");
-        select_qb.push(inner_order_parts.join(", "));
-        select_qb.push(" OFFSET ").push_bind(start_index);
-        if let Some(limit) = effective_limit {
-            select_qb.push(" LIMIT ").push_bind(limit);
-        }
-        select_qb.push(format!(
-            ") SELECT {SELECT_COLS_EPISODE_LITE} \
-               FROM page \
-               JOIN media_versions version ON version.id = page._selected_version_id \
-               JOIN media_entities media_items ON media_items.id = page._selected_entity_id"
-        ));
-        let outer_order_parts =
-            projected_sort_order_parts(&sql_terms, "page.", "_selected_entity_id", primary_dir);
-        select_qb.push(" ORDER BY ");
-        select_qb.push(outer_order_parts.join(", "));
-        select_qb
-            .build_query_as::<MediaItemRow>()
-            .fetch_all(pool)
-            .await
-            .map_err(AppError::DatabaseError)?
+        fetch_media_items_from_select(&db, &episode_page(q, start, limit), true).await?
     };
-
     let total_count = if q.skip_total_count {
         0
-    } else if let Some(derived) = derived_total_from_page(start_index, effective_limit, rows.len())
-    {
-        derived
+    } else if let Some(total) = derived_total_from_page(start, limit, items.len()) {
+        total
     } else {
-        count_episodes(pool, q).await?
+        count_episodes(&db, q).await?
     };
-
-    Ok(PagedResult {
-        items: rows,
-        total_count,
-    })
+    Ok(PagedResult { items, total_count })
 }
 
-async fn count_episodes(pool: &PgPool, q: &ItemQuery) -> AppResult<i64> {
-    let mut count_qb = QueryBuilder::<Postgres>::new(
-        "SELECT COUNT(*) \
-         FROM media_entities media_items \
-         WHERE media_items.type = 'Episode' \
-           AND media_items.primary_version_id IS NOT NULL",
-    );
-    push_episode_browse_filters(&mut count_qb, q);
-    count_qb
-        .build_query_scalar::<i64>()
-        .fetch_one(pool)
+async fn count_episodes(db: &DatabaseConnection, q: &ItemQuery) -> AppResult<i64> {
+    let mut query = episode_scope(q);
+    query.expr(Func::count(Expr::col(Asterisk)));
+    db.query_one(&query)
         .await
-        .map_err(AppError::DatabaseError)
+        .map_err(orm_err)?
+        .ok_or_else(|| orm_err(DbErr::RecordNotFound("episode count".into())))?
+        .try_get_by_index(0)
+        .map_err(orm_err)
 }
 
 #[cfg(test)]

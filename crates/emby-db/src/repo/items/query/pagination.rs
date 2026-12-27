@@ -1,0 +1,835 @@
+//! Narrow candidate pages, representative versions and DatePlayed probes.
+use super::{
+    ItemQuery, ItemQueryExecution, Projection, QueryPlan, VirtualLibraryQuery,
+    effective_item_query_limit, filters,
+};
+use crate::{
+    entities::{
+        collection_items::Entity as CollectionItems, media_entities::Entity as MediaEntities,
+        media_versions::Entity as MediaVersions, user_item_data::Entity as UserItemData,
+    },
+    models::MediaItemRow,
+    orm::orm_err,
+    projections::media_item::{
+        apply_media_item_projection, fetch_counted_media_items_from_select,
+        fetch_counted_media_items_from_statement, fetch_media_items_from_select,
+        fetch_media_items_from_statement, media_item_select_list_sql,
+    },
+    repo::items::sort::{
+        SortKey, SortSpec, SqlSortTerm, apply_projected_sort_orders, projected_sort_order_parts,
+    },
+};
+use emby_core::error::AppResult;
+use sea_orm::{
+    Condition, ConnectionTrait, DatabaseConnection, DbBackend, ExprTrait, JoinType, Statement,
+    Value,
+    sea_query::{
+        Alias, CommonTableExpression, Expr, PostgresQueryBuilder, Query, SelectStatement, Values,
+        WithClause,
+    },
+};
+use uuid::Uuid;
+
+const WINDOW_COL: &str = "__linlang_total_count";
+const WINDOW_SQL: &str = "COUNT(*) OVER()::BIGINT AS __linlang_total_count";
+const VERSION: &str = "_selected_version_id";
+const ENTITY: &str = "_selected_entity_id";
+const PAGE_JOINS: &str = "FROM page
+    JOIN media_versions version ON version.id = page._selected_version_id
+    JOIN media_entities media_items ON media_items.id = version.entity_id";
+
+/// Returns true when the query explicitly restricts results to a non-empty
+/// subset of entity-grouped types (Movie/Series/Season/Episode), has no
+/// version-level filters, and orders purely by `media_entities` columns.
+/// In that case `media_entities.primary_version_id` is a 1:1 representative
+/// of each collapsed group, allowing PostgreSQL to satisfy `ORDER BY ... LIMIT`
+/// directly from compact `media_entities` indexes before fetching the chosen
+/// page's versions by primary key.
+pub(in crate::repo::items) fn can_use_entity_primary_version_fast_path(
+    q: &ItemQuery,
+    collapse_media_versions: bool,
+) -> bool {
+    if !collapse_media_versions {
+        return false;
+    }
+    let sort_spec = SortSpec::parse(q.sort_by.as_deref(), q.sort_order.as_deref());
+    if !sort_spec.is_entity_only() {
+        return false;
+    }
+    if q.collection_id.is_some()
+        || q.ids.is_some()
+        || q.exclude_ids.is_some()
+        || q.is_hd.is_some()
+        || q.is_4k.is_some()
+        || q.video_codecs.is_some()
+        || q.audio_codecs.is_some()
+        || q.subtitle_codecs.is_some()
+        || q.containers.is_some()
+        || q.has_subtitles.is_some()
+        || q.virtual_rule.is_some()
+    {
+        return false;
+    }
+
+    let is_entity_grouped_type = |t: &str| matches!(t, "Movie" | "Series" | "Season" | "Episode");
+    if let Some(types) = q.item_types.as_deref() {
+        !types.is_empty() && types.iter().all(|t| is_entity_grouped_type(t))
+    } else if let Some(item_type) = q.item_type.as_deref() {
+        is_entity_grouped_type(item_type)
+    } else {
+        false
+    }
+}
+
+pub(in crate::repo::items) fn virtual_pool_order_sql(
+    vr: &VirtualLibraryQuery,
+    sql_terms: &[SqlSortTerm],
+    prefix: &str,
+    primary_dir: &str,
+) -> String {
+    let mut parts = vec![
+        format!("{prefix}_v_pin_rank ASC"),
+        format!("{prefix}_v_pin_pos ASC"),
+    ];
+    if vr.taste_profile.is_some() {
+        parts.push(format!("{prefix}_v_taste_score DESC"));
+        parts.push(format!("{prefix}_v_rand_hash ASC"));
+        parts.push(format!("{prefix}_selected_version_id DESC"));
+    } else if vr.deterministic_random_seed.is_some() {
+        parts.push(format!("{prefix}_v_rand_hash ASC"));
+        parts.push(format!("{prefix}_selected_version_id ASC"));
+    } else {
+        parts.extend(projected_sort_order_parts(
+            sql_terms,
+            prefix,
+            "_selected_version_id",
+            primary_dir,
+        ));
+    }
+    parts.join(", ")
+}
+
+impl QueryPlan<'_> {
+    fn virtual_pool(&self) -> Option<&VirtualLibraryQuery> {
+        self.q.virtual_rule.as_ref().filter(|vr| {
+            !vr.pinned_item_ids.is_empty()
+                || vr.deterministic_random_seed.is_some()
+                || vr.max_pool_items.is_some()
+                || vr.taste_profile.is_some()
+        })
+    }
+
+    fn source(&self) -> SelectStatement {
+        let mut select = Query::select();
+        select.from_as(MediaEntities, "media_items");
+        if self.entity {
+            select.and_where(Expr::cust("media_items.primary_version_id IS NOT NULL"));
+        } else {
+            select.join_as(
+                JoinType::InnerJoin,
+                MediaVersions,
+                "version",
+                Expr::col(("version", "entity_id")).equals(("media_items", "id")),
+            );
+        }
+        if self.q.collection_id.is_some() {
+            select.join_as(
+                JoinType::InnerJoin,
+                CollectionItems,
+                "member",
+                Expr::col(("member", "data_key")).equals(("media_items", "user_data_key")),
+            );
+        }
+        select
+    }
+
+    pub(super) fn filtered_select(&self, sorting: bool) -> SelectStatement {
+        let mut select = self.source();
+        if sorting && let Some(uid) = self.sort_user {
+            select.join_as(
+                JoinType::LeftJoin,
+                UserItemData,
+                "sort_user_data",
+                Condition::all()
+                    .add(Expr::col(("sort_user_data", "user_id")).eq(uid))
+                    .add(
+                        Expr::col(("sort_user_data", "data_key"))
+                            .equals(("media_items", "user_data_key")),
+                    ),
+            );
+        }
+        let q = self.q;
+        select
+            .cond_where(filters::build_item_where_condition(self))
+            .cond_where(filters::build_item_user_condition(
+                self,
+                q.is_played,
+                q.is_favorite,
+                q.is_resumable,
+            ));
+        if let Some(rule) = &q.virtual_rule {
+            select.cond_where(filters::build_virtual_rule_condition(self, rule));
+        }
+        select
+    }
+
+    fn stable_id(&self) -> &'static str {
+        if self.entity { ENTITY } else { VERSION }
+    }
+
+    fn sort_projected(&self, select: &mut SelectStatement, table: &'static str) {
+        apply_projected_sort_orders(
+            select,
+            &self.terms,
+            Some(Alias::new(table)),
+            Expr::col((table, self.stable_id())),
+            self.sort.primary_direction,
+        );
+    }
+
+    fn ordered_page(&self) -> SelectStatement {
+        let mut page = self.filtered_select(true);
+        let version = if self.entity {
+            ("media_items", "primary_version_id")
+        } else {
+            ("version", "id")
+        };
+        page.expr_as(Expr::col(("media_items", "id")), ENTITY)
+            .expr_as(Expr::col(version), VERSION);
+        for (i, term) in self.terms.iter().enumerate() {
+            let alias = Alias::new(SqlSortTerm::alias(i));
+            let expr = Expr::cust(term.expr.clone());
+            page.expr_as(expr.clone(), alias.clone());
+            term.apply_order_to_select(
+                &mut page,
+                if term.is_plain_column {
+                    expr
+                } else {
+                    Expr::col(alias)
+                },
+            );
+        }
+        let stable = if self.entity {
+            ("media_items", "id")
+        } else {
+            ("version", "id")
+        };
+        page.order_by(stable, self.sort.primary_direction.sea_order());
+        if self.window {
+            page.expr(Expr::cust(WINDOW_SQL));
+        }
+        if self.projection != Projection::Targets {
+            page.offset(self.start as u64);
+        }
+        if let Some(limit) = self.limit {
+            page.limit(limit as u64);
+        }
+        page
+    }
+
+    fn page_select(&self) -> SelectStatement {
+        let cte = CommonTableExpression::new()
+            .table_name("page")
+            .query(self.ordered_page())
+            .to_owned();
+        let mut select = Query::select();
+        select
+            .with_cte(WithClause::new().cte(cte).to_owned())
+            .from("page");
+        match self.projection {
+            Projection::Targets => {
+                select.columns([("page", ENTITY), ("page", VERSION)]);
+            }
+            Projection::VersionIds => {
+                select.column(("page", VERSION));
+            }
+            Projection::Rows => {
+                select
+                    .join_as(
+                        JoinType::InnerJoin,
+                        MediaVersions,
+                        "version",
+                        Expr::col(("version", "id")).equals(("page", VERSION)),
+                    )
+                    .join_as(
+                        JoinType::InnerJoin,
+                        MediaEntities,
+                        "media_items",
+                        Expr::col(("media_items", "id")).equals(("page", ENTITY)),
+                    );
+                apply_media_item_projection(
+                    &mut select,
+                    Alias::new("media_items"),
+                    Alias::new("version"),
+                    self.q.lite_projection,
+                );
+                if self.window {
+                    select.column(("page", WINDOW_COL));
+                }
+            }
+        }
+        self.sort_projected(&mut select, "page");
+        select
+    }
+}
+
+pub(super) async fn fetch_identifiers(
+    db: &DatabaseConnection,
+    plan: &QueryPlan<'_>,
+) -> AppResult<ItemQueryExecution> {
+    let rows = if plan.collapse && !plan.entity {
+        db.query_all_raw(collapsed_statement(plan)).await
+    } else if plan.projection == Projection::Targets && !plan.entity {
+        // Uncollapsed target scopes still expose one primary ID per entity.
+        let mut targets = plan.filtered_select(false);
+        targets
+            .distinct()
+            .column(("media_items", "id"))
+            .expr(Expr::cust(
+                "COALESCE(media_items.primary_version_id, version.id)",
+            ));
+        db.query_all(&targets).await
+    } else {
+        db.query_all(&plan.page_select()).await
+    }
+    .map_err(orm_err)?;
+    if plan.projection == Projection::Targets {
+        Ok(ItemQueryExecution::Targets(
+            rows.into_iter()
+                .map(|row| row.try_get_many_by_index().map_err(orm_err))
+                .collect::<AppResult<_>>()?,
+        ))
+    } else {
+        Ok(ItemQueryExecution::VersionIds(
+            rows.into_iter()
+                .map(|row| row.try_get_by_index(0).map_err(orm_err))
+                .collect::<AppResult<_>>()?,
+        ))
+    }
+}
+
+/// Plan captures replay the final two parameters as offset then limit.
+/// Keep both on the same ordered select so the planner can cost a bounded
+/// index scan. SeaQuery serializes them in the opposite order.
+fn page_statement(select: &SelectStatement) -> Statement {
+    let mut stmt = DbBackend::Postgres.build(select);
+    if let Some(Values(values)) = &mut stmt.values
+        && values.len() >= 2
+    {
+        let last = values.len();
+        let clause = format!("LIMIT ${} OFFSET ${last}", last - 1);
+        if let Some(pos) = stmt.sql.rfind(&clause) {
+            stmt.sql.replace_range(
+                pos..pos + clause.len(),
+                &format!("OFFSET ${} LIMIT ${last}", last - 1),
+            );
+            values.swap(last - 2, last - 1);
+        }
+    }
+    stmt
+}
+
+pub(super) async fn fetch_page(
+    db: &DatabaseConnection,
+    plan: &QueryPlan<'_>,
+) -> AppResult<(Vec<MediaItemRow>, Option<i64>)> {
+    let q = plan.q;
+    if can_use_date_played_desc_top_n(q, &plan.sort)
+        && let (Some(uid), Some(limit)) = (q.user_id, plan.limit)
+        && let Some(rows) = try_query_date_played_desc_top_n(db, plan, uid, limit).await?
+    {
+        return Ok((rows, None));
+    }
+    let lite = q.lite_projection;
+    let stmt = if plan.collapse && !plan.entity {
+        collapsed_statement(plan)
+    } else {
+        let select = plan.page_select();
+        if plan.limit.is_none() {
+            return if plan.window {
+                fetch_counted_media_items_from_select(db, &select, WINDOW_COL, lite).await
+            } else {
+                Ok((
+                    fetch_media_items_from_select(db, &select, lite).await?,
+                    None,
+                ))
+            };
+        }
+        page_statement(&select)
+    };
+    if plan.window {
+        return fetch_counted_media_items_from_statement(db, stmt, WINDOW_COL, lite).await;
+    }
+    let rows = fetch_media_items_from_statement(db, stmt, lite).await?;
+    Ok((rows, None))
+}
+
+fn taxonomy_score(column: &'static str, pairs: &[(String, f32)]) -> Expr {
+    let (names, weights): (Vec<String>, Vec<f32>) = pairs.iter().cloned().unzip();
+    Expr::cust_with_values(format!(
+        "COALESCE((SELECT SUM(tw.w)::double precision FROM unnest($1::text[], $2::real[]) AS tw(name, w)
+         WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(
+             CASE WHEN jsonb_typeof(media_items.{column}) = 'array'
+                  THEN media_items.{column} ELSE '[]'::jsonb END) AS entry(value)
+             WHERE LOWER(BTRIM(
+                 CASE WHEN jsonb_typeof(entry.value) = 'string' THEN entry.value #>> '{{}}'
+                      WHEN jsonb_typeof(entry.value) = 'object' THEN COALESCE(entry.value->>'Name', entry.value->>'name', '')
+                      ELSE '' END)) = tw.name)), 0.0::double precision)"
+    ), [Value::from(names), Value::from(weights)])
+}
+
+fn random_hash(seed: &str) -> Expr {
+    Expr::cust_with_values(
+        "hashtextextended(media_items.id::text || ':' || $1, 0::bigint)",
+        [seed.to_owned()],
+    )
+}
+
+fn taste_score(vr: &VirtualLibraryQuery) -> Expr {
+    let Some(profile) = &vr.taste_profile else {
+        return Expr::cust("0.0::double precision");
+    };
+    if profile.seed_count == 0 {
+        return Expr::cust(
+            "COALESCE(media_items.community_rating::double precision, 0.0::double precision)",
+        );
+    }
+    let mut score = Expr::cust(
+        "COALESCE(media_items.community_rating::double precision, 6.0::double precision) * 0.5",
+    );
+    for (column, bucket) in [
+        ("genres", &profile.top_genres),
+        ("studios", &profile.top_studios),
+        ("tags", &profile.top_tags),
+    ] {
+        if !bucket.is_empty() {
+            score = score.add(taxonomy_score(column, bucket));
+        }
+    }
+    if let Some(seed) = &vr.deterministic_random_seed {
+        score = score.add(Expr::cust_with_expr(
+            "(($1 & 1023)::double precision / 1024.0) * 1.5",
+            random_hash(seed),
+        ));
+    }
+    score
+}
+
+fn project_pool(select: &mut SelectStatement, vr: &VirtualLibraryQuery) {
+    let pins = &vr.pinned_item_ids;
+    if pins.is_empty() {
+        select
+            .expr_as(Expr::cust("1"), "_v_pin_rank")
+            .expr_as(Expr::cust("2147483647"), "_v_pin_pos");
+    } else {
+        select.expr_as(Expr::cust_with_values(
+            "CASE WHEN version.id = ANY($1) OR media_items.primary_version_id = ANY($2) THEN 0 ELSE 1 END",
+            [pins.clone(),pins.clone()]), "_v_pin_rank")
+            .expr_as(Expr::cust_with_values(
+                "COALESCE(array_position($1, version.id), array_position($2, media_items.primary_version_id), 2147483647)",
+                [pins.clone(),pins.clone()]), "_v_pin_pos");
+    }
+    select.expr_as(taste_score(vr), "_v_taste_score").expr_as(
+        vr.deterministic_random_seed
+            .as_deref()
+            .map_or_else(|| Expr::cust("0::bigint"), random_hash),
+        "_v_rand_hash",
+    );
+}
+
+fn bind(values: &mut Values, value: impl Into<Value>) -> String {
+    values.0.push(value.into());
+    format!("${}", values.0.len())
+}
+
+fn candidate_columns(select: &mut SelectStatement, plan: &QueryPlan<'_>, lateral: bool) {
+    let group = if plan.collapse {
+        plan.version_group()
+    } else {
+        "version.id"
+    };
+    select
+        .expr_as(Expr::col(("media_items", "id")), ENTITY)
+        .expr_as(Expr::col(("version", "id")), VERSION)
+        .column(("version", "run_time_ticks"))
+        .expr_as(Expr::cust(group), "_version_group");
+    for (i, term) in plan.terms.iter().enumerate().skip(usize::from(lateral)) {
+        select.expr_as(
+            Expr::cust(term.expr.clone()),
+            Alias::new(SqlSortTerm::alias(i)),
+        );
+    }
+}
+
+// Rank within each group before applying presentation order. Pin positions
+// take precedence over the usual preference for a version with known runtime.
+fn representatives(sql: &str, pinned: bool) -> String {
+    let priority = if pinned {
+        "_v_pin_rank ASC, _v_pin_pos ASC, "
+    } else {
+        ""
+    };
+    format!("SELECT DISTINCT ON (_version_group) * FROM ({sql}) AS version_candidates
+             ORDER BY _version_group, {priority}CASE WHEN run_time_ticks IS NULL THEN 1 ELSE 0 END, _selected_version_id ASC")
+}
+
+fn collapsed_statement(plan: &QueryPlan<'_>) -> Statement {
+    let mut candidates = plan.filtered_select(true);
+    candidate_columns(&mut candidates, plan, false);
+    let pool = plan.virtual_pool();
+    if let Some(vr) = pool {
+        project_pool(&mut candidates, vr);
+    }
+    let (sql, mut values) = candidates.build(PostgresQueryBuilder);
+    let groups = representatives(&sql, pool.is_some());
+    let direction = plan.sort.primary_direction.sql();
+    let order = |prefix| {
+        if let Some(vr) = pool.filter(|vr| !vr.has_explicit_client_sort) {
+            virtual_pool_order_sql(vr, &plan.terms, prefix, direction)
+        } else {
+            projected_sort_order_parts(&plan.terms, prefix, VERSION, direction).join(", ")
+        }
+    };
+    let source = if let Some(vr) = pool {
+        let rank = virtual_pool_order_sql(vr, &plan.terms, "", direction);
+        let cap = vr
+            .max_pool_items
+            .map(|n| format!(" LIMIT {}", bind(&mut values, Ord::max(n, 0))))
+            .unwrap_or_default();
+        format!("(SELECT * FROM ({groups}) AS pool_all ORDER BY {rank}{cap}) AS bounded_pool")
+    } else {
+        format!("({groups}) AS version_groups")
+    };
+    let count = if plan.window {
+        format!(", {WINDOW_SQL}")
+    } else {
+        String::new()
+    };
+    let mut page = format!("SELECT *{count} FROM {source} ORDER BY {}", order(""));
+    if plan.projection != Projection::Targets {
+        page.push_str(&format!(" OFFSET {}", bind(&mut values, plan.start)));
+        if let Some(n) = plan.limit {
+            page.push_str(&format!(" LIMIT {}", bind(&mut values, n)));
+        }
+    }
+    let output = match plan.projection {
+        Projection::Targets => {
+            "SELECT page._selected_entity_id, page._selected_version_id FROM page".to_owned()
+        }
+        Projection::VersionIds => "SELECT page._selected_version_id FROM page".to_owned(),
+        Projection::Rows => {
+            let cols = media_item_select_list_sql("media_items", "version", plan.q.lite_projection);
+            let count = if plan.window {
+                ", page.__linlang_total_count"
+            } else {
+                ""
+            };
+            format!("SELECT {cols}{count} {PAGE_JOINS}")
+        }
+    };
+    let sql = format!("WITH page AS ({page}) {output} ORDER BY {}", order("page."));
+    // arch-guard: allow-raw-sql(PG18 DISTINCT ON representative ranking before bounded virtual pools and window totals)
+    Statement::from_sql_and_values(DbBackend::Postgres, sql, values)
+}
+
+const MAX_DATE_PLAYED_TOP_N_WINDOW: i64 = 500;
+/// Returns `true` when `q` can be satisfied by streaming the user's non-null
+/// `last_played_date` rows from `idx_user_item_data_last_played` in descending
+/// order instead of full-scanning all `media_versions` + `media_entities`.
+pub(super) fn can_use_date_played_desc_top_n(q: &ItemQuery, sort_spec: &SortSpec) -> bool {
+    if q.force_empty
+        || q.user_id.is_none()
+        || !q.skip_total_count
+        || q.virtual_rule.is_some()
+        || q.is_played == Some(false)
+        || q.is_resumable.is_some()
+    {
+        return false;
+    }
+    if sort_spec.primary_key() != SortKey::DatePlayed
+        || !sort_spec.primary_direction.is_descending()
+        || sort_spec.has_random()
+    {
+        return false;
+    }
+    effective_item_query_limit(q).is_some_and(|lim| {
+        lim > 0 && Ord::max(q.start_index, 0).saturating_add(lim) <= MAX_DATE_PLAYED_TOP_N_WINDOW
+    })
+}
+
+fn build_date_played_desc_top_n_query(plan: &QueryPlan<'_>, uid: Uuid, limit: i64) -> Statement {
+    let q = plan.q;
+    let folders = filters::item_query_can_include_tv_folder(q);
+    let mut candidates = plan.source();
+    candidate_columns(&mut candidates, plan, true);
+    candidates
+        .and_where(
+            Expr::col(("media_items", "user_data_key")).equals(("sort_user_data", "data_key")),
+        )
+        .cond_where(filters::build_item_where_condition(plan));
+    if q.is_played == Some(true) && folders {
+        candidates.and_where(filters::played_condition(plan, uid));
+    }
+    let (sql, mut values) = candidates.build(PostgresQueryBuilder);
+    let matched = representatives(&sql, false);
+    let user = bind(&mut values, uid);
+    let mut flags = String::new();
+    if q.is_played == Some(true) && !folders {
+        flags.push_str(" AND sort_user_data.played = TRUE");
+    }
+    if let Some(favorite) = q.is_favorite {
+        flags.push_str(if favorite {
+            " AND sort_user_data.is_favorite = TRUE"
+        } else {
+            " AND sort_user_data.is_favorite = FALSE"
+        });
+    }
+
+    // The probe excludes NULL dates, allowing the DESC index to stream rows.
+    let mut keys = String::new();
+    let mut order = vec!["sort_user_data.last_played_date DESC".to_owned()];
+    for (i, term) in plan.terms.iter().enumerate().skip(1) {
+        let key = format!("matched.{}", SqlSortTerm::alias(i));
+        keys.push_str(&format!(", {key}"));
+        order.push(term.order_by_expr(&key));
+    }
+    order.push("matched._selected_version_id DESC".to_owned());
+    let inner = order.join(", ");
+    let outer = projected_sort_order_parts(&plan.terms, "page.", VERSION, "DESC").join(", ");
+    let offset = bind(&mut values, plan.start);
+    let limit = bind(&mut values, limit);
+    let cols = media_item_select_list_sql("media_items", "version", q.lite_projection);
+    let sql = format!("WITH page AS (
+          SELECT matched._selected_version_id, sort_user_data.last_played_date AS _sort_0{keys}
+          FROM user_item_data AS sort_user_data CROSS JOIN LATERAL ({matched}) AS matched
+          WHERE sort_user_data.user_id = {user} AND sort_user_data.last_played_date IS NOT NULL{flags}
+          ORDER BY {inner} OFFSET {offset} LIMIT {limit}
+        ) SELECT {cols} {PAGE_JOINS} ORDER BY {outer}");
+    // arch-guard: allow-raw-sql(PG18 CROSS JOIN LATERAL top-N probe over descending playback dates and DISTINCT ON groups)
+    Statement::from_sql_and_values(DbBackend::Postgres, sql, values)
+}
+
+async fn try_query_date_played_desc_top_n(
+    db: &DatabaseConnection,
+    plan: &QueryPlan<'_>,
+    uid: Uuid,
+    limit: i64,
+) -> AppResult<Option<Vec<MediaItemRow>>> {
+    let stmt = build_date_played_desc_top_n_query(plan, uid, limit);
+    let rows = fetch_media_items_from_statement(db, stmt, plan.q.lite_projection).await?;
+    if rows.len() >= limit as usize {
+        return Ok(Some(rows));
+    }
+    if plan.q.is_played == Some(true) && !filters::item_query_can_include_tv_folder(plan.q) {
+        let missing_dates = Query::select()
+            .expr(Expr::cust("1"))
+            .from(UserItemData)
+            .and_where(Expr::col("user_id").eq(uid))
+            .and_where(Expr::cust("played = TRUE"))
+            .and_where(Expr::col("last_played_date").is_null())
+            .limit(1)
+            .take();
+        if db
+            .query_one(&missing_dates)
+            .await
+            .map_err(orm_err)?
+            .is_none()
+        {
+            return Ok(Some(rows));
+        }
+    }
+    // Rows with NULL dates can still fill the page. Use the general ordering.
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{counts::compact_library_total_type, version_group_sql};
+    use super::*;
+
+    #[test]
+    fn entity_page_keeps_order_and_slice_on_the_same_select() {
+        let query = ItemQuery {
+            item_type: Some("Movie".into()),
+            library_id: Some(7),
+            sort_by: Some("DateCreated".into()),
+            sort_order: Some("Descending".into()),
+            start_index: 40,
+            limit: Some(10),
+            collapse_media_versions: true,
+            lite_projection: true,
+            ..Default::default()
+        };
+        let plan = QueryPlan::new(&query, Projection::Rows);
+        let stmt = page_statement(&plan.page_select());
+        let sql = stmt.sql.replace('"', "");
+        assert!(sql.contains("media_items.type = 'Movie'"));
+        assert!(
+            sql.contains(
+                "ORDER BY media_items.date_created DESC, media_items.id DESC OFFSET $2 LIMIT $3"
+            ),
+            "{sql}"
+        );
+        assert!(stmt.to_string().contains("OFFSET 40 LIMIT 10"));
+        assert!(!sql.contains("NULLS LAST"));
+        assert!(!sql.contains("version.media_sources"));
+    }
+
+    #[test]
+    fn version_filters_keep_partial_index_predicates_literal() {
+        let query = ItemQuery {
+            item_types: Some(vec!["Series".into(), "Episode".into(), "Movie".into()]),
+            user_id: Some(Uuid::nil()),
+            is_resumable: Some(true),
+            has_subtitles: Some(true),
+            policy_blocked_tags: Some(vec!["Family".into()]),
+            policy_tag_blocking_mode_inclusive: true,
+            ..Default::default()
+        };
+        let plan = QueryPlan::new(&query, Projection::VersionIds);
+        let sql = DbBackend::Postgres
+            .build(&plan.page_select())
+            .sql
+            .replace('"', "");
+        for predicate in [
+            "media_items.type IN ('Movie', 'Series', 'Episode')",
+            "subs.entity_id = media_items.id",
+            "subs.id = version.id",
+            "subs.has_subtitles = TRUE",
+            "jsonb_typeof(media_items.tags) = 'array' AND media_items.tags <> '[]'::jsonb",
+            "user_data.playback_position_ticks > 0",
+            "user_data.played = FALSE",
+            "user_data.hide_from_resume = FALSE",
+        ] {
+            assert!(sql.contains(predicate), "{predicate} missing from {sql}");
+        }
+    }
+
+    #[test]
+    fn date_played_desc_top_n_eligibility_and_sql_shape() {
+        let uid = Uuid::nil();
+        let mut q = ItemQuery {
+            user_id: Some(uid),
+            library_ids: Some(vec![10, 20]),
+            item_types: Some(vec!["Movie".into(), "Episode".into()]),
+            sort_by: Some("DatePlayed".into()),
+            sort_order: Some("Descending".into()),
+            collapse_media_versions: true,
+            skip_total_count: true,
+            start_index: 0,
+            limit: Some(1),
+            ..Default::default()
+        };
+        let sort_spec = SortSpec::parse(q.sort_by.as_deref(), q.sort_order.as_deref());
+        assert!(can_use_date_played_desc_top_n(&q, &sort_spec));
+
+        // CapyPlayer-style query builds index-driven user_item_data LATERAL SQL.
+        let plan = QueryPlan::new(&q, Projection::Rows);
+        let sql = build_date_played_desc_top_n_query(&plan, uid, 1).sql;
+        assert!(sql.contains("FROM user_item_data AS sort_user_data CROSS JOIN LATERAL"));
+        assert!(sql.contains("sort_user_data.last_played_date IS NOT NULL"));
+        assert!(sql.contains(
+            "ORDER BY sort_user_data.last_played_date DESC, matched._selected_version_id DESC"
+        ));
+
+        // Rejects ascending, missing user_id, total-count required, window > 500,
+        // IsPlayed=false, IsResumable, and VirtualLibraryQuery.
+        let asc_spec = SortSpec::parse(Some("DatePlayed"), Some("Ascending"));
+        assert!(!can_use_date_played_desc_top_n(&q, &asc_spec));
+
+        let mut no_user = q.clone();
+        no_user.user_id = None;
+        assert!(!can_use_date_played_desc_top_n(&no_user, &sort_spec));
+
+        let mut with_total = q.clone();
+        with_total.skip_total_count = false;
+        assert!(!can_use_date_played_desc_top_n(&with_total, &sort_spec));
+
+        let mut over_window = q.clone();
+        over_window.start_index = 490;
+        over_window.limit = Some(20);
+        assert!(!can_use_date_played_desc_top_n(&over_window, &sort_spec));
+
+        let mut unplayed = q.clone();
+        unplayed.is_played = Some(false);
+        assert!(!can_use_date_played_desc_top_n(&unplayed, &sort_spec));
+
+        let mut resumable = q.clone();
+        resumable.is_resumable = Some(true);
+        assert!(!can_use_date_played_desc_top_n(&resumable, &sort_spec));
+
+        q.virtual_rule = Some(VirtualLibraryQuery::default());
+        assert!(!can_use_date_played_desc_top_n(&q, &sort_spec));
+    }
+
+    #[test]
+    fn version_group_negates_entity_ids_to_prevent_version_id_collision() {
+        assert_eq!(version_group_sql(true, true, false), "member.data_key");
+
+        let collapsed = version_group_sql(false, true, false);
+        assert!(collapsed.contains("THEN -media_items.id"));
+        assert!(collapsed.contains("ELSE version.id END"));
+        assert!(!collapsed.contains("THEN media_items.id"));
+
+        let uncollapsed = version_group_sql(false, false, false);
+        assert!(uncollapsed.contains("THEN -media_items.id"));
+        assert!(uncollapsed.contains("ELSE version.id END"));
+        assert!(!uncollapsed.contains("THEN media_items.id"));
+
+        let uid = Uuid::nil();
+        let q = ItemQuery {
+            user_id: Some(uid),
+            library_ids: Some(vec![10]),
+            item_types: Some(vec!["Movie".into(), "Video".into()]),
+            sort_by: Some("DatePlayed".into()),
+            sort_order: Some("Descending".into()),
+            collapse_media_versions: true,
+            skip_total_count: true,
+            start_index: 0,
+            limit: Some(5),
+            ..Default::default()
+        };
+
+        let plan = QueryPlan::new(&q, Projection::Rows);
+        let sql = build_date_played_desc_top_n_query(&plan, uid, 5)
+            .sql
+            .replace('"', "");
+        assert!(sql.contains("THEN -media_items.id"));
+        assert!(sql.contains("ELSE version.id END AS _version_group"));
+    }
+
+    #[test]
+    fn compact_library_total_and_non_null_date_created_sort_match_client_browse() {
+        let mut browse = ItemQuery {
+            library_id: Some(168_215),
+            collapse_media_versions: true,
+            item_types: Some(vec!["Movie".into()]),
+            is_folder: None,
+            ..Default::default()
+        };
+        assert_eq!(compact_library_total_type(&browse), Some("Movie"));
+
+        browse.is_folder = Some(false);
+        assert_eq!(compact_library_total_type(&browse), Some("Movie"));
+
+        browse.is_folder = Some(true);
+        assert_eq!(compact_library_total_type(&browse), None);
+
+        browse.is_folder = None;
+        browse.item_types = Some(vec!["Movie".into(), "Series".into()]);
+        assert_eq!(compact_library_total_type(&browse), None);
+
+        let date_created_desc = SortSpec::parse(Some("DateCreated"), Some("Descending"));
+        let terms = date_created_desc.sql_terms(true, false, false);
+        assert_eq!(terms.len(), 1);
+        let projected = projected_sort_order_parts(&terms, "page.", "_selected_entity_id", "DESC");
+        assert_eq!(
+            projected,
+            vec![
+                "page._sort_0 DESC".to_string(),
+                "page._selected_entity_id DESC".to_string(),
+            ],
+            "NOT NULL date_created sort must omit NULLS LAST so B-tree DESC indexes match"
+        );
+    }
+}

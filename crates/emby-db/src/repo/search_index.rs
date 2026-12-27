@@ -90,9 +90,10 @@ struct CollectionBackfillSeed {
 }
 
 fn non_blank_name(column: impl ColumnTrait) -> Expr {
+    // Generic PostgreSQL plans need the literal to match people_identity_name_cover_idx.
     Func::cust(Alias::new("btrim"))
         .arg(Expr::col(column.as_column_ref()))
-        .ne("")
+        .ne(Expr::Constant("".into()))
 }
 
 /// Populate `search_text` and `pinyin_sort_name` across `media_entities`,
@@ -321,4 +322,20 @@ pub async fn backfill_search_indexes(
 
     crate::repo::settings::set(pool, SEARCH_INDEX_BACKFILL_MARKER_KEY, "done").await?;
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn people_backfill_keeps_partial_index_predicate_literal() {
+        let sql = people::Entity::find()
+            .filter(non_blank_name(people::Column::Name))
+            .into_partial_model::<PersonBackfillSeed>()
+            .into_statement(DbBackend::Postgres)
+            .sql;
+
+        assert!(sql.contains(r#"btrim("people"."name") <> ''"#), "{sql}");
+    }
 }

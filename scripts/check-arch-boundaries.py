@@ -1153,12 +1153,14 @@ class RustAlias(NamedTuple):
     path: tuple[str, ...]
     public: bool
     type_only: bool = False
+    declared: bool = False
+    restricted_to: tuple[str, ...] = ()
 
 
 class RustScope(NamedTuple):
     module: tuple[str, ...]
-    bindings: ChainMap[str, RustAlias | None]
-    modules: dict[tuple[str, ...], dict[str, RustAlias | None]]
+    bindings: ChainMap[str, RustAlias]
+    modules: dict[tuple[str, ...], dict[str, RustAlias]]
 
     def resolve(self, full: tuple[str, ...], *, types=False, seen=frozenset()) -> tuple[str, ...]:
         """Resolve aliases in their declaring scope, stopping at other routers' public paths."""
@@ -1182,8 +1184,12 @@ class RustScope(NamedTuple):
             alias = bindings.get(full[0])
             if alias is None:
                 base += full[:1]
+            elif alias.type_only and not types:
+                return ()
+            elif alias.declared:
+                base = alias.path
             else:
-                if id(alias) in seen or (alias.type_only and not types):
+                if id(alias) in seen:
                     return ()
                 base = alias.scope.resolve(alias.path, types=types, seen=seen | {id(alias)})
                 if not base:
@@ -1201,6 +1207,16 @@ def after_visibility(words, pairs, i):
     return pairs[i] + 1 if i in pairs and words[i] == "(" else i
 
 
+def declaration_keyword(words, i):
+    """Keep the visibility of qualified declarations such as pub(crate) async fn."""
+    j = i
+    while j < len(words) and words[j] in ("async", "const", "unsafe", "extern"):
+        j += 1
+        if words[j - 1] == "extern" and j < len(words) and words[j].startswith('"'):
+            j += 1
+    return j if j < len(words) and words[j] in ("fn", "trait") else i
+
+
 def file_scopes(module, file, modules, globs):
     """Index hoisted items by opening brace. Inline modules start a new namespace."""
     words, lines, pairs = file
@@ -1209,18 +1225,27 @@ def file_scopes(module, file, modules, globs):
     stack = []
     i = 0
     while i < len(words):
-        public = words[i] == "pub"
+        start = i
         i = after_visibility(words, pairs, i)
         if i == len(words):
             break
+        public = i != start
+        restriction = ()
+        if i > start + 1:  # pub(crate), pub(super), pub(in crate::routes::...)
+            pos = start + 2
+            if words[pos] == "in":
+                pos += 1
+            restriction = scope.resolve(rust_path(words, pos), types=True)
+        i = declaration_keyword(words, i)
         word = words[i]
         if word == "use":
             end = statement_end(words, pairs, i + 1)
             for full, local, _ in parse_use_tree(words, lines, pairs, i + 1, end):
+                alias = RustAlias(scope, full, public, restricted_to=restriction)
                 if local == "*" and len(full) > 1:
-                    globs.append((scope, full[:-1], public))
+                    globs.append(alias)
                 elif local not in ("_", "*"):
-                    scope.bindings[local] = RustAlias(scope, full, public)
+                    scope.bindings[local] = alias
             i = end + 1
             continue
         if word == "{":
@@ -1234,15 +1259,23 @@ def file_scopes(module, file, modules, globs):
         elif word == "}" and stack:
             scope = stack.pop()
         elif word in ITEM_DECLARATIONS and i + 1 < len(words) and words[i + 1].isidentifier():
+            if word == "static" and words[i + 1] == "mut" and i + 2 < len(words):
+                i += 1
             name = words[i + 1]
-            # A local item wins over any enclosing binding or glob import.
-            scope.bindings[name] = None
+            # Only module-level items enter the module's glob exports.
+            # Impl methods and nested items stay in their block.
+            scope.bindings[name] = RustAlias(
+                scope, (*scope.module, name), public, type_only=word in ("trait", "type", "union"),
+                declared=True, restricted_to=restriction,
+            )
             if word == "type":
                 eq = type_boundary(words, pairs, i + 2, ("=", ";", "}"))
                 if words[eq:eq + 1] == ["="]:
                     target = receiver_path(words[eq + 1:statement_end(words, pairs, eq + 1)])
                     if target:
-                        scope.bindings[name] = RustAlias(scope, target, public, type_only=True)
+                        scope.bindings[name] = RustAlias(
+                            scope, target, public, type_only=True, restricted_to=restriction,
+                        )
         i += 1
     return blocks
 
@@ -1258,17 +1291,22 @@ def crate_scopes(src, files):
     changed = True
     while changed:
         changed = False
-        for scope, full, public in globs:
-            target = scope.resolve(full)
+        for glob in globs:
+            scope = glob.scope
+            target = scope.resolve(glob.path[:-1])
             local = scope.bindings.maps[0]
             for name, alias in modules.get(target, {}).items():
-                if alias is None or name in local:
+                if name in local:
                     continue
-                # Descendants see private imports via super::*. In the opposite
-                # direction only re-exports can flow back through use child::*.
-                if not alias.public and target != scope.module[:len(target)]:
+                # Descendants see private items via super::*. A glob re-export
+                # cannot widen the original item's visibility.
+                boundary = alias.restricted_to if alias.public else target
+                if boundary != scope.module[:len(boundary)]:
                     continue
-                local[name] = alias._replace(public=public and alias.public)
+                local[name] = alias._replace(
+                    public=glob.public and alias.public,
+                    restricted_to=max(glob.restricted_to, boundary, key=len),
+                )
                 changed = True
     return scopes
 
@@ -1572,12 +1610,35 @@ def is_call(words, pairs, i):
 
 
 def pattern_names(words, start, end):
-    """Extract value bindings from a parameter pattern, ignoring constructors and paths."""
+    """Extract value bindings from a pattern, ignoring constructors and paths."""
     for i in range(start, end):
-        if words[i - 1] == "::" or (i + 1 < end and words[i + 1] in ("::", "(", "{", ":")):
+        if (i > 0 and words[i - 1] == "::") or (i + 1 < end and words[i + 1] in ("::", "(", "{", ":")):
             continue
         if words[i].isidentifier() and words[i] not in ("mut", "ref", "_"):
             yield words[i]
+
+
+def pattern_scope(words, pairs, i):
+    """Find the body and optional let-chain tail where a successful pattern binds."""
+    separator = "in" if words[i] == "for" else "="
+    sep = type_boundary(words, pairs, i + 1, (separator, ";", "{"))
+    if sep in pairs and words[sep] == "{":  # e.g. for Handler { check } in handlers
+        sep = pairs[sep] + 1
+    if words[sep:sep + 1] != [separator]:
+        return None  # Includes impl Trait for Type.
+    body = item_boundary(words, pairs, sep + 1)
+    if body not in pairs or words[body] != "{":
+        return None
+    names = dict.fromkeys(pattern_names(words, i + 1, sep), True)
+    if words[i] == "let":
+        # The initializer sees the previous binding. Only subsequent operands
+        # of a top-level && can see the newly matched value.
+        j = sep + 1
+        while j < body:
+            if j > sep + 1 and words[j:j + 2] == ["&", "&"]:
+                return names, body, j
+            j = pairs.get(j, j) + 1
+    return names, body, None
 
 
 def closure_scope(words, pairs, i):
@@ -1591,7 +1652,7 @@ def closure_scope(words, pairs, i):
         if end >= len(words) or words[end] not in (",", "|"):
             return None
         colon = type_boundary(words, pairs, start, (":", ",", "|"))
-        names.update(dict.fromkeys(pattern_names(words, start, colon)))
+        names.update(dict.fromkeys(pattern_names(words, start, colon), True))
         if words[end] == "|":
             break
         start = end + 1
@@ -1610,18 +1671,20 @@ def closure_scope(words, pairs, i):
 
 
 def route_references(file, blocks):
-    """Yield resolved paths in source order, keeping local value shadows time-dependent."""
+    """Resolve paths in item scopes and apply local value shadows only to bare calls."""
     words, lines, pairs = file
     scope = blocks[-1]
+    values: ChainMap[str, bool] = ChainMap()
     stack = []
-    parameters, pending, closures = {}, {}, {}
-    variants = set()
+    fn_bodies, variants = set(), set()
+    block_values, pending = {}, {}
+    chain_starts, value_restores = {}, {}
     i = 0
     while i < len(words):
-        if i in closures:
-            scope = closures.pop(i)
+        if i in value_restores:
+            values = value_restores.pop(i)
         if i in pending:
-            scope.bindings.maps[0].update(pending.pop(i))
+            values.maps[0].update(pending.pop(i))
         public = words[i] == "pub"
         i = after_visibility(words, pairs, i)
         if i == len(words):
@@ -1635,8 +1698,9 @@ def route_references(file, blocks):
             continue
         if word == "fn" and (signature := function_signature(words, pairs, i)):
             args, body = signature
-            parameters[body] = {
-                name: None
+            fn_bodies.add(body)
+            block_values[body] = {
+                name: True
                 for start, colon, _ in parameter_ranges(words, pairs, args)
                 for name in pattern_names(words, start, colon)
             }
@@ -1644,33 +1708,46 @@ def route_references(file, blocks):
             body = item_boundary(words, pairs, i + 1)
             if body in pairs:
                 variants.update(start for start, _ in field_ranges(words, pairs, body))
-        elif word == "let" and words[i - 1] not in ("if", "while", "&"):
+        elif word == "for" or (word == "let" and i > 0 and words[i - 1] in ("if", "while", "&")):
+            if pattern := pattern_scope(words, pairs, i):
+                names, body, chain = pattern
+                block_values.setdefault(body, {}).update(names)
+                if chain is not None:
+                    chain_starts[chain] = names, body
+        elif word == "let":
             sep = type_boundary(words, pairs, i + 1, (":", "=", ";"))
             end = statement_end(words, pairs, sep)
-            pending[end] = dict.fromkeys(pattern_names(words, i + 1, sep))
-        elif word == "|":
-            closure = closure_scope(words, pairs, i)
-            if closure:
-                params, end = closure
-                closures.setdefault(end, scope)
-                scope = scope._replace(bindings=scope.bindings.new_child(params))
+            pending[end] = dict.fromkeys(pattern_names(words, i + 1, sep), True)
+        elif word == "|" or i in chain_starts:
+            temporary = chain_starts.pop(i) if i in chain_starts else closure_scope(words, pairs, i)
+            if temporary:
+                names, end = temporary
+                value_restores.setdefault(end, values)
+                values = values.new_child(names)
         elif word == "{":
-            stack.append(scope)
+            stack.append((scope, values))
             block = blocks[i]
-            if block.module != scope.module or i in parameters:
-                scope = block._replace(bindings=block.bindings.new_child(parameters.pop(i, {})))
+            bindings = block_values.pop(i, {})
+            if block.module != scope.module or i in fn_bodies:
+                values = ChainMap(bindings)
             else:
-                # Block items shadow outer locals, then lets shadow those items in order.
-                bindings = scope.bindings.new_child(block.bindings.maps[0]).new_child()
-                scope = block._replace(bindings=bindings)
+                # Block items take precedence over outer locals. Patterns and
+                # subsequent lets can in turn shadow these items.
+                local = dict.fromkeys(block.bindings.maps[0], False)
+                local.update(bindings)
+                values = values.new_child(local)
+            scope = block
         elif word == "}" and stack:
-            scope = stack.pop()
+            scope, values = stack.pop()
         elif word.isidentifier():
             full = rust_path(words, i)
             if len(full) > 1:
                 yield scope.resolve(full), lines[i], False
                 i += 2 * (len(full) - 1)
-            elif i not in variants and is_call(words, pairs, i) and scope.bindings.get(word):
+            elif (
+                i not in variants and is_call(words, pairs, i)
+                and not values.get(word) and scope.bindings.get(word)
+            ):
                 yield scope.resolve(full), lines[i], False
         i += 1
 

@@ -1,6 +1,7 @@
 use sqlx::{Postgres, Transaction};
 
 pub(crate) mod visibility;
+pub use pagination::{PagedResult, SortClause, SortDirection, SortKey, SortSpec};
 pub use visibility::VisibilityPolicy;
 pub(crate) use visibility::{
     normalize_policy_tags, policy_filter_sql, positional_policy_filter, push_normalized_tag_filter,
@@ -188,6 +189,7 @@ pub mod import_jobs;
 pub mod items;
 pub mod libraries;
 pub mod notifications;
+pub mod pagination;
 pub mod people;
 pub mod playback_reporting;
 pub mod playlists;
@@ -209,6 +211,14 @@ pub mod users;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pagination_sort_directions_match_database_order() {
+        let spec: items::SortSpec =
+            pagination::SortSpec::parse(Some("Name,DateCreated"), Some("Ascending,Descending"));
+        assert_eq!(spec.clauses[0].direction.sea_order(), sea_orm::Order::Asc);
+        assert_eq!(spec.clauses[1].direction.sea_order(), sea_orm::Order::Desc);
+    }
 
     #[test]
     fn bigram_index_requires_two_characters_in_every_search_branch() {

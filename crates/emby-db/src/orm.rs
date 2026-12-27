@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use emby_core::error::{AppError, AppResult};
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, DatabaseTransaction, DbErr, ExprTrait, RuntimeErr,
-    SqlxPostgresConnector, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr,
+    ExprTrait, RuntimeErr, SqlxPostgresConnector, Statement, TransactionTrait,
     sea_query::{Alias, Expr, extension::postgres::PgFunc},
 };
 use sqlx::PgPool;
@@ -28,7 +28,6 @@ where
 }
 
 /// Alias-qualified counterpart of [`col_eq_any`] for self-joined table aliases.
-#[allow(dead_code)]
 #[inline]
 pub(crate) fn alias_col_eq_any<C, V>(alias: Alias, col: C, values: V) -> Expr
 where
@@ -104,6 +103,20 @@ impl DbTransaction {
     #[inline]
     pub(crate) fn conn(&self) -> &DatabaseTransaction {
         &self.0
+    }
+
+    /// Identifies this transaction's PostgreSQL session for lock-barrier tests.
+    #[doc(hidden)]
+    pub async fn backend_pid(&self) -> AppResult<i32> {
+        // arch-guard: allow-raw-sql(PostgreSQL pg_backend_pid identifies the transaction's own backend)
+        let stmt = Statement::from_string(DbBackend::Postgres, "SELECT pg_backend_pid() AS pid");
+        self.conn()
+            .query_one_raw(stmt)
+            .await
+            .map_err(orm_err)?
+            .ok_or_else(|| orm_err(DbErr::RecordNotFound("missing backend PID".into())))?
+            .try_get("", "pid")
+            .map_err(orm_err)
     }
 
     /// Commits the transaction.

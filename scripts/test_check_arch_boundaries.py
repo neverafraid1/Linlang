@@ -512,6 +512,21 @@ const EXAMPLE: &str = r#"#[allow(clippy::cognitive_complexity)]"#;
         self.assert_clean()
         (self.root / repo_file).unlink()
 
+    def test_emby_db_projections_must_stay_internal(self) -> None:
+        db_lib = "crates/emby-db/src/lib.rs"
+        self.write(db_lib, "pub mod projections;")
+        self.assert_violation(db_lib, 1, "emby-db-no-public-sea-orm")
+
+        self.write(db_lib, "pub(crate) mod projections;")
+        self.write(
+            "crates/emby-db/src/projections/media_item.rs",
+            "pub fn build() -> sea_orm::sea_query::SelectStatement { todo!() }",
+        )
+        self.assert_clean()
+
+        self.write(db_lib, "pub(crate) mod projections;\npub use projections::media_item::build;")
+        self.assert_violation(db_lib, 2, "emby-db-no-public-sea-orm")
+
     def test_catches_raw_pool_begin_aliases_public_reexports_and_shared_raw_sql_guards(self) -> None:
         # 1. Historical baseline `state.db.begin().await?` in emby-api and `pool.begin().await?` in emby-app
         api_route = f"{ROUTES}/enhancements.rs"

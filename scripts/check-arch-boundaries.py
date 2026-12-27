@@ -66,7 +66,7 @@ SEAORM_RAW_SQL_CALLS = frozenset({
     "execute_unprepared",
 })
 RAW_SQL_GUARD_RE = re.compile(r"//\s*arch-guard:\s*allow-raw-sql\(\s*[^)\s][^)]*\)")
-INTERNAL_EMBY_DB_MODULES = frozenset({"entities", "entities_ext", "orm"})
+INTERNAL_EMBY_DB_MODULES = frozenset({"entities", "entities_ext", "orm", "projections"})
 ALLOWED_EMBY_DB_INTERNAL_REEXPORTS = frozenset({
     ("entities_ext", "covered_seaorm_table_names"),
     ("orm", "DbTransaction"),
@@ -620,12 +620,13 @@ def emby_db_public_surface_violations(root: Path):
     if not src.is_dir():
         return
     private_roots = {
+        src / "entities",
         src / "entities_ext.rs",
         src / "orm.rs",
+        src / "projections",
     }
-    entities_dir = src / "entities"
     for path in sorted(src.rglob("*.rs")):
-        if path in private_roots or entities_dir in path.parents:
+        if path in private_roots or private_roots.intersection(path.parents):
             continue
         words, lines = lex(path.read_text(encoding="utf-8"))
         pairs = delimiter_pairs(words)

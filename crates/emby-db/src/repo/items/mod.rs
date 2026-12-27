@@ -18,6 +18,9 @@ mod write;
 #[cfg(test)]
 mod tests;
 
+pub use crate::repo::pagination::{
+    PagedResult, SortClause, SortDirection, SortKey, SortSpec, derived_total_from_page,
+};
 pub use counts::{count_by_type_for_user_in_libraries, refresh_library_item_counts};
 pub use episodes::{can_use_episode_browse_fast_path, query_episodes_lite};
 pub use hierarchy::{
@@ -48,14 +51,13 @@ pub use lookup::{
     version_candidates_by_emby_import, version_candidates_by_paths,
 };
 pub use query::{
-    ItemQuery, PagedResult, VirtualLibraryQuery, canonical_item_type, query_items,
-    query_matching_targets, query_ordered_version_ids,
+    ItemQuery, VirtualLibraryQuery, canonical_item_type, query_items, query_matching_targets,
+    query_ordered_version_ids,
 };
 pub use series_metadata::{
     SeriesHierarchy, propagate_season_name, propagate_series_name, series_hierarchy,
 };
 pub type VirtualRuleQuery = VirtualLibraryQuery;
-pub use sort::{SortClause, SortDirection, SortKey, SortSpec};
 pub use taste::{UserTasteProfile, load_user_taste_profile};
 pub use versions::{
     AttachCanonicalOutcome, MergeVersionsResult, attach_version_to_existing_entity,
@@ -163,31 +165,6 @@ pub fn media_item_select_cols() -> &'static str {
 /// Selects [`SELECT_COLS_LITE`] when `lite` is true, or full [`SELECT_COLS`].
 pub fn select_cols_for(lite: bool) -> &'static str {
     if lite { SELECT_COLS_LITE } else { SELECT_COLS }
-}
-
-/// Returns the exact total record count directly from the fetched page whenever
-/// no additional rows can exist beyond what was already returned (unpaged
-/// queries starting at 0, or partial pages strictly smaller than `LIMIT`).
-pub fn derived_total_from_page(
-    start_index: i64,
-    effective_limit: Option<i64>,
-    row_count: usize,
-) -> Option<i64> {
-    let count = i64::try_from(row_count).ok()?;
-    if start_index == 0 {
-        match effective_limit {
-            None => Some(count),
-            Some(limit) if count < limit => Some(count),
-            Some(_) => None,
-        }
-    } else if count > 0
-        && let Some(limit) = effective_limit
-        && count < limit
-    {
-        start_index.checked_add(count)
-    } else {
-        None
-    }
 }
 
 pub(super) use crate::repo::visibility::inherited_official_rating_sql;

@@ -7,8 +7,9 @@ use sqlx::{PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use super::{
-    MEDIA_ITEM_FROM, entity_search_text_sql, inherited_official_rating_sql, select_cols_for,
-    sort::{SortDirection, SortKey, SortSpec, SqlSortTerm, projected_sort_order_parts},
+    MEDIA_ITEM_FROM, PagedResult, SortDirection, SortKey, SortSpec, derived_total_from_page,
+    entity_search_text_sql, inherited_official_rating_sql, select_cols_for,
+    sort::{SqlSortTerm, projected_sort_order_parts},
 };
 use crate::models::MediaItemRow;
 use crate::repo::{
@@ -921,13 +922,6 @@ pub struct ItemQuery {
     /// Dynamic virtual smart library rule filters, pinning, deterministic
     /// random pool sampling, and per-user taste ranking.
     pub virtual_rule: Option<VirtualLibraryQuery>,
-}
-
-/// Result of a paginated query.
-#[derive(Debug)]
-pub struct PagedResult<T> {
-    pub items: Vec<T>,
-    pub total_count: i64,
 }
 
 /// Canonicalize an Emby item type name case-insensitively so SQL literal
@@ -2278,8 +2272,6 @@ async fn execute_item_query(
         total_count,
     }))
 }
-
-use super::derived_total_from_page;
 
 pub(super) fn item_query_can_include_series(query: &ItemQuery) -> bool {
     if let Some(item_types) = query.item_types.as_deref() {

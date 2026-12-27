@@ -5,6 +5,7 @@ pub(crate) mod entities_ext;
 pub mod models;
 pub(crate) mod orm;
 pub mod pool;
+pub(crate) mod projections;
 pub mod repo;
 
 #[doc(hidden)]

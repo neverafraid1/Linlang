@@ -4,12 +4,13 @@ use chrono::{DateTime, Utc};
 use emby_core::error::AppResult;
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, DbBackend, DerivePartialModel, EntityTrait, FromQueryResult,
-    Order, QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
     prelude::DateTimeWithTimeZone, sea_query::NullOrdering,
 };
 use sqlx::PgPool;
 
-use super::{VisibilityPolicy, items::PagedResult, positional_policy_filter};
+use super::{VisibilityPolicy, positional_policy_filter};
+use crate::repo::pagination::{PagedResult, SortDirection};
 use crate::{
     entities::{
         media_versions,
@@ -164,7 +165,11 @@ pub async fn get_for_series_ids(
     }
     let rows = RemoteEpisodeCatalog::find()
         .filter(col_eq_any(Column::SeriesId, series_ids.to_vec()))
-        .order_by_with_nulls(Column::PremiereDate, Order::Asc, NullOrdering::Last)
+        .order_by_with_nulls(
+            Column::PremiereDate,
+            SortDirection::Ascending.sea_order(),
+            NullOrdering::Last,
+        )
         .order_by_asc(Column::SeasonNumber)
         .order_by_asc(Column::EpisodeNumber)
         .into_partial_model::<RemoteEpisodeCatalogPartial>()

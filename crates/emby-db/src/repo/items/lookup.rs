@@ -6,7 +6,12 @@ use sqlx::PgPool;
 use std::collections::HashMap;
 
 use super::{MEDIA_ITEM_FROM, SELECT_COLS, select_cols_for};
-use crate::models::MediaItemRow;
+use crate::{
+    entities::{media_entities, media_versions},
+    models::MediaItemRow,
+    orm::{alias_col_eq_any, orm_db},
+    projections::media_item::{apply_media_item_projection, fetch_media_items_from_select},
+};
 
 pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<MediaItemRow>> {
     get_by_id_projected(pool, id, false).await
@@ -63,16 +68,33 @@ pub async fn get_by_ids_projected(
     ids: &[i64],
     lite: bool,
 ) -> AppResult<Vec<MediaItemRow>> {
+    use sea_orm::{
+        ExprTrait, JoinType,
+        sea_query::{Alias, Expr, Query},
+    };
+
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let cols = select_cols_for(lite);
-    let sql = format!("SELECT {cols} FROM {MEDIA_ITEM_FROM} WHERE version.id = ANY($1)");
-    let rows = sqlx::query_as::<_, MediaItemRow>(sqlx::AssertSqlSafe(sql))
-        .bind(ids)
-        .fetch_all(pool)
-        .await?;
-    Ok(rows)
+    let entity = Alias::new("e");
+    let version = Alias::new("v");
+    let mut select = Query::select();
+    select
+        .from_as(media_versions::Entity, version.clone())
+        .join_as(
+            JoinType::InnerJoin,
+            media_entities::Entity,
+            entity.clone(),
+            Expr::col((entity.clone(), media_entities::Column::Id))
+                .equals((version.clone(), media_versions::Column::EntityId)),
+        )
+        .and_where(alias_col_eq_any(
+            version.clone(),
+            media_versions::Column::Id,
+            ids.to_vec(),
+        ));
+    apply_media_item_projection(&mut select, entity, version, lite);
+    fetch_media_items_from_select(&orm_db(pool), &select, lite).await
 }
 
 /// Returns an item's parent chain from its immediate parent towards the root.

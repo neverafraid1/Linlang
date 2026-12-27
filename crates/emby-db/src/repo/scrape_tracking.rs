@@ -1,6 +1,6 @@
 //! Scrape history belongs to the canonical entity. Pending work belongs to a version.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 use emby_core::error::{AppError, AppResult};
@@ -9,22 +9,25 @@ use sea_orm::{
     FromQueryResult, JoinType, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait,
     Statement, TransactionTrait,
     prelude::DateTimeWithTimeZone,
-    sea_query::{Expr, LockType},
+    sea_query::{Expr, LockType, Query, QueryStatementBuilder},
 };
 use sqlx::PgPool;
 
 use crate::{
     entities::{
-        libraries::{Column as LibCol, Entity as Libraries},
         media_entities::{Column as EntCol, Entity as MediaEntities},
-        media_versions,
+        media_versions::{self, Column as VerCol, Entity as MediaVersions},
         metadata_scrape_queue::{
             Column as QueueCol, Entity as MetadataScrapeQueue, Model as QueueModel,
             Relation as QueueRel,
         },
     },
     models::{EntityScrapeState, ScrapeQueueItem},
-    orm::{col_eq_any, col_ne_all, orm_db, orm_err},
+    orm::{
+        col_eq_any, col_in_scope, col_ne_all, fetch_optional, fetch_optional_value, fetch_values,
+        orm_db, orm_err,
+    },
+    repo::locks::pin_libraries_ordered,
 };
 
 pub fn sanitize_scrape_error(error: &str) -> String {
@@ -120,8 +123,8 @@ struct EntityScrapePartial {
     id: i64,
     scrape_status: Option<String>,
     scrape_error: Option<String>,
-    scrape_attempted_at: Option<DateTimeWithTimeZone>,
-    scrape_next_retry_at: Option<DateTimeWithTimeZone>,
+    scrape_attempted_at: Option<DateTime<Utc>>,
+    scrape_next_retry_at: Option<DateTime<Utc>>,
 }
 
 pub async fn get_entity_scrape_states(
@@ -145,8 +148,8 @@ pub async fn get_entity_scrape_states(
             EntityScrapeState {
                 status: row.scrape_status,
                 error: row.scrape_error,
-                attempted_at: row.scrape_attempted_at.map(|dt| dt.with_timezone(&Utc)),
-                next_retry_at: row.scrape_next_retry_at.map(|dt| dt.with_timezone(&Utc)),
+                attempted_at: row.scrape_attempted_at,
+                next_retry_at: row.scrape_next_retry_at,
             },
         );
     }
@@ -162,7 +165,6 @@ pub async fn enqueue_scrape_queue_items(
     if items.is_empty() {
         return Ok(0);
     }
-    use media_versions::{Column as VerCol, Entity as MediaVersions};
 
     let mut candidates = BTreeMap::new();
     for item in items {
@@ -172,17 +174,8 @@ pub async fn enqueue_scrape_queue_items(
     let tx = db.begin().await.map_err(orm_err)?;
     // Follow library cascades and version deletion in the same order. SHARE
     // also waits for a rename's NO KEY UPDATE before reading its final path.
-    let libraries: BTreeSet<_> = candidates.values().map(|item| item.library_id).collect();
-    let pinned = Libraries::find()
-        .select_only()
-        .column(LibCol::Id)
-        .filter(col_eq_any(LibCol::Id, Vec::from_iter(libraries)))
-        .order_by_asc(LibCol::Id)
-        .lock(LockType::KeyShare)
-        .into_tuple::<i64>()
-        .all(&tx)
-        .await
-        .map_err(orm_err)?;
+    let libraries: Vec<_> = candidates.values().map(|item| item.library_id).collect();
+    let pinned = pin_libraries_ordered(&tx, &libraries).await?;
     let versions = MediaVersions::find()
         .select_only()
         .columns([
@@ -190,23 +183,20 @@ pub async fn enqueue_scrape_queue_items(
             VerCol::LibraryId,
             VerCol::EntityId,
             VerCol::Path,
+            VerCol::IsSynthetic,
         ])
-        .filter(col_eq_any(
-            VerCol::Id,
-            candidates.keys().copied().collect::<Vec<_>>(),
-        ))
-        .filter(col_eq_any(VerCol::LibraryId, pinned))
+        .filter(col_in_scope(VerCol::Id, candidates.keys().copied()))
+        .filter(col_in_scope(VerCol::LibraryId, pinned))
         .order_by_asc(VerCol::Id)
         .lock_shared()
-        .into_tuple::<(i64, i64, i64, Option<String>)>()
+        .into_tuple::<(i64, i64, i64, Option<String>, bool)>()
         .all(&tx)
         .await
         .map_err(orm_err)?;
-    let entities: Vec<_> = versions.iter().map(|v| v.2).collect();
     let eligible: HashSet<_> = MediaEntities::find()
         .select_only()
         .column(EntCol::Id)
-        .filter(col_eq_any(EntCol::Id, entities))
+        .filter(col_in_scope(EntCol::Id, versions.iter().map(|v| v.2)))
         .filter(EntCol::IsLocked.eq(false))
         .filter(entity_not_in_backoff_condition())
         .into_tuple::<i64>()
@@ -218,20 +208,26 @@ pub async fn enqueue_scrape_queue_items(
 
     let mut batch = Vec::with_capacity(versions.len());
     let mut stale = Vec::new();
-    for (id, library, entity, path) in versions {
+    for (id, library, entity, path, is_synthetic) in versions {
         let item = candidates[&id];
         if library != item.library_id || !eligible.contains(&entity) {
             continue;
         }
         let mut item = item.clone();
-        if item.media_path.is_some() && item.media_path != path {
+        if !is_synthetic && item.media_path.is_some() && item.media_path != path {
             // The scanner captured pre-rename companions. Drop them for new
             // rows and retain the queue's already rewritten paths on conflict.
             stale.push(id);
             item.nfo_path = None;
             item.image_paths.clear();
         }
-        item.media_path = path;
+        // Synthetic TV containers keep their primary folder on the version,
+        // but the scanner may have found local assets in a secondary folder.
+        item.media_path = if is_synthetic {
+            item.media_path.or(path)
+        } else {
+            path
+        };
         batch.push(item);
     }
     if batch.is_empty() {
@@ -373,32 +369,28 @@ pub(crate) async fn defer_scrape_queue_item_on<C: ConnectionTrait>(
     next_retry_at: DateTime<Utc>,
     error: &str,
 ) -> AppResult<()> {
-    let next_attempts = Expr::col((QueueCol::Attempts.entity_name(), QueueCol::Attempts)).add(1);
-    let deleted = MetadataScrapeQueue::delete_many()
-        .filter(QueueCol::ItemId.eq(item_id))
-        .filter(next_attempts.clone().gte(max_attempts))
-        .exec(conn)
-        .await
-        .map_err(orm_err)?
-        .rows_affected;
-    if deleted == 0 {
-        MetadataScrapeQueue::update_many()
-            .col_expr(QueueCol::Attempts, next_attempts.clone())
-            .col_expr(
-                QueueCol::NextRetryAt,
-                Expr::val(DateTimeWithTimeZone::from(next_retry_at)),
-            )
-            .col_expr(
-                QueueCol::LastError,
-                Expr::val(Some(sanitize_scrape_error(error))),
-            )
-            .col_expr(QueueCol::UpdatedAt, Expr::current_timestamp())
-            .filter(QueueCol::ItemId.eq(item_id))
-            .filter(next_attempts.lt(max_attempts))
-            .exec(conn)
-            .await
-            .map_err(orm_err)?;
-    }
+    // Decide from the locked attempt count, even after a concurrent defer.
+    // arch-guard: allow-raw-sql(PostgreSQL writable CTE routes the locked queue row to either DELETE or UPDATE)
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r#"WITH target AS (
+               SELECT item_id, attempts + 1 AS attempt
+               FROM metadata_scrape_queue WHERE item_id = $1 FOR UPDATE
+           ), exhausted AS (
+               DELETE FROM metadata_scrape_queue q USING target t
+               WHERE q.item_id = t.item_id AND t.attempt >= $2
+           )
+           UPDATE metadata_scrape_queue q
+           SET attempts = t.attempt, next_retry_at = $3, last_error = $4, updated_at = NOW()
+           FROM target t WHERE q.item_id = t.item_id AND t.attempt < $2"#,
+        [
+            item_id.into(),
+            max_attempts.into(),
+            next_retry_at.into(),
+            sanitize_scrape_error(error).into(),
+        ],
+    );
+    conn.execute_raw(stmt).await.map_err(orm_err)?;
     Ok(())
 }
 
@@ -409,11 +401,7 @@ pub async fn defer_scrape_queue_item(
     next_retry_at: DateTime<Utc>,
     error: &str,
 ) -> AppResult<()> {
-    let db = orm_db(pool);
-    let tx = db.begin().await.map_err(orm_err)?;
-    defer_scrape_queue_item_on(&tx, item_id, max_attempts, next_retry_at, error).await?;
-    tx.commit().await.map_err(orm_err)?;
-    Ok(())
+    defer_scrape_queue_item_on(&orm_db(pool), item_id, max_attempts, next_retry_at, error).await
 }
 
 pub async fn count_pending_scrape_queue(pool: &PgPool) -> AppResult<i64> {
@@ -425,30 +413,28 @@ pub async fn count_pending_scrape_queue(pool: &PgPool) -> AppResult<i64> {
     Ok(i64::try_from(count).unwrap_or(i64::MAX))
 }
 
-#[derive(Debug, FromQueryResult)]
-struct DelayRow {
-    delay_secs: Option<f64>,
-}
-
 /// Returns seconds until the earliest queued scrape item becomes due according
 /// to PostgreSQL's own clock, or `None` when the queue is empty.
 pub async fn next_due_delay_secs(pool: &PgPool) -> AppResult<Option<f64>> {
-    let db = orm_db(pool);
-    // arch-guard: allow-raw-sql(PostgreSQL EXTRACT EPOCH MIN GREATEST aggregate across joined retry timestamps)
-    let row = DelayRow::find_by_statement(Statement::from_string(
-        DbBackend::Postgres,
-        r#"SELECT EXTRACT(EPOCH FROM (
-               MIN(GREATEST(q.next_retry_at, COALESCE(e.scrape_next_retry_at, q.next_retry_at)))
-               - NOW()
-           ))::double precision AS delay_secs
-           FROM metadata_scrape_queue q
-           JOIN media_versions v ON v.id = q.item_id
-           JOIN media_entities e ON e.id = v.entity_id"#,
-    ))
-    .one(&db)
-    .await
-    .map_err(orm_err)?;
-    Ok(row.and_then(|r| r.delay_secs))
+    // PostgreSQL GREATEST ignores a NULL entity deadline.
+    let select = Query::select()
+        .expr(Expr::cust(
+            "EXTRACT(EPOCH FROM (MIN(GREATEST(metadata_scrape_queue.next_retry_at, \
+             media_entities.scrape_next_retry_at)) - NOW()))::double precision",
+        ))
+        .from(MetadataScrapeQueue)
+        .inner_join(
+            MediaVersions,
+            Expr::col((MediaVersions, VerCol::Id)).equals((MetadataScrapeQueue, QueueCol::ItemId)),
+        )
+        .inner_join(
+            MediaEntities,
+            Expr::col((MediaEntities, EntCol::Id)).equals((MediaVersions, VerCol::EntityId)),
+        )
+        .take();
+    Ok(fetch_optional_value::<Option<f64>>(&orm_db(pool), &select)
+        .await?
+        .flatten())
 }
 
 pub enum ScrapeResult<'a> {
@@ -475,7 +461,7 @@ fn retry_delay(attempts: Option<i32>, previous_minutes: Option<i64>) -> Duration
 #[derive(Debug, FromQueryResult)]
 struct ScrapeTargetLock {
     entity_id: i64,
-    now: DateTimeWithTimeZone,
+    now: DateTime<Utc>,
     previous_minutes: Option<i64>,
 }
 
@@ -492,7 +478,7 @@ pub async fn finish_scrape_attempt(
     let db = orm_db(pool);
     let tx = db.begin().await.map_err(orm_err)?;
     // arch-guard: allow-raw-sql(PostgreSQL FOR UPDATE OF e table-specific row lock across version-to-entity join)
-    let target = ScrapeTargetLock::find_by_statement(Statement::from_sql_and_values(
+    let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
         "SELECT e.id AS entity_id, NOW() AS now,
                 CASE WHEN e.scrape_status = 'failed' THEN
@@ -501,15 +487,11 @@ pub async fn finish_scrape_attempt(
            FROM media_versions v JOIN media_entities e ON e.id = v.entity_id
           WHERE v.id = $1 FOR UPDATE OF e",
         [item_id.into()],
-    ))
-    .one(&tx)
-    .await
-    .map_err(orm_err)?;
-
-    let Some(target) = target else {
+    );
+    let Some(target) = fetch_optional::<ScrapeTargetLock>(&tx, stmt).await? else {
         return Ok(());
     };
-    let now = target.now.with_timezone(&Utc);
+    let now = target.now;
     if let ScrapeResult::Failed(error) = result {
         let attempts = MetadataScrapeQueue::find_by_id(item_id)
             .lock_exclusive()
@@ -564,18 +546,19 @@ impl MetadataIssue {
     }
 }
 
-#[derive(Debug, FromQueryResult)]
-struct ScrapeCountsRow {
-    queue_count: i64,
-    failed_count: i64,
-    no_match_count: i64,
+fn retry_eligible(status: Option<&str>) -> Condition {
+    Condition::all()
+        .add(Expr::cust(
+            "scrape_status IN ('failed', 'no_match') AND NOT is_locked \
+             AND primary_version_id IS NOT NULL \
+             AND type IN ('Movie', 'Series', 'Season', 'Episode')",
+        ))
+        .add_option(status.map(|status| EntCol::ScrapeStatus.eq(status)))
 }
 
 /// Counts use the same library scope as RetryFailed, independent of the page.
 /// Evaluated in a single PostgreSQL SELECT so queue, failed, and no_match share one MVCC snapshot.
 pub async fn scrape_counts(pool: &PgPool, library_id: Option<i64>) -> AppResult<(i64, i64, i64)> {
-    use sea_orm::sea_query::{Query, QueryStatementBuilder};
-
     let mut queue_subquery = Query::select();
     queue_subquery
         .expr(Expr::cust("COUNT(*)"))
@@ -586,41 +569,25 @@ pub async fn scrape_counts(pool: &PgPool, library_id: Option<i64>) -> AppResult<
 
     let mut select = Query::select();
     select
-        .expr_as(
-            Expr::SubQuery(None, Box::new(queue_subquery.into_sub_query_statement())),
-            "queue_count",
-        )
-        .expr_as(
-            Expr::cust("COUNT(*) FILTER (WHERE scrape_status = 'failed')"),
-            "failed_count",
-        )
-        .expr_as(
-            Expr::cust("COUNT(*) FILTER (WHERE scrape_status = 'no_match')"),
-            "no_match_count",
-        )
+        .expr(Expr::SubQuery(
+            None,
+            Box::new(queue_subquery.into_sub_query_statement()),
+        ))
+        .expr(Expr::cust(
+            "COUNT(*) FILTER (WHERE scrape_status = 'failed')",
+        ))
+        .expr(Expr::cust(
+            "COUNT(*) FILTER (WHERE scrape_status = 'no_match')",
+        ))
         .from(MediaEntities)
-        .and_where(Expr::cust(
-            "scrape_status IN ('failed', 'no_match') \
-             AND NOT is_locked \
-             AND primary_version_id IS NOT NULL \
-             AND type IN ('Movie', 'Series', 'Season', 'Episode')",
-        ));
+        .cond_where(retry_eligible(None));
     if let Some(lid) = library_id {
         select.and_where(EntCol::LibraryId.eq(lid));
     }
 
-    let db = orm_db(pool);
-    let stmt = db.get_database_backend().build(&select);
-    let row = ScrapeCountsRow::find_by_statement(stmt)
-        .one(&db)
-        .await
-        .map_err(orm_err)?
-        .unwrap_or(ScrapeCountsRow {
-            queue_count: 0,
-            failed_count: 0,
-            no_match_count: 0,
-        });
-    Ok((row.queue_count, row.failed_count, row.no_match_count))
+    Ok(fetch_optional_value(&orm_db(pool), &select)
+        .await?
+        .unwrap_or_default())
 }
 
 /// Explicit admin retries bypass backoff and start a fresh retry budget.
@@ -631,34 +598,75 @@ pub async fn retry_failed_scrapes(
     status: Option<&str>,
 ) -> AppResult<u64> {
     let db = orm_db(pool);
-    // arch-guard: allow-raw-sql(PostgreSQL data-modifying UPDATE RETURNING CTE piped into INSERT ON CONFLICT)
-    let result = db
-        .execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            r#"WITH candidates AS (
-                   UPDATE media_entities SET scrape_next_retry_at = NULL
-                   WHERE scrape_status IN ('failed', 'no_match') AND NOT is_locked
-                     AND primary_version_id IS NOT NULL AND type IN ('Movie','Series','Season','Episode')
-                     AND ($1::bigint IS NULL OR library_id = $1)
-                     AND ($2::text IS NULL OR scrape_status = $2)
-                   RETURNING primary_version_id, library_id, type, name, production_year
-               )
-               INSERT INTO metadata_scrape_queue
-                   (item_id, library_id, item_type, name, production_year, media_path)
-               SELECT v.id, e.library_id, e.type, e.name, e.production_year, v.path
-               FROM candidates e JOIN media_versions v ON v.id = e.primary_version_id
-               ORDER BY v.id
-               ON CONFLICT (item_id) DO UPDATE SET
-                   attempts = 0, next_retry_at = NOW(), last_error = NULL,
-                   name = EXCLUDED.name, production_year = EXCLUDED.production_year,
-                   media_path = EXCLUDED.media_path, updated_at = NOW()"#,
-            [
-                library_id.into(),
-                status.map(str::to_owned).into(),
-            ],
-        ))
-        .await
-        .map_err(orm_err)?;
+    let tx = db.begin().await.map_err(orm_err)?;
+    let libraries = if let Some(id) = library_id {
+        vec![id]
+    } else {
+        let scope = Query::select()
+            .distinct()
+            .column(EntCol::LibraryId)
+            .from(MediaEntities)
+            .cond_where(retry_eligible(status))
+            .take();
+        fetch_values(&tx, &scope).await?
+    };
+    let pinned = pin_libraries_ordered(&tx, &libraries).await?;
+    if pinned.is_empty() {
+        tx.commit().await.map_err(orm_err)?;
+        return Ok(0);
+    }
+
+    // Finish taking version locks before touching any entity. A rename can
+    // commit while we wait, so read the paths in the next statement's snapshot.
+    let primary = Query::select()
+        .column(EntCol::PrimaryVersionId)
+        .from(MediaEntities)
+        .and_where(col_in_scope(EntCol::LibraryId, pinned.iter().copied()))
+        .cond_where(retry_eligible(status))
+        .take();
+    let versions = Query::select()
+        .column(VerCol::Id)
+        .from(MediaVersions)
+        .and_where(col_in_scope(VerCol::LibraryId, pinned))
+        .and_where(VerCol::Id.in_subquery(primary))
+        .order_by(VerCol::Id, sea_orm::Order::Asc)
+        .lock(LockType::Share)
+        .take();
+    let ids: Vec<i64> = fetch_values(&tx, &versions).await?;
+    if ids.is_empty() {
+        tx.commit().await.map_err(orm_err)?;
+        return Ok(0);
+    }
+
+    // Recheck eligibility and the primary pointer under the entity lock.
+    // arch-guard: allow-raw-sql(PostgreSQL ordered entity locks and writable CTE feeding an ordered queue upsert)
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r#"WITH locked AS (
+               SELECT id FROM media_entities
+               WHERE primary_version_id = ANY($1::bigint[])
+                 AND scrape_status IN ('failed', 'no_match') AND NOT is_locked
+                 AND type IN ('Movie','Series','Season','Episode')
+                 AND ($2::text IS NULL OR scrape_status = $2)
+               ORDER BY id FOR NO KEY UPDATE
+           ), candidates AS (
+               UPDATE media_entities e SET scrape_next_retry_at = NULL
+               FROM locked l WHERE e.id = l.id
+               RETURNING e.primary_version_id, e.library_id, e.type, e.name, e.production_year
+           )
+           INSERT INTO metadata_scrape_queue
+               (item_id, library_id, item_type, name, production_year, media_path)
+           SELECT v.id, e.library_id, e.type, e.name, e.production_year, v.path
+           FROM candidates e JOIN media_versions v ON v.id = e.primary_version_id
+           ORDER BY v.id
+           ON CONFLICT (item_id) DO UPDATE SET
+               attempts = 0, next_retry_at = NOW(), last_error = NULL,
+               name = EXCLUDED.name, production_year = EXCLUDED.production_year,
+               media_path = EXCLUDED.media_path, updated_at = NOW()"#,
+        [ids.into(), status.map(str::to_owned).into()],
+    );
+    let result = tx.execute_raw(stmt).await.map_err(orm_err)?;
+    tx.commit().await.map_err(orm_err)?;
     Ok(result.rows_affected())
 }
 

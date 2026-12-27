@@ -7,10 +7,10 @@ pub(super) use metadata::MetadataTargets;
 use chrono::Utc;
 use emby_core::error::AppResult;
 use sea_orm::{
-    ActiveValue::{NotSet, Set},
-    ColumnTrait, Condition, ConnectionTrait, EntityTrait, JoinType, QueryFilter, QueryOrder,
-    QuerySelect, RelationTrait, TransactionTrait,
-    sea_query::Expr,
+    ActiveValue::Set,
+    ColumnTrait, ConnectionTrait, EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect,
+    RelationTrait, TransactionTrait,
+    sea_query::{Expr, LockType},
 };
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
@@ -18,12 +18,13 @@ use sqlx::PgPool;
 use crate::{
     DbTransaction,
     entities::{
-        collections, images,
+        collections,
         libraries::{ActiveModel, Column, Entity as Libraries, Model, Relation},
         media_entities, media_versions,
     },
     models::LibraryRow,
-    orm::{col_eq_any, orm_db, orm_err},
+    orm::{orm_db, orm_err},
+    repo::{images, locks::lock_id_exists},
 };
 
 pub const SYSTEM_BOXSETS_OPTION_KEY: &str = "LinlangSystemBoxsets";
@@ -82,7 +83,7 @@ pub async fn list_ids_and_types(pool: &PgPool) -> AppResult<Vec<(i64, bool)>> {
         .column_as(
             Expr::cust(
                 "LOWER(type) = 'boxsets' \
-                 AND COALESCE((options->>'LinlangSystemBoxsets')::boolean, FALSE) = TRUE \
+                 AND (options->'LinlangSystemBoxsets' = 'true'::jsonb) IS TRUE \
                  AND paths = '[]'::jsonb",
             ),
             "is_system_boxsets",
@@ -145,13 +146,11 @@ pub async fn ensure_system_boxsets_library(pool: &PgPool) -> AppResult<(Option<L
     }
 
     let model = ActiveModel {
-        id: NotSet,
         name: Set("合集".to_owned()),
         r#type: Set("boxsets".to_owned()),
         paths: Set(serde_json::json!([])),
         options: Set(serde_json::json!({ SYSTEM_BOXSETS_OPTION_KEY: true })),
-        created_at: NotSet,
-        last_scan_at: NotSet,
+        ..Default::default()
     };
     let created = Libraries::insert(model)
         .exec_with_returning(&tx)
@@ -177,13 +176,11 @@ pub async fn insert(
     options: &JsonValue,
 ) -> AppResult<i64> {
     let model = ActiveModel {
-        id: NotSet,
         name: Set(name.to_owned()),
         r#type: Set(library_type.to_owned()),
         paths: Set(paths.clone()),
         options: Set(options.clone()),
-        created_at: NotSet,
-        last_scan_at: NotSet,
+        ..Default::default()
     };
     let res = Libraries::insert(model)
         .exec(&orm_db(pool))
@@ -335,14 +332,7 @@ pub async fn touch_scan(pool: &PgPool, id: i64) -> AppResult<()> {
 /// Atomically delete a library together with its polymorphic `images` rows.
 pub async fn delete(pool: &PgPool, id: i64) -> AppResult<Vec<String>> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    Libraries::find_by_id(id)
-        .select_only()
-        .column(Column::Id)
-        .lock_exclusive()
-        .into_tuple::<i64>()
-        .one(&tx)
-        .await
-        .map_err(orm_err)?;
+    lock_id_exists(&tx, Libraries, Column::Id, id, LockType::Update).await?;
 
     let entity_ids = media_entities::Entity::find()
         .select_only()
@@ -362,27 +352,8 @@ pub async fn delete(pool: &PgPool, id: i64) -> AppResult<Vec<String>> {
         .await
         .map_err(orm_err)?;
 
-    let lib_images_cond = Condition::all()
-        .add(images::Column::OwnerType.eq("Library"))
-        .add(images::Column::OwnerId.eq(id));
-    let images_cond = if entity_ids.is_empty() {
-        lib_images_cond
-    } else {
-        Condition::any().add(lib_images_cond).add(
-            Condition::all()
-                .add(images::Column::OwnerType.eq("Entity"))
-                .add(col_eq_any(images::Column::OwnerId, entity_ids)),
-        )
-    };
-
-    let removed_images = images::Entity::delete_many()
-        .filter(images_cond)
-        .exec_with_returning(&tx)
-        .await
-        .map_err(orm_err)?
-        .into_iter()
-        .map(|m| m.path)
-        .collect();
+    let mut removed_images = images::delete_owner_image_paths_on(&tx, "Library", &[id]).await?;
+    removed_images.extend(images::delete_entity_image_paths_on(&tx, &entity_ids).await?);
 
     tx.commit().await.map_err(orm_err)?;
     Ok(removed_images)

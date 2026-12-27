@@ -595,6 +595,164 @@ async fn db_transaction_rolls_back_settings_and_tasks_when_library_patch_fails()
 }
 
 #[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn system_boxsets_requires_a_json_boolean() -> anyhow::Result<()> {
+    use emby_db::repo::libraries;
+
+    // These boxsets must not affect other tests' lazy system library creation.
+    let (pool, admin, database) = create_isolated_test_pool("boxsets").await;
+    let mut expected = Vec::new();
+    for (name, options, system) in [
+        ("boolean", json!({"LinlangSystemBoxsets": true}), true),
+        ("string", json!({"LinlangSystemBoxsets": "true"}), false),
+        ("number", json!({"LinlangSystemBoxsets": 1}), false),
+        (
+            "malformed",
+            json!({"LinlangSystemBoxsets": "invalid"}),
+            false,
+        ),
+        ("missing", json!({}), false),
+    ] {
+        let id = libraries::insert(&pool, name, "boxsets", &json!([]), &options).await?;
+        expected.push((id, system));
+    }
+    let actual = libraries::list_ids_and_types(&pool).await;
+    drop_isolated_test_pool(pool, admin, &database).await;
+    let actual = actual?;
+    for entry in expected {
+        assert!(actual.contains(&entry), "missing {entry:?} in {actual:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn synthetic_series_preserves_secondary_folder_scrape_assets() -> anyhow::Result<()> {
+    use crate::common::{empty_media_insert, insert_test_library, test_pool};
+    use emby_db::models::ScrapeQueueItem;
+    use emby_db::repo::{items, libraries, scrape_tracking};
+
+    let pool = test_pool().await;
+    let name = format!("Secondary TV {}", Uuid::new_v4());
+    let library_id = insert_test_library(&pool, &name, "tvshows").await;
+    let mut series = empty_media_insert(name.clone(), "Series", library_id);
+    series.is_folder = true;
+    series.is_synthetic = true;
+    series.path = Some("/primary/show".into());
+    let item_id = items::insert(&pool, &series).await?;
+    let mut item = ScrapeQueueItem {
+        item_id,
+        library_id,
+        item_type: "Series".into(),
+        name,
+        ..Default::default()
+    };
+    // Check both initial insertion and replacement of a pending folder's assets.
+    for folder in ["/secondary/show", "/third/show"] {
+        item.media_path = Some(folder.into());
+        item.nfo_path = Some(format!("{folder}/tvshow.nfo"));
+        item.image_paths = vec![format!("{folder}/poster.jpg")];
+        let count =
+            scrape_tracking::enqueue_scrape_queue_items(&pool, std::slice::from_ref(&item)).await?;
+        assert_eq!(count, 1);
+        let stored: (String, String, serde_json::Value) = sqlx::query_as(
+            "SELECT media_path, nfo_path, image_paths FROM metadata_scrape_queue WHERE item_id = $1",
+        )
+        .bind(item_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(stored.0, folder);
+        assert_eq!(stored.1, format!("{folder}/tvshow.nfo"));
+        assert_eq!(stored.2, json!([format!("{folder}/poster.jpg")]));
+    }
+    let deadline = Utc::now() + Duration::hours(1);
+    scrape_tracking::defer_scrape_queue_item(&pool, item_id, 2, deadline, "retry").await?;
+    let attempt: i32 = sqlx::query_scalar(
+        "SELECT attempts FROM metadata_scrape_queue WHERE item_id = $1 AND last_error = 'retry'",
+    )
+    .bind(item_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(attempt, 1);
+    scrape_tracking::defer_scrape_queue_item(&pool, item_id, 2, deadline, "stop").await?;
+    let remaining: Option<i32> =
+        sqlx::query_scalar("SELECT attempts FROM metadata_scrape_queue WHERE item_id = $1")
+            .bind(item_id)
+            .fetch_optional(&pool)
+            .await?;
+    assert_eq!(remaining, None);
+    libraries::delete(&pool, library_id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn retry_failed_scrapes_waits_for_rename_before_reading_path() -> anyhow::Result<()> {
+    use crate::common::{empty_media_insert, insert_test_library, wait_for_blocked_query};
+    use emby_db::repo::{items, scrape_tracking};
+
+    let (pool, admin, database) = create_isolated_test_pool("retry").await;
+    let library = insert_test_library(&pool, "Rename", "movies").await;
+    let mut movie = empty_media_insert("Movie".into(), "Movie", library);
+    movie.path = Some("/old/movie.mkv".into());
+    let id = items::insert(&pool, &movie).await?;
+    let entity = items::entity_id_for_version(&pool, id).await?.unwrap();
+    scrape_tracking::record_scrape_outcome(
+        &pool,
+        entity,
+        "failed",
+        Some("timeout"),
+        Some(Utc::now() + Duration::hours(1)),
+    )
+    .await?;
+
+    let mut rename = pool.begin().await?;
+    let blocker = sqlx::query_scalar(
+        "UPDATE media_versions SET path = '/new/movie.mkv' WHERE id = $1 RETURNING pg_backend_pid()",
+    )
+    .bind(id)
+    .fetch_one(&mut *rename)
+    .await?;
+    let (retried, released) = tokio::join!(
+        scrape_tracking::retry_failed_scrapes(&pool, None, Some("failed")),
+        async {
+            let (_, query) = wait_for_blocked_query(&mut rename, blocker).await?;
+            assert!(
+                query.contains("media_versions") && query.contains("FOR SHARE"),
+                "{query}"
+            );
+            let unpinned: Option<i64> =
+                sqlx::query_scalar("SELECT id FROM libraries WHERE id = $1 FOR UPDATE SKIP LOCKED")
+                    .bind(library)
+                    .fetch_optional(&mut *rename)
+                    .await?;
+            assert_eq!(
+                unpinned, None,
+                "retry must pin the library before the version"
+            );
+            // The retry must still be waiting at the version, before the entity.
+            sqlx::query("SELECT id FROM media_entities WHERE id = $1 FOR UPDATE NOWAIT")
+                .bind(entity)
+                .fetch_one(&mut *rename)
+                .await?;
+            rename.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        },
+    );
+    released?;
+    assert_eq!(retried?, 1);
+    let path: String =
+        sqlx::query_scalar("SELECT media_path FROM metadata_scrape_queue WHERE item_id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(path, "/new/movie.mkv");
+    assert!(scrape_tracking::scrape_queue_item_due(&pool, id).await?);
+    drop_isolated_test_pool(pool, admin, &database).await;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
     use emby_db::models::ScrapeQueueItem;
@@ -1143,12 +1301,28 @@ async fn scrobble_concurrent_overlapping_batches_do_not_deadlock() {
     .unwrap();
     let bv = opted.binding_version;
 
+    // A replay within the same microsecond must not advance the local pause,
+    // even when timestamp text would have rounded up to the next microsecond.
+    let base_time = chrono::DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap()
+        - Duration::hours(1);
+    for (nanos, expected) in [(0, 1), (999, 0)] {
+        let pause = RemoteResumeUpdate {
+            version_id: movies[0].0,
+            expected_user_data_key: movies[0].1.clone(),
+            position_ticks: 1_000_000,
+            paused_at: base_time - Duration::minutes(1) + Duration::nanoseconds(nanos),
+        };
+        let applied = scrobble::apply_remote_resume_batch(&pool, uid, "trakt", bv, &[pause])
+            .await
+            .unwrap();
+        assert_eq!(applied, expected);
+    }
+
     // 8 stress rounds of overlapping watched (ascending) vs resume (descending) batches.
-    let base_time = Utc::now() - Duration::hours(1);
     for round in 0..8_i64 {
         let barrier = Arc::new(Barrier::new(2));
         let ts_resume = base_time + Duration::minutes(round * 2);
-        let ts_watch = base_time + Duration::minutes(round * 2 + 1);
+        let ts_watch = base_time + Duration::minutes(round * 2 + 1) + Duration::nanoseconds(999);
 
         let asc_watched: Vec<RemoteWatchedUpdate> = movies
             .iter()
@@ -1194,6 +1368,11 @@ async fn scrobble_concurrent_overlapping_batches_do_not_deadlock() {
         .unwrap();
     assert_eq!(synced_movies.len(), 6);
     assert!(synced_movies.iter().all(|m| m.played && m.play_count == 8));
+    assert!(
+        synced_movies
+            .iter()
+            .all(|m| m.last_played_date == Some(base_time + Duration::minutes(15)))
+    );
 
     // Verify unwatched reversal on first movie when observed timestamps match.
     let first_synced = &synced_movies[0];

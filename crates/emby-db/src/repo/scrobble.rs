@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use chrono::{DateTime, Utc};
 use emby_core::error::{AppError, AppResult};
 use sea_orm::{
-    ActiveValue::{NotSet, Set},
+    ActiveValue::Set,
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, DerivePartialModel,
     EntityTrait, ExprTrait, FromQueryResult, JoinType, QueryFilter, QueryOrder, QuerySelect,
     QueryTrait, RelationTrait, Statement, TransactionTrait,
@@ -29,9 +29,11 @@ use crate::{
         users::{Column as UserCol, Entity as Users},
     },
     models::UserScrobbleAccountRow,
-    orm::{col_eq_any, orm_db, orm_err},
+    orm::{col_eq_any, col_in_scope, fetch_values, orm_db, orm_err, truncate_to_micros},
     repo::{
-        VisibilityPolicy, seaorm_visibility_condition,
+        VisibilityPolicy,
+        locks::{lock_id_exists, pin_libraries_ordered},
+        seaorm_visibility_condition,
         user_data_key::resolve_version_data_keys_locked_orm,
     },
 };
@@ -74,26 +76,31 @@ query_result! {
     struct ScrobbleMediaTargetQueryRow;
 }
 
-/// Deduplicated local movie candidate for Pull/Push synchronization.
-///
-/// Intentionally omits heavy `media_versions.media_streams` JSONB so regular
-/// watched/resume syncs never read or deserialize TOAST stream payloads across
-/// the movie catalog; Trakt Collection export fetches technical specs lazily
-/// via [`get_movie_collection_media_by_versions`] only for missing items.
-#[derive(Debug, Clone)]
-pub struct SyncableMovieRow {
-    pub version_id: i64,
-    pub library_id: i64,
-    pub data_key: String,
-    pub name: String,
-    pub production_year: Option<i32>,
-    pub provider_ids: JsonValue,
-    pub run_time_ticks: Option<i64>,
-    pub played: bool,
-    pub play_count: i32,
-    pub last_played_date: Option<DateTime<Utc>>,
-    pub playback_position_ticks: i64,
-    pub playback_position_updated_at: Option<DateTime<Utc>>,
+query_result! {
+    /// Deduplicated local movie candidate for Pull/Push synchronization.
+    ///
+    /// Intentionally omits heavy `media_versions.media_streams` JSONB so regular
+    /// watched/resume syncs never read or deserialize TOAST stream payloads across
+    /// the movie catalog; Trakt Collection export fetches technical specs lazily
+    /// via [`get_movie_collection_media_by_versions`] only for missing items.
+    #[derive(Debug, Clone)]
+    pub struct SyncableMovieRow {
+        pub version_id: i64,
+        pub library_id: i64,
+        pub data_key: String,
+        pub name: String,
+        pub production_year: Option<i32>,
+        pub provider_ids: JsonValue,
+        pub run_time_ticks: Option<i64>,
+        pub played: bool,
+        pub play_count: i32,
+        pub last_played_date: Option<DateTime<Utc>>,
+        pub playback_position_ticks: i64,
+        pub playback_position_updated_at: Option<DateTime<Utc>>,
+    }
+
+    #[derive(FromQueryResult)]
+    struct SyncableMovieQueryRow;
 }
 
 query_result! {
@@ -112,113 +119,32 @@ query_result! {
     struct MovieCollectionMediaQueryRow;
 }
 
-#[derive(Debug, FromQueryResult)]
-struct SyncableMovieQueryRow {
-    version_id: i64,
-    library_id: i64,
-    data_key: String,
-    name: String,
-    production_year: Option<i32>,
-    provider_ids: JsonValue,
-    run_time_ticks: Option<i64>,
-    played: bool,
-    play_count: i32,
-    last_played_date: Option<DateTimeWithTimeZone>,
-    playback_position_ticks: i64,
-    playback_position_updated_at: Option<DateTimeWithTimeZone>,
-}
-
-impl From<SyncableMovieQueryRow> for SyncableMovieRow {
-    fn from(r: SyncableMovieQueryRow) -> Self {
-        Self {
-            version_id: r.version_id,
-            library_id: r.library_id,
-            data_key: r.data_key,
-            name: r.name,
-            production_year: r.production_year,
-            provider_ids: r.provider_ids,
-            run_time_ticks: r.run_time_ticks,
-            played: r.played,
-            play_count: r.play_count,
-            last_played_date: r.last_played_date.map(|dt| dt.with_timezone(&Utc)),
-            playback_position_ticks: r.playback_position_ticks,
-            playback_position_updated_at: r
-                .playback_position_updated_at
-                .map(|dt| dt.with_timezone(&Utc)),
-        }
+query_result! {
+    /// Deduplicated local episode candidate for Pull/Push synchronization.
+    #[derive(Debug, Clone)]
+    pub struct SyncableEpisodeRow {
+        pub version_id: i64,
+        pub library_id: i64,
+        pub data_key: String,
+        pub name: String,
+        pub season_number: Option<i32>,
+        pub episode_number: Option<i32>,
+        pub episode_end_number: Option<i32>,
+        pub media_path: Option<String>,
+        pub series_name: Option<String>,
+        pub series_year: Option<i32>,
+        pub series_provider_ids: Option<JsonValue>,
+        pub episode_provider_ids: JsonValue,
+        pub run_time_ticks: Option<i64>,
+        pub played: bool,
+        pub play_count: i32,
+        pub last_played_date: Option<DateTime<Utc>>,
+        pub playback_position_ticks: i64,
+        pub playback_position_updated_at: Option<DateTime<Utc>>,
     }
-}
 
-/// Deduplicated local episode candidate for Pull/Push synchronization.
-#[derive(Debug, Clone)]
-pub struct SyncableEpisodeRow {
-    pub version_id: i64,
-    pub library_id: i64,
-    pub data_key: String,
-    pub name: String,
-    pub season_number: Option<i32>,
-    pub episode_number: Option<i32>,
-    pub episode_end_number: Option<i32>,
-    pub media_path: Option<String>,
-    pub series_name: Option<String>,
-    pub series_year: Option<i32>,
-    pub series_provider_ids: Option<JsonValue>,
-    pub episode_provider_ids: JsonValue,
-    pub run_time_ticks: Option<i64>,
-    pub played: bool,
-    pub play_count: i32,
-    pub last_played_date: Option<DateTime<Utc>>,
-    pub playback_position_ticks: i64,
-    pub playback_position_updated_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Debug, FromQueryResult)]
-struct SyncableEpisodeQueryRow {
-    version_id: i64,
-    library_id: i64,
-    data_key: String,
-    name: String,
-    season_number: Option<i32>,
-    episode_number: Option<i32>,
-    episode_end_number: Option<i32>,
-    media_path: Option<String>,
-    series_name: Option<String>,
-    series_year: Option<i32>,
-    series_provider_ids: Option<JsonValue>,
-    episode_provider_ids: JsonValue,
-    run_time_ticks: Option<i64>,
-    played: bool,
-    play_count: i32,
-    last_played_date: Option<DateTimeWithTimeZone>,
-    playback_position_ticks: i64,
-    playback_position_updated_at: Option<DateTimeWithTimeZone>,
-}
-
-impl From<SyncableEpisodeQueryRow> for SyncableEpisodeRow {
-    fn from(r: SyncableEpisodeQueryRow) -> Self {
-        Self {
-            version_id: r.version_id,
-            library_id: r.library_id,
-            data_key: r.data_key,
-            name: r.name,
-            season_number: r.season_number,
-            episode_number: r.episode_number,
-            episode_end_number: r.episode_end_number,
-            media_path: r.media_path,
-            series_name: r.series_name,
-            series_year: r.series_year,
-            series_provider_ids: r.series_provider_ids,
-            episode_provider_ids: r.episode_provider_ids,
-            run_time_ticks: r.run_time_ticks,
-            played: r.played,
-            play_count: r.play_count,
-            last_played_date: r.last_played_date.map(|dt| dt.with_timezone(&Utc)),
-            playback_position_ticks: r.playback_position_ticks,
-            playback_position_updated_at: r
-                .playback_position_updated_at
-                .map(|dt| dt.with_timezone(&Utc)),
-        }
-    }
+    #[derive(FromQueryResult)]
+    struct SyncableEpisodeQueryRow;
 }
 
 query_result! {
@@ -407,21 +333,10 @@ pub async fn upsert_tokens(
         access_token: Set(access_token.to_owned()),
         refresh_token: Set(refresh_token.to_owned()),
         token_expires_at: Set(DateTimeWithTimeZone::from(token_expires_at)),
-        scrobble_enabled: NotSet,
-        sync_manual_playstate: NotSet,
-        sync_favorites: NotSet,
-        sync_collection: NotSet,
-        import_watched_enabled: NotSet,
-        import_playback_progress: NotSet,
-        skip_unwatched_import: NotSet,
-        excluded_library_ids: NotSet,
-        binding_version: NotSet,
         last_activities: Set(json!({})),
         last_etags: Set(json!({})),
-        last_sync_at: NotSet,
         last_error: Set(None),
-        created_at: NotSet,
-        updated_at: NotSet,
+        ..Default::default()
     })
     .on_conflict(
         OnConflict::columns([AccCol::UserId, AccCol::Provider])
@@ -671,14 +586,18 @@ pub async fn delete_returning_token(
     user_id: Uuid,
     provider: &str,
 ) -> AppResult<Option<String>> {
-    let db = orm_db(pool);
-    let deleted = UserScrobbleAccounts::delete_many()
-        .filter(AccCol::UserId.eq(user_id))
-        .filter(AccCol::Provider.eq(provider))
-        .exec_with_returning(&db)
+    let delete = Query::delete()
+        .from_table(UserScrobbleAccounts)
+        .and_where(AccCol::UserId.eq(user_id))
+        .and_where(AccCol::Provider.eq(provider))
+        .returning_col(AccCol::AccessToken)
+        .take();
+    orm_db(pool)
+        .query_one(&delete)
         .await
-        .map_err(orm_err)?;
-    Ok(deleted.into_iter().next().map(|m| m.access_token))
+        .map_err(orm_err)?
+        .map(|row| row.try_get_by_index(0).map_err(orm_err))
+        .transpose()
 }
 
 /// Batch-resolves media targets for real-time scrobble / manual playstate /
@@ -859,7 +778,7 @@ fn attach_primary_version_and_user_data_joins<E: EntityTrait>(
 
 fn apply_syncable_entity_filters(
     mut select: sea_orm::Select<MediaEntities>,
-    item_type: &str,
+    item_type: Expr,
     effective_library_ids: &[i64],
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
@@ -867,11 +786,12 @@ fn apply_syncable_entity_filters(
     version_ids: Option<&[i64]>,
 ) -> sea_orm::Select<MediaEntities> {
     select = select
-        .filter(EntCol::Type.eq(item_type))
+        // Fixed type literals let generic plans use the catalog and episode partial indexes.
+        .filter(Expr::col((MediaEntities, EntCol::Type)).eq(item_type))
         .filter(EntCol::PrimaryVersionId.is_not_null())
-        .filter(col_eq_any(
+        .filter(col_in_scope(
             EntCol::LibraryId,
-            effective_library_ids.to_vec(),
+            effective_library_ids.iter().copied(),
         ))
         .filter(seaorm_visibility_condition(
             "media_entities",
@@ -937,7 +857,7 @@ async fn list_syncable_movies_impl(
     attach_primary_version_and_user_data_joins(&mut select, user_id);
     let select = apply_syncable_entity_filters(
         select,
-        "Movie",
+        Expr::Constant("Movie".into()),
         effective_library_ids,
         parental_rating_limit,
         policy_tags,
@@ -1044,7 +964,7 @@ async fn list_syncable_episodes_impl(
 
     let select = apply_syncable_entity_filters(
         select,
-        "Episode",
+        Expr::Constant("Episode".into()),
         effective_library_ids,
         parental_rating_limit,
         policy_tags,
@@ -1093,7 +1013,7 @@ pub async fn list_syncable_series(
 
     let select = apply_syncable_entity_filters(
         select,
-        "Series",
+        Expr::Constant("Series".into()),
         effective_library_ids,
         parental_rating_limit,
         policy_tags,
@@ -1109,7 +1029,7 @@ pub async fn list_syncable_series(
         .map_err(orm_err)
 }
 
-/// Lock the user before the binding, then versions and entities. User deletion
+/// Lock the user before the binding, then libraries, versions and entities. User deletion
 /// locks the parent before cascading to the binding, so waiting for the
 /// user_item_data foreign key check to lock the parent can deadlock.
 async fn lock_matching_updates<'a, T>(
@@ -1120,15 +1040,9 @@ async fn lock_matching_updates<'a, T>(
     updates: &'a [T],
     identity: impl Fn(&T) -> (i64, &str),
 ) -> Result<Vec<&'a T>, BindingWriteError> {
-    Users::find_by_id(user_id)
-        .lock(LockType::KeyShare)
-        .select_only()
-        .column(UserCol::Id)
-        .into_tuple::<Uuid>()
-        .one(tx)
-        .await
-        .map_err(orm_err)?
-        .ok_or(BindingWriteError::StaleBinding)?;
+    if !lock_id_exists(tx, Users, UserCol::Id, user_id, LockType::KeyShare).await? {
+        return Err(BindingWriteError::StaleBinding);
+    }
 
     UserScrobbleAccounts::find_by_id((user_id, provider.to_owned()))
         .filter(AccCol::BindingVersion.eq(expected_binding_version))
@@ -1142,7 +1056,23 @@ async fn lock_matching_updates<'a, T>(
         .map_err(orm_err)?
         .ok_or(BindingWriteError::StaleBinding)?;
 
-    let version_ids: Vec<_> = updates.iter().map(|u| identity(u).0).collect();
+    // Discover the scope without taking version locks. Skip versions whose
+    // library was deleted while we waited for the ordered parent locks.
+    let scope = Query::select()
+        .columns([VerCol::Id, VerCol::LibraryId])
+        .from(MediaVersions)
+        .and_where(col_in_scope(
+            VerCol::Id,
+            updates.iter().map(|u| identity(u).0),
+        ))
+        .take();
+    let versions: Vec<(i64, i64)> = fetch_values(tx, &scope).await?;
+    let libraries: Vec<_> = versions.iter().map(|&(_, library)| library).collect();
+    let pinned = pin_libraries_ordered(tx, &libraries).await?;
+    let version_ids: Vec<_> = versions
+        .into_iter()
+        .filter_map(|(id, library)| pinned.binary_search(&library).is_ok().then_some(id))
+        .collect();
     let keys = resolve_version_data_keys_locked_orm(tx, &version_ids).await?;
     Ok(updates
         .iter()
@@ -1207,7 +1137,7 @@ pub async fn apply_remote_watched_batch(
         .into_iter()
         .map(|(data_key, (watched_at, plays))| WatchedBatchItem {
             data_key,
-            watched_at,
+            watched_at: watched_at.map(truncate_to_micros),
             plays,
         })
         .collect();
@@ -1318,8 +1248,8 @@ pub async fn apply_remote_unwatched_batch(
         .into_iter()
         .map(|u| UnwatchedBatchItem {
             data_key: u.expected_user_data_key.as_str(),
-            observed_updated_at: u.observed_updated_at,
-            observed_last_played_at: u.observed_last_played_at,
+            observed_updated_at: u.observed_updated_at.map(truncate_to_micros),
+            observed_last_played_at: u.observed_last_played_at.map(truncate_to_micros),
         })
         .collect();
     let payload = serde_json::to_value(&items)
@@ -1415,7 +1345,7 @@ pub async fn apply_remote_resume_batch(
         .map(|(data_key, (position_ticks, paused_at))| ResumeBatchItem {
             data_key,
             position_ticks,
-            paused_at,
+            paused_at: truncate_to_micros(paused_at),
         })
         .collect();
     let payload = serde_json::to_value(&items)

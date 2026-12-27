@@ -3,9 +3,10 @@
 use chrono::{DateTime, Utc};
 use emby_core::error::AppResult;
 use sea_orm::{
-    ActiveValue::Set, ColumnTrait, DbBackend, DerivePartialModel, EntityTrait, FromQueryResult,
-    QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
-    prelude::DateTimeWithTimeZone, sea_query::NullOrdering,
+    ActiveValue::Set,
+    ColumnTrait, DbBackend, DerivePartialModel, EntityTrait, FromQueryResult, QueryFilter,
+    QueryOrder, Statement, TransactionTrait,
+    sea_query::{LockType, NullOrdering},
 };
 use sqlx::PgPool;
 
@@ -16,7 +17,8 @@ use crate::{
         media_versions,
         remote_episode_catalog::{ActiveModel, Column, Entity as RemoteEpisodeCatalog},
     },
-    orm::{col_eq_any, orm_db, orm_err},
+    orm::{col_eq_any, fetch_all, orm_db, orm_err},
+    repo::locks::lock_id_exists,
 };
 
 #[derive(Debug, Clone)]
@@ -29,44 +31,22 @@ pub struct RemoteEpisodeCatalogEntry {
     pub production_year: Option<i32>,
 }
 
-#[derive(Debug, Clone)]
-pub struct RemoteEpisodeCatalogRow {
-    pub series_id: i64,
-    pub provider: String,
-    pub season_number: i32,
-    pub episode_number: i32,
-    pub name: Option<String>,
-    pub overview: Option<String>,
-    pub premiere_date: Option<DateTime<Utc>>,
-    pub production_year: Option<i32>,
-}
-
-#[derive(Debug, DerivePartialModel)]
-#[sea_orm(entity = "RemoteEpisodeCatalog")]
-struct RemoteEpisodeCatalogPartial {
-    series_id: i64,
-    provider: String,
-    season_number: i32,
-    episode_number: i32,
-    name: Option<String>,
-    overview: Option<String>,
-    premiere_date: Option<DateTimeWithTimeZone>,
-    production_year: Option<i32>,
-}
-
-impl From<RemoteEpisodeCatalogPartial> for RemoteEpisodeCatalogRow {
-    fn from(p: RemoteEpisodeCatalogPartial) -> Self {
-        Self {
-            series_id: p.series_id,
-            provider: p.provider,
-            season_number: p.season_number,
-            episode_number: p.episode_number,
-            name: p.name,
-            overview: p.overview,
-            premiere_date: p.premiere_date.map(|dt| dt.with_timezone(&Utc)),
-            production_year: p.production_year,
-        }
+query_result! {
+    #[derive(Debug, Clone)]
+    pub struct RemoteEpisodeCatalogRow {
+        pub series_id: i64,
+        pub provider: String,
+        pub season_number: i32,
+        pub episode_number: i32,
+        pub name: Option<String>,
+        pub overview: Option<String>,
+        pub premiere_date: Option<DateTime<Utc>>,
+        pub production_year: Option<i32>,
     }
+
+    #[derive(Debug, DerivePartialModel)]
+    #[sea_orm(entity = "RemoteEpisodeCatalog")]
+    struct RemoteEpisodeCatalogPartial;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -90,7 +70,7 @@ struct VirtualEpisodeQueryRow {
     episode_number: Option<i32>,
     name: Option<String>,
     overview: Option<String>,
-    premiere_date: Option<DateTimeWithTimeZone>,
+    premiere_date: Option<DateTime<Utc>>,
     production_year: Option<i32>,
     series_name: Option<String>,
     series_image_tags: Option<serde_json::Value>,
@@ -109,15 +89,15 @@ pub async fn replace_series_catalog(
     // Tier 2a: lock parent Series `media_versions` row FOR SHARE BEFORE
     // deleting/inserting `remote_episode_catalog` so PostgreSQL's implicit FK
     // `KEY SHARE` check never inverts lock order against Series hierarchy merge.
-    let series_exists = media_versions::Entity::find_by_id(series_id)
-        .select_only()
-        .column(media_versions::Column::Id)
-        .lock_shared()
-        .into_tuple::<i64>()
-        .one(&tx)
-        .await
-        .map_err(orm_err)?;
-    if series_exists.is_none() {
+    if !lock_id_exists(
+        &tx,
+        media_versions::Entity,
+        media_versions::Column::Id,
+        series_id,
+        LockType::Share,
+    )
+    .await?
+    {
         tx.commit().await.map_err(orm_err)?;
         return Ok(());
     }
@@ -247,10 +227,7 @@ pub async fn virtual_episode_page(
             start_index.max(0).into(),
         ],
     );
-    let rows = VirtualEpisodeQueryRow::find_by_statement(stmt)
-        .all(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
+    let rows = fetch_all::<VirtualEpisodeQueryRow>(&orm_db(pool), stmt).await?;
 
     let mut items = Vec::with_capacity(rows.len());
     let mut total_count = 0;
@@ -279,7 +256,7 @@ pub async fn virtual_episode_page(
                     episode_number,
                     name: row.name,
                     overview: row.overview,
-                    premiere_date: row.premiere_date.map(|dt| dt.with_timezone(&Utc)),
+                    premiere_date: row.premiere_date,
                     production_year: row.production_year,
                 },
                 series_name,

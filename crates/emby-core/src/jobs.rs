@@ -124,6 +124,10 @@ impl JobCancelHandle {
     pub fn cancel(&self, reason: CancelReason) -> bool {
         JobCancellationRegistry::signal(&self.sender, reason)
     }
+
+    pub fn reason(&self) -> Option<CancelReason> {
+        *self.sender.borrow()
+    }
 }
 
 #[must_use = "dropping the guard unregisters the job"]
@@ -219,8 +223,10 @@ mod tests {
         let handle = guard.handle();
         let (second, _second_guard) = registry.register(key);
         drop(guard);
+        assert_eq!(handle.reason(), None);
         assert!(handle.cancel(CancelReason::UserRequested));
         assert!(!handle.cancel(CancelReason::ServerShutdown));
+        assert_eq!(handle.reason(), Some(CancelReason::UserRequested));
         assert_eq!(*first.borrow(), Some(CancelReason::UserRequested));
         assert_eq!(*second.borrow(), None);
 

@@ -73,6 +73,9 @@ static BEFORE_START_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(Da
 static AFTER_PERSIST_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(DashMap::new);
 
 #[cfg(test)]
+static BEFORE_CANCEL_DB_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(DashMap::new);
+
+#[cfg(test)]
 static AFTER_CANCEL_PERSIST_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(DashMap::new);
 
 #[cfg(test)]
@@ -93,6 +96,7 @@ impl Drop for TaskServiceInner {
             let id = self as *const Self as usize;
             BEFORE_START_GATES.remove(&id);
             AFTER_PERSIST_GATES.remove(&id);
+            BEFORE_CANCEL_DB_GATES.remove(&id);
             AFTER_CANCEL_PERSIST_GATES.remove(&id);
             LOST_ACK_GATES.remove(&id);
             FAIL_NEXT_SETTLEMENTS.remove(&id);
@@ -118,6 +122,13 @@ struct TaskCancellationLedger {
 enum RunCancellationState {
     UserCancelledBeforeRegistration,
     Registered(JobCancelHandle),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelDelivery {
+    UserWon,
+    ShutdownWon,
+    Retired,
 }
 
 struct RunCancellationGuard {
@@ -170,12 +181,36 @@ pub(super) enum SettlementKind {
 }
 
 impl SettlementKind {
-    fn should_emit_webhook(&self, cancel_reason: Option<CancelReason>) -> bool {
+    fn should_emit_webhook(
+        &self,
+        cancel_reason: Option<CancelReason>,
+        completion: &tasks::TaskCompletion,
+    ) -> bool {
         match self {
-            Self::Undelivered { .. } => cancel_reason == Some(CancelReason::UserRequested),
+            Self::Undelivered { .. } => match cancel_reason {
+                Some(CancelReason::ServerShutdown) => false,
+                Some(CancelReason::UserRequested) => true,
+                // A stop may have committed before its in-memory signal arrived.
+                None => completion.error_message.is_none(),
+            },
             Self::Supervised { reason, .. } => {
                 super::supervisor::should_emit_supervised_webhook(*reason)
             }
+        }
+    }
+}
+
+enum TerminalWrite<'a> {
+    WorkerExit(Option<&'a str>),
+    CancelPreservingUserStop(Option<&'a str>),
+    ServerShutdown,
+}
+
+impl TerminalWrite<'_> {
+    fn cancelled(reason: CancelReason) -> Self {
+        match reason {
+            CancelReason::UserRequested => Self::CancelPreservingUserStop(None),
+            CancelReason::ServerShutdown => Self::ServerShutdown,
         }
     }
 }
@@ -298,12 +333,22 @@ impl TaskService {
         self.inner.settlement_notify.notify_waiters();
     }
 
+    /// Give accepted stops a bounded chance to deliver their reason before the broadcast.
+    pub async fn begin_shutdown(&self, cancel_drain_timeout: Duration) -> usize {
+        self.stop_accepting();
+        let _ = self.wait_for_cancels(cancel_drain_timeout).await;
+        self.inner
+            .state
+            .cancel_all_jobs(CancelReason::ServerShutdown)
+    }
+
     pub async fn wait_for_claims(&self, timeout: Duration) -> bool {
         fence(Ordering::SeqCst);
         self.inner.claiming.wait_for_drain(timeout).await
     }
 
     pub async fn wait_for_cancels(&self, timeout: Duration) -> bool {
+        fence(Ordering::SeqCst);
         self.inner.cancelling.wait_for_drain(timeout).await
     }
 
@@ -453,25 +498,35 @@ impl TaskService {
         }
     }
 
-    fn record_user_cancel(&self, run: &ClaimedTaskRun) {
+    fn record_user_cancel(&self, run: &ClaimedTaskRun) -> CancelDelivery {
         let mut ledger = self
             .inner
             .run_cancellations
             .entry(run.key.clone())
             .or_default();
         if ledger.retired_through.is_some_and(|t| run.started_at <= t) {
-            return;
+            return CancelDelivery::Retired;
         }
         match ledger.runs.get(&run.started_at) {
             Some(RunCancellationState::Registered(handle)) => {
                 handle.cancel(CancelReason::UserRequested);
+                if handle.reason() == Some(CancelReason::UserRequested) {
+                    CancelDelivery::UserWon
+                } else {
+                    CancelDelivery::ShutdownWon
+                }
             }
-            Some(RunCancellationState::UserCancelledBeforeRegistration) => {}
+            Some(RunCancellationState::UserCancelledBeforeRegistration) => CancelDelivery::UserWon,
             None => {
+                // While accepted stops drain, only the actual broadcast wins this race.
+                if *self.inner.state.subscribe_job_shutdown().borrow() {
+                    return CancelDelivery::ShutdownWon;
+                }
                 ledger.runs.insert(
                     run.started_at,
                     RunCancellationState::UserCancelledBeforeRegistration,
                 );
+                CancelDelivery::UserWon
             }
         }
     }
@@ -499,17 +554,34 @@ impl TaskService {
         &self,
         key: &str,
         started_at: DateTime<Utc>,
-        force_cancel: bool,
-        error: Option<&str>,
+        write: TerminalWrite<'_>,
     ) -> AppResult<Option<tasks::TaskCompletion>> {
         #[cfg(test)]
         if let Some(error) = self.take_injected_settlement_error() {
             return Err(error);
         }
-        let completion = if force_cancel {
-            tasks::finish_cancelled_by_key_for_run(self.db(), key, started_at, error).await?
-        } else {
-            tasks::finish_by_key_for_run(self.db(), key, started_at, error).await?
+        let completion = match write {
+            TerminalWrite::WorkerExit(error) => {
+                tasks::finish_by_key_for_run(self.db(), key, started_at, error).await?
+            }
+            TerminalWrite::CancelPreservingUserStop(error) => {
+                tasks::finish_cancelled_preserving_user_stop_for_run(
+                    self.db(),
+                    key,
+                    started_at,
+                    error,
+                )
+                .await?
+            }
+            TerminalWrite::ServerShutdown => {
+                tasks::finish_cancelled_by_key_for_run(
+                    self.db(),
+                    key,
+                    started_at,
+                    Some(SERVER_SHUTDOWN_SETTLEMENT),
+                )
+                .await?
+            }
         };
         #[cfg(test)]
         if completion.is_some()
@@ -529,12 +601,11 @@ impl TaskService {
         outcome: &Result<(), String>,
         reason: Option<CancelReason>,
     ) -> AppResult<Option<tasks::TaskCompletion>> {
-        let error = match reason {
-            Some(CancelReason::ServerShutdown) => Some(SERVER_SHUTDOWN_SETTLEMENT),
-            Some(CancelReason::UserRequested) => None,
-            None => outcome.as_ref().err().map(String::as_str),
+        let write = match reason {
+            Some(reason) => TerminalWrite::cancelled(reason),
+            None => TerminalWrite::WorkerExit(outcome.as_ref().err().map(String::as_str)),
         };
-        self.try_persist_terminal_write(key, started_at, reason.is_some(), error)
+        self.try_persist_terminal_write(key, started_at, write)
             .await
     }
 
@@ -546,13 +617,11 @@ impl TaskService {
     ) -> AppResult<Option<tasks::TaskCompletion>> {
         match kind {
             SettlementKind::Undelivered { default_error } => {
-                let error = match cancel_reason {
-                    Some(CancelReason::ServerShutdown) => Some(SERVER_SHUTDOWN_SETTLEMENT),
-                    Some(CancelReason::UserRequested) => None,
-                    None if self.is_stopping() => Some(SERVER_SHUTDOWN_SETTLEMENT),
-                    None => *default_error,
+                let write = match cancel_reason {
+                    Some(reason) => TerminalWrite::cancelled(reason),
+                    None => TerminalWrite::CancelPreservingUserStop(*default_error),
                 };
-                self.try_persist_terminal_write(&key.task_key, key.started_at, true, error)
+                self.try_persist_terminal_write(&key.task_key, key.started_at, write)
                     .await
             }
             SettlementKind::Supervised { outcome, reason } => {
@@ -608,7 +677,8 @@ impl TaskService {
             return Ok(false);
         };
         // Use the same cancellation snapshot for the write and its webhook decision.
-        let cancel_reason = *entry.claim.cancel_rx.borrow();
+        let cancel_reason = (*entry.claim.cancel_rx.borrow())
+            .or_else(|| self.is_stopping().then_some(CancelReason::ServerShutdown));
         let completion = self
             .try_persist_pending(&guard.key, &entry.kind, cancel_reason)
             .await
@@ -622,7 +692,7 @@ impl TaskService {
             })?;
         let updated = completion.is_some();
         if let Some(completion) = completion
-            && entry.kind.should_emit_webhook(cancel_reason)
+            && entry.kind.should_emit_webhook(cancel_reason, &completion)
         {
             super::supervisor::emit_task_completion_webhook(self.app_state(), completion);
         }
@@ -632,12 +702,7 @@ impl TaskService {
         Ok(updated)
     }
 
-    async fn settle_or_retain_undelivered(
-        &self,
-        task_key: String,
-        claim: ClaimedTask,
-        default_message: Option<&'static str>,
-    ) {
+    async fn settle_undelivered_claim(&self, task_key: String, claim: ClaimedTask) {
         let key = PendingRunKey {
             task_key,
             started_at: claim.started_at,
@@ -645,7 +710,7 @@ impl TaskService {
         let pending = PendingSettlement {
             claim,
             kind: SettlementKind::Undelivered {
-                default_error: default_message,
+                default_error: Some(WORKER_UNAVAILABLE_SETTLEMENT),
             },
             _pending_guard: self.inner.pending_settlement_tracker.track(),
         };
@@ -656,18 +721,7 @@ impl TaskService {
 
     async fn settle_unregistered_run(&self, run: ClaimedTaskRun) {
         let claim = self.new_claimed_task(&run);
-        let default_message = if self.is_stopping() {
-            Some(SERVER_SHUTDOWN_SETTLEMENT)
-        } else {
-            Some(WORKER_UNAVAILABLE_SETTLEMENT)
-        };
-        self.settle_or_retain_undelivered(run.key, claim, default_message)
-            .await;
-    }
-
-    async fn settle_undelivered_claim(&self, key: String, claim: ClaimedTask) {
-        self.settle_or_retain_undelivered(key, claim, Some(WORKER_UNAVAILABLE_SETTLEMENT))
-            .await;
+        self.settle_undelivered_claim(run.key, claim).await;
     }
 
     pub(super) async fn enqueue_or_settle(
@@ -761,6 +815,11 @@ impl TaskService {
     }
 
     #[cfg(test)]
+    pub(crate) fn arm_before_cancel_db_gate(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.arm_gate(&BEFORE_CANCEL_DB_GATES)
+    }
+
+    #[cfg(test)]
     pub(crate) fn arm_after_cancel_persist_gate(
         &self,
     ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
@@ -844,11 +903,13 @@ impl TaskService {
     }
 
     pub async fn request_cancel(&self, id: &str) -> AppResult<tasks::CancelTaskResult> {
+        // Publish the stop before checking admission so shutdown can drain it.
+        let cancelling = self.inner.cancelling.track();
+        fence(Ordering::SeqCst);
         if self.is_stopping() {
             return Err(stopping_error());
         }
         // The request may disconnect between committing the stop and signalling its worker.
-        let cancelling = self.inner.cancelling.track();
         let service = self.clone();
         let id = id.to_owned();
         let (result_tx, result_rx) = oneshot::channel();
@@ -865,6 +926,8 @@ impl TaskService {
         if self.is_stopping() {
             return Err(stopping_error());
         }
+        #[cfg(test)]
+        Self::wait_at_gate(&BEFORE_CANCEL_DB_GATES, Arc::as_ptr(&self.inner) as usize).await;
         let (run, first_request) = match tasks::request_cancel_returning_run(self.db(), id).await? {
             CancelTaskRunResult::CancelRequested(run) => (run, true),
             CancelTaskRunResult::AlreadyCancelling(run) => (run, false),
@@ -877,7 +940,9 @@ impl TaskService {
             Arc::as_ptr(&self.inner) as usize,
         )
         .await;
-        self.record_user_cancel(&run);
+        if self.record_user_cancel(&run) == CancelDelivery::ShutdownWon {
+            return Err(stopping_error());
+        }
         Ok(if first_request {
             tasks::CancelTaskResult::CancelRequested(run.key)
         } else {

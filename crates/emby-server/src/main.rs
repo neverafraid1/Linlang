@@ -44,7 +44,6 @@ use emby_core::{
         default_item_dto_concurrency, default_password_verification_concurrency,
         resolved_hardware_acceleration_setting,
     },
-    jobs::CancelReason,
     linlang_build_revision, linlang_version,
     redaction::RedactingLineWriter,
     state::{AppState, FsEvent},
@@ -714,10 +713,11 @@ async fn main() {
     });
     let (result, ()) = tokio::join!(async { server.await }, async {
         let _ = shutdown_rx.await;
-        task_service.stop_accepting();
         let _ = task_shutdown_tx.send(true);
-        app_state.cancel_all_jobs(CancelReason::ServerShutdown);
-        transcode_manager.shutdown_all().await;
+        tokio::join!(
+            task_service.begin_shutdown(TASK_CANCEL_SHUTDOWN_DRAIN_TIMEOUT),
+            transcode_manager.shutdown_all(),
+        );
     });
     if let Err(error) = result {
         error!("Server error: {error}");
@@ -805,6 +805,7 @@ fn spawn_session_maintenance_worker(
     });
 }
 
+const TASK_CANCEL_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const ACTIVE_JOB_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const WORKER_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 

@@ -899,6 +899,13 @@ pub struct TaskCompletion {
     pub error_message: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinishMode {
+    WorkerExit,
+    CancelPreservingUserStop,
+    CancelOverridingUserStop,
+}
+
 pub async fn finish_by_key(
     pool: &PgPool,
     key: &str,
@@ -919,7 +926,7 @@ pub async fn finish_by_key_for_run(
         key,
         Some(expected_started_at),
         error,
-        false,
+        FinishMode::WorkerExit,
         next_run_after,
     )
     .await
@@ -945,7 +952,25 @@ pub async fn finish_cancelled_by_key_for_run(
         key,
         Some(expected_started_at),
         error_message,
-        true,
+        FinishMode::CancelOverridingUserStop,
+        next_run_after,
+    )
+    .await
+}
+
+/// A committed user stop takes precedence over a fallback cancellation error.
+pub async fn finish_cancelled_preserving_user_stop_for_run(
+    pool: &PgPool,
+    key: &str,
+    expected_started_at: DateTime<Utc>,
+    error_message: Option<&str>,
+) -> AppResult<Option<TaskCompletion>> {
+    finish_task_for_run(
+        pool,
+        key,
+        Some(expected_started_at),
+        error_message,
+        FinishMode::CancelPreservingUserStop,
         next_run_after,
     )
     .await
@@ -959,7 +984,12 @@ pub async fn finish_task(
     force_cancel: bool,
     next: NextRun,
 ) -> AppResult<Option<TaskCompletion>> {
-    finish_task_for_run(pool, key, None, error, force_cancel, next).await
+    let mode = if force_cancel {
+        FinishMode::CancelOverridingUserStop
+    } else {
+        FinishMode::WorkerExit
+    };
+    finish_task_for_run(pool, key, None, error, mode, next).await
 }
 
 async fn finish_task_for_run(
@@ -967,7 +997,7 @@ async fn finish_task_for_run(
     key: &str,
     expected_started_at: Option<DateTime<Utc>>,
     error: Option<&str>,
-    force_cancel: bool,
+    mode: FinishMode,
     next: NextRun,
 ) -> AppResult<Option<TaskCompletion>> {
     let tx = crate::begin_tx(pool).await?;
@@ -994,7 +1024,8 @@ async fn finish_task_for_run(
     }
 
     let end_time = Utc::now();
-    let cancelled = force_cancel || task.state == "Cancelling";
+    let user_cancelling = task.state == "Cancelling";
+    let cancelled = mode != FinishMode::WorkerExit || user_cancelling;
     let (status, status_enum) = if cancelled {
         ("Cancelled", TaskCompletionStatus::Cancelled)
     } else if error.is_some() {
@@ -1002,10 +1033,12 @@ async fn finish_task_for_run(
     } else {
         ("Completed", TaskCompletionStatus::Completed)
     };
-    // A late stop can mark the row Cancelling after the supervisor chose the first reason.
-    let effective_error = error
-        .filter(|_| force_cancel || !cancelled)
-        .map(str::to_string);
+    let effective_error = match mode {
+        FinishMode::WorkerExit => error.filter(|_| !cancelled),
+        FinishMode::CancelPreservingUserStop => error.filter(|_| !user_cancelling),
+        FinishMode::CancelOverridingUserStop => error,
+    }
+    .map(str::to_string);
     let mut result = json!({
         "StartTimeUtc": task.started_at.unwrap_or(end_time),
         "EndTimeUtc": end_time,
@@ -1428,6 +1461,45 @@ mod tests {
             let result = assert_finished(&row, "Cancelled", next_run_after)?;
             assert_eq!(result["StartTimeUtc"], json!(run.started_at));
             match error {
+                Some(message) => assert_eq!(result["ErrorMessage"], message),
+                None => assert!(result.get("ErrorMessage").is_none()),
+            }
+        }
+        delete_tasks(&pool, &[id]).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL 18"]
+    async fn worker_unavailable_settlement_preserves_a_committed_user_stop() -> TestResult {
+        let _guard = TASK_TESTS.read().await;
+        let pool = crate::pool::migrated_test_pool(4).await?;
+        let (id, key) = insert_task(&pool, hourly_triggers(), None).await?;
+        let unavailable = "Scheduled task worker is unavailable";
+        for (state, expected) in [("Running", Some(unavailable)), ("Cancelling", None)] {
+            let StartTaskRunResult::Started(run) = start_returning_run(&pool, id).await? else {
+                return Err("task did not start".into());
+            };
+            if state == "Cancelling" {
+                assert!(matches!(
+                    request_cancel(&pool, id).await?,
+                    CancelTaskResult::CancelRequested(k) if k == key
+                ));
+            }
+            assert_eq!(task_row(&pool, id).await?.state, state);
+            let completion = finish_cancelled_preserving_user_stop_for_run(
+                &pool,
+                key,
+                run.started_at,
+                Some(unavailable),
+            )
+            .await?
+            .ok_or("missing cancellation")?;
+            assert_eq!(completion.status, TaskCompletionStatus::Cancelled);
+            assert_eq!(completion.error_message.as_deref(), expected);
+            let row = task_row(&pool, id).await?;
+            let result = assert_finished(&row, "Cancelled", next_run_after)?;
+            assert_eq!(result["StartTimeUtc"], json!(run.started_at));
+            match expected {
                 Some(message) => assert_eq!(result["ErrorMessage"], message),
                 None => assert!(result.get("ErrorMessage").is_none()),
             }

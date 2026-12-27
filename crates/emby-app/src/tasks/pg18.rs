@@ -1611,3 +1611,151 @@ async fn lost_terminal_commit_ack_still_wakes_scheduler_without_duplicate_webhoo
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn late_in_flight_stop_after_shutdown_cannot_override_pre_registration_shutdown()
+-> anyhow::Result<()> {
+    let (state, service, mut commands, events) = supervisor_test_state().await?;
+    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    let (persisted, resume_claim) = service.arm_after_persist_gate();
+    let producer = service.clone();
+    let dispatch = tokio::spawn(async move { producer.dispatch_by_id(id).await });
+    timeout(SUPERVISOR_TIMEOUT, persisted).await??;
+    let started_at = assert_running_task(&service, id).await?;
+    assert!(service.claimed_keys().is_empty());
+    assert!(!service.wait_for_claims(Duration::ZERO).await);
+
+    // The stop passed admission, but its database write is still pending.
+    let (before_db, resume_stop) = service.arm_before_cancel_db_gate();
+    let canceller = service.clone();
+    let stop = tokio::spawn(async move { canceller.request_cancel(id).await });
+    timeout(SUPERVISOR_TIMEOUT, before_db).await??;
+    assert_eq!(assert_running_task(&service, id).await?, started_at);
+    service.stop_accepting();
+    assert_eq!(state.cancel_all_jobs(CancelReason::ServerShutdown), 0);
+
+    assert!(resume_stop.send(()).is_ok());
+    assert!(matches!(
+        timeout(SUPERVISOR_TIMEOUT, stop).await??,
+        Err(AppError::ServiceUnavailable(_))
+    ));
+    assert!(tasks::is_cancelling(service.db(), key).await?);
+    assert!(service.claimed_keys().is_empty());
+    assert!(resume_claim.send(()).is_ok());
+    let outcome = timeout(SUPERVISOR_TIMEOUT, dispatch).await??;
+    assert_eq!(outcome?, StartTaskResult::Started);
+    assert!(service.wait_for_claims(SUPERVISOR_TIMEOUT).await);
+    TaskSupervisor::settle_queued(&service);
+    assert_eq!(commands.try_recv()?.task_key, key);
+    let result = terminal_result(&state, &service, id).await?;
+    assert_eq!(result["StartTimeUtc"], json!(started_at));
+    assert_shutdown_result(&result);
+    assert!(events.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn committed_user_stop_pending_delivery_beats_later_shutdown() -> anyhow::Result<()> {
+    let key = tasks::REFRESH_LIBRARY_TASK_KEY;
+    for registered in [true, false] {
+        let (state, service, commands, mut events) = supervisor_test_state().await?;
+        let server = Arc::new(FakeServer::default());
+        let id = library_refresh_id(&service).await?;
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (started_at, supervisor, pending) = if registered {
+            let supervisor = server.spawn(&service, commands, shutdown);
+            let started_at = start_scan(&service, &server, &id).await?;
+            (started_at, Some(supervisor), None)
+        } else {
+            let (persisted, resume_claim) = service.arm_after_persist_gate();
+            let producer = service.clone();
+            let task_id = id.clone();
+            let dispatch = tokio::spawn(async move { producer.dispatch_by_id(&task_id).await });
+            timeout(SUPERVISOR_TIMEOUT, persisted).await??;
+            let started_at = assert_running_task(&service, &id).await?;
+            assert!(service.claimed_keys().is_empty());
+            assert!(!service.wait_for_claims(Duration::ZERO).await);
+            (started_at, None, Some((resume_claim, dispatch, commands)))
+        };
+
+        let (committed, resume_stop) = service.arm_after_cancel_persist_gate();
+        let mut stop = Box::pin(service.request_cancel(&id));
+        wait_for_scan_stop_commit(&service, &mut stop, committed).await?;
+        assert!(!service.wait_for_cancels(Duration::ZERO).await);
+
+        // Observe shutdown starting before checking that the broadcast is still blocked.
+        let (entered, shutdown_started) = oneshot::channel();
+        let shutdown_service = service.clone();
+        let shutdown_handle = tokio::spawn(async move {
+            let _ = entered.send(());
+            shutdown_service.begin_shutdown(SUPERVISOR_TIMEOUT).await
+        });
+        timeout(SUPERVISOR_TIMEOUT, shutdown_started).await??;
+        tokio::task::yield_now().await;
+        assert!(!shutdown_handle.is_finished());
+        assert!(!*state.subscribe_job_shutdown().borrow());
+        assert!(server.scan_cancelled.notified().now_or_never().is_none());
+
+        assert!(resume_stop.send(()).is_ok());
+        assert!(matches!(
+            timeout(SUPERVISOR_TIMEOUT, stop).await??,
+            tasks::CancelTaskResult::CancelRequested(cancelled) if cancelled == key
+        ));
+        assert_eq!(timeout(SUPERVISOR_TIMEOUT, shutdown_handle).await??, 0);
+        assert!(*state.subscribe_job_shutdown().borrow());
+        if let Some(supervisor) = supervisor {
+            timeout(SUPERVISOR_TIMEOUT, server.scan_cancelled.notified()).await?;
+            server.finish_scan.notify_one();
+            timeout(SUPERVISOR_TIMEOUT, supervisor).await??;
+        }
+        if let Some((resume_claim, dispatch, mut commands)) = pending {
+            assert!(resume_claim.send(()).is_ok());
+            let outcome = timeout(SUPERVISOR_TIMEOUT, dispatch).await??;
+            assert_eq!(outcome?, StartTaskResult::Started);
+            assert!(service.wait_for_claims(SUPERVISOR_TIMEOUT).await);
+            TaskSupervisor::settle_queued(&service);
+            assert_eq!(commands.try_recv()?.task_key, key);
+        }
+        let result = terminal_result(&state, &service, &id).await?;
+        assert_user_cancelled(&result, &mut events, &id, key, started_at)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn non_shutdown_undelivered_settlement_preserves_committed_user_cancel() -> anyhow::Result<()>
+{
+    let (state, service, commands, mut events) = supervisor_test_state().await?;
+    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    let (persisted, resume_claim) = service.arm_after_persist_gate();
+    let producer = service.clone();
+    let dispatch = tokio::spawn(async move { producer.dispatch_by_id(id).await });
+    timeout(SUPERVISOR_TIMEOUT, persisted).await??;
+    let started_at = assert_running_task(&service, id).await?;
+    assert!(service.claimed_keys().is_empty());
+    drop(commands);
+    assert!(service.sender().is_closed());
+    assert!(!service.is_stopping());
+
+    // Only the database knows about this stop when the producer discovers the closed queue.
+    assert!(matches!(
+        tasks::request_cancel_returning_run(service.db(), id).await?,
+        tasks::CancelTaskRunResult::CancelRequested(run)
+            if run.key == key && run.started_at == started_at
+    ));
+    assert!(tasks::is_cancelling(service.db(), key).await?);
+    assert!(events.is_empty());
+    assert!(resume_claim.send(()).is_ok());
+    assert!(matches!(
+        timeout(SUPERVISOR_TIMEOUT, dispatch).await??,
+        Err(AppError::InternalError(_))
+    ));
+    let result = terminal_result(&state, &service, id).await?;
+    assert_user_cancelled(&result, &mut events, id, key, started_at)?;
+    Ok(())
+}

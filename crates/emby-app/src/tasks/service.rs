@@ -1,5 +1,6 @@
 //! Reserve queue capacity before claiming a persistent run.
 
+use std::collections::BTreeMap;
 #[cfg(test)]
 use std::collections::VecDeque;
 #[cfg(test)]
@@ -11,9 +12,11 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use emby_core::error::{AppError, AppResult};
-use emby_core::jobs::{ActiveJobGuard, ActiveJobTracker, CancelReason, JobCancelGuard};
+use emby_core::jobs::{
+    ActiveJobGuard, ActiveJobTracker, CancelReason, JobCancelGuard, JobCancelHandle,
+};
 use emby_core::state::AppState;
-use emby_db::repo::tasks::{self, ClaimedTaskRun, StartTaskRunResult};
+use emby_db::repo::tasks::{self, CancelTaskRunResult, ClaimedTaskRun, StartTaskRunResult};
 use futures_util::FutureExt;
 use serde_json::Value;
 use tokio::sync::mpsc::error::TrySendError;
@@ -49,11 +52,13 @@ struct TaskServiceInner {
     tx: mpsc::Sender<TaskCommand>,
     notify: Notify,
     claimed: DashMap<String, ClaimedTask>,
+    run_cancellations: DashMap<String, TaskCancellationLedger>,
     pending_settlement: DashMap<PendingRunKey, PendingSettlement>,
     pending_settlement_tracker: ActiveJobTracker,
     settlement_retry_running: AtomicBool,
     settlement_notify: Arc<Notify>,
     claiming: ActiveJobTracker,
+    cancelling: ActiveJobTracker,
     stopping_flag: AtomicBool,
     stopping: watch::Sender<bool>,
 }
@@ -66,6 +71,9 @@ static BEFORE_START_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(Da
 
 #[cfg(test)]
 static AFTER_PERSIST_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(DashMap::new);
+
+#[cfg(test)]
+static AFTER_CANCEL_PERSIST_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(DashMap::new);
 
 #[cfg(test)]
 static LOST_ACK_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(DashMap::new);
@@ -85,6 +93,7 @@ impl Drop for TaskServiceInner {
             let id = self as *const Self as usize;
             BEFORE_START_GATES.remove(&id);
             AFTER_PERSIST_GATES.remove(&id);
+            AFTER_CANCEL_PERSIST_GATES.remove(&id);
             LOST_ACK_GATES.remove(&id);
             FAIL_NEXT_SETTLEMENTS.remove(&id);
             RETRY_WORKER_GATES.remove(&id);
@@ -96,7 +105,45 @@ pub(crate) struct ClaimedTask {
     pub(crate) started_at: DateTime<Utc>,
     pub(crate) cancel_rx: watch::Receiver<Option<CancelReason>>,
     _registration: JobCancelGuard,
+    _run_cancel: RunCancellationGuard,
     _active: ActiveJobGuard,
+}
+
+#[derive(Default)]
+struct TaskCancellationLedger {
+    retired_through: Option<DateTime<Utc>>,
+    runs: BTreeMap<DateTime<Utc>, RunCancellationState>,
+}
+
+enum RunCancellationState {
+    UserCancelledBeforeRegistration,
+    Registered(JobCancelHandle),
+}
+
+struct RunCancellationGuard {
+    service: Weak<TaskServiceInner>,
+    task_key: String,
+    started_at: DateTime<Utc>,
+}
+
+impl Drop for RunCancellationGuard {
+    fn drop(&mut self) {
+        let Some(service) = self.service.upgrade() else {
+            return;
+        };
+        let Some(mut ledger) = service.run_cancellations.get_mut(&self.task_key) else {
+            return;
+        };
+        ledger.runs.remove(&self.started_at);
+        let retired = ledger
+            .retired_through
+            .map_or(self.started_at, |previous| previous.max(self.started_at));
+        ledger.retired_through = Some(retired);
+        // Older registrations may still own a write whose acknowledgement was lost.
+        ledger.runs.retain(|started_at, state| {
+            *started_at > retired || matches!(state, RunCancellationState::Registered(_))
+        });
+    }
 }
 
 // A cancellation can commit and let the next run start before its acknowledgement arrives.
@@ -108,8 +155,32 @@ struct PendingRunKey {
 
 struct PendingSettlement {
     claim: ClaimedTask,
-    error_message: Option<&'static str>,
+    kind: SettlementKind,
     _pending_guard: ActiveJobGuard,
+}
+
+pub(super) enum SettlementKind {
+    Undelivered {
+        default_error: Option<&'static str>,
+    },
+    Supervised {
+        outcome: Result<(), String>,
+        reason: Option<CancelReason>,
+    },
+}
+
+impl SettlementKind {
+    fn should_emit_webhook(&self, completion: &tasks::TaskCompletion) -> bool {
+        match self {
+            Self::Undelivered { .. } => {
+                completion.status == tasks::TaskCompletionStatus::Cancelled
+                    && completion.error_message.is_none()
+            }
+            Self::Supervised { reason, .. } => {
+                super::supervisor::should_emit_supervised_webhook(*reason, completion)
+            }
+        }
+    }
 }
 
 // Publish the entry before waking the worker, including on a dropped write.
@@ -122,11 +193,7 @@ struct PendingSettlementGuard<'a> {
 impl Drop for PendingSettlementGuard<'_> {
     fn drop(&mut self) {
         if let Some(pending) = self.pending.take() {
-            self.service
-                .inner
-                .pending_settlement
-                .insert(self.key.clone(), pending);
-            self.service.ensure_settlement_retry_worker();
+            self.service.defer_settlement(self.key.clone(), pending);
         }
     }
 }
@@ -165,11 +232,13 @@ impl TaskService {
             tx,
             notify: Notify::new(),
             claimed: DashMap::new(),
+            run_cancellations: DashMap::new(),
             pending_settlement: DashMap::new(),
             pending_settlement_tracker: ActiveJobTracker::new(),
             settlement_retry_running: AtomicBool::new(false),
             settlement_notify: Arc::new(Notify::new()),
             claiming: ActiveJobTracker::new(),
+            cancelling: ActiveJobTracker::new(),
             stopping_flag: AtomicBool::new(false),
             stopping,
         });
@@ -237,7 +306,11 @@ impl TaskService {
         self.inner.claiming.wait_for_drain(timeout).await
     }
 
-    /// Count undelivered runs, including writes in progress outside the retry map.
+    pub async fn wait_for_cancels(&self, timeout: Duration) -> bool {
+        self.inner.cancelling.wait_for_drain(timeout).await
+    }
+
+    /// Count pending terminal writes, including those in progress outside the retry map.
     pub fn pending_undelivered_count(&self) -> usize {
         self.inner.pending_settlement_tracker.active_count()
     }
@@ -249,7 +322,7 @@ impl TaskService {
             .await
     }
 
-    /// Retry each pending cancellation once. Count only rows updated by this
+    /// Retry each pending terminal write once. Count only rows updated by this
     /// pass and return the last error if any writes still need a retry.
     pub async fn settle_pending_undelivered(&self) -> AppResult<usize> {
         // Release all map references before removing entries or awaiting the database.
@@ -351,15 +424,58 @@ impl TaskService {
 
     fn new_claimed_task(&self, run: &ClaimedTaskRun) -> ClaimedTask {
         let active = self.inner.state.track_active_job();
+        // Serialize the handoff with delivery of a stop for this exact run.
+        let mut ledger = self
+            .inner
+            .run_cancellations
+            .entry(run.key.clone())
+            .or_default();
+        let initial = matches!(
+            ledger.runs.get(&run.started_at),
+            Some(RunCancellationState::UserCancelledBeforeRegistration)
+        )
+        .then_some(CancelReason::UserRequested);
         let (cancel_rx, registration) = self
             .inner
             .state
-            .register_job_cancellation(format!("task:{}", run.key));
+            .register_job_cancellation_with_reason(format!("task:{}", run.key), initial);
+        ledger.runs.insert(
+            run.started_at,
+            RunCancellationState::Registered(registration.handle()),
+        );
         ClaimedTask {
             started_at: run.started_at,
             cancel_rx,
             _registration: registration,
+            _run_cancel: RunCancellationGuard {
+                service: Arc::downgrade(&self.inner),
+                task_key: run.key.clone(),
+                started_at: run.started_at,
+            },
             _active: active,
+        }
+    }
+
+    fn record_user_cancel(&self, run: &ClaimedTaskRun) {
+        let mut ledger = self
+            .inner
+            .run_cancellations
+            .entry(run.key.clone())
+            .or_default();
+        if ledger.retired_through.is_some_and(|t| run.started_at <= t) {
+            return;
+        }
+        match ledger.runs.get(&run.started_at) {
+            Some(RunCancellationState::Registered(handle)) => {
+                handle.cancel(CancelReason::UserRequested);
+            }
+            Some(RunCancellationState::UserCancelledBeforeRegistration) => {}
+            None => {
+                ledger.runs.insert(
+                    run.started_at,
+                    RunCancellationState::UserCancelledBeforeRegistration,
+                );
+            }
         }
     }
 
@@ -381,31 +497,101 @@ impl TaskService {
         self.inner.claimed.remove(key).map(|(_, claim)| claim)
     }
 
-    async fn try_finish_cancelled(
+    // Initial attempts and deferred retries must use identical run checks and acknowledgements.
+    async fn try_persist_terminal_write(
         &self,
-        key: &PendingRunKey,
-        error_message: Option<&str>,
+        key: &str,
+        started_at: DateTime<Utc>,
+        force_cancel: bool,
+        error: Option<&str>,
     ) -> AppResult<Option<tasks::TaskCompletion>> {
         #[cfg(test)]
         if let Some(error) = self.take_injected_settlement_error() {
             return Err(error);
         }
-        let completion = tasks::finish_cancelled_by_key_for_run(
-            self.db(),
-            &key.task_key,
-            key.started_at,
-            error_message,
-        )
-        .await?;
+        let completion = if force_cancel {
+            tasks::finish_cancelled_by_key_for_run(self.db(), key, started_at, error).await?
+        } else {
+            tasks::finish_by_key_for_run(self.db(), key, started_at, error).await?
+        };
         #[cfg(test)]
         if completion.is_some()
             && Self::wait_at_gate(&LOST_ACK_GATES, Arc::as_ptr(&self.inner) as usize).await
         {
             return Err(AppError::InternalError(
-                "lost cancellation acknowledgement".into(),
+                "lost terminal write acknowledgement".into(),
             ));
         }
         Ok(completion)
+    }
+
+    pub(super) async fn try_persist_supervised_completion(
+        &self,
+        key: &str,
+        started_at: DateTime<Utc>,
+        outcome: &Result<(), String>,
+        reason: Option<CancelReason>,
+    ) -> AppResult<Option<tasks::TaskCompletion>> {
+        let error = match reason {
+            Some(CancelReason::ServerShutdown) => Some(SERVER_SHUTDOWN_SETTLEMENT),
+            Some(CancelReason::UserRequested) => None,
+            None => outcome.as_ref().err().map(String::as_str),
+        };
+        self.try_persist_terminal_write(key, started_at, reason.is_some(), error)
+            .await
+    }
+
+    async fn try_persist_pending(
+        &self,
+        key: &PendingRunKey,
+        pending: &PendingSettlement,
+    ) -> AppResult<Option<tasks::TaskCompletion>> {
+        match &pending.kind {
+            SettlementKind::Undelivered { default_error } => {
+                let reason = *pending.claim.cancel_rx.borrow();
+                let error = match reason {
+                    Some(CancelReason::ServerShutdown) => Some(SERVER_SHUTDOWN_SETTLEMENT),
+                    Some(CancelReason::UserRequested) => None,
+                    None if self.is_stopping() => Some(SERVER_SHUTDOWN_SETTLEMENT),
+                    None => *default_error,
+                };
+                self.try_persist_terminal_write(&key.task_key, key.started_at, true, error)
+                    .await
+            }
+            SettlementKind::Supervised { outcome, reason } => {
+                self.try_persist_supervised_completion(
+                    &key.task_key,
+                    key.started_at,
+                    outcome,
+                    *reason,
+                )
+                .await
+            }
+        }
+    }
+
+    fn defer_settlement(&self, key: PendingRunKey, pending: PendingSettlement) {
+        self.inner.pending_settlement.insert(key, pending);
+        self.ensure_settlement_retry_worker();
+    }
+
+    pub(super) fn retain_failed_supervised_settlement(
+        &self,
+        task_key: String,
+        claim: ClaimedTask,
+        outcome: Result<(), String>,
+        reason: Option<CancelReason>,
+    ) {
+        let key = PendingRunKey {
+            task_key,
+            started_at: claim.started_at,
+        };
+        let pending = PendingSettlement {
+            claim,
+            kind: SettlementKind::Supervised { outcome, reason },
+            _pending_guard: self.inner.pending_settlement_tracker.track(),
+        };
+        self.defer_settlement(key, pending);
     }
 
     fn guard_settlement(
@@ -424,39 +610,27 @@ impl TaskService {
         let Some(entry) = guard.pending.as_ref() else {
             return Ok(false);
         };
-        let reason = *entry.claim.cancel_rx.borrow();
-        let error_message = match reason {
-            Some(CancelReason::ServerShutdown) => Some(SERVER_SHUTDOWN_SETTLEMENT),
-            Some(CancelReason::UserRequested) => None,
-            None if self.is_stopping() => Some(SERVER_SHUTDOWN_SETTLEMENT),
-            None => entry.error_message,
-        };
-        match self.try_finish_cancelled(&guard.key, error_message).await {
-            Ok(completion) => {
-                // A stale retry owns no notification, even after a lost acknowledgement.
-                let updated = completion.is_some();
-                if let Some(completion) = completion {
-                    if reason == Some(CancelReason::UserRequested) {
-                        super::supervisor::emit_task_completion_webhook(
-                            self.app_state(),
-                            completion,
-                        );
-                    }
-                    self.notify();
-                }
-                drop(guard.pending.take());
-                Ok(updated)
-            }
-            Err(error) => {
+        let completion = self
+            .try_persist_pending(&guard.key, entry)
+            .await
+            .inspect_err(|error| {
                 tracing::error!(
                     task_key = %guard.key.task_key,
                     started_at = %guard.key.started_at,
                     %error,
-                    "Cannot record cancellation of undelivered scheduled task; retaining ownership"
+                    "Cannot record scheduled task completion; retaining ownership"
                 );
-                Err(error)
+            })?;
+        // A stale retry owns no notification, even after a lost acknowledgement.
+        let updated = completion.is_some();
+        if let Some(completion) = completion {
+            if entry.kind.should_emit_webhook(&completion) {
+                super::supervisor::emit_task_completion_webhook(self.app_state(), completion);
             }
+            self.notify();
         }
+        drop(guard.pending.take());
+        Ok(updated)
     }
 
     async fn settle_or_retain_undelivered(
@@ -471,7 +645,9 @@ impl TaskService {
         };
         let pending = PendingSettlement {
             claim,
-            error_message: default_message,
+            kind: SettlementKind::Undelivered {
+                default_error: default_message,
+            },
             _pending_guard: self.inner.pending_settlement_tracker.track(),
         };
         let guard = self.guard_settlement(key, pending);
@@ -586,6 +762,13 @@ impl TaskService {
     }
 
     #[cfg(test)]
+    pub(crate) fn arm_after_cancel_persist_gate(
+        &self,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.arm_gate(&AFTER_CANCEL_PERSIST_GATES)
+    }
+
+    #[cfg(test)]
     pub(crate) fn arm_retry_worker_gate(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         self.arm_gate(&RETRY_WORKER_GATES)
     }
@@ -662,12 +845,39 @@ impl TaskService {
     }
 
     pub async fn request_cancel(&self, id: &str) -> AppResult<tasks::CancelTaskResult> {
+        // The request may disconnect between committing the stop and signalling its worker.
+        let cancelling = self.inner.cancelling.track();
+        let service = self.clone();
+        let id = id.to_owned();
+        let (result_tx, result_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let result = service.cancel_by_id(&id).await;
+            drop(cancelling);
+            let _ = result_tx.send(result);
+        });
+        result_rx.await.map_err(|_| worker_unavailable())?
+    }
+
+    async fn cancel_by_id(&self, id: &str) -> AppResult<tasks::CancelTaskResult> {
         tasks::ensure_builtin_tasks(self.db()).await?;
-        let result = tasks::request_cancel(self.db(), id).await?;
-        if let tasks::CancelTaskResult::CancelRequested(key) = &result {
-            self.inner.state.cancel_running_task(key);
-        }
-        Ok(result)
+        let (run, first_request) = match tasks::request_cancel_returning_run(self.db(), id).await? {
+            CancelTaskRunResult::CancelRequested(run) => (run, true),
+            CancelTaskRunResult::AlreadyCancelling(run) => (run, false),
+            CancelTaskRunResult::NotFound => return Ok(tasks::CancelTaskResult::NotFound),
+            CancelTaskRunResult::NotRunning => return Ok(tasks::CancelTaskResult::NotRunning),
+        };
+        #[cfg(test)]
+        Self::wait_at_gate(
+            &AFTER_CANCEL_PERSIST_GATES,
+            Arc::as_ptr(&self.inner) as usize,
+        )
+        .await;
+        self.record_user_cancel(&run);
+        Ok(if first_request {
+            tasks::CancelTaskResult::CancelRequested(run.key)
+        } else {
+            tasks::CancelTaskResult::NotRunning
+        })
     }
 
     pub async fn dispatch_by_id(&self, id: &str) -> AppResult<StartTaskResult> {

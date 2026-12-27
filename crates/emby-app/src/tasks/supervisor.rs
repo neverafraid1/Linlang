@@ -3,17 +3,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use emby_core::jobs::CancelReason;
 use emby_core::state::AppState;
 use emby_core::webhook::{TaskWebhookKind, WebhookEvent};
-use emby_db::repo::tasks;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{error, warn};
 
 use super::execution::TaskExecution;
-use super::service::SERVER_SHUTDOWN_SETTLEMENT;
+use super::service::ClaimedTask;
 use super::{
     ScanHandle, ServerTaskHooks, TaskCommand, TaskCompletion, TaskCompletionStatus, TaskService,
 };
@@ -69,8 +67,7 @@ impl TaskSupervisor {
                     )
                     .await;
                     let reason = *claim.cancel_rx.borrow();
-                    finish_scheduled_task(&service, &key, claim.started_at, outcome, reason).await;
-                    drop(claim);
+                    finish_scheduled_task(&service, &key, claim, outcome, reason).await;
                 });
             }
         })
@@ -87,11 +84,18 @@ impl TaskSupervisor {
                     .cancel_rx
                     .borrow()
                     .unwrap_or(CancelReason::ServerShutdown);
-                finish_scheduled_task(&service, &key, claim.started_at, Ok(()), Some(reason)).await;
-                drop(claim);
+                finish_scheduled_task(&service, &key, claim, Ok(()), Some(reason)).await;
             });
         }
     }
+}
+
+pub(super) fn should_emit_supervised_webhook(
+    reason: Option<CancelReason>,
+    completion: &TaskCompletion,
+) -> bool {
+    // A user stop committed before shutdown clears the shutdown message under the row lock.
+    reason != Some(CancelReason::ServerShutdown) || completion.error_message.is_none()
 }
 
 pub(super) fn emit_task_completion_webhook(state: &AppState, completion: TaskCompletion) {
@@ -198,7 +202,7 @@ where
 async fn finish_scheduled_task(
     service: &TaskService,
     key: &str,
-    started_at: DateTime<Utc>,
+    claim: ClaimedTask,
     outcome: Result<(), String>,
     reason: Option<CancelReason>,
 ) {
@@ -207,36 +211,26 @@ async fn finish_scheduled_task(
     {
         warn!(task_key = %key, "Scheduled task failed: {error}");
     }
-    let error_msg = outcome.as_ref().err().map(String::as_str);
+    let started_at = claim.started_at;
     let completion = retry_task_completion_write(
         key,
         &TASK_COMPLETION_RETRY_DELAYS,
-        || async {
-            match reason {
-                Some(reason) => {
-                    let message = match reason {
-                        CancelReason::ServerShutdown => Some(SERVER_SHUTDOWN_SETTLEMENT),
-                        CancelReason::UserRequested => None,
-                    };
-                    tasks::finish_cancelled_by_key_for_run(service.db(), key, started_at, message)
-                        .await
-                }
-                None => {
-                    tasks::finish_by_key_for_run(service.db(), key, started_at, error_msg).await
-                }
-            }
-        },
+        || service.try_persist_supervised_completion(key, started_at, &outcome, reason),
         tokio::time::sleep,
     )
     .await;
     match completion {
-        Ok(Some(completion)) if reason != Some(CancelReason::ServerShutdown) => {
-            emit_task_completion_webhook(service.app_state(), completion);
+        Ok(Some(completion)) => {
+            if should_emit_supervised_webhook(reason, &completion) {
+                emit_task_completion_webhook(service.app_state(), completion);
+            }
+            service.notify();
+            drop(claim);
         }
-        Ok(_) => {}
+        Ok(None) => drop(claim),
         Err(error) => {
-            error!(task_key = %key, "Cannot record scheduled task completion: {error}");
+            error!(task_key = %key, %started_at, %error, "Deferring scheduled task completion");
+            service.retain_failed_supervised_settlement(key.to_owned(), claim, outcome, reason);
         }
     }
-    service.notify();
 }

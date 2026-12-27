@@ -118,6 +118,14 @@ impl AppState {
         self.job_cancellations.register(key)
     }
 
+    pub fn register_job_cancellation_with_reason(
+        &self,
+        key: impl Into<String>,
+        initial: Option<CancelReason>,
+    ) -> (watch::Receiver<Option<CancelReason>>, JobCancelGuard) {
+        self.job_cancellations.register_with_reason(key, initial)
+    }
+
     pub fn cancel_job(&self, key: &str, reason: CancelReason) -> bool {
         self.job_cancellations.cancel(key, reason)
     }

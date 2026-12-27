@@ -333,6 +333,18 @@ mod tests;""")
         self.write_pg18_config(ledger)
         return entry
 
+    def write_additional_pg18_test(self) -> dict:
+        ledger = self.write_pg18_workspace()
+        self.move_startup_to_app(ledger, STARTUP_ORIGIN)
+        self.append_fixture(APP_PG18_TESTS, pg18_test("late_registration"))
+        ledger["additional_tests"] = [{
+            "package": "emby-app", "test": "tasks::pg18::late_registration", "ci_group": "app",
+            "environment": "TEST_DATABASE_URL", "kind": "pg18",
+        }]
+        self.write_pg18_config(ledger)
+        self.assert_pg18_errors()
+        return ledger
+
     def assert_ignored_pg_tests(self, package: str, expected: set[str]) -> None:
         collect = getattr(self.guard, "collect_ignored_pg_tests", None)
         self.assertIsNotNone(collect, "missing collect_ignored_pg_tests(root, package)")
@@ -1474,6 +1486,43 @@ fn read(state: &AppState) { let _ = state.db; }""")
         self.write(APP_PG18_TESTS, pg18_test(first))
         self.assert_pg18_violation()
 
+    def test_b15_pg18_ledger_rejects_deleted_additional_test(self) -> None:
+        self.write_additional_pg18_test()
+        self.write(APP_PG18_TESTS, pg18_test(STARTUP_ORIGIN))
+        self.assert_pg18_errors(
+            "additional_tests[0]: missing ignored PG18 test emby-app tasks::pg18::late_registration"
+        )
+
+    def test_b15_pg18_ledger_rejects_unregistered_app_test(self) -> None:
+        self.write_additional_pg18_test()
+        self.append_fixture(APP_PG18_TESTS, pg18_test("unlisted"))
+        self.assert_pg18_errors("unregistered ignored emby-app PG18 test tasks::pg18::unlisted")
+
+    def test_b15_pg18_ledger_rejects_additional_test_duplicating_a_migration(self) -> None:
+        ledger = self.write_additional_pg18_test()
+        test = f"tasks::pg18::{STARTUP_ORIGIN}"
+        ledger["additional_tests"].append(dict(ledger["additional_tests"][0], test=test))
+        self.write_pg18_config(ledger)
+        self.assert_pg18_errors(f"duplicate destination emby-app {test}")
+
+    def test_b15_pg18_ledger_validates_additional_test_schema_and_ci_filter(self) -> None:
+        ledger = self.write_additional_pg18_test()
+        entry = ledger["additional_tests"][0]
+        for invalid in (None, {}, [None], [dict(entry, kind="unit")],
+                        [dict(entry, environment="DATABASE_URL")], [dict(entry, ci_group="")]):
+            with self.subTest(invalid=invalid):
+                ledger["additional_tests"] = invalid
+                self.write_pg18_config(ledger)
+                self.assert_pg18_violation()
+
+        ledger["additional_tests"] = [entry]
+        ledger["ci_groups"]["app"]["filter"] = STARTUP_ORIGIN
+        self.write_pg18_config(ledger)
+        self.assert_pg18_errors(
+            f"app: filter {STARTUP_ORIGIN!r} misses tasks::pg18::late_registration",
+            "app: CI filters do not run tasks::pg18::late_registration",
+        )
+
     def test_b15_pg18_ledger_rejects_disconnected_modules(self) -> None:
         ledger = self.write_pg18_workspace()
         self.assert_clean()
@@ -1895,9 +1944,19 @@ path = "external.rs"
         self.assertEqual(app_filter, "tasks::pg18::")
         migrated = {dest["test"] for dest in destinations if dest["package"] == "emby-app"}
         self.assertEqual(len(migrated), 5)
-        self.assertTrue(all(test.startswith(app_filter) for test in migrated))
+        entries = ledger["additional_tests"]
+        additional = {entry["test"] for entry in entries}
+        self.assertEqual(len(entries), 17)
+        self.assertEqual([entry["test"] for entry in entries], sorted(additional))
+        self.assertTrue(migrated.isdisjoint(additional))
+        for entry in entries:
+            self.assertEqual(entry, {
+                "package": "emby-app", "test": entry["test"], "ci_group": "app",
+                "environment": "TEST_DATABASE_URL", "kind": "pg18",
+            })
         app_pg_tests = self.guard.collect_ignored_pg_tests(root, "emby-app")
-        self.assertLessEqual(migrated, app_pg_tests)
+        self.assertEqual(len(app_pg_tests), 22)
+        self.assertEqual(migrated | additional, app_pg_tests)
         self.assertTrue(all(test.startswith(app_filter) for test in app_pg_tests))
 
         self.assertEqual(len(ledger["excluded_tests"]), 5)

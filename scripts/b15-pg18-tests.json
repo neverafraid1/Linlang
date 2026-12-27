@@ -1,4 +1,125 @@
 {
+  "additional_tests": [
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::claim_handoff_keeps_cancellation_and_active_registration_alive"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::closed_task_receiver_prevents_database_claim"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::delayed_cancel_ack_does_not_cancel_restarted_run"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::dropped_http_stop_request_still_signals_and_repeated_stop_resignals"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::dropped_http_waiter_after_claim_does_not_orphan_running_task"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::dropped_manual_dispatch_after_reservation_completes_claim_and_handoff"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::exhausted_terminal_write_retries_retain_ownership_until_recovery"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::failed_undelivered_settlement_retains_ownership_until_recovery"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::late_failed_settlement_does_not_overwrite_newer_pending_run"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::operational_retry_recovers_undelivered_run_without_manual_call"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::receiver_dropped_after_reservation_prevents_claim_before_persistence"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::receiver_dropped_during_persistence_settles_committed_run"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::shutdown_during_claim_settles_late_registration_exactly_once"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::stale_settlement_retry_does_not_cancel_newer_run"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::stopped_scheduler_skips_the_claim_query"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::task_supervisor_ignores_command_already_settled_by_shutdown"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::user_cancel_before_registration_beats_later_shutdown"
+    }
+  ],
   "ci_groups": {
     "app": {
       "database": "linlang_ci_app_test",

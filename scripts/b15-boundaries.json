@@ -4980,6 +4980,10 @@
       "count": 1,
       "wave": "W2"
     },
+    "emby-core / state::jobs / register_job_cancellation_with_reason / AppState / job_cancellations": {
+      "count": 1,
+      "wave": "W2"
+    },
     "emby-core / state::jobs / register_task_cancellation / AppState / job_cancellations": {
       "count": 1,
       "wave": "W2"

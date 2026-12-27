@@ -48,8 +48,16 @@ impl JobCancellationRegistry {
         &self,
         key: impl Into<String>,
     ) -> (watch::Receiver<Option<CancelReason>>, JobCancelGuard) {
+        self.register_with_reason(key, None)
+    }
+
+    pub fn register_with_reason(
+        &self,
+        key: impl Into<String>,
+        initial: Option<CancelReason>,
+    ) -> (watch::Receiver<Option<CancelReason>>, JobCancelGuard) {
         let key = key.into();
-        let (sender, receiver) = watch::channel(None);
+        let (sender, receiver) = watch::channel(initial);
         self.entries.insert(key.clone(), sender.clone());
         // An in-flight request may register after the broadcast passed this shard.
         if *self.shutdown_tx.borrow() {
@@ -106,11 +114,31 @@ impl JobCancellationRegistry {
     }
 }
 
+/// Targets one registration even when a later job reuses its key.
+#[derive(Clone)]
+pub struct JobCancelHandle {
+    sender: watch::Sender<Option<CancelReason>>,
+}
+
+impl JobCancelHandle {
+    pub fn cancel(&self, reason: CancelReason) -> bool {
+        JobCancellationRegistry::signal(&self.sender, reason)
+    }
+}
+
 #[must_use = "dropping the guard unregisters the job"]
 pub struct JobCancelGuard {
     registry: JobCancellationRegistry,
     key: String,
     sender: watch::Sender<Option<CancelReason>>,
+}
+
+impl JobCancelGuard {
+    pub fn handle(&self) -> JobCancelHandle {
+        JobCancelHandle {
+            sender: self.sender.clone(),
+        }
+    }
 }
 
 impl Drop for JobCancelGuard {
@@ -182,6 +210,28 @@ impl Drop for ActiveJobGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_handle_targets_one_run_and_preserves_an_initial_user_request() {
+        let registry = JobCancellationRegistry::new();
+        let key = "task:RefreshLibrary";
+        let (first, guard) = registry.register(key);
+        let handle = guard.handle();
+        let (second, _second_guard) = registry.register(key);
+        drop(guard);
+        assert!(handle.cancel(CancelReason::UserRequested));
+        assert!(!handle.cancel(CancelReason::ServerShutdown));
+        assert_eq!(*first.borrow(), Some(CancelReason::UserRequested));
+        assert_eq!(*second.borrow(), None);
+
+        let user = Some(CancelReason::UserRequested);
+        let (early, _early_guard) = registry.register_with_reason("early", user);
+        assert_eq!(registry.cancel_all(CancelReason::ServerShutdown), 1);
+        assert_eq!(*second.borrow(), Some(CancelReason::ServerShutdown));
+        assert_eq!(*early.borrow(), user);
+        let (late, _late_guard) = registry.register_with_reason("late", user);
+        assert_eq!(*late.borrow(), user);
+    }
 
     #[test]
     fn job_cancellation_registry_supports_targeted_and_broadcast_shutdown_cancel() {

@@ -445,25 +445,68 @@ pub enum CancelTaskResult {
     NotRunning,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelTaskRunResult {
+    CancelRequested(ClaimedTaskRun),
+    AlreadyCancelling(ClaimedTaskRun),
+    NotFound,
+    NotRunning,
+}
+
 pub async fn request_cancel(pool: &PgPool, id: &str) -> AppResult<CancelTaskResult> {
+    Ok(match request_cancel_returning_run(pool, id).await? {
+        CancelTaskRunResult::CancelRequested(run) => CancelTaskResult::CancelRequested(run.key),
+        CancelTaskRunResult::AlreadyCancelling(_) | CancelTaskRunResult::NotRunning => {
+            CancelTaskResult::NotRunning
+        }
+        CancelTaskRunResult::NotFound => CancelTaskResult::NotFound,
+    })
+}
+
+pub async fn request_cancel_returning_run(
+    pool: &PgPool,
+    id: &str,
+) -> AppResult<CancelTaskRunResult> {
     let db = orm_db(pool);
     let update = Query::update()
         .table(ScheduledTasks)
         .value(Column::State, "Cancelling")
         .and_where(Column::Id.eq(id))
         .and_where(Column::State.eq("Running"))
-        .returning_col(Column::Key)
+        .returning(Query::returning().columns([Column::Key, Column::StartedAt]))
         .take();
     if let Some(row) = db.query_one(&update).await.map_err(orm_err)? {
-        return Ok(CancelTaskResult::CancelRequested(
-            row.try_get_by_index(0).map_err(orm_err)?,
-        ));
+        let (key, started_at): (String, Option<DateTimeWithTimeZone>) =
+            row.try_get_many_by_index().map_err(orm_err)?;
+        let Some(started_at) = started_at else {
+            // Without a run identity it is unsafe to signal a worker by key.
+            return Ok(CancelTaskRunResult::NotRunning);
+        };
+        return Ok(CancelTaskRunResult::CancelRequested(ClaimedTaskRun {
+            key,
+            started_at: started_at.with_timezone(&Utc),
+        }));
     }
-    if task_exists(&db, id).await? {
-        Ok(CancelTaskResult::NotRunning)
-    } else {
-        Ok(CancelTaskResult::NotFound)
+
+    let select = Query::select()
+        .columns([Column::Key, Column::State, Column::StartedAt])
+        .from(ScheduledTasks)
+        .and_where(Column::Id.eq(id))
+        .take();
+    let Some(row) = db.query_one(&select).await.map_err(orm_err)? else {
+        return Ok(CancelTaskRunResult::NotFound);
+    };
+    let (key, state, started_at): (String, String, Option<DateTimeWithTimeZone>) =
+        row.try_get_many_by_index().map_err(orm_err)?;
+    if state == "Cancelling"
+        && let Some(started_at) = started_at
+    {
+        return Ok(CancelTaskRunResult::AlreadyCancelling(ClaimedTaskRun {
+            key,
+            started_at: started_at.with_timezone(&Utc),
+        }));
     }
+    Ok(CancelTaskRunResult::NotRunning)
 }
 
 pub fn validate_triggers(triggers: &Value) -> Result<(), String> {
@@ -951,7 +994,8 @@ async fn finish_task_for_run(
     }
 
     let end_time = Utc::now();
-    let cancelled = force_cancel || task.state == "Cancelling";
+    let user_cancelling = task.state == "Cancelling";
+    let cancelled = force_cancel || user_cancelling;
     let (status, status_enum) = if cancelled {
         ("Cancelled", TaskCompletionStatus::Cancelled)
     } else if error.is_some() {
@@ -960,7 +1004,7 @@ async fn finish_task_for_run(
         ("Completed", TaskCompletionStatus::Completed)
     };
     let effective_error = error
-        .filter(|_| force_cancel || !cancelled)
+        .filter(|_| !user_cancelling && (force_cancel || !cancelled))
         .map(str::to_string);
     let mut result = json!({
         "StartTimeUtc": task.started_at.unwrap_or(end_time),
@@ -1323,6 +1367,69 @@ mod tests {
         let row = task_row(&pool, id).await?;
         assert_eq!(row.triggers, updated_triggers);
         let result = assert_finished(&row, "Completed", next_run_after)?;
+        assert!(result.get("ErrorMessage").is_none());
+        delete_tasks(&pool, &[id]).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL 18"]
+    async fn request_cancel_returning_run_identifies_first_and_repeated_stops() -> TestResult {
+        let _guard = TASK_TESTS.read().await;
+        let pool = crate::pool::migrated_test_pool(4).await?;
+        let (id, key) = insert_task(&pool, no_triggers(), None).await?;
+        assert_eq!(
+            request_cancel_returning_run(&pool, unique("missing")).await?,
+            CancelTaskRunResult::NotFound
+        );
+        assert_eq!(
+            request_cancel_returning_run(&pool, id).await?,
+            CancelTaskRunResult::NotRunning
+        );
+        let StartTaskRunResult::Started(run) = start_returning_run(&pool, id).await? else {
+            return Err("task did not start".into());
+        };
+        assert_eq!(run.key, key);
+        assert_eq!(
+            request_cancel_returning_run(&pool, id).await?,
+            CancelTaskRunResult::CancelRequested(run.clone())
+        );
+        assert_eq!(task_row(&pool, id).await?.state, "Cancelling");
+        assert_eq!(
+            request_cancel_returning_run(&pool, id).await?,
+            CancelTaskRunResult::AlreadyCancelling(run)
+        );
+        assert!(matches!(
+            request_cancel(&pool, id).await?,
+            CancelTaskResult::NotRunning
+        ));
+        delete_tasks(&pool, &[id]).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL 18"]
+    async fn shutdown_settlement_preserves_an_already_cancelling_run() -> TestResult {
+        let _guard = TASK_TESTS.read().await;
+        let pool = crate::pool::migrated_test_pool(4).await?;
+        let (id, key) = insert_task(&pool, hourly_triggers(), None).await?;
+        assert_started(&pool, id, key).await?;
+        let CancelTaskRunResult::CancelRequested(run) =
+            request_cancel_returning_run(&pool, id).await?
+        else {
+            return Err("task cancellation was not recorded".into());
+        };
+        let completion = finish_cancelled_by_key_for_run(
+            &pool,
+            key,
+            run.started_at,
+            Some("SERVER_SHUTDOWN: stopping"),
+        )
+        .await?
+        .ok_or("missing cancellation")?;
+        assert_eq!(completion.status, TaskCompletionStatus::Cancelled);
+        assert_eq!(completion.error_message, None);
+        let row = task_row(&pool, id).await?;
+        let result = assert_finished(&row, "Cancelled", next_run_after)?;
+        assert_eq!(result["StartTimeUtc"], json!(run.started_at));
         assert!(result.get("ErrorMessage").is_none());
         delete_tasks(&pool, &[id]).await
     }

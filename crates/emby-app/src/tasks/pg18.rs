@@ -14,7 +14,7 @@ use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::error::TryRecvError;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
@@ -894,8 +894,14 @@ impl ScanHandle for FakeServer {
         lock_unpoisoned(&self.calls).push(tasks::REFRESH_LIBRARY_TASK_KEY);
         Box::pin(async move {
             self.scan_started.notify_one();
-            if cancel_rx.wait_for(|&cancelled| cancelled).await.is_err() {
-                return Err("scan cancellation channel closed".into());
+            tokio::select! {
+                biased;
+                result = cancel_rx.wait_for(|&cancelled| cancelled) => {
+                    if result.is_err() {
+                        return Err("scan cancellation channel closed".into());
+                    }
+                }
+                _ = self.finish_scan.notified() => return Ok(()),
             }
             self.scan_cancelled.notify_one();
             // Keep the worker registered until the test has sent any later shutdown.
@@ -1192,5 +1198,308 @@ async fn task_supervisor_ignores_command_already_settled_by_shutdown() -> anyhow
     assert_eq!(*lock_unpoisoned(&server.calls), [key]);
     assert_completed_webhook(&mut events, key)?;
     assert_eq!(terminal_result(&state, &service, first_id).await?, first);
+    Ok(())
+}
+
+fn assert_user_cancelled(
+    result: &Value,
+    events: &mut mpsc::Receiver<WebhookEvent>,
+    id: &str,
+    key: &str,
+    started_at: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    assert_eq!(result["StartTimeUtc"], json!(started_at));
+    assert_eq!(result["Status"], "Cancelled");
+    assert!(result.get("ErrorMessage").is_none());
+    assert!(matches!(
+        events.try_recv()?,
+        WebhookEvent::ScheduledTask {
+            kind: TaskWebhookKind::Cancelled,
+            task_id,
+            task_key,
+            error_message: None,
+            ..
+        } if task_id == id && task_key == key
+    ));
+    assert!(events.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn user_cancel_before_registration_beats_later_shutdown() -> anyhow::Result<()> {
+    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    for close_receiver in [false, true] {
+        let (state, service, commands, mut events) = supervisor_test_state().await?;
+        let server = Arc::new(FakeServer::default());
+        let (stop, shutdown) = watch::channel(false);
+        let (supervisor, queued) = if close_receiver {
+            (Some(server.spawn(&service, commands, shutdown)), None)
+        } else {
+            (None, Some(commands))
+        };
+        let (persisted, resume) = service.arm_after_persist_gate();
+        let producer = service.clone();
+        let dispatch = tokio::spawn(async move { producer.dispatch_by_id(id).await });
+        timeout(SUPERVISOR_TIMEOUT, persisted).await??;
+        let started_at = assert_running_task(&service, id).await?;
+        assert!(!service.wait_for_claims(Duration::ZERO).await);
+        assert!(service.claimed_keys().is_empty());
+        assert!(state.wait_for_active_jobs(Duration::ZERO).await);
+
+        assert!(matches!(
+            timeout(SUPERVISOR_TIMEOUT, service.request_cancel(id)).await??,
+            tasks::CancelTaskResult::CancelRequested(cancelled) if cancelled == key
+        ));
+        assert!(tasks::is_cancelling(service.db(), key).await?);
+        service.stop_accepting();
+        stop.send_replace(true);
+        if let Some(supervisor) = supervisor {
+            timeout(SUPERVISOR_TIMEOUT, supervisor).await??;
+        }
+        assert_eq!(service.sender().is_closed(), close_receiver);
+        state.cancel_all_jobs(CancelReason::ServerShutdown);
+        TaskSupervisor::settle_queued(&service);
+
+        assert!(resume.send(()).is_ok());
+        let outcome = timeout(SUPERVISOR_TIMEOUT, dispatch).await??;
+        assert!(service.wait_for_claims(SUPERVISOR_TIMEOUT).await);
+        if queued.is_some() {
+            assert_eq!(outcome?, StartTaskResult::Started);
+            assert_eq!(service.claimed_keys(), [key]);
+        } else {
+            assert!(matches!(outcome, Err(AppError::ServiceUnavailable(_))));
+        }
+        TaskSupervisor::settle_queued(&service);
+        if let Some(mut commands) = queued {
+            assert_eq!(commands.try_recv()?.task_key, key);
+        }
+        let result = terminal_result(&state, &service, id).await?;
+        assert_user_cancelled(&result, &mut events, id, key, started_at)?;
+        assert!(lock_unpoisoned(&server.calls).is_empty());
+    }
+    Ok(())
+}
+
+async fn library_refresh_id(service: &TaskService) -> anyhow::Result<String> {
+    tasks::ensure_builtin_tasks(service.db()).await?;
+    let task = tasks::get_by_key(service.db(), tasks::REFRESH_LIBRARY_TASK_KEY)
+        .await?
+        .context("missing library refresh task")?;
+    Ok(task.id)
+}
+
+async fn start_scan(
+    service: &TaskService,
+    server: &FakeServer,
+    id: &str,
+) -> anyhow::Result<DateTime<Utc>> {
+    dispatch_started(service, id).await?;
+    timeout(SUPERVISOR_TIMEOUT, server.scan_started.notified()).await?;
+    assert_running_task(service, id).await
+}
+
+async fn wait_for_scan_stop_commit(
+    service: &TaskService,
+    stop: impl Future<Output = AppResult<tasks::CancelTaskResult>>,
+    persisted: oneshot::Receiver<()>,
+) -> anyhow::Result<()> {
+    // Drive the HTTP future through the write, then leave it suspended at the gate.
+    tokio::select! {
+        _ = stop => anyhow::bail!("stop returned before the cancellation gate"),
+        ready = timeout(SUPERVISOR_TIMEOUT, persisted) => ready??,
+    }
+    assert!(tasks::is_cancelling(service.db(), tasks::REFRESH_LIBRARY_TASK_KEY).await?);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn delayed_cancel_ack_does_not_cancel_restarted_run() -> anyhow::Result<()> {
+    let (state, service, commands, mut events) = supervisor_test_state().await?;
+    let server = Arc::new(FakeServer::default());
+    let (shutdown_tx, shutdown) = watch::channel(false);
+    let supervisor = server.spawn(&service, commands, shutdown);
+    let key = tasks::REFRESH_LIBRARY_TASK_KEY;
+    let id = library_refresh_id(&service).await?;
+    let first = start_scan(&service, &server, &id).await?;
+    let (persisted, resume) = service.arm_after_cancel_persist_gate();
+    let mut stop = Box::pin(service.request_cancel(&id));
+    wait_for_scan_stop_commit(&service, &mut stop, persisted).await?;
+
+    // Run A finishes naturally while only PostgreSQL knows about its cancellation.
+    server.finish_scan.notify_one();
+    let result = terminal_result(&state, &service, &id).await?;
+    assert_user_cancelled(&result, &mut events, &id, key, first)?;
+    assert!(server.scan_cancelled.notified().now_or_never().is_none());
+
+    let second = start_scan(&service, &server, &id).await?;
+    assert!(second > first);
+    assert!(resume.send(()).is_ok());
+    assert!(matches!(
+        timeout(SUPERVISOR_TIMEOUT, stop).await??,
+        tasks::CancelTaskResult::CancelRequested(cancelled) if cancelled == key
+    ));
+    assert_eq!(assert_running_task(&service, &id).await?, second);
+    assert!(server.scan_cancelled.notified().now_or_never().is_none());
+    server.finish_scan.notify_one();
+    let result = terminal_result(&state, &service, &id).await?;
+    assert_eq!(result["StartTimeUtc"], json!(second));
+    assert_eq!(result["Status"], "Completed");
+    assert!(server.scan_cancelled.notified().now_or_never().is_none());
+    assert_completed_webhook(&mut events, key)?;
+    shutdown_tx.send_replace(true);
+    timeout(SUPERVISOR_TIMEOUT, supervisor).await??;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn dropped_http_stop_request_still_signals_and_repeated_stop_resignals() -> anyhow::Result<()>
+{
+    let (state, service, commands, mut events) = supervisor_test_state().await?;
+    let server = Arc::new(FakeServer::default());
+    let (shutdown_tx, shutdown) = watch::channel(false);
+    let supervisor = server.spawn(&service, commands, shutdown);
+    let key = tasks::REFRESH_LIBRARY_TASK_KEY;
+    let id = library_refresh_id(&service).await?;
+    let first = start_scan(&service, &server, &id).await?;
+    let (persisted, resume) = service.arm_after_cancel_persist_gate();
+    let mut stop = Box::pin(service.request_cancel(&id));
+    wait_for_scan_stop_commit(&service, &mut stop, persisted).await?;
+    assert!(server.scan_cancelled.notified().now_or_never().is_none());
+    drop(stop);
+    assert!(resume.send(()).is_ok());
+    timeout(SUPERVISOR_TIMEOUT, server.scan_cancelled.notified()).await?;
+    server.finish_scan.notify_one();
+    let result = terminal_result(&state, &service, &id).await?;
+    assert_user_cancelled(&result, &mut events, &id, key, first)?;
+
+    // Persist the second stop without notifying the worker, then repeat it via the service.
+    let second = start_scan(&service, &server, &id).await?;
+    assert!(second > first);
+    assert!(matches!(
+        tasks::request_cancel(service.db(), &id).await?,
+        tasks::CancelTaskResult::CancelRequested(cancelled) if cancelled == key
+    ));
+    assert!(tasks::is_cancelling(service.db(), key).await?);
+    assert!(server.scan_cancelled.notified().now_or_never().is_none());
+    assert!(matches!(
+        timeout(SUPERVISOR_TIMEOUT, service.request_cancel(&id)).await??,
+        tasks::CancelTaskResult::NotRunning
+    ));
+    timeout(SUPERVISOR_TIMEOUT, server.scan_cancelled.notified()).await?;
+    server.finish_scan.notify_one();
+    let result = terminal_result(&state, &service, &id).await?;
+    assert_user_cancelled(&result, &mut events, &id, key, second)?;
+    shutdown_tx.send_replace(true);
+    timeout(SUPERVISOR_TIMEOUT, supervisor).await??;
+    Ok(())
+}
+
+fn restart_after_shutdown(
+    state: &AppState,
+) -> anyhow::Result<(AppState, TaskService, mpsc::Receiver<TaskCommand>)> {
+    // Shutdown is sticky. Reuse the same session's temporary table with fresh job tracking.
+    let (restarted, _, _) = AppState::new(
+        state.db.clone(),
+        (*state.config).clone(),
+        state.fs_event_tx.clone(),
+        None,
+    );
+    let restarted =
+        restarted.with_webhook_sender(state.webhook_tx.clone().context("missing webhook sender")?);
+    let (service, commands) = TaskService::channel(restarted.clone(), 1);
+    Ok((restarted, service, commands))
+}
+
+async fn assert_retained_terminal_write(
+    state: &AppState,
+    service: &TaskService,
+    events: &mpsc::Receiver<WebhookEvent>,
+    started_at: DateTime<Utc>,
+    shutting_down: bool,
+) -> anyhow::Result<()> {
+    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    assert_eq!(assert_running_task(service, id).await?, started_at);
+    assert_eq!(service.pending_undelivered_count(), 1);
+    assert!(service.has_pending_run(key, started_at));
+    assert!(!service.wait_for_pending_settlements(Duration::ZERO).await);
+    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(events.is_empty());
+    if !shutting_down {
+        assert_eq!(
+            timeout(SUPERVISOR_TIMEOUT, service.dispatch_by_id(id)).await??,
+            StartTaskResult::NotIdle
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn exhausted_terminal_write_retries_retain_ownership_until_recovery() -> anyhow::Result<()> {
+    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    for shutting_down in [false, true] {
+        let (state, service, commands, mut events) = supervisor_test_state().await?;
+        let server = Arc::new(FakeServer::default());
+        let (stop, shutdown) = watch::channel(false);
+        let (retry_ready, resume_retry) = service.arm_retry_worker_gate();
+        for attempt in 1..=4 {
+            service.fail_next_settlement(format!("terminal write failure {attempt}"));
+        }
+
+        // Capture the run identity before either consumer can take the claim.
+        dispatch_started(&service, id).await?;
+        let first = assert_running_task(&service, id).await?;
+        let supervisor = if shutting_down {
+            service.stop_accepting();
+            assert_eq!(state.cancel_all_jobs(CancelReason::ServerShutdown), 1);
+            TaskSupervisor::settle_queued(&service);
+            drop(commands);
+            None
+        } else {
+            Some(server.spawn(&service, commands, shutdown.clone()))
+        };
+        timeout(Duration::from_secs(10), retry_ready)
+            .await
+            .context("terminal write never reached the recovery worker")??;
+        assert_retained_terminal_write(&state, &service, &events, first, shutting_down).await?;
+        assert!(resume_retry.send(()).is_ok());
+        assert!(
+            service
+                .wait_for_pending_settlements(SUPERVISOR_TIMEOUT)
+                .await
+        );
+        let result = terminal_result(&state, &service, id).await?;
+        assert!(!service.has_pending_run(key, first));
+        assert_eq!(result["StartTimeUtc"], json!(first));
+
+        let (state, service, supervisor) = if let Some(supervisor) = supervisor {
+            assert_eq!(result["Status"], "Completed");
+            assert_completed_webhook(&mut events, key)?;
+            assert_eq!(*lock_unpoisoned(&server.calls), [key]);
+            (state, service, supervisor)
+        } else {
+            assert_shutdown_result(&result);
+            assert!(events.is_empty());
+            assert!(lock_unpoisoned(&server.calls).is_empty());
+            let (state, service, commands) = restart_after_shutdown(&state)?;
+            let supervisor = server.spawn(&service, commands, shutdown);
+            (state, service, supervisor)
+        };
+
+        dispatch_started(&service, id).await?;
+        let result = terminal_result(&state, &service, id).await?;
+        let second: DateTime<Utc> = serde_json::from_value(result["StartTimeUtc"].clone())?;
+        assert!(second > first);
+        assert_eq!(result["Status"], "Completed");
+        assert_completed_webhook(&mut events, key)?;
+        stop.send_replace(true);
+        timeout(SUPERVISOR_TIMEOUT, supervisor).await??;
+    }
     Ok(())
 }

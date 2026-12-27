@@ -823,6 +823,20 @@ async fn stop_task_producer(
     }
 }
 
+// Detached requests can still be committing or delivering a stop after HTTP drains.
+async fn drain_task_requests(tasks: &emby_app::tasks::TaskService, remaining: Duration) {
+    let (claims_drained, cancels_drained) = tokio::join!(
+        tasks.wait_for_claims(remaining),
+        tasks.wait_for_cancels(remaining),
+    );
+    if !claims_drained {
+        warn!("Timed out waiting for scheduled task claims during shutdown");
+    }
+    if !cancels_drained {
+        warn!("Timed out waiting for scheduled task cancellations during shutdown");
+    }
+}
+
 async fn drain_jobs_and_flush_workers(
     state: &AppState,
     tasks: &emby_app::tasks::TaskService,
@@ -839,11 +853,8 @@ async fn drain_jobs_and_flush_workers(
         stop_task_producer("scheduler", scheduler, deadline),
         stop_task_producer("supervisor", supervisor, deadline),
     );
-    // A detached producer can still be committing after its caller exits.
     let remaining = ACTIVE_JOB_SHUTDOWN_TIMEOUT.saturating_sub(started.elapsed());
-    if !tasks.wait_for_claims(remaining).await {
-        warn!("Timed out waiting for scheduled task claims during shutdown");
-    }
+    drain_task_requests(tasks, remaining).await;
     TaskSupervisor::settle_queued(tasks);
     let remaining = ACTIVE_JOB_SHUTDOWN_TIMEOUT.saturating_sub(started.elapsed());
     if !state.wait_for_active_jobs(remaining).await {

@@ -2885,6 +2885,23 @@ def pg18_group_errors(groups, destinations, possible_inventory, databases, comma
 def pg18_registration_errors(data, definite_inventory, possible_inventory, destinations):
     counts = Counter()
     origins, registered = set(), set()
+
+    def register(dest, label):
+        if not named_fields(dest, "package", "test", "ci_group"):
+            yield f"{label}: invalid destination"
+            return
+        owner, test, group = dest["package"], dest["test"], dest["ci_group"]
+        if (owner, test) in registered:
+            yield f"duplicate destination {owner} {test}"
+        registered.add((owner, test))
+        if group not in data["ci_groups"]:
+            yield f"{label}: unknown ci_group {group!r}"
+        destinations[group].append((owner, test))
+        if test in possible_inventory(owner)[1]:
+            yield f"{owner} {test}: backup/live-service tests must not be registered as PG18"
+        elif test not in definite_inventory(owner)[0]:
+            yield f"{label}: missing ignored PG18 test {owner} {test}"
+
     for index, entry in enumerate(data["tests"]):
         if (not named_fields(entry, "origin_package", "origin_file", "origin_test")
                 or entry.get("kind") != "pg18" or entry.get("environment") != "TEST_DATABASE_URL"
@@ -2899,20 +2916,16 @@ def pg18_registration_errors(data, definite_inventory, possible_inventory, desti
         origins.add(origin)
         counts[path] += 1
         for dest in entry["destinations"]:
-            if not named_fields(dest, "package", "test", "ci_group"):
-                yield f"{name}: invalid destination"
-                continue
-            owner, test, group = dest["package"], dest["test"], dest["ci_group"]
-            if (owner, test) in registered:
-                yield f"duplicate destination {owner} {test}"
-            registered.add((owner, test))
-            if group not in data["ci_groups"]:
-                yield f"{name}: unknown ci_group {group!r}"
-            destinations[group].append((owner, test))
-            if test in possible_inventory(owner)[1]:
-                yield f"{owner} {test}: backup/live-service tests must not be registered as PG18"
-            elif test not in definite_inventory(owner)[0]:
-                yield f"{name}: missing ignored PG18 test {owner} {test}"
+            yield from register(dest, name)
+
+    for index, entry in enumerate(data.get("additional_tests", [])):
+        label = f"additional_tests[{index}]"
+        if (not isinstance(entry, dict) or entry.get("kind") != "pg18"
+                or entry.get("environment") != "TEST_DATABASE_URL"
+                or ("notes" in entry and not nonempty(entry["notes"]))):
+            yield f"invalid PG18 entry {label}"
+            continue
+        yield from register(entry, label)
 
     expected = {path: len(names) for path, names in B15_SERVER_PG18_ORIGINS.items()}
     if (data.get("origin_counts") != expected or counts != expected
@@ -2927,9 +2940,14 @@ def pg18_registration_errors(data, definite_inventory, possible_inventory, desti
             or Counter(migrations) != Counter(B15_W1_PG18_MIGRATION_ORIGINS)):
         yield "w1_migration_origins must contain exactly the four frozen W1 task origins"
 
-    for test in sorted(possible_inventory("linlang-server")[0]):
-        if ("linlang-server", test) not in registered:
-            yield f"unregistered ignored server PG18 test {test}"
+    packages = {"linlang-server"}
+    packages.update(group["package"] for group in data["ci_groups"].values()
+                    if named_fields(group, "package"))
+    for package in sorted(packages):
+        label = "server" if package == "linlang-server" else package
+        for test in sorted(possible_inventory(package)[0]):
+            if (package, test) not in registered:
+                yield f"unregistered ignored {label} PG18 test {test}"
 
     documented = set()
     for entry in data.get("excluded_tests", []):
@@ -2953,6 +2971,7 @@ def pg18_ledger_violations(root: Path):
     if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
             or data["schema_version"] != 1 or data.get("wave") != "W0"
             or not isinstance(data.get("tests"), list) or not isinstance(data.get("ci_groups"), dict)
+            or not isinstance(data.get("additional_tests", []), list)
             or not data["ci_groups"] or not isinstance(data.get("excluded_tests", []), list)):
         yield path, 1, PG18_RULE, "invalid PG18 ledger schema"
         return

@@ -963,3 +963,278 @@ async fn concurrent_probe_and_subtitle_edits_keep_both_stream_lists_in_sync() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn directory_rename_escapes_like_wildcards_and_chapter_marker_updates_preserve_existing_images()
+ {
+    use emby_db::models::ScrapeQueueItem;
+    use emby_db::repo::{items, scrape_tracking};
+
+    let pool = test_pool().await;
+    let lib_id =
+        crate::common::insert_test_library(&pool, &format!("Rename {}", Uuid::new_v4()), "tvshows")
+            .await;
+    let mut episode = empty_media_insert("S01E01".into(), "Episode", lib_id);
+    episode.path = Some("/media/Show_1/S01E01.mkv".into());
+    episode.source_group = Some("/media/Show_1".into());
+    episode.media_streams = json!([
+        {"Type": "Subtitle", "IsExternal": true, "Path": "/media/Show_1/S01E01.zh.srt"},
+        {"Type": "Subtitle", "IsExternal": true, "Path": "/media/Show_10/shared.srt"}
+    ]);
+    episode.media_sources = json!([{"Path": episode.path, "MediaStreams": episode.media_streams}]);
+    let id = items::insert(&pool, &episode).await.unwrap();
+    let mut sibling = empty_media_insert("Sibling".into(), "Episode", lib_id);
+    sibling.path = Some("/media/ShowA1/S01E01.mkv".into());
+    sibling.source_group = Some("/media/ShowA1".into());
+    let sibling_id = items::insert(&pool, &sibling).await.unwrap();
+    let queued = ScrapeQueueItem {
+        item_id: id,
+        library_id: lib_id,
+        item_type: episode.item_type.clone(),
+        name: episode.name.clone(),
+        media_path: episode.path.clone(),
+        nfo_path: Some("/media/Show_1/S01E01.nfo".into()),
+        image_paths: vec![
+            "/media/Show_1/poster.jpg".into(),
+            "/media/ShowA1/shared.jpg".into(),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        scrape_tracking::enqueue_scrape_queue_items(&pool, &[queued])
+            .await
+            .unwrap(),
+        1
+    );
+
+    let conflict =
+        items::migrate_renamed_directory_paths(&pool, lib_id, "/media/Show_1", "/media/ShowA1")
+            .await
+            .unwrap();
+    assert!(conflict.conflicted);
+    assert!(conflict.affected_ids.is_empty());
+    assert_eq!(
+        items::get_by_id(&pool, id).await.unwrap().unwrap().path,
+        episode.path
+    );
+
+    let outcome = items::migrate_renamed_directory_paths(
+        &pool,
+        lib_id,
+        "/media/Show_1",
+        "/media/Show_1_Renamed",
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.migrated_count, 1);
+    assert_eq!(outcome.affected_ids, vec![id]);
+    assert!(!outcome.conflicted);
+    let missing =
+        items::migrate_renamed_directory_paths(&pool, lib_id, "/media/Show_1", "/media/missing")
+            .await
+            .unwrap();
+    assert_eq!(missing, items::RenamedPathOutcome::default());
+    assert_eq!(
+        items::get_by_id(&pool, sibling_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .path,
+        sibling.path
+    );
+
+    let renamed = items::get_by_id(&pool, id).await.unwrap().unwrap();
+    let target = "/media/Show_1_Renamed/S01E01.mkv";
+    assert_eq!(renamed.path.as_deref(), Some(target));
+    assert_eq!(renamed.media_sources[0]["Path"], target);
+    assert_eq!(
+        renamed.media_streams[0]["Path"],
+        "/media/Show_1_Renamed/S01E01.zh.srt"
+    );
+    assert_eq!(
+        renamed.media_streams[1]["Path"],
+        "/media/Show_10/shared.srt"
+    );
+    assert_eq!(
+        renamed.media_sources[0]["MediaStreams"],
+        renamed.media_streams
+    );
+    let (version_group, presentation_group): (String, String) = sqlx::query_as(
+        "SELECT v.source_group, p.source_group FROM media_versions v
+         JOIN media_presentations p ON p.id = v.presentation_id WHERE v.id = $1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(version_group, "/media/Show_1_Renamed");
+    assert_eq!(presentation_group, version_group);
+    let (media, nfo, images): (String, String, Value) = sqlx::query_as(
+        "SELECT media_path, nfo_path, image_paths FROM metadata_scrape_queue WHERE item_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(media, target);
+    assert_eq!(nfo, "/media/Show_1_Renamed/S01E01.nfo");
+    assert_eq!(
+        images,
+        json!([
+            "/media/Show_1_Renamed/poster.jpg",
+            "/media/ShowA1/shared.jpg"
+        ])
+    );
+
+    items::update_chapters(
+        &pool,
+        id,
+        &json!([
+            {"StartPositionTicks": 10, "MarkerType": "IntroStart"},
+            {"StartPositionTicks": 20, "MarkerType": "IntroEnd"},
+            {"StartPositionTicks": 90, "MarkerType": "CreditsStart"}
+        ]),
+    )
+    .await
+    .unwrap();
+    items::mark_chapters_probed_empty(&pool, id).await.unwrap();
+    let empty = items::get_by_id(&pool, id).await.unwrap().unwrap();
+    assert_eq!(empty.extra_data["ChaptersProbedEmpty"], true);
+    let image = json!({"StartPositionTicks": 0, "MarkerType": "Chapter", "ImageTag": "tag", "ImagePath": "preview.jpg"});
+    assert!(
+        items::merge_chapter_images(&pool, id, &[image])
+            .await
+            .unwrap()
+    );
+    let merged = items::get_by_id(&pool, id).await.unwrap().unwrap();
+    assert!(merged.extra_data.get("ChaptersProbedEmpty").is_none());
+    assert_eq!(merged.chapters[1]["MarkerType"], "IntroStart");
+    assert_eq!(merged.chapters[2]["MarkerType"], "IntroEnd");
+    assert_eq!(merged.chapters[3]["MarkerType"], "CreditsStart");
+
+    assert!(
+        items::merge_intro_markers(&pool, id, Some((11, 21)), Some(91))
+            .await
+            .unwrap()
+    );
+    let updated = items::get_by_id(&pool, id).await.unwrap().unwrap();
+    assert_eq!(updated.chapters.as_array().unwrap().len(), 4);
+    assert_eq!(updated.chapters[0]["ImageTag"], "tag");
+    assert_eq!(updated.chapters[0]["ImagePath"], "preview.jpg");
+    assert_eq!(updated.chapters[1]["StartPositionTicks"], 11);
+    assert_eq!(updated.chapters[2]["StartPositionTicks"], 21);
+    assert_eq!(updated.chapters[3]["StartPositionTicks"], 91);
+    assert_eq!(updated.intro_start_ticks, Some(11));
+    assert_eq!(updated.intro_end_ticks, Some(21));
+    assert_eq!(updated.credits_start_ticks, Some(91));
+    emby_db::repo::libraries::delete(&pool, lib_id)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn overlapping_directory_rename_stages_paths_and_keeps_file_conflicts_atomic() {
+    use emby_db::repo::items;
+
+    let pool = test_pool().await;
+    let lib_id =
+        crate::common::insert_test_library(&pool, &format!("Overlap {}", Uuid::new_v4()), "movies")
+            .await;
+    let dir = r"/media/100%\Movies";
+    let nested = format!("{dir}/nested");
+    let mut movie = empty_media_insert("Movie".into(), "Movie", lib_id);
+    movie.path = Some(format!("{dir}/file.mkv"));
+    let first = items::insert(&pool, &movie).await.unwrap();
+    let next_path = format!("{nested}/file.mkv");
+    movie.path = Some(next_path.clone());
+    let second = items::insert(&pool, &movie).await.unwrap();
+
+    let moved = items::migrate_renamed_directory_paths(&pool, lib_id, dir, &nested)
+        .await
+        .unwrap();
+    assert_eq!(moved.affected_ids, vec![first, second]);
+    let last_path = format!("{nested}/nested/file.mkv");
+    let conflict = items::migrate_renamed_file_path(&pool, lib_id, &next_path, &last_path)
+        .await
+        .unwrap();
+    assert!(conflict.conflicted);
+    assert_eq!(
+        items::get_by_id(&pool, second).await.unwrap().unwrap().path,
+        Some(last_path)
+    );
+    let file = items::migrate_renamed_file_path(&pool, lib_id, &next_path, "/media/new.MP4")
+        .await
+        .unwrap();
+    assert_eq!(file.affected_ids, vec![first]);
+    let renamed = items::get_by_id(&pool, first).await.unwrap().unwrap();
+    assert_eq!(renamed.container.as_deref(), Some("mp4"));
+    assert_eq!(renamed.path.as_deref(), Some("/media/new.MP4"));
+    emby_db::repo::libraries::delete(&pool, lib_id)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn concurrent_target_claim_rolls_back_entire_directory_rename() {
+    use emby_db::repo::items;
+
+    let pool = test_pool().await;
+    let lib_id = crate::common::insert_test_library(
+        &pool,
+        &format!("Rename race {}", Uuid::new_v4()),
+        "movies",
+    )
+    .await;
+    let mut movie = empty_media_insert("Movie".into(), "Movie", lib_id);
+    movie.path = Some("/before/a.mkv".into());
+    let a = items::insert(&pool, &movie).await.unwrap();
+    movie.path = Some("/before/b.mkv".into());
+    let b = items::insert(&pool, &movie).await.unwrap();
+    movie.path = Some("/elsewhere.mkv".into());
+    let other = items::insert(&pool, &movie).await.unwrap();
+
+    // An uncommitted target is invisible to the conflict check. The unique
+    // index must catch it after the first path has already been rewritten.
+    let mut writer = pool.begin().await.unwrap();
+    let pid = sqlx::query_scalar(
+        "UPDATE media_versions SET path = '/after/b.mkv' WHERE id = $1 RETURNING pg_backend_pid()",
+    )
+    .bind(other)
+    .fetch_one(&mut *writer)
+    .await
+    .unwrap();
+    let (renamed, ()) = tokio::join!(
+        items::migrate_renamed_directory_paths(&pool, lib_id, "/before", "/after"),
+        async {
+            crate::common::wait_for_blocked_query(&mut writer, pid)
+                .await
+                .unwrap();
+            writer.commit().await.unwrap();
+        },
+    );
+    let outcome = renamed.unwrap();
+    assert!(outcome.conflicted);
+    assert_eq!(outcome.migrated_count, 0);
+    assert!(outcome.affected_ids.is_empty());
+    for (id, path) in [
+        (a, "/before/a.mkv"),
+        (b, "/before/b.mkv"),
+        (other, "/after/b.mkv"),
+    ] {
+        assert_eq!(
+            items::get_by_id(&pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .path
+                .as_deref(),
+            Some(path)
+        );
+    }
+    emby_db::repo::libraries::delete(&pool, lib_id)
+        .await
+        .unwrap();
+}

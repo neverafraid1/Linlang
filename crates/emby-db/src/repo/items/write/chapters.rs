@@ -1,4 +1,13 @@
-use super::*;
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QuerySelect, TransactionTrait,
+    sea_query::{Expr, Func, LockType, Query, UpdateStatement, extension::postgres::PgExpr},
+};
+
+use super::{AppResult, JsonValue, PgPool};
+use crate::{
+    entities::media_versions::{Column as VerCol, Entity as MediaVersions},
+    orm::{orm_db, orm_err},
+};
 
 pub(super) fn extract_skip_marker_ticks(
     chapters: &JsonValue,
@@ -36,35 +45,45 @@ pub(super) fn extract_skip_marker_ticks(
 /// shared work metadata because chapter offsets may differ between versions,
 /// while keeping typed skip-marker columns synchronized for indexed lookups.
 pub async fn update_chapters(pool: &PgPool, id: i64, chapters: &JsonValue) -> AppResult<()> {
-    write_chapters(pool, id, chapters, extract_skip_marker_ticks(chapters)).await
+    let update = chapter_update(id, chapters.clone(), extract_skip_marker_ticks(chapters));
+    orm_db(pool).execute(&update).await.map_err(orm_err)?;
+    Ok(())
 }
 
-async fn write_chapters<'e, E>(
-    executor: E,
+fn chapter_update(
     id: i64,
-    chapters: &JsonValue,
+    chapters: JsonValue,
     (intro_start, intro_end, credits_start): (Option<i64>, Option<i64>, Option<i64>),
-) -> AppResult<()>
-where
-    E: sqlx::Executor<'e, Database = Postgres>,
-{
-    sqlx::query(
-        r#"UPDATE media_versions
-           SET chapters = $2,
-               intro_start_ticks = $3,
-               intro_end_ticks = $4,
-               credits_start_ticks = $5,
-               date_modified = NOW()
-           WHERE id = $1"#,
-    )
-    .bind(id)
-    .bind(chapters)
-    .bind(intro_start)
-    .bind(intro_end)
-    .bind(credits_start)
-    .execute(executor)
-    .await?;
-    Ok(())
+) -> UpdateStatement {
+    Query::update()
+        .table(MediaVersions)
+        .value(VerCol::Chapters, chapters)
+        .value(VerCol::IntroStartTicks, intro_start)
+        .value(VerCol::IntroEndTicks, intro_end)
+        .value(VerCol::CreditsStartTicks, credits_start)
+        .value(VerCol::DateModified, Expr::current_timestamp())
+        .and_where(VerCol::Id.eq(id))
+        .take()
+}
+
+// Serialize read-modify-write merges while allowing concurrent FK checks.
+async fn lock_chapters(tx: &DatabaseTransaction, id: i64) -> AppResult<Option<JsonValue>> {
+    MediaVersions::find_by_id(id)
+        .select_only()
+        .column(VerCol::Chapters)
+        .lock(LockType::NoKeyUpdate)
+        .into_tuple::<JsonValue>()
+        .one(tx)
+        .await
+        .map_err(orm_err)
+}
+
+fn version_extra_data() -> Expr {
+    Func::coalesce([
+        Expr::col(VerCol::ExtraData),
+        Expr::val(serde_json::json!({})),
+    ])
+    .into()
 }
 
 pub(super) fn is_skip_marker_entry(entry: &JsonValue) -> bool {
@@ -100,40 +119,34 @@ pub async fn merge_chapter_images(
     id: i64,
     chapter_entries: &[JsonValue],
 ) -> AppResult<bool> {
-    let mut tx = pool.begin().await?;
-    let Some(existing_chapters) = sqlx::query_scalar::<_, JsonValue>(
-        "SELECT chapters FROM media_versions WHERE id = $1 FOR UPDATE",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?
-    else {
-        tx.rollback().await?;
+    use sea_orm::ExprTrait;
+
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let Some(existing_chapters) = lock_chapters(&tx, id).await? else {
+        tx.rollback().await.map_err(orm_err)?;
         return Ok(false);
     };
 
-    let mut merged: Vec<JsonValue> = existing_chapters
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(is_skip_marker_entry)
-        .collect();
+    let mut merged = match existing_chapters {
+        JsonValue::Array(entries) => entries,
+        _ => Vec::new(),
+    };
+    merged.retain(is_skip_marker_entry);
     merged.extend(chapter_entries.iter().cloned());
     normalize_chapter_entries(&mut merged);
 
-    sqlx::query(
-        r#"UPDATE media_versions
-           SET chapters = $2,
-               extra_data = COALESCE(extra_data, '{}'::jsonb) - 'ChaptersProbedEmpty',
-               date_modified = NOW()
-           WHERE id = $1"#,
-    )
-    .bind(id)
-    .bind(JsonValue::Array(merged))
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
+    let mut update = Query::update();
+    update
+        .table(MediaVersions)
+        .value(VerCol::Chapters, JsonValue::Array(merged))
+        .value(
+            VerCol::ExtraData,
+            version_extra_data().sub(Expr::val("ChaptersProbedEmpty").cast_as("text")),
+        )
+        .value(VerCol::DateModified, Expr::current_timestamp())
+        .and_where(VerCol::Id.eq(id));
+    tx.execute(&update).await.map_err(orm_err)?;
+    tx.commit().await.map_err(orm_err)?;
     Ok(true)
 }
 
@@ -141,22 +154,21 @@ pub async fn merge_chapter_images(
 /// found no embedded chapters, so scheduled preview sweeps do not repeatedly
 /// spawn FFmpeg on chapterless videos until the file itself changes.
 pub async fn mark_chapters_probed_empty(pool: &PgPool, id: i64) -> AppResult<()> {
-    sqlx::query(
-        r#"UPDATE media_versions
-           SET extra_data = COALESCE(extra_data, '{}'::jsonb) || '{"ChaptersProbedEmpty": true}'::jsonb,
-               date_modified = NOW()
-           WHERE id = $1"#,
-    )
-    .bind(id)
-    .execute(pool)
-    .await?;
+    let mut update = Query::update();
+    update
+        .table(MediaVersions)
+        .value(
+            VerCol::ExtraData,
+            version_extra_data().concatenate(serde_json::json!({"ChaptersProbedEmpty": true})),
+        )
+        .value(VerCol::DateModified, Expr::current_timestamp())
+        .and_where(VerCol::Id.eq(id));
+    orm_db(pool).execute(&update).await.map_err(orm_err)?;
     Ok(())
 }
 
-/// Atomically merge detected intro/credits markers into `media_versions.chapters`
-/// and `media_versions.extra_data` without dropping `ImagePath` or other
-/// chapter fields, and without copying entity-level `extra_data` into
-/// `media_versions.extra_data`.
+/// Atomically merge detected intro/credits markers into the version's chapters
+/// and typed tick columns without dropping chapter images or copying entity data.
 pub async fn merge_intro_markers(
     pool: &PgPool,
     id: i64,
@@ -168,32 +180,23 @@ pub async fn merge_intro_markers(
         return Ok(false);
     }
 
-    let mut tx = pool.begin().await?;
-    let Some(existing_chapters) = sqlx::query_scalar::<_, JsonValue>(
-        "SELECT chapters FROM media_versions WHERE id = $1 FOR UPDATE",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?
-    else {
-        tx.rollback().await?;
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let Some(existing_chapters) = lock_chapters(&tx, id).await? else {
+        tx.rollback().await.map_err(orm_err)?;
         return Ok(false);
     };
 
-    let mut chapters: Vec<JsonValue> = if existing_chapters.is_null() {
-        Vec::new()
-    } else if let Some(array) = existing_chapters.as_array() {
-        array
-            .iter()
-            .filter(|entry| !is_skip_marker_entry(entry))
-            .cloned()
-            .collect()
-    } else {
-        tx.rollback().await?;
-        return Err(emby_core::error::AppError::InternalError(format!(
-            "Corrupt chapters JSONB for item {id}; aborting marker update"
-        )));
+    let mut chapters = match existing_chapters {
+        JsonValue::Null => Vec::new(),
+        JsonValue::Array(entries) => entries,
+        _ => {
+            tx.rollback().await.map_err(orm_err)?;
+            return Err(emby_core::error::AppError::InternalError(format!(
+                "Corrupt chapters JSONB for item {id}; aborting marker update"
+            )));
+        }
     };
+    chapters.retain(|entry| !is_skip_marker_entry(entry));
 
     let (intro_start, intro_end) = match valid_intro {
         Some((start, end)) => {
@@ -220,13 +223,12 @@ pub async fn merge_intro_markers(
     }
     normalize_chapter_entries(&mut chapters);
 
-    write_chapters(
-        &mut *tx,
+    let update = chapter_update(
         id,
-        &JsonValue::Array(chapters),
+        JsonValue::Array(chapters),
         (intro_start, intro_end, credits_start),
-    )
-    .await?;
-    tx.commit().await?;
+    );
+    tx.execute(&update).await.map_err(orm_err)?;
+    tx.commit().await.map_err(orm_err)?;
     Ok(true)
 }

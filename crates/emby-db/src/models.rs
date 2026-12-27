@@ -3,7 +3,6 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::Value as JsonValue;
-use sqlx::FromRow;
 use uuid::Uuid;
 
 // ============================================================
@@ -139,7 +138,7 @@ impl MediaItemRow {
 // users
 // ============================================================
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub struct UserRow {
     pub id: Uuid,
     pub name: String,
@@ -156,7 +155,7 @@ pub struct UserRow {
 // user_item_data
 // ============================================================
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub struct UserItemDataRow {
     pub user_id: Uuid,
     pub data_key: String,
@@ -175,7 +174,7 @@ pub struct UserItemDataRow {
 // libraries
 // ============================================================
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub struct LibraryRow {
     pub id: i64,
     pub name: String,
@@ -204,7 +203,7 @@ impl LibraryRow {
 // sessions
 // ============================================================
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub struct SessionRow {
     pub id: String,
     pub user_id: Option<Uuid>,
@@ -226,7 +225,7 @@ pub struct SessionRow {
 // devices
 // ============================================================
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub struct DeviceRow {
     pub internal_id: i64,
     pub id: String,
@@ -245,7 +244,7 @@ pub struct DeviceRow {
 // playlists
 // ============================================================
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub struct PlaylistRow {
     pub id: i64,
     pub name: String,
@@ -254,12 +253,11 @@ pub struct PlaylistRow {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub struct PlaylistItemRow {
     pub playlist_id: i64,
     pub entry_id: i64,
     pub data_key: String,
-    #[sqlx(default)]
     pub item_id: Option<i64>,
     pub sort_order: i32,
 }
@@ -268,7 +266,7 @@ pub struct PlaylistItemRow {
 // collections
 // ============================================================
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub struct CollectionRow {
     pub id: i64,
     pub name: String,
@@ -278,7 +276,6 @@ pub struct CollectionRow {
     pub provider_ids: JsonValue,
     pub is_locked: bool,
     pub date_modified: DateTime<Utc>,
-    #[sqlx(default)]
     pub pinyin_sort_name: String,
 }
 
@@ -286,12 +283,10 @@ pub struct CollectionRow {
 // images / user_images
 // ============================================================
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub struct ImageRow {
     pub id: i64,
-    #[sqlx(rename = "owner_id")]
     pub item_id: i64,
-    #[sqlx(default)]
     pub owner_type: Option<String>,
     pub image_type: String,
     pub image_index: i32,
@@ -303,7 +298,7 @@ pub struct ImageRow {
     pub format: Option<String>,
 }
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub struct UserImageRow {
     pub id: i64,
     pub user_id: Uuid,
@@ -321,7 +316,7 @@ pub struct UserImageRow {
 // activity_log
 // ============================================================
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub struct ActivityLogRow {
     pub id: i64,
     pub name: String,
@@ -339,7 +334,7 @@ pub struct ActivityLogRow {
 // api_keys
 // ============================================================
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub struct ApiKeyRow {
     pub id: i64,
     pub key: String,
@@ -358,7 +353,7 @@ pub struct ApiKeyRow {
 // user_notifications
 // ============================================================
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub struct UserNotificationRow {
     pub id: Uuid,
     pub notifier_key: String,
@@ -381,7 +376,7 @@ pub struct UserNotificationRow {
 // user_scrobble_accounts (Trakt & DuckLog)
 // ============================================================
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub struct UserScrobbleAccountRow {
     pub user_id: Uuid,
     pub provider: String,
@@ -415,7 +410,7 @@ pub struct EntityScrapeState {
     pub next_retry_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize, FromRow)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ScrapeQueueItem {
     pub item_id: i64,
     pub library_id: i64,
@@ -424,7 +419,6 @@ pub struct ScrapeQueueItem {
     pub production_year: Option<i32>,
     pub media_path: Option<String>,
     pub nfo_path: Option<String>,
-    #[sqlx(json)]
     pub image_paths: Vec<String>,
     pub force_title_search: bool,
     pub is_new: bool,
@@ -441,7 +435,7 @@ pub struct ScrapeQueueItem {
 // external_lists / external_list_items
 // ============================================================
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub struct ExternalListRow {
     pub id: i64,
     pub name: String,
@@ -475,7 +469,7 @@ impl ExternalListRow {
     }
 }
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub struct ExternalListItemRow {
     pub id: i64,
     pub list_id: i64,
@@ -498,7 +492,7 @@ pub struct ExternalListItemRow {
 // smart_collections
 // ============================================================
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub struct SmartCollectionRow {
     pub collection_id: i64,
     pub name: String,

@@ -1,4 +1,24 @@
-use super::*;
+use std::collections::HashSet;
+use std::path::Path;
+
+use sea_orm::{
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
+    DerivePartialModel, EntityTrait, ExprTrait, QueryFilter, QueryOrder, QuerySelect,
+    TransactionTrait,
+    sea_query::{Expr, LikeExpr, LockType, Query},
+};
+
+use super::{AppResult, JsonValue, PgPool, Uuid};
+use crate::{
+    entities::{
+        libraries::{Column as LibCol, Entity as Libraries},
+        media_presentations::{Column as PresCol, Entity as MediaPresentations},
+        media_versions::{Column as VerCol, Entity as MediaVersions},
+        metadata_scrape_queue::{Column as QueueCol, Entity as MetadataScrapeQueue},
+    },
+    orm::{col_eq_any, col_ne_all, orm_db, orm_err},
+    repo::items::lookup::directory_like_pattern,
+};
 
 /// Result of an in-place same-library path migration for a renamed file or directory.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -8,15 +28,62 @@ pub struct RenamedPathOutcome {
     pub conflicted: bool,
 }
 
-fn rewrite_media_sources_path(sources: &mut JsonValue, old_path: &str, new_path: &str) {
-    if let Some(arr) = sources.as_array_mut() {
-        for source in arr.iter_mut().filter_map(JsonValue::as_object_mut) {
-            if source
-                .get("Path")
-                .and_then(JsonValue::as_str)
-                .is_some_and(|p| p == old_path)
-            {
-                source.insert("Path".into(), JsonValue::String(new_path.to_string()));
+impl RenamedPathOutcome {
+    fn conflict() -> Self {
+        Self {
+            conflicted: true,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Rename<'a> {
+    File { old: &'a str, new: &'a str },
+    Directory { old: &'a str, new: &'a str },
+}
+
+impl Rename<'_> {
+    fn rewrite(self, path: &str) -> Option<String> {
+        match self {
+            Self::File { old, new } => (path == old).then(|| new.to_owned()),
+            Self::Directory { old, new } => rewrite_directory_child_path(path, old, new),
+        }
+    }
+
+    fn rewrite_json_path(self, value: &mut JsonValue) {
+        if let JsonValue::String(path) = value
+            && let Some(updated) = self.rewrite(path)
+        {
+            *path = updated;
+        }
+    }
+
+    fn rewrite_subtitles(self, streams: &mut JsonValue) {
+        if let Some(streams) = streams.as_array_mut() {
+            for stream in streams {
+                if stream
+                    .get("Type")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("Subtitle"))
+                    && stream.get("IsExternal").and_then(JsonValue::as_bool) != Some(false)
+                    && let Some(path) = stream.get_mut("Path")
+                {
+                    self.rewrite_json_path(path);
+                }
+            }
+        }
+    }
+
+    fn rewrite_sources(self, sources: &mut JsonValue) {
+        if let Some(sources) = sources.as_array_mut() {
+            for source in sources {
+                if let Some(path) = source.get_mut("Path") {
+                    self.rewrite_json_path(path);
+                }
+                if let Some(streams) = source.get_mut("MediaStreams") {
+                    self.rewrite_subtitles(streams);
+                }
             }
         }
     }
@@ -45,9 +112,8 @@ pub(crate) fn rewrite_directory_child_path(
     }
 }
 
-/// Update a single renamed media file's `path` in-place within `library_id` so
-/// its version ID, `user_item_data`, playlist/collection links, and metadata are
-/// preserved across file renames and same-library moves.
+/// Update a single renamed media file's path in place, preserving its identity
+/// and the user state associated with it.
 pub async fn migrate_renamed_file_path(
     pool: &PgPool,
     library_id: i64,
@@ -57,267 +123,306 @@ pub async fn migrate_renamed_file_path(
     if old_path == new_path {
         return Ok(RenamedPathOutcome::default());
     }
-    let mut tx = pool.begin().await?;
-    let existing: Option<(i64, JsonValue, Option<String>, Option<String>)> = sqlx::query_as(
-        r#"SELECT id, media_sources, container, strm_target
-           FROM media_versions
-           WHERE library_id = $1 AND path = $2
-           FOR UPDATE"#,
-    )
-    .bind(library_id)
-    .bind(old_path)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some((id, mut media_sources, container, strm_target)) = existing else {
-        tx.commit().await?;
-        return Ok(RenamedPathOutcome::default());
+    let rename = Rename::File {
+        old: old_path,
+        new: new_path,
     };
-
-    let target_exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM media_versions WHERE library_id = $1 AND path = $2 AND id <> $3)",
-    )
-    .bind(library_id)
-    .bind(new_path)
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if target_exists {
-        tx.rollback().await?;
-        return Ok(RenamedPathOutcome {
-            conflicted: true,
-            ..Default::default()
-        });
-    }
-
-    rewrite_media_sources_path(&mut media_sources, old_path, new_path);
-    let next_container = if strm_target.is_some() {
-        container
-    } else {
-        std::path::Path::new(new_path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase)
-            .or(container)
-    };
-
-    sqlx::query(
-        r#"UPDATE media_versions
-           SET path = $2,
-               media_sources = $3,
-               container = $4,
-               date_modified = NOW()
-           WHERE id = $1"#,
-    )
-    .bind(id)
-    .bind(new_path)
-    .bind(&media_sources)
-    .bind(&next_container)
-    .execute(&mut *tx)
-    .await?;
-
-    tx.commit().await?;
-    Ok(RenamedPathOutcome {
-        migrated_count: 1,
-        affected_ids: vec![id],
-        conflicted: false,
-    })
+    run_rename(&orm_db(pool), library_id, rename).await
 }
 
-/// Batch-update `path` for all rows in `library_id` at or beneath `old_dir` to
-/// their corresponding paths under `new_dir` inside one transaction, preserving
-/// all version IDs, watch progress, favorites, playlists, and collections.
+/// Batch-update paths at or beneath the old directory within one library.
 pub async fn migrate_renamed_directory_paths(
     pool: &PgPool,
     library_id: i64,
     old_dir: &str,
     new_dir: &str,
 ) -> AppResult<RenamedPathOutcome> {
-    let old_trimmed = old_dir.trim_end_matches('/');
-    let new_trimmed = new_dir.trim_end_matches('/');
-    if old_trimmed.is_empty() || new_trimmed.is_empty() || old_trimmed == new_trimmed {
+    let old = old_dir.trim_end_matches('/');
+    let new = new_dir.trim_end_matches('/');
+    if old.is_empty() || new.is_empty() || old == new {
         return Ok(RenamedPathOutcome::default());
     }
-    let pattern = super::super::lookup::directory_like_pattern(old_trimmed);
+    run_rename(&orm_db(pool), library_id, Rename::Directory { old, new }).await
+}
 
-    let mut tx = pool.begin().await?;
-    let rows: Vec<(i64, Option<String>, JsonValue, Option<String>)> = sqlx::query_as(
-        r#"SELECT id, path, media_sources, source_group
-           FROM media_versions
-           WHERE library_id = $1
-             AND (
-                 (path IS NOT NULL AND (path = $2 OR path LIKE $3 ESCAPE '\'))
-                 OR (source_group IS NOT NULL AND (source_group = $2 OR source_group LIKE $3 ESCAPE '\'))
-             )
-           ORDER BY id
-           FOR UPDATE"#,
+async fn run_rename(
+    db: &DatabaseConnection,
+    library_id: i64,
+    rename: Rename<'_>,
+) -> AppResult<RenamedPathOutcome> {
+    let tx = db.begin().await.map_err(orm_err)?;
+    let outcome = apply_rename(&tx, library_id, rename).await?;
+    if outcome.conflicted {
+        tx.rollback().await.map_err(orm_err)?;
+    } else {
+        tx.commit().await.map_err(orm_err)?;
+    }
+    Ok(outcome)
+}
+
+fn in_directory(col: impl ColumnTrait, dir: &str) -> Condition {
+    let pattern = LikeExpr::new(directory_like_pattern(dir)).escape('\\');
+    Condition::all().add(col.is_not_null()).add(
+        Condition::any()
+            .add(col.eq(dir))
+            .add(Expr::col(col.as_column_ref()).like(pattern)),
     )
-    .bind(library_id)
-    .bind(old_trimmed)
-    .bind(&pattern)
-    .fetch_all(&mut *tx)
-    .await?;
+}
 
-    if rows.is_empty() {
-        tx.commit().await?;
+#[derive(DerivePartialModel)]
+#[sea_orm(entity = "MediaVersions")]
+struct VersionPathQueryRow {
+    id: i64,
+    path: Option<String>,
+    source_group: Option<String>,
+    media_sources: JsonValue,
+    media_streams: JsonValue,
+    container: Option<String>,
+    strm_target: Option<String>,
+}
+
+async fn apply_rename(
+    tx: &DatabaseTransaction,
+    library_id: i64,
+    rename: Rename<'_>,
+) -> AppResult<RenamedPathOutcome> {
+    // Pin the library before taking version and presentation locks so a
+    // cascading library deletion cannot pass us in the opposite order.
+    Libraries::find_by_id(library_id)
+        .select_only()
+        .column(LibCol::Id)
+        .lock(LockType::KeyShare)
+        .into_tuple::<i64>()
+        .one(tx)
+        .await
+        .map_err(orm_err)?;
+
+    let candidates = match rename {
+        Rename::File { old, .. } => Condition::all().add(VerCol::Path.eq(old)),
+        Rename::Directory { old, .. } => Condition::any()
+            .add(in_directory(VerCol::Path, old))
+            .add(in_directory(VerCol::SourceGroup, old)),
+    };
+    let versions = MediaVersions::find()
+        .filter(VerCol::LibraryId.eq(library_id))
+        .filter(candidates)
+        .order_by_asc(VerCol::Id)
+        .lock_exclusive()
+        .into_partial_model::<VersionPathQueryRow>()
+        .all(tx)
+        .await
+        .map_err(orm_err)?;
+    if versions.is_empty() {
         return Ok(RenamedPathOutcome::default());
     }
 
-    let mut planned: Vec<(i64, String, String, JsonValue, Option<String>)> =
-        Vec::with_capacity(rows.len());
-    let mut group_only_updates: Vec<(i64, String)> = Vec::new();
-    let mut moving_ids: Vec<i64> = Vec::with_capacity(rows.len());
-    let mut new_paths_set: std::collections::HashSet<String> =
-        std::collections::HashSet::with_capacity(rows.len());
-    let mut old_paths_set: std::collections::HashSet<String> =
-        std::collections::HashSet::with_capacity(rows.len());
-
-    for (id, maybe_old_path, mut media_sources, old_source_group) in rows {
-        let rewritten_group = old_source_group
-            .as_deref()
-            .and_then(|sg| rewrite_directory_child_path(sg, old_trimmed, new_trimmed));
-        let next_source_group = rewritten_group.clone().or(old_source_group);
-
-        if let Some(old_path) = maybe_old_path
-            && let Some(new_path) =
-                rewrite_directory_child_path(&old_path, old_trimmed, new_trimmed)
+    let mut affected_ids = Vec::new();
+    let mut old_paths = HashSet::new();
+    let mut new_paths = HashSet::new();
+    for version in &versions {
+        if let Some(old) = version.path.as_deref()
+            && let Some(new) = rename.rewrite(old)
         {
-            if !new_paths_set.insert(new_path.clone()) {
-                tx.rollback().await?;
-                return Ok(RenamedPathOutcome {
-                    conflicted: true,
-                    ..Default::default()
-                });
+            if !new_paths.insert(new) {
+                return Ok(RenamedPathOutcome::conflict());
             }
-            old_paths_set.insert(old_path.clone());
-            moving_ids.push(id);
-            rewrite_media_sources_path(&mut media_sources, &old_path, &new_path);
-            planned.push((id, old_path, new_path, media_sources, next_source_group));
-        } else if let Some(new_sg) = rewritten_group {
-            group_only_updates.push((id, new_sg));
+            old_paths.insert(old);
+            affected_ids.push(version.id);
         }
     }
-
-    if planned.is_empty() && group_only_updates.is_empty() {
-        tx.commit().await?;
-        return Ok(RenamedPathOutcome::default());
-    }
-
-    if !planned.is_empty() {
-        let new_paths_vec: Vec<String> =
-            planned.iter().map(|(_, _, np, _, _)| np.clone()).collect();
-        let external_conflict: bool = sqlx::query_scalar(
-            r#"SELECT EXISTS(
-                   SELECT 1 FROM media_versions
-                   WHERE library_id = $1
-                     AND path = ANY($2)
-                     AND NOT (id = ANY($3))
-               )"#,
-        )
-        .bind(library_id)
-        .bind(&new_paths_vec)
-        .bind(&moving_ids)
-        .fetch_one(&mut *tx)
-        .await?;
-        if external_conflict {
-            tx.rollback().await?;
-            return Ok(RenamedPathOutcome {
-                conflicted: true,
-                ..Default::default()
-            });
-        }
-
-        // If any target path overlaps an old path within the same moving batch,
-        // stage through a unique sentinel prefix first to avoid transient unique-index conflicts.
-        let has_internal_overlap = planned
+    if !affected_ids.is_empty() {
+        let overlap = new_paths
             .iter()
-            .any(|(_, _, np, _, _)| old_paths_set.contains(np));
-        if has_internal_overlap {
-            let stage_prefix = format!("\0rename:{}:", Uuid::new_v4());
-            for (id, _, new_path, _, _) in &planned {
-                let staged = format!("{stage_prefix}{new_path}");
-                sqlx::query("UPDATE media_versions SET path = $2 WHERE id = $1")
-                    .bind(id)
-                    .bind(&staged)
-                    .execute(&mut *tx)
-                    .await?;
+            .any(|path| old_paths.contains(path.as_str()));
+        let conflict = MediaVersions::find()
+            .select_only()
+            .column(VerCol::Id)
+            .filter(VerCol::LibraryId.eq(library_id))
+            .filter(col_eq_any(
+                VerCol::Path,
+                new_paths.into_iter().collect::<Vec<_>>(),
+            ))
+            .filter(col_ne_all(VerCol::Id, affected_ids.clone()))
+            .into_tuple::<i64>()
+            .one(tx)
+            .await
+            .map_err(orm_err)?;
+        if conflict.is_some() {
+            return Ok(RenamedPathOutcome::conflict());
+        }
+        if overlap {
+            // Free overlapping paths first. PostgreSQL text cannot contain NUL.
+            let prefix = Uuid::new_v4();
+            for &id in &affected_ids {
+                MediaVersions::update_many()
+                    .col_expr(VerCol::Path, Expr::val(format!("rename:{prefix}:{id}")))
+                    .filter(VerCol::Id.eq(id))
+                    .exec(tx)
+                    .await
+                    .map_err(orm_err)?;
             }
         }
     }
 
-    let mut affected_ids = Vec::with_capacity(planned.len());
-    for (id, _, new_path, media_sources, next_source_group) in &planned {
-        sqlx::query(
-            r#"UPDATE media_versions
-                  SET path = $2,
-                      media_sources = $3,
-                      source_group = $4,
-                      date_modified = NOW()
-                WHERE id = $1"#,
-        )
-        .bind(id)
-        .bind(new_path)
-        .bind(media_sources)
-        .bind(next_source_group)
-        .execute(&mut *tx)
-        .await?;
-        affected_ids.push(*id);
-    }
-
-    for (id, new_sg) in &group_only_updates {
-        sqlx::query(
-            "UPDATE media_versions SET source_group = $2, date_modified = NOW() WHERE id = $1",
-        )
-        .bind(id)
-        .bind(new_sg)
-        .execute(&mut *tx)
-        .await?;
-    }
-
-    // Tier 2b (strictly after Tier 2a `media_versions` row locks): keep
-    // `media_presentations.source_group` aligned with the renamed directory prefix.
-    let presentation_rows: Vec<(i64, String)> = sqlx::query_as(
-        r#"SELECT id, source_group
-           FROM media_presentations
-           WHERE library_id = $1
-             AND source_group IS NOT NULL
-             AND (source_group = $2 OR source_group LIKE $3 ESCAPE '\')
-           ORDER BY id
-           FOR UPDATE"#,
-    )
-    .bind(library_id)
-    .bind(old_trimmed)
-    .bind(&pattern)
-    .fetch_all(&mut *tx)
-    .await?;
-    for (presentation_id, old_sg) in presentation_rows {
-        if let Some(new_sg) = rewrite_directory_child_path(&old_sg, old_trimmed, new_trimmed) {
-            sqlx::query(
-                "UPDATE media_presentations SET source_group = $2, date_modified = NOW() WHERE id = $1",
-            )
-            .bind(presentation_id)
-            .bind(&new_sg)
-            .execute(&mut *tx)
-            .await?;
+    for version in versions {
+        if let Err(err) = update_renamed_version(tx, version, rename).await {
+            // A concurrent insert can claim a target after the preflight check.
+            if err.sqlstate_code().as_deref() == Some("23505") {
+                return Ok(RenamedPathOutcome::conflict());
+            }
+            return Err(err);
         }
     }
-
-    tx.commit().await?;
+    if let Rename::Directory { old, new } = rename {
+        rename_presentations(tx, library_id, old, new).await?;
+    }
+    if !affected_ids.is_empty() {
+        rename_queued_paths(tx, library_id, &affected_ids, rename).await?;
+    }
     Ok(RenamedPathOutcome {
-        migrated_count: planned.len(),
+        migrated_count: affected_ids.len(),
         affected_ids,
         conflicted: false,
     })
 }
 
+async fn update_renamed_version(
+    tx: &DatabaseTransaction,
+    mut version: VersionPathQueryRow,
+    rename: Rename<'_>,
+) -> AppResult<()> {
+    let mut update = Query::update();
+    update
+        .table(MediaVersions)
+        .value(VerCol::DateModified, Expr::current_timestamp())
+        .and_where(VerCol::Id.eq(version.id));
+
+    if let Some(path) = version.path.as_deref().and_then(|p| rename.rewrite(p)) {
+        rename.rewrite_sources(&mut version.media_sources);
+        rename.rewrite_subtitles(&mut version.media_streams);
+        if matches!(rename, Rename::File { .. }) && version.strm_target.is_none() {
+            let container = Path::new(&path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .or(version.container);
+            update.value(VerCol::Container, container);
+        }
+        update
+            .value(VerCol::Path, path)
+            .value(VerCol::MediaSources, version.media_sources)
+            .value(VerCol::MediaStreams, version.media_streams);
+    }
+    if matches!(rename, Rename::Directory { .. })
+        && let Some(group) = version
+            .source_group
+            .as_deref()
+            .and_then(|g| rename.rewrite(g))
+    {
+        update.value(VerCol::SourceGroup, group);
+    }
+    tx.execute(&update).await.map_err(orm_err)?;
+    Ok(())
+}
+
+// Tier 2b: take presentation locks only after all Tier 2a version locks.
+async fn rename_presentations(
+    tx: &DatabaseTransaction,
+    library_id: i64,
+    old: &str,
+    new: &str,
+) -> AppResult<()> {
+    let presentations = MediaPresentations::find()
+        .select_only()
+        .columns([PresCol::Id, PresCol::SourceGroup])
+        .filter(PresCol::LibraryId.eq(library_id))
+        .filter(in_directory(PresCol::SourceGroup, old))
+        .order_by_asc(PresCol::Id)
+        .lock_exclusive()
+        .into_tuple::<(i64, String)>()
+        .all(tx)
+        .await
+        .map_err(orm_err)?;
+    for (id, group) in presentations {
+        if let Some(group) = rewrite_directory_child_path(&group, old, new) {
+            MediaPresentations::update_many()
+                .col_expr(PresCol::SourceGroup, Expr::val(group))
+                .col_expr(PresCol::DateModified, Expr::current_timestamp())
+                .filter(PresCol::Id.eq(id))
+                .exec(tx)
+                .await
+                .map_err(orm_err)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(DerivePartialModel)]
+#[sea_orm(entity = "MetadataScrapeQueue")]
+struct QueuedPathQueryRow {
+    item_id: i64,
+    media_path: Option<String>,
+    nfo_path: Option<String>,
+    image_paths: JsonValue,
+}
+
+async fn rename_queued_paths(
+    tx: &DatabaseTransaction,
+    library_id: i64,
+    ids: &[i64],
+    rename: Rename<'_>,
+) -> AppResult<()> {
+    let queued = MetadataScrapeQueue::find()
+        .filter(QueueCol::LibraryId.eq(library_id))
+        .filter(col_eq_any(QueueCol::ItemId, ids.to_vec()))
+        .order_by_asc(QueueCol::ItemId)
+        .lock_exclusive()
+        .into_partial_model::<QueuedPathQueryRow>()
+        .all(tx)
+        .await
+        .map_err(orm_err)?;
+    for mut row in queued {
+        for path in [&mut row.media_path, &mut row.nfo_path]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(updated) = rename.rewrite(path) {
+                *path = updated;
+            }
+        }
+        if let Some(images) = row.image_paths.as_array_mut() {
+            for image in images {
+                rename.rewrite_json_path(image);
+            }
+        }
+        MetadataScrapeQueue::update_many()
+            .col_expr(QueueCol::MediaPath, Expr::val(row.media_path))
+            .col_expr(QueueCol::NfoPath, Expr::val(row.nfo_path))
+            .col_expr(QueueCol::ImagePaths, Expr::val(row.image_paths))
+            .col_expr(QueueCol::UpdatedAt, Expr::current_timestamp())
+            .filter(QueueCol::ItemId.eq(row.item_id))
+            .exec(tx)
+            .await
+            .map_err(orm_err)?;
+    }
+    Ok(())
+}
+
 /// Update the stored path on a version row (e.g. binding a synthetic Series or
 /// Season container to its canonical library folder path).
 pub async fn update_version_path(pool: &PgPool, id: i64, path: &str) -> AppResult<()> {
-    sqlx::query(
-        "UPDATE media_versions SET path = $2, date_modified = NOW() WHERE id = $1 AND path IS DISTINCT FROM $2",
-    )
-    .bind(id)
-    .bind(path)
-    .execute(pool)
-    .await?;
-    Ok(())
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    MediaVersions::update_many()
+        .col_expr(VerCol::Path, Expr::val(path))
+        .col_expr(VerCol::DateModified, Expr::current_timestamp())
+        .filter(VerCol::Id.eq(id))
+        .filter(
+            Condition::any()
+                .add(VerCol::Path.is_null())
+                .add(VerCol::Path.ne(path)),
+        )
+        .exec(&tx)
+        .await
+        .map_err(orm_err)?;
+    tx.commit().await.map_err(orm_err)
 }

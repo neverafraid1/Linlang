@@ -1,22 +1,30 @@
-//! Media probe engine — extracts technical metadata from media files using ffmpeg-sys-next.
+//! Resolve media metadata from sidecars and optional native FFmpeg probes.
 //!
 //! All FFI calls are wrapped in `tokio::task::spawn_blocking` to avoid blocking
 //! the async runtime. Concurrent probes are limited by a Semaphore.
 
 mod codec;
+#[cfg(feature = "native-probe")]
 mod native;
+#[cfg(feature = "native-probe")]
+mod native_codec;
 mod parse;
 mod pipeline;
 mod sidecar;
 
 use codec::*;
+#[cfg(feature = "native-probe")]
 use native::*;
+#[cfg(feature = "native-probe")]
+use native_codec::*;
 pub use parse::*;
 pub use pipeline::*;
 pub use sidecar::*;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+#[cfg(feature = "native-probe")]
+use std::sync::OnceLock;
 
 use emby_core::error::{AppError, AppResult};
 use emby_dto::enums::{MediaProtocol, MediaSourceType, MediaStreamType, SubtitleDeliveryMethod};
@@ -24,8 +32,10 @@ use emby_dto::media_source::{MediaSourceInfo, MediaStream};
 use serde_json::{Map, Value};
 use tokio::sync::Semaphore;
 
+#[cfg(feature = "native-probe")]
 use crate::command::{REMOTE_IO_TIMEOUT_MICROS, supports_rw_timeout};
 use crate::strm::MediaSource;
+#[cfg(feature = "native-probe")]
 use crate::strm::redact_media_url;
 
 const MAX_MEDIAINFO_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;

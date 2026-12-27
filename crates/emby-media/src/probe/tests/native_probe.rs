@@ -1,5 +1,55 @@
 use super::*;
 
+struct OwnedCodecParameters(*mut ffmpeg_sys_next::AVCodecParameters);
+
+impl OwnedCodecParameters {
+    fn new() -> Self {
+        // SAFETY: `avcodec_parameters_alloc` returns a zero/default-initialized struct or NULL.
+        let ptr = unsafe { ffmpeg_sys_next::avcodec_parameters_alloc() };
+        assert!(!ptr.is_null(), "avcodec_parameters_alloc returned null");
+        Self(ptr)
+    }
+
+    fn as_ptr(&self) -> *const ffmpeg_sys_next::AVCodecParameters {
+        self.0
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut ffmpeg_sys_next::AVCodecParameters {
+        self.0
+    }
+}
+
+impl Drop for OwnedCodecParameters {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by `avcodec_parameters_alloc`.
+            unsafe {
+                ffmpeg_sys_next::avcodec_parameters_free(&mut self.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn preserves_aac_lc_profile_and_positive_video_levels() {
+    assert_eq!(
+        audio_profile_name(
+            ffmpeg_sys_next::AVCodecID::AV_CODEC_ID_AAC,
+            AV_PROFILE_AAC_LOW
+        ),
+        Some("LC")
+    );
+    assert_eq!(
+        audio_profile_name(
+            ffmpeg_sys_next::AVCodecID::AV_CODEC_ID_DTS,
+            AV_PROFILE_DTS_HD_MA_X
+        ),
+        Some("DTS:X")
+    );
+    assert_eq!(codec_level(41), Some(41.0));
+    assert_eq!(codec_level(0), None);
+}
+
 #[tokio::test]
 async fn probe_interrupt_callback_aborts_stalled_remote_and_expired_local_probes() {
     // 1. Remote stalled HTTP endpoint: accepts TCP connection, never sends bytes.

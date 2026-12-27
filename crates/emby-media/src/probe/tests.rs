@@ -1,55 +1,5 @@
 use super::*;
 
-struct OwnedCodecParameters(*mut ffmpeg_sys_next::AVCodecParameters);
-
-impl OwnedCodecParameters {
-    fn new() -> Self {
-        // SAFETY: `avcodec_parameters_alloc` returns a zero/default-initialized struct or NULL.
-        let ptr = unsafe { ffmpeg_sys_next::avcodec_parameters_alloc() };
-        assert!(!ptr.is_null(), "avcodec_parameters_alloc returned null");
-        Self(ptr)
-    }
-
-    fn as_ptr(&self) -> *const ffmpeg_sys_next::AVCodecParameters {
-        self.0
-    }
-
-    fn as_mut_ptr(&mut self) -> *mut ffmpeg_sys_next::AVCodecParameters {
-        self.0
-    }
-}
-
-impl Drop for OwnedCodecParameters {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was allocated by `avcodec_parameters_alloc`.
-            unsafe {
-                ffmpeg_sys_next::avcodec_parameters_free(&mut self.0);
-            }
-        }
-    }
-}
-
-#[test]
-fn preserves_aac_lc_profile_and_positive_video_levels() {
-    assert_eq!(
-        audio_profile_name(
-            ffmpeg_sys_next::AVCodecID::AV_CODEC_ID_AAC,
-            AV_PROFILE_AAC_LOW
-        ),
-        Some("LC")
-    );
-    assert_eq!(
-        audio_profile_name(
-            ffmpeg_sys_next::AVCodecID::AV_CODEC_ID_DTS,
-            AV_PROFILE_DTS_HD_MA_X
-        ),
-        Some("DTS:X")
-    );
-    assert_eq!(codec_level(41), Some(41.0));
-    assert_eq!(codec_level(0), None);
-}
-
 #[test]
 fn source_id_is_deterministic() {
     let id1 = generate_source_id("/media/movie.mkv");
@@ -390,4 +340,153 @@ fn ffprobe_sidecar_derives_hdr_sdr_video_range_and_remote_probe_without_size_is_
     );
 }
 
+#[cfg(not(feature = "native-probe"))]
+fn playback_request<'a>(
+    source: &'a MediaSource,
+    probe_semaphore: &'a Arc<Semaphore>,
+) -> MediaProbeRequest<'a> {
+    MediaProbeRequest {
+        intent: ProbeIntent::Playback,
+        source,
+        media_path: None,
+        data_dir: Path::new("."),
+        prefer_sidecar: false,
+        persist_mode: emby_core::state::MediaInfoPersistMode::Off,
+        allow_live_probe: true,
+        allow_remote_strm_probe: false,
+        remote_strm_interval_ms: 0,
+        probe_semaphore,
+        background_cpu_budget: None,
+        background_probe_gate: None,
+        remote_strm_throttle: None,
+        known_sibling_sidecar: None,
+        check_central_sidecar: false,
+        known_local_file_size: None,
+    }
+}
+
+#[cfg(not(feature = "native-probe"))]
+#[tokio::test]
+async fn native_probe_unavailable_returns_typed_error_before_acquiring_permits() {
+    let source = MediaSource::local("/media/movie.mkv");
+    let probe_semaphore = Arc::new(Semaphore::new(0));
+    let gate = Arc::new(emby_core::concurrency::DynamicGate::new(1));
+    let _held_permit = gate.acquire().await;
+    let request = MediaProbeRequest {
+        intent: ProbeIntent::ForceRefresh,
+        background_probe_gate: Some(&gate),
+        ..playback_request(&source, &probe_semaphore)
+    };
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        resolve_media_probe(request),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(AppError::NativeProbeUnavailable)));
+}
+
+#[cfg(not(feature = "native-probe"))]
+#[tokio::test]
+async fn no_native_probe_still_accepts_complete_playback_sidecar() {
+    let dir = std::env::temp_dir().join(format!(
+        "linlang-playback-sidecar-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let strm_path = dir.join("movie.strm");
+    let target = "https://cdn.example.invalid/movie.mkv";
+    std::fs::write(&strm_path, target).unwrap();
+    std::fs::write(
+        dir.join("movie-mediainfo.json"),
+        r#"{
+            "format": {"format_name": "matroska", "duration": "120.0", "size": "120000000"},
+            "streams": [
+                {
+                    "index": 0, "codec_type": "video", "codec_name": "h264",
+                    "width": 1920, "height": 1080
+                },
+                {"index": 1, "codec_type": "audio", "codec_name": "aac", "channels": 2}
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let source = MediaSource::from_resolved_strm_target(target);
+    let probe_semaphore = Arc::new(Semaphore::new(0));
+    let request = MediaProbeRequest {
+        media_path: Some(&strm_path),
+        data_dir: &dir,
+        prefer_sidecar: true,
+        ..playback_request(&source, &probe_semaphore)
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        resolve_media_probe(request),
+    )
+    .await;
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let result = result.unwrap();
+    let Ok(Some(res)) = result else {
+        panic!("expected playback sidecar, got {result:?}");
+    };
+    assert!(res.is_complete_for_playback());
+    let [video, audio] = res.source_info.media_streams.as_slice() else {
+        panic!("expected one video and one audio stream");
+    };
+    assert_eq!((video.width, video.height), (Some(1920), Some(1080)));
+    assert_eq!(audio.codec.as_deref(), Some("aac"));
+}
+
+#[cfg(not(feature = "native-probe"))]
+#[tokio::test]
+async fn no_native_probe_respects_live_probe_and_remote_scan_policy() {
+    let probe_semaphore = Arc::new(Semaphore::new(0));
+    let local = MediaSource::local("/media/movie.mkv");
+    let playback = MediaProbeRequest {
+        allow_live_probe: false,
+        ..playback_request(&local, &probe_semaphore)
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        resolve_media_probe(playback),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Ok(None)));
+
+    let remote = MediaSource::from_resolved_strm_target("https://cdn.example.invalid/movie.mkv");
+    let scan_request = MediaProbeRequest {
+        intent: ProbeIntent::Scan,
+        allow_remote_strm_probe: false,
+        ..playback_request(&remote, &probe_semaphore)
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        resolve_media_probe(scan_request),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Ok(None)));
+}
+
+#[cfg(not(feature = "native-probe"))]
+#[tokio::test]
+async fn no_native_probe_rejects_unsupported_remote_protocol() {
+    let source = MediaSource::from_resolved_strm_target("ftp://cdn.example.invalid/movie.mkv");
+    let probe_semaphore = Arc::new(Semaphore::new(0));
+    let request = playback_request(&source, &probe_semaphore);
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        resolve_media_probe(request),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(AppError::ValidationError(_))));
+}
+
+#[cfg(feature = "native-probe")]
 mod native_probe;

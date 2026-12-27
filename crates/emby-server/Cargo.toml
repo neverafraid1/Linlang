@@ -11,6 +11,11 @@ workspace = true
 name = "linlang-server"
 path = "src/main.rs"
 
+[features]
+default = ["native-probe"]
+native-probe = ["emby-media/native-probe"]
+ffmpeg-static = ["native-probe", "emby-media/ffmpeg-static"]
+
 [dependencies]
 emby-app = { path = "../emby-app" }
 emby-core = { path = "../emby-core" }

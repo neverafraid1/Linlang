@@ -112,7 +112,9 @@ jobs:
             pkg-config \
             libavcodec-dev \
             libavformat-dev \
-            libavutil-dev
+            libavutil-dev \
+            ffmpeg
+          ffmpeg -version
 
       - name: Test PostgreSQL and Emby comparison guards
         run: |
@@ -122,6 +124,30 @@ jobs:
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
+
+      - name: Verify builds without native FFmpeg probing
+        run: |
+          set -euo pipefail
+          tree="$(cargo tree -p emby-media --locked --no-default-features -e normal,build,dev)"
+          if grep -Fq 'ffmpeg-sys-next' <<< "$tree"; then
+            echo "Unexpected native FFmpeg dependency" >&2
+            exit 1
+          fi
+          cargo check -p emby-media --no-default-features --locked
+          cargo test -p emby-media --no-default-features --locked
+          cargo clippy -p emby-media --all-targets --no-default-features --locked -- -D warnings
+          cargo check -p emby-app --locked
+          cargo check -p emby-api --locked
+          cargo check -p linlang-server --no-default-features --locked
+
+      - name: Verify native FFmpeg probing
+        run: |
+          set -euo pipefail
+          cargo tree -p linlang-server --locked --features native-probe | grep -F 'ffmpeg-sys-next'
+          cargo clippy -p emby-media --all-targets --features native-probe --locked -- -D warnings
+          cargo test -p emby-media --features native-probe --locked
+          cargo test -p linlang-server --features native-probe --locked \
+            jemalloc_process_probes_real_media_clip_via_libavformat_without_crash
 
       - name: Run Rust lints
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

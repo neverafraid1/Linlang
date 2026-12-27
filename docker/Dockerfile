@@ -136,8 +136,8 @@ RUN mkdir -p crates/emby-core/src crates/emby-dto/src crates/emby-db/src \
     echo "pub fn placeholder() {}" > crates/emby-api/src/lib.rs && \
     echo "fn main() {}" > crates/emby-server/src/main.rs && \
     echo "" > tests/integration.rs && \
-    if [ "$BUILD_MODE" = "debug" ]; then cargo build --bin linlang-server; \
-    elif [ "$BUILD_MODE" = "release" ]; then cargo build --release --bin linlang-server; \
+    if [ "$BUILD_MODE" = "debug" ]; then cargo build --locked --package linlang-server --bin linlang-server --features native-probe; \
+    elif [ "$BUILD_MODE" = "release" ]; then cargo build --release --locked --package linlang-server --bin linlang-server --features native-probe; \
     else echo "Unsupported BUILD_MODE: $BUILD_MODE" >&2; exit 1; fi
 
 # Copy actual source code
@@ -168,8 +168,8 @@ RUN --mount=type=secret,id=linlang_trakt_client_id \
     mkdir -p /out && \
     export LINLANG_TRAKT_CLIENT_ID="$(cat /run/secrets/linlang_trakt_client_id 2>/dev/null || true)" && \
     export LINLANG_DUCKLOG_CLIENT_ID="$(cat /run/secrets/linlang_ducklog_client_id 2>/dev/null || true)" && \
-    if [ "$BUILD_MODE" = "debug" ]; then cargo build --bin linlang-server && cp target/debug/linlang-server /out/linlang-server; \
-    elif [ "$BUILD_MODE" = "release" ]; then cargo build --release --bin linlang-server && cp target/release/linlang-server /out/linlang-server; \
+    if [ "$BUILD_MODE" = "debug" ]; then cargo build --locked --package linlang-server --bin linlang-server --features native-probe && cp target/debug/linlang-server /out/linlang-server; \
+    elif [ "$BUILD_MODE" = "release" ]; then cargo build --release --locked --package linlang-server --bin linlang-server --features native-probe && cp target/release/linlang-server /out/linlang-server; \
     else echo "Unsupported BUILD_MODE: $BUILD_MODE" >&2; exit 1; fi
 
 # Local builds compile `web-builder` and `builder` automatically.

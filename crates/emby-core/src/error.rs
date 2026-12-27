@@ -56,6 +56,9 @@ pub enum AppError {
     #[error("媒体探测错误: {path} - {reason}")]
     MediaProbeError { path: String, reason: String },
 
+    #[error("Native media probing is unavailable in this build")]
+    NativeProbeUnavailable,
+
     #[error("转码错误: {0}")]
     TranscodeError(String),
 
@@ -137,7 +140,7 @@ impl IntoResponse for AppError {
             AppError::DatabaseError(_) | AppError::OrmDatabaseError { .. } => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "DatabaseError")
             }
-            AppError::MediaProbeError { .. } => {
+            AppError::MediaProbeError { .. } | AppError::NativeProbeUnavailable => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "MediaProbeError")
             }
             AppError::TranscodeError(_) => (StatusCode::INTERNAL_SERVER_ERROR, "TranscodeError"),
@@ -151,6 +154,7 @@ impl IntoResponse for AppError {
             | AppError::DatabaseError(_)
             | AppError::OrmDatabaseError { .. }
             | AppError::MediaProbeError { .. }
+            | AppError::NativeProbeUnavailable
             | AppError::TranscodeError(_)
             | AppError::IoError(_) => {
                 tracing::error!(error = %self, error_code, "request failed");
@@ -235,6 +239,26 @@ mod tests {
         assert_eq!(orm_json["error_code"], "DatabaseError");
         assert_eq!(orm_json["message"], "Internal server error");
         assert!(!String::from_utf8_lossy(&orm_body).contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn native_probe_unavailable_does_not_expose_internal_build_details() {
+        let err = AppError::NativeProbeUnavailable;
+        assert!(matches!(err, AppError::NativeProbeUnavailable));
+        assert!(err.to_string().contains("Native media probing"));
+
+        let response = err.into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let raw = std::str::from_utf8(&body).unwrap();
+        let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(value["error_code"], "MediaProbeError");
+        assert_eq!(value["message"], "Internal server error");
+
+        let lowercase = raw.to_ascii_lowercase();
+        for detail in ["native", "build", "unavailable", "ffmpeg"] {
+            assert!(!lowercase.contains(detail), "response leaked {detail}");
+        }
     }
 
     #[tokio::test]

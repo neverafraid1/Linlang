@@ -42,6 +42,22 @@ pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> AppResult<Option
         ));
     }
 
+    resolve_live_probe(req, resolved_target).await
+}
+
+#[cfg(not(feature = "native-probe"))]
+async fn resolve_live_probe(
+    _req: MediaProbeRequest<'_>,
+    _resolved_target: String,
+) -> AppResult<Option<ProbeResult>> {
+    Err(AppError::NativeProbeUnavailable)
+}
+
+#[cfg(feature = "native-probe")]
+async fn resolve_live_probe(
+    req: MediaProbeRequest<'_>,
+    resolved_target: String,
+) -> AppResult<Option<ProbeResult>> {
     // 2. Acquire background concurrency permits BEFORE taking the shared
     // process-wide FFmpeg `probe_semaphore` so waiting/sleeping background
     // scan tasks never starve foreground `PlaybackInfo` probes:
@@ -113,6 +129,7 @@ pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> AppResult<Option
     Ok(Some(result))
 }
 
+#[cfg(feature = "native-probe")]
 async fn complete_probe_metadata(result: &mut ProbeResult, input: &str, is_remote: bool) {
     if is_remote && result.source_info.size.is_none() {
         result.source_info.size = remote_content_length(input).await;
@@ -125,6 +142,7 @@ async fn complete_probe_metadata(result: &mut ProbeResult, input: &str, is_remot
     }
 }
 
+#[cfg(feature = "native-probe")]
 async fn remote_content_length(url: &str) -> Option<i64> {
     // Probes can be triggered in batches after a scan. Reuse keep-alive
     // connections rather than opening a new TCP/TLS connection for every

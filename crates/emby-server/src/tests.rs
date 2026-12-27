@@ -4053,6 +4053,7 @@ fn disable_transparent_huge_pages_sets_prctl_flag() {
     );
 }
 
+#[cfg(feature = "native-probe")]
 #[tokio::test]
 async fn jemalloc_process_probes_real_media_clip_via_libavformat_without_crash() {
     let ffmpeg_check = std::process::Command::new("ffmpeg")

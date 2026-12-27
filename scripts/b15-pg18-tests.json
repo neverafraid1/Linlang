@@ -1,5 +1,11 @@
 {
   "ci_groups": {
+    "app": {
+      "database": "linlang_ci_app_test",
+      "environment": "TEST_DATABASE_URL",
+      "filter": "tasks::pg18::",
+      "package": "emby-app"
+    },
     "server": {
       "database": "linlang_ci_server_test",
       "environment": "TEST_DATABASE_URL",
@@ -71,14 +77,19 @@
     {
       "destinations": [
         {
-          "ci_group": "server",
-          "package": "linlang-server",
-          "test": "tests::dropped_manual_dispatch_on_full_queue_leaves_task_idle"
+          "ci_group": "app",
+          "package": "emby-app",
+          "test": "tasks::pg18::dropped_manual_dispatch_on_full_task_queue_leaves_task_idle"
+        },
+        {
+          "ci_group": "app",
+          "package": "emby-app",
+          "test": "tasks::pg18::full_fs_queue_does_not_block_non_scan_task_dispatch"
         }
       ],
       "environment": "TEST_DATABASE_URL",
       "kind": "pg18",
-      "notes": "Migrate to emby-app::tasks::pg18 in W1.",
+      "notes": "Migrated and split into emby-app::tasks::pg18.",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "dropped_manual_dispatch_on_full_queue_leaves_task_idle"
@@ -411,14 +422,14 @@
     {
       "destinations": [
         {
-          "ci_group": "server",
-          "package": "linlang-server",
-          "test": "tests::startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_slots"
+          "ci_group": "app",
+          "package": "emby-app",
+          "test": "tasks::pg18::startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_slots"
         }
       ],
       "environment": "TEST_DATABASE_URL",
       "kind": "pg18",
-      "notes": "Migrate to emby-app::tasks::pg18 in W1.",
+      "notes": "Migrated to emby-app::tasks::pg18.",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_slots"

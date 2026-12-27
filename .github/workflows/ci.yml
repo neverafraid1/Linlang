@@ -231,7 +231,7 @@ jobs:
         env:
           POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
         run: |
-          for db in linlang_db_unit_test linlang_ci_server_test linlang_ci_integration_test; do
+          for db in linlang_db_unit_test linlang_ci_app_test linlang_ci_server_test linlang_ci_integration_test; do
             docker exec "$POSTGRES_CONTAINER" createdb -U linlang -T linlang_ci_test "$db"
           done
 
@@ -240,6 +240,12 @@ jobs:
           TEST_DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/linlang_db_unit_test
           DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/linlang_db_unit_test
         run: cargo test --package emby-db --locked -- --ignored
+
+      - name: Test application task runtime against PostgreSQL 18
+        env:
+          TEST_DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/linlang_ci_app_test
+        run: |
+          cargo test --package emby-app --lib --locked tasks::pg18:: -- --ignored --test-threads=1
 
       - name: Test server workers against PostgreSQL 18
         env:

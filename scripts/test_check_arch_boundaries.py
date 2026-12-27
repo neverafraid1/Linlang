@@ -1886,17 +1886,22 @@ path = "external.rs"
             + [(SCANNER_SERVICE, name) for name in W0_SCANNER_ORIGINS],
         )
         self.assertCountEqual(ledger["w1_migration_origins"], W1_MIGRATION_ORIGINS)
-        destinations = [
-            dest for entry in tests for dest in entry["destinations"]
-            if dest["package"] == "linlang-server"
-        ]
-        self.assertEqual(len(destinations), 28)
-        self.assertEqual(
-            self.guard.collect_ignored_pg_tests(root, "linlang-server"),
-            {dest["test"] for dest in destinations},
-        )
+        destinations = [dest for entry in tests for dest in entry["destinations"]]
+        server_tests = {dest["test"] for dest in destinations if dest["package"] == "linlang-server"}
+        self.assertEqual(len(server_tests), 26)
+        self.assertEqual(server_tests, self.guard.collect_ignored_pg_tests(root, "linlang-server"))
+
+        app_filter = ledger["ci_groups"]["app"]["filter"]
+        self.assertEqual(app_filter, "tasks::pg18::")
+        migrated = {dest["test"] for dest in destinations if dest["package"] == "emby-app"}
+        self.assertEqual(len(migrated), 3)
+        self.assertTrue(all(test.startswith(app_filter) for test in migrated))
+        app_pg_tests = self.guard.collect_ignored_pg_tests(root, "emby-app")
+        self.assertLessEqual(migrated, app_pg_tests)
+        self.assertTrue(all(test.startswith(app_filter) for test in app_pg_tests))
+
         self.assertEqual(len(ledger["excluded_tests"]), 5)
-        for package in ("emby-app", "emby-core", "emby-clouddrive"):
+        for package in ("emby-core", "emby-clouddrive"):
             with self.subTest(package=package):
                 self.assertEqual(self.guard.collect_ignored_pg_tests(root, package), set())
         self.assertEqual(list(self.guard.pg18_ledger_violations(root)), [])

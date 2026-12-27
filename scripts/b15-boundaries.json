@@ -4424,6 +4424,10 @@
       "count": 2,
       "wave": "W3"
     },
+    "emby-app / tasks::service / db / AppState / db": {
+      "count": 1,
+      "wave": "W2"
+    },
     "emby-app / track_selection::persistence / persist_reported_track_fingerprint / AppState / db": {
       "count": 1,
       "wave": "W3"

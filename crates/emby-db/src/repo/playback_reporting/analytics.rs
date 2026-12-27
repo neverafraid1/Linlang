@@ -121,9 +121,10 @@ pub async fn query_overview_totals(
         )
         .column_as(count_method(method.like("Transcode%")), "transcode_count")
         .column_as(count_method(other), "other_method_count")
-        .into_model::<PlaybackOverviewTotals>()
+        .into_model::<super::PlaybackOverviewTotalsQueryRow>()
         .one(&orm_db(pool))
         .await
+        .map(|row| row.map(PlaybackOverviewTotals::from))
         .map_err(orm_err)?;
     Ok(row.unwrap_or_default())
 }
@@ -138,9 +139,10 @@ pub async fn query_daily_totals(
         .column_as(total_seconds(), "total_duration_secs")
         .group_by(Expr::col(Alias::new("day")))
         .order_by_asc(Expr::col(Alias::new("day")))
-        .into_model::<DailyTotalRow>()
+        .into_model::<super::DailyTotalQueryRow>()
         .all(&orm_db(pool))
         .await
+        .map(|rows| rows.into_iter().map(Into::into).collect())
         .map_err(orm_err)
 }
 
@@ -166,9 +168,10 @@ pub async fn query_daily_user_usage(
         .group_by(Expr::col(Alias::new("day")))
         .order_by_asc(Expr::col(Alias::new("user_id_raw")))
         .order_by_asc(Expr::col(Alias::new("day")))
-        .into_model::<DailyUserUsageRow>()
+        .into_model::<super::DailyUserUsageQueryRow>()
         .all(&orm_db(pool))
         .await
+        .map(|rows| rows.into_iter().map(Into::into).collect())
         .map_err(orm_err)
 }
 
@@ -271,9 +274,10 @@ pub async fn query_breakdown_with_limit(
         .order_by_desc(Expr::col(Alias::new("count")))
         .order_by_asc(Expr::col(Alias::new("label")))
         .limit(limit.map(|n| Ord::max(n, 0) as u64))
-        .into_model::<BreakdownRow>()
+        .into_model::<super::BreakdownQueryRow>()
         .all(&orm_db(pool))
         .await
+        .map(|rows| rows.into_iter().map(Into::into).collect())
         .map_err(orm_err)
 }
 
@@ -330,9 +334,10 @@ async fn query_top_media_ranking(
            ORDER BY g.time_secs DESC, g.count DESC, m.media_label ASC"#,
         limit.map(|n| Ord::max(n, 1)),
     );
-    MediaRankingRow::find_by_statement(stmt)
+    super::MediaRankingQueryRow::find_by_statement(stmt)
         .all(&orm_db(pool))
         .await
+        .map(|rows| rows.into_iter().map(Into::into).collect())
         .map_err(orm_err)
 }
 
@@ -428,9 +433,10 @@ pub async fn query_user_activity_summary_with_limit(
            ORDER BY {order}"#
     );
     let stmt = ranking_statement(filtered, &ranking, limit.map(|n| Ord::max(n, 0)));
-    UserActivitySummaryRow::find_by_statement(stmt)
+    super::UserActivitySummaryQueryRow::find_by_statement(stmt)
         .all(&orm_db(pool))
         .await
+        .map(|rows| rows.into_iter().map(Into::into).collect())
         .map_err(orm_err)
 }
 
@@ -479,9 +485,10 @@ pub async fn query_user_playlist(
             .order_by_desc(Column::Id)
     };
     query
-        .into_model::<UserPlaylistRow>()
+        .into_model::<super::UserPlaylistQueryRow>()
         .all(&orm_db(pool))
         .await
+        .map(|rows| rows.into_iter().map(Into::into).collect())
         .map_err(orm_err)
 }
 
@@ -529,9 +536,10 @@ pub async fn query_user_day_items(
     activity_rows(stats_filter_condition(filter))
         .order_by_asc(Column::StartedAt)
         .order_by_asc(Column::Id)
-        .into_model::<PlaybackActivityRow>()
+        .into_model::<super::PlaybackActivityQueryRow>()
         .all(&orm_db(pool))
         .await
+        .map(|rows| rows.into_iter().map(Into::into).collect())
         .map_err(orm_err)
 }
 
@@ -601,9 +609,10 @@ pub async fn query_history_page(
         .order_by_desc(Column::Id)
         .limit(filter.limit.clamp(1, 200) as u64)
         .offset(Ord::max(filter.start_index, 0) as u64)
-        .into_model::<PlaybackActivityRow>()
+        .into_model::<super::PlaybackActivityQueryRow>()
         .all(&db)
         .await
+        .map(|rows| rows.into_iter().map(Into::into).collect())
         .map_err(orm_err)?;
     Ok((rows, total))
 }
@@ -658,9 +667,10 @@ async fn asset_buckets(pool: &PgPool, label: Expr) -> AppResult<Vec<AssetBucketR
         .group_by(Expr::col(Alias::new("label")))
         .order_by_desc(Expr::col(Alias::new("count")))
         .order_by_asc(Expr::col(Alias::new("label")))
-        .into_model::<AssetBucketRow>()
+        .into_model::<super::AssetBucketQueryRow>()
         .all(&orm_db(pool))
         .await
+        .map(|rows| rows.into_iter().map(Into::into).collect())
         .map_err(orm_err)
 }
 

@@ -1,6 +1,6 @@
 //! Shared version write primitives. Acquire advisory locks (source group,
 //! presentation, provider identities, then user-data scopes) before any rows.
-//! Replacement writes pin the library FOR KEY SHARE before locking versions.
+//! Inserts and replacements pin the library FOR KEY SHARE before locking versions.
 //! Lock versions, presentations, then entities in ascending ID order within
 //! each table. User and curation state follows all three media tables.
 
@@ -17,6 +17,7 @@ use sea_orm::{
 use crate::{
     entities::{
         images,
+        libraries::{Column as LibCol, Entity as Libraries},
         media_entities::{Column as EntCol, Entity as MediaEntities},
         media_entity_provider_ids,
         media_presentations::{Column as PresCol, Entity as Presentations},
@@ -92,42 +93,75 @@ pub(super) async fn lock_version_scope_advisory(
         .and_where(VerCol::Id.eq(version_id))
         .take();
 
-    let mut locked_source_group = None;
-    let mut locked_presentation = None;
-    for _ in 0..4 {
-        let scope = ScopeQueryRow::find_by_statement(DbBackend::Postgres.build(&query))
-            .one(tx)
+    let read_scope = async |sp: &DatabaseTransaction| {
+        ScopeQueryRow::find_by_statement(DbBackend::Postgres.build(&query))
+            .one(sp)
             .await
             .map_err(orm_err)?
-            .ok_or_else(|| orm_err(DbErr::RecordNotFound("version scope".into())))?;
-        let group = scope
+            .ok_or_else(|| orm_err(DbErr::RecordNotFound("version scope".into())))
+    };
+    for _ in 0..4 {
+        // A failed attempt must release the presentation before requesting
+        // a different source group. RELEASE retains the successful locks.
+        let sp = tx.begin().await.map_err(orm_err)?;
+        let scope = read_scope(&sp).await?;
+        if let Some(group) = scope
             .source_group
             .as_deref()
             .map(str::trim)
-            .filter(|g| !g.is_empty());
-        let presentation_id = scope.presentation_id;
-        if locked_presentation == Some(presentation_id) && locked_source_group.as_deref() == group {
-            return Ok((
-                presentation_id,
-                scope.library_id,
-                scope.item_type,
-                scope.is_synthetic,
-            ));
-        }
-        if let Some(group) = group
-            && locked_source_group.as_deref() != Some(group)
+            .filter(|g| !g.is_empty())
         {
-            lock_source_group(tx, scope.library_id, &scope.item_type, group).await?;
-            locked_source_group = Some(group.to_owned());
+            lock_source_group(&sp, scope.library_id, &scope.item_type, group).await?;
         }
-        if locked_presentation != Some(presentation_id) {
-            lock_presentation(tx, presentation_id).await?;
-            locked_presentation = Some(presentation_id);
+        lock_presentation(&sp, scope.presentation_id).await?;
+        let live = read_scope(&sp).await?;
+        if live.source_group != scope.source_group || live.presentation_id != scope.presentation_id
+        {
+            sp.rollback().await.map_err(orm_err)?;
+            continue;
         }
+        sp.commit().await.map_err(orm_err)?;
+        return Ok((
+            live.presentation_id,
+            live.library_id,
+            live.item_type,
+            live.is_synthetic,
+        ));
     }
     Err(AppError::InternalError(
         "Media version presentation changed repeatedly while acquiring locks".into(),
     ))
+}
+
+/// Take the insert's library FK lock before a cascade can reach media rows.
+pub(super) async fn pin_library_key_share(
+    tx: &DatabaseTransaction,
+    library_id: i64,
+) -> AppResult<()> {
+    Libraries::find_by_id(library_id)
+        .select_only()
+        .column(LibCol::Id)
+        .lock(LockType::KeyShare)
+        .into_tuple::<i64>()
+        .one(tx)
+        .await
+        .map_err(orm_err)?
+        .ok_or_else(|| AppError::NotFound(format!("Library {library_id} not found")))?;
+    Ok(())
+}
+
+pub(super) async fn entity_version_ids(
+    tx: &DatabaseTransaction,
+    entity_id: i64,
+) -> AppResult<Vec<i64>> {
+    MediaVersions::find()
+        .select_only()
+        .column(VerCol::Id)
+        .filter(VerCol::EntityId.eq(entity_id))
+        .into_tuple::<i64>()
+        .all(tx)
+        .await
+        .map_err(orm_err)
 }
 
 fn mixed_lock_plan(update_ids: &[i64], share_only_ids: &[i64]) -> Vec<(i64, LockType)> {
@@ -691,6 +725,88 @@ mod tests {
         ))
     }
 
+    async fn try_advisory_lock(probe: &DatabaseTransaction, key: String) -> TestResult<bool> {
+        // arch-guard: allow-raw-sql(PG18 nonblocking transaction advisory lock probe on the exact hashed key)
+        let stmt = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
+            [key.into()],
+        );
+        Ok(probe
+            .query_one_raw(stmt)
+            .await?
+            .ok_or("missing probe")?
+            .try_get_by_index(0)?)
+    }
+
+    async fn wait_for_peer(blocker: &DatabaseTransaction) -> TestResult {
+        // arch-guard: allow-raw-sql(PG18 pg_blocking_pids synchronizes the test with the waiting transaction)
+        let waiting = Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT EXISTS (SELECT FROM pg_locks
+                 WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+        );
+        while !blocker
+            .query_one_raw(waiting.clone())
+            .await?
+            .ok_or("missing lock observation")?
+            .try_get_by_index::<bool>(0)?
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL 18"]
+    async fn advisory_retry_releases_the_previous_group_on_rename_or_clear() -> TestResult {
+        for next in [Some("renamed"), None] {
+            let (db, f) = seed_family().await?;
+            // Only a singleton presentation can lose its source group.
+            if next.is_none() {
+                MediaVersions::delete_by_id(f.second).exec(&db).await?;
+            }
+            let blocker = db.begin().await?;
+            lock_presentation(&blocker, f.presentation).await?;
+            let editor = db.begin().await?;
+            let rename = async {
+                // The editor has taken G1 and is waiting on the presentation.
+                wait_for_peer(&blocker).await?;
+                Presentations::update_many()
+                    .col_expr(PresCol::SourceGroup, Expr::val(next.map(str::to_owned)))
+                    .filter(PresCol::Id.eq(f.presentation))
+                    .exec(&blocker)
+                    .await?;
+                MediaVersions::update_many()
+                    .col_expr(VerCol::SourceGroup, Expr::val(next.map(str::to_owned)))
+                    .filter(VerCol::PresentationId.eq(f.presentation))
+                    .exec(&blocker)
+                    .await?;
+                blocker.commit().await?;
+                TestResult::Ok(())
+            };
+            let lock =
+                async { TestResult::Ok(lock_version_scope_advisory(&editor, f.first).await?) };
+            let (scope, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::try_join!(lock, rename)
+            })
+            .await??;
+            assert_eq!(scope, (f.presentation, f.library, "Movie".into(), false));
+
+            let probe = db.begin().await?;
+            let group = |name: &str| format!("source-group:{}:Movie:{name}", f.library);
+            assert!(try_advisory_lock(&probe, group(&format!("group-{}", f.library))).await?);
+            if let Some(name) = next {
+                assert!(!try_advisory_lock(&probe, group(name)).await?);
+            }
+            assert!(!try_advisory_lock(&probe, format!("presentation:{}", f.presentation)).await?);
+            probe.rollback().await?;
+            editor.rollback().await?;
+            libraries::Entity::delete_by_id(f.library).exec(&db).await?;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires PostgreSQL 18"]
     async fn advisory_and_mixed_locks_serialize_opposite_orders() -> TestResult {
@@ -713,19 +829,7 @@ mod tests {
             format!("{}:Movie:imdb:tt1", f.library),
             format!("{}:Movie:tmdb:123", f.library),
         ] {
-            // arch-guard: allow-raw-sql(PG18 nonblocking transaction advisory lock probe on the exact hashed key)
-            let stmt = Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
-                [key.into()],
-            );
-            assert!(
-                !probe
-                    .query_one_raw(stmt)
-                    .await?
-                    .ok_or("missing probe")?
-                    .try_get_by_index::<bool>(0)?
-            );
+            assert!(!try_advisory_lock(&probe, key).await?);
         }
         let all = [f.first, f.second, f.parent];
         let rows =
@@ -801,20 +905,7 @@ mod tests {
         let blocker = db.begin().await?;
         lock_versions_ordered_mixed(&blocker, &[f.first], &[]).await?;
         let grow_family = async {
-            // arch-guard: allow-raw-sql(PG18 pg_blocking_pids synchronizes the test with the waiting family SELECT)
-            let waiting = Statement::from_string(
-                DbBackend::Postgres,
-                "SELECT EXISTS (SELECT FROM pg_locks
-                 WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
-            );
-            while !blocker
-                .query_one_raw(waiting.clone())
-                .await?
-                .ok_or("missing lock observation")?
-                .try_get_by_index::<bool>(0)?
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            wait_for_peer(&blocker).await?;
             media_versions::ActiveModel {
                 library_id: Set(f.library),
                 entity_id: Set(f.entity),

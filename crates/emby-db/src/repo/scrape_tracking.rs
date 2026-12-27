@@ -1,18 +1,21 @@
 //! Scrape history belongs to the canonical entity. Pending work belongs to a version.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 use emby_core::error::{AppError, AppResult};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DbBackend, DerivePartialModel, EntityTrait, ExprTrait,
     FromQueryResult, JoinType, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait,
-    Statement, TransactionTrait, prelude::DateTimeWithTimeZone, sea_query::Expr,
+    Statement, TransactionTrait,
+    prelude::DateTimeWithTimeZone,
+    sea_query::{Expr, LockType},
 };
 use sqlx::PgPool;
 
 use crate::{
     entities::{
+        libraries::{Column as LibCol, Entity as Libraries},
         media_entities::{Column as EntCol, Entity as MediaEntities},
         media_versions,
         metadata_scrape_queue::{
@@ -159,38 +162,111 @@ pub async fn enqueue_scrape_queue_items(
     if items.is_empty() {
         return Ok(0);
     }
-    let payload = serde_json::to_value(items)
-        .map_err(|e| AppError::InternalError(format!("serialize scrape queue items: {e}")))?;
+    use media_versions::{Column as VerCol, Entity as MediaVersions};
+
+    let mut candidates = BTreeMap::new();
+    for item in items {
+        candidates.entry(item.item_id).or_insert(item);
+    }
     let db = orm_db(pool);
-    // arch-guard: allow-raw-sql(PG18 jsonb_to_recordset atomic join-filtered batch upsert with boolean OR conflict merge)
-    let result = db
+    let tx = db.begin().await.map_err(orm_err)?;
+    // Follow library cascades and version deletion in the same order. SHARE
+    // also waits for a rename's NO KEY UPDATE before reading its final path.
+    let libraries: BTreeSet<_> = candidates.values().map(|item| item.library_id).collect();
+    let pinned = Libraries::find()
+        .select_only()
+        .column(LibCol::Id)
+        .filter(col_eq_any(LibCol::Id, Vec::from_iter(libraries)))
+        .order_by_asc(LibCol::Id)
+        .lock(LockType::KeyShare)
+        .into_tuple::<i64>()
+        .all(&tx)
+        .await
+        .map_err(orm_err)?;
+    let versions = MediaVersions::find()
+        .select_only()
+        .columns([
+            VerCol::Id,
+            VerCol::LibraryId,
+            VerCol::EntityId,
+            VerCol::Path,
+        ])
+        .filter(col_eq_any(
+            VerCol::Id,
+            candidates.keys().copied().collect::<Vec<_>>(),
+        ))
+        .filter(col_eq_any(VerCol::LibraryId, pinned))
+        .order_by_asc(VerCol::Id)
+        .lock_shared()
+        .into_tuple::<(i64, i64, i64, Option<String>)>()
+        .all(&tx)
+        .await
+        .map_err(orm_err)?;
+    let entities: Vec<_> = versions.iter().map(|v| v.2).collect();
+    let eligible: HashSet<_> = MediaEntities::find()
+        .select_only()
+        .column(EntCol::Id)
+        .filter(col_eq_any(EntCol::Id, entities))
+        .filter(EntCol::IsLocked.eq(false))
+        .filter(entity_not_in_backoff_condition())
+        .into_tuple::<i64>()
+        .all(&tx)
+        .await
+        .map_err(orm_err)?
+        .into_iter()
+        .collect();
+
+    let mut batch = Vec::with_capacity(versions.len());
+    let mut stale = Vec::new();
+    for (id, library, entity, path) in versions {
+        let item = candidates[&id];
+        if library != item.library_id || !eligible.contains(&entity) {
+            continue;
+        }
+        let mut item = item.clone();
+        if item.media_path.is_some() && item.media_path != path {
+            // The scanner captured pre-rename companions. Drop them for new
+            // rows and retain the queue's already rewritten paths on conflict.
+            stale.push(id);
+            item.nfo_path = None;
+            item.image_paths.clear();
+        }
+        item.media_path = path;
+        batch.push(item);
+    }
+    if batch.is_empty() {
+        tx.commit().await.map_err(orm_err)?;
+        return Ok(0);
+    }
+    let payload = serde_json::to_value(batch)
+        .map_err(|e| AppError::InternalError(format!("serialize scrape queue items: {e}")))?;
+    // arch-guard: allow-raw-sql(PG18 ordered jsonb_to_recordset upsert preserves companions for stale scanner snapshots)
+    let result = tx
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             r#"INSERT INTO metadata_scrape_queue AS q
                    (item_id, library_id, item_type, name, production_year, media_path,
                     nfo_path, image_paths, force_title_search, is_new)
-               SELECT DISTINCT ON (i.item_id)
-                      i.item_id, i.library_id, i.item_type, i.name, i.production_year,
-                      COALESCE(i.media_path, v.path), i.nfo_path, i.image_paths,
+               SELECT i.item_id, i.library_id, i.item_type, i.name, i.production_year,
+                      i.media_path, i.nfo_path, i.image_paths,
                       i.force_title_search, i.is_new
                FROM jsonb_to_recordset($1::jsonb) AS i(
                    item_id bigint, library_id bigint, item_type text, name text, production_year int,
                    media_path text, nfo_path text, image_paths jsonb, force_title_search bool, is_new bool
                )
-               JOIN media_versions v ON v.id = i.item_id AND v.library_id = i.library_id
-               JOIN media_entities e ON e.id = v.entity_id
-               WHERE NOT e.is_locked AND (e.scrape_next_retry_at IS NULL OR e.scrape_next_retry_at <= NOW())
                ORDER BY i.item_id
                ON CONFLICT (item_id) DO UPDATE SET
                    name = EXCLUDED.name, item_type = EXCLUDED.item_type,
                    production_year = EXCLUDED.production_year, media_path = EXCLUDED.media_path,
-                   nfo_path = EXCLUDED.nfo_path, image_paths = EXCLUDED.image_paths,
+                   nfo_path = CASE WHEN q.item_id = ANY($2::bigint[]) THEN q.nfo_path ELSE EXCLUDED.nfo_path END,
+                   image_paths = CASE WHEN q.item_id = ANY($2::bigint[]) THEN q.image_paths ELSE EXCLUDED.image_paths END,
                    force_title_search = EXCLUDED.force_title_search OR q.force_title_search,
                    is_new = EXCLUDED.is_new OR q.is_new, updated_at = NOW()"#,
-            [payload.into()],
+            [payload.into(), stale.into()],
         ))
         .await
         .map_err(orm_err)?;
+    tx.commit().await.map_err(orm_err)?;
     Ok(result.rows_affected())
 }
 

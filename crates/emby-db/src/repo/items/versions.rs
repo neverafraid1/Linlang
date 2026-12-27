@@ -11,7 +11,7 @@
 //!    - 1c: `{library_id}:{item_type}:{provider}:{external_id}` (ascending order)
 //!    - 1d: `udk:{scope}` cross-library key scopes (ascending order, Enrich only)
 //! 2. Row locks strictly bottom-up, ascending by `id`:
-//!    - Replacement inserts take `FOR KEY SHARE` on the library before 2a
+//!    - Inserts and replacements take `FOR KEY SHARE` on the library before 2a
 //!      to serialize with library deletion and its cascading writes.
 //!    - 2a: `media_versions` (`ORDER BY id`, including FK parent/series/season
 //!      version rows with `FOR SHARE` alongside mutated versions with `FOR UPDATE`)
@@ -475,7 +475,7 @@ async fn provider_conflict_tx(
 /// `entity_id` and return the filtered `provider_ids` JSONB with any rejected
 /// conflicting providers removed.
 #[allow(clippy::too_many_arguments)]
-async fn bind_canonical_provider_ids(
+pub(super) async fn bind_canonical_provider_ids(
     transaction: &DatabaseTransaction,
     entity_id: i64,
     library_id: i64,
@@ -628,14 +628,8 @@ async fn lock_canonical_rows(
     // Moving the primary may promote a sibling in a different presentation.
     // Lock those candidates before the entity, so the deferred ownership FK
     // never has to wait on a reassignment holding a sibling at commit.
-    let mut version_ids_to_update = MediaVersions::find()
-        .select_only()
-        .column(VerCol::Id)
-        .filter(VerCol::EntityId.eq(current_entity_id))
-        .into_tuple::<i64>()
-        .all(transaction)
-        .await
-        .map_err(orm_err)?;
+    let mut version_ids_to_update =
+        locks::entity_version_ids(transaction, current_entity_id).await?;
     if let Some(target_id) = target_synthetic_version_id {
         version_ids_to_update.push(target_id);
     }
@@ -659,12 +653,19 @@ async fn lock_canonical_rows(
         .one(transaction)
         .await
         .map_err(orm_err)?;
-    let share_only_versions: Vec<i64> = parent_fk_versions
+    let mut share_only_versions: Vec<i64> = parent_fk_versions
         .into_iter()
         .flat_map(|(parent_id, series_id, season_id)| {
             [parent_id, series_id, season_id].into_iter().flatten()
         })
         .collect();
+    // A redirect also refreshes the destination primary. Its deferred FK
+    // can reference any surviving version, including another presentation.
+    let mut membership_entities = vec![current_entity_id];
+    if let Some(target) = matching_entity_id.filter(|&id| id != current_entity_id) {
+        membership_entities.push(target);
+        share_only_versions.extend(locks::entity_version_ids(transaction, target).await?);
+    }
     let locked_versions = locks::lock_versions_ordered_mixed(
         transaction,
         &version_ids_to_update,
@@ -690,33 +691,31 @@ async fn lock_canonical_rows(
         presentations_to_lock.extend(locked_versions.iter().map(|(_, pid)| *pid));
     }
     locks::lock_presentations_ordered(transaction, &presentations_to_lock).await?;
-    let mut entities_to_lock = vec![current_entity_id];
+    let mut entities_to_lock = membership_entities.clone();
     let mut locked_descendant_entity_ids = Vec::new();
     let mut source_series_child_entities = Vec::new();
-    if let Some(target_entity_id) = matching_entity_id
-        && target_entity_id != current_entity_id
+    if matching_entity_id.is_some_and(|id| id != current_entity_id)
+        && is_synthetic
+        && matches!(item_type, "Series" | "Season")
     {
-        entities_to_lock.push(target_entity_id);
-        if is_synthetic && matches!(item_type, "Series" | "Season") {
-            let child_entities = MediaEntities::find()
-                .select_only()
-                .column(EntCol::Id)
-                .filter(
-                    Condition::any()
-                        .add(EntCol::ParentId.eq(version_id))
-                        .add(EntCol::SeriesId.eq(version_id))
-                        .add(EntCol::SeasonId.eq(version_id)),
-                )
-                .into_tuple::<i64>()
-                .all(transaction)
-                .await
-                .map_err(orm_err)?;
-            if item_type == "Series" {
-                locked_descendant_entity_ids.extend(child_entities.iter().copied());
-                source_series_child_entities.extend(child_entities.iter().copied());
-            }
-            entities_to_lock.extend(child_entities);
+        let child_entities = MediaEntities::find()
+            .select_only()
+            .column(EntCol::Id)
+            .filter(
+                Condition::any()
+                    .add(EntCol::ParentId.eq(version_id))
+                    .add(EntCol::SeriesId.eq(version_id))
+                    .add(EntCol::SeasonId.eq(version_id)),
+            )
+            .into_tuple::<i64>()
+            .all(transaction)
+            .await
+            .map_err(orm_err)?;
+        if item_type == "Series" {
+            locked_descendant_entity_ids.extend(child_entities.iter().copied());
+            source_series_child_entities.extend(child_entities.iter().copied());
         }
+        entities_to_lock.extend(child_entities);
     }
     if item_type == "Series" {
         let mut series_version_ids = vec![version_id];
@@ -742,7 +741,11 @@ async fn lock_canonical_rows(
     let locked_entities = locks::lock_entities_ordered(transaction, &entities_to_lock).await?;
 
     let locked_ids: Vec<_> = locked_versions.iter().map(|v| v.0).collect();
-    if !locks::version_membership_locked(transaction, &[current_entity_id], &locked_ids).await? {
+    if !membership_entities
+        .iter()
+        .all(|id| locked_entities.contains(id))
+        || !locks::version_membership_locked(transaction, &membership_entities, &locked_ids).await?
+    {
         return Ok(None);
     }
     let live = locks::required_entity_id_for_version_tx(transaction, version_id).await?;
@@ -954,7 +957,10 @@ async fn resolve_without_provider_change(
     }))
 }
 
-async fn synthetic_version_id(tx: &DatabaseTransaction, entity_id: i64) -> AppResult<Option<i64>> {
+pub(super) async fn synthetic_version_id(
+    tx: &DatabaseTransaction,
+    entity_id: i64,
+) -> AppResult<Option<i64>> {
     MediaVersions::find()
         .select_only()
         .column(VerCol::Id)

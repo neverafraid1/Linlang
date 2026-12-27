@@ -1356,3 +1356,264 @@ async fn concurrent_target_claim_rolls_back_entire_directory_rename() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn canonical_redirect_locks_destination_versions_before_primary_edit() -> anyhow::Result<()> {
+    use crate::common::{insert_test_library, test_pool_with_size, wait_for_blocked_query};
+    use emby_db::repo::{items, libraries};
+
+    let pool = test_pool_with_size(3).await;
+    let suffix = Uuid::new_v4();
+    let library = insert_test_library(&pool, &format!("redirect-{suffix}"), "movies").await;
+    let mut movie = empty_media_insert("Destination".into(), "Movie", library);
+    movie.source_group = Some("destination".into());
+    movie.path = Some(format!("/{suffix}/primary.mkv"));
+    let (primary, entity, _) = items::insert_with_status(&pool, &movie).await?;
+    movie.path = Some(format!("/{suffix}/sibling.mkv"));
+    let sibling = items::insert(&pool, &movie).await?;
+    let identity = items::MediaItemUpdate {
+        provider_ids: Some(json!({"Tmdb": suffix.to_string()})),
+        ..Default::default()
+    };
+    items::update_metadata(&pool, primary, &identity).await?;
+    movie.source_group = None;
+    movie.path = Some(format!("/{suffix}/source.mkv"));
+    let source = items::insert(&pool, &movie).await?;
+
+    // Stop the redirect at the destination entity. It must already hold
+    // SHARE on both primary candidates, even in an ordinary Movie family.
+    let mut barrier = pool.begin().await?;
+    let pid =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM media_entities WHERE id=$1 FOR UPDATE")
+            .bind(entity)
+            .fetch_one(&mut *barrier)
+            .await?;
+    let (redirect, edit) = tokio::join!(items::update_metadata(&pool, source, &identity), async {
+        let (writer, query) = wait_for_blocked_query(&mut barrier, pid).await?;
+        assert!(query.contains("media_entities"), "{query}");
+        let unlocked: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM media_versions WHERE id = ANY($1) FOR NO KEY UPDATE SKIP LOCKED",
+        )
+        .bind(vec![primary, sibling])
+        .fetch_all(&mut *barrier)
+        .await?;
+        assert!(
+            unlocked.is_empty(),
+            "unlocked destination versions: {unlocked:?}"
+        );
+        let title = items::MediaItemUpdate {
+            name: Some("Edited primary".into()),
+            ..Default::default()
+        };
+        let (edited, released) =
+            tokio::join!(items::update_metadata(&pool, primary, &title), async {
+                let (_, query) = wait_for_blocked_query(&mut barrier, writer).await?;
+                assert!(
+                    query.contains("media_versions") && query.contains("FOR UPDATE"),
+                    "{query}"
+                );
+                barrier.commit().await?;
+                anyhow::Ok(())
+            });
+        released?;
+        anyhow::Ok(edited?)
+    });
+    assert_eq!(redirect?, source);
+    assert_eq!(edit?, primary);
+    let moved = items::get_by_id(&pool, source).await?.unwrap();
+    assert_eq!(moved.entity_id, entity);
+    assert_eq!(moved.name, "Edited primary");
+    libraries::delete(&pool, library).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn ordinary_sibling_insert_pins_library_before_presentation() -> anyhow::Result<()> {
+    use crate::common::{insert_test_library, test_pool_with_size, wait_for_blocked_query};
+    use emby_core::error::AppError;
+    use emby_db::repo::{items, libraries};
+
+    let pool = test_pool_with_size(3).await;
+    let suffix = Uuid::new_v4();
+    let library = insert_test_library(&pool, &format!("sibling-{suffix}"), "movies").await;
+    let mut row = empty_media_insert("Sibling".into(), "Movie", library);
+    row.source_group = Some("directory".into());
+    row.path = Some(format!("/{suffix}/first.mkv"));
+    let (_, entity, _) = items::insert_with_status(&pool, &row).await?;
+    row.path = Some(format!("/{suffix}/second.mkv"));
+    let mut barrier = pool.begin().await?;
+    let pid = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM media_presentations WHERE entity_id=$1 FOR UPDATE",
+    )
+    .bind(entity)
+    .fetch_one(&mut *barrier)
+    .await?;
+    let (inserted, deleted) = tokio::join!(items::insert_with_status(&pool, &row), async {
+        let (writer, query) = wait_for_blocked_query(&mut barrier, pid).await?;
+        assert!(query.contains("media_presentations"), "{query}");
+        sqlx::query("SELECT id FROM libraries WHERE id=$1 FOR NO KEY UPDATE NOWAIT")
+            .bind(library)
+            .fetch_one(&pool)
+            .await?;
+        let (delete, release) = tokio::join!(libraries::delete(&pool, library), async {
+            let (_, query) = wait_for_blocked_query(&mut barrier, writer).await?;
+            assert!(
+                query.contains("libraries") && query.contains("FOR UPDATE"),
+                "{query}"
+            );
+            barrier.commit().await?;
+            anyhow::Ok(())
+        });
+        release?;
+        delete?;
+        anyhow::Ok(())
+    });
+    let (version, owner, created) = inserted?;
+    deleted?;
+    assert_eq!(owner, entity);
+    assert!(!created);
+    assert!(items::get_by_id(&pool, version).await?.is_none());
+    assert!(matches!(
+        items::insert(&pool, &row).await,
+        Err(AppError::NotFound(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn mixed_enqueue_waits_for_version_delete_before_touching_queue() -> anyhow::Result<()> {
+    use crate::common::{insert_test_library, test_pool_with_size, wait_for_blocked_query};
+    use emby_db::{
+        models::ScrapeQueueItem,
+        repo::{items, libraries, scrape_tracking},
+    };
+
+    let pool = test_pool_with_size(3).await;
+    let suffix = Uuid::new_v4();
+    let library = insert_test_library(&pool, &format!("queue-delete-{suffix}"), "movies").await;
+    let mut movie = empty_media_insert("Movie".into(), "Movie", library);
+    movie.source_group = Some("directory".into());
+    movie.path = Some(format!("/{suffix}/a.mkv"));
+    let (a, entity, _) = items::insert_with_status(&pool, &movie).await?;
+    movie.path = Some(format!("/{suffix}/b.mkv"));
+    let b = items::insert(&pool, &movie).await?;
+    let batch = [a, b].map(|item_id| ScrapeQueueItem {
+        item_id,
+        library_id: library,
+        item_type: "Movie".into(),
+        name: "Queue".into(),
+        ..Default::default()
+    });
+    scrape_tracking::enqueue_scrape_queue_items(&pool, &batch[..1]).await?;
+    let mut barrier = pool.begin().await?;
+    let pid = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM media_presentations WHERE entity_id=$1 FOR UPDATE",
+    )
+    .bind(entity)
+    .fetch_one(&mut *barrier)
+    .await?;
+    let (deleted, queued) = tokio::join!(items::delete(&pool, a), async {
+        let (writer, query) = wait_for_blocked_query(&mut barrier, pid).await?;
+        assert!(query.contains("media_presentations"), "{query}");
+        let (enqueue, release) = tokio::join!(
+            scrape_tracking::enqueue_scrape_queue_items(&pool, &batch),
+            async {
+                let (_, query) = wait_for_blocked_query(&mut barrier, writer).await?;
+                assert!(
+                    query.contains("media_versions") && query.contains("FOR SHARE"),
+                    "{query}"
+                );
+                // A is still available for the delete cascade. The enqueue must
+                // not have taken its conflict lock before waiting for sibling B.
+                sqlx::query(
+                    "SELECT item_id FROM metadata_scrape_queue WHERE item_id=$1 FOR UPDATE NOWAIT",
+                )
+                .bind(a)
+                .fetch_one(&mut *barrier)
+                .await?;
+                barrier.commit().await?;
+                anyhow::Ok(())
+            }
+        );
+        release?;
+        anyhow::Ok(enqueue?)
+    });
+    assert_eq!(deleted?.version_ids, [a]);
+    assert_eq!(queued?, 1);
+    let pending: Vec<i64> =
+        sqlx::query_scalar("SELECT item_id FROM metadata_scrape_queue WHERE library_id=$1")
+            .bind(library)
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(pending, [b]);
+    libraries::delete(&pool, library).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn stale_enqueue_retains_renamed_companions_and_discards_unmatched_paths()
+-> anyhow::Result<()> {
+    use emby_db::{
+        models::ScrapeQueueItem,
+        repo::{items, libraries, scrape_tracking},
+    };
+
+    let pool = test_pool().await;
+    let library =
+        crate::common::insert_test_library(&pool, &format!("queue-{}", Uuid::new_v4()), "movies")
+            .await;
+    let mut snapshot = Vec::new();
+    for stem in ["existing", "fresh"] {
+        let mut movie = empty_media_insert(stem.into(), "Movie", library);
+        movie.path = Some(format!("/before/{stem}.mkv"));
+        let item_id = items::insert(&pool, &movie).await?;
+        snapshot.push(ScrapeQueueItem {
+            item_id,
+            library_id: library,
+            item_type: movie.item_type,
+            name: movie.name,
+            media_path: movie.path,
+            nfo_path: Some(format!("/before/{stem}.nfo")),
+            image_paths: vec![format!("/before/{stem}.jpg")],
+            ..Default::default()
+        });
+    }
+    scrape_tracking::enqueue_scrape_queue_items(&pool, &snapshot[..1]).await?;
+    let renamed =
+        items::migrate_renamed_directory_paths(&pool, library, "/before", "/after").await?;
+    assert_eq!(renamed.affected_ids.len(), 2);
+    snapshot.reverse();
+    snapshot.push(ScrapeQueueItem {
+        name: "duplicate".into(),
+        ..snapshot[0].clone()
+    });
+    assert_eq!(
+        scrape_tracking::enqueue_scrape_queue_items(&pool, &snapshot).await?,
+        2
+    );
+    let rows: Vec<(String, String, Option<String>, Value)> = sqlx::query_as(
+        "SELECT name, media_path, nfo_path, image_paths FROM metadata_scrape_queue
+         WHERE library_id=$1 ORDER BY item_id",
+    )
+    .bind(library)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        rows,
+        [
+            (
+                "existing".into(),
+                "/after/existing.mkv".into(),
+                Some("/after/existing.nfo".into()),
+                json!(["/after/existing.jpg"])
+            ),
+            ("fresh".into(), "/after/fresh.mkv".into(), None, json!([])),
+        ]
+    );
+    libraries::delete(&pool, library).await?;
+    Ok(())
+}

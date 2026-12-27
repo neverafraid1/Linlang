@@ -1586,6 +1586,7 @@ fn plan_key_sync(
     rows: Vec<EntityIdentityQueryRow>,
     extra: &KeySyncExtra,
     mode: KeySyncMode,
+    merge_aliases_for: Option<i64>,
 ) -> KeySyncPlan {
     let repointed_set: HashSet<i64> = extra.repointed_descendant_ids.iter().copied().collect();
     let reidentify_set: HashSet<i64> = extra.reidentify_entity_ids.iter().copied().collect();
@@ -1611,7 +1612,19 @@ fn plan_key_sync(
             row.index_number,
         );
         final_key_by_entity.insert(row.id, derived.canonical_key.clone());
-        if derived.canonical_key != row.user_data_key {
+        if derived.canonical_key == row.user_data_key {
+            if mode == KeySyncMode::Enrich
+                && merge_aliases_for == Some(row.id)
+                && !reidentify_set.contains(&row.id)
+            {
+                for alias in derived.alias_keys {
+                    if !forbidden_set.contains(alias.as_str()) {
+                        merge_old_keys.push(alias);
+                        merge_new_keys.push(derived.canonical_key.clone());
+                    }
+                }
+            }
+        } else {
             update_ids.push(row.id);
             update_keys.push(derived.canonical_key.clone());
             let effective_mode = if reidentify_set.contains(&row.id) {
@@ -1676,6 +1689,34 @@ pub(crate) async fn sync_locked_entities_user_data_keys_orm(
     extra: &KeySyncExtra,
     mode: KeySyncMode,
 ) -> AppResult<()> {
+    sync_locked_keys(tx, entity_ids, extra, mode, None).await
+}
+
+/// Migration can add aliases without changing the survivor's canonical key.
+/// Merge those aliases and any descendant changes in one ordered batch.
+pub(crate) async fn sync_migrated_keys(
+    tx: &DatabaseTransaction,
+    owner: i64,
+    mut descendants: Vec<i64>,
+) -> AppResult<()> {
+    descendants.push(owner);
+    sync_locked_keys(
+        tx,
+        &descendants,
+        &KeySyncExtra::default(),
+        KeySyncMode::Enrich,
+        Some(owner),
+    )
+    .await
+}
+
+async fn sync_locked_keys(
+    tx: &DatabaseTransaction,
+    entity_ids: &[i64],
+    extra: &KeySyncExtra,
+    mode: KeySyncMode,
+    merge_aliases_for: Option<i64>,
+) -> AppResult<()> {
     if entity_ids.is_empty() && extra.absorbed_source_keys.is_empty() {
         return Ok(());
     }
@@ -1693,7 +1734,7 @@ pub(crate) async fn sync_locked_entities_user_data_keys_orm(
         .all(tx)
         .await
         .map_err(orm_err)?;
-    let plan = plan_key_sync(rows, extra, mode);
+    let plan = plan_key_sync(rows, extra, mode, merge_aliases_for);
 
     if !plan.update_ids.is_empty() {
         // PostgreSQL expands these equal-length arrays in lockstep. Publish all
@@ -2020,13 +2061,13 @@ mod tests {
             forbidden_source_keys: vec!["movie:imdb:tt4".into()],
             ..Default::default()
         };
-        let enrich = plan_key_sync(rows(), &extra, KeySyncMode::Enrich);
+        let enrich = plan_key_sync(rows(), &extra, KeySyncMode::Enrich, None);
         assert_eq!(enrich.update_ids, [1, 2]);
         assert_eq!(enrich.update_keys, ["movie:tmdb:1", "movie:tmdb:2"]);
         assert_eq!(enrich.merge_old_keys, ["movie:imdb:tt1", "entity:3"]);
         assert_eq!(enrich.merge_new_keys, ["movie:tmdb:1", "movie:tmdb:1"]);
 
-        let reidentify = plan_key_sync(rows(), &extra, KeySyncMode::Reidentify);
+        let reidentify = plan_key_sync(rows(), &extra, KeySyncMode::Reidentify, None);
         assert_eq!(reidentify.update_keys, enrich.update_keys);
         assert!(reidentify.merge_old_keys.is_empty());
         assert!(reidentify.merge_new_keys.is_empty());

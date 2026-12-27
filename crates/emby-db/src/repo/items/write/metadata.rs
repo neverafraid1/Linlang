@@ -65,7 +65,7 @@ impl MediaItemUpdate {
     }
 }
 
-pub(super) async fn update_metadata_with_status(
+async fn update_metadata_with_status(
     db: &DatabaseConnection,
     id: i64,
     row: &MediaItemUpdate,
@@ -231,7 +231,7 @@ fn metadata_fields(row: &MediaItemUpdate) -> (UpdateStatement, Option<JsonValue>
     (update, cleaned_extra_data)
 }
 
-async fn write_entity_metadata(
+pub(super) async fn write_entity_metadata(
     tx: &DatabaseTransaction,
     entity_id: i64,
     row: &MediaItemUpdate,

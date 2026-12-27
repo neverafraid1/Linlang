@@ -67,21 +67,26 @@ pub fn format_emby_item_name(
     }
 }
 
-#[derive(Debug, Clone, FromQueryResult)]
-pub struct PlaybackItemContext {
-    pub item_id: i64,
-    pub entity_id: i64,
-    pub series_id: Option<i64>,
-    pub series_name: Option<String>,
-    pub item_type: String,
-    pub item_name: String,
-    pub season_number: Option<i32>,
-    pub episode_number: Option<i32>,
-    pub user_exists: bool,
-    pub user_name: Option<String>,
-    pub session_client_name: Option<String>,
-    pub session_device_name: Option<String>,
-    pub session_remote_address: Option<String>,
+query_result! {
+    #[derive(Debug, Clone)]
+    pub struct PlaybackItemContext {
+        pub item_id: i64,
+        pub entity_id: i64,
+        pub series_id: Option<i64>,
+        pub series_name: Option<String>,
+        pub item_type: String,
+        pub item_name: String,
+        pub season_number: Option<i32>,
+        pub episode_number: Option<i32>,
+        pub user_exists: bool,
+        pub user_name: Option<String>,
+        pub session_client_name: Option<String>,
+        pub session_device_name: Option<String>,
+        pub session_remote_address: Option<String>,
+    }
+
+    #[derive(FromQueryResult)]
+    struct PlaybackItemContextQueryRow;
 }
 
 #[derive(Debug, Clone)]
@@ -107,29 +112,34 @@ pub struct NewPlaybackActivity {
     pub pause_duration_secs: i32,
 }
 
-#[derive(Debug, Clone, FromQueryResult)]
-pub struct PlaybackActivityRow {
-    pub id: i64,
-    pub started_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub user_id: Option<Uuid>,
-    pub user_id_raw: String,
-    pub user_name: String,
-    pub item_id: Option<i64>,
-    pub entity_id: Option<i64>,
-    pub series_id: Option<i64>,
-    pub series_name: Option<String>,
-    pub item_type: String,
-    pub item_name: String,
-    pub playback_method: String,
-    pub transcode_reasons: String,
-    pub client_name: String,
-    pub device_id: String,
-    pub device_name: String,
-    pub remote_address: String,
-    pub play_duration_secs: i32,
-    pub pause_duration_secs: i32,
-    pub net_duration_secs: i32,
+query_result! {
+    #[derive(Debug, Clone)]
+    pub struct PlaybackActivityRow {
+        pub id: i64,
+        pub started_at: DateTime<Utc>,
+        pub updated_at: DateTime<Utc>,
+        pub user_id: Option<Uuid>,
+        pub user_id_raw: String,
+        pub user_name: String,
+        pub item_id: Option<i64>,
+        pub entity_id: Option<i64>,
+        pub series_id: Option<i64>,
+        pub series_name: Option<String>,
+        pub item_type: String,
+        pub item_name: String,
+        pub playback_method: String,
+        pub transcode_reasons: String,
+        pub client_name: String,
+        pub device_id: String,
+        pub device_name: String,
+        pub remote_address: String,
+        pub play_duration_secs: i32,
+        pub pause_duration_secs: i32,
+        pub net_duration_secs: i32,
+    }
+
+    #[derive(FromQueryResult)]
+    struct PlaybackActivityQueryRow;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,74 +186,114 @@ pub struct PlaybackHistoryFilter {
     pub limit: i64,
 }
 
-#[derive(Debug, Clone, Default, FromQueryResult)]
-pub struct PlaybackOverviewTotals {
-    pub total_plays: i64,
-    pub total_duration_secs: i64,
-    pub active_users: i64,
-    pub direct_play_count: i64,
-    pub direct_stream_count: i64,
-    pub transcode_count: i64,
-    pub other_method_count: i64,
+query_result! {
+    #[derive(Debug, Clone, Default)]
+    pub struct PlaybackOverviewTotals {
+        pub total_plays: i64,
+        pub total_duration_secs: i64,
+        pub active_users: i64,
+        pub direct_play_count: i64,
+        pub direct_stream_count: i64,
+        pub transcode_count: i64,
+        pub other_method_count: i64,
+    }
+
+    #[derive(FromQueryResult)]
+    struct PlaybackOverviewTotalsQueryRow;
 }
 
-#[derive(Debug, Clone, FromQueryResult)]
-pub struct DailyTotalRow {
-    pub day: String,
-    pub play_count: i64,
-    pub total_duration_secs: i64,
+query_result! {
+    #[derive(Debug, Clone)]
+    pub struct DailyTotalRow {
+        pub day: String,
+        pub play_count: i64,
+        pub total_duration_secs: i64,
+    }
+
+    #[derive(FromQueryResult)]
+    struct DailyTotalQueryRow;
 }
 
-#[derive(Debug, Clone, FromQueryResult)]
-pub struct DailyUserUsageRow {
-    pub user_id_raw: String,
-    pub day: String,
-    pub value: i64,
+query_result! {
+    #[derive(Debug, Clone)]
+    pub struct DailyUserUsageRow {
+        pub user_id_raw: String,
+        pub day: String,
+        pub value: i64,
+    }
+
+    #[derive(FromQueryResult)]
+    struct DailyUserUsageQueryRow;
 }
 
-#[derive(Debug, Clone, FromQueryResult)]
-pub struct BreakdownRow {
-    pub label: String,
-    pub count: i64,
-    pub time_secs: i64,
+query_result! {
+    #[derive(Debug, Clone)]
+    pub struct BreakdownRow {
+        pub label: String,
+        pub count: i64,
+        pub time_secs: i64,
+    }
+
+    #[derive(FromQueryResult)]
+    struct BreakdownQueryRow;
 }
 
-#[derive(Debug, Clone, FromQueryResult)]
-pub struct MediaRankingRow {
-    pub label: String,
-    pub item_id: Option<i64>,
-    pub count: i64,
-    pub time_secs: i64,
+query_result! {
+    #[derive(Debug, Clone)]
+    pub struct MediaRankingRow {
+        pub label: String,
+        pub item_id: Option<i64>,
+        pub count: i64,
+        pub time_secs: i64,
+    }
+
+    #[derive(FromQueryResult)]
+    struct MediaRankingQueryRow;
 }
 
-#[derive(Debug, Clone, FromQueryResult)]
-pub struct UserActivitySummaryRow {
-    pub user_id_raw: String,
-    pub user_name: String,
-    pub latest_date: DateTime<Utc>,
-    pub total_count: i64,
-    pub total_time_secs: i64,
-    pub latest_item_name: String,
-    pub latest_device_name: String,
-    pub latest_item_id: Option<i64>,
+query_result! {
+    #[derive(Debug, Clone)]
+    pub struct UserActivitySummaryRow {
+        pub user_id_raw: String,
+        pub user_name: String,
+        pub latest_date: DateTime<Utc>,
+        pub total_count: i64,
+        pub total_time_secs: i64,
+        pub latest_item_name: String,
+        pub latest_device_name: String,
+        pub latest_item_id: Option<i64>,
+    }
+
+    #[derive(FromQueryResult)]
+    struct UserActivitySummaryQueryRow;
 }
 
-#[derive(Debug, Clone, FromQueryResult)]
-pub struct UserPlaylistRow {
-    pub play_date: String,
-    pub play_time: String,
-    pub user_id_raw: String,
-    pub item_name: String,
-    pub item_id: Option<i64>,
-    pub item_type: String,
-    pub duration_secs: i64,
-    pub remote_address: String,
+query_result! {
+    #[derive(Debug, Clone)]
+    pub struct UserPlaylistRow {
+        pub play_date: String,
+        pub play_time: String,
+        pub user_id_raw: String,
+        pub item_name: String,
+        pub item_id: Option<i64>,
+        pub item_type: String,
+        pub duration_secs: i64,
+        pub remote_address: String,
+    }
+
+    #[derive(FromQueryResult)]
+    struct UserPlaylistQueryRow;
 }
 
-#[derive(Debug, Clone, FromQueryResult)]
-pub struct AssetBucketRow {
-    pub label: String,
-    pub count: i64,
+query_result! {
+    #[derive(Debug, Clone)]
+    pub struct AssetBucketRow {
+        pub label: String,
+        pub count: i64,
+    }
+
+    #[derive(FromQueryResult)]
+    struct AssetBucketQueryRow;
 }
 
 #[derive(Debug, Clone, Default)]

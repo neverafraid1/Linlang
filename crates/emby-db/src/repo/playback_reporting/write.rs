@@ -82,9 +82,10 @@ pub async fn get_playback_context(
         );
 
     select
-        .into_model::<PlaybackItemContext>()
+        .into_model::<super::PlaybackItemContextQueryRow>()
         .one(&orm_db(pool))
         .await
+        .map(|row| row.map(PlaybackItemContext::from))
         .map_err(orm_err)
 }
 

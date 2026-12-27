@@ -111,13 +111,18 @@ struct PreparedListItem {
     genres: JsonValue,
 }
 
-#[derive(Debug, FromQueryResult)]
-pub struct ExternalListAccess {
-    pub output_mode: String,
-    pub target_library_id: Option<i64>,
-    pub target_collection_id: Option<i64>,
-    pub show_missing_items: bool,
-    pub source_library_ids: Vec<i64>,
+query_result! {
+    #[derive(Debug)]
+    pub struct ExternalListAccess {
+        pub output_mode: String,
+        pub target_library_id: Option<i64>,
+        pub target_collection_id: Option<i64>,
+        pub show_missing_items: bool,
+        pub source_library_ids: Vec<i64>,
+    }
+
+    #[derive(FromQueryResult)]
+    struct ExternalListAccessQueryRow;
 }
 
 fn list_row(model: external_lists::Model) -> ExternalListRow {
@@ -698,7 +703,7 @@ impl FromQueryResult for JoinedExternalListItemRow {
     fn from_query_result(row: &QueryResult, prefix: &str) -> Result<Self, DbErr> {
         Ok(Self {
             item: item_row(external_list_items::Model::from_query_result(row, prefix)?),
-            access: ExternalListAccess::from_query_result(row, prefix)?,
+            access: ExternalListAccessQueryRow::from_query_result(row, prefix)?.into(),
         })
     }
 }
@@ -729,29 +734,40 @@ pub struct LocalMatchTarget {
     pub version_id: i64,
 }
 
-#[derive(Debug, Clone, DerivePartialModel)]
-#[sea_orm(entity = "ExternalListItems")]
-pub struct ExternalListItemStub {
-    pub id: i64,
-    pub position: i32,
-    pub media_type: String,
-    pub tmdb_id: Option<String>,
-    pub imdb_id: Option<String>,
+query_result! {
+    #[derive(Debug, Clone)]
+    pub struct ExternalListItemStub {
+        pub id: i64,
+        pub position: i32,
+        pub media_type: String,
+        pub tmdb_id: Option<String>,
+        pub imdb_id: Option<String>,
+    }
+
+    #[derive(DerivePartialModel)]
+    #[sea_orm(entity = "ExternalListItems")]
+    struct ExternalListItemStubQueryRow;
 }
 
 pub async fn list_item_stubs(pool: &PgPool, list_id: i64) -> AppResult<Vec<ExternalListItemStub>> {
     ordered_items(list_id)
-        .into_partial_model::<ExternalListItemStub>()
+        .into_partial_model::<ExternalListItemStubQueryRow>()
         .all(&orm_db(pool))
         .await
+        .map(|rows| rows.into_iter().map(Into::into).collect())
         .map_err(orm_err)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, FromQueryResult)]
-pub struct PinnedMatchTarget {
-    pub entity_id: i64,
-    pub version_id: i64,
-    pub media_type: String,
+query_result! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PinnedMatchTarget {
+        pub entity_id: i64,
+        pub version_id: i64,
+        pub media_type: String,
+    }
+
+    #[derive(FromQueryResult)]
+    struct PinnedMatchTargetQueryRow;
 }
 
 /// Filter `pinned_ids` to locally visible `(entity_id, version_id, media_type)`
@@ -782,11 +798,14 @@ pub async fn filter_visible_pinned_targets(
         _ => {}
     }
     let rows = query
-        .into_model::<PinnedMatchTarget>()
+        .into_model::<PinnedMatchTargetQueryRow>()
         .all(&orm_db(pool))
         .await
         .map_err(orm_err)?;
-    let mut by_version: HashMap<_, _> = rows.into_iter().map(|row| (row.version_id, row)).collect();
+    let mut by_version: HashMap<_, _> = rows
+        .into_iter()
+        .map(|row| (row.version_id, PinnedMatchTarget::from(row)))
+        .collect();
     Ok(pinned_ids
         .iter()
         .filter_map(|id| by_version.remove(id))

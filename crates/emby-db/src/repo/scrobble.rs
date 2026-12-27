@@ -49,24 +49,29 @@ pub struct ScrobbleAccountOptionsUpdate {
     pub excluded_library_ids: Vec<i64>,
 }
 
-/// Resolved media target for real-time scrobble / manual playstate / favorite delivery.
-#[derive(Debug, Clone, FromQueryResult)]
-pub struct ScrobbleMediaTarget {
-    pub version_id: i64,
-    pub entity_type: String,
-    pub library_id: i64,
-    pub data_key: String,
-    pub name: String,
-    pub production_year: Option<i32>,
-    pub provider_ids: JsonValue,
-    pub season_number: Option<i32>,
-    pub episode_number: Option<i32>,
-    pub episode_end_number: Option<i32>,
-    pub media_path: Option<String>,
-    pub series_name: Option<String>,
-    pub series_year: Option<i32>,
-    pub series_provider_ids: Option<JsonValue>,
-    pub run_time_ticks: Option<i64>,
+query_result! {
+    /// Resolved media target for real-time scrobble / manual playstate / favorite delivery.
+    #[derive(Debug, Clone)]
+    pub struct ScrobbleMediaTarget {
+        pub version_id: i64,
+        pub entity_type: String,
+        pub library_id: i64,
+        pub data_key: String,
+        pub name: String,
+        pub production_year: Option<i32>,
+        pub provider_ids: JsonValue,
+        pub season_number: Option<i32>,
+        pub episode_number: Option<i32>,
+        pub episode_end_number: Option<i32>,
+        pub media_path: Option<String>,
+        pub series_name: Option<String>,
+        pub series_year: Option<i32>,
+        pub series_provider_ids: Option<JsonValue>,
+        pub run_time_ticks: Option<i64>,
+    }
+
+    #[derive(FromQueryResult)]
+    struct ScrobbleMediaTargetQueryRow;
 }
 
 /// Deduplicated local movie candidate for Pull/Push synchronization.
@@ -91,15 +96,20 @@ pub struct SyncableMovieRow {
     pub playback_position_updated_at: Option<DateTime<Utc>>,
 }
 
-/// On-demand technical stream metadata fetched only for movies missing from a
-/// user's remote Trakt Collection.
-#[derive(Debug, Clone, DerivePartialModel)]
-#[sea_orm(entity = "MediaVersions")]
-pub struct MovieCollectionMediaRow {
-    pub id: i64,
-    pub width: Option<i32>,
-    pub height: Option<i32>,
-    pub media_streams: JsonValue,
+query_result! {
+    /// On-demand technical stream metadata fetched only for movies missing from a
+    /// user's remote Trakt Collection.
+    #[derive(Debug, Clone)]
+    pub struct MovieCollectionMediaRow {
+        pub id: i64,
+        pub width: Option<i32>,
+        pub height: Option<i32>,
+        pub media_streams: JsonValue,
+    }
+
+    #[derive(DerivePartialModel)]
+    #[sea_orm(entity = "MediaVersions")]
+    struct MovieCollectionMediaQueryRow;
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -211,15 +221,20 @@ impl From<SyncableEpisodeQueryRow> for SyncableEpisodeRow {
     }
 }
 
-/// Deduplicated local series candidate (e.g. Trakt Collection diff).
-#[derive(Debug, Clone, FromQueryResult)]
-pub struct SyncableSeriesRow {
-    pub version_id: i64,
-    pub library_id: i64,
-    pub data_key: String,
-    pub name: String,
-    pub production_year: Option<i32>,
-    pub provider_ids: JsonValue,
+query_result! {
+    /// Deduplicated local series candidate (e.g. Trakt Collection diff).
+    #[derive(Debug, Clone)]
+    pub struct SyncableSeriesRow {
+        pub version_id: i64,
+        pub library_id: i64,
+        pub data_key: String,
+        pub name: String,
+        pub production_year: Option<i32>,
+        pub provider_ids: JsonValue,
+    }
+
+    #[derive(FromQueryResult)]
+    struct SyncableSeriesQueryRow;
 }
 
 /// A stale operation must stop, even when the replacement has the same tokens.
@@ -715,9 +730,10 @@ pub async fn resolve_media_targets(
     );
 
     select
-        .into_model::<ScrobbleMediaTarget>()
+        .into_model::<ScrobbleMediaTargetQueryRow>()
         .all(&db)
         .await
+        .map(|rows| rows.into_iter().map(Into::into).collect())
         .map_err(orm_err)
 }
 
@@ -949,11 +965,11 @@ pub async fn get_movie_collection_media_by_versions(
     let db = orm_db(pool);
     let rows = MediaVersions::find()
         .filter(col_eq_any(VerCol::Id, version_ids.to_vec()))
-        .into_partial_model::<MovieCollectionMediaRow>()
+        .into_partial_model::<MovieCollectionMediaQueryRow>()
         .all(&db)
         .await
         .map_err(orm_err)?;
-    Ok(rows.into_iter().map(|r| (r.id, r)).collect())
+    Ok(rows.into_iter().map(|r| (r.id, r.into())).collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1086,9 +1102,10 @@ pub async fn list_syncable_series(
     );
 
     select
-        .into_model::<SyncableSeriesRow>()
+        .into_model::<SyncableSeriesQueryRow>()
         .all(&db)
         .await
+        .map(|rows| rows.into_iter().map(Into::into).collect())
         .map_err(orm_err)
 }
 

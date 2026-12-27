@@ -2,19 +2,19 @@ use sea_orm::{
     ActiveValue::{NotSet, Set},
     ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait,
     ExprTrait, QueryFilter, QueryOrder, QuerySelect, Select, TransactionTrait,
-    sea_query::{Expr, LockType, Query},
+    sea_query::{Expr, Query},
 };
 
 use super::*;
 use crate::entities::{
-    libraries::{Column as LibCol, Entity as Libraries},
     media_entities::{self, Column as EntCol, Entity as MediaEntities},
     media_presentations::{self, Column as PresCol, Entity as Presentations},
     media_versions::{self, Column as VerCol, Entity as MediaVersions},
 };
 use crate::orm::{orm_db, orm_err};
 use crate::repo::items::version_locks::{
-    lock_source_group, lock_versions_ordered_mixed, required_entity_id_for_version_tx,
+    lock_source_group, lock_versions_ordered_mixed, pin_library_key_share,
+    required_entity_id_for_version_tx,
 };
 
 pub(super) fn parent_versions(row: &MediaItemInsert) -> Vec<i64> {
@@ -122,20 +122,8 @@ async fn insert_or_replace(
         if let Some(group) = group {
             lock_source_group(&tx, row.library_id, &row.item_type, group).await?;
         }
+        pin_library_key_share(&tx, row.library_id).await?;
         let deletion = if let Some(id) = replace_id {
-            // Library deletion locks the parent before cascading into versions.
-            // Take the replacement's FK lock in that same order.
-            Libraries::find_by_id(row.library_id)
-                .select_only()
-                .column(LibCol::Id)
-                .lock(LockType::KeyShare)
-                .into_tuple::<i64>()
-                .one(&tx)
-                .await
-                .map_err(orm_err)?
-                .ok_or_else(|| {
-                    AppError::NotFound(format!("Library {} not found", row.library_id))
-                })?;
             lock_deletion_versions(&tx, &[id], None, &parents).await?
         } else {
             lock_versions_ordered_mixed(&tx, &[], &parents).await?;
@@ -328,6 +316,17 @@ pub(super) async fn insert_new_entity(
     .await
     .map_err(orm_err)?
     .last_insert_id;
+    let version_id = insert_singleton(tx, row, extracted, mode, entity_id).await?;
+    Ok((version_id, entity_id))
+}
+
+pub(super) async fn insert_singleton(
+    tx: &DatabaseTransaction,
+    row: &MediaItemInsert,
+    extracted: &ExtractedInsertFields,
+    mode: InsertMode<'_>,
+    entity_id: i64,
+) -> AppResult<i64> {
     let presentation_id = Presentations::insert(media_presentations::ActiveModel {
         entity_id: Set(entity_id),
         library_id: Set(row.library_id),
@@ -340,8 +339,7 @@ pub(super) async fn insert_new_entity(
     .await
     .map_err(orm_err)?
     .last_insert_id;
-    let version_id = insert_version(tx, row, extracted, mode, presentation_id, entity_id).await?;
-    Ok((version_id, entity_id))
+    insert_version(tx, row, extracted, mode, presentation_id, entity_id).await
 }
 
 async fn insert_version(

@@ -1,3 +1,26 @@
+// For projections with identical field names and types, declare the shape
+// once. Only the private query row implements SeaORM's decoding traits.
+macro_rules! query_result {
+    (
+        $(#[$attr:meta])*
+        pub struct $name:ident { $(pub $field:ident: $ty:ty,)* }
+        $(#[$decoder:meta])*
+        struct $query:ident;
+    ) => {
+        $(#[$attr])*
+        pub struct $name { $(pub $field: $ty,)* }
+
+        $(#[$decoder])*
+        struct $query { $($field: $ty,)* }
+
+        impl From<$query> for $name {
+            fn from(row: $query) -> Self {
+                Self { $($field: row.$field,)* }
+            }
+        }
+    };
+}
+
 pub(crate) mod visibility;
 pub use pagination::{PagedResult, SortClause, SortDirection, SortKey, SortSpec};
 pub use visibility::VisibilityPolicy;

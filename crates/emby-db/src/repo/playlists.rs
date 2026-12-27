@@ -28,11 +28,16 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone, FromQueryResult)]
-pub struct VisiblePlaylistItemPageRow {
-    pub entry_id: i64,
-    pub item_id: i64,
-    pub total_record_count: i64,
+query_result! {
+    #[derive(Debug, Clone)]
+    pub struct VisiblePlaylistItemPageRow {
+        pub entry_id: i64,
+        pub item_id: i64,
+        pub total_record_count: i64,
+    }
+
+    #[derive(FromQueryResult)]
+    struct VisiblePlaylistItemPageQueryRow;
 }
 
 fn playlist_row(model: playlists::Model) -> PlaylistRow {
@@ -318,15 +323,17 @@ pub async fn delete(pool: &PgPool, id: i64) -> AppResult<()> {
     Ok(())
 }
 
-impl FromQueryResult for PlaylistItemRow {
+struct PlaylistItemQueryRow(PlaylistItemRow);
+
+impl FromQueryResult for PlaylistItemQueryRow {
     fn from_query_result(row: &QueryResult, prefix: &str) -> Result<Self, sea_orm::DbErr> {
-        Ok(Self {
+        Ok(Self(PlaylistItemRow {
             playlist_id: row.try_get(prefix, "playlist_id")?,
             entry_id: row.try_get(prefix, "entry_id")?,
             data_key: row.try_get(prefix, "data_key")?,
             item_id: row.try_get(prefix, "item_id")?,
             sort_order: row.try_get(prefix, "sort_order")?,
-        })
+        }))
     }
 }
 
@@ -352,9 +359,10 @@ pub async fn get_items(pool: &PgPool, playlist_id: i64) -> AppResult<Vec<Playlis
            ORDER BY entry.sort_order, entry.entry_id"#,
         [playlist_id.into()],
     );
-    PlaylistItemRow::find_by_statement(stmt)
+    PlaylistItemQueryRow::find_by_statement(stmt)
         .all(&orm_db(pool))
         .await
+        .map(|rows| rows.into_iter().map(|row| row.0).collect())
         .map_err(orm_err)
 }
 
@@ -412,9 +420,10 @@ pub async fn get_visible_items_page(
             policy_inclusive.into(),
         ],
     );
-    VisiblePlaylistItemPageRow::find_by_statement(stmt)
+    VisiblePlaylistItemPageQueryRow::find_by_statement(stmt)
         .all(&orm_db(pool))
         .await
+        .map(|rows| rows.into_iter().map(Into::into).collect())
         .map_err(orm_err)
 }
 

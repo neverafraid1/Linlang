@@ -56,9 +56,11 @@ const COLLECTION_COLUMNS: [Col; 9] = [
     Col::PinyinSortName,
 ];
 
-impl FromQueryResult for CollectionRow {
+struct CollectionQueryRow(CollectionRow);
+
+impl FromQueryResult for CollectionQueryRow {
     fn from_query_result(row: &QueryResult, prefix: &str) -> Result<Self, DbErr> {
-        Ok(Self {
+        Ok(Self(CollectionRow {
             id: row.try_get(prefix, "id")?,
             name: row.try_get(prefix, "name")?,
             user_id: row.try_get(prefix, "user_id")?,
@@ -68,7 +70,7 @@ impl FromQueryResult for CollectionRow {
             is_locked: row.try_get(prefix, "is_locked")?,
             date_modified: row.try_get(prefix, "date_modified")?,
             pinyin_sort_name: row.try_get(prefix, "pinyin_sort_name")?,
-        })
+        }))
     }
 }
 
@@ -81,9 +83,10 @@ fn collection_rows() -> Select<Collections> {
 pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<CollectionRow>> {
     collection_rows()
         .filter(Col::Id.eq(id))
-        .into_model::<CollectionRow>()
+        .into_model::<CollectionQueryRow>()
         .one(&orm_db(pool))
         .await
+        .map(|row| row.map(|row| row.0))
         .map_err(orm_err)
 }
 
@@ -154,9 +157,10 @@ pub async fn list_filtered(
     }
     query
         .order_by_asc(Col::Name)
-        .into_model::<CollectionRow>()
+        .into_model::<CollectionQueryRow>()
         .all(&orm_db(pool))
         .await
+        .map(|rows| rows.into_iter().map(|row| row.0).collect())
         .map_err(orm_err)
 }
 
@@ -241,9 +245,10 @@ pub async fn get_by_ids(pool: &PgPool, ids: &[i64]) -> AppResult<Vec<CollectionR
     }
     collection_rows()
         .filter(col_eq_any(Col::Id, ids.to_vec()))
-        .into_model::<CollectionRow>()
+        .into_model::<CollectionQueryRow>()
         .all(&orm_db(pool))
         .await
+        .map(|rows| rows.into_iter().map(|row| row.0).collect())
         .map_err(orm_err)
 }
 
@@ -531,9 +536,10 @@ pub(crate) async fn lock_adoptable_global_collection_orm(
     let existing_col = collection_rows()
         .filter(Col::Id.eq(collection_id))
         .lock_exclusive()
-        .into_model::<CollectionRow>()
+        .into_model::<CollectionQueryRow>()
         .one(tx)
         .await
+        .map(|row| row.map(|row| row.0))
         .map_err(orm_err)?
         .ok_or_else(|| AppError::NotFound(format!("Collection {collection_id} not found")))?;
     if existing_col.user_id.is_some() {
@@ -985,7 +991,7 @@ impl FromQueryResult for BrowseResult {
         // The totals left join always yields one row even for a page past the end.
         let item = if row.try_get::<Option<i64>>(prefix, "id")?.is_some() {
             Some(CollectionBrowseRow {
-                collection: CollectionRow::from_query_result(row, prefix)?,
+                collection: CollectionQueryRow::from_query_result(row, prefix)?.0,
                 is_favorite: row.try_get(prefix, "is_favorite")?,
                 visible_child_count: row.try_get(prefix, "visible_child_count")?,
             })
@@ -1267,9 +1273,10 @@ pub async fn find_by_tmdb_collection_id(
     tmdb_collection_id: &str,
 ) -> AppResult<Option<CollectionRow>> {
     tmdb_collection(tmdb_collection_id)
-        .into_model::<CollectionRow>()
+        .into_model::<CollectionQueryRow>()
         .one(&orm_db(pool))
         .await
+        .map(|row| row.map(|row| row.0))
         .map_err(orm_err)
 }
 

@@ -30,15 +30,6 @@ LOWER_CRATES = (
 )
 NON_DB_LOWER_CRATES = tuple(crate for crate in LOWER_CRATES if crate != "emby-db")
 DEPENDENCY_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
-FORBIDDEN_PUBLIC_SQLX_TYPES = frozenset({"Result", "Error", "Executor", "Transaction"})
-FORBIDDEN_MIGRATED_SQLX_ITEMS = frozenset({
-    "AssertSqlSafe",
-    "raw_sql",
-    "QueryBuilder",
-    "Transaction",
-    "Executor",
-    "FromRow",
-})
 SEAORM_RAW_SQL_CALLS = frozenset({
     "from_sql_and_values",
     "from_string",
@@ -507,9 +498,8 @@ def source_violations(root: Path, ceiling: int):
 
     yield from api_tx_violations(root)
     yield from app_tx_violations(root)
-    yield from emby_db_public_surface_violations(root)
+    yield from emby_db_violations(root)
     yield from tests_source_violations(root)
-    yield from migrated_repo_violations(root)
 
 
 def api_tx_violations(root: Path):
@@ -593,50 +583,121 @@ def strip_local_module_prefix(full: tuple[str, ...]) -> tuple[str, ...]:
     return full
 
 
-def is_local_path(words: list[str], pos: int, sqlx_roots: set[str]) -> bool:
-    """A qualified alias can name a local import through any depth of modules."""
-    start = pos
-    while start >= 2 and words[start - 1] == "::" and words[start - 2].isidentifier():
-        start -= 2
-    return start == pos or words[start] in ("crate", "self", "super") or words[start] in sqlx_roots
+def module_name(src: Path, path: Path) -> tuple[str, ...]:
+    parts = path.relative_to(src).with_suffix("").parts
+    return parts[:-1] if parts[-1] in ("lib", "mod") else parts
 
 
-def emby_db_public_surface_violations(root: Path):
-    """Keep ORM types, SQLx execution/errors and row decoders internal."""
+def rust_path(words: list[str], start: int) -> tuple[str, ...]:
+    end = start + 1
+    while end + 1 < len(words) and words[end] == "::" and words[end + 1].isidentifier():
+        end += 2
+    return tuple(words[start:end:2])
+
+
+def sqlx_path(module, full, aliases):
+    """Resolve a path against crate-qualified imports without tainting unrelated names."""
+    if not full:
+        return None
+    base = module
+    if full[0] == "crate":
+        base, full = (), full[1:]
+    elif full[0] == "self":
+        full = full[1:]
+    while full and full[0] == "super":
+        base, full = base[:-1], full[1:]
+    if full[:1] == ("sqlx",):
+        return full
+    for end in range(1, len(full) + 1):
+        if target := aliases.get(base + full[:end]):
+            return target + full[end:]
+    return None
+
+
+def sqlx_reference(words, pos, module, aliases):
+    # Only resolve complete paths, e.g. std::io::Error must never match an
+    # imported Error just because the last identifier is the same.
+    if not words[pos].isidentifier():
+        return None
+    if pos > 1 and words[pos - 1] == "::" and words[pos - 2].isidentifier():
+        return None
+    full = rust_path(words, pos)
+    resolved = sqlx_path(module, full, aliases)
+    if not resolved and full[0] in ("crate", "self", "super"):
+        # An inline module can qualify an import from the same file.
+        resolved = aliases.get(module + (full[-1],))
+    return resolved
+
+
+def sqlx_aliases(src, files):
+    """Index imports and type aliases before checking signatures, independent of file order."""
+    candidates = []
+    for path, (words, _, _, _, bindings) in files.items():
+        module = module_name(src, path)
+        for full, local, _, _ in bindings:
+            if local not in ("_", "*"):
+                candidates.append((module, local, full))
+        for i, word in enumerate(words):
+            if word == "type" and words[i + 2:i + 3] == ["="]:
+                candidates.append((module, words[i + 1], rust_path(words, i + 3)))
+    aliases = {}
+    while True:
+        before = len(aliases)
+        for module, local, full in candidates:
+            resolved = sqlx_path(module, full, aliases)
+            # The allowed pool is a type, not a module alias. Its inherent
+            # methods (e.g. PgPool::connect_lazy) import no other SQLx symbols.
+            if resolved and resolved != ("sqlx", "PgPool"):
+                aliases.setdefault(module + (local,), resolved)
+        if len(aliases) == before:
+            return aliases
+
+
+def emby_db_violations(root: Path):
     src = root / "crates" / "emby-db" / "src"
-    if not src.is_dir():
-        return
-    private_roots = {
-        src / "entities",
-        src / "entities_ext.rs",
-        src / "projections",
-    }
+    files = {}
     for path in sorted(src.rglob("*.rs")):
-        if path in private_roots or private_roots.intersection(path.parents):
-            continue
-        words, lines = lex(path.read_text(encoding="utf-8"))
+        words, lines, guards = [], [], set()
+        for word, line, _, _ in tokens(path.read_text(encoding="utf-8")):
+            if word.startswith("//"):
+                if RAW_SQL_GUARD_RE.match(word):
+                    guards.add(line)
+            else:
+                words.append(word)
+                lines.append(line)
         pairs = delimiter_pairs(words)
-        aliases, bindings = collect_active_bindings(words, lines, pairs, skip_tests=True)
+        aliases, bindings = collect_active_bindings(words, lines, pairs, skip_tests=False)
+        files[path] = words, lines, pairs, aliases, bindings
+        if src / "entities" not in path.parents:
+            yield from raw_sql_violations(path, words, lines, guards)
+
+    sqlx = sqlx_aliases(src, files)
+    for path, (words, lines, pairs, aliases, bindings) in files.items():
+        module = module_name(src, path)
+        if path == src / "models.rs" or src / "repo" in path.parents:
+            yield from migrated_repo_violations(path, module, words, lines, pairs, bindings, sqlx)
+        if module and module[0] in ("entities", "entities_ext", "projections"):
+            continue
         sea_roots = roots_for("sea_orm", aliases)
-        sqlx_roots = roots_for("sqlx", aliases)
-        sqlx_types = set()
         from_row = {"FromRow"}
+        projections = {"FromQueryResult", "DerivePartialModel"}
         forbidden_type_locals = set()
         for full, local, line_no, is_ext_pub in bindings:
             stripped = strip_local_module_prefix(full)
             if not stripped:
                 continue
             head = stripped[0]
-            if head in sqlx_roots and len(stripped) > 1:
-                if stripped[-1] == "FromRow":
+            resolved = sqlx_path(module, full, sqlx)
+            if resolved and resolved != ("sqlx", "PgPool"):
+                if resolved[-1] == "FromRow":
                     from_row.add(local)
-                if stripped[-1] in FORBIDDEN_PUBLIC_SQLX_TYPES:
-                    sqlx_types.add(local)
-                    if is_ext_pub:
-                        yield (
-                            path, line_no, "emby-db-no-public-sqlx",
-                            f"emby-db must not publicly re-export sqlx::{stripped[-1]}",
-                        )
+                if is_ext_pub:
+                    yield (
+                        path, line_no, "emby-db-no-public-sqlx",
+                        f"emby-db must not publicly re-export {'::'.join(resolved)}",
+                    )
+            if head in sea_roots and stripped[-1] in projections:
+                projections.add(local)
             if head in sea_roots and local not in SAFE_SEAORM_VALUE_ALIASES and local not in ("_", "*"):
                 forbidden_type_locals.add(local)
             if head in INTERNAL_EMBY_DB_MODULES and stripped not in ALLOWED_EMBY_DB_INTERNAL_REEXPORTS:
@@ -667,14 +728,19 @@ def emby_db_public_surface_violations(root: Path):
                 if any(test_only(attr) or attr[:3] == ["tokio", "::", "test"] for _, _, attr in attrs):
                     i = skip_test_item(words, pairs, attr_end, attrs[0][1])
                     continue
-                if words[attr_end:attr_end + 2] == ["pub", "struct"] and (
-                    path == src / "models.rs" or src / "repo" in path.parents
-                ):
+                if words[attr_end:attr_end + 2] == ["pub", "struct"] and module[:1] != ("orm",):
                     for pos, _, attr in attrs:
-                        if attr[:2] == ["derive", "("] and from_row.intersection(attr):
+                        if "derive" not in attr:
+                            continue
+                        if from_row.intersection(attr):
                             yield (
                                 path, lines[pos], "emby-db-no-public-sqlx",
-                                "public model and repository structs must not derive FromRow",
+                                "public structs must not derive FromRow",
+                            )
+                        if projections.intersection(attr):
+                            yield (
+                                path, lines[pos], "emby-db-no-public-sea-orm",
+                                "public structs must not derive FromQueryResult or DerivePartialModel",
                             )
                 if attrs:
                     i = attr_end
@@ -691,19 +757,29 @@ def emby_db_public_surface_violations(root: Path):
                         "emby-db-no-public-sea-orm",
                         f"emby-db module `{words[k + 1]}` must stay pub(crate)",
                     )
-                elif kw in ("fn", "type", "const", "static", "trait") and not (
-                    kw == "type" and words[k + 1:k + 2] == [":"]
-                ):
+                elif words[k + 1:k + 2] == [":"]:
+                    # Public named field. Include paths nested inside generic arguments.
+                    depth = 0
+                    for pos in range(k + 2, len(words)):
+                        if words[pos] in (",", "}") and not depth:
+                            break
+                        depth += int(words[pos] == "<") - int(words[pos] == ">")
+                        resolved = sqlx_reference(words, pos, module, sqlx)
+                        if resolved and resolved != ("sqlx", "PgPool"):
+                            yield (
+                                path, lines[pos], "emby-db-no-public-sqlx",
+                                "emby-db public fields must not expose SQLx types other than PgPool",
+                            )
+                            break
+                elif kw in ("fn", "type", "const", "static", "trait"):
                     end = item_boundary(words, pairs, k + 1)
                     for pos in range(k + 1, min(end, len(words))):
                         tok = words[pos]
-                        if (tok in sqlx_types and is_local_path(words, pos, sqlx_roots)) or (
-                            tok in sqlx_roots and words[pos + 1:pos + 2] == ["::"]
-                            and pos + 2 < end and words[pos + 2] in FORBIDDEN_PUBLIC_SQLX_TYPES
-                        ):
+                        resolved = sqlx_reference(words, pos, module, sqlx)
+                        if resolved and resolved != ("sqlx", "PgPool"):
                             yield (
                                 path, lines[pos], "emby-db-no-public-sqlx",
-                                f"emby-db public {kw} signature must not expose SQLx errors or executors",
+                                f"emby-db public {kw} signature must not expose SQLx types other than PgPool",
                             )
                             break
                         if tok in sea_roots or tok in INTERNAL_EMBY_DB_MODULES or tok in forbidden_type_locals:
@@ -737,86 +813,56 @@ def tests_source_violations(root: Path):
                 yield path, lines[i], "tests-no-sea-orm", "tests must not reference sea_orm"
 
 
-def forbidden_sqlx_item(name: str) -> bool:
-    return name.startswith("query") or name in FORBIDDEN_MIGRATED_SQLX_ITEMS
+def migrated_repo_violations(path, module, words, lines, pairs, bindings, sqlx):
+    """The entire SQLx surface in repositories and models is the shared PgPool."""
+    violations = {}
+    for full, _, line, _ in bindings:
+        resolved = sqlx_path(module, full, sqlx)
+        if resolved and resolved != ("sqlx", "PgPool"):
+            violations[line] = f"must not import {'::'.join(resolved)}"
+
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if word == "use":
+            while i < len(words) and words[i] != ";":
+                i = pairs.get(i, i) + 1
+        elif word == "derive" and words[i + 1:i + 2] == ["("] and i + 1 in pairs:
+            end = pairs[i + 1] + 1
+            if any(arg[-1] == "FromRow" for arg in arguments(words[i:end])):
+                violations[lines[i]] = "must not derive FromRow"
+        elif word == "trusted_sql" and words[i + 1:i + 2] == ["!"]:
+            violations[lines[i]] = "must not use trusted_sql!"
+        elif word.isidentifier() and words[i + 1:i + 2] == ["::"]:
+            resolved = sqlx_path(module, rust_path(words, i), sqlx)
+            if resolved and resolved != ("sqlx", "PgPool"):
+                violations[lines[i]] = f"must not use {'::'.join(resolved)}"
+        i += 1
+    for line, message in sorted(violations.items()):
+        yield path, line, "migrated-repo-no-sqlx", f"{path.name} {message}"
 
 
-def migrated_repo_violations(root: Path):
-    """Enforce SeaORM and per-call raw SQL guards in every repository and model."""
-    src = root / "crates" / "emby-db" / "src"
-    for path in (src / "models.rs", *sorted((src / "repo").rglob("*.rs"))):
-        if not path.is_file():
+def raw_sql_violations(path, words, lines, guards):
+    """Each raw call needs its own nearby line comment, never a string literal."""
+    prev_call_line = 0
+    for i, word in enumerate(words):
+        if not (
+            word in SEAORM_RAW_SQL_CALLS and i > 0 and words[i - 1] in ("::", ".")
+            and words[i + 1:i + 2] == ["("]
+        ):
             continue
-        filename = path.relative_to(src).as_posix()
-        source = path.read_text(encoding="utf-8")
-        words, lines = lex(source)
-        pairs = delimiter_pairs(words)
-        aliases, bindings = collect_active_bindings(words, lines, pairs, skip_tests=False)
-        sqlx_roots = roots_for("sqlx", aliases)
-        for full, _, line_no, _ in bindings:
-            if len(full) >= 2 and full[0] == "sqlx":
-                if forbidden_sqlx_item(full[1]) or full[1] == "*":
-                    yield (
-                        path,
-                        line_no,
-                        "migrated-repo-no-sqlx",
-                        f"{filename} must not import sqlx::{full[1]}",
-                    )
-
-        i = 0
-        while i < len(words):
-            word = words[i]
-            if word == "use":
-                while i < len(words) and words[i] != ";":
-                    i = pairs.get(i, i) + 1
-                i += 1
-                continue
-            if word == "derive" and words[i + 1:i + 2] == ["("] and i + 1 in pairs:
-                # Include bare names and re-exports, even inside cfg_attr or test modules.
-                end = pairs[i + 1] + 1
-                if any(arg[-1] == "FromRow" for arg in arguments(words[i:end])):
-                    yield path, lines[i], "migrated-repo-no-sqlx", f"{filename} must not derive FromRow"
-                    i = end
-                    continue
-            elif word == "trusted_sql" and words[i + 1:i + 2] == ["!"]:
-                yield path, lines[i], "migrated-repo-no-sqlx", f"{filename} must not use trusted_sql!"
-            elif word in sqlx_roots and words[i + 1:i + 2] == ["::"]:
-                nxt = words[i + 2] if i + 2 < len(words) else ""
-                if forbidden_sqlx_item(nxt):
-                    yield path, lines[i], "migrated-repo-no-sqlx", f"{filename} must not use sqlx::{nxt}"
-            i += 1
-
-        raw_lines = source.splitlines()
-        consumed_guards: set[int] = set()
-        prev_call_line = 0
-        for i, word in enumerate(words):
-            is_raw_call = (
-                word in SEAORM_RAW_SQL_CALLS
-                and i > 0
-                and words[i - 1] in ("::", ".")
-                and words[i + 1:i + 2] == ["("]
+        line = lines[i]
+        lower_bound = max(1, line - 5, prev_call_line)
+        for candidate in range(line, lower_bound - 1, -1):
+            if candidate in guards:
+                guards.remove(candidate)
+                break
+        else:
+            yield (
+                path, line, "repo-raw-sql-guard",
+                f"{word}() requires its own adjacent '// arch-guard: allow-raw-sql(<non-empty reason>)' comment",
             )
-            if not is_raw_call:
-                continue
-            line_no = lines[i]
-            lower_bound = max(1, line_no - 5, prev_call_line)
-            matched_guard = None
-            for cand in range(line_no, lower_bound - 1, -1):
-                if cand in consumed_guards:
-                    continue
-                if RAW_SQL_GUARD_RE.search(raw_lines[cand - 1]):
-                    matched_guard = cand
-                    break
-            prev_call_line = line_no
-            if matched_guard is None:
-                yield (
-                    path,
-                    line_no,
-                    "repo-raw-sql-guard",
-                    f"{word}() requires its own adjacent '// arch-guard: allow-raw-sql(<non-empty reason>)' comment",
-                )
-            else:
-                consumed_guards.add(matched_guard)
+        prev_call_line = line
 
 
 def main(

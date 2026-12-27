@@ -6528,3 +6528,114 @@ async fn seaorm_replace_and_delete_preserve_shared_artwork_and_external_subtitle
     libraries::delete(&pool, library).await?;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn migrated_child_pins_library_before_parent_version() -> anyhow::Result<()> {
+    use crate::common::{
+        assert_metadata_serializes_with_delete, empty_media_insert, insert_test_library,
+        test_pool_with_size,
+    };
+    use emby_db::repo::items;
+
+    let pool = test_pool_with_size(3).await;
+    let library =
+        insert_test_library(&pool, &format!("migrate-{}", Uuid::new_v4()), "tvshows").await;
+    let mut series = empty_media_insert("Show".into(), "Series", library);
+    series.is_synthetic = true;
+    series.is_folder = true;
+    let parent = series.insert_migrated_with_status(&pool).await?.version_id;
+    let mut episode = empty_media_insert("Episode".into(), "Episode", library);
+    episode.parent_id = Some(parent);
+    episode.series_id = Some(parent);
+    episode.path = Some(format!("/{library}/episode.mkv"));
+    assert_metadata_serializes_with_delete(&pool, parent, &[library], async {
+        items::insert_migrated_item(&pool, &episode)
+            .await
+            .map(|_| ())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn migration_provider_conflicts_leave_no_provisional_identity() -> anyhow::Result<()> {
+    use crate::common::{empty_media_insert, insert_test_library};
+    use emby_core::error::AppError;
+    use emby_db::repo::{libraries, users};
+
+    let pool = test_pool().await;
+    for (kind, synthetic) in [("Movie", false), ("Series", true)] {
+        let suffix = Uuid::new_v4();
+        let library = insert_test_library(
+            &pool,
+            &format!("atomic-{suffix}"),
+            if synthetic { "tvshows" } else { "movies" },
+        )
+        .await;
+        let mut row = empty_media_insert("Original".into(), kind, library);
+        row.is_synthetic = synthetic;
+        row.is_folder = synthetic;
+        row.path = (!synthetic).then(|| format!("/{suffix}/one.mkv"));
+        row.provider_ids = json!({"Tmdb": suffix.to_string()});
+        let first = row.insert_migrated_with_status(&pool).await?;
+        row.path = (!synthetic).then(|| format!("/{suffix}/two.mkv"));
+        row.provider_ids = json!({"Imdb": format!("tt{suffix}")});
+        let second = row.insert_migrated_with_status(&pool).await?;
+        assert_ne!(first.entity_id, second.entity_id);
+        row.path = (!synthetic).then(|| format!("/{suffix}/incoming.mkv"));
+        row.provider_ids = json!({"Tmdb": suffix.to_string(), "Imdb": format!("tt{suffix}")});
+        assert!(matches!(
+            row.insert_migrated_with_status(&pool).await,
+            Err(AppError::Conflict(_))
+        ));
+        let counts: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM media_versions WHERE library_id=$1),
+                    (SELECT count(*) FROM media_presentations WHERE library_id=$1),
+                    (SELECT count(*) FROM media_entities WHERE library_id=$1),
+                    (SELECT count(*) FROM media_entity_provider_ids WHERE library_id=$1)",
+        )
+        .bind(library)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(counts, (2, 2, 2, 2));
+
+        // The failed import did not occupy the path. A compatible retry
+        // enriches the survivor and creates only a physical version.
+        let user = users::insert(
+            &pool,
+            &format!("alias-{suffix}"),
+            "",
+            &json!({}),
+            &json!({}),
+        )
+        .await?;
+        let prefix = kind.to_ascii_lowercase();
+        sqlx::query("INSERT INTO user_item_data (user_id, data_key, play_count) VALUES ($1,$2,7)")
+            .bind(user)
+            .bind(format!("{prefix}:tvdb:{suffix}"))
+            .execute(&pool)
+            .await?;
+        row.provider_ids = json!({"Tmdb": suffix.to_string(), "Tvdb": suffix.to_string()});
+        let retry = row.insert_migrated_with_status(&pool).await?;
+        assert_eq!(retry.entity_id, first.entity_id);
+        assert_eq!(retry.created, !synthetic);
+        assert_eq!(retry.version_id == first.version_id, synthetic);
+        assert!(!retry.preserved_locked_target);
+        let bindings: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM media_entity_provider_ids WHERE entity_id=$1")
+                .bind(first.entity_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(bindings, 2);
+        let state: Vec<(String, i32)> =
+            sqlx::query_as("SELECT data_key, play_count FROM user_item_data WHERE user_id=$1")
+                .bind(user)
+                .fetch_all(&pool)
+                .await?;
+        assert_eq!(state, [(format!("{prefix}:tmdb:{suffix}"), 7)]);
+        users::delete(&pool, user).await?;
+        libraries::delete(&pool, library).await?;
+    }
+    Ok(())
+}

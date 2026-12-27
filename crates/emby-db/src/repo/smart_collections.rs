@@ -22,10 +22,12 @@ use crate::{
     repo::collections,
 };
 
-impl FromQueryResult for SmartCollectionRow {
+struct SmartCollectionQueryRow(SmartCollectionRow);
+
+impl FromQueryResult for SmartCollectionQueryRow {
     fn from_query_result(row: &QueryResult, prefix: &str) -> Result<Self, DbErr> {
         let rule = smart_collections::Model::from_query_result(row, prefix)?;
-        Ok(Self {
+        Ok(Self(SmartCollectionRow {
             collection_id: rule.collection_id,
             name: row.try_get(prefix, "name")?,
             overview: row.try_get(prefix, "overview")?,
@@ -35,7 +37,7 @@ impl FromQueryResult for SmartCollectionRow {
             last_synced_at: rule.last_synced_at.map(Into::into),
             created_at: rule.created_at.into(),
             updated_at: rule.updated_at.into(),
-        })
+        }))
     }
 }
 
@@ -49,9 +51,10 @@ pub async fn list_all(pool: &PgPool) -> AppResult<Vec<SmartCollectionRow>> {
     rules()
         .order_by_asc(Col::CreatedAt)
         .order_by_asc(Col::CollectionId)
-        .into_model::<SmartCollectionRow>()
+        .into_model::<SmartCollectionQueryRow>()
         .all(&orm_db(pool))
         .await
+        .map(|rows| rows.into_iter().map(|row| row.0).collect())
         .map_err(orm_err)
 }
 
@@ -61,9 +64,10 @@ pub async fn get_by_collection_id(
 ) -> AppResult<Option<SmartCollectionRow>> {
     rules()
         .filter(Col::CollectionId.eq(collection_id))
-        .into_model::<SmartCollectionRow>()
+        .into_model::<SmartCollectionQueryRow>()
         .one(&orm_db(pool))
         .await
+        .map(|row| row.map(|row| row.0))
         .map_err(orm_err)
 }
 

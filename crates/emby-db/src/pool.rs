@@ -32,7 +32,7 @@ pub async fn create_pool(database_url: &str, max_connections: u32) -> AppResult<
 /// 运行所有待执行的数据库迁移
 /// 迁移文件位于 workspace 根目录的 migrations/ 目录
 /// 注意：此函数在运行时执行，不需要编译时数据库连接
-pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
+pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
     // Production images place migrations beside the process working directory,
     // while workspace test packages run with their own package directory as cwd.
     let runtime_path = std::path::Path::new("./migrations");
@@ -45,8 +45,11 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateE
     } else {
         workspace_path.as_path()
     };
-    let migrator = sqlx::migrate::Migrator::new(migration_path).await?;
-    migrator.run(pool).await
+    let migrator = sqlx::migrate::Migrator::new(migration_path)
+        .await
+        .map_err(sqlx::Error::from)?;
+    migrator.run(pool).await.map_err(sqlx::Error::from)?;
+    Ok(())
 }
 
 /// Drops and recreates the `public` schema using a dedicated short-lived

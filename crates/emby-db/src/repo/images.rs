@@ -412,8 +412,8 @@ fn image_row(image: ImageModel) -> ImageRow {
     }
 }
 
-impl FromQueryResult for MediaVersionImageTarget {
-    fn from_query_result(row: &QueryResult, prefix: &str) -> Result<Self, sea_orm::DbErr> {
+impl MediaVersionImageTarget {
+    fn decode(row: &QueryResult, prefix: &str) -> Result<Self, sea_orm::DbErr> {
         // Only a NULL image primary key means no match. Propagate decode errors
         // for every other column of a matching image.
         let image = if row.try_get::<Option<i64>>(prefix, "id")?.is_some() {
@@ -495,7 +495,7 @@ pub async fn get_media_version_image_target(
         .query_one(&query)
         .await
         .map_err(orm_err)?
-        .map(|row| MediaVersionImageTarget::from_query_result(&row, ""))
+        .map(|row| MediaVersionImageTarget::decode(&row, ""))
         .transpose()
         .map_err(orm_err)
 }
@@ -877,13 +877,18 @@ pub async fn replace_entity_images(
 // Dedicated `user_images` table (UUID FK -> users(id))
 // ============================================================
 
-#[derive(Debug, Clone, DerivePartialModel)]
-#[sea_orm(entity = "UserImages")]
-pub struct UserPrimaryImageRow {
-    pub user_id: Uuid,
-    pub tag: String,
-    pub width: Option<i32>,
-    pub height: Option<i32>,
+query_result! {
+    #[derive(Debug, Clone)]
+    pub struct UserPrimaryImageRow {
+        pub user_id: Uuid,
+        pub tag: String,
+        pub width: Option<i32>,
+        pub height: Option<i32>,
+    }
+
+    #[derive(DerivePartialModel)]
+    #[sea_orm(entity = "UserImages")]
+    struct UserPrimaryImageQueryRow;
 }
 
 async fn lock_user_owner(tx: &DatabaseTransaction, user_id: Uuid) -> AppResult<()> {
@@ -977,9 +982,10 @@ pub async fn list_user_primary_images(
         .filter(col_eq_any(UserCol::UserId, user_ids.to_vec()))
         .filter(UserCol::ImageType.is_in(["Primary", "primary"]))
         .filter(UserCol::ImageIndex.eq(0))
-        .into_partial_model::<UserPrimaryImageRow>()
+        .into_partial_model::<UserPrimaryImageQueryRow>()
         .all(&orm_db(pool))
         .await
+        .map(|rows| rows.into_iter().map(Into::into).collect())
         .map_err(orm_err)
 }
 

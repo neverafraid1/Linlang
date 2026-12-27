@@ -114,23 +114,29 @@ pub async fn name_exists(pool: &PgPool, name: &str) -> AppResult<bool> {
     Ok(count > 0)
 }
 
-#[derive(Debug, Clone, DerivePartialModel)]
-#[sea_orm(entity = "Users")]
-pub struct MigrationTargetUserRow {
-    pub id: Uuid,
-    pub name: String,
-    pub policy: JsonValue,
-    pub is_disabled: bool,
-    pub source_server_id: Option<String>,
-    pub source_user_id: Option<String>,
+query_result! {
+    #[derive(Debug, Clone)]
+    pub struct MigrationTargetUserRow {
+        pub id: Uuid,
+        pub name: String,
+        pub policy: JsonValue,
+        pub is_disabled: bool,
+        pub source_server_id: Option<String>,
+        pub source_user_id: Option<String>,
+    }
+
+    #[derive(DerivePartialModel)]
+    #[sea_orm(entity = "Users")]
+    struct MigrationTargetUserQueryRow;
 }
 
 pub async fn list_migration_targets(pool: &PgPool) -> AppResult<Vec<MigrationTargetUserRow>> {
     Users::find()
         .order_by_asc(Column::Name)
-        .into_partial_model::<MigrationTargetUserRow>()
+        .into_partial_model::<MigrationTargetUserQueryRow>()
         .all(&orm_db(pool))
         .await
+        .map(|rows| rows.into_iter().map(Into::into).collect())
         .map_err(orm_err)
 }
 

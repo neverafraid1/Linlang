@@ -4617,18 +4617,33 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
         v2.path = Some(format!("/tv/{suffix}/p1e-v2.mkv"));
         let v2_id = emby_db::repo::items::insert(&pool, &v2).await.unwrap();
 
-        // Barrier locks V1's `media_versions` row so `update_tv_episode_structure(V1 -> E02)`
-        // reads `candidate_siblings = [V1]` and then blocks on V1!
+        // Stop the attach at E01, after it has locked V1 FOR SHARE. The
+        // structure edit still sees only V1, then waits for that share lock.
         let mut barrier_tx = pool.begin().await.unwrap();
-        let barrier_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *barrier_tx)
+        let barrier_pid = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM media_entities WHERE id = $1 FOR UPDATE",
+        )
+        .bind(e01_entity)
+        .fetch_one(&mut *barrier_tx)
+        .await
+        .unwrap();
+        let pool_attach = pool.clone();
+        let providers = json!({ "Tmdb": ep_tmdb });
+        let attach_handle = tokio::spawn(async move {
+            emby_db::repo::items::attach_version_to_existing_entity(
+                &pool_attach,
+                v2_id,
+                e01_entity,
+                &providers,
+                Some((ser_id, 1, 1)),
+            )
             .await
-            .unwrap();
-        sqlx::query("SELECT id FROM media_versions WHERE id = $1 FOR UPDATE")
-            .bind(v1_id)
-            .fetch_one(&mut *barrier_tx)
-            .await
-            .unwrap();
+        });
+        let (attach_pid, query) =
+            crate::common::wait_for_blocked_query(&mut barrier_tx, barrier_pid)
+                .await
+                .unwrap();
+        assert!(query.contains("media_entities"), "{query}");
 
         let pool_struct = pool.clone();
         let struct_handle = tokio::spawn(async move {
@@ -4644,23 +4659,20 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
             )
             .await
         });
-        wait_until_blocked_on_pid(&pool, barrier_pid).await;
-
-        // While V1 is blocked, attach V2 onto `e01_entity` (locks V2 + parents + e01_entity, NOT V1!)
-        let attach_v2 = emby_db::repo::items::attach_version_to_existing_entity(
-            &pool,
-            v2_id,
-            e01_entity,
-            &json!({ "Tmdb": ep_tmdb }),
-            Some((ser_id, 1, 1)),
-        )
-        .await
-        .unwrap();
+        let (_, query) = crate::common::wait_for_blocked_query(&mut barrier_tx, attach_pid)
+            .await
+            .unwrap();
+        assert!(
+            query.contains("media_versions") && query.contains("FOR UPDATE"),
+            "{query}"
+        );
+        // Let V2 join E01 before the edit rechecks its candidate siblings.
+        barrier_tx.commit().await.unwrap();
+        let attach_v2 = attach_handle.await.unwrap().unwrap();
         assert_eq!(
             attach_v2,
             emby_db::repo::items::AttachCanonicalOutcome::Attached(v2_id)
         );
-        barrier_tx.commit().await.unwrap();
 
         let outcome = struct_handle.await.unwrap().unwrap();
         assert_eq!(

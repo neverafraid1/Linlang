@@ -534,6 +534,76 @@ const EXAMPLE: &str = r#"#[allow(clippy::cognitive_complexity)]"#;
                     self.assert_violation(path, 1, "migrated-repo-no-sqlx")
             self.write(path, "")
 
+    def test_migrated_code_allows_only_sqlx_pgpool(self) -> None:
+        for relative in ("models.rs", "repo/feature.rs"):
+            path = f"crates/emby-db/src/{relative}"
+            for source in (
+                "use sqlx as pg;",
+                "use sqlx as pg; use self::pg::query as run; fn f() { run(\"SELECT 1\"); }",
+                "use sqlx::postgres::*;",
+                "use sqlx::{self, PgPool};",
+                "use ::sqlx::Row;",
+                "type T = sqlx::postgres::PgConnectOptions;",
+                "fn f() -> sqlx::Result<()> { todo!() }",
+                "fn f(_: sqlx::Error) {}",
+                "extern crate sqlx as db;",
+            ):
+                with self.subTest(relative=relative, source=source):
+                    self.write(path, source)
+                    self.assert_violation(path, 1, "migrated-repo-no-sqlx")
+            self.write(path, 'use sqlx::{PgPool as Pool}; fn pool() { Pool::connect_lazy(""); }')
+            self.assert_clean()
+
+    def test_public_sqlx_aliases_are_resolved_across_files(self) -> None:
+        src = "crates/emby-db/src"
+        child = f"{src}/repo/foo.rs"
+        for item in ("Error", "Result", "Executor", "Transaction", "postgres::PgConnectOptions"):
+            self.write(f"{src}/repo/mod.rs", f"use sqlx::{item} as DbError; mod foo;")
+            for prefix in ("super", "crate::repo"):
+                with self.subTest(item=item, prefix=prefix):
+                    self.write(child, f"pub fn f() -> {prefix}::DbError {{ todo!() }}")
+                    self.assert_violation(child, 1, "emby-db-no-public-sqlx")
+        self.write(child, "pub struct Config { pub conn: Option<super::DbError> }")
+        self.assert_violation(child, 1, "emby-db-no-public-sqlx")
+        self.write(f"{src}/orm.rs", "use sqlx as pg; type Failure = pg::Error;")
+        self.write(f"{src}/repo/mod.rs", "use crate::orm::Failure as DbError; mod foo;")
+        self.write(child, "use super::DbError as Failure;\npub fn f() -> Failure { todo!() }")
+        self.assert_violation(child, 2, "emby-db-no-public-sqlx")
+        self.write(f"{src}/repo/mod.rs", "mod foo;")
+        self.write(child, "pub fn f() -> std::io::Error { todo!() }")
+        self.assert_clean()
+
+    def test_raw_sql_requires_one_real_comment_per_call_across_db(self) -> None:
+        src = "crates/emby-db/src"
+        for relative in ("orm.rs", "pool.rs", "projections/media_item.rs", "lib.rs", "models.rs"):
+            path = f"{src}/{relative}"
+            with self.subTest(relative=relative):
+                call = 'Statement::from_string(DbBackend::Postgres, "SELECT 1");'
+                self.write(path, call)
+                self.assert_violation(path, 1, "repo-raw-sql-guard")
+                self.write(path, 'let s = "// arch-guard: allow-raw-sql(fake)";\n' + call)
+                self.assert_violation(path, 2, "repo-raw-sql-guard")
+                self.write(path, "// arch-guard: allow-raw-sql(first)\n" + call +
+                           '\nconn.execute_unprepared("SELECT 2");')
+                self.assert_violation(path, 3, "repo-raw-sql-guard")
+                self.write(path, "// arch-guard: allow-raw-sql(fixture)\n" + call)
+                self.assert_clean()
+        self.write(f"{src}/entities/generated.rs", call)
+        self.assert_clean()
+
+    def test_public_seaorm_projections_are_forbidden(self) -> None:
+        for relative in ("models.rs", "repo/images.rs", "repo/nested/rows.rs", "lib.rs", "pool.rs"):
+            path = f"crates/emby-db/src/{relative}"
+            for derive in ("FromQueryResult", "sea_orm::DerivePartialModel"):
+                with self.subTest(relative=relative, derive=derive):
+                    self.write(path, f"#[derive(Debug, {derive})] pub struct Output {{}}")
+                    self.assert_violation(path, 1, "emby-db-no-public-sea-orm")
+                    self.write(path, f"#[derive({derive})] pub(crate) struct Internal {{}}")
+                    self.assert_clean()
+            self.write(path, "use sea_orm::FromQueryResult as Decode;\n#[derive(Decode)] pub struct Row;")
+            self.assert_violation(path, 2, "emby-db-no-public-sea-orm")
+            self.write(path, "")
+
     def test_emby_db_rejects_qualified_local_sqlx_aliases(self) -> None:
         path = "crates/emby-db/src/repo/mod.rs"
         for prefix in ("self", "crate::repo", "super", "super::super::repo"):
@@ -654,7 +724,10 @@ pub(crate) fn private() -> Result<(), Error> { todo!() }""")
         # 3. Aliased `use sqlx as pg; pg::query(...)` and `sqlx::raw_sql(...)` in migrated repo
         repo_file = "crates/emby-db/src/repo/settings.rs"
         self.write(repo_file, 'use sqlx as pg;\nfn f() { let _ = pg::query("SELECT 1"); }')
-        self.assert_violation(repo_file, 2, "migrated-repo-no-sqlx")
+        status, output = self.run_guard()
+        self.assertEqual(status, 1, output)
+        for line in (1, 2):
+            self.assertIn(f"{repo_file}:{line}: migrated-repo-no-sqlx: ", output)
 
         self.write(repo_file, 'fn f() { let _ = sqlx::raw_sql("SELECT 1"); }')
         self.assert_violation(repo_file, 1, "migrated-repo-no-sqlx")

@@ -25,7 +25,7 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let maintenance = test_pool().await;
-    let name = format!("linlang_contract_test_{}", Uuid::new_v4().simple());
+    let name = format!("linlang_contract_{}_test", Uuid::new_v4().simple());
     let mut url = reqwest::Url::parse(&test_database_url()).unwrap();
     url.set_path(&name);
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))

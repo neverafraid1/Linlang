@@ -2486,7 +2486,7 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
     //    deterministic planner statistics (avoiding shared-DB tie-breaks under
     //    parallel integration tests).
     {
-        let isolated_name = format!("linlang_emby_idx_test_{}", Uuid::new_v4().simple());
+        let isolated_name = format!("linlang_emby_idx_{}_test", Uuid::new_v4().simple());
         let mut isolated_url = reqwest::Url::parse(&crate::common::test_database_url()).unwrap();
         isolated_url.set_path(&isolated_name);
         sqlx::query(sqlx::AssertSqlSafe(format!(

@@ -267,7 +267,6 @@ impl SqlSortTerm {
     }
 }
 
-#[allow(dead_code, reason = "pending catalog pagination migration")]
 pub(super) fn apply_projected_sort_orders(
     select: &mut SelectStatement,
     sql_terms: &[SqlSortTerm],

@@ -266,7 +266,6 @@ pub(crate) fn apply_media_item_projection(
 }
 
 /// Render only the columns for CTEs, leaving all binds to the enclosing statement.
-#[allow(dead_code, reason = "used by the upcoming catalog CTE migrations")]
 pub(crate) fn media_item_select_list_sql(
     entity_alias: &str,
     version_alias: &str,
@@ -314,7 +313,6 @@ pub(crate) async fn fetch_media_items_from_statement<C: ConnectionTrait>(
     decode_media_items(conn.query_all_raw(stmt).await.map_err(orm_err)?, lite)
 }
 
-#[allow(dead_code, reason = "pending catalog pagination migration")]
 pub(crate) async fn fetch_counted_media_items_from_select<C: ConnectionTrait>(
     conn: &C,
     select: &SelectStatement,

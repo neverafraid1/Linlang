@@ -1,8 +1,5 @@
 //! Repository for canonical metadata entities, local presentation groups, and
 //! their playable media versions.
-//!
-//! NOTE: Uses `sqlx::query_as` (runtime type checking) rather than `sqlx::query_as!` macros
-//! to avoid requiring a live database connection at compile time.
 
 mod counts;
 mod episodes;
@@ -76,96 +73,6 @@ pub use write::{
     update_media_info, update_metadata, update_scanned_display_name, update_strm_target,
     update_tv_episode_structure, update_version_path,
 };
-
-pub(super) const MEDIA_ITEM_FROM: &str = r#"
-    media_versions version
-    JOIN media_entities media_items ON media_items.id = version.entity_id
-"#;
-
-fn entity_search_text_sql(alias: &'static str) -> String {
-    format!(
-        r#"
-COALESCE({alias}.name, '') || E'\n' ||
-COALESCE({alias}.original_title, '') || E'\n' ||
-COALESCE({alias}.sort_name, '') || E'\n' ||
-COALESCE({alias}.extra_data->>'SeriesName', '') || E'\n' ||
-COALESCE({alias}.extra_data->>'SeasonName', '') || E'\n' ||
-COALESCE({alias}.extra_data->>'ParsedName', '')
-"#
-    )
-}
-
-// Keep lightweight and full projections column-compatible. Only the wide
-// JSONB fields differ, including for STRM episodes with source-only runtime.
-macro_rules! media_projection {
-    ($json_columns:literal) => {
-        concat!(r#"
-    version.id, version.entity_id, version.presentation_id,
-    media_items.guid, media_items.etag,
-    media_items.name, media_items.original_title, media_items.sort_name,
-    media_items.type as "type",
-    media_items.parent_id,
-    media_items.series_id,
-    media_items.season_id,
-    media_items.index_number, media_items.parent_index_number,
-    media_items.production_year, media_items.community_rating, media_items.official_rating,
-    media_items.date_created, GREATEST(media_items.date_modified, version.date_modified) AS date_modified,
-    media_items.premiere_date, media_items.end_date,
-    version.run_time_ticks, media_items.is_folder, version.path, media_items.library_id,
-    media_items.overview, media_items.tagline,
-    version.video_codec, version.audio_codec, version.width, version.height, version.average_frame_rate,
-    version.container, version.size,
-    version.media_source_run_time_ticks,
-"#, $json_columns, r#"    COALESCE(media_items.extra_data, '{}'::jsonb) || COALESCE(version.extra_data, '{}'::jsonb) AS extra_data,
-    media_items.is_locked,
-    media_items.tmdb_collection_id,
-    media_items.tmdb_collection_name,
-    version.strm_target,
-    version.intro_start_ticks,
-    version.intro_end_ticks,
-    version.credits_start_ticks
-"#)
-    };
-}
-
-pub(super) const SELECT_COLS: &str = media_projection!(
-    r#"    version.media_sources, version.media_streams, media_items.provider_ids, media_items.image_tags,
-    media_items.backdrop_image_tags, media_items.people, media_items.genres, media_items.studios,
-    media_items.tags, version.chapters, media_items.external_urls, media_items.remote_trailers,
-    media_items.locked_fields,
-"#
-);
-
-/// Lightweight media item projection for list/search/browse requests that omit
-/// the 10 wide JSONB columns (`media_sources`, `media_streams`, `people`,
-/// `genres`, `studios`, `tags`, `chapters`, `external_urls`, `remote_trailers`,
-/// `locked_fields`). Because `media_source_run_time_ticks` is stored inline on
-/// `media_versions`, this projection performs zero TOAST reads on those columns.
-pub const SELECT_COLS_LITE: &str = media_projection!(
-    r#"    '[]'::jsonb AS media_sources, '[]'::jsonb AS media_streams,
-    media_items.provider_ids, media_items.image_tags,
-    media_items.backdrop_image_tags,
-    '[]'::jsonb AS people, '[]'::jsonb AS genres, '[]'::jsonb AS studios,
-    '[]'::jsonb AS tags, '[]'::jsonb AS chapters,
-    '[]'::jsonb AS external_urls, '[]'::jsonb AS remote_trailers,
-    '[]'::jsonb AS locked_fields,
-"#
-);
-
-/// Backwards-compatible alias used by the dedicated episode browse fast path.
-pub const SELECT_COLS_EPISODE_LITE: &str = SELECT_COLS_LITE;
-
-/// Full entity/version projection used whenever a query is decoded into a
-/// [`MediaItemRow`]. Keeping it in one place prevents storage migrations from
-/// turning less common API paths into runtime decoding failures.
-pub fn media_item_select_cols() -> &'static str {
-    SELECT_COLS
-}
-
-/// Selects [`SELECT_COLS_LITE`] when `lite` is true, or full [`SELECT_COLS`].
-pub fn select_cols_for(lite: bool) -> &'static str {
-    if lite { SELECT_COLS_LITE } else { SELECT_COLS }
-}
 
 pub(super) use crate::repo::visibility::inherited_official_rating_sql;
 pub use crate::repo::visibility::{

@@ -20,7 +20,7 @@ use crate::{
     orm::alias_col_eq_any,
     repo::{
         SearchPattern, can_use_bigram_index, can_use_catalog_search_index,
-        items::{entity_search_text_sql, inherited_official_rating_sql},
+        items::inherited_official_rating_sql,
         search_patterns,
         visibility::{VisibilityPolicy, seaorm_visibility_condition},
     },
@@ -415,6 +415,19 @@ fn type_condition(q: &ItemQuery) -> Condition {
         cond = cond.add(item(EntityCol::Type).ne(PgFunc::all(types.clone())));
     }
     cond
+}
+
+fn entity_search_text_sql(alias: &'static str) -> String {
+    format!(
+        r#"
+COALESCE({alias}.name, '') || E'\n' ||
+COALESCE({alias}.original_title, '') || E'\n' ||
+COALESCE({alias}.sort_name, '') || E'\n' ||
+COALESCE({alias}.extra_data->>'SeriesName', '') || E'\n' ||
+COALESCE({alias}.extra_data->>'SeasonName', '') || E'\n' ||
+COALESCE({alias}.extra_data->>'ParsedName', '')
+"#
+    )
 }
 
 fn like_pattern(alias: &'static str, search: &SearchPattern) -> Expr {

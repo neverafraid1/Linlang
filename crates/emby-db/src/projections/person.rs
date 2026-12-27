@@ -54,7 +54,6 @@ impl From<PersonQueryRow> for PersonRow {
     }
 }
 
-#[allow(dead_code, reason = "used by the upcoming people repository migration")]
 pub(crate) fn person_row_from_model(model: people::Model) -> PersonRow {
     PersonQueryRow {
         id: model.id,
@@ -106,7 +105,6 @@ pub(crate) fn person_select_list_sql(alias: &str) -> String {
     super::select_list_sql(&select)
 }
 
-#[allow(dead_code, reason = "used by the upcoming people repository migration")]
 pub(crate) async fn fetch_person_rows_from_select<C: ConnectionTrait>(
     conn: &C,
     select: &SelectStatement,

@@ -54,8 +54,8 @@ pub struct ItemListOptions<'a> {
     pub include_tv_counts: bool,
 }
 
-/// DTO keys whose values depend on the 10 wide JSONB columns omitted by
-/// `emby_db::repo::items::SELECT_COLS_LITE`.
+/// DTO keys that depend on the 10 wide JSONB columns omitted by the lite
+/// `MediaItemRow` projection.
 const LITE_OMITTED_KEYS: &[&str] = &[
     "People",
     "MediaSources",
@@ -76,9 +76,8 @@ const LITE_OMITTED_KEYS: &[&str] = &[
     "MimeType",
 ];
 
-/// Returns `true` when `projection` + `fields` cannot expose any DTO field
-/// derived from the wide JSONB columns omitted by `SELECT_COLS_LITE` across
-/// catalog/media item types.
+/// Returns `true` when the lite `MediaItemRow` projection supplies all fields
+/// requested by `projection` and `fields` for every supported media type.
 pub(crate) fn can_use_lite_projection_for(
     projection: ItemProjection,
     fields: Option<&str>,
@@ -190,14 +189,14 @@ impl ListEnrichmentTargets {
 }
 
 impl<'a> ItemListOptions<'a> {
-    /// Returns `true` when the projected response across media item types does
-    /// not expose any column omitted by `emby_db::repo::items::SELECT_COLS_LITE`.
+    /// Returns `true` when the lite `MediaItemRow` projection covers the requested
+    /// fields across media types.
     pub(crate) fn can_use_lite_projection(&self) -> bool {
         can_use_lite_projection_for(self.projection, self.fields)
     }
 
-    /// Returns `true` when the projected `Episode` response does not expose any
-    /// column omitted by `emby_db::repo::items::SELECT_COLS_EPISODE_LITE`.
+    /// Returns `true` when the lite `MediaItemRow` projection covers the requested
+    /// `Episode` fields.
     pub(crate) fn can_use_episode_lite_projection(&self) -> bool {
         let allowed = projection_keys(self.projection, self.fields, "Episode", true);
         !LITE_OMITTED_KEYS.iter().any(|key| allowed.contains(key))

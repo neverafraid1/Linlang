@@ -163,8 +163,10 @@ async fn check_reporting(pool: PgPool) -> Result<()> {
     let start: DateTime<Utc> = "2026-12-19T15:30:00Z".parse()?;
     let later = start + Duration::hours(1);
     let missing = Uuid::new_v4();
-    let id = insert_missing_user_activity(pool, missing, start).await?;
-    let (user, episode) = import_episode(pool, start).await?;
+    // Exercise sub-microsecond input in the binary insert and both JSONB batches.
+    let source = start + Duration::nanoseconds(700);
+    let id = insert_missing_user_activity(pool, missing, source).await?;
+    let (user, episode) = import_episode(pool, source).await?;
 
     let filter = PlaybackStatsFilter {
         start_utc: Some(start),
@@ -253,9 +255,13 @@ async fn check_reporting(pool: PgPool) -> Result<()> {
     .await?;
     assert_eq!((count, history.len(), history[0].id), (2, 1, id));
     assert_eq!(query_type_filter_list(pool).await?, ["Episode", "Movie"]);
+    let activities = query_user_day_items(pool, &filter).await?;
     assert_eq!(
-        query_user_day_items(pool, &filter).await?[1].updated_at,
-        later
+        activities
+            .iter()
+            .map(|row| (row.started_at, row.updated_at))
+            .collect::<Vec<_>>(),
+        [(start, start + Duration::seconds(3900)), (later, later)]
     );
     let assets = query_library_asset_stats(pool).await?;
     assert_eq!(

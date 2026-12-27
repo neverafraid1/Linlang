@@ -24,7 +24,7 @@ use crate::{
         sessions::{Column as SessionCol, Entity as Sessions},
         users::{Column as UserCol, Entity as Users},
     },
-    orm::{col_eq_any, orm_db, orm_err},
+    orm::{col_eq_any, orm_db, orm_err, truncate_to_micros},
 };
 
 /// Resolves media entity/version/series metadata plus optional user & session
@@ -153,7 +153,8 @@ fn deduplicate_imports(entries: &[ImportedPlaybackActivity]) -> Vec<ImportedPlay
     dedup
         .into_values()
         .map(|mut entry| {
-            entry.updated_at = entry.updated_at.max(entry.started_at);
+            entry.updated_at = truncate_to_micros(entry.updated_at.max(entry.started_at));
+            entry.started_at = truncate_to_micros(entry.started_at);
             entry.play_duration_secs = entry.play_duration_secs.max(0);
             entry
         })
@@ -231,6 +232,7 @@ pub async fn update_activity_batch(
         .into_values()
         .cloned()
         .map(|mut update| {
+            update.updated_at = truncate_to_micros(update.updated_at);
             update.play_duration_secs = update.play_duration_secs.max(0);
             update.pause_duration_secs = update
                 .pause_duration_secs

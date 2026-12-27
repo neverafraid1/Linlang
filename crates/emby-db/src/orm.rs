@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use emby_core::error::{AppError, AppResult};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr,
@@ -12,6 +13,12 @@ use sea_orm::{
     sea_query::{Alias, Expr, extension::postgres::PgFunc},
 };
 use sqlx::PgPool;
+
+/// Match SQLx binary timestamptz precision before JSONB serialization.
+/// PostgreSQL rounds extra fractional digits when parsing timestamp text.
+pub(crate) fn truncate_to_micros(dt: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp_micros(dt.timestamp_micros()).unwrap_or(dt)
+}
 
 /// Builds a typed PostgreSQL `table.column = ANY($1)` expression that preserves
 /// constant 1-parameter prepared-statement cache arity across variable-length slices.

@@ -24,7 +24,7 @@ use crate::{
         user_item_data::{self, Column, Entity as UserItemData},
     },
     models::{MediaItemRow, UserItemDataRow},
-    orm::{col_eq_any, orm_db, orm_err},
+    orm::{col_eq_any, orm_db, orm_err, truncate_to_micros},
     projections::media_item::{apply_media_item_projection, fetch_media_items_from_select},
     repo::{
         user_data_key::{
@@ -222,7 +222,7 @@ pub async fn merge_imported_user_data_batch(
                     "play_count": snapshot.play_count,
                     "playback_position_ticks": snapshot.playback_position_ticks,
                     "is_favorite": snapshot.is_favorite,
-                    "last_played_date": snapshot.last_played_date,
+                    "last_played_date": snapshot.last_played_date.map(truncate_to_micros),
                     "rating": snapshot.rating,
                     "hide_from_resume": snapshot.hide_from_resume,
                 })
@@ -650,6 +650,7 @@ pub async fn record_playback_progress_batch(
         data_keys.push(data_key.clone());
         positions.push(position_ticks);
         played.push(is_played);
+        // The binary timestamptz[] binding already truncates to microseconds.
         reported_at.push(ts);
     }
     if session_ids.is_empty() {

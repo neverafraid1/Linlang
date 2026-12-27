@@ -1187,6 +1187,32 @@ pub async fn merge_content_keys_in_tx(
     let active_old: Vec<String> = active_pairs.iter().map(|(o, _)| o.clone()).collect();
     let active_new: Vec<String> = active_pairs.iter().map(|(_, n)| n.clone()).collect();
 
+    // User deletion takes FOR UPDATE before locking collections and cascading
+    // to playstate. Serialize there first, even when updating an existing target
+    // would skip the FK check. Re-read the children below after any wait.
+    sqlx::query(
+        r#"SELECT id
+             FROM users
+            WHERE id IN (
+                SELECT user_id FROM user_item_data
+                 WHERE data_key = ANY($1) OR data_key = ANY($2)
+                UNION ALL
+                SELECT c.user_id FROM collections c
+                  JOIN collection_items ci ON ci.collection_id = c.id
+                 WHERE ci.data_key = ANY($1)
+                UNION ALL
+                SELECT p.user_id FROM playlists p
+                  JOIN playlist_items pi ON pi.playlist_id = p.id
+                 WHERE pi.data_key = ANY($1)
+            )
+            ORDER BY id
+              FOR KEY SHARE"#,
+    )
+    .bind(&active_old)
+    .bind(&active_new)
+    .execute(&mut **tx)
+    .await?;
+
     // 1a. Merge user_item_data rows strictly obeying Tier 3b ascending
     // `(user_id, data_key)` lock order:
     // - Lock ONLY inactive source rows (`data_key = ANY($1)`). Step 0 already

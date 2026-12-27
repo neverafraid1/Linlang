@@ -562,8 +562,9 @@ async fn delete_user_and_images_in_tx(
     id: Uuid,
     user_already_locked: bool,
 ) -> AppResult<Vec<String>> {
-    // delete_guarded already holds this lock from locked_user_policy. FOR UPDATE
-    // also blocks new collections from taking a foreign-key lock on this user.
+    // Take FOR UPDATE before collections to serialize with the user KEY SHARE
+    // locks in merge_content_keys_in_tx and new collection FK checks.
+    // delete_guarded already holds this lock from locked_user_policy.
     if !user_already_locked
         && Users::find_by_id(id)
             .select_only()

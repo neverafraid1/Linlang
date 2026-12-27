@@ -1,6 +1,6 @@
 use crate::common::{empty_media_insert, insert_test_library, test_pool, test_pool_with_size};
 use emby_core::error::AppError;
-use emby_db::repo::{collections, images, items, users};
+use emby_db::repo::{collections, images, items, user_data_key, users};
 use serde_json::json;
 use sqlx::Row;
 use uuid::Uuid;
@@ -225,6 +225,27 @@ async fn assert_movie_artwork(pool: &sqlx::PgPool, entity: i64, expected: &[&str
     assert_eq!(primary, json!({"Primary": "poster"}));
 }
 
+async fn wait_for_blocked_backend(pool: &sqlx::PgPool, blocker: i32) -> i32 {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(pid) = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity WHERE datname = current_database()
+                 AND $1 = ANY(pg_blocking_pids(pid))",
+            )
+            .bind(blocker)
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+            {
+                return pid;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no backend blocked on PID {blocker}"))
+}
+
 // Hold the second collection so deletion pauses after locking the first.
 // A race alone can pass even with inverted locks if one writer wins early.
 async fn check_delete_locks(
@@ -245,21 +266,7 @@ async fn check_delete_locks(
             .await
             .unwrap();
     barrier.wait().await;
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let blocked: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
-            )
-            .bind(blocker)
-            .fetch_one(pool)
-            .await
-            .unwrap();
-            if blocked {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    }).await.expect("user deletion did not wait for its second collection");
+    wait_for_blocked_backend(pool, blocker).await;
 
     // FOR UPDATE on each owner must block KEY SHARE. Neither image may be locked yet.
     let available: (bool, bool) = sqlx::query_as(
@@ -283,6 +290,158 @@ async fn check_delete_locks(
     .await
     .expect("image locked before all collection owners");
     gate.commit().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn user_delete_serializes_content_key_merge_before_playstate_locks() {
+    let pool = test_pool().await;
+    let name = format!("merge-{}", Uuid::new_v4());
+    let uid = users::insert(&pool, &name, "", &json!({}), &json!({}))
+        .await
+        .unwrap();
+    let collection = collections::insert(&pool, &name, Some(uid), false)
+        .await
+        .unwrap();
+    let old = format!("old-{uid}");
+    let new = format!("new-{uid}");
+    // An existing target lets the upsert update it without an FK check on users.
+    sqlx::query("INSERT INTO user_item_data (user_id, data_key) VALUES ($1, $2), ($1, $3)")
+        .bind(uid)
+        .bind(&old)
+        .bind(&new)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO collection_items (collection_id, data_key) VALUES ($1, $2)")
+        .bind(collection)
+        .bind(&old)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO user_images (user_id, image_type, path, tag)
+         VALUES ($1, 'Primary', $2, 'avatar')",
+    )
+    .bind(uid)
+    .bind(&name)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Pause deletion after it locks the user and collection, before the cascade.
+    let mut gate = pool.begin().await.unwrap();
+    let gate_pid = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM user_images WHERE user_id = $1 FOR UPDATE",
+    )
+    .bind(uid)
+    .fetch_one(&mut *gate)
+    .await
+    .unwrap();
+    let deleting = {
+        let pool = pool.clone();
+        tokio::spawn(async move { users::delete(&pool, uid).await })
+    };
+    let delete_pid = wait_for_blocked_backend(&pool, gate_pid).await;
+    let (merged, unlocked) = tokio::join!(
+        async {
+            let mut tx = pool.begin().await?;
+            user_data_key::merge_content_keys_in_tx(&mut tx, &[old], &[new]).await?;
+            tx.commit().await?;
+            Ok::<_, AppError>(())
+        },
+        async {
+            wait_for_blocked_backend(&pool, delete_pid).await;
+            // Release the barrier before asserting so an inverted lock order
+            // actually triggers PostgreSQL's deadlock detector.
+            let rows = sqlx::query(
+                "SELECT data_key FROM user_item_data WHERE user_id = $1 FOR UPDATE SKIP LOCKED",
+            )
+            .bind(uid)
+            .fetch_all(&mut *gate)
+            .await
+            .unwrap();
+            gate.commit().await.unwrap();
+            rows.len()
+        }
+    );
+    let deleted = deleting.await.unwrap();
+    merged.unwrap();
+    assert_eq!(deleted.unwrap(), [name]);
+    assert_eq!(
+        unlocked, 2,
+        "merge locked playstate before waiting for the user"
+    );
+    let remaining: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM user_item_data WHERE user_id = $1)
+             OR EXISTS (SELECT 1 FROM collection_items WHERE collection_id = $2)",
+    )
+    .bind(uid)
+    .bind(collection)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!remaining);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn content_key_merge_takes_key_share_on_each_affected_owner() {
+    let pool = test_pool().await;
+    let name = format!("owners-{}", Uuid::new_v4());
+    let owner = async |role: &str| {
+        users::insert(&pool, &format!("{name}-{role}"), "", &json!({}), &json!({}))
+            .await
+            .unwrap()
+    };
+    let source = owner("source").await;
+    let target = owner("target").await;
+    let collection_owner = owner("collection").await;
+    let playlist_owner = owner("playlist").await;
+    let unrelated = owner("unrelated").await;
+    let old = format!("old-{name}");
+    let new = format!("new-{name}");
+    sqlx::query("INSERT INTO user_item_data (user_id, data_key) VALUES ($1, $2), ($3, $4)")
+        .bind(source)
+        .bind(&old)
+        .bind(target)
+        .bind(&new)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "WITH c AS (INSERT INTO collections (name, user_id) VALUES ($1, $2) RETURNING id),
+              p AS (INSERT INTO playlists (name, user_id) VALUES ($1, $3) RETURNING id),
+              ci AS (INSERT INTO collection_items (collection_id, data_key) SELECT id, $4 FROM c)
+         INSERT INTO playlist_items (playlist_id, entry_id, data_key) SELECT id, 1, $4 FROM p",
+    )
+    .bind(&name)
+    .bind(collection_owner)
+    .bind(playlist_owner)
+    .bind(&old)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    user_data_key::merge_content_keys_in_tx(&mut tx, &[old], &[new])
+        .await
+        .unwrap();
+    let owners = [source, target, collection_owner, playlist_owner, unrelated];
+    // KEY SHARE allows non-key updates, but excludes deletion until commit.
+    sqlx::query("SELECT id FROM users WHERE id = ANY($1) FOR NO KEY UPDATE NOWAIT")
+        .bind(&owners[..])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let available: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM users WHERE id = ANY($1) FOR UPDATE SKIP LOCKED")
+            .bind(&owners[..])
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(available, [unrelated]);
+    tx.rollback().await.unwrap();
 }
 
 #[tokio::test]

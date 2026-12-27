@@ -10,6 +10,7 @@ import tempfile
 import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import patch
 
 GUARD_SCRIPT = pathlib.Path(__file__).resolve().with_name("check-arch-boundaries.py")
 APP = "crates/emby-app"
@@ -511,6 +512,20 @@ const EXAMPLE: &str = r#"#[allow(clippy::cognitive_complexity)]"#;
         )
         self.assert_clean()
         (self.root / repo_file).unlink()
+
+    def test_extensionless_migrated_repo_checks_root_and_submodules(self) -> None:
+        repo = "crates/emby-db/src/repo/playback_reporting"
+        paths = [f"{repo}.rs", f"{repo}/write.rs"]
+        for path in paths:
+            self.write(path, 'fn f() { let _ = sqlx::query("SELECT 1"); }')
+        violations = list(self.guard.migrated_repo_violations(self.root))
+        self.assertEqual(
+            [(path, line, rule) for path, line, rule, _ in violations],
+            [(self.root / path, 1, "migrated-repo-no-sqlx") for path in paths],
+        )
+        entries = ("playback_reporting", "playback_reporting.rs")
+        with patch.object(self.guard, "MIGRATED_SEAORM_REPOS", entries):
+            self.assertEqual(list(self.guard.migrated_repo_violations(self.root)), violations)
 
     def test_emby_db_projections_must_stay_internal(self) -> None:
         db_lib = "crates/emby-db/src/lib.rs"

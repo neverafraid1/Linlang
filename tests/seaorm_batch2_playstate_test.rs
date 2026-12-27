@@ -1,11 +1,61 @@
 //! SeaORM Batch 2 Task 4 (`playstate`) PostgreSQL 18 integration regressions.
 
 use crate::common::{empty_media_insert, insert_test_library, test_pool_with_size, unique_tmdb_id};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use emby_db::repo::{items, playstate, sessions, user_data_key::ResolvedMediaRef, users};
 use serde_json::json;
 use sqlx::{Connection, PgPool, Row};
 use uuid::Uuid;
+
+const EMBY_TIME: &str = "2026-12-23T01:02:03.1234567Z";
+const STORED_TIME: &str = "2026-12-23T01:02:03.123456Z";
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn reimport_seven_digit_emby_timestamp_preserves_local_hide() {
+    let pool = test_pool_with_size(1).await;
+    let name = format!("reimport-{}", Uuid::new_v4());
+    let user = users::insert(&pool, &name, "", &json!({}), &json!({}))
+        .await
+        .unwrap();
+    let library = insert_test_library(&pool, &name, "movies").await;
+    let mut item = empty_media_insert(name.clone(), "Movie", library);
+    item.path = Some(format!("/media/{name}.mkv"));
+    let movie = items::insert(&pool, &item).await.unwrap();
+    let date: DateTime<Utc> = EMBY_TIME.parse().unwrap();
+
+    // Seed both watch timestamps through the same binary binding as legacy imports.
+    playstate::record_playback_progress(&pool, user, movie, 400, None, None, date)
+        .await
+        .unwrap();
+    playstate::set_hide_from_resume(&pool, user, movie, true)
+        .await
+        .unwrap();
+    let before = playstate::get(&pool, user, movie).await.unwrap().unwrap();
+    assert!(before.hide_from_resume);
+    assert_eq!(before.last_played_date, Some(STORED_TIME.parse().unwrap()));
+
+    let imported = playstate::ImportedUserItemData {
+        media_ref: ResolvedMediaRef::local(movie),
+        played: false,
+        play_count: 0,
+        playback_position_ticks: 400,
+        is_favorite: false,
+        last_played_date: Some(date),
+        rating: None,
+        hide_from_resume: Some(false),
+    };
+    let stats = playstate::merge_imported_user_data_batch(&pool, user, &[imported])
+        .await
+        .unwrap();
+    assert_eq!(stats.merged, 1);
+    let after = playstate::get(&pool, user, movie).await.unwrap().unwrap();
+    assert!(
+        after.hide_from_resume,
+        "same snapshot changed local visibility: {after:?}"
+    );
+    assert_eq!(after.last_played_date, before.last_played_date);
+}
 
 async fn check_heartbeat_guard(pool: &PgPool, user: Uuid, movie: i64, copy: i64) {
     let session = Uuid::new_v4().to_string();
@@ -23,7 +73,7 @@ async fn check_heartbeat_guard(pool: &PgPool, user: Uuid, movie: i64, copy: i64)
     )
     .await
     .unwrap();
-    let now = Utc::now();
+    let now: DateTime<Utc> = EMBY_TIME.parse().unwrap();
     let heartbeat = |position, delay| {
         (
             session.clone(),
@@ -57,6 +107,7 @@ async fn check_heartbeat_guard(pool: &PgPool, user: Uuid, movie: i64, copy: i64)
         );
         let state = playstate::get(pool, user, movie).await.unwrap().unwrap();
         assert_eq!(state.playback_position_ticks, 200);
+        assert_eq!(state.last_played_date, Some(STORED_TIME.parse().unwrap()));
     }
 }
 

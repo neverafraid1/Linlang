@@ -1,11 +1,14 @@
 //! Persistent scheduled-task definitions and execution state.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Datelike, Duration, Utc};
 use emby_core::error::{AppError, AppResult};
 use emby_core::state::{AppState, FsEvent, FsEventKind};
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    prelude::DateTimeWithTimeZone,
     sea_query::{Expr, LockBehavior, LockType, OnConflict, Query, UpdateStatement},
 };
 use serde_json::{Value, json};
@@ -359,9 +362,40 @@ pub enum StartTaskKeyResult {
     NotIdle,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedTaskRun {
+    pub key: String,
+    pub started_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartTaskRunResult {
+    Started(ClaimedTaskRun),
+    NotFound,
+    NotIdle,
+}
+
 // A generic plan must be able to prove idx_scheduled_tasks_due's predicate.
 fn idle_task() -> Expr {
     Expr::cust("state = 'Idle'")
+}
+
+// Finishing a run moves its timestamp into the result and clears started_at.
+// Advance by at least one PostgreSQL timestamp tick even if the clock steps back.
+fn monotonic_started_at_expr() -> Expr {
+    Expr::cust(
+        r"GREATEST(
+            clock_timestamp(),
+            COALESCE(started_at + INTERVAL '1 microsecond', '-infinity'::timestamptz),
+            CASE
+                WHEN jsonb_typeof(last_execution_result->'StartTimeUtc') = 'string'
+                     AND (last_execution_result->>'StartTimeUtc') ~ '^\d{4}-\d{2}-\d{2}T'
+                THEN (last_execution_result->>'StartTimeUtc')::timestamptz
+                     + INTERVAL '1 microsecond'
+                ELSE '-infinity'::timestamptz
+            END
+        )",
+    )
 }
 
 fn start_task_update() -> UpdateStatement {
@@ -369,7 +403,7 @@ fn start_task_update() -> UpdateStatement {
         .table(ScheduledTasks)
         .value(Column::State, "Running")
         .value(Column::CurrentProgress, 0.0_f32)
-        .value(Column::StartedAt, Expr::current_timestamp())
+        .value(Column::StartedAt, monotonic_started_at_expr())
         .value(Column::NextRunAt, Option::<DateTime<Utc>>::None)
         .take()
 }
@@ -384,21 +418,32 @@ async fn task_exists(db: &impl ConnectionTrait, id: &str) -> AppResult<bool> {
 }
 
 pub async fn start_returning_key(pool: &PgPool, id: &str) -> AppResult<StartTaskKeyResult> {
+    Ok(match start_returning_run(pool, id).await? {
+        StartTaskRunResult::Started(run) => StartTaskKeyResult::Started(run.key),
+        StartTaskRunResult::NotFound => StartTaskKeyResult::NotFound,
+        StartTaskRunResult::NotIdle => StartTaskKeyResult::NotIdle,
+    })
+}
+
+pub async fn start_returning_run(pool: &PgPool, id: &str) -> AppResult<StartTaskRunResult> {
     let db = orm_db(pool);
     let update = start_task_update()
         .and_where(Column::Id.eq(id))
         .and_where(idle_task())
-        .returning_col(Column::Key)
+        .returning(Query::returning().columns([Column::Key, Column::StartedAt]))
         .take();
     if let Some(row) = db.query_one(&update).await.map_err(orm_err)? {
-        return Ok(StartTaskKeyResult::Started(
-            row.try_get_by_index(0).map_err(orm_err)?,
-        ));
+        let (key, started_at): (String, DateTimeWithTimeZone) =
+            row.try_get_many_by_index().map_err(orm_err)?;
+        return Ok(StartTaskRunResult::Started(ClaimedTaskRun {
+            key,
+            started_at: started_at.with_timezone(&Utc),
+        }));
     }
     Ok(if task_exists(&db, id).await? {
-        StartTaskKeyResult::NotIdle
+        StartTaskRunResult::NotIdle
     } else {
-        StartTaskKeyResult::NotFound
+        StartTaskRunResult::NotFound
     })
 }
 
@@ -737,7 +782,7 @@ pub async fn recover_interrupted_tasks_with(pool: &PgPool, next: NextRun) -> App
             .col_expr(Column::CurrentProgress, Expr::val(Option::<f32>::None))
             .col_expr(
                 Column::StartedAt,
-                Expr::val(Option::<sea_orm::prelude::DateTimeWithTimeZone>::None),
+                Expr::val(Option::<DateTimeWithTimeZone>::None),
             )
             .col_expr(Column::LastExecutionResult, Expr::val(Some(result)))
             .col_expr(Column::NextRunAt, Expr::val(next_run_at))
@@ -792,6 +837,18 @@ async fn take_due_tasks(
 
 /// Claim in due order up to the reserved capacity. The caller's transaction holds the locks.
 pub async fn claim_due_tasks_tx(tx: &DbTransaction, limit: usize) -> AppResult<Vec<String>> {
+    Ok(claim_due_task_runs_tx(tx, limit)
+        .await?
+        .into_iter()
+        .map(|run| run.key)
+        .collect())
+}
+
+/// Return the exact start timestamps assigned by the update, in due order.
+pub async fn claim_due_task_runs_tx(
+    tx: &DbTransaction,
+    limit: usize,
+) -> AppResult<Vec<ClaimedTaskRun>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
@@ -811,15 +868,31 @@ pub async fn claim_due_tasks_tx(tx: &DbTransaction, limit: usize) -> AppResult<V
         .await
         .map_err(orm_err)?;
 
-    // The row locks protect both columns. Keep the SELECT's due order directly.
-    let (ids, keys): (Vec<_>, Vec<_>) = claimed.into_iter().unzip();
-    if !ids.is_empty() {
-        let update = start_task_update()
-            .and_where(col_eq_any(Column::Id, ids))
-            .take();
-        conn.execute(&update).await.map_err(orm_err)?;
+    if claimed.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(keys)
+    // UPDATE RETURNING has no ordering guarantee. Match each timestamp back
+    // to the locked row before handing the batch to the queue.
+    let ids: Vec<_> = claimed.iter().map(|(id, _)| id.clone()).collect();
+    let update = start_task_update()
+        .and_where(col_eq_any(Column::Id, ids))
+        .returning(Query::returning().columns([Column::Id, Column::StartedAt]))
+        .take();
+    let mut starts = HashMap::with_capacity(claimed.len());
+    for row in conn.query_all(&update).await.map_err(orm_err)? {
+        let (id, started_at): (String, DateTimeWithTimeZone) =
+            row.try_get_many_by_index().map_err(orm_err)?;
+        starts.insert(id, started_at.with_timezone(&Utc));
+    }
+    claimed
+        .into_iter()
+        .map(|(id, key)| {
+            let started_at = starts.remove(&id).ok_or_else(|| {
+                AppError::InternalError(format!("Missing start timestamp for locked task {id}"))
+            })?;
+            Ok(ClaimedTaskRun { key, started_at })
+        })
+        .collect()
 }
 
 /// Returns seconds until the earliest idle scheduled task becomes due according
@@ -890,10 +963,39 @@ pub async fn finish_cancelled_by_key(
     finish_task(pool, key, error_message, true, next_run_after).await
 }
 
+/// A retry after a lost commit acknowledgement may encounter a newer run.
+pub async fn finish_cancelled_by_key_for_run(
+    pool: &PgPool,
+    key: &str,
+    expected_started_at: DateTime<Utc>,
+    error_message: Option<&str>,
+) -> AppResult<Option<TaskCompletion>> {
+    finish_task_for_run(
+        pool,
+        key,
+        Some(expected_started_at),
+        error_message,
+        true,
+        next_run_after,
+    )
+    .await
+}
+
 /// Compute the next run while holding the task row lock. The callback must be pure.
 pub async fn finish_task(
     pool: &PgPool,
     key: &str,
+    error: Option<&str>,
+    force_cancel: bool,
+    next: NextRun,
+) -> AppResult<Option<TaskCompletion>> {
+    finish_task_for_run(pool, key, None, error, force_cancel, next).await
+}
+
+async fn finish_task_for_run(
+    pool: &PgPool,
+    key: &str,
+    expected_started_at: Option<DateTime<Utc>>,
     error: Option<&str>,
     force_cancel: bool,
     next: NextRun,
@@ -911,6 +1013,12 @@ pub async fn finish_task(
     };
     let task = model_to_row(model);
     if task.state != "Running" && task.state != "Cancelling" {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    if let Some(expected) = expected_started_at
+        && task.started_at != Some(expected)
+    {
         tx.rollback().await?;
         return Ok(None);
     }
@@ -944,7 +1052,7 @@ pub async fn finish_task(
         .col_expr(Column::CurrentProgress, Expr::val(Option::<f32>::None))
         .col_expr(
             Column::StartedAt,
-            Expr::val(Option::<sea_orm::prelude::DateTimeWithTimeZone>::None),
+            Expr::val(Option::<DateTimeWithTimeZone>::None),
         )
         .col_expr(Column::LastExecutionResult, Expr::val(Some(result)))
         .col_expr(Column::NextRunAt, Expr::val(next_run_at))
@@ -1154,6 +1262,82 @@ mod tests {
             assert_eq!(row.next_run_at, Some(due));
         }
         delete_tasks(&pool, &[earlier_id, middle_id, later_id, future_id]).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL 18"]
+    async fn task_finish_for_run_rejects_stale_run_identity_after_restart() -> TestResult {
+        let _guard = TASK_TESTS.write().await;
+        let pool = crate::pool::migrated_test_pool(4).await?;
+        let (id, key) = insert_task(&pool, no_triggers(), None).await?;
+        let StartTaskRunResult::Started(run1) = start_returning_run(&pool, id).await? else {
+            return Err("first run did not start".into());
+        };
+        assert_eq!(run1.key, key);
+        assert_eq!(task_row(&pool, id).await?.started_at, Some(run1.started_at));
+        finish_by_key(&pool, key, None)
+            .await?
+            .ok_or("missing run 1")?;
+        let StartTaskRunResult::Started(run2) = start_returning_run(&pool, id).await? else {
+            return Err("second run did not start".into());
+        };
+        assert_eq!(run2.key, key);
+        assert!(run2.started_at > run1.started_at);
+        assert!(
+            finish_cancelled_by_key_for_run(&pool, key, run1.started_at, Some("stale"))
+                .await?
+                .is_none()
+        );
+        let row = task_row(&pool, id).await?;
+        assert_eq!(row.state, "Running");
+        assert_eq!(row.started_at, Some(run2.started_at));
+        let completion =
+            finish_cancelled_by_key_for_run(&pool, key, run2.started_at, Some("current"))
+                .await?
+                .ok_or("missing run 2 cancellation")?;
+        assert_eq!(completion.status, TaskCompletionStatus::Cancelled);
+        assert_eq!(completion.error_message.as_deref(), Some("current"));
+        assert_idle(&task_row(&pool, id).await?);
+
+        // Simulate a clock step backwards between the previous run and this one.
+        let future = truncate_to_micros(Utc::now() + Duration::hours(1));
+        ScheduledTasks::update_many()
+            .col_expr(
+                Column::LastExecutionResult,
+                Expr::val(json!({"StartTimeUtc": future})),
+            )
+            .filter(Column::Id.eq(id))
+            .exec(&orm_db(&pool))
+            .await?;
+        let StartTaskRunResult::Started(run3) = start_returning_run(&pool, id).await? else {
+            return Err("third run did not start".into());
+        };
+        assert_eq!(run3.started_at, future + Duration::microseconds(1));
+        finish_by_key(&pool, key, None)
+            .await?
+            .ok_or("missing run 3")?;
+
+        // The last row inserted is due first. Equal deadlines use the task ID.
+        let due = "2000-01-01T00:00:00Z".parse::<DateTime<Utc>>()?;
+        assert!(set_schedule(&pool, id, no_triggers(), Some(due)).await?);
+        let other = insert_task(&pool, no_triggers(), Some(due)).await?;
+        let first = insert_task(&pool, no_triggers(), Some(due - Duration::minutes(1))).await?;
+        let mut tied = [(id, key), other];
+        tied.sort_by_key(|&(id, _)| id);
+        let tx = crate::begin_tx(&pool).await?;
+        let runs = claim_due_task_runs_tx(&tx, 3).await?;
+        tx.commit().await?;
+        assert_eq!(runs.len(), 3);
+        for ((row_id, row_key), run) in [first, tied[0], tied[1]].into_iter().zip(runs) {
+            let row = task_row(&pool, row_id).await?;
+            assert_eq!(run.key, row_key);
+            assert_eq!(row.state, "Running");
+            assert_eq!(row.started_at, Some(run.started_at));
+            if row_id == id {
+                assert!(run.started_at > run3.started_at);
+            }
+        }
+        delete_tasks(&pool, &[id, other.0, first.0]).await
     }
 
     #[tokio::test]

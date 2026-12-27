@@ -363,41 +363,31 @@ async fn failed_undelivered_settlement_retains_ownership_until_recovery() -> any
     tasks::ensure_builtin_tasks(manual_service.db()).await?;
     let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
     let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
-    let (persisted_rx, resume_tx) = manual_service.arm_after_persist_gate();
-    manual_service.fail_next_settlement("transient settlement failure 1");
-    let producer = manual_service.clone();
-    let dispatch = tokio::spawn(async move { producer.dispatch_by_id(id).await });
-    timeout(Duration::from_secs(3), persisted_rx).await??;
-    assert_running_task(&manual_service, id).await?;
-    drop(commands);
-    let _ = resume_tx.send(());
-    let manual = timeout(Duration::from_secs(3), dispatch).await??;
+    let (manual_ready, resume_manual) = manual_service.arm_retry_worker_gate();
+    dispatch_with_failed_settlement(
+        &manual_service,
+        commands,
+        id,
+        Dispatch::Manual,
+        &["transient settlement failure 1"],
+    )
+    .await?;
 
     let (state, service, commands, _fs_events) = task_test_state(1).await?;
     insert_startup_tasks(service.db(), &["due"]).await?;
     tasks::initialize_next_runs(service.db()).await?;
-    let (persisted_rx, resume_tx) = service.arm_after_persist_gate();
-    service.fail_next_settlement("transient scheduled settlement failure");
-    let (_stop, mut shutdown) = watch::channel(false);
-    let producer = service.clone();
-    let dispatch = tokio::spawn(async move { producer.dispatch_due_tasks(&mut shutdown).await });
-    timeout(Duration::from_secs(3), persisted_rx).await??;
-    assert_running_task(&service, "due").await?;
-    drop(commands);
-    let _ = resume_tx.send(());
-    let scheduled = timeout(Duration::from_secs(3), dispatch).await??;
+    let (scheduled_ready, resume_scheduled) = service.arm_retry_worker_gate();
+    dispatch_with_failed_settlement(
+        &service,
+        commands,
+        "due",
+        Dispatch::Scheduled,
+        &["transient scheduled settlement failure"],
+    )
+    .await?;
 
-    assert_worker_unavailable(manual, scheduled);
-    assert_running_task(&manual_service, id).await?;
-    assert_running_task(&service, "due").await?;
-    assert_eq!(
-        (
-            manual_service.pending_undelivered_count(),
-            service.pending_undelivered_count(),
-        ),
-        (1, 1),
-        "pending owners for manual and scheduled runs"
-    );
+    timeout(Duration::from_secs(3), manual_ready).await??;
+    timeout(Duration::from_secs(3), scheduled_ready).await??;
     for (state, service, id) in [
         (&manual_state, &manual_service, id),
         (&state, &service, "due"),
@@ -421,6 +411,12 @@ async fn failed_undelivered_settlement_retains_ownership_until_recovery() -> any
     let mut retry = Box::pin(manual_service.settle_pending_undelivered());
     assert!(futures_util::poll!(&mut retry).is_pending());
     assert_eq!(manual_service.settle_pending_undelivered().await?, 0);
+    assert_eq!(manual_service.pending_undelivered_count(), 1);
+    assert!(
+        !manual_service
+            .wait_for_pending_settlements(Duration::ZERO)
+            .await
+    );
     drop(retry);
     assert_eq!(manual_service.pending_undelivered_count(), 1);
     assert!(!manual_state.wait_for_active_jobs(Duration::ZERO).await);
@@ -428,6 +424,7 @@ async fn failed_undelivered_settlement_retains_ownership_until_recovery() -> any
     assert_running_task(&manual_service, id).await?;
 
     assert_eq!(manual_service.settle_pending_undelivered().await?, 1);
+    assert!(resume_manual.send(()).is_ok());
     let row = idle_task(&manual_service, id).await?;
     let result = row
         .last_execution_result
@@ -451,6 +448,7 @@ async fn failed_undelivered_settlement_retains_ownership_until_recovery() -> any
     // A user cancellation received while recovery is pending takes precedence.
     assert!(state.cancel_running_task("due"));
     assert_eq!(service.settle_pending_undelivered().await?, 1);
+    assert!(resume_scheduled.send(()).is_ok());
     let row = idle_task(&service, "due").await?;
     let result = row
         .last_execution_result
@@ -467,6 +465,162 @@ async fn failed_undelivered_settlement_retains_ownership_until_recovery() -> any
     fresh_service.dispatch_due_tasks(&mut shutdown).await?;
     assert_eq!(fresh_commands.try_recv()?.task_key, "due");
     assert_running_task(&fresh_service, "due").await?;
+    Ok(())
+}
+
+enum Dispatch {
+    Manual,
+    Scheduled,
+}
+
+async fn dispatch_with_failed_settlement(
+    service: &TaskService,
+    commands: mpsc::Receiver<TaskCommand>,
+    id: &'static str,
+    path: Dispatch,
+    failures: &[&str],
+) -> anyhow::Result<()> {
+    let (persisted_rx, resume_tx) = service.arm_after_persist_gate();
+    for &message in failures {
+        service.fail_next_settlement(message);
+    }
+    let producer = service.clone();
+    let dispatch = tokio::spawn(async move {
+        match path {
+            Dispatch::Manual => producer.dispatch_by_id(id).await.map(|_| ()),
+            Dispatch::Scheduled => {
+                let (_stop, mut shutdown) = watch::channel(false);
+                producer.dispatch_due_tasks(&mut shutdown).await
+            }
+        }
+    });
+    timeout(Duration::from_secs(3), persisted_rx).await??;
+    assert_running_task(service, id).await?;
+    drop(commands);
+    let _ = resume_tx.send(());
+    let result = timeout(Duration::from_secs(3), dispatch).await??;
+    assert!(matches!(result, Err(AppError::InternalError(_))));
+    assert_running_task(service, id).await?;
+    assert_eq!(service.pending_undelivered_count(), 1);
+    Ok(())
+}
+
+async fn assert_automatic_recovery(
+    state: &AppState,
+    service: &TaskService,
+    id: &str,
+) -> anyhow::Result<()> {
+    assert!(
+        state.wait_for_active_jobs(Duration::from_millis(600)).await,
+        "operational background retry did not recover undelivered run automatically for {id}"
+    );
+    assert!(service.wait_for_pending_settlements(Duration::ZERO).await);
+    assert_eq!(service.pending_undelivered_count(), 0);
+    let row = idle_task(service, id).await?;
+    let result = row
+        .last_execution_result
+        .context("missing automatic cancellation result")?;
+    assert_eq!(result["Status"], "Cancelled");
+    assert_eq!(
+        result["ErrorMessage"],
+        "Scheduled task worker is unavailable"
+    );
+    assert!(!state.cancel_running_task(&row.key));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn operational_retry_recovers_undelivered_run_without_manual_call() -> anyhow::Result<()> {
+    let failures = ["transient db outage 1", "transient db outage 2"];
+    let (state, service, commands, _fs_events) = task_test_state(1).await?;
+    tasks::ensure_builtin_tasks(service.db()).await?;
+    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    dispatch_with_failed_settlement(&service, commands, id, Dispatch::Manual, &failures).await?;
+    assert_automatic_recovery(&state, &service, id).await?;
+    let (fresh_service, mut fresh_commands) = TaskService::channel(state.clone(), 1);
+    assert!(matches!(
+        fresh_service.dispatch_by_id(id).await?,
+        StartTaskResult::Started
+    ));
+    assert_eq!(fresh_commands.try_recv()?.task_key, key);
+    assert_running_task(&fresh_service, id).await?;
+
+    let (state, service, commands, _fs_events) = task_test_state(1).await?;
+    insert_startup_tasks(service.db(), &["due"]).await?;
+    tasks::initialize_next_runs(service.db()).await?;
+    dispatch_with_failed_settlement(&service, commands, "due", Dispatch::Scheduled, &failures)
+        .await?;
+    assert_automatic_recovery(&state, &service, "due").await?;
+    let (fresh_service, mut fresh_commands) = TaskService::channel(state.clone(), 1);
+    tasks::initialize_next_runs(fresh_service.db()).await?;
+    let (_stop, mut shutdown) = watch::channel(false);
+    fresh_service.dispatch_due_tasks(&mut shutdown).await?;
+    assert_eq!(fresh_commands.try_recv()?.task_key, "due");
+    assert_running_task(&fresh_service, "due").await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn stale_settlement_retry_does_not_cancel_newer_run() -> anyhow::Result<()> {
+    let (state, stale_service, commands, _fs_events) = task_test_state(1).await?;
+    tasks::ensure_builtin_tasks(stale_service.db()).await?;
+    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    let (retry_ready, resume_retry) = stale_service.arm_retry_worker_gate();
+    dispatch_with_failed_settlement(
+        &stale_service,
+        commands,
+        id,
+        Dispatch::Manual,
+        &["ack lost after commit"],
+    )
+    .await?;
+    timeout(Duration::from_secs(3), retry_ready).await??;
+
+    // Simulate a committed cancellation whose acknowledgement never reached the service.
+    tasks::finish_cancelled_by_key(stale_service.db(), key, Some("committed before ack lost"))
+        .await?
+        .context("missing run 1 cancellation")?;
+    idle_task(&stale_service, id).await?;
+
+    let (fresh_service, mut fresh_commands) = TaskService::channel(state.clone(), 1);
+    assert!(matches!(
+        fresh_service.dispatch_by_id(id).await?,
+        StartTaskResult::Started
+    ));
+    assert_eq!(fresh_commands.try_recv()?.task_key, key);
+    let row = tasks::get_by_id(fresh_service.db(), id)
+        .await?
+        .context("missing run 2")?;
+    assert_eq!(row.state, "Running");
+    let run2_started_at = row.started_at.context("missing run 2 started_at")?;
+
+    assert_eq!(stale_service.pending_undelivered_count(), 1);
+    assert!(resume_retry.send(()).is_ok());
+    assert!(
+        stale_service
+            .wait_for_pending_settlements(Duration::from_secs(3))
+            .await
+    );
+    assert_eq!(stale_service.pending_undelivered_count(), 0);
+    let row = tasks::get_by_id(fresh_service.db(), id)
+        .await?
+        .context("missing run 2 after stale retry")?;
+    assert_eq!(row.state, "Running", "stale retry cancelled run 2");
+    assert_eq!(row.started_at, Some(run2_started_at));
+    assert_eq!(fresh_service.claimed_keys(), vec![key.to_owned()]);
+    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(state.cancel_running_task(key));
+    let claim = fresh_service
+        .take_claimed(key)
+        .context("missing run 2 claim")?;
+    assert_eq!(*claim.cancel_rx.borrow(), Some(CancelReason::UserRequested));
+    drop(claim);
+    assert!(state.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(!state.cancel_running_task(key));
     Ok(())
 }
 

@@ -107,7 +107,13 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
             .unwrap(),
         [(other, vec![v2])]
     );
-    for (sort, expected) in [("SortName", other), ("DateCreated", id)] {
+    // Only id has user data. The other collection must still pass the negative filter.
+    for (sort, favorite, expected, total) in [
+        ("SortName", None, other, 2),
+        ("DateCreated", None, id, 2),
+        ("SortName", Some(true), id, 1),
+        ("SortName", Some(false), other, 1),
+    ] {
         let query = collections::CollectionBrowseQuery {
             viewer_user_id: user,
             is_admin: false,
@@ -116,8 +122,8 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
             collection_ids: &[id, other],
             requested_item_ids: &[v2],
             exclude_tokens: &[],
-            include_user_data: true,
-            is_favorite: None,
+            include_user_data: favorite.is_none(),
+            is_favorite: favorite,
             search_term: None,
             enable_chinese_search: false,
             enable_pinyin_sort: false,
@@ -132,11 +138,20 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
         let page = collections::browse_page_in_scope(&pool, &query, Some(&[library]), None)
             .await
             .unwrap();
-        assert_eq!(page.total_count, 2);
+        assert_eq!(page.total_count, total);
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].collection.id, expected);
         assert_eq!(page.items[0].is_favorite, expected == id);
         assert_eq!(page.items[0].visible_child_count, 2);
+        if favorite == Some(false) {
+            collections::set_favorite(&pool, user, other, false)
+                .await
+                .unwrap();
+            let explicit = collections::browse_page(&pool, &query).await.unwrap();
+            assert_eq!(explicit.total_count, 1);
+            assert_eq!(explicit.items[0].collection.id, other);
+            assert!(!explicit.items[0].is_favorite);
+        }
     }
     let matched = smart_collections::create_adopted_atomic(
         &pool,

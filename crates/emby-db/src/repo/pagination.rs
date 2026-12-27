@@ -14,6 +14,11 @@ pub struct PagedResult<T> {
     pub total_count: i64,
 }
 
+/// Convert SeaORM's unsigned count to the signed total exposed by repositories.
+pub(crate) fn saturating_count(count: u64) -> i64 {
+    i64::try_from(count).unwrap_or(i64::MAX)
+}
+
 /// Returns the exact total record count directly from the fetched page whenever
 /// no additional rows can exist beyond what was already returned (unpaged
 /// queries starting at 0, or partial pages strictly smaller than `LIMIT`).

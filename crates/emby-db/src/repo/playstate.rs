@@ -3,11 +3,10 @@
 use chrono::{DateTime, Utc};
 use emby_core::error::{AppError, AppResult};
 use sea_orm::{
-    AccessMode,
     ActiveValue::Set,
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
-    ExprTrait, FromQueryResult, IsolationLevel, JoinType, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect, QueryTrait, Select, Statement, TransactionTrait,
+    ExprTrait, FromQueryResult, JoinType, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+    QueryTrait, Select, Statement, TransactionTrait,
     sea_query::{
         Alias, Expr, Func, OnConflict, Order, Query, SelectStatement, extension::postgres::PgFunc,
     },
@@ -24,9 +23,11 @@ use crate::{
         user_item_data::{self, Column, Entity as UserItemData},
     },
     models::{MediaItemRow, UserItemDataRow},
-    orm::{col_eq_any, orm_db, orm_err, truncate_to_micros},
-    projections::media_item::{apply_media_item_projection, fetch_media_items_from_select},
+    orm::{col_eq_any, col_in_scope, fetch_all, fetch_values, orm_db, orm_err, truncate_to_micros},
+    projections::media_item::{fetch_media_items_from_statement, media_item_select_list_sql},
     repo::{
+        locks::pin_users_ordered,
+        pagination::saturating_count,
         user_data_key::{
             ResolvedMediaRef, resolve_media_refs_locked_orm,
             resolve_single_version_data_key_locked_orm, resolve_version_data_keys_locked_orm,
@@ -196,12 +197,13 @@ pub async fn merge_imported_user_data_batch(
             .or_insert(candidate);
     }
 
-    if aggregated.is_empty() {
+    // Pin the parent before touching any child. Otherwise a cascade can wait
+    // on an updated key while the next insert waits on the user's FK lock.
+    if aggregated.is_empty() || pin_users_ordered(&tx, &[user_id]).await?.is_empty() {
         tx.commit().await.map_err(orm_err)?;
         return Ok(MergeImportedUserDataStats {
-            merged: 0,
-            deferred: 0,
-            skipped,
+            skipped: entries.len(),
+            ..Default::default()
         });
     }
 
@@ -308,7 +310,7 @@ fn visible_candidates(library_ids: &[i64], policy: VisibilityPolicy<'_>) -> Sele
             Expr::col((MediaEntities, EntCol::UserDataKey)).equals((UserItemData, Column::DataKey)),
         )
         .and_where(EntCol::PrimaryVersionId.is_not_null())
-        .and_where(col_eq_any(EntCol::LibraryId, library_ids.to_vec()))
+        .and_where(col_in_scope(EntCol::LibraryId, library_ids.iter().copied()))
         .cond_where(seaorm_visibility_condition("media_entities", policy))
         .to_owned()
 }
@@ -355,7 +357,13 @@ pub async fn get_recently_played_item_ids_for_user(
         },
     );
     if let Some(item_type) = item_type {
-        candidates.and_where(EntCol::Type.eq(item_type));
+        // Generic plans can only match the catalog partial indexes for literal types.
+        candidates.and_where(match item_type {
+            "Movie" | "Series" | "Episode" => EntCol::Type
+                .into_expr()
+                .eq(Expr::Constant(item_type.into())),
+            _ => EntCol::Type.eq(item_type),
+        });
     }
     let primary = Expr::col((Alias::new("resolved"), EntCol::PrimaryVersionId));
     let mut select = UserItemData::find()
@@ -367,11 +375,7 @@ pub async fn get_recently_played_item_ids_for_user(
         .order_by_asc(primary)
         .limit(limit as u64);
     join_first_visible(&mut select, candidates);
-    select
-        .into_tuple::<i64>()
-        .all(&orm_db(pool))
-        .await
-        .map_err(orm_err)
+    fetch_values(&orm_db(pool), select.as_query()).await
 }
 
 /// Loads playback state for a page of media version IDs in one query.
@@ -627,13 +631,20 @@ pub async fn record_playback_progress_batch(
         .map(|(_, _, item_id, ..)| *item_id)
         .collect();
     let key_map = resolve_version_data_keys_locked_orm(&tx, &all_item_ids).await?;
-    if key_map.is_empty() {
+    let mut user_ids: Vec<_> = normalized
+        .iter()
+        .filter_map(|(_, user_id, item_id, ..)| key_map.contains_key(item_id).then_some(*user_id))
+        .collect();
+    let pinned_users = pin_users_ordered(&tx, &user_ids).await?;
+    if pinned_users.is_empty() {
         tx.commit().await.map_err(orm_err)?;
         return Ok(Vec::new());
     }
 
+    // Reuse the candidate buffer for the aligned arrays, omitting owners
+    // deleted while we waited for their locks.
+    user_ids.clear();
     let mut session_ids = Vec::with_capacity(normalized.len());
-    let mut user_ids = Vec::with_capacity(normalized.len());
     let mut item_ids = Vec::with_capacity(normalized.len());
     let mut data_keys = Vec::with_capacity(normalized.len());
     let mut positions = Vec::with_capacity(normalized.len());
@@ -641,6 +652,9 @@ pub async fn record_playback_progress_batch(
     let mut reported_at = Vec::with_capacity(normalized.len());
 
     for (session_id, user_id, item_id, position_ticks, is_played, ts) in normalized {
+        if pinned_users.binary_search(&user_id).is_err() {
+            continue;
+        }
         let Some(data_key) = key_map.get(&item_id) else {
             continue;
         };
@@ -652,10 +666,6 @@ pub async fn record_playback_progress_batch(
         played.push(is_played);
         // The binary timestamptz[] binding already truncates to microseconds.
         reported_at.push(ts);
-    }
-    if session_ids.is_empty() {
-        tx.commit().await.map_err(orm_err)?;
-        return Ok(Vec::new());
     }
 
     let sql = format!(
@@ -713,16 +723,13 @@ pub async fn record_playback_progress_batch(
             reported_at.into(),
         ],
     );
-    let affected_users = tx
-        .query_all_raw(statement)
-        .await
-        .map_err(orm_err)?
-        .into_iter()
-        .map(|row| row.try_get("", "user_id"))
-        .collect::<Result<Vec<Uuid>, _>>()
-        .map_err(orm_err)?;
+    #[derive(FromQueryResult)]
+    struct AffectedUser {
+        user_id: Uuid,
+    }
+    let affected_users = fetch_all::<AffectedUser>(&tx, statement).await?;
     tx.commit().await.map_err(orm_err)?;
-    Ok(affected_users)
+    Ok(affected_users.into_iter().map(|row| row.user_id).collect())
 }
 
 const TICKS_PER_SECOND: i64 = 10_000_000;
@@ -823,11 +830,15 @@ pub async fn record_playback_started(
     .await
 }
 
-async fn unique_version_keys_locked(
+async fn locked_user_version_keys(
     tx: &DatabaseTransaction,
+    user_id: Uuid,
     item_ids: &[i64],
 ) -> AppResult<Vec<String>> {
     let key_map = resolve_version_data_keys_locked_orm(tx, item_ids).await?;
+    if key_map.is_empty() || pin_users_ordered(tx, &[user_id]).await?.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut keys: Vec<_> = key_map.into_values().collect();
     keys.sort_unstable();
     keys.dedup();
@@ -853,7 +864,7 @@ pub async fn mark_played_many(
         return Ok(());
     }
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let keys = unique_version_keys_locked(&tx, item_ids).await?;
+    let keys = locked_user_version_keys(&tx, user_id, item_ids).await?;
     if keys.is_empty() {
         tx.commit().await.map_err(orm_err)?;
         return Ok(());
@@ -893,7 +904,7 @@ pub async fn mark_unplayed_many(pool: &PgPool, user_id: Uuid, item_ids: &[i64]) 
         return Ok(());
     }
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let keys = unique_version_keys_locked(&tx, item_ids).await?;
+    let keys = locked_user_version_keys(&tx, user_id, item_ids).await?;
     if keys.is_empty() {
         tx.commit().await.map_err(orm_err)?;
         return Ok(());
@@ -980,49 +991,8 @@ pub async fn set_hide_from_resume(
 // before PostgreSQL knows the parameter values of a generic plan.
 const RESUME_DATA_FILTER_SQL: &str = "user_item_data.playback_position_ticks > 0
     AND user_item_data.played = FALSE
-    AND user_item_data.last_played_date IS NOT NULL
-    AND user_item_data.hide_from_resume = FALSE";
-
-#[derive(FromQueryResult)]
-struct ResumeVersion {
-    entity_id: i64,
-    version_id: i64,
-}
-
-async fn hydrate_resume_page(
-    tx: &DatabaseTransaction,
-    page: Vec<ResumeVersion>,
-    lite_projection: bool,
-) -> AppResult<Vec<MediaItemRow>> {
-    if page.is_empty() {
-        return Ok(Vec::new());
-    }
-    let version_ids: Vec<_> = page.iter().map(|row| row.version_id).collect();
-    let mut select = Query::select();
-    select
-        .from(MediaVersions)
-        .join(
-            JoinType::InnerJoin,
-            MediaEntities,
-            Expr::col((MediaEntities, EntCol::Id)).equals((MediaVersions, VerCol::EntityId)),
-        )
-        .and_where(col_eq_any(VerCol::Id, version_ids));
-    apply_media_item_projection(
-        &mut select,
-        Alias::new("media_entities"),
-        Alias::new("media_versions"),
-        lite_projection,
-    );
-    let rows = fetch_media_items_from_select(tx, &select, lite_projection).await?;
-    let mut by_pair: HashMap<_, _> = rows
-        .into_iter()
-        .map(|row| ((row.entity_id, row.id), row))
-        .collect();
-    Ok(page
-        .into_iter()
-        .filter_map(|row| by_pair.remove(&(row.entity_id, row.version_id)))
-        .collect())
-}
+    AND user_item_data.hide_from_resume = FALSE
+    AND user_item_data.last_played_date IS NOT NULL";
 
 /// Reads one page of resumable items after applying the user's library,
 /// parental-rating, and tag visibility policy in PostgreSQL.
@@ -1082,25 +1052,37 @@ pub async fn get_resume_item_page_projected(
     // Preserve the nine positional bindings used by the Home Resume plan probe.
     let (normalized_tags, policy_filter) =
         positional_policy_filter("candidate", 5, policy_tags, policy_inclusive);
+    let columns = media_item_select_list_sql("media_items", "version", lite_projection);
     let sql = format!(
-        r#"SELECT resolved.entity_id, resolved.version_id
-             FROM user_item_data
-             JOIN LATERAL (
-                 SELECT candidate.id AS entity_id, candidate.primary_version_id AS version_id
-                   FROM media_entities candidate
-                  WHERE candidate.user_data_key = user_item_data.data_key
-                    AND candidate.primary_version_id IS NOT NULL
-                    AND candidate.library_id = ANY($2)
-                    AND ($3::bigint IS NULL OR candidate.library_id = $3 OR candidate.parent_id = $3
-                         OR candidate.series_id = $3 OR candidate.season_id = $3)
-                    AND ($4::text[] IS NULL OR LOWER(candidate.type) = ANY($4))
-                    AND {policy_filter}
-                  ORDER BY candidate.date_created ASC, candidate.id ASC
-                  LIMIT 1
-             ) resolved ON TRUE
-            WHERE user_item_data.user_id = $1 AND {RESUME_DATA_FILTER_SQL}
-            ORDER BY user_item_data.last_played_date DESC, user_item_data.data_key ASC
-            OFFSET $8 LIMIT $9"#
+        r#"WITH paged AS (
+               SELECT resolved.entity_id, resolved.version_id,
+                      ROW_NUMBER() OVER (
+                          ORDER BY user_item_data.last_played_date DESC, user_item_data.data_key ASC
+                      ) AS ord
+                 FROM user_item_data
+                 JOIN LATERAL (
+                     SELECT candidate.id AS entity_id, candidate.primary_version_id AS version_id
+                       FROM media_entities candidate
+                      WHERE candidate.user_data_key = user_item_data.data_key
+                        AND candidate.primary_version_id IS NOT NULL
+                        AND candidate.library_id = ANY($2)
+                        AND ($3::bigint IS NULL OR candidate.library_id = $3 OR candidate.parent_id = $3
+                             OR candidate.series_id = $3 OR candidate.season_id = $3)
+                        AND ($4::text[] IS NULL OR LOWER(candidate.type) = ANY($4))
+                        AND {policy_filter}
+                      ORDER BY candidate.date_created ASC, candidate.id ASC
+                      LIMIT 1
+                 ) resolved ON TRUE
+                WHERE user_item_data.user_id = $1 AND {RESUME_DATA_FILTER_SQL}
+                ORDER BY user_item_data.last_played_date DESC, user_item_data.data_key ASC
+                OFFSET $8 LIMIT $9
+           )
+           SELECT {columns}
+             FROM paged
+             JOIN media_entities media_items ON media_items.id = paged.entity_id
+             JOIN media_versions version ON version.id = paged.version_id
+                                        AND version.entity_id = paged.entity_id
+            ORDER BY paged.ord"#
     );
     // arch-guard: allow-raw-sql(LATERAL top-1 visible copy per key with fixed positional policy and pagination bindings)
     let statement = Statement::from_sql_and_values(
@@ -1119,22 +1101,7 @@ pub async fn get_resume_item_page_projected(
         ],
     );
 
-    // Keep visibility and hydration on one snapshot even if a scan replaces
-    // a version or changes its rating between the two reads.
-    let tx = orm_db(pool)
-        .begin_with_config(
-            Some(IsolationLevel::RepeatableRead),
-            Some(AccessMode::ReadOnly),
-        )
-        .await
-        .map_err(orm_err)?;
-    let page = ResumeVersion::find_by_statement(statement)
-        .all(&tx)
-        .await
-        .map_err(orm_err)?;
-    let rows = hydrate_resume_page(&tx, page, lite_projection).await?;
-    tx.commit().await.map_err(orm_err)?;
-    Ok(rows)
+    fetch_media_items_from_statement(&orm_db(pool), statement, lite_projection).await
 }
 
 /// Counts the exact same deduplicated visible resume scope as [`get_resume_item_page`].
@@ -1182,7 +1149,7 @@ pub async fn count_resume_items(
         .count(&orm_db(pool))
         .await
         .map_err(orm_err)?;
-    Ok(i64::try_from(count).unwrap_or(i64::MAX))
+    Ok(saturating_count(count))
 }
 
 #[cfg(test)]

@@ -1,14 +1,85 @@
 //! SeaORM Batch 2 Task 4 (`playstate`) PostgreSQL 18 integration regressions.
 
-use crate::common::{empty_media_insert, insert_test_library, test_pool_with_size, unique_tmdb_id};
+use crate::common::{
+    empty_media_insert, insert_test_library, test_pool_with_size, unique_tmdb_id,
+    wait_for_blocked_query,
+};
 use chrono::{DateTime, Duration, Utc};
-use emby_db::repo::{items, playstate, sessions, user_data_key::ResolvedMediaRef, users};
+use emby_db::repo::{
+    collections, items, libraries, playstate, sessions, user_data_key::ResolvedMediaRef, users,
+};
 use serde_json::json;
 use sqlx::{Connection, PgPool, Row};
 use uuid::Uuid;
 
 const EMBY_TIME: &str = "2026-12-23T01:02:03.1234567Z";
 const STORED_TIME: &str = "2026-12-23T01:02:03.123456Z";
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn mixed_playstate_batch_waits_for_user_delete_before_upsert() -> anyhow::Result<()> {
+    // Two competing repository sessions plus a barrier observing their lock order.
+    let pool = test_pool_with_size(3).await;
+    let name = format!("batch-delete-{}", Uuid::new_v4());
+    let user = users::insert(&pool, &name, "", &json!({}), &json!({})).await?;
+    let collection = collections::insert(&pool, &name, Some(user), false).await?;
+    let library = insert_test_library(&pool, &name, "movies").await;
+    let mut versions = Vec::new();
+    for suffix in ["a", "b"] {
+        let mut item = empty_media_insert(format!("{name}-{suffix}"), "Movie", library);
+        item.path = Some(format!("/media/{name}-{suffix}.mkv"));
+        versions.push(items::insert(&pool, &item).await?);
+    }
+    // The first key in COLLATE "C" order must update a row. Only the second
+    // insert would otherwise trigger the FK check on the locked user.
+    let keys = items::user_data_keys_for_versions(&pool, &versions).await?;
+    versions.sort_by(|a, b| keys[a].cmp(&keys[b]));
+    assert_ne!(keys[&versions[0]], keys[&versions[1]]);
+    playstate::mark_unplayed(&pool, user, versions[0]).await?;
+
+    // Pause users::delete after FOR UPDATE on users and before its cascade.
+    let mut gate = pool.begin().await?;
+    let gate_pid =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM collections WHERE id = $1 FOR UPDATE")
+            .bind(collection)
+            .fetch_one(&mut *gate)
+            .await?;
+    let (deleted, batch) = tokio::join!(users::delete(&pool, user), async {
+        let (deleter, _) = wait_for_blocked_query(&mut gate, gate_pid).await?;
+        let (written, observed) = tokio::join!(
+            playstate::mark_played_many(&pool, user, &versions, Utc::now()),
+            async {
+                let (_, query) = wait_for_blocked_query(&mut gate, deleter).await?;
+                let unlocked: Vec<String> = sqlx::query_scalar(
+                    "SELECT data_key FROM user_item_data WHERE user_id = $1 FOR UPDATE SKIP LOCKED",
+                )
+                .bind(user)
+                .fetch_all(&mut *gate)
+                .await?;
+                gate.commit().await?;
+                anyhow::Ok((query, unlocked))
+            }
+        );
+        written?;
+        observed
+    });
+    deleted?;
+    let (query, unlocked) = batch?;
+    assert!(
+        query.contains("users") && query.contains("FOR KEY SHARE"),
+        "{query}"
+    );
+    assert_eq!(unlocked, [keys[&versions[0]].clone()]);
+    assert!(users::get_by_id(&pool, user).await?.is_none());
+    playstate::mark_unplayed_many(&pool, user, &versions).await?;
+    assert!(
+        playstate::get_for_user_and_ids(&pool, user, &versions)
+            .await?
+            .is_empty()
+    );
+    libraries::delete(&pool, library).await?;
+    Ok(())
+}
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
@@ -45,7 +116,8 @@ async fn reimport_seven_digit_emby_timestamp_preserves_local_hide() {
         rating: None,
         hide_from_resume: Some(false),
     };
-    let stats = playstate::merge_imported_user_data_batch(&pool, user, &[imported])
+    let batch = [imported];
+    let stats = playstate::merge_imported_user_data_batch(&pool, user, &batch)
         .await
         .unwrap();
     assert_eq!(stats.merged, 1);
@@ -55,6 +127,16 @@ async fn reimport_seven_digit_emby_timestamp_preserves_local_hide() {
         "same snapshot changed local visibility: {after:?}"
     );
     assert_eq!(after.last_played_date, before.last_played_date);
+
+    users::delete(&pool, user).await.unwrap();
+    let skipped = playstate::merge_imported_user_data_batch(&pool, user, &batch)
+        .await
+        .unwrap();
+    assert_eq!(
+        (skipped.merged, skipped.deferred, skipped.skipped),
+        (0, 0, 1)
+    );
+    libraries::delete(&pool, library).await.unwrap();
 }
 
 async fn check_heartbeat_guard(pool: &PgPool, user: Uuid, movie: i64, copy: i64) {
@@ -88,10 +170,15 @@ async fn check_heartbeat_guard(pool: &PgPool, user: Uuid, movie: i64, copy: i64)
     sessions::update_now_playing(pool, &session, Some(movie), None)
         .await
         .unwrap();
+    let mut missing_user = heartbeat(900, 1);
+    missing_user.1 = Uuid::new_v4();
     assert_eq!(
-        playstate::record_playback_progress_batch(pool, &[heartbeat(200, 0), heartbeat(100, -1)])
-            .await
-            .unwrap(),
+        playstate::record_playback_progress_batch(
+            pool,
+            &[heartbeat(200, 0), missing_user, heartbeat(100, -1)]
+        )
+        .await
+        .unwrap(),
         [user]
     );
     // Even a switch to a copy with the same data key invalidates the old item ID.
@@ -174,7 +261,7 @@ async fn check_import_after_reset(pool: &PgPool, user: Uuid, movie: i64, copy: i
 }
 
 async fn check_resume_queries(pool: &PgPool) {
-    // Inspect the page, count and lite hydration SQL on the same PostgreSQL session.
+    // A single statement selects and hydrates the page, plus a separate count.
     let statements: Vec<String> = sqlx::query_scalar(
         "SELECT statement FROM pg_prepared_statements
          WHERE statement ILIKE '%media_entities%' AND statement NOT LIKE '%pg_prepared_statements%'",
@@ -213,6 +300,10 @@ async fn check_resume_queries(pool: &PgPool) {
         .iter()
         .find(|s| s.contains("media_source_run_time_ticks"))
         .unwrap();
+    assert!(
+        lite.contains("user_item_data") && lite.contains("ORDER BY paged.ord"),
+        "{lite}"
+    );
     assert!(!lite.contains('*'), "wildcard in lite projection: {lite}");
     let columns: std::collections::HashSet<_> = lite
         .split(|c: char| !c.is_alphanumeric() && c != '_')
@@ -234,7 +325,7 @@ async fn check_resume_queries(pool: &PgPool) {
             "lite projection named {column}: {lite}"
         );
     }
-    assert_eq!(statements.len(), 3, "{statements:#?}");
+    assert_eq!(statements.len(), 2, "{statements:#?}");
 }
 
 #[tokio::test]

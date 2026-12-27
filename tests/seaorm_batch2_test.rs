@@ -750,7 +750,7 @@ async fn playlists_duplicate_entries_visibility_and_repeated_id_reorder() {
         [(e1, 1), (e2, 1), (e3, 2)]
     );
 
-    // Remove just one duplicate, then append across an insert batch boundary.
+    // Remove just one duplicate, then append more than the former batch size.
     playlists::remove_entries(&pool, playlist_id, &[e1])
         .await
         .unwrap();
@@ -758,6 +758,15 @@ async fn playlists_duplicate_entries_visibility_and_repeated_id_reorder() {
         .await
         .unwrap();
     assert_eq!(added, 1_001);
+    // Creation and append must reuse one four-parameter insert regardless of length.
+    let inserts: Vec<(i32, i64)> = sqlx::query_as(
+        "SELECT cardinality(parameter_types), generic_plans FROM pg_prepared_statements
+         WHERE statement LIKE 'INSERT INTO %playlist_items%'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(inserts, [(4, 2)]);
     let appended = playlists::get_items(&pool, playlist_id).await.unwrap();
     assert_eq!(appended.len(), 1_003);
     assert_eq!((appended[0].entry_id, appended[1].entry_id), (e2, e3));

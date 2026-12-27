@@ -641,6 +641,104 @@ async fn episode_versions_are_one_item_with_all_playable_sources() {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL (run with --include-ignored)"]
+async fn seaorm_version_locks_mixed_mode_and_presentation_split_preserve_primary_version()
+-> Result<(), Box<dyn std::error::Error>> {
+    let pool = test_pool().await;
+    let suffix = Uuid::new_v4();
+    let library = sqlx::query_scalar(
+        "INSERT INTO libraries (name, type) VALUES ($1, 'tvshows') RETURNING id",
+    )
+    .bind(format!("Concurrent episode split {suffix}"))
+    .fetch_one(&pool)
+    .await?;
+    let series = items::insert(
+        &pool,
+        &synthetic_hierarchy_version(library, "Series", "Series", None, None),
+    )
+    .await?;
+    let season = items::insert(
+        &pool,
+        &synthetic_hierarchy_version(library, "Season", "Season", Some(series), Some(series)),
+    )
+    .await?;
+    let episode = |name: &str| {
+        episode_version(
+            library,
+            series,
+            season,
+            name,
+            &format!("/media/{suffix}/{name}.mkv"),
+        )
+    };
+    let first = items::insert(&pool, &episode("first")).await?;
+    let mut alternate = episode("alternate");
+    alternate.run_time_ticks = Some(900_000);
+    let second = items::insert(&pool, &alternate).await?;
+
+    let state = async |id: i64| {
+        sqlx::query_as::<_, (i64, i64, i64, i32, Option<String>)>(
+            "SELECT v.entity_id, v.presentation_id, e.primary_version_id, e.index_number, v.source_group
+             FROM media_versions v JOIN media_entities e ON e.id = v.entity_id WHERE v.id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+    };
+    // The version with a known runtime wins even when it has the higher ID.
+    let merge = async || -> Result<_, Box<dyn std::error::Error>> {
+        assert!(matches!(
+            items::merge_versions_into_primary(&pool, first, &[second]).await?,
+            items::MergeVersionsResult::Merged(_)
+        ));
+        let merged = state(first).await?;
+        assert_eq!(merged, state(second).await?);
+        assert_eq!(merged.2, second);
+        assert!(merged.4.is_some());
+        Ok(merged)
+    };
+    let original = merge().await?;
+
+    // Both edits need shared FK locks on the series and season, and exclusive
+    // locks on the episode siblings. Only the second edit changes identity.
+    let edit = async |id, index| {
+        items::update_tv_episode_structure(
+            &pool,
+            id,
+            season,
+            series,
+            season,
+            Some(index),
+            Some(1),
+            &json!({"SeriesName": "Renamed series"}),
+        )
+        .await
+    };
+    let (labels, split) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(edit(first, 1), edit(second, 2))
+    })
+    .await??;
+    assert_eq!(labels, items::EpisodeStructureUpdate::LabelsOnly);
+    assert_eq!(split, items::EpisodeStructureUpdate::IdentityReset);
+
+    let (entity, presentation, primary, index, group) = state(first).await?;
+    assert_eq!((entity, presentation), (original.0, original.1));
+    assert_eq!((primary, index), (first, 1));
+    assert_eq!(group, original.4);
+    let (new_entity, singleton, primary, index, group) = state(second).await?;
+    assert_ne!(new_entity, entity);
+    assert_ne!(singleton, presentation);
+    assert_eq!((primary, index, group), (second, 2, None));
+
+    assert_eq!(merge().await?, original);
+    sqlx::query("DELETE FROM libraries WHERE id = $1")
+        .bind(library)
+        .execute(&pool)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL (run with --include-ignored)"]
 async fn conflicting_source_group_identity_splits_the_current_version() {
     let pool = test_pool().await;
 

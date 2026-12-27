@@ -257,7 +257,7 @@ def parse_index_predicate(indexdef: str) -> str | None:
 CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="catalog_browse_date_created",
-        source_file="crates/emby-db/src/repo/items/query.rs",
+        source_file="crates/emby-db/src/repo/items/query/filters.rs",
         sql_anchor="item_query_is_catalog_only",
         sql="""
             SELECT version.id, media_items.name
@@ -271,7 +271,7 @@ CORPUS: list[CorpusEntry] = [
     ),
     CorpusEntry(
         name="catalog_browse_type_created",
-        source_file="crates/emby-db/src/repo/items/query.rs",
+        source_file="crates/emby-db/src/repo/items/query/filters.rs",
         sql_anchor="item_query_is_catalog_only",
         sql="""
             SELECT version.id, media_items.name
@@ -285,7 +285,7 @@ CORPUS: list[CorpusEntry] = [
     ),
     CorpusEntry(
         name="catalog_browse_type_sort_name",
-        source_file="crates/emby-db/src/repo/items/query.rs",
+        source_file="crates/emby-db/src/repo/items/query/filters.rs",
         sql_anchor="item_query_is_catalog_only",
         sql="""
             SELECT version.id, media_items.name
@@ -299,8 +299,8 @@ CORPUS: list[CorpusEntry] = [
     ),
     CorpusEntry(
         name="library_movies_created",
-        source_file="crates/emby-db/src/repo/items/query.rs",
-        sql_anchor="media_items.library_id",
+        source_file="crates/emby-db/src/repo/items/query/filters.rs",
+        sql_anchor='library_scope("media_items", q)',
         sql="""
             SELECT version.id, media_items.name
             FROM media_entities media_items
@@ -314,8 +314,8 @@ CORPUS: list[CorpusEntry] = [
     ),
     CorpusEntry(
         name="library_movies_premiere_date",
-        source_file="crates/emby-db/src/repo/items/query.rs",
-        sql_anchor="media_items.library_id",
+        source_file="crates/emby-db/src/repo/items/query/filters.rs",
+        sql_anchor='library_scope("media_items", q)',
         sql="""
             SELECT version.id, media_items.name
             FROM media_entities media_items
@@ -329,8 +329,8 @@ CORPUS: list[CorpusEntry] = [
     ),
     CorpusEntry(
         name="library_movies_sort_name_ascii",
-        source_file="crates/emby-db/src/repo/items/query.rs",
-        sql_anchor="media_items.library_id",
+        source_file="crates/emby-db/src/repo/items/query/filters.rs",
+        sql_anchor='library_scope("media_items", q)',
         sql="""
             SELECT version.id, media_items.name
             FROM media_entities media_items
@@ -344,7 +344,7 @@ CORPUS: list[CorpusEntry] = [
     ),
     CorpusEntry(
         name="library_movies_pinyin_sort",
-        source_file="crates/emby-db/src/repo/items/query.rs",
+        source_file="crates/emby-db/src/repo/items/sort.rs",
         sql_anchor="media_items.pinyin_sort_name",
         sql="""
             SELECT version.id, media_items.name
@@ -359,7 +359,7 @@ CORPUS: list[CorpusEntry] = [
     ),
     CorpusEntry(
         name="search_catalog_chinese",
-        source_file="crates/emby-db/src/repo/items/query.rs",
+        source_file="crates/emby-db/src/repo/items/query/filters.rs",
         sql_anchor="linlang_search_bigrams(search_entity.search_text)",
         sql="""
             SELECT media_items.id, media_items.name
@@ -379,7 +379,7 @@ CORPUS: list[CorpusEntry] = [
     ),
     CorpusEntry(
         name="search_global_search_text",
-        source_file="crates/emby-db/src/repo/items/query.rs",
+        source_file="crates/emby-db/src/repo/items/query/filters.rs",
         sql_anchor="linlang_search_bigrams(search_entity.search_text)",
         sql="""
             SELECT media_items.id, media_items.name
@@ -397,8 +397,8 @@ CORPUS: list[CorpusEntry] = [
     ),
     CorpusEntry(
         name="parent_children_sorted",
-        source_file="crates/emby-db/src/repo/items/query.rs",
-        sql_anchor="media_items.parent_id",
+        source_file="crates/emby-db/src/repo/items/query/filters.rs",
+        sql_anchor="item(EntityCol::ParentId).eq(id)",
         sql="""
             SELECT version.id, media_items.name
             FROM media_entities media_items
@@ -409,8 +409,8 @@ CORPUS: list[CorpusEntry] = [
     ),
     CorpusEntry(
         name="series_seasons_lookup",
-        source_file="crates/emby-db/src/repo/items/query.rs",
-        sql_anchor="media_items.series_id",
+        source_file="crates/emby-db/src/repo/items/query/filters.rs",
+        sql_anchor="item(EntityCol::SeriesId).eq(id)",
         sql="""
             SELECT version.id, media_items.name
             FROM media_entities media_items
@@ -461,7 +461,7 @@ CORPUS: list[CorpusEntry] = [
     ),
     CorpusEntry(
         name="library_episode_order",
-        source_file="crates/emby-db/src/repo/items/query.rs",
+        source_file="crates/emby-db/src/repo/items/sort.rs",
         sql_anchor="media_items.parent_index_number",
         sql="""
             SELECT version.id, media_items.name
@@ -495,8 +495,8 @@ CORPUS: list[CorpusEntry] = [
     ),
     CorpusEntry(
         name="tags_filter_normalized",
-        source_file="crates/emby-db/src/repo/items/query.rs",
-        sql_anchor="jsonb_typeof(media_items.tags) = 'array' AND media_items.tags <> '[]'::jsonb AND linlang_normalized_text_array(media_items.tags)",
+        source_file="crates/emby-db/src/repo/items/query/filters.rs",
+        sql_anchor="linlang_normalized_text_array(media_items.tags) ? $1",
         sql="""
             SELECT version.id, media_items.name
             FROM media_entities media_items
@@ -511,8 +511,8 @@ CORPUS: list[CorpusEntry] = [
     ),
     CorpusEntry(
         name="has_subtitles_true",
-        source_file="crates/emby-db/src/repo/items/query.rs",
-        sql_anchor="AND version.has_subtitles = TRUE",
+        source_file="crates/emby-db/src/repo/items/query/filters.rs",
+        sql_anchor="version.has_subtitles = TRUE",
         sql="""
             SELECT version.id, media_items.name
             FROM media_versions version
@@ -526,8 +526,8 @@ CORPUS: list[CorpusEntry] = [
     ),
     CorpusEntry(
         name="has_subtitles_false",
-        source_file="crates/emby-db/src/repo/items/query.rs",
-        sql_anchor="AND version.has_subtitles = FALSE",
+        source_file="crates/emby-db/src/repo/items/query/filters.rs",
+        sql_anchor="version.has_subtitles = FALSE",
         sql="""
             SELECT version.id, media_items.name
             FROM media_versions version
@@ -541,7 +541,7 @@ CORPUS: list[CorpusEntry] = [
     ),
     CorpusEntry(
         name="search_episode_text",
-        source_file="crates/emby-db/src/repo/items/query.rs",
+        source_file="crates/emby-db/src/repo/items/query/filters.rs",
         sql_anchor="linlang_search_bigrams(search_entity.search_text)",
         sql="""
             SELECT media_items.id, media_items.name
@@ -560,7 +560,7 @@ CORPUS: list[CorpusEntry] = [
     ),
     CorpusEntry(
         name="search_catalog_chinese_disabled",
-        source_file="crates/emby-db/src/repo/items/query.rs",
+        source_file="crates/emby-db/src/repo/items/query/filters.rs",
         sql_anchor="entity_search_text_sql",
         sql="""
             SELECT media_items.id, media_items.name
@@ -685,8 +685,8 @@ CORPUS: list[CorpusEntry] = [
     ),
     CorpusEntry(
         name="studios_filter_jsonb",
-        source_file="crates/emby-db/src/repo/items/query.rs",
-        sql_anchor='("studios", "s", q.studios.as_deref())',
+        source_file="crates/emby-db/src/repo/items/query/filters.rs",
+        sql_anchor='name_array("studios", q.studios.as_deref(), false)',
         sql="""
             SELECT version.id, media_items.name
             FROM media_entities media_items
@@ -740,7 +740,7 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="versions_count_physical_in_library",
         source_file="crates/emby-db/src/repo/items/lookup.rs",
-        sql_anchor="SELECT COUNT(*) FROM media_versions WHERE library_id = $1 AND path IS NOT NULL AND is_synthetic = FALSE",
+        sql_anchor="pub async fn count_library_physical_versions(",
         sql="""
             SELECT COUNT(*) FROM media_versions
             WHERE library_id = {movie_lib} AND path IS NOT NULL AND is_synthetic = FALSE
@@ -774,7 +774,7 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="people_by_name_ci",
         source_file="crates/emby-db/src/repo/people.rs",
-        sql_anchor="WHERE lower(person.name) = lower($1)",
+        sql_anchor="Func::lower(person_col(Col::Name)).eq(Func::lower(Expr::val(name)))",
         sql="""
             SELECT id, identity_key, name
             FROM people
@@ -797,7 +797,7 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="person_credits_by_identity_and_library",
         source_file="crates/emby-db/src/repo/people.rs",
-        sql_anchor="WHERE credit.identity_key = person.identity_key",
+        sql_anchor="WHERE credit.identity_key = p.identity_key",
         sql="""
             SELECT credit.entity_id
             FROM person_credits AS credit
@@ -808,8 +808,8 @@ CORPUS: list[CorpusEntry] = [
     ),
     CorpusEntry(
         name="person_credits_by_single_library_and_identity",
-        source_file="crates/emby-db/src/repo/items/query.rs",
-        sql_anchor=".identity_key = ANY(",
+        source_file="crates/emby-db/src/repo/items/query/filters.rs",
+        sql_anchor='Expr::col(("person", "identity_key")).eq(PgFunc::any(ids.to_vec()))',
         sql="""
             SELECT person.entity_id
             FROM person_credits AS person
@@ -819,8 +819,8 @@ CORPUS: list[CorpusEntry] = [
     ),
     CorpusEntry(
         name="person_credits_by_name_and_library",
-        source_file="crates/emby-db/src/repo/items/query.rs",
-        sql_anchor=".name) = ANY(",
+        source_file="crates/emby-db/src/repo/items/query/filters.rs",
+        sql_anchor='Func::lower(Expr::col(("person", "name"))).eq(PgFunc::any(names.to_vec()))',
         sql="""
             SELECT person.entity_id
             FROM person_credits AS person
@@ -830,8 +830,8 @@ CORPUS: list[CorpusEntry] = [
     ),
     CorpusEntry(
         name="person_credits_by_name_global",
-        source_file="crates/emby-db/src/repo/items/query.rs",
-        sql_anchor=".name) = ANY(",
+        source_file="crates/emby-db/src/repo/items/query/filters.rs",
+        sql_anchor='Func::lower(Expr::col(("person", "name"))).eq(PgFunc::any(names.to_vec()))',
         sql="""
             SELECT person.entity_id
             FROM person_credits AS person

@@ -1,5 +1,7 @@
 //! Reserve queue capacity before claiming a persistent run.
 
+#[cfg(test)]
+use std::collections::VecDeque;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::LazyLock;
@@ -42,6 +44,7 @@ struct TaskServiceInner {
     tx: mpsc::Sender<TaskCommand>,
     notify: Notify,
     claimed: DashMap<String, ClaimedTask>,
+    pending_settlement: DashMap<String, PendingSettlement>,
     claiming: ActiveJobTracker,
     stopping_flag: AtomicBool,
     stopping: watch::Sender<bool>,
@@ -55,9 +58,15 @@ static AFTER_PERSIST_GATES: LazyLock<DashMap<usize, AfterPersistGate>> =
     LazyLock::new(DashMap::new);
 
 #[cfg(test)]
+static FAIL_NEXT_SETTLEMENTS: LazyLock<DashMap<usize, VecDeque<String>>> =
+    LazyLock::new(DashMap::new);
+
+#[cfg(test)]
 impl Drop for TaskServiceInner {
     fn drop(&mut self) {
-        AFTER_PERSIST_GATES.remove(&(self as *const Self as usize));
+        let id = self as *const Self as usize;
+        AFTER_PERSIST_GATES.remove(&id);
+        FAIL_NEXT_SETTLEMENTS.remove(&id);
     }
 }
 
@@ -65,6 +74,27 @@ pub(crate) struct ClaimedTask {
     pub(crate) cancel_rx: watch::Receiver<Option<CancelReason>>,
     _registration: JobCancelGuard,
     _active: ActiveJobGuard,
+}
+
+struct PendingSettlement {
+    claim: ClaimedTask,
+    error_message: Option<&'static str>,
+}
+
+// A failed or cancelled write returns the claim to the retry map with both
+// job guards still live. Only a successful write disarms this guard.
+struct PendingSettlementGuard<'a> {
+    map: &'a DashMap<String, PendingSettlement>,
+    key: String,
+    pending: Option<PendingSettlement>,
+}
+
+impl Drop for PendingSettlementGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            self.map.insert(self.key.clone(), pending);
+        }
+    }
 }
 
 type TaskPermit = mpsc::OwnedPermit<TaskCommand>;
@@ -101,6 +131,7 @@ impl TaskService {
             tx,
             notify: Notify::new(),
             claimed: DashMap::new(),
+            pending_settlement: DashMap::new(),
             claiming: ActiveJobTracker::new(),
             stopping_flag: AtomicBool::new(false),
             stopping,
@@ -164,20 +195,54 @@ impl TaskService {
         self.inner.claiming.wait_for_drain(timeout).await
     }
 
-    fn register_claimed_task(&self, key: &str) {
+    /// Count undelivered runs waiting for a retry, excluding writes in progress.
+    pub fn pending_undelivered_count(&self) -> usize {
+        self.inner.pending_settlement.len()
+    }
+
+    /// Retry each pending cancellation once and return the last error, if any.
+    pub async fn settle_pending_undelivered(&self) -> AppResult<usize> {
+        // Release all map references before removing entries or awaiting the database.
+        let keys: Vec<_> = self
+            .inner
+            .pending_settlement
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        let mut settled = 0;
+        let mut last_error = None;
+        for key in keys {
+            let Some((key, pending)) = self.inner.pending_settlement.remove(&key) else {
+                continue;
+            };
+            let guard = self.guard_settlement(key, pending);
+            match self.try_settle_guarded(guard).await {
+                Ok(()) => settled += 1,
+                Err(error) => last_error = Some(error),
+            }
+        }
+        match last_error {
+            Some(error) => Err(error),
+            None => Ok(settled),
+        }
+    }
+
+    fn new_claimed_task(&self, key: &str) -> ClaimedTask {
         let active = self.inner.state.track_active_job();
         let (cancel_rx, registration) = self
             .inner
             .state
             .register_job_cancellation(format!("task:{key}"));
-        self.inner.claimed.insert(
-            key.to_owned(),
-            ClaimedTask {
-                cancel_rx,
-                _registration: registration,
-                _active: active,
-            },
-        );
+        ClaimedTask {
+            cancel_rx,
+            _registration: registration,
+            _active: active,
+        }
+    }
+
+    fn register_claimed_task(&self, key: &str) {
+        let claim = self.new_claimed_task(key);
+        self.inner.claimed.insert(key.to_owned(), claim);
     }
 
     fn enqueue_claimed(&self, key: String, permit: TaskPermit) {
@@ -191,42 +256,90 @@ impl TaskService {
         self.inner.claimed.remove(key).map(|(_, claim)| claim)
     }
 
-    async fn record_undelivered_run(&self, key: &str, error_message: Option<&str>) {
-        if let Err(error) = tasks::finish_cancelled_by_key(self.db(), key, error_message).await {
-            tracing::error!(
-                task_key = %key,
-                %error,
-                "Cannot record cancellation of undelivered scheduled task"
-            );
+    async fn try_finish_cancelled(&self, key: &str, error_message: Option<&str>) -> AppResult<()> {
+        #[cfg(test)]
+        if let Some(error) = self.take_injected_settlement_error() {
+            return Err(error);
         }
-        self.notify();
+        tasks::finish_cancelled_by_key(self.db(), key, error_message)
+            .await
+            .map(|_| ())
     }
 
-    async fn settle_unregistered_key(&self, key: &str) {
-        let message = if self.is_stopping() {
-            SERVER_SHUTDOWN_SETTLEMENT
-        } else {
-            WORKER_UNAVAILABLE_SETTLEMENT
-        };
-        self.record_undelivered_run(key, Some(message)).await;
+    fn guard_settlement(
+        &self,
+        key: String,
+        pending: PendingSettlement,
+    ) -> PendingSettlementGuard<'_> {
+        PendingSettlementGuard {
+            map: &self.inner.pending_settlement,
+            key,
+            pending: Some(pending),
+        }
     }
 
-    async fn settle_undelivered_claim(&self, key: &str, claim: ClaimedTask) {
-        let reason = *claim.cancel_rx.borrow();
-        let error_message = match reason {
+    fn effective_settlement_message(&self, entry: &PendingSettlement) -> Option<&'static str> {
+        match *entry.claim.cancel_rx.borrow() {
             Some(CancelReason::ServerShutdown) => Some(SERVER_SHUTDOWN_SETTLEMENT),
             Some(CancelReason::UserRequested) => None,
             None if self.is_stopping() => Some(SERVER_SHUTDOWN_SETTLEMENT),
-            None => Some(WORKER_UNAVAILABLE_SETTLEMENT),
-        };
-        self.record_undelivered_run(key, error_message).await;
-        drop(claim);
+            None => entry.error_message,
+        }
     }
 
-    async fn enqueue_or_settle(&self, key: String, permit: TaskPermit) -> AppResult<()> {
+    async fn try_settle_guarded(&self, mut guard: PendingSettlementGuard<'_>) -> AppResult<()> {
+        let error_message = guard
+            .pending
+            .as_ref()
+            .and_then(|entry| self.effective_settlement_message(entry));
+        if let Err(error) = self.try_finish_cancelled(&guard.key, error_message).await {
+            tracing::error!(
+                task_key = %guard.key,
+                %error,
+                "Cannot record cancellation of undelivered scheduled task; retaining ownership"
+            );
+            return Err(error);
+        }
+        drop(guard.pending.take());
+        self.notify();
+        Ok(())
+    }
+
+    async fn settle_or_retain_undelivered(
+        &self,
+        key: String,
+        claim: ClaimedTask,
+        default_message: Option<&'static str>,
+    ) {
+        let pending = PendingSettlement {
+            claim,
+            error_message: default_message,
+        };
+        let guard = self.guard_settlement(key, pending);
+        // Dispatch reports the closed channel even when cancellation needs a retry.
+        let _ = self.try_settle_guarded(guard).await;
+    }
+
+    async fn settle_unregistered_key(&self, key: String) {
+        let claim = self.new_claimed_task(&key);
+        let default_message = if self.is_stopping() {
+            Some(SERVER_SHUTDOWN_SETTLEMENT)
+        } else {
+            Some(WORKER_UNAVAILABLE_SETTLEMENT)
+        };
+        self.settle_or_retain_undelivered(key, claim, default_message)
+            .await;
+    }
+
+    async fn settle_undelivered_claim(&self, key: String, claim: ClaimedTask) {
+        self.settle_or_retain_undelivered(key, claim, Some(WORKER_UNAVAILABLE_SETTLEMENT))
+            .await;
+    }
+
+    pub(super) async fn enqueue_or_settle(&self, key: String, permit: TaskPermit) -> AppResult<()> {
         if self.inner.tx.is_closed() {
             drop(permit);
-            self.settle_unregistered_key(&key).await;
+            self.settle_unregistered_key(key).await;
             return Err(self.closed_channel_error());
         }
 
@@ -235,7 +348,7 @@ impl TaskService {
         if self.inner.tx.is_closed()
             && let Some(claim) = self.take_claimed(&key)
         {
-            self.settle_undelivered_claim(&key, claim).await;
+            self.settle_undelivered_claim(key, claim).await;
             return Err(self.closed_channel_error());
         }
         Ok(())
@@ -249,7 +362,7 @@ impl TaskService {
         if self.inner.tx.is_closed() {
             drop(permits);
             for key in keys {
-                self.settle_unregistered_key(&key).await;
+                self.settle_unregistered_key(key).await;
             }
             return Err(self.closed_channel_error());
         }
@@ -264,7 +377,7 @@ impl TaskService {
             let mut settled_any = false;
             for key in sent_keys {
                 if let Some(claim) = self.take_claimed(&key) {
-                    self.settle_undelivered_claim(&key, claim).await;
+                    self.settle_undelivered_claim(key, claim).await;
                     settled_any = true;
                 }
             }
@@ -305,6 +418,24 @@ impl TaskService {
             let _ = persisted_tx.send(());
             let _ = resume_rx.await;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_settlement(&self, message: impl Into<String>) {
+        let id = Arc::as_ptr(&self.inner) as usize;
+        FAIL_NEXT_SETTLEMENTS
+            .entry(id)
+            .or_default()
+            .push_back(message.into());
+    }
+
+    #[cfg(test)]
+    fn take_injected_settlement_error(&self) -> Option<AppError> {
+        let id = Arc::as_ptr(&self.inner) as usize;
+        FAIL_NEXT_SETTLEMENTS
+            .get_mut(&id)?
+            .pop_front()
+            .map(AppError::InternalError)
     }
 
     pub async fn dispatch_by_id(&self, id: &str) -> AppResult<StartTaskResult> {

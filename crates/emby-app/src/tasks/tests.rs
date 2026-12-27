@@ -202,6 +202,28 @@ async fn manual_dispatch_cancelled_before_capacity_never_opens_claim() -> anyhow
 }
 
 #[tokio::test]
+async fn closed_pool_retains_undelivered_claim_after_failed_retry() -> anyhow::Result<()> {
+    let (state, service, commands) = closed_lazy_task_service(1).await?;
+    let key = "undelivered";
+    let permit = service.sender().clone().try_reserve_owned()?;
+    drop(commands);
+
+    assert!(matches!(
+        service.enqueue_or_settle(key.into(), permit).await,
+        Err(AppError::InternalError(_))
+    ));
+    assert_eq!(service.pending_undelivered_count(), 1);
+    assert!(service.claimed_keys().is_empty());
+    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+
+    assert!(service.settle_pending_undelivered().await.is_err());
+    assert_eq!(service.pending_undelivered_count(), 1);
+    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(state.cancel_running_task(key));
+    Ok(())
+}
+
+#[tokio::test]
 async fn stopped_scheduler_spawn_exits_without_querying_closed_pool() -> anyhow::Result<()> {
     for shutdown_requested in [true, false] {
         let (_state, service, _commands) = closed_lazy_task_service(1).await?;

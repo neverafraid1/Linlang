@@ -358,6 +358,120 @@ async fn receiver_dropped_during_persistence_settles_committed_run() -> anyhow::
 
 #[tokio::test]
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn failed_undelivered_settlement_retains_ownership_until_recovery() -> anyhow::Result<()> {
+    let (manual_state, manual_service, commands, _fs_events) = task_test_state(1).await?;
+    tasks::ensure_builtin_tasks(manual_service.db()).await?;
+    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    let (persisted_rx, resume_tx) = manual_service.arm_after_persist_gate();
+    manual_service.fail_next_settlement("transient settlement failure 1");
+    let producer = manual_service.clone();
+    let dispatch = tokio::spawn(async move { producer.dispatch_by_id(id).await });
+    timeout(Duration::from_secs(3), persisted_rx).await??;
+    assert_running_task(&manual_service, id).await?;
+    drop(commands);
+    let _ = resume_tx.send(());
+    let manual = timeout(Duration::from_secs(3), dispatch).await??;
+
+    let (state, service, commands, _fs_events) = task_test_state(1).await?;
+    insert_startup_tasks(service.db(), &["due"]).await?;
+    tasks::initialize_next_runs(service.db()).await?;
+    let (persisted_rx, resume_tx) = service.arm_after_persist_gate();
+    service.fail_next_settlement("transient scheduled settlement failure");
+    let (_stop, mut shutdown) = watch::channel(false);
+    let producer = service.clone();
+    let dispatch = tokio::spawn(async move { producer.dispatch_due_tasks(&mut shutdown).await });
+    timeout(Duration::from_secs(3), persisted_rx).await??;
+    assert_running_task(&service, "due").await?;
+    drop(commands);
+    let _ = resume_tx.send(());
+    let scheduled = timeout(Duration::from_secs(3), dispatch).await??;
+
+    assert_worker_unavailable(manual, scheduled);
+    assert_running_task(&manual_service, id).await?;
+    assert_running_task(&service, "due").await?;
+    assert_eq!(
+        (
+            manual_service.pending_undelivered_count(),
+            service.pending_undelivered_count(),
+        ),
+        (1, 1),
+        "pending owners for manual and scheduled runs"
+    );
+    for (state, service, id) in [
+        (&manual_state, &manual_service, id),
+        (&state, &service, "due"),
+    ] {
+        assert!(service.claimed_keys().is_empty());
+        assert!(service.wait_for_claims(Duration::ZERO).await);
+        assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+
+        service.fail_next_settlement("transient settlement failure 2");
+        assert!(matches!(
+            service.settle_pending_undelivered().await,
+            Err(AppError::InternalError(_))
+        ));
+        assert_eq!(service.pending_undelivered_count(), 1);
+        assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+        assert_running_task(service, id).await?;
+    }
+
+    // Hold the only connection so the retry owns the claim when it is dropped.
+    let blocker = emby_db::begin_tx(manual_service.db()).await?;
+    let mut retry = Box::pin(manual_service.settle_pending_undelivered());
+    assert!(futures_util::poll!(&mut retry).is_pending());
+    assert_eq!(manual_service.settle_pending_undelivered().await?, 0);
+    drop(retry);
+    assert_eq!(manual_service.pending_undelivered_count(), 1);
+    assert!(!manual_state.wait_for_active_jobs(Duration::ZERO).await);
+    blocker.rollback().await?;
+    assert_running_task(&manual_service, id).await?;
+
+    assert_eq!(manual_service.settle_pending_undelivered().await?, 1);
+    let row = idle_task(&manual_service, id).await?;
+    let result = row
+        .last_execution_result
+        .context("missing manual cancellation")?;
+    assert_eq!(result["Status"], "Cancelled");
+    assert_eq!(
+        result["ErrorMessage"],
+        "Scheduled task worker is unavailable"
+    );
+    assert_eq!(manual_service.pending_undelivered_count(), 0);
+    assert!(!manual_state.cancel_running_task(key));
+    assert_no_claims(&manual_state, &manual_service).await;
+    let (fresh_service, mut fresh_commands) = TaskService::channel(manual_state.clone(), 1);
+    assert!(matches!(
+        fresh_service.dispatch_by_id(id).await?,
+        StartTaskResult::Started
+    ));
+    assert_eq!(fresh_commands.try_recv()?.task_key, key);
+    assert_running_task(&fresh_service, id).await?;
+
+    // A user cancellation received while recovery is pending takes precedence.
+    assert!(state.cancel_running_task("due"));
+    assert_eq!(service.settle_pending_undelivered().await?, 1);
+    let row = idle_task(&service, "due").await?;
+    let result = row
+        .last_execution_result
+        .context("missing scheduled cancellation")?;
+    assert_eq!(result["Status"], "Cancelled");
+    assert!(result.get("ErrorMessage").is_none());
+    assert_eq!(service.pending_undelivered_count(), 0);
+    assert!(!state.cancel_running_task("due"));
+    assert_no_claims(&state, &service).await;
+
+    let (fresh_service, mut fresh_commands) = TaskService::channel(state.clone(), 1);
+    tasks::initialize_next_runs(fresh_service.db()).await?;
+    let (_stop, mut shutdown) = watch::channel(false);
+    fresh_service.dispatch_due_tasks(&mut shutdown).await?;
+    assert_eq!(fresh_commands.try_recv()?.task_key, "due");
+    assert_running_task(&fresh_service, "due").await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn dropped_manual_dispatch_after_reservation_completes_claim_and_handoff()
 -> anyhow::Result<()> {
     let (state, service, mut commands, _fs_events) = task_test_state(1).await?;
@@ -433,6 +547,7 @@ async fn claim_handoff_keeps_cancellation_and_active_registration_alive() -> any
             .await?,
         StartTaskResult::Started
     ));
+    assert_eq!(service.settle_pending_undelivered().await?, 0);
     let key = commands.try_recv()?.task_key;
     assert_eq!(key, tasks::REFRESH_RECENT_EPISODES_TASK_KEY);
     assert!(!state.wait_for_active_jobs(Duration::ZERO).await);

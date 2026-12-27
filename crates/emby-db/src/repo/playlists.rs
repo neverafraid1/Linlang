@@ -1,36 +1,75 @@
 //! Repository for `playlists` and content-addressed `playlist_items` tables.
 
+use chrono::Utc;
 use emby_core::error::AppResult;
-use sqlx::{PgPool, Postgres, Transaction};
+use sea_orm::{
+    ActiveValue::Set,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, ExprTrait,
+    FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QueryResult, QuerySelect, Select,
+    Statement, TransactionTrait,
+    sea_query::{Alias, Expr, OnConflict, Query},
+};
+use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::models::{PlaylistItemRow, PlaylistRow};
+use crate::{
+    entities::{
+        media_entities::{Column as EntCol, Entity as MediaEntities},
+        playlist_items::{self, Column as ItemCol, Entity as PlaylistItems},
+        playlists::{self, Column as Col, Entity as Playlists},
+    },
+    models::{PlaylistItemRow, PlaylistRow},
+    orm::{alias_col_eq_any, col_eq_any, orm_db, orm_err},
+    repo::{
+        user_data_key::{
+            ResolvedMediaRef, resolve_media_refs_locked_orm, resolve_version_data_keys_locked_orm,
+        },
+        visibility::{VisibilityPolicy, positional_policy_filter, seaorm_visibility_condition},
+    },
+};
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, FromQueryResult)]
 pub struct VisiblePlaylistItemPageRow {
     pub entry_id: i64,
     pub item_id: i64,
     pub total_record_count: i64,
 }
 
+fn playlist_row(model: playlists::Model) -> PlaylistRow {
+    PlaylistRow {
+        id: model.id,
+        name: model.name,
+        user_id: model.user_id,
+        media_type: model.media_type,
+        created_at: model.created_at.with_timezone(&Utc),
+    }
+}
+
 pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<PlaylistRow>> {
-    let row = sqlx::query_as::<_, PlaylistRow>(
-        "SELECT id, name, user_id, media_type, created_at FROM playlists WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
+    let row = Playlists::find_by_id(id)
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(row.map(playlist_row))
 }
 
 pub async fn get_by_user(pool: &PgPool, user_id: Uuid) -> AppResult<Vec<PlaylistRow>> {
-    let rows = sqlx::query_as::<_, PlaylistRow>(
-        "SELECT id, name, user_id, media_type, created_at FROM playlists WHERE user_id = $1 ORDER BY name",
-    )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
+    let rows = Playlists::find()
+        .filter(Col::UserId.eq(user_id))
+        .order_by_asc(Col::Name)
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(rows.into_iter().map(playlist_row).collect())
+}
+
+fn new_playlist(name: &str, user_id: Uuid, media_type: Option<&str>) -> playlists::ActiveModel {
+    playlists::ActiveModel {
+        name: Set(name.to_owned()),
+        user_id: Set(user_id),
+        media_type: Set(media_type.map(str::to_owned)),
+        ..Default::default()
+    }
 }
 
 pub async fn insert(
@@ -39,53 +78,67 @@ pub async fn insert(
     user_id: Uuid,
     media_type: Option<&str>,
 ) -> AppResult<i64> {
-    let id: i64 = sqlx::query_scalar(
-        "INSERT INTO playlists (name, user_id, media_type) VALUES ($1,$2,$3) RETURNING id",
-    )
-    .bind(name)
-    .bind(user_id)
-    .bind(media_type)
-    .fetch_one(pool)
-    .await?;
-    Ok(id)
+    let result = Playlists::insert(new_playlist(name, user_id, media_type))
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(result.last_insert_id)
 }
 
-async fn lock_playlist_tx(tx: &mut Transaction<'_, Postgres>, playlist_id: i64) -> AppResult<()> {
-    sqlx::query("SELECT id FROM playlists WHERE id = $1 FOR UPDATE")
-        .bind(playlist_id)
-        .execute(&mut **tx)
-        .await?;
+async fn lock_playlist_orm(tx: &DatabaseTransaction, playlist_id: i64) -> AppResult<()> {
+    Playlists::find_by_id(playlist_id)
+        .select_only()
+        .column(Col::Id)
+        .lock_exclusive()
+        .into_tuple::<i64>()
+        .one(tx)
+        .await
+        .map_err(orm_err)?;
     Ok(())
 }
 
-async fn insert_playlist_entries_tx(
-    tx: &mut Transaction<'_, Postgres>,
+/// Lock versions and entities (Tier 2a -> Tier 2c) before the playlist (Tier 3).
+/// Replay the input after resolution to retain order and intentional duplicates.
+async fn ordered_version_keys_orm(
+    tx: &DatabaseTransaction,
+    item_ids: &[i64],
+) -> AppResult<Vec<String>> {
+    let key_map = resolve_version_data_keys_locked_orm(tx, item_ids).await?;
+    Ok(item_ids
+        .iter()
+        .filter_map(|id| key_map.get(id).cloned())
+        .collect())
+}
+
+async fn insert_playlist_entries_orm(
+    tx: &DatabaseTransaction,
     playlist_id: i64,
     keys: &[String],
     first_entry_id: i64,
     first_sort_order: i32,
 ) -> AppResult<()> {
-    if keys.is_empty() {
-        return Ok(());
+    // Four binds per entry. Keep large playlists below PostgreSQL's parameter
+    // limit and carry the original position across batches in this transaction.
+    const BATCH_SIZE: usize = 1_000;
+    for (batch, chunk) in keys.chunks(BATCH_SIZE).enumerate() {
+        let models = chunk.iter().enumerate().map(|(offset, key)| {
+            let index = batch * BATCH_SIZE + offset;
+            playlist_items::ActiveModel {
+                playlist_id: Set(playlist_id),
+                entry_id: Set(
+                    first_entry_id.saturating_add(i64::try_from(index).unwrap_or(i64::MAX))
+                ),
+                data_key: Set(key.clone()),
+                sort_order: Set(
+                    first_sort_order.saturating_add(i32::try_from(index).unwrap_or(i32::MAX))
+                ),
+            }
+        });
+        PlaylistItems::insert_many(models)
+            .exec_without_returning(tx)
+            .await
+            .map_err(orm_err)?;
     }
-    let entry_ids: Vec<i64> = (0..keys.len())
-        .map(|index| first_entry_id.saturating_add(i64::try_from(index).unwrap_or(i64::MAX - 1)))
-        .collect();
-    let sort_orders: Vec<i32> = (0..keys.len())
-        .map(|index| first_sort_order.saturating_add(i32::try_from(index).unwrap_or(i32::MAX)))
-        .collect();
-    sqlx::query(
-        r#"INSERT INTO playlist_items (playlist_id, entry_id, data_key, sort_order)
-           SELECT $1, entry_id, data_key, sort_order
-           FROM UNNEST($2::bigint[], $3::text[], $4::integer[])
-                AS entries(entry_id, data_key, sort_order)"#,
-    )
-    .bind(playlist_id)
-    .bind(&entry_ids)
-    .bind(keys)
-    .bind(&sort_orders)
-    .execute(&mut **tx)
-    .await?;
     Ok(())
 }
 
@@ -100,30 +153,31 @@ pub async fn insert_with_items(
         let id = insert(pool, name, user_id, media_type).await?;
         return Ok((id, 0));
     }
-    let mut transaction = pool.begin().await?;
-    // Strictly lock Tier 2a -> Tier 2c before Tier 3 (`playlists`, `playlist_items`),
-    // preserving input order and intentional duplicates.
-    let key_map =
-        crate::repo::user_data_key::resolve_version_data_keys_locked(&mut transaction, item_ids)
-            .await?;
-    let resolved_keys: Vec<String> = item_ids
-        .iter()
-        .filter_map(|id| key_map.get(id).cloned())
-        .collect();
-
-    let id: i64 = sqlx::query_scalar(
-        "INSERT INTO playlists (name, user_id, media_type) VALUES ($1,$2,$3) RETURNING id",
-    )
-    .bind(name)
-    .bind(user_id)
-    .bind(media_type)
-    .fetch_one(&mut *transaction)
-    .await?;
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let resolved_keys = ordered_version_keys_orm(&tx, item_ids).await?;
+    let id = Playlists::insert(new_playlist(name, user_id, media_type))
+        .exec(&tx)
+        .await
+        .map_err(orm_err)?
+        .last_insert_id;
 
     let item_count = i32::try_from(resolved_keys.len()).unwrap_or(i32::MAX);
-    insert_playlist_entries_tx(&mut transaction, id, &resolved_keys, 1, 0).await?;
-    transaction.commit().await?;
+    insert_playlist_entries_orm(&tx, id, &resolved_keys, 1, 0).await?;
+    tx.commit().await.map_err(orm_err)?;
     Ok((id, item_count))
+}
+
+fn source_playlist_id(
+    user_id: Uuid,
+    source_server_id: &str,
+    source_item_id: &str,
+) -> Select<Playlists> {
+    Playlists::find()
+        .select_only()
+        .column(Col::Id)
+        .filter(Col::UserId.eq(user_id))
+        .filter(Col::SourceServerId.eq(source_server_id))
+        .filter(Col::SourceItemId.eq(source_item_id))
 }
 
 pub async fn find_by_source_identity(
@@ -132,15 +186,11 @@ pub async fn find_by_source_identity(
     source_server_id: &str,
     source_item_id: &str,
 ) -> AppResult<Option<i64>> {
-    let id = sqlx::query_scalar(
-        "SELECT id FROM playlists WHERE user_id = $1 AND source_server_id = $2 AND source_item_id = $3",
-    )
-    .bind(user_id)
-    .bind(source_server_id)
-    .bind(source_item_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(id)
+    source_playlist_id(user_id, source_server_id, source_item_id)
+        .into_tuple::<i64>()
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,32 +230,28 @@ pub async fn upsert_imported_with_refs(
     source_item_id: &str,
     name: &str,
     media_type: Option<&str>,
-    member_refs: &[crate::repo::user_data_key::ResolvedMediaRef],
+    member_refs: &[ResolvedMediaRef],
     replace_existing: bool,
     had_unresolved_before_lock: bool,
 ) -> AppResult<PlaylistUpsertOutcome> {
-    let mut transaction = pool.begin().await?;
-    let resolved_keys =
-        crate::repo::user_data_key::resolve_media_refs_locked(&mut transaction, member_refs)
-            .await?;
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let resolved_keys = resolve_media_refs_locked_orm(&tx, member_refs).await?;
     let any_missing_post_lock = resolved_keys.iter().any(Option::is_none);
 
-    let existing_id: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM playlists WHERE user_id = $1 AND source_server_id = $2 AND source_item_id = $3 FOR UPDATE",
-    )
-    .bind(user_id)
-    .bind(source_server_id)
-    .bind(source_item_id)
-    .fetch_optional(&mut *transaction)
-    .await?;
+    let existing_id = source_playlist_id(user_id, source_server_id, source_item_id)
+        .lock_exclusive()
+        .into_tuple::<i64>()
+        .one(&tx)
+        .await
+        .map_err(orm_err)?;
 
     if let Some(id) = existing_id {
         if !replace_existing {
-            transaction.commit().await?;
+            tx.commit().await.map_err(orm_err)?;
             return Ok(PlaylistUpsertOutcome::SkippedExisting { id });
         }
         if had_unresolved_before_lock || any_missing_post_lock {
-            transaction.commit().await?;
+            tx.commit().await.map_err(orm_err)?;
             return Ok(PlaylistUpsertOutcome::PreservedIncomplete { id });
         }
     }
@@ -223,32 +269,32 @@ pub async fn upsert_imported_with_refs(
         })
         .collect();
 
-    let id: i64 = sqlx::query_scalar(
-        r#"INSERT INTO playlists (name, user_id, media_type, source_server_id, source_item_id)
-           VALUES ($1, $2, $3, $4, $5)
-           ON CONFLICT (user_id, source_server_id, source_item_id)
-               WHERE source_server_id IS NOT NULL AND source_item_id IS NOT NULL
-           DO UPDATE SET
-               name = EXCLUDED.name,
-               media_type = EXCLUDED.media_type
-           RETURNING id"#,
+    // Match the literal predicate of playlists_source_identity_unique.
+    let id = Playlists::insert(playlists::ActiveModel {
+        source_server_id: Set(Some(source_server_id.to_owned())),
+        source_item_id: Set(Some(source_item_id.to_owned())),
+        ..new_playlist(name, user_id, media_type)
+    })
+    .on_conflict(
+        OnConflict::columns([Col::UserId, Col::SourceServerId, Col::SourceItemId])
+            .target_and_where(Expr::col(Col::SourceServerId).is_not_null())
+            .target_and_where(Expr::col(Col::SourceItemId).is_not_null())
+            .update_columns([Col::Name, Col::MediaType])
+            .to_owned(),
     )
-    .bind(name)
-    .bind(user_id)
-    .bind(media_type)
-    .bind(source_server_id)
-    .bind(source_item_id)
-    .fetch_one(&mut *transaction)
-    .await?;
+    .exec(&tx)
+    .await
+    .map_err(orm_err)?
+    .last_insert_id;
 
-    sqlx::query("DELETE FROM playlist_items WHERE playlist_id = $1")
-        .bind(id)
-        .execute(&mut *transaction)
-        .await?;
+    PlaylistItems::delete_many()
+        .filter(ItemCol::PlaylistId.eq(id))
+        .exec(&tx)
+        .await
+        .map_err(orm_err)?;
+    insert_playlist_entries_orm(&tx, id, &ordered_keys, 1, 0).await?;
 
-    insert_playlist_entries_tx(&mut transaction, id, &ordered_keys, 1, 0).await?;
-
-    transaction.commit().await?;
+    tx.commit().await.map_err(orm_err)?;
     if existed {
         Ok(PlaylistUpsertOutcome::Replaced {
             id,
@@ -265,15 +311,29 @@ pub async fn upsert_imported_with_refs(
 }
 
 pub async fn delete(pool: &PgPool, id: i64) -> AppResult<()> {
-    sqlx::query("DELETE FROM playlists WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await?;
+    Playlists::delete_by_id(id)
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
     Ok(())
 }
 
+impl FromQueryResult for PlaylistItemRow {
+    fn from_query_result(row: &QueryResult, prefix: &str) -> Result<Self, sea_orm::DbErr> {
+        Ok(Self {
+            playlist_id: row.try_get(prefix, "playlist_id")?,
+            entry_id: row.try_get(prefix, "entry_id")?,
+            data_key: row.try_get(prefix, "data_key")?,
+            item_id: row.try_get(prefix, "item_id")?,
+            sort_order: row.try_get(prefix, "sort_order")?,
+        })
+    }
+}
+
 pub async fn get_items(pool: &PgPool, playlist_id: i64) -> AppResult<Vec<PlaylistItemRow>> {
-    let rows = sqlx::query_as::<_, PlaylistItemRow>(
+    // arch-guard: allow-raw-sql(LEFT JOIN LATERAL selects the earliest live version per entry and retains offline slots)
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
         r#"SELECT entry.playlist_id,
                   entry.entry_id,
                   entry.data_key,
@@ -290,11 +350,12 @@ pub async fn get_items(pool: &PgPool, playlist_id: i64) -> AppResult<Vec<Playlis
            ) resolved ON TRUE
            WHERE entry.playlist_id = $1
            ORDER BY entry.sort_order, entry.entry_id"#,
-    )
-    .bind(playlist_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
+        [playlist_id.into()],
+    );
+    PlaylistItemRow::find_by_statement(stmt)
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)
 }
 
 /// Return one visible playlist page with the total after library, parental-rating,
@@ -316,8 +377,8 @@ pub async fn get_visible_items_page(
         return Ok(Vec::new());
     }
     let (normalized_tags, policy_filter) =
-        crate::repo::positional_policy_filter("entity", 5, policy_tags, policy_inclusive);
-    let rows = sqlx::query_as::<_, VisiblePlaylistItemPageRow>(trusted_sql!(
+        positional_policy_filter("entity", 5, policy_tags, policy_inclusive);
+    let sql = format!(
         r#"SELECT entry.entry_id,
                   resolved.primary_version_id AS item_id,
                   COUNT(*) OVER () AS total_record_count
@@ -336,17 +397,25 @@ pub async fn get_visible_items_page(
            ORDER BY entry.sort_order, entry.entry_id
            OFFSET $3
            LIMIT $4"#,
-    ))
-    .bind(playlist_id)
-    .bind(visible_library_ids)
-    .bind(start_index.max(0))
-    .bind(limit)
-    .bind(parental_rating_limit)
-    .bind(normalized_tags.as_deref())
-    .bind(policy_inclusive)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
+    );
+    // arch-guard: allow-raw-sql(JOIN LATERAL picks one visible version per entry before the window count and pagination)
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        sql,
+        [
+            playlist_id.into(),
+            visible_library_ids.to_vec().into(),
+            Ord::max(start_index, 0).into(),
+            limit.into(),
+            parental_rating_limit.into(),
+            normalized_tags.into(),
+            policy_inclusive.into(),
+        ],
+    );
+    VisiblePlaylistItemPageRow::find_by_statement(stmt)
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)
 }
 
 pub async fn get_visible_item_count(
@@ -360,74 +429,71 @@ pub async fn get_visible_item_count(
     if visible_library_ids.is_empty() {
         return Ok(0);
     }
-    let (normalized_tags, policy_filter) =
-        crate::repo::positional_policy_filter("entity", 3, policy_tags, policy_inclusive);
-    let count = sqlx::query_scalar(trusted_sql!(
-        r#"SELECT COUNT(*)
-           FROM playlist_items entry
-           WHERE entry.playlist_id = $1
-             AND EXISTS (
-                 SELECT 1
-                   FROM media_entities entity
-                  WHERE entity.user_data_key = entry.data_key
-                    AND entity.primary_version_id IS NOT NULL
-                    AND entity.library_id = ANY($2)
-                    AND {policy_filter}
-             )"#,
-    ))
-    .bind(playlist_id)
-    .bind(visible_library_ids)
-    .bind(parental_rating_limit)
-    .bind(normalized_tags.as_deref())
-    .bind(policy_inclusive)
-    .fetch_one(pool)
-    .await?;
-    Ok(count)
+    let entity = Alias::new("entity");
+    let visible = Query::select()
+        .column((entity.clone(), EntCol::PrimaryVersionId))
+        .from_as(MediaEntities, entity.clone())
+        .and_where(
+            Expr::col((entity.clone(), EntCol::UserDataKey))
+                .equals((PlaylistItems, ItemCol::DataKey)),
+        )
+        .and_where(Expr::col((entity.clone(), EntCol::PrimaryVersionId)).is_not_null())
+        .and_where(alias_col_eq_any(
+            entity,
+            EntCol::LibraryId,
+            visible_library_ids.to_vec(),
+        ))
+        .cond_where(seaorm_visibility_condition(
+            "entity",
+            VisibilityPolicy {
+                parental_rating_limit,
+                blocked_tags: policy_tags,
+                tag_blocking_mode_inclusive: policy_inclusive,
+            },
+        ))
+        .to_owned();
+    let count = PlaylistItems::find()
+        .filter(ItemCol::PlaylistId.eq(playlist_id))
+        .filter(Expr::exists(visible))
+        .count(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(i64::try_from(count).unwrap_or(i64::MAX))
 }
 
 pub async fn add_items(pool: &PgPool, playlist_id: i64, item_ids: &[i64]) -> AppResult<i32> {
     if item_ids.is_empty() {
         return Ok(0);
     }
-    let mut transaction = pool.begin().await?;
-    // Acquire Tier 2a -> Tier 2c shared locks BEFORE locking the playlist row (Tier 3).
-    let key_map =
-        crate::repo::user_data_key::resolve_version_data_keys_locked(&mut transaction, item_ids)
-            .await?;
-    let resolved_keys: Vec<String> = item_ids
-        .iter()
-        .filter_map(|id| key_map.get(id).cloned())
-        .collect();
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let resolved_keys = ordered_version_keys_orm(&tx, item_ids).await?;
     if resolved_keys.is_empty() {
-        transaction.commit().await?;
+        tx.commit().await.map_err(orm_err)?;
         return Ok(0);
     }
 
-    // Serialize additions per playlist so concurrent requests cannot assign
-    // the same per-playlist entry id.
-    lock_playlist_tx(&mut transaction, playlist_id).await?;
-    let max_order: i32 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(sort_order), -1) FROM playlist_items WHERE playlist_id = $1",
-    )
-    .bind(playlist_id)
-    .fetch_one(&mut *transaction)
-    .await?;
-    let max_entry_id: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(entry_id), 0) FROM playlist_items WHERE playlist_id = $1",
-    )
-    .bind(playlist_id)
-    .fetch_one(&mut *transaction)
-    .await?;
+    // Serialize additions before allocating per-playlist IDs and positions.
+    lock_playlist_orm(&tx, playlist_id).await?;
+    let (max_entry_id, max_order) = PlaylistItems::find()
+        .select_only()
+        .column_as(ItemCol::EntryId.max(), "max_entry_id")
+        .column_as(ItemCol::SortOrder.max(), "max_order")
+        .filter(ItemCol::PlaylistId.eq(playlist_id))
+        .into_tuple::<(Option<i64>, Option<i32>)>()
+        .one(&tx)
+        .await
+        .map_err(orm_err)?
+        .unwrap_or_default();
 
-    insert_playlist_entries_tx(
-        &mut transaction,
+    insert_playlist_entries_orm(
+        &tx,
         playlist_id,
         &resolved_keys,
-        max_entry_id.saturating_add(1),
-        max_order.saturating_add(1),
+        max_entry_id.unwrap_or(0).saturating_add(1),
+        max_order.unwrap_or(-1).saturating_add(1),
     )
     .await?;
-    transaction.commit().await?;
+    tx.commit().await.map_err(orm_err)?;
     Ok(i32::try_from(resolved_keys.len()).unwrap_or(i32::MAX))
 }
 
@@ -435,16 +501,15 @@ pub async fn remove_entries(pool: &PgPool, playlist_id: i64, entry_ids: &[i64]) 
     if entry_ids.is_empty() {
         return Ok(());
     }
-    let mut tx = pool.begin().await?;
-    // Tier 3c: lock parent playlist row BEFORE deleting playlist_items.
-    lock_playlist_tx(&mut tx, playlist_id).await?;
-    sqlx::query("DELETE FROM playlist_items WHERE playlist_id = $1 AND entry_id = ANY($2)")
-        .bind(playlist_id)
-        .bind(entry_ids)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(())
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    lock_playlist_orm(&tx, playlist_id).await?;
+    PlaylistItems::delete_many()
+        .filter(ItemCol::PlaylistId.eq(playlist_id))
+        .filter(col_eq_any(ItemCol::EntryId, entry_ids.to_vec()))
+        .exec(&tx)
+        .await
+        .map_err(orm_err)?;
+    tx.commit().await.map_err(orm_err)
 }
 
 /// Reorder playlist entries by providing their numeric PlaylistItemIds.
@@ -459,13 +524,11 @@ pub async fn reorder_entries(
     let sort_orders: Vec<i32> = (0..ordered_entry_ids.len())
         .map(|index| i32::try_from(index).unwrap_or(i32::MAX))
         .collect();
-    let mut tx = pool.begin().await?;
-    // Tier 3c: lock parent playlist row BEFORE updating playlist_items.
-    lock_playlist_tx(&mut tx, playlist_id).await?;
-    // Repeated entry IDs were historically processed in order; DISTINCT ON
-    // keeps the final position from that sequence while still issuing one
-    // update statement.
-    sqlx::query(
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    lock_playlist_orm(&tx, playlist_id).await?;
+    // arch-guard: allow-raw-sql(UNNEST WITH ORDINALITY and DISTINCT ON apply the last position of each repeated ID in one UPDATE FROM)
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
         r#"WITH ordered AS (
                SELECT entry_id, sort_order, ordinal
                FROM UNNEST($2::bigint[], $3::integer[]) WITH ORDINALITY
@@ -480,12 +543,12 @@ pub async fn reorder_entries(
            FROM final_positions
            WHERE item.playlist_id = $1
              AND item.entry_id = final_positions.entry_id"#,
-    )
-    .bind(playlist_id)
-    .bind(ordered_entry_ids)
-    .bind(&sort_orders)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
+        [
+            playlist_id.into(),
+            ordered_entry_ids.to_vec().into(),
+            sort_orders.into(),
+        ],
+    );
+    tx.execute_raw(stmt).await.map_err(orm_err)?;
+    tx.commit().await.map_err(orm_err)
 }

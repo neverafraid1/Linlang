@@ -39,6 +39,7 @@ MIGRATED_SEAORM_REPOS = (
     "import_jobs.rs",
     "libraries.rs",
     "notifications.rs",
+    "playlists.rs",
     "posterizarr.rs",
     "scrape_tracking.rs",
     "scrobble.rs",

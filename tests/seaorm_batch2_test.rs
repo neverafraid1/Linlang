@@ -479,3 +479,209 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() {
         );
     }
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn playlists_duplicate_entries_visibility_and_repeated_id_reorder() {
+    use emby_db::repo::{
+        playlists::{self, PlaylistUpsertOutcome},
+        user_data_key::ResolvedMediaRef,
+    };
+
+    let pool = test_pool_with_size(1).await;
+    let name = format!("playlist-{}", Uuid::new_v4());
+    let user = users::insert(&pool, &name, "", &json!({}), &json!({}))
+        .await
+        .unwrap();
+    let library = insert_test_library(&pool, &name, "movies").await;
+    let movie = async |rating: &str, tag: &str| {
+        let mut item = empty_media_insert(format!("{name}-{tag}"), "Movie", library);
+        item.path = Some(format!("/media/{name}-{tag}.mkv"));
+        item.official_rating = Some(rating.into());
+        item.tags = json!([tag]);
+        items::insert(&pool, &item).await.unwrap()
+    };
+    let v1 = movie("PG", "Family").await;
+    let v2 = movie("R", "Drama").await;
+    // Exercise the partial source-identity index and visibility predicates on generic plans.
+    sqlx::query("SET plan_cache_mode = force_generic_plan")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (playlist_id, count) =
+        playlists::insert_with_items(&pool, &name, user, Some("Video"), &[v1, v2, v1])
+            .await
+            .unwrap();
+    assert_eq!(count, 3);
+    let entries = playlists::get_items(&pool, playlist_id).await.unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| (e.entry_id, e.item_id, e.sort_order))
+            .collect::<Vec<_>>(),
+        [(1, Some(v1), 0), (2, Some(v2), 1), (3, Some(v1), 2)]
+    );
+
+    let tags = [String::from("  FAMILY ")];
+    for (rating, policy, inclusive, expected) in [
+        (Some(5), None, false, vec![(1, v1), (3, v1)]),
+        (None, Some(tags.as_slice()), true, vec![(1, v1), (3, v1)]),
+        (None, Some(tags.as_slice()), false, vec![(2, v2)]),
+        (Some(5), Some(tags.as_slice()), false, vec![]),
+    ] {
+        let page = playlists::get_visible_items_page(
+            &pool,
+            playlist_id,
+            &[library],
+            rating,
+            policy,
+            inclusive,
+            0,
+            10,
+        )
+        .await
+        .unwrap();
+        let total = playlists::get_visible_item_count(
+            &pool,
+            playlist_id,
+            &[library],
+            rating,
+            policy,
+            inclusive,
+        )
+        .await
+        .unwrap();
+        assert_eq!(total, expected.len() as i64);
+        assert!(page.iter().all(|row| row.total_record_count == total));
+        assert_eq!(
+            page.iter()
+                .map(|row| (row.entry_id, row.item_id))
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    let (e1, e2, e3) = (
+        entries[0].entry_id,
+        entries[1].entry_id,
+        entries[2].entry_id,
+    );
+    // Move e3 away from its final position so ignoring repeated IDs cannot pass.
+    playlists::reorder_entries(&pool, playlist_id, &[e3, e2, e1])
+        .await
+        .unwrap();
+    playlists::reorder_entries(&pool, playlist_id, &[e3, e1, e3])
+        .await
+        .unwrap();
+    let reordered = playlists::get_items(&pool, playlist_id).await.unwrap();
+    assert_eq!(
+        reordered
+            .iter()
+            .map(|e| (e.entry_id, e.sort_order))
+            .collect::<Vec<_>>(),
+        [(e1, 1), (e2, 1), (e3, 2)]
+    );
+
+    // Remove just one duplicate, then append across an insert batch boundary.
+    playlists::remove_entries(&pool, playlist_id, &[e1])
+        .await
+        .unwrap();
+    let added = playlists::add_items(&pool, playlist_id, &vec![v2; 1_001])
+        .await
+        .unwrap();
+    assert_eq!(added, 1_001);
+    let appended = playlists::get_items(&pool, playlist_id).await.unwrap();
+    assert_eq!(appended.len(), 1_003);
+    assert_eq!((appended[0].entry_id, appended[1].entry_id), (e2, e3));
+    let last = appended.last().unwrap();
+    assert_eq!(
+        (last.entry_id, last.item_id, last.sort_order),
+        (1_004, Some(v2), 1_003)
+    );
+
+    let import = async |name: &str, refs: &[ResolvedMediaRef], replace, incomplete| {
+        playlists::upsert_imported_with_refs(
+            &pool,
+            user,
+            "server",
+            "source",
+            name,
+            Some("Video"),
+            refs,
+            replace,
+            incomplete,
+        )
+        .await
+        .unwrap()
+    };
+    let original = [ResolvedMediaRef::local(v1)];
+    let created = import("Original", &original, false, false).await;
+    let id = playlists::find_by_source_identity(&pool, user, "server", "source")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        created,
+        PlaylistUpsertOutcome::Created {
+            id,
+            member_count: 1,
+            deferred_count: 0
+        }
+    );
+    assert_eq!(
+        import("Skipped", &[], false, false).await,
+        PlaylistUpsertOutcome::SkippedExisting { id }
+    );
+    assert_eq!(
+        import("Incomplete", &[], true, true).await,
+        PlaylistUpsertOutcome::PreservedIncomplete { id }
+    );
+    assert_eq!(
+        import("Missing", &[ResolvedMediaRef::local(-1)], true, false).await,
+        PlaylistUpsertOutcome::PreservedIncomplete { id }
+    );
+    assert_eq!(
+        playlists::get_by_id(&pool, id).await.unwrap().unwrap().name,
+        "Original"
+    );
+    let preserved = playlists::get_items(&pool, id).await.unwrap();
+    assert_eq!(preserved.len(), 1);
+    assert_eq!(preserved[0].item_id, Some(v1));
+
+    let tmdb = crate::common::unique_tmdb_id().to_string();
+    let key = format!("movie:tmdb:{tmdb}");
+    let deferred = ResolvedMediaRef::DeferredProviderKey {
+        canonical_key: key.clone(),
+        media_type: "Movie".into(),
+        lookup_providers: vec![("tmdb".into(), tmdb.clone())],
+        item_providers: vec![("tmdb".into(), tmdb)],
+        parent_index_number: None,
+        index_number: None,
+    };
+    let replacement = [
+        ResolvedMediaRef::local(v2),
+        deferred,
+        ResolvedMediaRef::local(v2),
+    ];
+    assert_eq!(
+        import("Replacement", &replacement, true, false).await,
+        PlaylistUpsertOutcome::Replaced {
+            id,
+            member_count: 3,
+            deferred_count: 1
+        }
+    );
+    assert_eq!(
+        playlists::get_by_id(&pool, id).await.unwrap().unwrap().name,
+        "Replacement"
+    );
+    let replaced = playlists::get_items(&pool, id).await.unwrap();
+    assert_eq!(
+        replaced
+            .iter()
+            .map(|e| (e.entry_id, e.item_id))
+            .collect::<Vec<_>>(),
+        [(1, Some(v2)), (2, None), (3, Some(v2))]
+    );
+    assert_eq!(replaced[1].data_key, key);
+}

@@ -362,6 +362,21 @@ mod tests {
     }
 
     #[test]
+    fn registered_api_routes_match_b15_snapshot() {
+        let expected = include_str!("registered_api_routes.txt");
+        let actual = format!("{}\n", REGISTERED_API_ROUTES.join("\n"));
+        assert_eq!(actual, expected);
+        assert_eq!(REGISTERED_API_ROUTES.len(), 376);
+        assert_eq!(
+            REGISTERED_API_ROUTES
+                .iter()
+                .filter(|p| p.starts_with("/Linlang/"))
+                .count(),
+            54
+        );
+    }
+
+    #[test]
     fn canonicalizes_case_insensitive_routes_and_trailing_slashes() {
         assert_eq!(
             canonicalize_emby_path("/Users/authenticatebyname"),

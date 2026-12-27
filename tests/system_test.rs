@@ -667,3 +667,81 @@ async fn test_advanced_performance_configuration_roundtrip_and_validation() {
 
     let _ = emby_db::repo::users::delete(&pool, admin_id).await;
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18"]
+async fn b15_protocol_methods_errors_and_websocket_aliases_are_stable() {
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let name = format!("b15-{}", uuid::Uuid::new_v4().simple());
+    let (uid, token, _) = app.create_and_login_user(&pool, &name, true).await;
+
+    let resp = app
+        .get("/mediabrowser/system/info/public/")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let info: serde_json::Value = resp.json().await.unwrap();
+    for field in ["Version", "ServerName"] {
+        assert!(
+            info[field].as_str().is_some_and(|value| !value.is_empty()),
+            "Expected a non-empty {field} in public system info"
+        );
+    }
+
+    let resp = app.get("/ScheduledTasks").send().await.unwrap();
+    assert_eq!(resp.status(), 401);
+
+    let resp = app
+        .get_auth("/emby/scheduledtasks/", &token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let tasks: Vec<serde_json::Value> = resp.json().await.unwrap();
+    assert!(tasks.iter().any(|task| task["Key"] == "RefreshLibrary"));
+
+    for (label, request) in [
+        (
+            "GET /ScheduledTasks/missing-b15",
+            app.get_auth("/ScheduledTasks/missing-b15", &token),
+        ),
+        (
+            "POST /ScheduledTasks/Running/missing-b15",
+            app.post_auth("/ScheduledTasks/Running/missing-b15", &token),
+        ),
+        (
+            "DELETE /ScheduledTasks/Running/missing-b15",
+            app.delete_auth("/ScheduledTasks/Running/missing-b15", &token),
+        ),
+        (
+            "POST /ScheduledTasks/Running/missing-b15/Delete",
+            app.post_auth("/ScheduledTasks/Running/missing-b15/Delete", &token),
+        ),
+    ] {
+        let resp = request.send().await.unwrap();
+        assert_eq!(resp.status(), 404, "{label} status");
+        assert_eq!(
+            resp.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain"),
+            "{label} content-type"
+        );
+        assert_eq!(resp.text().await.unwrap(), "Task not found", "{label} body");
+    }
+
+    for path in ["/embywebsocket", "/emby/EmbyWebSocket/", "/socket", "/hub"] {
+        let (headers, stream) = app
+            .ws_handshake(&format!("{path}?api_key={token}&deviceId=dev-{name}"))
+            .await;
+        assert!(
+            headers.starts_with("HTTP/1.1 101"),
+            "Expected WebSocket upgrade for {path}, got {headers}"
+        );
+        drop(stream);
+    }
+
+    emby_db::repo::users::delete(&pool, uid).await.unwrap();
+}

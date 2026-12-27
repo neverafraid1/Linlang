@@ -472,16 +472,56 @@ fn extracts_audio_stream_params_directly_from_codecpar() {
 }
 
 #[cfg(test)]
-fn ffmpeg_is_available() -> bool {
-    matches!(
-        std::process::Command::new("ffmpeg").arg("-version").output(),
-        Ok(out) if out.status.success()
-    )
+fn parse_env_flag(raw: Option<&str>) -> Option<bool> {
+    let value = raw?.trim().to_ascii_lowercase();
+    Some(!matches!(value.as_str(), "" | "0" | "false" | "no" | "off"))
+}
+
+#[cfg(test)]
+fn fixtures_required_for_env(explicit: Option<&str>, ci: Option<&str>) -> bool {
+    parse_env_flag(explicit)
+        .or_else(|| parse_env_flag(ci))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+fn require_native_probe_fixtures() -> bool {
+    let explicit = std::env::var("LINLANG_REQUIRE_NATIVE_PROBE_FIXTURES").ok();
+    let ci = std::env::var("CI").ok();
+    fixtures_required_for_env(explicit.as_deref(), ci.as_deref())
+}
+
+#[test]
+fn native_probe_fixture_requirement_respects_explicit_override_and_ci() {
+    assert!(fixtures_required_for_env(Some("1"), None));
+    assert!(fixtures_required_for_env(Some(" Yes "), Some("false")));
+    for explicit in ["", "0", " FALSE ", "no", "Off"] {
+        assert!(!fixtures_required_for_env(Some(explicit), Some("true")));
+    }
+    assert!(fixtures_required_for_env(None, Some("true")));
+    assert!(!fixtures_required_for_env(None, None));
+}
+
+#[cfg(test)]
+fn ensure_ffmpeg_available() -> bool {
+    match std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+    {
+        Ok(out) if out.status.success() => true,
+        _ if !require_native_probe_fixtures() => false,
+        Ok(out) => panic!(
+            "required ffmpeg -version failed (status: {}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        Err(err) => panic!("could not run required ffmpeg -version: {err}"),
+    }
 }
 
 #[test]
 fn probe_sync_extracts_h264_and_aac_metadata_from_real_mp4() {
-    if !ffmpeg_is_available() {
+    if !ensure_ffmpeg_available() {
         return;
     }
 
@@ -524,9 +564,13 @@ fn probe_sync_extracts_h264_and_aac_metadata_from_real_mp4() {
         .arg(&mp4_path)
         .output()
         .expect("ffmpeg should run");
+    if !mp4_status.status.success() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     assert!(
         mp4_status.status.success(),
-        "ffmpeg mp4 generation failed: {}",
+        "ffmpeg mp4 generation failed (status: {}): {}",
+        mp4_status.status,
         String::from_utf8_lossy(&mp4_status.stderr)
     );
 
@@ -579,7 +623,7 @@ fn probe_sync_extracts_h264_and_aac_metadata_from_real_mp4() {
 
 #[test]
 fn probe_sync_extracts_hevc_hdr10_and_flac_metadata_from_real_mkv() {
-    if !ffmpeg_is_available() {
+    if !ensure_ffmpeg_available() {
         return;
     }
 
@@ -622,7 +666,13 @@ fn probe_sync_extracts_hevc_hdr10_and_flac_metadata_from_real_mkv() {
         .output()
         .expect("ffmpeg should run");
     if !mkv_status.status.success() {
+        let stderr = String::from_utf8_lossy(&mkv_status.stderr).into_owned();
         let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !require_native_probe_fixtures(),
+            "ffmpeg HDR10 HEVC+FLAC mkv generation failed (status: {}): {stderr}",
+            mkv_status.status
+        );
         return;
     }
 

@@ -141,6 +141,8 @@ jobs:
           cargo check -p linlang-server --no-default-features --locked
 
       - name: Verify native FFmpeg probing
+        env:
+          LINLANG_REQUIRE_NATIVE_PROBE_FIXTURES: "1"
         run: |
           set -euo pipefail
           cargo tree -p linlang-server --locked --features native-probe | grep -F 'ffmpeg-sys-next'

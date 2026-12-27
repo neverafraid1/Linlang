@@ -4056,11 +4056,24 @@ fn disable_transparent_huge_pages_sets_prctl_flag() {
 #[cfg(feature = "native-probe")]
 #[tokio::test]
 async fn jemalloc_process_probes_real_media_clip_via_libavformat_without_crash() {
+    let fixtures_required = std::env::var("LINLANG_REQUIRE_NATIVE_PROBE_FIXTURES")
+        .or_else(|_| std::env::var("CI"))
+        .is_ok_and(|raw| {
+            let value = raw.trim().to_ascii_lowercase();
+            !matches!(value.as_str(), "" | "0" | "false" | "no" | "off")
+        });
     let ffmpeg_check = std::process::Command::new("ffmpeg")
         .arg("-version")
         .output();
-    if !matches!(ffmpeg_check, Ok(out) if out.status.success()) {
-        return;
+    match ffmpeg_check {
+        Ok(out) if out.status.success() => {}
+        _ if !fixtures_required => return,
+        Ok(out) => panic!(
+            "required ffmpeg -version failed (status: {}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        Err(err) => panic!("could not run required ffmpeg -version: {err}"),
     }
 
     let dir = std::env::temp_dir().join(format!(

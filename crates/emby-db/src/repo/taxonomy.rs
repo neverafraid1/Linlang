@@ -362,15 +362,21 @@ pub async fn list_person_rows_page_fast(
     start: i64,
     limit: i64,
 ) -> AppResult<Vec<crate::repo::people::PersonRow>> {
+    use crate::{
+        orm::orm_db,
+        projections::person::{fetch_person_rows_from_statement, person_select_list_sql},
+    };
+    use sea_orm::{DbBackend, Statement};
+
     let start = start.max(0);
     let limit = limit.max(0);
     if visible_library_ids.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
     let order_dir = if descending { "DESC" } else { "ASC" };
-    let person_cols = crate::repo::people::person_select_cols("person");
-    let inner_cols = crate::repo::people::person_select_cols("p3");
-    let sql = trusted_sql!(
+    let person_cols = person_select_list_sql("person");
+    let inner_cols = person_select_list_sql("p3");
+    let sql = format!(
         r#"WITH page AS MATERIALIZED (
                SELECT DISTINCT ON (
                    translate(p.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C"
@@ -426,13 +432,17 @@ pub async fn list_person_rows_page_fast(
              ) AS person
             ORDER BY page.sort_key {order_dir}, page.page_identity_key {order_dir}"#
     );
-    let rows = sqlx::query_as::<_, crate::repo::people::PersonRow>(sql)
-        .bind(visible_library_ids)
-        .bind(start)
-        .bind(limit)
-        .fetch_all(pool)
-        .await?;
-    Ok(rows)
+    // arch-guard: allow-raw-sql(PG18 MATERIALIZED DISTINCT ON ASCII sort page + LATERAL person row hydration)
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        sql,
+        [
+            visible_library_ids.to_vec().into(),
+            start.into(),
+            limit.into(),
+        ],
+    );
+    fetch_person_rows_from_statement(&orm_db(pool), stmt).await
 }
 
 /// Indexed fast path for unfiltered, library-scoped `/Persons` name pagination.

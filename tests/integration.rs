@@ -72,5 +72,11 @@ mod seaorm_batch2_curation_test;
 mod seaorm_batch2_playstate_test;
 mod seaorm_batch2_reporting_test;
 mod seaorm_batch2_test;
+mod seaorm_batch3_foundation_test;
+mod seaorm_batch3_item_aux_test;
+mod seaorm_batch3_lookup_hierarchy_test;
+mod seaorm_batch3_people_test;
+mod seaorm_batch3_query_test;
+mod seaorm_batch3_taxonomy_test;
 // SeaORM 2.0 foundation, 42-table entity coverage, and Batch 1 repository regressions
 mod seaorm_foundation_test;

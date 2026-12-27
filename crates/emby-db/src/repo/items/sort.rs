@@ -1,5 +1,7 @@
 //! SQL ordering for item queries and the episode browse fast path.
 
+use sea_orm::sea_query::{Alias, Expr, NullOrdering, Order, SelectStatement, SimpleExpr};
+
 use super::PARENTAL_RATING_VALUE_SQL;
 pub(super) use crate::repo::pagination::{SortDirection, SortKey, SortSpec};
 
@@ -242,6 +244,18 @@ impl SqlSortTerm {
         format!("_sort_{index}")
     }
 
+    pub(super) fn sea_order(&self) -> Order {
+        self.direction.sea_order()
+    }
+
+    pub(super) fn apply_order_to_select(&self, select: &mut SelectStatement, expr: SimpleExpr) {
+        if !self.nullable || self.is_random {
+            select.order_by_expr(expr, self.sea_order());
+        } else {
+            select.order_by_expr_with_nulls(expr, self.sea_order(), NullOrdering::Last);
+        }
+    }
+
     pub(super) fn order_by_expr(&self, expr: &str) -> String {
         if self.is_random {
             format!("{expr} ASC")
@@ -251,6 +265,25 @@ impl SqlSortTerm {
             format!("{expr} {}", self.direction.sql())
         }
     }
+}
+
+#[allow(dead_code, reason = "pending catalog pagination migration")]
+pub(super) fn apply_projected_sort_orders(
+    select: &mut SelectStatement,
+    sql_terms: &[SqlSortTerm],
+    table_alias: Option<Alias>,
+    stable_id_expr: SimpleExpr,
+    primary_dir: SortDirection,
+) {
+    for (index, term) in sql_terms.iter().enumerate() {
+        let column = Alias::new(SqlSortTerm::alias(index));
+        let expr = match &table_alias {
+            Some(table) => Expr::col((table.clone(), column)),
+            None => Expr::col(column),
+        };
+        term.apply_order_to_select(select, expr);
+    }
+    select.order_by_expr(stable_id_expr, primary_dir.sea_order());
 }
 
 pub(super) fn projected_sort_order_parts(
@@ -266,4 +299,69 @@ pub(super) fn projected_sort_order_parts(
     }
     parts.push(format!("{prefix}{stable_id_col} {primary_dir}"));
     parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SortSpec, apply_projected_sort_orders};
+    use sea_orm::{
+        DbBackend,
+        sea_query::{Alias, Expr, Query},
+    };
+
+    #[test]
+    fn apply_order_to_select_omits_nulls_last_for_not_null_columns() {
+        for (key, direction, expected) in [
+            ("DateCreated", "Descending", "media_items.date_created DESC"),
+            ("Name", "Ascending", "media_items.name ASC"),
+            ("IsFolder", "Descending", "media_items.is_folder DESC"),
+            (
+                "PremiereDate",
+                "Ascending",
+                "media_items.premiere_date ASC NULLS LAST",
+            ),
+            (
+                "CommunityRating",
+                "Descending",
+                "media_items.community_rating DESC NULLS LAST",
+            ),
+            ("Random", "Descending", "RANDOM() ASC"),
+        ] {
+            let terms = SortSpec::parse(Some(key), Some(direction)).sql_terms(true, false, false);
+            let mut select = Query::select();
+            select.column(Alias::new("id"));
+            terms[0].apply_order_to_select(&mut select, Expr::cust(terms[0].expr.clone()));
+            assert_eq!(
+                DbBackend::Postgres.build(&select).sql,
+                format!(r#"SELECT "id" ORDER BY {expected}"#)
+            );
+        }
+    }
+
+    #[test]
+    fn projected_sort_orders_preserve_directions_and_stable_tiebreaker() {
+        let spec = SortSpec::parse(
+            Some("DateCreated,PremiereDate"),
+            Some("Descending,Ascending"),
+        );
+        let terms = spec.sql_terms(true, false, false);
+        for table in [None, Some(Alias::new("page"))] {
+            let prefix = if table.is_some() { "page." } else { "" };
+            let mut select = Query::select();
+            select.column(Alias::new("id"));
+            apply_projected_sort_orders(
+                &mut select,
+                &terms,
+                table,
+                Expr::col(Alias::new("id")),
+                spec.primary_direction,
+            );
+            assert_eq!(
+                DbBackend::Postgres.build(&select).sql.replace('"', ""),
+                format!(
+                    "SELECT id ORDER BY {prefix}_sort_0 DESC, {prefix}_sort_1 ASC NULLS LAST, id DESC"
+                )
+            );
+        }
+    }
 }

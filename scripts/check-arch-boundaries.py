@@ -39,14 +39,17 @@ MIGRATED_SEAORM_REPOS = (
     "external_lists.rs",
     "images.rs",
     "import_jobs.rs",
+    "items/sort.rs",
     "libraries.rs",
     "notifications.rs",
     "playback_reporting",
     "playlists.rs",
     "playstate.rs",
     "posterizarr.rs",
+    "resource_ids.rs",
     "scrape_tracking.rs",
     "scrobble.rs",
+    "search_index.rs",
     "sessions.rs",
     "settings.rs",
     "smart_collections.rs",
@@ -727,18 +730,22 @@ def tests_source_violations(root: Path):
 def migrated_repo_violations(root: Path):
     """Protect migrated SeaORM repos from sqlx query regressions and enforce allow-raw-sql guards."""
     repo_dir = root / "crates" / "emby-db" / "src" / "repo"
-    if not repo_dir.is_dir():
-        return
-
     migrated_paths: list[Path] = []
     for entry in MIGRATED_SEAORM_REPOS:
         stem = entry.removesuffix(".rs")
         candidate = repo_dir / f"{stem}.rs"
+        matches = []
         if candidate.is_file():
-            migrated_paths.append(candidate)
+            matches.append(candidate)
         stem_dir = repo_dir / stem
         if stem_dir.is_dir():
-            migrated_paths.extend(sorted(stem_dir.rglob("*.rs")))
+            matches.extend(sorted(path for path in stem_dir.rglob("*.rs") if path.is_file()))
+        if not matches:
+            yield (
+                repo_dir, 1, "migrated-repo-missing",
+                f"MIGRATED_SEAORM_REPOS entry {entry!r} matched no .rs files",
+            )
+        migrated_paths.extend(matches)
 
     for path in dict.fromkeys(migrated_paths):
         filename = path.relative_to(repo_dir).as_posix()

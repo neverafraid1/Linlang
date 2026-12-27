@@ -3,9 +3,9 @@
 use chrono::Utc;
 use emby_core::error::AppResult;
 use sea_orm::{
-    ConnectionTrait, FromQueryResult,
+    ConnectionTrait, DbBackend, FromQueryResult, QueryResult, Statement,
     prelude::DateTimeWithTimeZone,
-    sea_query::{Alias, Expr, Func, SelectStatement, extension::postgres::PgExpr},
+    sea_query::{Alias, Expr, Func, Query, SelectStatement, extension::postgres::PgExpr},
 };
 use serde_json::Value as JsonValue;
 
@@ -265,34 +265,231 @@ pub(crate) fn apply_media_item_projection(
     }
 }
 
+/// Render only the columns for CTEs, leaving all binds to the enclosing statement.
+#[allow(dead_code, reason = "used by the upcoming catalog CTE migrations")]
+pub(crate) fn media_item_select_list_sql(
+    entity_alias: &str,
+    version_alias: &str,
+    lite: bool,
+) -> String {
+    let mut select = Query::select();
+    apply_media_item_projection(
+        &mut select,
+        Alias::new(entity_alias),
+        Alias::new(version_alias),
+        lite,
+    );
+    super::select_list_sql(&select)
+}
+
 /// Decode the same projection mode passed to [`apply_media_item_projection`].
+pub(crate) fn decode_media_item_row(row: &QueryResult, lite: bool) -> AppResult<MediaItemRow> {
+    if lite {
+        MediaItemLiteQueryRow::from_query_result(row, "").map(Into::into)
+    } else {
+        MediaItemFullQueryRow::from_query_result(row, "").map(Into::into)
+    }
+    .map_err(orm_err)
+}
+
+fn decode_media_items(rows: Vec<QueryResult>, lite: bool) -> AppResult<Vec<MediaItemRow>> {
+    rows.into_iter()
+        .map(|row| decode_media_item_row(&row, lite))
+        .collect()
+}
+
 pub(crate) async fn fetch_media_items_from_select<C: ConnectionTrait>(
     conn: &C,
     select: &SelectStatement,
     lite: bool,
 ) -> AppResult<Vec<MediaItemRow>> {
-    conn.query_all(select)
-        .await
-        .map_err(orm_err)?
-        .into_iter()
-        .map(|row| {
-            if lite {
-                MediaItemLiteQueryRow::from_query_result(&row, "").map(Into::into)
-            } else {
-                MediaItemFullQueryRow::from_query_result(&row, "").map(Into::into)
-            }
-            .map_err(orm_err)
-        })
-        .collect()
+    fetch_media_items_from_statement(conn, DbBackend::Postgres.build(select), lite).await
+}
+
+pub(crate) async fn fetch_media_items_from_statement<C: ConnectionTrait>(
+    conn: &C,
+    stmt: Statement,
+    lite: bool,
+) -> AppResult<Vec<MediaItemRow>> {
+    decode_media_items(conn.query_all_raw(stmt).await.map_err(orm_err)?, lite)
+}
+
+#[allow(dead_code, reason = "pending catalog pagination migration")]
+pub(crate) async fn fetch_counted_media_items_from_select<C: ConnectionTrait>(
+    conn: &C,
+    select: &SelectStatement,
+    count_col: &str,
+    lite: bool,
+) -> AppResult<(Vec<MediaItemRow>, Option<i64>)> {
+    fetch_counted_media_items_from_statement(
+        conn,
+        DbBackend::Postgres.build(select),
+        count_col,
+        lite,
+    )
+    .await
+}
+
+/// A window count is repeated on every row. An empty page leaves the total
+/// unknown, so the caller can distinguish a deep offset from an empty result.
+pub(crate) async fn fetch_counted_media_items_from_statement<C: ConnectionTrait>(
+    conn: &C,
+    stmt: Statement,
+    count_col: &str,
+    lite: bool,
+) -> AppResult<(Vec<MediaItemRow>, Option<i64>)> {
+    let rows = conn.query_all_raw(stmt).await.map_err(orm_err)?;
+    let count = rows
+        .first()
+        .map(|row| row.try_get("", count_col))
+        .transpose()
+        .map_err(orm_err)?;
+    Ok((decode_media_items(rows, lite)?, count))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::apply_media_item_projection;
+    use super::{apply_media_item_projection, media_item_select_list_sql};
     use sea_orm::{
         DbBackend,
         sea_query::{Alias, Query},
     };
+
+    const WIDE_COLUMNS: [&str; 10] = [
+        "media_sources",
+        "media_streams",
+        "people",
+        "genres",
+        "studios",
+        "tags",
+        "chapters",
+        "external_urls",
+        "remote_trailers",
+        "locked_fields",
+    ];
+
+    // Integration crates cannot call these private fetchers directly. Exercise
+    // both paths with a page smaller than its window count and an empty page.
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn counted_media_projections_on_postgres() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entities::{media_entities, media_versions};
+        use sea_orm::{ColumnTrait, ConnectionTrait, ExprTrait, Statement, sea_query::Expr};
+        use serde_json::json;
+
+        let url = std::env::var("TEST_DATABASE_URL")?;
+        let options: sqlx::postgres::PgConnectOptions = url.parse()?;
+        assert!(
+            options
+                .get_database()
+                .is_some_and(|name| name.ends_with("_test"))
+        );
+        let pool = crate::pool::create_pool(&url, 2).await?;
+        crate::pool::run_migrations(&pool).await?;
+        let tx = crate::begin_tx(&pool).await?;
+        // arch-guard: allow-raw-sql(PG18 test fixture inserts two versions in one data-modifying CTE)
+        let seed = Statement::from_string(
+            DbBackend::Postgres,
+            r#"
+            WITH library AS (
+                INSERT INTO libraries (name, type) VALUES ('projection', 'movies') RETURNING id
+            ), entity AS (
+                INSERT INTO media_entities (library_id, type, name, tags)
+                SELECT id, 'Movie', 'Example', '["Drama"]' FROM library RETURNING id, library_id
+            ), presentation AS (
+                INSERT INTO media_presentations (entity_id, library_id)
+                SELECT id, library_id FROM entity CROSS JOIN generate_series(1, 2) RETURNING id, entity_id, library_id
+            )
+            INSERT INTO media_versions (presentation_id, entity_id, library_id, path)
+            SELECT id, entity_id, library_id, '/movie-' || id || '.mkv' FROM presentation
+            RETURNING entity_id"#,
+        );
+        let entity_id: i64 = tx
+            .conn()
+            .query_one_raw(seed)
+            .await?
+            .unwrap()
+            .try_get("", "entity_id")?;
+        for lite in [true, false] {
+            let mut select = Query::select();
+            apply_media_item_projection(
+                &mut select,
+                Alias::new("media_entities"),
+                Alias::new("media_versions"),
+                lite,
+            );
+            select
+                .expr_as(Expr::cust("COUNT(*) OVER ()"), Alias::new("matches"))
+                .from(media_entities::Entity)
+                .inner_join(
+                    media_versions::Entity,
+                    Expr::col((media_entities::Entity, super::EntityCol::Id))
+                        .equals((media_versions::Entity, super::VersionCol::EntityId)),
+                )
+                .and_where(super::EntityCol::Id.eq(entity_id))
+                .limit(1);
+            let (rows, count) =
+                super::fetch_counted_media_items_from_select(tx.conn(), &select, "matches", lite)
+                    .await?;
+            assert_eq!(count, Some(2));
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].tags,
+                if lite { json!([]) } else { json!(["Drama"]) }
+            );
+
+            let cols = media_item_select_list_sql("e", "v", lite);
+            // arch-guard: allow-raw-sql(PG18 test embeds a projection in a parameterized CTE with a window count)
+            let stmt = Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!(
+                    "WITH page AS (SELECT {cols}, COUNT(*) OVER () AS total
+                    FROM media_entities e JOIN media_versions v ON v.entity_id = e.id
+                    WHERE e.id = $1 LIMIT 1) SELECT * FROM page"
+                ),
+                [entity_id.into()],
+            );
+            let (items, total) = super::fetch_counted_media_items_from_statement(
+                tx.conn(),
+                stmt.clone(),
+                "total",
+                lite,
+            )
+            .await?;
+            assert_eq!(total, count);
+            assert_eq!(items[0].tags, rows[0].tags);
+            let plain = super::fetch_media_items_from_statement(tx.conn(), stmt, lite).await?;
+            assert_eq!(plain[0].entity_id, entity_id);
+            select.offset(2);
+            let (empty, total) =
+                super::fetch_counted_media_items_from_select(tx.conn(), &select, "matches", lite)
+                    .await?;
+            assert!(empty.is_empty());
+            assert_eq!(total, None);
+        }
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn media_item_select_list_sql_matches_lite_toast_omission() {
+        for lite in [true, false] {
+            let sql = media_item_select_list_sql("media_items", "version", lite);
+            assert!(!sql.contains('$'), "unexpected bind in projection: {sql}");
+            assert!(
+                !sql.contains("SELECT "),
+                "expected just the column list: {sql}"
+            );
+            assert!(sql.contains("'{}'::jsonb"));
+            for column in WIDE_COLUMNS {
+                assert_eq!(
+                    sql.contains(&format!(r#"."{column}""#)),
+                    !lite,
+                    "{column}: {sql}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn lite_projection_sql_omits_all_ten_wide_toast_jsonb_columns() {
@@ -309,20 +506,10 @@ mod tests {
         let lite = projection_sql(true);
         let full = projection_sql(false);
         assert!(!lite.contains('*'), "lite used a wildcard: {lite}");
-        for column in [
-            "media_sources",
-            "media_streams",
-            ".people",
-            ".genres",
-            ".studios",
-            ".tags",
-            "chapters",
-            "external_urls",
-            "remote_trailers",
-            "locked_fields",
-        ] {
-            assert!(!lite.contains(column), "lite selected {column}: {lite}");
-            assert!(full.contains(column), "full omitted {column}: {full}");
+        for column in WIDE_COLUMNS {
+            let column = format!(".{column}");
+            assert!(!lite.contains(&column), "lite selected {column}: {lite}");
+            assert!(full.contains(&column), "full omitted {column}: {full}");
         }
         for column in [
             "media_items.provider_ids",

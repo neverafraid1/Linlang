@@ -4,8 +4,18 @@ use emby_core::{
     chinese::{build_search_tokens, pinyin_sort_key},
     error::AppResult,
 };
-use serde_json::Value;
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DbBackend, DerivePartialModel, EntityTrait, ExprTrait,
+    FromQueryResult, QueryFilter, QueryOrder, QuerySelect, QueryTrait, Statement,
+    sea_query::{Alias, Expr, Func},
+};
+use serde_json::{Value, json};
 use sqlx::PgPool;
+
+use crate::{
+    entities::{collections, media_entities, people},
+    orm::{orm_db, orm_err},
+};
 
 const BACKFILL_BATCH_SIZE: i64 = 500;
 const SEARCH_INDEX_BACKFILL_MARKER_KEY: &str = "search_index_backfill_v1";
@@ -53,6 +63,38 @@ pub struct SearchIndexBackfillStats {
     pub collections_updated: u64,
 }
 
+// SeaORM 2 derives FromQueryResult implicitly. Disable that copy since
+// each seed derives the decoder explicitly alongside DerivePartialModel.
+#[derive(DerivePartialModel, FromQueryResult)]
+#[sea_orm(entity = "media_entities::Entity", from_query_result = "false")]
+struct EntityBackfillSeed {
+    id: i64,
+    name: String,
+    original_title: Option<String>,
+    sort_name: Option<String>,
+    extra_data: Value,
+}
+
+#[derive(DerivePartialModel, FromQueryResult)]
+#[sea_orm(entity = "people::Entity", from_query_result = "false")]
+struct PersonBackfillSeed {
+    id: i64,
+    name: String,
+}
+
+#[derive(DerivePartialModel, FromQueryResult)]
+#[sea_orm(entity = "collections::Entity", from_query_result = "false")]
+struct CollectionBackfillSeed {
+    id: i64,
+    name: String,
+}
+
+fn non_blank_name(column: impl ColumnTrait) -> Expr {
+    Func::cust(Alias::new("btrim"))
+        .arg(Expr::col(column.as_column_ref()))
+        .ne("")
+}
+
 /// Populate `search_text` and `pinyin_sort_name` across `media_entities`,
 /// `people`, and `collections` in bounded batches.
 ///
@@ -72,41 +114,26 @@ pub async fn backfill_search_indexes(
         return Ok(stats);
     }
 
-    let missing_search_or_sort = if force_all {
-        ""
-    } else {
-        "AND BTRIM(name) <> '' AND (pinyin_sort_name = '' OR search_text = '')"
-    };
-    let missing_search = if force_all {
-        ""
-    } else {
-        "AND BTRIM(name) <> '' AND search_text = ''"
-    };
+    let db = orm_db(pool);
 
     // 1. media_entities
     let mut last_entity_id: Option<i64> = None;
     loop {
-        #[derive(sqlx::FromRow)]
-        struct EntityRow {
-            id: i64,
-            name: String,
-            original_title: Option<String>,
-            sort_name: Option<String>,
-            extra_data: Value,
+        use media_entities::Column;
+        let mut query = media_entities::Entity::find()
+            .apply_if(last_entity_id, |q, id| q.filter(Column::Id.gt(id)));
+        if !force_all {
+            query = query
+                .filter(non_blank_name(Column::Name))
+                .filter(Column::PinyinSortName.eq("").or(Column::SearchText.eq("")));
         }
-
-        let rows: Vec<EntityRow> = sqlx::query_as(trusted_sql!(
-            r#"SELECT id, name, original_title, sort_name, extra_data
-               FROM media_entities
-               WHERE ($1::bigint IS NULL OR id > $1)
-                 {missing_search_or_sort}
-               ORDER BY id
-               LIMIT $2"#
-        ))
-        .bind(last_entity_id)
-        .bind(BACKFILL_BATCH_SIZE)
-        .fetch_all(pool)
-        .await?;
+        let rows = query
+            .order_by_asc(Column::Id)
+            .limit(BACKFILL_BATCH_SIZE as u64)
+            .into_partial_model::<EntityBackfillSeed>()
+            .all(&db)
+            .await
+            .map_err(orm_err)?;
         if rows.is_empty() {
             break;
         }
@@ -116,10 +143,7 @@ pub async fn backfill_search_indexes(
         let mut search_texts = Vec::with_capacity(rows.len());
         let mut sort_names = Vec::with_capacity(rows.len());
         let mut src_names = Vec::with_capacity(rows.len());
-        let mut src_original_titles = Vec::with_capacity(rows.len());
-        let mut src_sort_names = Vec::with_capacity(rows.len());
-        let mut src_series_names = Vec::with_capacity(rows.len());
-        let mut src_season_names = Vec::with_capacity(rows.len());
+        let mut sources = Vec::with_capacity(rows.len());
         for row in rows {
             let (search_text, sort_key) = entity_search_and_sort_keys(
                 &row.name,
@@ -127,100 +151,75 @@ pub async fn backfill_search_indexes(
                 row.sort_name.as_deref(),
                 &row.extra_data,
             );
-            let series_name = row
-                .extra_data
-                .get("SeriesName")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let season_name = row
-                .extra_data
-                .get("SeasonName")
-                .and_then(Value::as_str)
-                .map(str::to_string);
             ids.push(row.id);
             search_texts.push(search_text);
             sort_names.push(sort_key);
             src_names.push(row.name);
-            src_original_titles.push(row.original_title);
-            src_sort_names.push(row.sort_name);
-            src_series_names.push(series_name);
-            src_season_names.push(season_name);
+            // The text[] binder requires Vec<String>. A JSONB source snapshot
+            // preserves nullable titles and the JSON types of the search inputs.
+            sources.push(json!({
+                "original_title": row.original_title,
+                "sort_name": row.sort_name,
+                "SeriesName": row.extra_data.get("SeriesName"),
+                "SeasonName": row.extra_data.get("SeasonName"),
+                "ParsedName": row.extra_data.get("ParsedName"),
+            }));
         }
 
         // Optimistic concurrency guard: only commit derived keys if the source
         // title columns have not changed since this batch was read (so a
         // concurrent scrape or rename can never be overwritten by stale keys).
-        let affected = sqlx::query(
+        // arch-guard: allow-raw-sql(PG18 UPDATE FROM UNNEST batch backfill with optimistic source guards)
+        let stmt = Statement::from_sql_and_values(
+            DbBackend::Postgres,
             r#"UPDATE media_entities AS target
                SET search_text = updates.search_text,
                    pinyin_sort_name = updates.pinyin_sort_name
-               FROM UNNEST(
-                   $1::bigint[],
-                   $2::text[],
-                   $3::text[],
-                   $4::text[],
-                   $5::text[],
-                   $6::text[],
-                   $7::text[],
-                   $8::text[]
-               ) AS updates(
-                   id,
-                   search_text,
-                   pinyin_sort_name,
-                   src_name,
-                   src_original_title,
-                   src_sort_name,
-                   src_series_name,
-                   src_season_name
-               )
+               FROM UNNEST($1::bigint[], $2::text[], $3::text[], $4::text[], $5::jsonb[])
+                    AS updates(id, search_text, pinyin_sort_name, src_name, src)
                WHERE target.id = updates.id
                  AND target.name = updates.src_name
-                 AND target.original_title IS NOT DISTINCT FROM updates.src_original_title
-                 AND target.sort_name IS NOT DISTINCT FROM updates.src_sort_name
-                 AND (target.extra_data ->> 'SeriesName') IS NOT DISTINCT FROM updates.src_series_name
-                 AND (target.extra_data ->> 'SeasonName') IS NOT DISTINCT FROM updates.src_season_name
-                 AND ($9::boolean OR target.pinyin_sort_name = '' OR target.search_text = '')
+                 AND target.original_title IS NOT DISTINCT FROM (updates.src ->> 'original_title')
+                 AND target.sort_name IS NOT DISTINCT FROM (updates.src ->> 'sort_name')
+                 AND COALESCE(target.extra_data -> 'SeriesName', 'null'::jsonb) = (updates.src -> 'SeriesName')
+                 AND COALESCE(target.extra_data -> 'SeasonName', 'null'::jsonb) = (updates.src -> 'SeasonName')
+                 AND COALESCE(target.extra_data -> 'ParsedName', 'null'::jsonb) = (updates.src -> 'ParsedName')
+                 AND ($6::boolean OR target.pinyin_sort_name = '' OR target.search_text = '')
                  AND (
                      target.search_text IS DISTINCT FROM updates.search_text
                      OR target.pinyin_sort_name IS DISTINCT FROM updates.pinyin_sort_name
                  )"#,
-        )
-        .bind(&ids)
-        .bind(&search_texts)
-        .bind(&sort_names)
-        .bind(&src_names)
-        .bind(&src_original_titles)
-        .bind(&src_sort_names)
-        .bind(&src_series_names)
-        .bind(&src_season_names)
-        .bind(force_all)
-        .execute(pool)
-        .await?
-        .rows_affected();
+            [
+                ids.into(),
+                search_texts.into(),
+                sort_names.into(),
+                src_names.into(),
+                sources.into(),
+                force_all.into(),
+            ],
+        );
+        let affected = db.execute_raw(stmt).await.map_err(orm_err)?.rows_affected();
         stats.entities_updated += affected;
     }
 
     // 2. people
     let mut last_person_id: Option<i64> = None;
     loop {
-        #[derive(sqlx::FromRow)]
-        struct PersonLite {
-            id: i64,
-            name: String,
+        use people::Column;
+        let mut query =
+            people::Entity::find().apply_if(last_person_id, |q, id| q.filter(Column::Id.gt(id)));
+        if !force_all {
+            query = query
+                .filter(non_blank_name(Column::Name))
+                .filter(Column::SearchText.eq(""));
         }
-
-        let rows: Vec<PersonLite> = sqlx::query_as(trusted_sql!(
-            r#"SELECT id, name
-               FROM people
-               WHERE ($1::bigint IS NULL OR id > $1)
-                 {missing_search}
-               ORDER BY id
-               LIMIT $2"#
-        ))
-        .bind(last_person_id)
-        .bind(BACKFILL_BATCH_SIZE)
-        .fetch_all(pool)
-        .await?;
+        let rows = query
+            .order_by_asc(Column::Id)
+            .limit(BACKFILL_BATCH_SIZE as u64)
+            .into_partial_model::<PersonBackfillSeed>()
+            .all(&db)
+            .await
+            .map_err(orm_err)?;
         if rows.is_empty() {
             break;
         }
@@ -236,7 +235,9 @@ pub async fn backfill_search_indexes(
             src_names.push(row.name);
         }
 
-        let affected = sqlx::query(
+        // arch-guard: allow-raw-sql(PG18 UPDATE FROM UNNEST batch backfill with optimistic source guards)
+        let stmt = Statement::from_sql_and_values(
+            DbBackend::Postgres,
             r#"UPDATE people AS target
                SET search_text = updates.search_text
                FROM UNNEST($1::bigint[], $2::text[], $3::text[])
@@ -245,38 +246,35 @@ pub async fn backfill_search_indexes(
                  AND target.name = updates.src_name
                  AND ($4::boolean OR target.search_text = '')
                  AND target.search_text IS DISTINCT FROM updates.search_text"#,
-        )
-        .bind(&ids)
-        .bind(&search_texts)
-        .bind(&src_names)
-        .bind(force_all)
-        .execute(pool)
-        .await?
-        .rows_affected();
+            [
+                ids.into(),
+                search_texts.into(),
+                src_names.into(),
+                force_all.into(),
+            ],
+        );
+        let affected = db.execute_raw(stmt).await.map_err(orm_err)?.rows_affected();
         stats.people_updated += affected;
     }
 
     // 3. collections
     let mut last_collection_id: Option<i64> = None;
     loop {
-        #[derive(sqlx::FromRow)]
-        struct CollectionLite {
-            id: i64,
-            name: String,
+        use collections::Column;
+        let mut query = collections::Entity::find()
+            .apply_if(last_collection_id, |q, id| q.filter(Column::Id.gt(id)));
+        if !force_all {
+            query = query
+                .filter(non_blank_name(Column::Name))
+                .filter(Column::PinyinSortName.eq("").or(Column::SearchText.eq("")));
         }
-
-        let rows: Vec<CollectionLite> = sqlx::query_as(trusted_sql!(
-            r#"SELECT id, name
-               FROM collections
-               WHERE ($1::bigint IS NULL OR id > $1)
-                 {missing_search_or_sort}
-               ORDER BY id
-               LIMIT $2"#
-        ))
-        .bind(last_collection_id)
-        .bind(BACKFILL_BATCH_SIZE)
-        .fetch_all(pool)
-        .await?;
+        let rows = query
+            .order_by_asc(Column::Id)
+            .limit(BACKFILL_BATCH_SIZE as u64)
+            .into_partial_model::<CollectionBackfillSeed>()
+            .all(&db)
+            .await
+            .map_err(orm_err)?;
         if rows.is_empty() {
             break;
         }
@@ -294,7 +292,9 @@ pub async fn backfill_search_indexes(
             src_names.push(row.name);
         }
 
-        let affected = sqlx::query(
+        // arch-guard: allow-raw-sql(PG18 UPDATE FROM UNNEST batch backfill with optimistic source guards)
+        let stmt = Statement::from_sql_and_values(
+            DbBackend::Postgres,
             r#"UPDATE collections AS target
                SET search_text = updates.search_text,
                    pinyin_sort_name = updates.pinyin_sort_name
@@ -307,15 +307,15 @@ pub async fn backfill_search_indexes(
                      target.search_text IS DISTINCT FROM updates.search_text
                      OR target.pinyin_sort_name IS DISTINCT FROM updates.pinyin_sort_name
                  )"#,
-        )
-        .bind(&ids)
-        .bind(&search_texts)
-        .bind(&sort_names)
-        .bind(&src_names)
-        .bind(force_all)
-        .execute(pool)
-        .await?
-        .rows_affected();
+            [
+                ids.into(),
+                search_texts.into(),
+                sort_names.into(),
+                src_names.into(),
+                force_all.into(),
+            ],
+        );
+        let affected = db.execute_raw(stmt).await.map_err(orm_err)?.rows_affected();
         stats.collections_updated += affected;
     }
 

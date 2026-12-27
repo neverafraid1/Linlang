@@ -44,6 +44,8 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         self.write(f"{APP}/Cargo.toml", '[dependencies]\nemby-db = { path = "../emby-db" }')
         self.write(f"{API}/Cargo.toml", '[dependencies]\nemby-app = { path = "../emby-app" }')
         self.write("crates/emby-db/Cargo.toml", "[dependencies]\nsqlx.workspace = true")
+        for entry in self.guard.MIGRATED_SEAORM_REPOS:
+            self.write(f"crates/emby-db/src/repo/{entry.removesuffix('.rs')}.rs", "")
         self.write(f"{APP}/src/lib.rs", "pub use emby_db::models;")
         self.write(f"{API}/src/lib.rs", "use axum::Json;")
 
@@ -527,6 +529,30 @@ const EXAMPLE: &str = r#"#[allow(clippy::cognitive_complexity)]"#;
         with patch.object(self.guard, "MIGRATED_SEAORM_REPOS", entries):
             self.assertEqual(list(self.guard.migrated_repo_violations(self.root)), violations)
 
+    def test_nested_migrated_repo_checks_files_and_directories(self) -> None:
+        repo = "crates/emby-db/src/repo"
+        paths = ["items/counts.rs", "items/query/mod.rs", "items/query/filters/search.rs"]
+        for path in paths:
+            self.write(f"{repo}/{path}", 'fn f() { let _ = sqlx::query("SELECT 1"); }')
+        with patch.object(self.guard, "MIGRATED_SEAORM_REPOS", ("items/counts.rs", "items/query")):
+            violations = list(self.guard.migrated_repo_violations(self.root))
+        self.assertCountEqual(
+            [(path, line, rule) for path, line, rule, _ in violations],
+            [(self.root / repo / path, 1, "migrated-repo-no-sqlx") for path in paths],
+        )
+
+    def test_missing_migrated_repo_reports_each_unmatched_entry(self) -> None:
+        repo = "crates/emby-db/src/repo"
+        self.write(f"{repo}/items/empty/README.md", "No Rust modules")
+        entries = ("settings.rs", "items/missing.rs", "items/empty")
+        with patch.object(self.guard, "MIGRATED_SEAORM_REPOS", entries):
+            violations = list(self.guard.migrated_repo_violations(self.root))
+        self.assertEqual(violations, [
+            (self.root / repo, 1, "migrated-repo-missing",
+             f"MIGRATED_SEAORM_REPOS entry {entry!r} matched no .rs files")
+            for entry in entries[1:]
+        ])
+
     def test_emby_db_projections_must_stay_internal(self) -> None:
         db_lib = "crates/emby-db/src/lib.rs"
         self.write(db_lib, "pub mod projections;")
@@ -569,7 +595,7 @@ const EXAMPLE: &str = r#"#[allow(clippy::cognitive_complexity)]"#;
 
         self.write(repo_file, 'fn f() { let _ = sqlx::raw_sql("SELECT 1"); }')
         self.assert_violation(repo_file, 1, "migrated-repo-no-sqlx")
-        (self.root / repo_file).unlink()
+        self.write(repo_file, "")
 
         # 4. `emby-db` must not publicly re-export `sea_orm` or internal `entities`/`orm`
         db_lib = "crates/emby-db/src/lib.rs"

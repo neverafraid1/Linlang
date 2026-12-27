@@ -1392,6 +1392,12 @@ async fn canonical_redirect_locks_destination_versions_before_primary_edit() -> 
     let (redirect, edit) = tokio::join!(items::update_metadata(&pool, source, &identity), async {
         let (writer, query) = wait_for_blocked_query(&mut barrier, pid).await?;
         assert!(query.contains("media_entities"), "{query}");
+        let unpinned: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM libraries WHERE id=$1 FOR UPDATE SKIP LOCKED")
+                .bind(library)
+                .fetch_optional(&mut *barrier)
+                .await?;
+        assert_eq!(unpinned, None);
         let unlocked: Vec<i64> = sqlx::query_scalar(
             "SELECT id FROM media_versions WHERE id = ANY($1) FOR NO KEY UPDATE SKIP LOCKED",
         )
@@ -1615,5 +1621,223 @@ async fn stale_enqueue_retains_renamed_companions_and_discards_unmatched_paths()
         ]
     );
     libraries::delete(&pool, library).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn independent_scan_matches_transactional_insert_and_rolls_back_as_one() -> anyhow::Result<()>
+{
+    use crate::common::insert_test_library;
+    use emby_core::error::AppError;
+    use emby_db::repo::{items, libraries};
+
+    let pool = test_pool().await;
+    let suffix = Uuid::new_v4();
+    let library = insert_test_library(&pool, &format!("scan-{suffix}"), "movies").await;
+    let mut row = empty_media_insert("Scanner".into(), "Movie", library);
+    row.path = Some(format!("/{suffix}/independent.mkv"));
+    row.source_group = Some("  ".into());
+    let (first, entity, created) = items::insert_with_status(&pool, &row).await?;
+    assert!(created);
+    let state: (String, i64, String) = sqlx::query_as(
+        "SELECT e.user_data_key, e.primary_version_id, v.entity_type
+           FROM media_entities e JOIN media_versions v ON v.entity_id=e.id WHERE e.id=$1",
+    )
+    .bind(entity)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(state, (format!("entity:{entity}"), first, "Movie".into()));
+    let duplicate = items::insert(&pool, &row).await.unwrap_err();
+    assert_eq!(duplicate.sqlstate_code().as_deref(), Some("23505"));
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM media_entities WHERE library_id=$1),
+                (SELECT count(*) FROM media_presentations WHERE library_id=$1)",
+    )
+    .bind(library)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(counts, (1, 1));
+
+    // Compare every persisted field except the generated IDs and the two
+    // deliberate differences needed to force the grouped write path.
+    row.path = Some(format!("/{suffix}/single.strm"));
+    row.provider_ids = json!({"Tmdb": suffix.to_string()});
+    row.original_title = Some("Original".into());
+    row.production_year = Some(2025);
+    row.community_rating = Some(8.25);
+    row.date_modified = Some(Utc::now());
+    row.overview = Some("Overview".into());
+    row.tagline = Some("Tagline".into());
+    row.extra_data = json!({"LockData": true, "TmdbCollectionId": "17",
+                            "StrmTarget": "https://example.org/video", "ParsedName": "Local"});
+    row.media_streams = json!([{"Type": "Subtitle", "Index": 4}]);
+    row.media_sources = json!([{"Id": "source", "RunTimeTicks": 123}]);
+    row.video_codec = Some("h264".into());
+    row.audio_codec = Some("aac".into());
+    row.width = Some(1920);
+    row.height = Some(1080);
+    row.average_frame_rate = Some(24.0);
+    row.size = Some(456);
+    let independent = items::insert(&pool, &row).await?;
+    row.source_group = Some("package".into());
+    row.path = Some(format!("/{suffix}/grouped.strm"));
+    let grouped = items::insert(&pool, &row).await?;
+    let snapshot = async |id: i64| {
+        sqlx::query_scalar::<_, Value>(
+            "SELECT jsonb_build_array(
+                 to_jsonb(e) - 'id' - 'primary_version_id',
+                 to_jsonb(p) - 'id' - 'entity_id' - 'source_group',
+                 to_jsonb(v) - 'id' - 'entity_id' - 'presentation_id' - 'path' - 'source_group')
+             FROM media_versions v JOIN media_entities e ON e.id=v.entity_id
+             JOIN media_presentations p ON p.id=v.presentation_id WHERE v.id=$1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+    };
+    assert_eq!(snapshot(independent).await?, snapshot(grouped).await?);
+    libraries::delete(&pool, library).await?;
+    row.source_group = None;
+    assert!(matches!(
+        items::insert(&pool, &row).await,
+        Err(AppError::NotFound(message)) if message == format!("Library {library} not found")
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn overlapping_rename_updates_versions_presentations_and_queue_across_batches()
+-> anyhow::Result<()> {
+    use crate::common::insert_test_library;
+    use emby_db::repo::{items, libraries};
+
+    let pool = test_pool().await;
+    let library = insert_test_library(&pool, &format!("rename-{}", Uuid::new_v4()), "movies").await;
+    // Put the first row's destination in the last batch. All old paths must
+    // be staged before any batch can claim a destination.
+    sqlx::query(
+        "WITH entities AS (
+             INSERT INTO media_entities (library_id, type, name)
+             SELECT $1, 'Movie', CASE WHEN n=257 THEN 'child/1' ELSE n::text END
+               FROM generate_series(1,257) AS n RETURNING id, name
+         ), presentations AS (
+             INSERT INTO media_presentations (library_id, entity_id, source_group)
+             SELECT $1, id, '/root/' || name FROM entities RETURNING id, entity_id, source_group
+         ), versions AS (
+             INSERT INTO media_versions (library_id, entity_id, presentation_id, path, source_group,
+                                         media_sources, media_streams)
+             SELECT $1, entity_id, id, source_group || '/a.mkv', source_group,
+                    jsonb_build_array(jsonb_build_object('Path', source_group || '/a.mkv')),
+                    jsonb_build_array(jsonb_build_object('Type','Subtitle','Path',source_group || '/a.srt'))
+               FROM presentations ORDER BY entity_id RETURNING id, path, source_group
+         )
+         INSERT INTO metadata_scrape_queue (item_id, library_id, name, item_type, media_path, nfo_path, image_paths)
+         SELECT id, $1, 'Movie', 'Movie', path, source_group || '/a.nfo',
+                jsonb_build_array(source_group || '/a.jpg') FROM versions",
+    )
+    .bind(library)
+    .execute(&pool)
+    .await?;
+    let outcome =
+        items::migrate_renamed_directory_paths(&pool, library, "/root", "/root/child").await?;
+    assert!(!outcome.conflicted);
+    assert_eq!(outcome.migrated_count, 257);
+    let correct: Vec<i64> = sqlx::query_scalar(
+        "SELECT v.id FROM media_versions v
+          JOIN media_entities e ON e.id=v.entity_id
+          JOIN media_presentations p ON p.id=v.presentation_id
+          JOIN metadata_scrape_queue q ON q.item_id=v.id
+         WHERE v.library_id=$1 AND v.source_group='/root/child/' || e.name
+           AND p.source_group=v.source_group AND v.path=v.source_group || '/a.mkv'
+           AND v.media_sources->0->>'Path'=v.path
+           AND v.media_streams->0->>'Path'=v.source_group || '/a.srt'
+           AND q.media_path=v.path AND q.nfo_path=v.source_group || '/a.nfo'
+           AND q.image_paths->>0=v.source_group || '/a.jpg' ORDER BY v.id",
+    )
+    .bind(library)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(correct, outcome.affected_ids);
+    libraries::delete(&pool, library).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn probes_and_batch_deletion_pin_libraries_before_versions() -> anyhow::Result<()> {
+    use crate::common::{insert_test_library, test_pool_with_size, wait_for_blocked_query};
+    use emby_db::repo::{items, libraries};
+
+    let pool = test_pool_with_size(2).await;
+    let suffix = Uuid::new_v4();
+    let first = insert_test_library(&pool, &format!("pin-a-{suffix}"), "movies").await;
+    let second = insert_test_library(&pool, &format!("pin-b-{suffix}"), "movies").await;
+    let mut row = empty_media_insert("Movie".into(), "Movie", first);
+    row.path = Some(format!("/{suffix}/a.mkv"));
+    let a = items::insert(&pool, &row).await?;
+    row.library_id = second;
+    row.path = Some(format!("/{suffix}/b.mkv"));
+    let b = items::insert(&pool, &row).await?;
+
+    // Check both the single-version probe and the full family lock pass,
+    // then delete in reverse library order with a repeated ID.
+    for (delete, runtime) in [(false, Some(123)), (false, None), (true, None)] {
+        let mut barrier = pool.begin().await?;
+        let pid = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM media_versions WHERE id=$1 FOR UPDATE",
+        )
+        .bind(a)
+        .fetch_one(&mut *barrier)
+        .await?;
+        let (write, release) = tokio::join!(
+            async {
+                if delete {
+                    let removed = items::delete_many(&pool, &[b, a, b]).await?;
+                    assert_eq!(removed.version_ids.len(), 2);
+                } else {
+                    items::update_media_info(
+                        &pool,
+                        a,
+                        &json!([]),
+                        &json!([]),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        runtime,
+                    )
+                    .await?;
+                }
+                anyhow::Ok(())
+            },
+            async {
+                let (_, query) = wait_for_blocked_query(&mut barrier, pid).await?;
+                assert!(query.contains("media_versions"), "{query}");
+                let expected = if delete {
+                    vec![first, second]
+                } else {
+                    vec![first]
+                };
+                let unlocked: Vec<i64> = sqlx::query_scalar(
+                    "SELECT id FROM libraries WHERE id=ANY($1) FOR UPDATE SKIP LOCKED",
+                )
+                .bind(expected)
+                .fetch_all(&mut *barrier)
+                .await?;
+                assert!(unlocked.is_empty(), "unpinned libraries {unlocked:?}");
+                barrier.commit().await?;
+                anyhow::Ok(())
+            }
+        );
+        release?;
+        write?;
+    }
+    libraries::delete(&pool, first).await?;
+    libraries::delete(&pool, second).await?;
     Ok(())
 }

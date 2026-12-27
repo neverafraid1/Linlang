@@ -1,11 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
-    DerivePartialModel, EntityTrait, ExprTrait, QueryFilter, QueryOrder, QuerySelect,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend,
+    DerivePartialModel, EntityTrait, ExprTrait, QueryFilter, QueryOrder, QuerySelect, Statement,
     TransactionTrait,
-    sea_query::{Expr, LikeExpr, LockType, Query},
+    sea_query::{Expr, LikeExpr, LockType},
 };
 
 use super::{AppError, AppResult, JsonValue, PgPool, Uuid};
@@ -16,9 +16,11 @@ use crate::{
         media_versions::{Column as VerCol, Entity as MediaVersions},
         metadata_scrape_queue::{Column as QueueCol, Entity as MetadataScrapeQueue},
     },
-    orm::{col_eq_any, col_ne_all, orm_db, orm_err},
-    repo::directory_like_pattern,
+    orm::{col_eq_any, col_in_scope, col_ne_all, orm_db, orm_err},
+    repo::{directory_like_pattern, locks},
 };
+
+const RENAME_BATCH_SIZE: usize = 256;
 
 /// Result of an in-place same-library path migration for a renamed file or directory.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -175,10 +177,6 @@ struct VersionPathQueryRow {
     id: i64,
     path: Option<String>,
     source_group: Option<String>,
-    media_sources: JsonValue,
-    media_streams: JsonValue,
-    container: Option<String>,
-    strm_target: Option<String>,
 }
 
 async fn apply_rename(
@@ -188,14 +186,9 @@ async fn apply_rename(
 ) -> AppResult<RenamedPathOutcome> {
     // Pin the library before taking version and presentation locks so a
     // cascading library deletion cannot pass us in the opposite order.
-    Libraries::find_by_id(library_id)
-        .select_only()
-        .column(LibCol::Id)
-        .lock(LockType::KeyShare)
-        .into_tuple::<i64>()
-        .one(tx)
-        .await
-        .map_err(orm_err)?;
+    if !locks::lock_id_exists(tx, Libraries, LibCol::Id, library_id, LockType::KeyShare).await? {
+        return Ok(RenamedPathOutcome::default());
+    }
 
     let candidates = match rename {
         Rename::File { old, .. } => Condition::all().add(VerCol::Path.eq(old)),
@@ -253,21 +246,23 @@ async fn apply_rename(
             return Ok(RenamedPathOutcome::conflict());
         }
         if overlap {
-            // Free overlapping paths first. PostgreSQL text cannot contain NUL.
-            let prefix = Uuid::new_v4();
-            for &id in &affected_ids {
-                MediaVersions::update_many()
-                    .col_expr(VerCol::Path, Expr::val(format!("rename:{prefix}:{id}")))
-                    .filter(VerCol::Id.eq(id))
-                    .exec(tx)
-                    .await
-                    .map_err(orm_err)?;
-            }
+            // Release every overlapping path before writing the first chunk.
+            // arch-guard: allow-raw-sql(Stage all overlapping unique paths with one PostgreSQL array update)
+            let stage = Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE media_versions SET path = 'rename:' || $1::text || ':' || id::text
+                  WHERE id = ANY($2::bigint[])",
+                [
+                    Uuid::new_v4().to_string().into(),
+                    affected_ids.clone().into(),
+                ],
+            );
+            tx.execute_raw(stage).await.map_err(orm_err)?;
         }
     }
 
-    for version in versions {
-        if let Err(err) = update_renamed_version(tx, version, rename).await {
+    for batch in versions.chunks(RENAME_BATCH_SIZE) {
+        if let Err(err) = update_renamed_versions(tx, batch, rename).await {
             // A concurrent insert can claim a target after the preflight check.
             if err.sqlstate_code().as_deref() == Some("23505") {
                 return Ok(RenamedPathOutcome::conflict());
@@ -288,42 +283,71 @@ async fn apply_rename(
     })
 }
 
-async fn update_renamed_version(
+async fn update_renamed_versions(
     tx: &DatabaseTransaction,
-    mut version: VersionPathQueryRow,
+    versions: &[VersionPathQueryRow],
     rename: Rename<'_>,
 ) -> AppResult<()> {
-    let mut update = Query::update();
-    update
-        .table(MediaVersions)
-        .value(VerCol::DateModified, Expr::current_timestamp())
-        .and_where(VerCol::Id.eq(version.id));
-
-    if let Some(path) = version.path.as_deref().and_then(|p| rename.rewrite(p)) {
-        rename.rewrite_sources(&mut version.media_sources);
-        rename.rewrite_subtitles(&mut version.media_streams);
-        if matches!(rename, Rename::File { .. }) && version.strm_target.is_none() {
-            let container = Path::new(&path)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(str::to_ascii_lowercase)
-                .or(version.container);
-            update.value(VerCol::Container, container);
+    // Keep the original paths from the lock pass even if staged. Read wide
+    // JSON only for files whose paths change, never for group-only matches.
+    let mut changes = Vec::with_capacity(versions.len());
+    let mut path_rows = HashMap::new();
+    for version in versions {
+        let path = version.path.as_deref().and_then(|p| rename.rewrite(p));
+        let group = match rename {
+            Rename::File { .. } => None,
+            Rename::Directory { .. } => version
+                .source_group
+                .as_deref()
+                .and_then(|g| rename.rewrite(g)),
+        };
+        if path.is_some() {
+            path_rows.insert(version.id, changes.len());
         }
-        update
-            .value(VerCol::Path, path)
-            .value(VerCol::MediaSources, version.media_sources)
-            .value(VerCol::MediaStreams, version.media_streams);
+        changes.push(serde_json::json!({"id": version.id, "path": path, "source_group": group}));
     }
-    if matches!(rename, Rename::Directory { .. })
-        && let Some(group) = version
-            .source_group
-            .as_deref()
-            .and_then(|g| rename.rewrite(g))
-    {
-        update.value(VerCol::SourceGroup, group);
+    if !path_rows.is_empty() {
+        let media = MediaVersions::find()
+            .select_only()
+            .columns([VerCol::Id, VerCol::MediaSources, VerCol::MediaStreams])
+            .filter(col_in_scope(VerCol::Id, path_rows.keys().copied()))
+            .into_tuple::<(i64, JsonValue, JsonValue)>()
+            .all(tx)
+            .await
+            .map_err(orm_err)?;
+        for (id, mut sources, mut streams) in media {
+            rename.rewrite_sources(&mut sources);
+            rename.rewrite_subtitles(&mut streams);
+            let change = &mut changes[path_rows[&id]];
+            change["media_sources"] = sources;
+            change["media_streams"] = streams;
+        }
     }
-    tx.execute(&update).await.map_err(orm_err)?;
+    let extension = match rename {
+        Rename::File { new, .. } => Path::new(new)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase),
+        Rename::Directory { .. } => None,
+    };
+    // arch-guard: allow-raw-sql(PostgreSQL UPDATE FROM jsonb_to_recordset applies one chunk of locked version rewrites)
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE media_versions AS v
+            SET path = COALESCE(r.path, v.path),
+                source_group = COALESCE(r.source_group, v.source_group),
+                media_sources = COALESCE(r.media_sources, v.media_sources),
+                media_streams = COALESCE(r.media_streams, v.media_streams),
+                container = CASE WHEN v.strm_target IS NULL THEN COALESCE($2::text, v.container)
+                                 ELSE v.container END,
+                date_modified = CURRENT_TIMESTAMP
+           FROM jsonb_to_recordset($1::jsonb) AS r(
+               id bigint, path text, source_group text, media_sources jsonb, media_streams jsonb
+           )
+          WHERE v.id = r.id",
+        [JsonValue::Array(changes).into(), extension.into()],
+    );
+    tx.execute_raw(stmt).await.map_err(orm_err)?;
     Ok(())
 }
 
@@ -345,21 +369,26 @@ async fn rename_presentations(
         .all(tx)
         .await
         .map_err(orm_err)?;
-    for (id, group) in presentations {
-        if let Some(group) = rewrite_directory_child_path(&group, old, new) {
-            MediaPresentations::update_many()
-                .col_expr(PresCol::SourceGroup, Expr::val(group))
-                .col_expr(PresCol::DateModified, Expr::current_timestamp())
-                .filter(PresCol::Id.eq(id))
-                .exec(tx)
-                .await
-                .map_err(orm_err)?;
-        }
+    for batch in presentations.chunks(RENAME_BATCH_SIZE) {
+        let (ids, groups): (Vec<_>, Vec<_>) = batch
+            .iter()
+            .filter_map(|(id, group)| Some((*id, rewrite_directory_child_path(group, old, new)?)))
+            .unzip();
+        // arch-guard: allow-raw-sql(Paired UNNEST updates a chunk of locked presentation groups)
+        let stmt = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE media_presentations AS p
+                SET source_group = r.source_group, date_modified = CURRENT_TIMESTAMP
+               FROM UNNEST($1::bigint[], $2::text[]) AS r(id, source_group)
+              WHERE p.id = r.id",
+            [ids.into(), groups.into()],
+        );
+        tx.execute_raw(stmt).await.map_err(orm_err)?;
     }
     Ok(())
 }
 
-#[derive(DerivePartialModel)]
+#[derive(DerivePartialModel, serde::Serialize)]
 #[sea_orm(entity = "MetadataScrapeQueue")]
 struct QueuedPathQueryRow {
     item_id: i64,
@@ -383,16 +412,17 @@ async fn rename_queued_paths(
 
     for _ in 0..8 {
         let sp = tx.begin().await.map_err(orm_err)?;
-        let queued = queue()
+        let locked_ids = queue()
+            .select_only()
+            .column(QueueCol::ItemId)
             .lock(LockType::NoKeyUpdate)
-            .into_partial_model::<QueuedPathQueryRow>()
+            .into_tuple::<i64>()
             .all(&sp)
             .await
             .map_err(orm_err)?;
 
         // A mixed enqueue can commit new rows while the locking SELECT waits
         // on an existing row. Check membership in a fresh READ COMMITTED snapshot.
-        let locked_ids: Vec<_> = queued.iter().map(|row| row.item_id).collect();
         let visible_ids = queue()
             .select_only()
             .column(QueueCol::ItemId)
@@ -407,8 +437,32 @@ async fn rename_queued_paths(
             continue;
         }
 
-        for row in queued {
-            update_queued_paths(&sp, row, rename).await?;
+        for batch in locked_ids.chunks(RENAME_BATCH_SIZE) {
+            let mut rows = MetadataScrapeQueue::find()
+                .filter(col_in_scope(QueueCol::ItemId, batch.iter().copied()))
+                .into_partial_model::<QueuedPathQueryRow>()
+                .all(&sp)
+                .await
+                .map_err(orm_err)?;
+            for row in &mut rows {
+                rewrite_queued_paths(row, rename);
+            }
+            let payload = serde_json::to_value(rows)
+                .map_err(|e| AppError::InternalError(format!("serialize renamed paths: {e}")))?;
+            // arch-guard: allow-raw-sql(PostgreSQL UPDATE FROM jsonb_to_recordset rewrites locked scrape queue paths in batches)
+            let stmt = Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE metadata_scrape_queue AS q
+                    SET media_path = r.media_path, nfo_path = r.nfo_path,
+                        image_paths = COALESCE(r.image_paths, 'null'::jsonb),
+                        updated_at = CURRENT_TIMESTAMP
+                   FROM jsonb_to_recordset($1::jsonb) AS r(
+                       item_id bigint, media_path text, nfo_path text, image_paths jsonb
+                   )
+                  WHERE q.item_id = r.item_id",
+                [payload.into()],
+            );
+            sp.execute_raw(stmt).await.map_err(orm_err)?;
         }
         sp.commit().await.map_err(orm_err)?;
         return Ok(());
@@ -418,11 +472,7 @@ async fn rename_queued_paths(
     ))
 }
 
-async fn update_queued_paths(
-    tx: &DatabaseTransaction,
-    mut row: QueuedPathQueryRow,
-    rename: Rename<'_>,
-) -> AppResult<()> {
+fn rewrite_queued_paths(row: &mut QueuedPathQueryRow, rename: Rename<'_>) {
     for path in [&mut row.media_path, &mut row.nfo_path]
         .into_iter()
         .flatten()
@@ -436,22 +486,11 @@ async fn update_queued_paths(
             rename.rewrite_json_path(image);
         }
     }
-    MetadataScrapeQueue::update_many()
-        .col_expr(QueueCol::MediaPath, Expr::val(row.media_path))
-        .col_expr(QueueCol::NfoPath, Expr::val(row.nfo_path))
-        .col_expr(QueueCol::ImagePaths, Expr::val(row.image_paths))
-        .col_expr(QueueCol::UpdatedAt, Expr::current_timestamp())
-        .filter(QueueCol::ItemId.eq(row.item_id))
-        .exec(tx)
-        .await
-        .map_err(orm_err)?;
-    Ok(())
 }
 
 /// Update the stored path on a version row (e.g. binding a synthetic Series or
 /// Season container to its canonical library folder path).
 pub async fn update_version_path(pool: &PgPool, id: i64, path: &str) -> AppResult<()> {
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     MediaVersions::update_many()
         .col_expr(VerCol::Path, Expr::val(path))
         .col_expr(VerCol::DateModified, Expr::current_timestamp())
@@ -461,8 +500,8 @@ pub async fn update_version_path(pool: &PgPool, id: i64, path: &str) -> AppResul
                 .add(VerCol::Path.is_null())
                 .add(VerCol::Path.ne(path)),
         )
-        .exec(&tx)
+        .exec(&orm_db(pool))
         .await
         .map_err(orm_err)?;
-    tx.commit().await.map_err(orm_err)
+    Ok(())
 }

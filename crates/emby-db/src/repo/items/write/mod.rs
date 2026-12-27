@@ -31,7 +31,7 @@ use uuid::Uuid;
 
 use super::version_locks::{
     lock_entities_ordered, lock_presentations_ordered, lock_version_families,
-    version_membership_locked,
+    pin_version_libraries, version_membership_locked,
 };
 use crate::{
     PgPool,
@@ -40,7 +40,7 @@ use crate::{
         media_entity_provider_ids,
         media_versions::{Column as VerCol, Entity as MediaVersions},
     },
-    orm::{col_eq_any, orm_db, orm_err},
+    orm::{col_eq_any, fetch_values, orm_db, orm_err},
     repo::{
         search_index::entity_search_and_sort_keys,
         user_data_key::{
@@ -197,12 +197,12 @@ impl super::lookup::MigrationSeasonTarget {
             .union(UnionType::All, children);
         let mut ids = Vec::new();
         let mut scopes = Vec::new();
-        for row in tx.query_all(&candidates).await.map_err(orm_err)? {
-            let (id, key): (i64, String) = row.try_get_many_by_index().map_err(orm_err)?;
+        for (id, key) in fetch_values::<(i64, String)>(&tx, &candidates).await? {
             ids.push(id);
             scopes.extend(cross_library_key_lock_scope(&key));
         }
         lock_udk_scopes_advisory_orm(&tx, &scopes).await?;
+        pin_version_libraries(&tx, &ids, None).await?;
         let versions = lock_version_families(&tx, &ids, &[]).await?;
         let entities: Vec<_> = versions.iter().map(|v| v.entity_id).collect();
         let locked: Vec<_> = versions.iter().map(|v| v.id).collect();
@@ -351,6 +351,7 @@ pub async fn reset_metadata_fields_for_versions(pool: &PgPool, item_ids: &[i64])
         return Ok(());
     }
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    pin_version_libraries(&tx, item_ids, None).await?;
     let targets = MediaVersions::find()
         .select_only()
         .columns([VerCol::Id, VerCol::PresentationId, VerCol::EntityId])
@@ -441,41 +442,6 @@ pub async fn set_item_public(pool: &PgPool, version_id: i64, is_public: bool) ->
         .take();
     orm_db(pool).execute(&update).await.map_err(orm_err)?;
     Ok(())
-}
-
-/// Run the edit against the current version row, under the same lock as probes.
-pub async fn edit_media_streams<T>(
-    pool: &PgPool,
-    version_id: i64,
-    edit: impl FnOnce(&mut Vec<JsonValue>) -> AppResult<T>,
-) -> AppResult<T> {
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let (mut sources, streams) = MediaVersions::find_by_id(version_id)
-        .select_only()
-        .columns([VerCol::MediaSources, VerCol::MediaStreams])
-        .lock_exclusive()
-        .into_tuple::<(JsonValue, JsonValue)>()
-        .one(&tx)
-        .await
-        .map_err(orm_err)?
-        .ok_or_else(|| AppError::NotFound(format!("Item {version_id} not found")))?;
-    let mut streams = match streams {
-        JsonValue::Array(streams) => streams,
-        _ => Vec::new(),
-    };
-    let result = edit(&mut streams)?;
-    let streams = JsonValue::Array(streams);
-    sync_source_streams(&mut sources, &streams);
-    let update = Query::update()
-        .table(MediaVersions)
-        .value(VerCol::MediaSources, sources)
-        .value(VerCol::MediaStreams, streams)
-        .value(VerCol::DateModified, Expr::current_timestamp())
-        .and_where(VerCol::Id.eq(version_id))
-        .take();
-    tx.execute(&update).await.map_err(orm_err)?;
-    tx.commit().await.map_err(orm_err)?;
-    Ok(result)
 }
 
 pub async fn add_entity_tags_for_version(
@@ -705,6 +671,22 @@ mod rename_and_subtitle_tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn subtitle_index_reservation_wraps_without_reusing_embedded_indices() {
+        let embedded = json!([
+            {"Type": "Video", "Index": 0},
+            {"Type": "Audio", "Index": i64::MAX}
+        ]);
+        let subtitle =
+            json!({"Type": "Subtitle", "IsExternal": true, "Path": "/m/a.srt", "Index": 0});
+        let merged = super::merge_external_subtitles(&embedded, vec![subtitle.clone()]);
+        assert_eq!(merged[2]["Index"], 1);
+        let scanned =
+            reconcile_external_subtitle_streams(embedded.as_array().unwrap(), &[subtitle], None)
+                .unwrap();
+        assert_eq!(scanned[2]["Index"], 1);
     }
 
     #[test]

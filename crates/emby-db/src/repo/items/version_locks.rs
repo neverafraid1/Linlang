@@ -1,6 +1,6 @@
 //! Shared version write primitives. Acquire advisory locks (source group,
 //! presentation, provider identities, then user-data scopes) before any rows.
-//! Inserts and replacements pin the library FOR KEY SHARE before locking versions.
+//! Writers that touch version families pin the library FOR KEY SHARE before locking versions.
 //! Lock versions, presentations, then entities in ascending ID order within
 //! each table. User and curation state follows all three media tables.
 
@@ -9,22 +9,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use emby_core::error::{AppError, AppResult};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend,
-    DbErr, EntityTrait, ExprTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect,
-    Statement, TransactionTrait,
+    DbErr, DerivePartialModel, EntityTrait, ExprTrait, FromQueryResult, QueryFilter, QueryOrder,
+    QuerySelect, Statement, TransactionTrait,
     sea_query::{Expr, InsertStatement, LockType, Query},
 };
 
+use super::cleanup::delete_entity_if_unused;
 pub(super) use crate::repo::locks::pin_library_key_share;
 use crate::{
     entities::{
-        images,
         media_entities::{Column as EntCol, Entity as MediaEntities},
         media_entity_provider_ids,
         media_presentations::{Column as PresCol, Entity as Presentations},
         media_versions::{Column as VerCol, Entity as MediaVersions},
     },
-    orm::{col_eq_any, col_ne_all, orm_err},
-    repo::lock_text_advisory_orm,
+    orm::{col_eq_any, col_in_scope, col_ne_all, fetch_optional_row, orm_err},
+    repo::{lock_text_advisory_orm, locks::pin_libraries_ordered},
 };
 
 pub(super) async fn lock_source_group(
@@ -94,10 +94,8 @@ pub(super) async fn lock_version_scope_advisory(
         .take();
 
     let read_scope = async |sp: &DatabaseTransaction| {
-        ScopeQueryRow::find_by_statement(DbBackend::Postgres.build(&query))
-            .one(sp)
-            .await
-            .map_err(orm_err)?
+        fetch_optional_row::<ScopeQueryRow>(sp, &query)
+            .await?
             .ok_or_else(|| orm_err(DbErr::RecordNotFound("version scope".into())))
     };
     for _ in 0..4 {
@@ -248,21 +246,40 @@ pub(super) async fn version_membership_locked(
     Ok(missing.is_none())
 }
 
+/// Pin all affected libraries before locking any version. Replacement may
+/// involve a second library, which must participate in the same ordered pass.
+pub(super) async fn pin_version_libraries(
+    tx: &DatabaseTransaction,
+    ids: &[i64],
+    destination: Option<i64>,
+) -> AppResult<()> {
+    let mut libraries = MediaVersions::find()
+        .select_only()
+        .column(VerCol::LibraryId)
+        .distinct()
+        .filter(col_in_scope(VerCol::Id, ids.iter().copied()))
+        .into_tuple::<i64>()
+        .all(tx)
+        .await
+        .map_err(orm_err)?;
+    libraries.extend(destination);
+    let pinned = pin_libraries_ordered(tx, &libraries).await?;
+    if let Some(id) = destination
+        && !pinned.contains(&id)
+    {
+        return Err(AppError::NotFound(format!("Library {id} not found")));
+    }
+    Ok(())
+}
+
+#[derive(DerivePartialModel)]
+#[sea_orm(entity = "MediaVersions")]
 pub(super) struct LockedVersion {
     pub id: i64,
     pub presentation_id: i64,
     pub entity_id: i64,
     pub run_time_ticks: Option<i64>,
     pub path: Option<String>,
-}
-
-#[derive(FromQueryResult)]
-struct LockedVersionQueryRow {
-    id: i64,
-    presentation_id: i64,
-    entity_id: i64,
-    run_time_ticks: Option<i64>,
-    path: Option<String>,
 }
 
 /// Include requested versions directly even if they move while we wait.
@@ -280,15 +297,7 @@ pub(super) async fn lock_version_families(
     // Preserve the indexable ANY(ARRAY(SELECT ...)) predicate under OR.
     let entity_ids =
         Expr::cust_with_expr("ARRAY $1", Expr::SubQuery(None, Box::new(families.into())));
-    let rows = MediaVersions::find()
-        .select_only()
-        .columns([
-            VerCol::Id,
-            VerCol::PresentationId,
-            VerCol::EntityId,
-            VerCol::RunTimeTicks,
-            VerCol::Path,
-        ])
+    MediaVersions::find()
         .filter(
             Condition::any()
                 .add(col_eq_any(VerCol::Id, ids.to_vec()))
@@ -297,20 +306,10 @@ pub(super) async fn lock_version_families(
         )
         .order_by_asc(VerCol::Id)
         .lock_exclusive()
-        .into_model::<LockedVersionQueryRow>()
+        .into_partial_model::<LockedVersion>()
         .all(tx)
         .await
-        .map_err(orm_err)?;
-    Ok(rows
-        .into_iter()
-        .map(|row| LockedVersion {
-            id: row.id,
-            presentation_id: row.presentation_id,
-            entity_id: row.entity_id,
-            run_time_ticks: row.run_time_ticks,
-            path: row.path,
-        })
-        .collect())
+        .map_err(orm_err)
 }
 
 /// A new sibling discovered after taking entity locks requires a fresh
@@ -321,6 +320,7 @@ pub(super) async fn begin_version_change(
 ) -> AppResult<DatabaseTransaction> {
     loop {
         let tx = db.begin().await.map_err(orm_err)?;
+        pin_version_libraries(&tx, ids, None).await?;
         let versions = lock_version_families(&tx, ids, &[]).await?;
         let locked: Vec<_> = versions.iter().map(|v| v.id).collect();
         let presentations: Vec<_> = versions.iter().map(|v| v.presentation_id).collect();
@@ -384,32 +384,6 @@ pub(super) async fn create_provisional_entity(
     inserted_id(tx, &insert).await
 }
 
-pub(super) async fn delete_entity_if_unused(
-    tx: &DatabaseTransaction,
-    entity_id: i64,
-) -> AppResult<()> {
-    let versions = Query::select()
-        .column(VerCol::Id)
-        .from(MediaVersions)
-        .and_where(Expr::col((MediaVersions, VerCol::EntityId)).equals((MediaEntities, EntCol::Id)))
-        .take();
-    let delete = Query::delete()
-        .from_table(MediaEntities)
-        .and_where(EntCol::Id.eq(entity_id))
-        .and_where(Expr::not_exists(versions))
-        .returning_col(EntCol::Id)
-        .take();
-    if tx.query_one(&delete).await.map_err(orm_err)?.is_some() {
-        images::Entity::delete_many()
-            .filter(images::Column::OwnerType.eq("Entity"))
-            .filter(images::Column::OwnerId.eq(entity_id))
-            .exec(tx)
-            .await
-            .map_err(orm_err)?;
-    }
-    Ok(())
-}
-
 pub(super) async fn move_presentation_to_entity(
     tx: &DatabaseTransaction,
     presentation_id: i64,
@@ -419,14 +393,6 @@ pub(super) async fn move_presentation_to_entity(
     if current_entity_id == target_entity_id {
         return Ok(None);
     }
-    let current_entity_key = MediaEntities::find_by_id(current_entity_id)
-        .select_only()
-        .column(EntCol::UserDataKey)
-        .into_tuple::<String>()
-        .one(tx)
-        .await
-        .map_err(orm_err)?;
-
     // The composite FK is deferred until both sides of the move are complete.
     let presentation = Query::update()
         .table(Presentations)
@@ -449,19 +415,7 @@ pub(super) async fn move_presentation_to_entity(
             "Presentation changed while updating canonical metadata".into(),
         ));
     }
-    let current_still_used = MediaVersions::find()
-        .select_only()
-        .column(VerCol::Id)
-        .filter(VerCol::EntityId.eq(current_entity_id))
-        .into_tuple::<i64>()
-        .one(tx)
-        .await
-        .map_err(orm_err)?
-        .is_some();
-    delete_entity_if_unused(tx, current_entity_id).await?;
-    Ok((!current_still_used)
-        .then_some(current_entity_key)
-        .flatten())
+    delete_entity_if_unused(tx, current_entity_id).await
 }
 
 pub(super) async fn split_version_into_singleton_presentation(
@@ -939,7 +893,7 @@ mod tests {
         assert_eq!(shell.name, "Example");
         assert_eq!(shell.provider_ids, json!({}));
         assert!(shell.tmdb_collection_id.is_none());
-        delete_entity_if_unused(&tx, provisional).await?;
+        assert!(delete_entity_if_unused(&tx, provisional).await?.is_some());
         assert!(
             media_entities::Entity::find_by_id(provisional)
                 .one(&tx)
@@ -989,7 +943,7 @@ mod tests {
                 .one(&tx)
                 .await
         };
-        delete_entity_if_unused(&tx, eid).await?;
+        assert!(delete_entity_if_unused(&tx, eid).await?.is_none());
         assert!(image().await?.is_some());
         assert_eq!(move_presentation_to_entity(&tx, pid, eid, eid).await?, None);
         assert_eq!(

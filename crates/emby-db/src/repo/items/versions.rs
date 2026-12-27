@@ -11,7 +11,7 @@
 //!    - 1c: `{library_id}:{item_type}:{provider}:{external_id}` (ascending order)
 //!    - 1d: `udk:{scope}` cross-library key scopes (ascending order, Enrich only)
 //! 2. Row locks strictly bottom-up, ascending by `id`:
-//!    - Inserts and replacements take `FOR KEY SHARE` on the library before 2a
+//!    - Writers that lock version families take `FOR KEY SHARE` on the library before 2a
 //!      to serialize with library deletion and its cascading writes.
 //!    - 2a: `media_versions` (`ORDER BY id`, including FK parent/series/season
 //!      version rows with `FOR SHARE` alongside mutated versions with `FOR UPDATE`)
@@ -27,26 +27,35 @@ use std::collections::{HashMap, HashSet};
 
 use emby_core::error::{AppError, AppResult};
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend,
-    DbErr, EntityTrait, ExprTrait, FromQueryResult, JoinType, Order, QueryFilter, QueryOrder,
-    QuerySelect, RelationTrait, TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr,
+    EntityTrait, ExprTrait, FromQueryResult, JoinType, Order, QueryFilter, QueryOrder, QuerySelect,
+    RelationTrait, TransactionTrait,
     sea_query::{Expr, NullOrdering, OnConflict, Query},
 };
 use serde_json::Value as JsonValue;
 
-use super::version_locks as locks;
+use super::{
+    cleanup,
+    provider_bindings::{
+        ProviderSource, bind_canonical_provider_ids, bindings_for_entities,
+        matching_provider_owner, provider_owners,
+    },
+    version_locks as locks,
+};
 use crate::{
     PgPool,
     entities::{
-        images,
         media_entities::{Column as EntCol, Entity as MediaEntities},
         media_entity_provider_ids::{Column as ProviderCol, Entity as Providers},
         media_presentations::{Column as PresCol, Entity as Presentations},
         media_versions::{Column as VerCol, Entity as MediaVersions, Relation as VerRel},
         remote_episode_catalog::{Column as CatalogCol, Entity as Catalog},
     },
-    orm::{col_eq_any, orm_db, orm_err},
-    repo::user_data_key::{self, KeySyncExtra, KeySyncMode},
+    orm::{col_eq_any, fetch_optional_value, fetch_rows, fetch_values, orm_db, orm_err},
+    repo::{
+        images,
+        user_data_key::{self, KeySyncExtra, KeySyncMode},
+    },
 };
 
 /// Resolve a scraped identity without changing the local presentation boundary.
@@ -146,53 +155,13 @@ async fn load_locked_entity_snapshots(
         return Ok(HashMap::new());
     }
 
-    let query = Query::select()
-        .columns(
-            [
-                EntCol::Id,
-                EntCol::IsLocked,
-                EntCol::ProviderIds,
-                EntCol::UserDataKey,
-                EntCol::SeriesId,
-                EntCol::ParentIndexNumber,
-                EntCol::IndexNumber,
-            ]
-            .map(|col| (MediaEntities, col)),
-        )
+    let mut query = user_data_key::entity_identity_query();
+    query
+        .columns([EntCol::Id, EntCol::IsLocked, EntCol::SeriesId].map(|col| (MediaEntities, col)))
         .expr_as(Expr::col((MediaEntities, EntCol::Type)), "item_type")
-        .expr_as(
-            Expr::col(("series", EntCol::ProviderIds)),
-            "series_provider_ids",
-        )
-        .from(MediaEntities)
-        .left_join(
-            MediaVersions,
-            Expr::col((MediaVersions, VerCol::Id)).equals((MediaEntities, EntCol::SeriesId)),
-        )
-        .join_as(
-            JoinType::LeftJoin,
-            MediaEntities,
-            "series",
-            Expr::col(("series", EntCol::Id)).equals((MediaVersions, VerCol::EntityId)),
-        )
-        .and_where(col_eq_any(EntCol::Id, ids.clone()))
-        .take();
-    let rows = LockedEntitySnapshot::find_by_statement(DbBackend::Postgres.build(&query))
-        .all(transaction)
-        .await
-        .map_err(orm_err)?;
-    let bindings = Providers::find()
-        .select_only()
-        .columns([
-            ProviderCol::EntityId,
-            ProviderCol::Provider,
-            ProviderCol::ExternalId,
-        ])
-        .filter(col_eq_any(ProviderCol::EntityId, ids))
-        .into_tuple::<(i64, String, String)>()
-        .all(transaction)
-        .await
-        .map_err(orm_err)?;
+        .and_where(col_eq_any(EntCol::Id, ids.clone()));
+    let rows = fetch_rows::<LockedEntitySnapshot>(transaction, &query).await?;
+    let bindings = bindings_for_entities(transaction, ids).await?;
 
     let mut snapshots: HashMap<_, _> = rows.into_iter().map(|row| (row.id, row)).collect();
     for (entity_id, provider, external_id) in bindings {
@@ -262,9 +231,7 @@ async fn acquire_udk_scopes_for_entity_in_tx(
         relatives
             .expr(key.clone())
             .and_where(key.not_like("entity:%"));
-        for row in transaction.query_all(&relatives).await.map_err(orm_err)? {
-            probed_keys.push(row.try_get_by_index(0).map_err(orm_err)?);
-        }
+        probed_keys.extend(fetch_values::<String>(transaction, &relatives).await?);
     }
 
     for key in &probed_keys {
@@ -297,6 +264,14 @@ async fn verify_post_lock_target(
     if !target.has_provider_ids() {
         return Ok(false);
     }
+    let owners = provider_owners(
+        transaction,
+        library_id,
+        item_type,
+        ProviderSource::Existing(source.id),
+        identities,
+    )
+    .await?;
     let mut positive_match = false;
     for (provider, external_id) in identities {
         let owns_match = target
@@ -317,19 +292,12 @@ async fn verify_post_lock_target(
             }
             continue;
         }
-        if !positive_match {
-            let owner = provider_owner_tx(
-                transaction,
-                library_id,
-                item_type,
-                provider,
-                external_id,
-                Some(ProviderSource::Existing(source.id)),
-            )
-            .await?;
-            if owner.is_some_and(|id| id != target.id) {
-                return Ok(false);
-            }
+        if !positive_match
+            && owners.iter().any(|(id, p, external)| {
+                *id != target.id && p == provider && external == external_id
+            })
+        {
+            return Ok(false);
         }
         if owns_match {
             positive_match = true;
@@ -406,202 +374,8 @@ async fn detach_or_clear_source_entity(
     Ok((presentation_id, current_entity_id))
 }
 
-/// Imports have no source entity yet, but already know the parent version.
-#[derive(Clone, Copy)]
-pub(super) enum ProviderSource {
-    Existing(i64),
-    Incoming { series_id: Option<i64> },
-}
-
-/// Matching a season requires the same parent series. Binding a provider
-/// still checks the library-wide unique identity, even across series.
-async fn provider_owner_tx(
-    tx: &DatabaseTransaction,
-    library_id: i64,
-    item_type: &str,
-    provider: &str,
-    external_id: &str,
-    match_source: Option<ProviderSource>,
-) -> AppResult<Option<i64>> {
-    let mut query = Query::select();
-    query
-        .column((Providers, ProviderCol::EntityId))
-        .from(Providers)
-        .and_where(ProviderCol::LibraryId.eq(library_id))
-        .and_where(ProviderCol::MediaType.eq(item_type))
-        .and_where(ProviderCol::Provider.eq(provider))
-        .and_where(ProviderCol::ExternalId.eq(external_id));
-    if let Some(source) = match_source.filter(|_| item_type == "Season") {
-        query.inner_join(
-            MediaEntities,
-            Expr::col((MediaEntities, EntCol::Id)).equals((Providers, ProviderCol::EntityId)),
-        );
-        let series_id = match source {
-            ProviderSource::Existing(id) => {
-                query.join_as(
-                    JoinType::InnerJoin,
-                    MediaEntities,
-                    "source",
-                    Expr::col(("source", EntCol::Id)).eq(id),
-                );
-                Expr::col(("source", EntCol::SeriesId))
-            }
-            ProviderSource::Incoming { series_id } => Expr::val(series_id),
-        };
-        query.and_where(Expr::cust_with_exprs(
-            "$1 IS NOT DISTINCT FROM $2",
-            [Expr::col((MediaEntities, EntCol::SeriesId)), series_id],
-        ));
-    }
-    tx.query_one(&query)
-        .await
-        .map_err(orm_err)?
-        .map(|row| row.try_get_by_index(0))
-        .transpose()
-        .map_err(orm_err)
-}
-
-async fn provider_conflict_tx(
-    tx: &DatabaseTransaction,
-    entity_id: i64,
-    provider: &str,
-    external_id: &str,
-) -> AppResult<bool> {
-    Ok(Providers::find()
-        .select_only()
-        .column(ProviderCol::EntityId)
-        .filter(ProviderCol::EntityId.eq(entity_id))
-        .filter(ProviderCol::Provider.eq(provider))
-        .filter(ProviderCol::ExternalId.ne(external_id))
-        .into_tuple::<i64>()
-        .one(tx)
-        .await
-        .map_err(orm_err)?
-        .is_some())
-}
-
-/// Persist non-conflicting normalized `media_entity_provider_ids` bindings for
-/// `entity_id` and return the filtered `provider_ids` JSONB with any rejected
-/// conflicting providers removed.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn bind_canonical_provider_ids(
-    transaction: &DatabaseTransaction,
-    entity_id: i64,
-    library_id: i64,
-    item_type: &str,
-    identities: Vec<(String, String)>,
-    provider_ids: Option<&JsonValue>,
-    replace_existing: bool,
-    write_bindings: bool,
-) -> AppResult<Option<JsonValue>> {
-    let mut rejected_providers = HashSet::new();
-    if write_bindings {
-        if replace_existing {
-            Providers::delete_many()
-                .filter(ProviderCol::EntityId.eq(entity_id))
-                .exec(transaction)
-                .await
-                .map_err(orm_err)?;
-        }
-        for (provider, external_id) in identities {
-            let target_conflict =
-                provider_conflict_tx(transaction, entity_id, &provider, &external_id).await?;
-            if target_conflict {
-                rejected_providers.insert(provider);
-                continue;
-            }
-            let identity_owner = provider_owner_tx(
-                transaction,
-                library_id,
-                item_type,
-                &provider,
-                &external_id,
-                None,
-            )
-            .await?;
-            if identity_owner.is_some_and(|owner| owner != entity_id) {
-                rejected_providers.insert(provider);
-                continue;
-            }
-            let mut insert = Query::insert();
-            insert
-                .into_table(Providers)
-                .columns([
-                    ProviderCol::EntityId,
-                    ProviderCol::LibraryId,
-                    ProviderCol::MediaType,
-                    ProviderCol::Provider,
-                    ProviderCol::ExternalId,
-                ])
-                .values([
-                    Expr::val(entity_id),
-                    Expr::val(library_id),
-                    Expr::val(item_type),
-                    Expr::val(provider),
-                    Expr::val(external_id),
-                ])
-                .map_err(|err| AppError::InternalError(err.to_string()))?
-                .on_conflict(OnConflict::new().do_nothing().to_owned());
-            transaction.execute(&insert).await.map_err(orm_err)?;
-        }
-    }
-    let mut canonical_provider_ids = provider_ids.cloned();
-    if let Some(provider_ids) = canonical_provider_ids
-        .as_mut()
-        .and_then(JsonValue::as_object_mut)
-    {
-        provider_ids
-            .retain(|provider, _| !rejected_providers.contains(&provider.to_ascii_lowercase()));
-    }
-    Ok(canonical_provider_ids)
-}
-
-/// Identities are ordered strongest first. A weaker match cannot override
-/// a disagreement on a stronger provider.
-pub(super) async fn matching_provider_owner(
-    transaction: &DatabaseTransaction,
-    library_id: i64,
-    item_type: &str,
-    source: ProviderSource,
-    identities: &[(String, String)],
-) -> AppResult<Option<i64>> {
-    for (identity_index, (provider, external_id)) in identities.iter().enumerate() {
-        let candidate = provider_owner_tx(
-            transaction,
-            library_id,
-            item_type,
-            provider,
-            external_id,
-            Some(source),
-        )
-        .await?;
-        if let Some(candidate) = candidate {
-            let mut compatible = true;
-            for (stronger_provider, stronger_external_id) in
-                identities.iter().take(identity_index + 1)
-            {
-                let conflict = provider_conflict_tx(
-                    transaction,
-                    candidate,
-                    stronger_provider,
-                    stronger_external_id,
-                )
-                .await?;
-                if conflict {
-                    compatible = false;
-                    break;
-                }
-            }
-            if compatible {
-                return Ok(Some(candidate));
-            }
-        }
-    }
-
-    Ok(None)
-}
-
 struct CanonicalLockPlan<'a> {
+    library_id: i64,
     version_id: i64,
     presentation_id: i64,
     current_entity_id: i64,
@@ -624,6 +398,7 @@ async fn lock_canonical_rows(
     plan: &CanonicalLockPlan<'_>,
 ) -> AppResult<Option<CanonicalLocks>> {
     let CanonicalLockPlan {
+        library_id,
         version_id,
         presentation_id,
         current_entity_id,
@@ -633,6 +408,8 @@ async fn lock_canonical_rows(
         is_synthetic,
         reset_before_identify,
     } = *plan;
+    // This also covers lock_reset_source, after the last advisory lock.
+    locks::pin_library_key_share(transaction, library_id).await?;
     // Tier 2a: lock presentation siblings + target synthetic version +
     // (when resetting a Series atomically) descendant versions (`FOR UPDATE`)
     // alongside parent/series/season FK targets (`FOR SHARE`) in ascending ID order.
@@ -672,9 +449,8 @@ async fn lock_canonical_rows(
         .collect();
     // A redirect also refreshes the destination primary. Its deferred FK
     // can reference any surviving version, including another presentation.
-    let mut membership_entities = vec![current_entity_id];
-    if let Some(target) = matching_entity_id.filter(|&id| id != current_entity_id) {
-        membership_entities.push(target);
+    let target = matching_entity_id.filter(|&id| id != current_entity_id);
+    if let Some(target) = target {
         share_only_versions.extend(locks::entity_version_ids(transaction, target).await?);
     }
     let locked_versions = locks::lock_versions_ordered_mixed(
@@ -702,13 +478,12 @@ async fn lock_canonical_rows(
         presentations_to_lock.extend(locked_versions.iter().map(|(_, pid)| *pid));
     }
     locks::lock_presentations_ordered(transaction, &presentations_to_lock).await?;
-    let mut entities_to_lock = membership_entities.clone();
+    let mut update_entities = vec![current_entity_id];
+    let mut entities_to_lock = vec![current_entity_id];
+    entities_to_lock.extend(target);
     let mut locked_descendant_entity_ids = Vec::new();
     let mut source_series_child_entities = Vec::new();
-    if matching_entity_id.is_some_and(|id| id != current_entity_id)
-        && is_synthetic
-        && matches!(item_type, "Series" | "Season")
-    {
+    if target.is_some() && is_synthetic && matches!(item_type, "Series" | "Season") {
         let child_entities = MediaEntities::find()
             .select_only()
             .column(EntCol::Id)
@@ -735,15 +510,20 @@ async fn lock_canonical_rows(
         }
         let series_children = MediaEntities::find()
             .select_only()
-            .column(EntCol::Id)
+            .columns([EntCol::Id, EntCol::SeriesId])
             .filter(col_eq_any(EntCol::SeriesId, series_version_ids))
             .filter(EntCol::Type.is_in(["Season", "Episode"]))
-            .into_tuple::<i64>()
+            .into_tuple::<(i64, i64)>()
             .all(transaction)
             .await
             .map_err(orm_err)?;
-        locked_descendant_entity_ids.extend(series_children.iter().copied());
-        entities_to_lock.extend(series_children);
+        for (id, series) in series_children {
+            if reset_before_identify && series == version_id {
+                update_entities.push(id);
+            }
+            locked_descendant_entity_ids.push(id);
+            entities_to_lock.push(id);
+        }
     }
     locked_descendant_entity_ids.sort_unstable();
     locked_descendant_entity_ids.dedup();
@@ -751,11 +531,23 @@ async fn lock_canonical_rows(
     source_series_child_entities.dedup();
     let locked_entities = locks::lock_entities_ordered(transaction, &entities_to_lock).await?;
 
+    // A concurrent merge can move a planned destination sibling into the
+    // source. A SHARE lock on it cannot authorize a later UPDATE upgrade.
+    let planned_updates: HashSet<_> = version_ids_to_update.into_iter().collect();
     let locked_ids: Vec<_> = locked_versions.iter().map(|v| v.0).collect();
-    if !membership_entities
+    let update_ids: Vec<_> = locked_ids
         .iter()
-        .all(|id| locked_entities.contains(id))
-        || !locks::version_membership_locked(transaction, &membership_entities, &locked_ids).await?
+        .copied()
+        .filter(|id| planned_updates.contains(id))
+        .collect();
+    if !locked_entities.contains(&current_entity_id)
+        || !locks::version_membership_locked(transaction, &update_entities, &update_ids).await?
+    {
+        return Ok(None);
+    }
+    if let Some(target) = target
+        && (!locked_entities.contains(&target)
+            || !locks::version_membership_locked(transaction, &[target], &locked_ids).await?)
     {
         return Ok(None);
     }
@@ -786,10 +578,11 @@ pub(super) async fn lock_reset_source(
 ) -> AppResult<LockedReset> {
     for _ in 0..4 {
         let transaction = db.begin().await.map_err(orm_err)?;
-        let (presentation_id, _, item_type, is_synthetic) =
+        let (presentation_id, library_id, item_type, is_synthetic) =
             locks::lock_version_scope_advisory(&transaction, version_id).await?;
         let entity_id = locks::required_entity_id_for_version_tx(&transaction, version_id).await?;
         let plan = CanonicalLockPlan {
+            library_id,
             version_id,
             presentation_id,
             current_entity_id: entity_id,
@@ -929,6 +722,7 @@ async fn resolve_without_provider_change(
 
     // Even an ordinary metadata update may need a deferred FK lock on a
     // sibling primary. Acquire the entire family before the shared entity.
+    locks::pin_version_libraries(transaction, &[version_id], None).await?;
     let versions = locks::lock_version_families(transaction, &[version_id], &[]).await?;
     let entity_id = versions
         .iter()
@@ -1070,6 +864,7 @@ pub(super) async fn canonical_entity_for_version_with_options(
     }) = lock_canonical_rows(
         transaction,
         &CanonicalLockPlan {
+            library_id,
             version_id,
             presentation_id,
             current_entity_id,
@@ -1378,13 +1173,7 @@ pub async fn canonical_hierarchy_version_id(
         .order_by(("canonical", VerCol::Id), Order::Asc)
         .limit(1)
         .take();
-    orm_db(pool)
-        .query_one(&query)
-        .await
-        .map_err(orm_err)?
-        .map(|row| row.try_get_by_index(0))
-        .transpose()
-        .map_err(orm_err)
+    fetch_optional_value(&orm_db(pool), &query).await
 }
 
 /// When two synthetic series or season entities resolve to one provider
@@ -1487,32 +1276,12 @@ async fn remove_redundant_synthetic_hierarchy_version(
     locks::migrate_version_references(transaction, &[source_version_id], &[target_version_id])
         .await?;
 
-    images::Entity::delete_many()
-        .filter(images::Column::OwnerType.eq("Entity"))
-        .filter(images::Column::OwnerId.eq(source_entity_id))
-        .exec(transaction)
-        .await
-        .map_err(orm_err)?;
     MediaVersions::delete_by_id(source_version_id)
         .exec(transaction)
         .await
         .map_err(orm_err)?;
-    Presentations::delete_by_id(source_presentation_id)
-        .exec(transaction)
-        .await
-        .map_err(orm_err)?;
-    let delete = Query::delete()
-        .from_table(MediaEntities)
-        .and_where(EntCol::Id.eq(source_entity_id))
-        .returning_col(EntCol::UserDataKey)
-        .take();
-    transaction
-        .query_one(&delete)
-        .await
-        .map_err(orm_err)?
-        .map(|row| row.try_get_by_index(0))
-        .transpose()
-        .map_err(orm_err)
+    cleanup::delete_empty_presentations(transaction, vec![source_presentation_id]).await?;
+    cleanup::delete_entity_if_unused(transaction, source_entity_id).await
 }
 
 pub enum MergeVersionsResult {
@@ -1647,22 +1416,7 @@ pub async fn merge_versions_into_primary(
         .and_where(col_eq_any(VerCol::Id, secondary_ids.to_vec()))
         .take();
     tx.execute(&move_versions).await.map_err(orm_err)?;
-    if !secondary_presentation_ids.is_empty() {
-        let members = Query::select()
-            .column(VerCol::Id)
-            .from(MediaVersions)
-            .and_where(
-                Expr::col((MediaVersions, VerCol::PresentationId))
-                    .equals((Presentations, PresCol::Id)),
-            )
-            .take();
-        Presentations::delete_many()
-            .filter(col_eq_any(PresCol::Id, secondary_presentation_ids))
-            .filter(Expr::not_exists(members))
-            .exec(&tx)
-            .await
-            .map_err(orm_err)?;
-    }
+    cleanup::delete_empty_presentations(&tx, secondary_presentation_ids).await?;
     let removed_image_paths =
         reclaim_merged_entities(&tx, primary_entity_id, secondary_entity_ids).await?;
     tx.commit().await.map_err(orm_err)?;
@@ -1676,28 +1430,7 @@ async fn reclaim_merged_entities(
     primary_entity_id: i64,
     secondary_ids: Vec<i64>,
 ) -> AppResult<Vec<String>> {
-    if secondary_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let members = Query::select()
-        .column(VerCol::Id)
-        .from(MediaVersions)
-        .and_where(Expr::col((MediaVersions, VerCol::EntityId)).equals((MediaEntities, EntCol::Id)))
-        .take();
-    let delete = Query::delete()
-        .from_table(MediaEntities)
-        .and_where(col_eq_any(EntCol::Id, secondary_ids))
-        .and_where(Expr::not_exists(members))
-        .returning(Query::returning().columns([EntCol::Id, EntCol::UserDataKey]))
-        .take();
-    let mut removed: Vec<(i64, String)> = tx
-        .query_all(&delete)
-        .await
-        .map_err(orm_err)?
-        .into_iter()
-        .map(|row| row.try_get_many_by_index())
-        .collect::<Result<_, _>>()
-        .map_err(orm_err)?;
+    let mut removed = cleanup::delete_empty_entities(tx, secondary_ids).await?;
     if removed.is_empty() {
         return Ok(Vec::new());
     }
@@ -1716,16 +1449,5 @@ async fn reclaim_merged_entities(
         primary_entity_id,
     )
     .await?;
-    let images = Query::delete()
-        .from_table(images::Entity)
-        .and_where(images::Column::OwnerType.eq("Entity"))
-        .and_where(col_eq_any(images::Column::OwnerId, removed_ids))
-        .returning_col(images::Column::Path)
-        .take();
-    tx.query_all(&images)
-        .await
-        .map_err(orm_err)?
-        .into_iter()
-        .map(|row| row.try_get_by_index(0).map_err(orm_err))
-        .collect()
+    images::delete_entity_image_paths_on(tx, &removed_ids).await
 }

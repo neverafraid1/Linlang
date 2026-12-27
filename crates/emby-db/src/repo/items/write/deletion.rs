@@ -6,16 +6,15 @@ use sea_orm::{
 
 use super::*;
 use crate::entities::{
-    images::{Column as ImageCol, Entity as Images},
     media_entities::{Column as EntCol, Entity as MediaEntities},
-    media_presentations::{Column as PresCol, Entity as Presentations},
     media_versions::{Column as VerCol, Entity as MediaVersions},
 };
-use crate::orm::{col_eq_any, orm_db, orm_err};
+use crate::orm::{col_eq_any, fetch_values, orm_db, orm_err};
 use crate::repo::items::version_locks::{
     LockedVersion, lock_entities_ordered, lock_presentations_ordered, lock_version_families,
     migrate_version_references, version_membership_locked,
 };
+use crate::repo::{images, items::cleanup};
 
 #[derive(Debug, Default)]
 pub struct DeletedMediaCleanup {
@@ -61,6 +60,7 @@ async fn delete_candidates(
     }
     loop {
         let tx = db.begin().await.map_err(orm_err)?;
+        pin_version_libraries(&tx, ids, None).await?;
         let deletion = lock_deletion_versions(&tx, ids, paths, &[]).await?;
         if !deletion.lock_parents(&tx, None, Vec::new()).await? {
             tx.rollback().await.map_err(orm_err)?;
@@ -202,11 +202,16 @@ async fn delete_many_in_locked_tx(
 
     let presentation_ids: Vec<_> = deleted.iter().map(|v| v.presentation_id).collect();
     let entity_ids: Vec<_> = deleted.iter().map(|v| v.entity_id).collect();
-    let removed_entities = delete_empty_parents(transaction, presentation_ids, entity_ids).await?;
-    let candidate_paths = delete_entity_images(transaction, &removed_entities).await?;
+    cleanup::delete_empty_presentations(transaction, presentation_ids).await?;
+    let removed_entities: Vec<_> = cleanup::delete_empty_entities(transaction, entity_ids)
+        .await?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let candidate_paths =
+        images::delete_entity_image_paths_on(transaction, &removed_entities).await?;
     // Imported artwork can still belong to another entity, an avatar or a person.
-    let image_paths =
-        crate::repo::images::unreferenced_paths_on(transaction, &candidate_paths).await?;
+    let image_paths = images::unreferenced_paths_on(transaction, &candidate_paths).await?;
 
     Ok(DeletedMediaCleanup {
         version_ids: deleted.iter().map(|version| version.id).collect(),
@@ -217,65 +222,6 @@ async fn delete_many_in_locked_tx(
         entity_ids: removed_entities,
         image_paths,
     })
-}
-
-async fn delete_empty_parents(
-    tx: &DatabaseTransaction,
-    presentation_ids: Vec<i64>,
-    entity_ids: Vec<i64>,
-) -> AppResult<Vec<i64>> {
-    let members = Query::select()
-        .column(VerCol::Id)
-        .from(MediaVersions)
-        .and_where(
-            Expr::col((MediaVersions, VerCol::PresentationId)).equals((Presentations, PresCol::Id)),
-        )
-        .take();
-    let presentations = Query::delete()
-        .from_table(Presentations)
-        .and_where(col_eq_any(PresCol::Id, presentation_ids))
-        .and_where(Expr::not_exists(members))
-        .take();
-    tx.execute(&presentations).await.map_err(orm_err)?;
-
-    let siblings = Query::select()
-        .column(VerCol::Id)
-        .from(MediaVersions)
-        .and_where(Expr::col((MediaVersions, VerCol::EntityId)).equals((MediaEntities, EntCol::Id)))
-        .take();
-    let entities = Query::delete()
-        .from_table(MediaEntities)
-        .and_where(col_eq_any(EntCol::Id, entity_ids))
-        .and_where(Expr::not_exists(siblings))
-        .returning_col(EntCol::Id)
-        .take();
-    tx.query_all(&entities)
-        .await
-        .map_err(orm_err)?
-        .into_iter()
-        .map(|row| row.try_get_by_index(0).map_err(orm_err))
-        .collect()
-}
-
-async fn delete_entity_images(
-    tx: &DatabaseTransaction,
-    entities: &[i64],
-) -> AppResult<Vec<String>> {
-    if entities.is_empty() {
-        return Ok(Vec::new());
-    }
-    let delete = Query::delete()
-        .from_table(Images)
-        .and_where(ImageCol::OwnerType.eq("Entity"))
-        .and_where(col_eq_any(ImageCol::OwnerId, entities.to_vec()))
-        .returning_col(ImageCol::Path)
-        .take();
-    tx.query_all(&delete)
-        .await
-        .map_err(orm_err)?
-        .into_iter()
-        .map(|row| row.try_get_by_index(0).map_err(orm_err))
-        .collect()
 }
 
 /// Atomically verify and delete orphaned synthetic TV `Season` or `Series` rows
@@ -314,6 +260,7 @@ pub async fn delete_orphaned_synthetic_tv_containers(
             tx.commit().await.map_err(orm_err)?;
             return Ok(DeletedMediaCleanup::default());
         }
+        crate::repo::locks::pin_libraries_ordered(&tx, &[library_id]).await?;
         let mut deletion = lock_deletion_versions(&tx, &ids, None, &[]).await?;
         if !deletion.lock_parents(&tx, None, Vec::new()).await? {
             tx.rollback().await.map_err(orm_err)?;
@@ -364,10 +311,5 @@ async fn orphaned_tv_ids(
     if let Some(ids) = candidate_ids {
         candidates.and_where(col_eq_any(VerCol::Id, ids.to_vec()));
     }
-    tx.query_all(&candidates)
-        .await
-        .map_err(orm_err)?
-        .into_iter()
-        .map(|row| row.try_get_by_index(0).map_err(orm_err))
-        .collect()
+    fetch_values(tx, &candidates).await
 }

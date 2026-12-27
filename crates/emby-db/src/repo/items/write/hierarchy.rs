@@ -4,7 +4,7 @@ use super::*;
 use crate::repo::items::version_locks::{
     clear_entity_provider_identity_tx, create_provisional_entity, lock_entities_ordered,
     lock_presentations_ordered, lock_version_scope_advisory, lock_versions_ordered_mixed,
-    move_presentation_to_entity, required_entity_id_for_version_tx,
+    move_presentation_to_entity, pin_library_key_share, required_entity_id_for_version_tx,
     split_version_into_singleton_presentation,
 };
 use crate::repo::user_data_key::sync_locked_entities_user_data_keys_orm;
@@ -120,7 +120,8 @@ pub async fn update_tv_episode_structure(
         // Take advisory locks first. Both the provisional copy and the final
         // update can check parent FKs, so lock old and new parents FOR SHARE
         // in the same ascending pass as the siblings locked FOR UPDATE.
-        let (presentation_id, _, _, _) = lock_version_scope_advisory(&tx, id).await?;
+        let (presentation_id, library_id, _, _) = lock_version_scope_advisory(&tx, id).await?;
+        pin_library_key_share(&tx, library_id).await?;
         let entity_id = required_entity_id_for_version_tx(&tx, id).await?;
         let candidates = sibling_ids(&tx, entity_id, presentation_id).await?;
         let old_parents = MediaEntities::find_by_id(entity_id)
@@ -136,10 +137,14 @@ pub async fn update_tv_episode_structure(
         }
         let mut siblings = lock_versions_ordered_mixed(&tx, &candidates, &parents).await?;
         siblings.retain(|(version, _)| candidates.binary_search(version).is_ok());
-        let mut presentations: Vec<_> = siblings.iter().map(|(_, p)| *p).collect();
-        presentations.push(presentation_id);
+        if !siblings.contains(&(id, presentation_id))
+            || required_entity_id_for_version_tx(&tx, id).await? != entity_id
+        {
+            tx.rollback().await.map_err(orm_err)?;
+            continue;
+        }
+        let presentations: Vec<_> = siblings.iter().map(|(_, p)| *p).collect();
         lock_presentations_ordered(&tx, &presentations).await?;
-        let entity_id = required_entity_id_for_version_tx(&tx, id).await?;
         lock_entities_ordered(&tx, &[entity_id]).await?;
 
         // An attach or split while waiting requires a new ordered lock pass.

@@ -6821,3 +6821,70 @@ async fn migration_duplicate_path_rolls_back_provider_attachment() -> anyhow::Re
     libraries::delete(&pool, library).await?;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn migration_attachment_keeps_reidentified_imdb_history_isolated() -> anyhow::Result<()> {
+    use crate::common::{empty_media_insert, insert_test_library};
+    use emby_db::repo::{items, libraries, users};
+
+    let pool = test_pool().await;
+    let tmdb = unique_tmdb().to_string();
+    let imdb = format!("tt{tmdb}");
+    let library = insert_test_library(&pool, &format!("reidentify-{tmdb}"), "movies").await;
+    let user = users::insert(
+        &pool,
+        &format!("reidentify-{tmdb}"),
+        "",
+        &json!({}),
+        &json!({}),
+    )
+    .await?;
+    let mut row = empty_media_insert("Original".into(), "Movie", library);
+    row.path = Some(format!("/{tmdb}/original.mkv"));
+    row.provider_ids = json!({"Imdb": imdb});
+    let first = row.insert_migrated_with_status(&pool).await?;
+    let old_key = format!("movie:imdb:{imdb}");
+    assert_eq!(migrated_identity(&pool, first.entity_id).await?.1, old_key);
+    sqlx::query(
+        "INSERT INTO user_item_data (user_id, data_key, play_count, played, is_favorite)
+         VALUES ($1, $2, 3, true, true)",
+    )
+    .bind(user)
+    .bind(&old_key)
+    .execute(&pool)
+    .await?;
+
+    // Manual replacement retains IMDb as a secondary provider but isolates
+    // its old watch state. Neither kind of attachment may revive that state.
+    let ids = json!({"Tmdb": tmdb, "Imdb": imdb});
+    let identified = items::apply_manual_identification(&pool, first.version_id, &ids).await?;
+    assert_eq!(identified.map(|v| v.0), Some(first.version_id));
+    let (providers, key, _) = migrated_identity(&pool, first.entity_id).await?;
+    assert_eq!(providers, ids);
+    assert_eq!(key, format!("movie:tmdb:{tmdb}"));
+    row.provider_ids = json!({"Tmdb": tmdb});
+    for locked in [false, true] {
+        if locked {
+            sqlx::query("UPDATE media_entities SET is_locked = true WHERE id = $1")
+                .bind(first.entity_id)
+                .execute(&pool)
+                .await?;
+        }
+        row.path = Some(format!("/{tmdb}/attached-{locked}.mkv"));
+        let attached = row.insert_migrated_with_status(&pool).await?;
+        assert_eq!(attached.entity_id, first.entity_id);
+        assert_ne!(attached.version_id, first.version_id);
+        assert_eq!(attached.preserved_locked_target, locked);
+        let state: Vec<(String, i32, bool, bool)> = sqlx::query_as(
+            "SELECT data_key, play_count, played, is_favorite FROM user_item_data WHERE user_id=$1",
+        )
+        .bind(user)
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(state, [(old_key.clone(), 3, true, true)]);
+    }
+    users::delete(&pool, user).await?;
+    libraries::delete(&pool, library).await?;
+    Ok(())
+}

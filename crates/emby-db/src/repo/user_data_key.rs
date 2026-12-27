@@ -16,7 +16,7 @@ use crate::{
         user_item_data::{Column as DataCol, Entity as UserItemData},
         users::{Column as UserCol, Entity as Users},
     },
-    orm::{col_eq_any, orm_db, orm_err},
+    orm::{col_eq_any, fetch_all, fetch_rows, orm_db, orm_err},
 };
 use emby_core::error::AppResult;
 use sea_orm::{
@@ -516,50 +516,27 @@ pub fn has_trusted_provider_conflict(
     !matched
 }
 
-/// Local identity observed during resolution, including evidence that the
-/// source may lack (e.g. a direct Episode ID without a SeriesId).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MigrationTarget {
-    pub version_id: i64,
-    pub user_data_key: String,
-    provider_ids: JsonValue,
-    series_id: Option<i64>,
-    series_key: Option<String>,
-    series_provider_ids: Option<JsonValue>,
-    parent_index_number: Option<i32>,
-    index_number: Option<i32>,
-}
-
-#[derive(FromQueryResult)]
-struct MigrationTargetQueryRow {
-    version_id: i64,
-    user_data_key: String,
-    provider_ids: JsonValue,
-    series_id: Option<i64>,
-    series_key: Option<String>,
-    series_provider_ids: Option<JsonValue>,
-    parent_index_number: Option<i32>,
-    index_number: Option<i32>,
-}
-
-impl From<MigrationTargetQueryRow> for MigrationTarget {
-    fn from(row: MigrationTargetQueryRow) -> Self {
-        Self {
-            version_id: row.version_id,
-            user_data_key: row.user_data_key,
-            provider_ids: row.provider_ids,
-            series_id: row.series_id,
-            series_key: row.series_key,
-            series_provider_ids: row.series_provider_ids,
-            parent_index_number: row.parent_index_number,
-            index_number: row.index_number,
-        }
+query_result! {
+    /// Local identity observed during resolution, including evidence that the
+    /// source may lack (e.g. a direct Episode ID without a SeriesId).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct MigrationTarget {
+        pub version_id: i64,
+        pub user_data_key: String,
+        provider_ids: JsonValue,
+        series_id: Option<i64>,
+        series_key: Option<String>,
+        series_provider_ids: Option<JsonValue>,
+        parent_index_number: Option<i32>,
+        index_number: Option<i32>,
     }
+    #[derive(FromQueryResult)]
+    struct MigrationTargetQueryRow;
 }
 
 // Both optimistic migration snapshots and locked key sync resolve series_id
 // through the parent version, including children with no local Series.
-fn entity_identity_query() -> SelectStatement {
+pub(crate) fn entity_identity_query() -> SelectStatement {
     Query::select()
         .columns(
             [
@@ -609,10 +586,7 @@ pub async fn migration_targets_for_versions(
             Expr::col((MediaVersions, VerCol::EntityId)).equals((MediaEntities, EntCol::Id)),
         )
         .and_where(col_eq_any(VerCol::Id, version_ids.to_vec()));
-    let rows = MigrationTargetQueryRow::find_by_statement(DbBackend::Postgres.build(&query))
-        .all(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
+    let rows = fetch_rows::<MigrationTargetQueryRow>(&orm_db(pool), &query).await?;
     Ok(rows
         .into_iter()
         .map(|row| (row.version_id, row.into()))
@@ -1108,14 +1082,8 @@ async fn deferred_candidates_orm(
             WHERE e.primary_version_id IS NOT NULL
             ORDER BY hits.slot, e.date_created, e.id"#;
     // arch-guard: allow-raw-sql(PG18 jsonb_to_recordset provider and series-hierarchy deferred candidate lookup)
-    let landed = LandedCandidateOrm::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        sql,
-        [payload.into()],
-    ))
-    .all(tx)
-    .await
-    .map_err(orm_err)?;
+    let stmt = Statement::from_sql_and_values(DbBackend::Postgres, sql, [payload.into()]);
+    let landed = fetch_all::<LandedCandidateOrm>(tx, stmt).await?;
 
     let mut by_slot: HashMap<i64, Vec<MigrationTarget>> = HashMap::new();
     for row in landed {
@@ -1586,7 +1554,7 @@ fn plan_key_sync(
     rows: Vec<EntityIdentityQueryRow>,
     extra: &KeySyncExtra,
     mode: KeySyncMode,
-    merge_aliases_for: Option<i64>,
+    migration_aliases: Option<(i64, &[String])>,
 ) -> KeySyncPlan {
     let repointed_set: HashSet<i64> = extra.repointed_descendant_ids.iter().copied().collect();
     let reidentify_set: HashSet<i64> = extra.reidentify_entity_ids.iter().copied().collect();
@@ -1614,11 +1582,12 @@ fn plan_key_sync(
         final_key_by_entity.insert(row.id, derived.canonical_key.clone());
         if derived.canonical_key == row.user_data_key {
             if mode == KeySyncMode::Enrich
-                && merge_aliases_for == Some(row.id)
+                && let Some((owner, added_aliases)) = migration_aliases
+                && owner == row.id
                 && !reidentify_set.contains(&row.id)
             {
                 for alias in derived.alias_keys {
-                    if !forbidden_set.contains(alias.as_str()) {
+                    if added_aliases.contains(&alias) && !forbidden_set.contains(alias.as_str()) {
                         merge_old_keys.push(alias);
                         merge_new_keys.push(derived.canonical_key.clone());
                     }
@@ -1693,10 +1662,12 @@ pub(crate) async fn sync_locked_entities_user_data_keys_orm(
 }
 
 /// Migration can add aliases without changing the survivor's canonical key.
-/// Merge those aliases and any descendant changes in one ordered batch.
+/// Only aliases first accepted by this attachment are eligible. Older aliases
+/// may still have history deliberately isolated by Reidentify.
 pub(crate) async fn sync_migrated_keys(
     tx: &DatabaseTransaction,
     owner: i64,
+    added_aliases: &[String],
     mut descendants: Vec<i64>,
 ) -> AppResult<()> {
     descendants.push(owner);
@@ -1705,7 +1676,7 @@ pub(crate) async fn sync_migrated_keys(
         &descendants,
         &KeySyncExtra::default(),
         KeySyncMode::Enrich,
-        Some(owner),
+        Some((owner, added_aliases)),
     )
     .await
 }
@@ -1715,7 +1686,7 @@ async fn sync_locked_keys(
     entity_ids: &[i64],
     extra: &KeySyncExtra,
     mode: KeySyncMode,
-    merge_aliases_for: Option<i64>,
+    migration_aliases: Option<(i64, &[String])>,
 ) -> AppResult<()> {
     if entity_ids.is_empty() && extra.absorbed_source_keys.is_empty() {
         return Ok(());
@@ -1730,11 +1701,8 @@ async fn sync_locked_keys(
             key_sync_entity_ids(entity_ids, extra),
         ))
         .order_by((MediaEntities, EntCol::Id), Order::Asc);
-    let rows = EntityIdentityQueryRow::find_by_statement(DbBackend::Postgres.build(&query))
-        .all(tx)
-        .await
-        .map_err(orm_err)?;
-    let plan = plan_key_sync(rows, extra, mode, merge_aliases_for);
+    let rows = fetch_rows(tx, &query).await?;
+    let plan = plan_key_sync(rows, extra, mode, migration_aliases);
 
     if !plan.update_ids.is_empty() {
         // PostgreSQL expands these equal-length arrays in lockstep. Publish all

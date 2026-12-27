@@ -1,15 +1,13 @@
 use std::collections::BTreeSet;
 
 use sea_orm::{
-    ColumnTrait, Condition, DatabaseTransaction, EntityTrait, ExprTrait, FromQueryResult,
-    QueryFilter, QuerySelect, Set, TransactionTrait,
+    ColumnTrait, DatabaseTransaction, EntityTrait, FromQueryResult, QueryFilter, QuerySelect,
+    TransactionTrait,
 };
 
 use super::*;
-use crate::entities::media_entity_provider_ids::{
-    ActiveModel as ProviderBinding, Column as ProviderCol, Entity as Providers,
-};
-use crate::repo::items::{version_locks as locks, versions};
+use crate::orm::fetch_optional_row;
+use crate::repo::items::{provider_bindings, version_locks as locks, versions};
 use crate::repo::user_data_key::{
     cross_library_scopes_for_provider_ids, merge_content_keys_in_tx_orm,
 };
@@ -92,41 +90,36 @@ struct ProviderOwner {
     primary_version_id: Option<i64>,
     provider_ids: JsonValue,
     user_data_key: String,
+    series_provider_ids: Option<JsonValue>,
+    parent_index_number: Option<i32>,
+    index_number: Option<i32>,
 }
 
-/// Even an incompatible owner (including a season in another series) keeps
-/// its library-wide binding. Exclude those IDs before deriving any keys.
-async fn unclaimed_provider_ids(
-    tx: &DatabaseTransaction,
-    row: &MediaItemInsert,
-    identities: &[(String, String)],
-) -> AppResult<JsonValue> {
-    let mut providers = row.provider_ids.clone();
-    if identities.is_empty() {
-        return Ok(providers);
-    }
-    let mut matches = Condition::any();
-    for (provider, external_id) in identities {
-        matches = matches.add(
-            ProviderCol::Provider
-                .eq(provider.as_str())
-                .and(ProviderCol::ExternalId.eq(external_id.as_str())),
+impl ProviderOwner {
+    fn added_aliases(&self, row: &MediaItemInsert, accepted: Option<&JsonValue>) -> Vec<String> {
+        // Mirror the JSON object merge and optional coordinate updates in
+        // write_entity_metadata, using only providers that survived binding.
+        let before = user_data_key::derive_entity_user_data_keys(
+            self.id,
+            &row.item_type,
+            &self.provider_ids,
+            self.series_provider_ids.as_ref(),
+            self.parent_index_number,
+            self.index_number,
         );
+        let mut after = user_data_key::derive_entity_user_data_keys(
+            self.id,
+            &row.item_type,
+            &merge_entity_extra_data(&self.provider_ids, accepted, &[]),
+            self.series_provider_ids.as_ref(),
+            row.parent_index_number.or(self.parent_index_number),
+            row.index_number.or(self.index_number),
+        );
+        after
+            .alias_keys
+            .retain(|key| !before.alias_keys.contains(key));
+        after.alias_keys
     }
-    let claimed = Providers::find()
-        .select_only()
-        .column(ProviderCol::Provider)
-        .filter(ProviderCol::LibraryId.eq(row.library_id))
-        .filter(ProviderCol::MediaType.eq(row.item_type.as_str()))
-        .filter(matches)
-        .into_tuple::<String>()
-        .all(tx)
-        .await
-        .map_err(orm_err)?;
-    if let Some(ids) = providers.as_object_mut() {
-        ids.retain(|name, _| !claimed.contains(&name.to_ascii_lowercase()));
-    }
-    Ok(providers)
 }
 
 struct MigrationPlan {
@@ -155,31 +148,30 @@ impl MigrationPlan {
         identities: &[(String, String)],
         series: Option<JsonValue>,
     ) -> AppResult<Self> {
-        let owner_id = versions::matching_provider_owner(
+        let owner_id = provider_bindings::matching_provider_owner(
             tx,
             row.library_id,
             &row.item_type,
-            versions::ProviderSource::Incoming {
+            provider_bindings::ProviderSource::Incoming {
                 series_id: row.series_id,
             },
             identities,
         )
         .await?;
         let owner = if let Some(id) = owner_id {
-            MediaEntities::find_by_id(id)
-                .select_only()
-                .columns([
-                    EntCol::Id,
-                    EntCol::SeriesId,
-                    EntCol::IsLocked,
-                    EntCol::PrimaryVersionId,
-                    EntCol::ProviderIds,
-                    EntCol::UserDataKey,
-                ])
-                .into_model::<ProviderOwner>()
-                .one(tx)
-                .await
-                .map_err(orm_err)?
+            let mut query = user_data_key::entity_identity_query();
+            query
+                .columns(
+                    [
+                        EntCol::Id,
+                        EntCol::SeriesId,
+                        EntCol::IsLocked,
+                        EntCol::PrimaryVersionId,
+                    ]
+                    .map(|col| (MediaEntities, col)),
+                )
+                .and_where(EntCol::Id.eq(id));
+            fetch_optional_row::<ProviderOwner>(tx, &query).await?
         } else {
             None
         };
@@ -195,9 +187,9 @@ impl MigrationPlan {
                 &target.provider_ids,
             ));
             if target.series_id != series_version(row)
-                && let Some(ids) = series_providers(tx, target.series_id).await?
+                && let Some(ids) = &target.series_provider_ids
             {
-                scopes.extend(cross_library_scopes_for_provider_ids("Series", &ids));
+                scopes.extend(cross_library_scopes_for_provider_ids("Series", ids));
             }
             if row.item_type == "Series" {
                 // Enriching the show can promote keys of existing children.
@@ -307,7 +299,14 @@ impl MigrationPlan {
         if let Some(owner) = self.owner {
             return attach_to_owner(tx, row, extracted, identities, owner, self.descendants).await;
         }
-        let providers = unclaimed_provider_ids(tx, row, identities).await?;
+        let providers = provider_bindings::unclaimed_provider_ids(
+            tx,
+            row.library_id,
+            &row.item_type,
+            identities,
+            row.provider_ids.clone(),
+        )
+        .await?;
         let keys = insert_keys(row, &providers, self.series.as_ref());
         let (version_id, entity_id) = insert_new_entity(
             tx,
@@ -318,22 +317,15 @@ impl MigrationPlan {
             InsertMode::Migration,
         )
         .await?;
-        let bindings = user_data_key::trusted_provider_pairs_from_json(&providers);
-        if !bindings.is_empty() {
-            let bindings = bindings
-                .into_iter()
-                .map(|(provider, external_id)| ProviderBinding {
-                    entity_id: Set(entity_id),
-                    library_id: Set(row.library_id),
-                    media_type: Set(row.item_type.clone()),
-                    provider: Set(provider),
-                    external_id: Set(external_id),
-                });
-            Providers::insert_many(bindings)
-                .exec_without_returning(tx)
-                .await
-                .map_err(orm_err)?;
-        }
+        provider_bindings::insert_bindings(
+            tx,
+            entity_id,
+            row.library_id,
+            &row.item_type,
+            user_data_key::trusted_provider_pairs_from_json(&providers),
+            false,
+        )
+        .await?;
         if !keys.alias_keys.is_empty() {
             let targets = vec![keys.canonical_key; keys.alias_keys.len()];
             merge_content_keys_in_tx_orm(tx, &keys.alias_keys, &targets).await?;
@@ -359,8 +351,10 @@ async fn attach_to_owner(
     } else {
         insert_singleton(tx, row, extracted, InsertMode::Migration, owner.id).await?
     };
-    if !owner.is_locked {
-        let providers = versions::bind_canonical_provider_ids(
+    let added_aliases = if owner.is_locked {
+        Vec::new()
+    } else {
+        let providers = provider_bindings::bind_canonical_provider_ids(
             tx,
             owner.id,
             row.library_id,
@@ -377,8 +371,9 @@ async fn attach_to_owner(
             ..Default::default()
         };
         write_entity_metadata(tx, owner.id, &update, providers.as_ref(), false).await?;
-    }
-    user_data_key::sync_migrated_keys(tx, owner.id, descendants).await?;
+        owner.added_aliases(row, providers.as_ref())
+    };
+    user_data_key::sync_migrated_keys(tx, owner.id, &added_aliases, descendants).await?;
     Ok(MigrationWrite {
         version_id,
         entity_id: owner.id,

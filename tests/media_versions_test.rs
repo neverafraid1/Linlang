@@ -730,6 +730,46 @@ async fn seaorm_version_locks_mixed_mode_and_presentation_split_preserve_primary
     assert_eq!((primary, index, group), (second, 2, None));
 
     assert_eq!(merge().await?, original);
+
+    // Change only the presentation while the hierarchy edit waits. Both
+    // sibling IDs and the entity stay fixed, so checking those alone would
+    // detach from the stale presentation or fail the split.
+    let mut barrier = pool.begin().await?;
+    let pid =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM media_versions WHERE id=$1 FOR UPDATE")
+            .bind(first)
+            .fetch_one(&mut *barrier)
+            .await?;
+    let (edited, moved) = tokio::join!(edit(first, 3), async {
+        let (_, query) = crate::common::wait_for_blocked_query(&mut barrier, pid).await?;
+        assert!(
+            query.contains("media_versions") && query.contains("FOR UPDATE"),
+            "{query}"
+        );
+        let singleton: i64 = sqlx::query_scalar(
+            "INSERT INTO media_presentations (entity_id, library_id) VALUES ($1,$2) RETURNING id",
+        )
+        .bind(original.0)
+        .bind(library)
+        .fetch_one(&mut *barrier)
+        .await?;
+        sqlx::query("UPDATE media_versions SET presentation_id=$1, source_group=NULL WHERE id=$2")
+            .bind(singleton)
+            .bind(first)
+            .execute(&mut *barrier)
+            .await?;
+        barrier.commit().await?;
+        anyhow::Ok(singleton)
+    });
+    let singleton = moved?;
+    assert_eq!(edited?, items::EpisodeStructureUpdate::IdentityReset);
+    let (detached, presentation, primary, index, group) = state(first).await?;
+    assert_ne!(detached, original.0);
+    assert_eq!(
+        (presentation, primary, index, group),
+        (singleton, first, 3, None)
+    );
+    assert_eq!(state(second).await?, original);
     sqlx::query("DELETE FROM libraries WHERE id = $1")
         .bind(library)
         .execute(&pool)
@@ -1397,4 +1437,70 @@ async fn manual_version_merge_validates_inside_transaction_and_reclaims_orphan_e
         .execute(&pool)
         .await
         .expect("Cannot remove test library");
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn redirect_replans_when_a_share_locked_target_version_joins_the_source() -> anyhow::Result<()>
+{
+    use crate::common::{insert_test_library, wait_for_blocked_query};
+    use items::AttachCanonicalOutcome::{Attached, TargetChanged};
+
+    let pool = test_pool_with_size(3).await;
+    let suffix = Uuid::new_v4().to_string();
+    let library = insert_test_library(&pool, &format!("redirect-{suffix}"), "movies").await;
+    let movie = |name: &str, group: &str| {
+        movie_version(library, name, &format!("/{suffix}/{name}.mkv"), group)
+    };
+    // The lowest version ID is the first row in the mixed lock pass.
+    let (source, source_entity, _) =
+        items::insert_with_status(&pool, &movie("source", "a")).await?;
+    let moved = items::insert(&pool, &movie("moving", "b")).await?;
+    let (target, target_entity, _) =
+        items::insert_with_status(&pool, &movie("target", "b")).await?;
+    items::update_metadata(&pool, target, &tmdb_update("target", &suffix)).await?;
+    let providers = json!({"Tmdb": suffix});
+    let mut barrier = pool.begin().await?;
+    let pid =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM media_versions WHERE id=$1 FOR UPDATE")
+            .bind(source)
+            .fetch_one(&mut *barrier)
+            .await?;
+    let attach =
+        || items::attach_version_to_existing_entity(&pool, source, target_entity, &providers, None);
+    let (outcome, movement) = tokio::join!(attach(), async {
+        let (_, query) = wait_for_blocked_query(&mut barrier, pid).await?;
+        assert!(
+            query.contains("media_versions") && query.contains("FOR UPDATE"),
+            "{query}"
+        );
+        // Simulate a manual merge after the plan has classified 'moved' as
+        // FOR SHARE. The target survives and still owns the same provider.
+        sqlx::query(
+            "UPDATE media_versions v SET entity_id=s.entity_id, presentation_id=s.presentation_id,
+                    source_group=s.source_group FROM media_versions s WHERE s.id=$1 AND v.id=$2",
+        )
+        .bind(source)
+        .bind(moved)
+        .execute(&mut *barrier)
+        .await?;
+        barrier.commit().await?;
+        anyhow::Ok(())
+    });
+    movement?;
+    assert_eq!(outcome?, TargetChanged);
+    let owner: i64 = sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id=$1")
+        .bind(moved)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(owner, source_entity);
+    assert_eq!(attach().await?, Attached(source));
+    let members: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM media_versions WHERE entity_id=$1 ORDER BY id")
+            .bind(target_entity)
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(members, [source, moved, target]);
+    emby_db::repo::libraries::delete(&pool, library).await?;
+    Ok(())
 }

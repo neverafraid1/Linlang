@@ -1,10 +1,12 @@
 //! Repository for canonical metadata entities, local presentation groups, and
 //! their playable media versions.
 
+mod cleanup;
 mod counts;
 mod episodes;
 mod hierarchy;
 mod lookup;
+mod provider_bindings;
 mod query;
 mod series_metadata;
 mod sort;

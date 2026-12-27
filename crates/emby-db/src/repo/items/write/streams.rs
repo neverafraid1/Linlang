@@ -9,22 +9,48 @@ use crate::entities::media_versions::{Column as VerCol, Entity as MediaVersions}
 use crate::orm::{orm_db, orm_err};
 use crate::repo::items::version_locks::begin_version_change;
 
-async fn lock_media_streams(tx: &DatabaseTransaction, id: i64) -> AppResult<Vec<JsonValue>> {
-    // FOR NO KEY UPDATE serializes stream edits but permits ownership checks
-    // on a concurrently promoted sibling. Probes never change a version key.
-    let streams = MediaVersions::find_by_id(id)
+enum StreamWrite {
+    Edit,
+    Probe,
+}
+
+async fn lock_media_streams(
+    tx: &DatabaseTransaction,
+    id: i64,
+    write: StreamWrite,
+) -> AppResult<Option<(JsonValue, Vec<JsonValue>)>> {
+    let query = MediaVersions::find_by_id(id)
         .select_only()
-        .column(VerCol::MediaStreams)
-        .lock(LockType::NoKeyUpdate)
-        .into_tuple::<JsonValue>()
+        .column(VerCol::MediaStreams);
+    let query = match write {
+        StreamWrite::Edit => query.column(VerCol::MediaSources).lock_exclusive(),
+        // Probes replace sources. Skip the wide stored JSON and permit FK
+        // ownership checks on a concurrently promoted sibling.
+        StreamWrite::Probe => query
+            .column_as(Expr::cust("'[]'::jsonb"), "media_sources")
+            .lock(LockType::NoKeyUpdate),
+    };
+    let current = query
+        .into_tuple::<(JsonValue, JsonValue)>()
         .one(tx)
         .await
-        .map_err(orm_err)?
-        .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
-    Ok(match streams {
-        JsonValue::Array(streams) => streams,
-        _ => Vec::new(),
-    })
+        .map_err(orm_err)?;
+    Ok(current.map(|(streams, sources)| {
+        let streams = match streams {
+            JsonValue::Array(streams) => streams,
+            _ => Vec::new(),
+        };
+        (sources, streams)
+    }))
+}
+
+fn reserve_subtitle_index(used: &mut HashSet<i64>, last: &mut i64) -> i64 {
+    loop {
+        *last = last.checked_add(1).unwrap_or(0);
+        if used.insert(*last) {
+            return *last;
+        }
+    }
 }
 
 /// Probes retain even legacy path-only tracks. This broader preservation
@@ -46,15 +72,15 @@ pub(in crate::repo::items) fn merge_external_subtitles(
     existing: Vec<JsonValue>,
 ) -> JsonValue {
     let mut streams = probed.as_array().cloned().unwrap_or_default();
-    let mut paths: std::collections::HashSet<_> = streams
+    let mut paths: HashSet<_> = streams
         .iter()
         .filter_map(|s| s.get("Path")?.as_str().map(str::to_owned))
         .collect();
-    let mut indices: std::collections::HashSet<_> = streams
+    let mut indices: HashSet<_> = streams
         .iter()
         .filter_map(|s| s.get("Index")?.as_i64())
         .collect();
-    let mut next = indices.iter().copied().max().unwrap_or(-1) + 1;
+    let mut last = indices.iter().copied().max().unwrap_or(-1);
     for mut subtitle in existing.into_iter().filter(is_external_subtitle) {
         if let Some(path) = subtitle.get("Path").and_then(JsonValue::as_str)
             && !paths.insert(path.to_owned())
@@ -67,11 +93,7 @@ pub(in crate::repo::items) fn merge_external_subtitles(
             .and_then(JsonValue::as_i64)
             .is_some_and(|index| indices.insert(index))
         {
-            while !indices.insert(next) {
-                next += 1;
-            }
-            subtitle["Index"] = JsonValue::from(next);
-            next += 1;
+            subtitle["Index"] = JsonValue::from(reserve_subtitle_index(&mut indices, &mut last));
         }
         streams.push(subtitle);
     }
@@ -193,15 +215,9 @@ pub(super) fn reconcile_external_subtitle_streams(
         result.push(updated);
     }
 
-    let mut next = used.iter().copied().max().unwrap_or(-1);
+    let mut last = used.iter().copied().max().unwrap_or(-1);
     for mut stream in pending {
-        loop {
-            next = next.checked_add(1).unwrap_or(0);
-            if used.insert(next) {
-                break;
-            }
-        }
-        stream["Index"] = JsonValue::from(next);
+        stream["Index"] = JsonValue::from(reserve_subtitle_index(&mut used, &mut last));
         result.push(stream);
     }
     Some(result)
@@ -247,6 +263,36 @@ fn stream_update(id: i64, sources: JsonValue, streams: JsonValue) -> UpdateState
         .take()
 }
 
+async fn save_stream_edit(
+    tx: &DatabaseTransaction,
+    id: i64,
+    mut sources: JsonValue,
+    streams: Vec<JsonValue>,
+) -> AppResult<()> {
+    let streams = JsonValue::Array(streams);
+    sync_source_streams(&mut sources, &streams);
+    tx.execute(&stream_update(id, sources, streams))
+        .await
+        .map_err(orm_err)?;
+    Ok(())
+}
+
+/// Run the edit against the current version row, serialized with probes.
+pub async fn edit_media_streams<T>(
+    pool: &PgPool,
+    version_id: i64,
+    edit: impl FnOnce(&mut Vec<JsonValue>) -> AppResult<T>,
+) -> AppResult<T> {
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let (sources, mut streams) = lock_media_streams(&tx, version_id, StreamWrite::Edit)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Item {version_id} not found")))?;
+    let result = edit(&mut streams)?;
+    save_stream_edit(&tx, version_id, sources, streams).await?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok(result)
+}
+
 async fn sync_scanner_subtitles(
     db: &DatabaseConnection,
     version_id: i64,
@@ -254,30 +300,18 @@ async fn sync_scanner_subtitles(
     managed_subtitles_dir: Option<&Path>,
 ) -> AppResult<bool> {
     let tx = db.begin().await.map_err(orm_err)?;
-    let current = MediaVersions::find_by_id(version_id)
-        .select_only()
-        .columns([VerCol::MediaSources, VerCol::MediaStreams])
-        .lock_exclusive()
-        .into_tuple::<(JsonValue, JsonValue)>()
-        .one(&tx)
-        .await
-        .map_err(orm_err)?;
-    let Some((mut sources, streams)) = current else {
-        tx.commit().await.map_err(orm_err)?;
-        return Ok(false);
-    };
-    let existing = streams.as_array().map(Vec::as_slice).unwrap_or_default();
-    let Some(updated_streams) =
-        reconcile_external_subtitle_streams(existing, desired, managed_subtitles_dir)
+    let Some((sources, existing)) = lock_media_streams(&tx, version_id, StreamWrite::Edit).await?
     else {
         tx.commit().await.map_err(orm_err)?;
         return Ok(false);
     };
-    let streams = JsonValue::Array(updated_streams);
-    sync_source_streams(&mut sources, &streams);
-    tx.execute(&stream_update(version_id, sources, streams))
-        .await
-        .map_err(orm_err)?;
+    let Some(updated_streams) =
+        reconcile_external_subtitle_streams(&existing, desired, managed_subtitles_dir)
+    else {
+        tx.commit().await.map_err(orm_err)?;
+        return Ok(false);
+    };
+    save_stream_edit(&tx, version_id, sources, updated_streams).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok(true)
 }
@@ -301,11 +335,15 @@ pub async fn update_media_info(
     // instead promote any sibling, which must be locked before the entity.
     let db = orm_db(pool);
     let tx = if run_time_ticks.is_some() {
-        db.begin().await.map_err(orm_err)?
+        let tx = db.begin().await.map_err(orm_err)?;
+        pin_version_libraries(&tx, &[id], None).await?;
+        tx
     } else {
         begin_version_change(&db, &[id]).await?
     };
-    let existing = lock_media_streams(&tx, id).await?;
+    let (_, existing) = lock_media_streams(&tx, id, StreamWrite::Probe)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
     let merged = merge_external_subtitles(media_streams, existing);
     let mut sources = media_sources.clone();
     if merged != *media_streams {

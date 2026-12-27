@@ -1,8 +1,6 @@
 //! Leaf visibility & parental-rating filter builders shared across `emby-db`
 //! repositories without upward dependencies on `repo::items`.
 
-use sqlx::{Postgres, QueryBuilder};
-
 /// Per-user visibility policy (`MaxParentalRating` + `BlockedTags`) enforced
 /// consistently across items, people, taxonomy, TV folder counts, scrobble
 /// sync, and library root counts.
@@ -179,46 +177,6 @@ pub(crate) fn positional_policy_filter(
         inclusive,
     );
     (tags, predicate)
-}
-
-pub(crate) fn push_parental_rating_filter(
-    qb: &mut QueryBuilder<Postgres>,
-    alias: &'static str,
-    limit: Option<i32>,
-) {
-    if let Some(limit) = limit {
-        if limit < 0 {
-            qb.push(" AND FALSE");
-        } else {
-            qb.push(" AND (")
-                .push(inherited_parental_rating_value_sql(alias))
-                .push(") <= ")
-                .push_bind(limit);
-        }
-    }
-}
-
-pub(crate) fn push_normalized_tag_filter(
-    qb: &mut QueryBuilder<Postgres>,
-    alias: &'static str,
-    tags: Option<Vec<String>>,
-    inclusive: bool,
-) {
-    let Some(tags) = tags else { return };
-    // Keep both partial GIN predicates visible to generic plans.
-    if inclusive {
-        qb.push(format!(
-            " AND jsonb_typeof({alias}.tags) = 'array' AND {alias}.tags <> '[]'::jsonb \
-             AND linlang_normalized_text_array({alias}.tags) ?| "
-        ))
-        .push_bind(tags);
-    } else {
-        qb.push(format!(
-            " AND NOT (linlang_normalized_text_array({alias}.tags) ?| "
-        ))
-        .push_bind(tags)
-        .push(")");
-    }
 }
 
 /// Builds a composable SeaORM `Condition` enforcing `MaxParentalRating` and

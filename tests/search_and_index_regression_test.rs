@@ -910,7 +910,7 @@ async fn assert_catalog_search_plans(
         items::query_items(pool, &query).await.unwrap();
         let sql: String = sqlx::query_scalar(
             "SELECT statement FROM pg_prepared_statements
-             WHERE statement LIKE 'SELECT COUNT(*) FROM media_entities media_items %'",
+             WHERE statement LIKE 'SELECT COUNT(*) FROM \"media_entities\" AS \"media_items\" %'",
         )
         .fetch_one(pool)
         .await
@@ -1514,7 +1514,7 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
     check_page!(
         "Home Latest",
         items::query_items(&capture, &latest),
-        [movies, &visible, 0_i64, 20_i64],
+        [movies, &visible, 20_i64, 0_i64],
         20,
         &[&[
             "media_entities_library_type_created_idx",
@@ -1582,8 +1582,8 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
             &person_ids,
             movies,
             &visible,
-            0_i64,
-            20_i64
+            20_i64,
+            0_i64
         ],
         1,
         credit_index,
@@ -1692,7 +1692,7 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
     check_page!(
         "Show seasons",
         items::query_items(&capture, &seasons),
-        [&visible, series, "Season", 0_i64, 20_i64],
+        [&visible, series, "Season", 20_i64, 0_i64],
         2,
         &[&["media_entities_series_idx"]],
     );
@@ -1705,7 +1705,7 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
     check_page!(
         "Season episodes",
         items::query_items(&capture, &episodes),
-        [&visible, season, season, "Episode", 0_i64, 20_i64],
+        [&visible, season, season, 20_i64, 0_i64],
         10,
         &[
             &[
@@ -1964,8 +1964,8 @@ async fn test_pg18_catalog_cjk_unigram_index_and_single_pass_count() {
         .bind(&visible_libs)
         .bind("猫")
         .bind("%猫%")
-        .bind(0_i64)
         .bind(1_i64)
+        .bind(0_i64)
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -2039,8 +2039,8 @@ async fn test_pg18_catalog_cjk_unigram_index_and_single_pass_count() {
         .bind(&visible_libs)
         .bind("蝙蝠侠")
         .bind("%蝙蝠侠%")
-        .bind(0_i64)
         .bind(10_i64)
+        .bind(0_i64)
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -2077,8 +2077,8 @@ async fn test_pg18_catalog_cjk_unigram_index_and_single_pass_count() {
         .bind("%猫%")
         .bind("貓")
         .bind("%貓%")
-        .bind(0_i64)
         .bind(10_i64)
+        .bind(0_i64)
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -2817,8 +2817,8 @@ async fn library_date_created_desc_deep_offset_uses_covering_index_only_scan() {
         )))
         .bind(lib_id)
         .bind(vec![lib_id])
-        .bind(40_i64)
         .bind(10_i64)
+        .bind(40_i64)
         .fetch_one(&mut *tx)
         .await
         .unwrap();

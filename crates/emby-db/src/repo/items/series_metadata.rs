@@ -15,7 +15,7 @@ use crate::{
         media_entities::{Column as EntCol, Entity as MediaEntities},
         media_versions::{Column as VerCol, Entity as MediaVersions},
     },
-    orm::{orm_db, orm_err},
+    orm::{col_eq_any, orm_db, orm_err},
     repo::search_index::entity_search_and_sort_keys,
 };
 
@@ -138,24 +138,42 @@ async fn propagate_extra_name_in_tx(
         return Ok(());
     }
 
-    // The text-key extractor returns SQL NULL for non-objects as well as missing keys.
-    // arch-guard: allow-raw-sql(PG18 jsonb_set with a bound key and RETURNING changed search inputs)
-    let stmt = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        r#"UPDATE media_entities
-           SET extra_data = jsonb_set(
-                   CASE WHEN jsonb_typeof(extra_data) = 'object' THEN extra_data ELSE '{}'::jsonb END,
-                   ARRAY[$2::text], to_jsonb($3::text), true
-               ),
-               date_modified = NOW()
-           WHERE id = ANY($1)
-             AND (extra_data ->> $2::text) IS DISTINCT FROM $3::text
-           RETURNING id, name, original_title, sort_name, extra_data"#,
-        [locked_ids.into(), extra_key.into(), new_name.into()],
-    );
-    let rows = EntitySearchKeyRow::find_by_statement(stmt)
-        .all(tx)
+    // SeaQuery treats brackets as quotes, so bind the entire jsonb_set path.
+    let path = sea_orm::Value::from(vec![extra_key.to_owned()]);
+    let mut update_stmt = Query::update();
+    update_stmt
+        .table(MediaEntities)
+        .value(
+            EntCol::ExtraData,
+            Expr::cust_with_values(
+                "jsonb_set( \
+                    CASE WHEN jsonb_typeof(extra_data) = 'object' THEN extra_data ELSE '{}'::jsonb END, \
+                    $1::text[], to_jsonb($2::text), true \
+                )",
+                [path, new_name.into()],
+            ),
+        )
+        .value(EntCol::DateModified, Expr::current_timestamp())
+        .and_where(col_eq_any(EntCol::Id, locked_ids))
+        // The text-key extractor returns SQL NULL for non-objects as well as missing keys.
+        .and_where(Expr::cust_with_values(
+            "(extra_data ->> $1::text) IS DISTINCT FROM $2::text",
+            [extra_key, new_name],
+        ))
+        .returning(Query::returning().columns([
+            EntCol::Id,
+            EntCol::Name,
+            EntCol::OriginalTitle,
+            EntCol::SortName,
+            EntCol::ExtraData,
+        ]));
+    let rows = tx
+        .query_all(&update_stmt)
         .await
+        .map_err(orm_err)?
+        .into_iter()
+        .map(|row| EntitySearchKeyRow::from_query_result(&row, ""))
+        .collect::<Result<Vec<_>, _>>()
         .map_err(orm_err)?;
     refresh_entity_search_keys_tx(tx, rows).await
 }

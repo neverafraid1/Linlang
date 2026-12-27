@@ -14,21 +14,18 @@ use crate::{
         media_entities::{Column as EntCol, Entity as MediaEntities},
         media_versions::{Column as VerCol, Entity as MediaVersions},
     },
-    orm::{col_eq_any, orm_db, orm_err},
+    orm::{col_eq_any, fetch_all, fetch_optional_row, orm_db, orm_err},
     repo::{libraries::MetadataTargets, search_index::entity_search_and_sort_keys},
 };
 
-pub struct SeriesHierarchy {
-    pub provider_ids: Value,
-    pub parent_index_number: Option<i32>,
-    pub index_number: Option<i32>,
-}
-
-#[derive(FromQueryResult)]
-struct SeriesHierarchyQueryRow {
-    provider_ids: Value,
-    parent_index_number: Option<i32>,
-    index_number: Option<i32>,
+query_result! {
+    pub struct SeriesHierarchy {
+        pub provider_ids: Value,
+        pub parent_index_number: Option<i32>,
+        pub index_number: Option<i32>,
+    }
+    #[derive(FromQueryResult)]
+    struct SeriesHierarchyQueryRow;
 }
 
 pub async fn series_hierarchy(pool: &PgPool, item_id: i64) -> AppResult<Option<SeriesHierarchy>> {
@@ -58,15 +55,11 @@ pub async fn series_hierarchy(pool: &PgPool, item_id: i64) -> AppResult<Option<S
         )
         .and_where(Expr::col(("item_version", VerCol::Id)).eq(item_id));
 
-    let row = SeriesHierarchyQueryRow::find_by_statement(DbBackend::Postgres.build(&query))
-        .one(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
-    Ok(row.map(|row| SeriesHierarchy {
-        provider_ids: row.provider_ids,
-        parent_index_number: row.parent_index_number,
-        index_number: row.index_number,
-    }))
+    Ok(
+        fetch_optional_row::<SeriesHierarchyQueryRow>(&orm_db(pool), &query)
+            .await?
+            .map(Into::into),
+    )
 }
 
 pub async fn propagate_series_name(
@@ -137,14 +130,7 @@ async fn propagate_extra_name_in_tx(
             EntCol::SortName,
             EntCol::ExtraData,
         ]));
-    let rows = tx
-        .query_all(&update_stmt)
-        .await
-        .map_err(orm_err)?
-        .into_iter()
-        .map(|row| EntitySearchKeyRow::from_query_result(&row, ""))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(orm_err)?;
+    let rows = fetch_all(tx, DbBackend::Postgres.build(&update_stmt)).await?;
     refresh_entity_search_keys_tx(tx, rows).await
 }
 

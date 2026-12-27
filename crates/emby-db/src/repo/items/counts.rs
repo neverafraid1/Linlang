@@ -16,7 +16,7 @@ use crate::{
         media_versions::{Column as VerCol, Entity as MediaVersions},
         user_item_data::{Column as UserCol, Entity as UserItemData},
     },
-    orm::{alias_col_eq_any, col_eq_any, orm_db, orm_err},
+    orm::{alias_col_eq_any, col_in_scope, fetch_values, orm_db, orm_err},
     repo::visibility::{VisibilityPolicy, normalize_policy_tags, seaorm_visibility_condition},
 };
 
@@ -27,7 +27,7 @@ fn library_scope(
 ) -> Condition {
     Condition::all()
         .add_option(library_id.map(|id| column.eq(id)))
-        .add_option(library_ids.map(|ids| col_eq_any(column, ids.to_vec())))
+        .add_option(library_ids.map(|ids| col_in_scope(column, ids.iter().copied())))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -49,37 +49,28 @@ pub async fn count_by_type_for_user_in_libraries(
     }
 
     let favorite = user_id.zip(is_favorite);
-    let query = if favorite.is_none()
+    let db = orm_db(pool);
+    if favorite.is_none()
         && parental_rating_limit.is_none()
         && normalize_policy_tags(policy_tags).is_none()
-        && has_complete_library_item_counts(pool, library_id, library_ids).await?
     {
-        Query::select()
-            .column(CountCol::ItemType)
-            .expr(CountCol::ItemCount.sum().cast_as("bigint"))
-            .from(LibraryItemCounts)
-            .cond_where(library_scope(CountCol::LibraryId, library_id, library_ids))
-            .group_by_col(CountCol::ItemType)
-            .to_owned()
-    } else {
-        live_counts(
-            library_id,
-            library_ids,
-            favorite,
-            VisibilityPolicy {
-                parental_rating_limit,
-                blocked_tags: policy_tags,
-                tag_blocking_mode_inclusive: policy_inclusive,
-            },
-        )
-    };
-    orm_db(pool)
-        .query_all(&query)
-        .await
-        .map_err(orm_err)?
-        .into_iter()
-        .map(|row| row.try_get_many_by_index().map_err(orm_err))
-        .collect()
+        let query = compact_library_counts(library_id, library_ids);
+        let rows = fetch_values(&db, &query).await?;
+        if !rows.is_empty() {
+            return Ok(rows);
+        }
+    }
+    let query = live_counts(
+        library_id,
+        library_ids,
+        favorite,
+        VisibilityPolicy {
+            parental_rating_limit,
+            blocked_tags: policy_tags,
+            tag_blocking_mode_inclusive: policy_inclusive,
+        },
+    );
+    fetch_values(&db, &query).await
 }
 
 fn live_counts(
@@ -135,15 +126,12 @@ fn live_counts(
     query
 }
 
-/// Returns `true` when every scoped library that holds at least one media
-/// entity has a precomputed row in `library_item_counts`. If any scoped library
-/// contains unrefreshed media, callers fall back to the exact `media_entities`
-/// count rather than summing a partial subset of libraries.
-pub(super) async fn has_complete_library_item_counts(
-    pool: &PgPool,
+/// Check completeness and sum in one snapshot. Missing rollups suppress
+/// every group so callers fall back to live counts for the entire scope.
+pub(super) fn compact_library_counts(
     library_id: Option<i64>,
     library_ids: Option<&[i64]>,
-) -> AppResult<bool> {
+) -> SelectStatement {
     let counts = Query::select()
         .column(CountCol::LibraryId)
         .from(LibraryItemCounts)
@@ -162,13 +150,15 @@ pub(super) async fn has_complete_library_item_counts(
         .cond_where(library_scope(LibCol::Id, library_id, library_ids))
         .and_where(Expr::exists(counts).not())
         .and_where(Expr::exists(media))
-        .limit(1)
         .to_owned();
-    Ok(orm_db(pool)
-        .query_one(&missing)
-        .await
-        .map_err(orm_err)?
-        .is_none())
+    Query::select()
+        .column(CountCol::ItemType)
+        .expr(CountCol::ItemCount.sum().cast_as("bigint"))
+        .from(LibraryItemCounts)
+        .cond_where(library_scope(CountCol::LibraryId, library_id, library_ids))
+        .and_where(Expr::exists(missing).not())
+        .group_by_col(CountCol::ItemType)
+        .to_owned()
 }
 
 /// Refreshes the compact per-library counts after scanner maintenance. This is

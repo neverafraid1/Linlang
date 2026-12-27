@@ -21,11 +21,11 @@ use crate::{
     },
     models::MediaItemRow,
     orm::{
-        col_eq_any, fetch_optional_row, fetch_optional_value, fetch_rows, fetch_values, orm_db,
-        orm_err,
+        col_eq_any, fetch_all, fetch_optional_row, fetch_optional_value, fetch_rows, fetch_values,
+        orm_db, orm_err,
     },
     projections::media_item::{
-        apply_media_item_projection, fetch_media_items_from_select,
+        apply_media_item_projection, decode_media_item_row, fetch_media_items_from_select,
         fetch_media_items_from_statement, media_item_select_list_sql,
     },
     repo::directory_like_pattern,
@@ -99,36 +99,17 @@ pub async fn entity_ids_for_versions(pool: &PgPool, ids: &[i64]) -> AppResult<Ha
         .collect())
 }
 
-pub struct CoverCandidate {
-    pub id: i64,
-    pub entity_id: i64,
-    pub community_rating: Option<f32>,
-    pub date_created: chrono::DateTime<chrono::Utc>,
-    pub image_tags: JsonValue,
-    pub backdrop_image_tags: JsonValue,
-}
-
-#[derive(FromQueryResult)]
-struct CoverCandidateQueryRow {
-    id: i64,
-    entity_id: i64,
-    community_rating: Option<f32>,
-    date_created: chrono::DateTime<chrono::Utc>,
-    image_tags: JsonValue,
-    backdrop_image_tags: JsonValue,
-}
-
-impl From<CoverCandidateQueryRow> for CoverCandidate {
-    fn from(row: CoverCandidateQueryRow) -> Self {
-        Self {
-            id: row.id,
-            entity_id: row.entity_id,
-            community_rating: row.community_rating,
-            date_created: row.date_created,
-            image_tags: row.image_tags,
-            backdrop_image_tags: row.backdrop_image_tags,
-        }
+query_result! {
+    pub struct CoverCandidate {
+        pub id: i64,
+        pub entity_id: i64,
+        pub community_rating: Option<f32>,
+        pub date_created: chrono::DateTime<chrono::Utc>,
+        pub image_tags: JsonValue,
+        pub backdrop_image_tags: JsonValue,
     }
+    #[derive(FromQueryResult)]
+    struct CoverCandidateQueryRow;
 }
 
 pub async fn cover_candidates(pool: &PgPool, ids: &[i64]) -> AppResult<Vec<CoverCandidate>> {
@@ -288,58 +269,28 @@ pub async fn get_by_path(pool: &PgPool, path: &str) -> AppResult<Option<MediaIte
     .await
 }
 
-#[derive(Debug, Clone)]
-pub struct MigrationMediaCandidate {
-    pub version_id: i64,
-    pub entity_id: i64,
-    pub library_id: i64,
-    pub media_type: String,
-    pub user_data_key: String,
-    pub provider_ids: serde_json::Value,
-}
-
-#[derive(FromQueryResult)]
-struct MigrationMediaCandidateQueryRow {
-    version_id: i64,
-    entity_id: i64,
-    library_id: i64,
-    media_type: String,
-    user_data_key: String,
-    provider_ids: serde_json::Value,
-}
-
-impl From<MigrationMediaCandidateQueryRow> for MigrationMediaCandidate {
-    fn from(row: MigrationMediaCandidateQueryRow) -> Self {
-        Self {
-            version_id: row.version_id,
-            entity_id: row.entity_id,
-            library_id: row.library_id,
-            media_type: row.media_type,
-            user_data_key: row.user_data_key,
-            provider_ids: row.provider_ids,
-        }
+query_result! {
+    #[derive(Debug, Clone)]
+    pub struct MigrationMediaCandidate {
+        pub version_id: i64,
+        pub entity_id: i64,
+        pub library_id: i64,
+        pub media_type: String,
+        pub user_data_key: String,
+        pub provider_ids: serde_json::Value,
     }
+    #[derive(FromQueryResult)]
+    struct MigrationMediaCandidateQueryRow;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MigrationSeasonTarget {
-    pub id: i64,
-    pub index_number: Option<i32>,
-}
-
-#[derive(FromQueryResult)]
-struct MigrationSeasonTargetQueryRow {
-    id: i64,
-    index_number: Option<i32>,
-}
-
-impl From<MigrationSeasonTargetQueryRow> for MigrationSeasonTarget {
-    fn from(row: MigrationSeasonTargetQueryRow) -> Self {
-        Self {
-            id: row.id,
-            index_number: row.index_number,
-        }
+query_result! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct MigrationSeasonTarget {
+        pub id: i64,
+        pub index_number: Option<i32>,
     }
+    #[derive(FromQueryResult)]
+    struct MigrationSeasonTargetQueryRow;
 }
 
 impl MigrationSeasonTarget {
@@ -416,79 +367,35 @@ impl MigrationSeasonTarget {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct TvChildMigrationCandidate {
-    pub series_provider: String,
-    pub series_external_id: String,
-    pub version_id: i64,
-    pub entity_id: i64,
-    pub library_id: i64,
-    pub media_type: String,
-    pub parent_index_number: Option<i32>,
-    pub index_number: Option<i32>,
-    pub user_data_key: String,
-    pub series_provider_ids: serde_json::Value,
-    pub provider_ids: serde_json::Value,
-}
-
-#[derive(FromQueryResult)]
-struct TvChildMigrationCandidateQueryRow {
-    series_provider: String,
-    series_external_id: String,
-    version_id: i64,
-    entity_id: i64,
-    library_id: i64,
-    media_type: String,
-    parent_index_number: Option<i32>,
-    index_number: Option<i32>,
-    user_data_key: String,
-    series_provider_ids: serde_json::Value,
-    provider_ids: serde_json::Value,
-}
-
-impl From<TvChildMigrationCandidateQueryRow> for TvChildMigrationCandidate {
-    fn from(row: TvChildMigrationCandidateQueryRow) -> Self {
-        Self {
-            series_provider: row.series_provider,
-            series_external_id: row.series_external_id,
-            version_id: row.version_id,
-            entity_id: row.entity_id,
-            library_id: row.library_id,
-            media_type: row.media_type,
-            parent_index_number: row.parent_index_number,
-            index_number: row.index_number,
-            user_data_key: row.user_data_key,
-            series_provider_ids: row.series_provider_ids,
-            provider_ids: row.provider_ids,
-        }
+query_result! {
+    #[derive(Debug, Clone)]
+    pub struct TvChildMigrationCandidate {
+        pub series_provider: String,
+        pub series_external_id: String,
+        pub version_id: i64,
+        pub entity_id: i64,
+        pub library_id: i64,
+        pub media_type: String,
+        pub parent_index_number: Option<i32>,
+        pub index_number: Option<i32>,
+        pub user_data_key: String,
+        pub series_provider_ids: serde_json::Value,
+        pub provider_ids: serde_json::Value,
     }
+    #[derive(FromQueryResult)]
+    struct TvChildMigrationCandidateQueryRow;
 }
 
-#[derive(Debug, Clone)]
-pub struct PlaybackHistoryItemMeta {
-    pub item_id: i64,
-    pub entity_id: i64,
-    pub series_id: Option<i64>,
-    pub series_name: Option<String>,
-}
-
-#[derive(FromQueryResult)]
-struct PlaybackHistoryItemMetaQueryRow {
-    item_id: i64,
-    entity_id: i64,
-    series_id: Option<i64>,
-    series_name: Option<String>,
-}
-
-impl From<PlaybackHistoryItemMetaQueryRow> for PlaybackHistoryItemMeta {
-    fn from(row: PlaybackHistoryItemMetaQueryRow) -> Self {
-        Self {
-            item_id: row.item_id,
-            entity_id: row.entity_id,
-            series_id: row.series_id,
-            series_name: row.series_name,
-        }
+query_result! {
+    #[derive(Debug, Clone)]
+    pub struct PlaybackHistoryItemMeta {
+        pub item_id: i64,
+        pub entity_id: i64,
+        pub series_id: Option<i64>,
+        pub series_name: Option<String>,
     }
+    #[derive(FromQueryResult)]
+    struct PlaybackHistoryItemMetaQueryRow;
 }
 
 #[derive(FromQueryResult)]
@@ -609,10 +516,7 @@ pub async fn entity_candidates_by_providers(
             ORDER BY e.date_created ASC, e.id ASC"#,
         [media_types.into(), providers.into(), ext_ids.into()],
     );
-    let rows = ProviderCandidateQueryRow::find_by_statement(stmt)
-        .all(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
+    let rows = fetch_all::<ProviderCandidateQueryRow>(&orm_db(pool), stmt).await?;
 
     let mut map: HashMap<(String, String, String), Vec<MigrationMediaCandidate>> = HashMap::new();
     for row in rows {
@@ -686,13 +590,13 @@ pub async fn tv_child_candidates_by_series_providers(
             child_indices.into(),
         ],
     );
-    Ok(TvChildMigrationCandidateQueryRow::find_by_statement(stmt)
-        .all(&orm_db(pool))
-        .await
-        .map_err(orm_err)?
-        .into_iter()
-        .map(Into::into)
-        .collect())
+    Ok(
+        fetch_all::<TvChildMigrationCandidateQueryRow>(&orm_db(pool), stmt)
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+    )
 }
 
 /// Loads local playback reporting metadata for verified version IDs.
@@ -784,73 +688,30 @@ pub async fn is_version_locked(pool: &PgPool, version_id: i64) -> AppResult<bool
         .unwrap_or(false))
 }
 
-#[derive(Debug)]
-pub struct ScannerMediaItemRow {
-    pub id: i64,
-    pub entity_id: i64,
-    pub name: String,
-    pub r#type: String,
-    pub parent_id: Option<i64>,
-    pub series_id: Option<i64>,
-    pub season_id: Option<i64>,
-    pub index_number: Option<i32>,
-    pub parent_index_number: Option<i32>,
-    pub production_year: Option<i32>,
-    pub path: String,
-    pub provider_ids: JsonValue,
-    pub image_tags: JsonValue,
-    pub backdrop_image_tags: JsonValue,
-    pub media_streams: JsonValue,
-    pub size: Option<i64>,
-    pub strm_target: Option<String>,
-    pub extra_data: JsonValue,
-}
-
-#[derive(FromQueryResult)]
-struct ScannerMediaItemQueryRow {
-    id: i64,
-    entity_id: i64,
-    name: String,
-    r#type: String,
-    parent_id: Option<i64>,
-    series_id: Option<i64>,
-    season_id: Option<i64>,
-    index_number: Option<i32>,
-    parent_index_number: Option<i32>,
-    production_year: Option<i32>,
-    path: String,
-    provider_ids: JsonValue,
-    image_tags: JsonValue,
-    backdrop_image_tags: JsonValue,
-    media_streams: JsonValue,
-    size: Option<i64>,
-    strm_target: Option<String>,
-    extra_data: JsonValue,
-}
-
-impl From<ScannerMediaItemQueryRow> for ScannerMediaItemRow {
-    fn from(row: ScannerMediaItemQueryRow) -> Self {
-        Self {
-            id: row.id,
-            entity_id: row.entity_id,
-            name: row.name,
-            r#type: row.r#type,
-            parent_id: row.parent_id,
-            series_id: row.series_id,
-            season_id: row.season_id,
-            index_number: row.index_number,
-            parent_index_number: row.parent_index_number,
-            production_year: row.production_year,
-            path: row.path,
-            provider_ids: row.provider_ids,
-            image_tags: row.image_tags,
-            backdrop_image_tags: row.backdrop_image_tags,
-            media_streams: row.media_streams,
-            size: row.size,
-            strm_target: row.strm_target,
-            extra_data: row.extra_data,
-        }
+query_result! {
+    #[derive(Debug)]
+    pub struct ScannerMediaItemRow {
+        pub id: i64,
+        pub entity_id: i64,
+        pub name: String,
+        pub r#type: String,
+        pub parent_id: Option<i64>,
+        pub series_id: Option<i64>,
+        pub season_id: Option<i64>,
+        pub index_number: Option<i32>,
+        pub parent_index_number: Option<i32>,
+        pub production_year: Option<i32>,
+        pub path: String,
+        pub provider_ids: JsonValue,
+        pub image_tags: JsonValue,
+        pub backdrop_image_tags: JsonValue,
+        pub media_streams: JsonValue,
+        pub size: Option<i64>,
+        pub strm_target: Option<String>,
+        pub extra_data: JsonValue,
     }
+    #[derive(FromQueryResult)]
+    struct ScannerMediaItemQueryRow;
 }
 
 /// Compact batch projection for full-library reconciliation. Scanner decisions
@@ -1139,27 +1000,14 @@ fn episode_groups_sql(parent: EpisodeParent, predicate: &'static str) -> String 
     )
 }
 
-pub struct PlaylistTarget {
-    pub id: i64,
-    pub library_id: i64,
-    pub item_ids: Vec<i64>,
-}
-
-#[derive(FromQueryResult)]
-struct PlaylistTargetQueryRow {
-    id: i64,
-    library_id: i64,
-    item_ids: Vec<i64>,
-}
-
-impl From<PlaylistTargetQueryRow> for PlaylistTarget {
-    fn from(row: PlaylistTargetQueryRow) -> Self {
-        Self {
-            id: row.id,
-            library_id: row.library_id,
-            item_ids: row.item_ids,
-        }
+query_result! {
+    pub struct PlaylistTarget {
+        pub id: i64,
+        pub library_id: i64,
+        pub item_ids: Vec<i64>,
     }
+    #[derive(FromQueryResult)]
+    struct PlaylistTargetQueryRow;
 }
 
 /// Resolve files and expand both kinds of TV folders in one snapshot. Only
@@ -1193,10 +1041,7 @@ pub async fn playlist_targets(
         ),
         [ids.to_vec().into()],
     );
-    let rows = PlaylistTargetQueryRow::find_by_statement(stmt)
-        .all(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
+    let rows = fetch_all::<PlaylistTargetQueryRow>(&orm_db(pool), stmt).await?;
     Ok(rows.into_iter().map(|row| (row.id, row.into())).collect())
 }
 
@@ -1318,13 +1163,9 @@ fn physical_versions() -> SelectStatement {
 
 async fn count_versions(db: &DatabaseConnection, query: &mut SelectStatement) -> AppResult<usize> {
     query.expr(Expr::cust("COUNT(*)"));
-    let count: i64 = db
-        .query_one(query)
-        .await
-        .map_err(orm_err)?
-        .ok_or_else(|| orm_err(sea_orm::DbErr::RecordNotFound("version count".into())))?
-        .try_get_by_index(0)
-        .map_err(orm_err)?;
+    let count: i64 = fetch_optional_value(db, query)
+        .await?
+        .ok_or_else(|| orm_err(sea_orm::DbErr::RecordNotFound("version count".into())))?;
     Ok(usize::try_from(std::cmp::max(count, 0)).unwrap_or(usize::MAX))
 }
 
@@ -1337,41 +1178,49 @@ pub async fn count_library_physical_versions(pool: &PgPool, library_id: i64) -> 
     .await
 }
 
-/// Keyset-paginated read of playable non-folder video items in a library
-/// ordered by `(date_created ASC, version.id ASC)`, avoiding `OFFSET` scans
-/// during background preview extraction.
+/// Sweep in (library_id, id) index order. Chapter extraction needs the
+/// existing markers as well as the lite projection's path and probe fields.
 pub async fn list_library_video_items_after(
     pool: &PgPool,
     library_id: i64,
     item_types: &[&str],
-    after: Option<(chrono::DateTime<chrono::Utc>, i64)>,
+    after_id: Option<i64>,
     limit: i64,
 ) -> AppResult<Vec<MediaItemRow>> {
     if limit <= 0 || item_types.is_empty() {
         return Ok(Vec::new());
     }
     let mut query = versions();
+    query.and_where(VerCol::LibraryId.eq(library_id));
+    if let Some(id) = after_id {
+        query.and_where(VerCol::Id.gt(id));
+    }
+    apply_media_item_projection(
+        &mut query,
+        Alias::new("media_entities"),
+        Alias::new("media_versions"),
+        true,
+    );
     query
-        .and_where(EntCol::LibraryId.eq(library_id))
+        .column((MediaVersions, VerCol::Chapters))
         .and_where(col_eq_any(
             EntCol::Type,
             item_types.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
         ))
-        .and_where(Expr::col((MediaEntities, EntCol::IsFolder)).eq(Expr::Constant(false.into())));
-    if let Some((created, id)) = after {
-        query.and_where(
-            Expr::tuple([
-                Expr::col((MediaEntities, EntCol::DateCreated)),
-                Expr::col((MediaVersions, VerCol::Id)),
-            ])
-            .gt(Expr::tuple([Expr::val(created), Expr::val(id)])),
-        );
-    }
-    query
-        .order_by((MediaEntities, EntCol::DateCreated), Order::Asc)
+        .and_where(Expr::col((MediaEntities, EntCol::IsFolder)).eq(Expr::Constant(false.into())))
         .order_by((MediaVersions, VerCol::Id), Order::Asc)
         .limit(limit as u64);
-    fetch_items(&orm_db(pool), &mut query, false).await
+    orm_db(pool)
+        .query_all(&query)
+        .await
+        .map_err(orm_err)?
+        .into_iter()
+        .map(|row| {
+            let mut item = decode_media_item_row(&row, true)?;
+            item.chapters = row.try_get("", "chapters").map_err(orm_err)?;
+            Ok(item)
+        })
+        .collect()
 }
 
 /// Keyset-paginated read of `(id, path)` for non-synthetic physical
@@ -1633,67 +1482,31 @@ pub async fn find_synthetic_season_by_number(
     .await
 }
 
-#[derive(Debug)]
-pub struct MarkerSeriesRow {
-    pub id: i64,
-    pub name: String,
-    pub provider_ids: JsonValue,
-}
-
-#[derive(FromQueryResult)]
-struct MarkerSeriesQueryRow {
-    id: i64,
-    name: String,
-    provider_ids: JsonValue,
-}
-
-impl From<MarkerSeriesQueryRow> for MarkerSeriesRow {
-    fn from(row: MarkerSeriesQueryRow) -> Self {
-        Self {
-            id: row.id,
-            name: row.name,
-            provider_ids: row.provider_ids,
-        }
+query_result! {
+    #[derive(Debug)]
+    pub struct MarkerSeriesRow {
+        pub id: i64,
+        pub name: String,
+        pub provider_ids: JsonValue,
     }
+    #[derive(FromQueryResult)]
+    struct MarkerSeriesQueryRow;
 }
 
-#[derive(Debug)]
-pub struct MarkerEpisodeRow {
-    pub id: i64,
-    pub path: Option<String>,
-    pub strm_target: Option<String>,
-    pub run_time_ticks: Option<i64>,
-    pub parent_index_number: Option<i32>,
-    pub index_number: Option<i32>,
-    pub intro_end_ticks: Option<i64>,
-    pub credits_start_ticks: Option<i64>,
-}
-
-#[derive(FromQueryResult)]
-struct MarkerEpisodeQueryRow {
-    id: i64,
-    path: Option<String>,
-    strm_target: Option<String>,
-    run_time_ticks: Option<i64>,
-    parent_index_number: Option<i32>,
-    index_number: Option<i32>,
-    intro_end_ticks: Option<i64>,
-    credits_start_ticks: Option<i64>,
-}
-
-impl From<MarkerEpisodeQueryRow> for MarkerEpisodeRow {
-    fn from(row: MarkerEpisodeQueryRow) -> Self {
-        Self {
-            id: row.id,
-            path: row.path,
-            strm_target: row.strm_target,
-            run_time_ticks: row.run_time_ticks,
-            parent_index_number: row.parent_index_number,
-            index_number: row.index_number,
-            intro_end_ticks: row.intro_end_ticks,
-            credits_start_ticks: row.credits_start_ticks,
-        }
+query_result! {
+    #[derive(Debug)]
+    pub struct MarkerEpisodeRow {
+        pub id: i64,
+        pub path: Option<String>,
+        pub strm_target: Option<String>,
+        pub run_time_ticks: Option<i64>,
+        pub parent_index_number: Option<i32>,
+        pub index_number: Option<i32>,
+        pub intro_end_ticks: Option<i64>,
+        pub credits_start_ticks: Option<i64>,
     }
+    #[derive(FromQueryResult)]
+    struct MarkerEpisodeQueryRow;
 }
 
 pub async fn list_marker_series(
@@ -1750,43 +1563,20 @@ pub async fn list_marker_episodes(
         .collect())
 }
 
-#[derive(Debug, Clone)]
-pub struct CatchUpEpisodeRow {
-    pub id: i64,
-    pub name: String,
-    pub overview: Option<String>,
-    pub image_tags: JsonValue,
-    pub production_year: Option<i32>,
-    pub index_number: Option<i32>,
-    pub path: Option<String>,
-    pub date_created: chrono::DateTime<chrono::Utc>,
-}
-
-#[derive(FromQueryResult)]
-struct CatchUpEpisodeQueryRow {
-    id: i64,
-    name: String,
-    overview: Option<String>,
-    image_tags: JsonValue,
-    production_year: Option<i32>,
-    index_number: Option<i32>,
-    path: Option<String>,
-    date_created: chrono::DateTime<chrono::Utc>,
-}
-
-impl From<CatchUpEpisodeQueryRow> for CatchUpEpisodeRow {
-    fn from(row: CatchUpEpisodeQueryRow) -> Self {
-        Self {
-            id: row.id,
-            name: row.name,
-            overview: row.overview,
-            image_tags: row.image_tags,
-            production_year: row.production_year,
-            index_number: row.index_number,
-            path: row.path,
-            date_created: row.date_created,
-        }
+query_result! {
+    #[derive(Debug, Clone)]
+    pub struct CatchUpEpisodeRow {
+        pub id: i64,
+        pub name: String,
+        pub overview: Option<String>,
+        pub image_tags: JsonValue,
+        pub production_year: Option<i32>,
+        pub index_number: Option<i32>,
+        pub path: Option<String>,
+        pub date_created: chrono::DateTime<chrono::Utc>,
     }
+    #[derive(FromQueryResult)]
+    struct CatchUpEpisodeQueryRow;
 }
 
 /// Fetch one keyset-paginated slice of unlocked recent episodes in `library_id`
@@ -1864,11 +1654,7 @@ pub async fn list_recent_episodes_for_catch_up_page(
 fn paths_under_prefix(library_id: i64, dir_prefix: &str) -> SelectStatement {
     let mut query = physical_versions();
     query
-        .inner_join(
-            MediaEntities,
-            Expr::col((MediaEntities, EntCol::Id)).equals((MediaVersions, VerCol::EntityId)),
-        )
-        .and_where(EntCol::LibraryId.eq(library_id))
+        .and_where(VerCol::LibraryId.eq(library_id))
         .and_where(Expr::cust_with_values(
             r"media_versions.path LIKE $1 ESCAPE '\'",
             [directory_like_pattern(dir_prefix)],

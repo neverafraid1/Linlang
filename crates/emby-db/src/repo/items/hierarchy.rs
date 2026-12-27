@@ -13,7 +13,7 @@ use crate::{
         media_versions::{Column as VerCol, Entity as MediaVersions},
     },
     models::MediaItemRow,
-    orm::{col_eq_any, orm_db, orm_err},
+    orm::{col_eq_any, fetch_all, fetch_optional, fetch_values, orm_db, orm_err},
     projections::media_item::{
         fetch_counted_media_items_from_statement, media_item_select_list_sql,
     },
@@ -27,37 +27,18 @@ use sea_orm::{
     sea_query::{Expr, Query},
 };
 
-#[derive(Debug, Clone, Copy)]
-pub struct TvFolderCountRow {
-    pub item_id: i64,
-    pub child_count: i64,
-    pub recursive_item_count: i64,
-    pub series_season_count: i64,
-    pub series_episode_count: i64,
-    pub unplayed_item_count: i64,
-}
-
-#[derive(FromQueryResult)]
-struct TvFolderCountQueryRow {
-    item_id: i64,
-    child_count: i64,
-    recursive_item_count: i64,
-    series_season_count: i64,
-    series_episode_count: i64,
-    unplayed_item_count: i64,
-}
-
-impl From<TvFolderCountQueryRow> for TvFolderCountRow {
-    fn from(row: TvFolderCountQueryRow) -> Self {
-        Self {
-            item_id: row.item_id,
-            child_count: row.child_count,
-            recursive_item_count: row.recursive_item_count,
-            series_season_count: row.series_season_count,
-            series_episode_count: row.series_episode_count,
-            unplayed_item_count: row.unplayed_item_count,
-        }
+query_result! {
+    #[derive(Debug, Clone, Copy)]
+    pub struct TvFolderCountRow {
+        pub item_id: i64,
+        pub child_count: i64,
+        pub recursive_item_count: i64,
+        pub series_season_count: i64,
+        pub series_episode_count: i64,
+        pub unplayed_item_count: i64,
     }
+    #[derive(FromQueryResult)]
+    struct TvFolderCountQueryRow;
 }
 
 /// Fetch one representative Episode file path for each requested Series/Season
@@ -130,13 +111,10 @@ pub async fn get_series_backdrop_tags(
         .and_where(col_eq_any(VerCol::Id, series_ids.to_vec()))
         .group_by_col((MediaVersions, VerCol::Id))
         .to_owned();
-    orm_db(pool)
-        .query_all(&query)
-        .await
-        .map_err(orm_err)?
+    Ok(fetch_values(&orm_db(pool), &query)
+        .await?
         .into_iter()
-        .map(|row| row.try_get_many_by_index().map_err(orm_err))
-        .collect()
+        .collect())
 }
 
 /// Collect fallback people arrays from Seasons/Episodes for Series whose own
@@ -266,11 +244,7 @@ pub async fn get_tv_folder_counts(
                 policy.tag_blocking_mode_inclusive.into(),
             ],
         );
-        for row in TvFolderCountQueryRow::find_by_statement(stmt)
-            .all(&db)
-            .await
-            .map_err(orm_err)?
-        {
+        for row in fetch_all::<TvFolderCountQueryRow>(&db, stmt).await? {
             results.insert(row.item_id, row.into());
         }
     }
@@ -309,11 +283,7 @@ pub async fn get_tv_folder_counts(
                 policy.tag_blocking_mode_inclusive.into(),
             ],
         );
-        for row in TvFolderCountQueryRow::find_by_statement(stmt)
-            .all(&db)
-            .await
-            .map_err(orm_err)?
-        {
+        for row in fetch_all::<TvFolderCountQueryRow>(&db, stmt).await? {
             results.insert(row.item_id, row.into());
         }
     }
@@ -341,16 +311,11 @@ pub async fn get_library_root_entity_counts(
         .cond_where(seaorm_visibility_condition("media_entities", policy))
         .group_by_col(EntCol::LibraryId)
         .to_owned();
-    orm_db(pool)
-        .query_all(&query)
-        .await
-        .map_err(orm_err)?
+    Ok(fetch_values::<(i64, i64, i64, i64)>(&orm_db(pool), &query)
+        .await?
         .into_iter()
-        .map(|row| {
-            let (library, movies, series, roots) = row.try_get_many_by_index().map_err(orm_err)?;
-            Ok((library, (movies, series, roots)))
-        })
-        .collect()
+        .map(|(library, movies, series, roots)| (library, (movies, series, roots)))
+        .collect())
 }
 
 /// Emby's Next Up feed for a single explicitly selected series: returns every
@@ -489,7 +454,7 @@ pub async fn get_next_up_for_series_projected(
         lite_projection,
     };
     page.fetch(&orm_db(pool), rows_sql, || {
-        format!("{series_cte} SELECT COUNT(*) {series_from_where}")
+        format!("{series_cte} SELECT COUNT(*) AS total {series_from_where}")
     })
     .await
 }
@@ -705,7 +670,7 @@ pub async fn get_next_up_global_scoped_projected(
         lite_projection,
     };
     page.fetch(&orm_db(pool), rows_sql, || {
-        format!("{candidates_cte} SELECT COUNT(*) FROM candidates")
+        format!("{candidates_cte} SELECT COUNT(*) AS total FROM candidates")
     })
     .await
 }
@@ -749,12 +714,14 @@ impl NextUpPage {
             // arch-guard: allow-raw-sql(Empty offsets need the same latest-watched or DISTINCT ON CTE without pagination)
             let stmt =
                 Statement::from_sql_and_values(DbBackend::Postgres, count_sql(), self.params);
-            db.query_one_raw(stmt)
-                .await
-                .map_err(orm_err)?
+            #[derive(FromQueryResult)]
+            struct NextUpCount {
+                total: i64,
+            }
+            fetch_optional::<NextUpCount>(db, stmt)
+                .await?
                 .ok_or_else(|| orm_err(sea_orm::DbErr::RecordNotFound("Next Up count".into())))?
-                .try_get_by_index(0)
-                .map_err(orm_err)?
+                .total
         };
         Ok((items, total.min(i64::from(i32::MAX)) as i32))
     }

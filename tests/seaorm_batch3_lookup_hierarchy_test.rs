@@ -82,6 +82,10 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
     let path = format!("{dir}/one.mkv");
     movie.path = Some(path.clone());
     movie.genres = json!(["Mystery"]);
+    movie.chapters = json!([{"StartPositionTicks": 0, "ImageTag": "preview"}]);
+    movie.width = Some(1920);
+    movie.height = Some(1080);
+    movie.run_time_ticks = Some(30_000_000);
     movie.media_sources = json!([{"Id":"alternate"}]);
     movie.media_streams = json!([{"Type":"Video"}]);
     movie.extra_data = json!({"LinlangEmbyImport":{"ItemId":"a", "ServerId":dir}});
@@ -157,24 +161,49 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
     );
     assert!(!items::user_data_keys_for_versions(&pool, &[first]).await?[&first].is_empty());
 
-    // Equal timestamps exercise the ID tie-breaker on page two.
+    // A backdated insert must follow the first version in the preview sweep.
+    movie.date_created -= chrono::Duration::days(1);
     movie.path = Some(format!("{dir}/two.mkv"));
     movie.name = "Second".into();
-    movie.extra_data = json!({});
+    movie.extra_data = json!({"ChaptersProbedEmpty": true});
     let second = items::insert(&pool, &movie).await?;
-    let mut after = None;
     let mut after_id = None;
     for expected in [first, second] {
         let page =
-            items::list_library_video_items_after(&pool, library, &["Movie"], after, 1).await?;
+            items::list_library_video_items_after(&pool, library, &["Movie"], after_id, 1).await?;
         let physical =
             items::list_library_physical_paths_after(&pool, library, after_id, 1).await?;
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].id, expected);
         assert_eq!(physical, [(expected, page[0].path.clone().unwrap())]);
-        after = Some((page[0].date_created, expected));
+        assert_eq!(page[0].chapters, movie.chapters);
+        assert_eq!(page[0].media_streams, json!([]));
+        assert_eq!(page[0].media_sources, json!([]));
+        assert_eq!(page[0].genres, json!([]));
+        assert_eq!(page[0].width, movie.width);
+        assert_eq!(page[0].height, movie.height);
+        assert_eq!(page[0].run_time_ticks, movie.run_time_ticks);
+        if expected == first {
+            assert_eq!(page[0].play_path(), full.play_path());
+            assert_eq!(page[0].extra_data, full.extra_data);
+        } else {
+            assert_eq!(page[0].extra_data["ChaptersProbedEmpty"], true);
+        }
         after_id = Some(expected);
     }
+    let sweep: String = sqlx::query_scalar(
+        r#"SELECT replace(statement, '"', '') FROM pg_prepared_statements
+            WHERE replace(statement, '"', '') LIKE '%media_versions.chapters%media_versions.id > $2%'
+              AND statement NOT LIKE '%pg_prepared_statements%'"#,
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(sweep.contains("media_versions.library_id = $1"), "{sweep}");
+    assert!(
+        sweep.contains("ORDER BY media_versions.id ASC LIMIT"),
+        "{sweep}"
+    );
+    assert!(!sweep.contains("media_versions.media_streams"), "{sweep}");
     assert_eq!(
         items::count_library_physical_versions(&pool, library).await?,
         2

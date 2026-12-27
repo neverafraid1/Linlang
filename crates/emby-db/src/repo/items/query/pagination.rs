@@ -9,7 +9,7 @@ use crate::{
         media_versions::Entity as MediaVersions, user_item_data::Entity as UserItemData,
     },
     models::MediaItemRow,
-    orm::orm_err,
+    orm::{fetch_values, orm_err},
     projections::media_item::{
         apply_media_item_projection, fetch_counted_media_items_from_select,
         fetch_counted_media_items_from_statement, fetch_media_items_from_select,
@@ -277,18 +277,24 @@ pub(super) async fn fetch_identifiers(
     db: &DatabaseConnection,
     plan: &QueryPlan<'_>,
 ) -> AppResult<ItemQueryExecution> {
-    let rows = if plan.collapse && !plan.entity {
-        db.query_all_raw(collapsed_statement(plan)).await
-    } else if plan.projection == Projection::Targets && !plan.entity {
-        // Uncollapsed target scopes still expose one primary ID per entity.
+    // Membership has no presentation order. Only virtual pool ranking can
+    // select a different representative from the entity's primary version.
+    if plan.projection == Projection::Targets && plan.virtual_pool().is_none() {
         let mut targets = plan.filtered_select(false);
-        targets
-            .distinct()
-            .column(("media_items", "id"))
-            .expr(Expr::cust(
+        targets.column(("media_items", "id"));
+        if plan.entity {
+            targets.column(("media_items", "primary_version_id"));
+        } else {
+            targets.distinct().expr(Expr::cust(
                 "COALESCE(media_items.primary_version_id, version.id)",
             ));
-        db.query_all(&targets).await
+        }
+        return Ok(ItemQueryExecution::Targets(
+            fetch_values(db, &targets).await?,
+        ));
+    }
+    let rows = if plan.collapse && !plan.entity {
+        db.query_all_raw(collapsed_statement(plan)).await
     } else {
         db.query_all(&plan.page_select()).await
     }

@@ -22,7 +22,7 @@ pub(super) use filters::{
     escaped_substring_pattern, hdr_stream_predicate_sql, item_query_can_include_series,
     item_query_is_catalog_only, virtual_rule_has_predicates,
 };
-pub(super) use filters::{has_extra_filters, hierarchy_scope, visibility};
+pub(super) use filters::{has_extra_filters, hierarchy_scope, library_scope, visibility};
 #[cfg(test)]
 pub(super) use pagination::{can_use_entity_primary_version_fast_path, virtual_pool_order_sql};
 
@@ -234,6 +234,7 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
 /// Evaluate `ItemQuery` (including any virtual library rules, deterministic
 /// sampling, pinning, and `max_pool_items` cap) returning only matching
 /// `(entity_id, selected_version_id)` pairs without projecting wide JSONB columns.
+/// Unranked scopes return unordered membership with the primary version ID.
 pub async fn query_matching_targets(pool: &PgPool, q: &ItemQuery) -> AppResult<Vec<(i64, i64)>> {
     if q.force_empty {
         return Ok(Vec::new());

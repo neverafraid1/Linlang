@@ -1,6 +1,8 @@
 //! Reserve queue capacity before claiming a persistent run.
 
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::time::Duration;
 
@@ -13,6 +15,10 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 pub const DEFAULT_TASK_QUEUE_CAPACITY: usize = 11;
+
+const SERVER_SHUTDOWN_SETTLEMENT: &str =
+    "SERVER_SHUTDOWN: Server shut down before this task completed.";
+const WORKER_UNAVAILABLE_SETTLEMENT: &str = "Scheduled task worker is unavailable";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskCommand {
@@ -41,8 +47,21 @@ struct TaskServiceInner {
     stopping: watch::Sender<bool>,
 }
 
+#[cfg(test)]
+type AfterPersistGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+#[cfg(test)]
+static AFTER_PERSIST_GATES: LazyLock<DashMap<usize, AfterPersistGate>> =
+    LazyLock::new(DashMap::new);
+
+#[cfg(test)]
+impl Drop for TaskServiceInner {
+    fn drop(&mut self) {
+        AFTER_PERSIST_GATES.remove(&(self as *const Self as usize));
+    }
+}
+
 pub(crate) struct ClaimedTask {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) cancel_rx: watch::Receiver<Option<CancelReason>>,
     _registration: JobCancelGuard,
     _active: ActiveJobGuard,
@@ -55,7 +74,7 @@ fn stopping_error() -> AppError {
 }
 
 fn worker_unavailable() -> AppError {
-    AppError::InternalError("Scheduled task worker is unavailable".into())
+    AppError::InternalError(WORKER_UNAVAILABLE_SETTLEMENT.into())
 }
 
 pub(super) async fn wait_for_stop(
@@ -111,6 +130,24 @@ impl TaskService {
             || *self.inner.state.subscribe_job_shutdown().borrow()
     }
 
+    fn ensure_accepting_claims(&self) -> AppResult<()> {
+        if self.is_stopping() {
+            Err(stopping_error())
+        } else if self.inner.tx.is_closed() {
+            Err(worker_unavailable())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn closed_channel_error(&self) -> AppError {
+        if self.is_stopping() {
+            stopping_error()
+        } else {
+            worker_unavailable()
+        }
+    }
+
     pub fn notify(&self) {
         self.inner.notify.notify_one();
     }
@@ -148,6 +185,96 @@ impl TaskService {
         permit.send(TaskCommand { task_key: key });
     }
 
+    // Removing the entry transfers ownership to the worker or the producer
+    // recovering an undelivered command. Only that owner can settle the run.
+    pub(crate) fn take_claimed(&self, key: &str) -> Option<ClaimedTask> {
+        self.inner.claimed.remove(key).map(|(_, claim)| claim)
+    }
+
+    async fn record_undelivered_run(&self, key: &str, error_message: Option<&str>) {
+        if let Err(error) = tasks::finish_cancelled_by_key(self.db(), key, error_message).await {
+            tracing::error!(
+                task_key = %key,
+                %error,
+                "Cannot record cancellation of undelivered scheduled task"
+            );
+        }
+        self.notify();
+    }
+
+    async fn settle_unregistered_key(&self, key: &str) {
+        let message = if self.is_stopping() {
+            SERVER_SHUTDOWN_SETTLEMENT
+        } else {
+            WORKER_UNAVAILABLE_SETTLEMENT
+        };
+        self.record_undelivered_run(key, Some(message)).await;
+    }
+
+    async fn settle_undelivered_claim(&self, key: &str, claim: ClaimedTask) {
+        let reason = *claim.cancel_rx.borrow();
+        let error_message = match reason {
+            Some(CancelReason::ServerShutdown) => Some(SERVER_SHUTDOWN_SETTLEMENT),
+            Some(CancelReason::UserRequested) => None,
+            None if self.is_stopping() => Some(SERVER_SHUTDOWN_SETTLEMENT),
+            None => Some(WORKER_UNAVAILABLE_SETTLEMENT),
+        };
+        self.record_undelivered_run(key, error_message).await;
+        drop(claim);
+    }
+
+    async fn enqueue_or_settle(&self, key: String, permit: TaskPermit) -> AppResult<()> {
+        if self.inner.tx.is_closed() {
+            drop(permit);
+            self.settle_unregistered_key(&key).await;
+            return Err(self.closed_channel_error());
+        }
+
+        // An owned permit can send even after the receiver has gone away.
+        self.enqueue_claimed(key.clone(), permit);
+        if self.inner.tx.is_closed()
+            && let Some(claim) = self.take_claimed(&key)
+        {
+            self.settle_undelivered_claim(&key, claim).await;
+            return Err(self.closed_channel_error());
+        }
+        Ok(())
+    }
+
+    async fn enqueue_or_settle_batch(
+        &self,
+        keys: Vec<String>,
+        permits: Vec<TaskPermit>,
+    ) -> AppResult<()> {
+        if self.inner.tx.is_closed() {
+            drop(permits);
+            for key in keys {
+                self.settle_unregistered_key(&key).await;
+            }
+            return Err(self.closed_channel_error());
+        }
+
+        // Hand off the entire committed batch before awaiting any cancellation.
+        let mut sent_keys = Vec::with_capacity(keys.len());
+        for (key, permit) in keys.into_iter().zip(permits) {
+            self.enqueue_claimed(key.clone(), permit);
+            sent_keys.push(key);
+        }
+        if self.inner.tx.is_closed() {
+            let mut settled_any = false;
+            for key in sent_keys {
+                if let Some(claim) = self.take_claimed(&key) {
+                    self.settle_undelivered_claim(&key, claim).await;
+                    settled_any = true;
+                }
+            }
+            if settled_any {
+                return Err(self.closed_channel_error());
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn claimed_keys(&self) -> Vec<String> {
         self.inner
@@ -158,13 +285,26 @@ impl TaskService {
     }
 
     #[cfg(test)]
-    pub(crate) fn take_claimed(&self, key: &str) -> Option<ClaimedTask> {
-        self.inner.claimed.remove(key).map(|(_, claim)| claim)
+    pub(crate) fn sender(&self) -> &mpsc::Sender<TaskCommand> {
+        &self.inner.tx
     }
 
     #[cfg(test)]
-    pub(crate) fn sender(&self) -> &mpsc::Sender<TaskCommand> {
-        &self.inner.tx
+    pub(crate) fn arm_after_persist_gate(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (persisted_tx, persisted_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        let id = Arc::as_ptr(&self.inner) as usize;
+        AFTER_PERSIST_GATES.insert(id, (persisted_tx, resume_rx));
+        (persisted_rx, resume_tx)
+    }
+
+    #[cfg(test)]
+    async fn wait_after_persist_gate(&self) {
+        let id = Arc::as_ptr(&self.inner) as usize;
+        if let Some((_, (persisted_tx, resume_rx))) = AFTER_PERSIST_GATES.remove(&id) {
+            let _ = persisted_tx.send(());
+            let _ = resume_rx.await;
+        }
     }
 
     pub async fn dispatch_by_id(&self, id: &str) -> AppResult<StartTaskResult> {
@@ -179,9 +319,7 @@ impl TaskService {
         // Publish the claim before rechecking the stop flag so shutdown can drain it.
         let claiming = self.inner.claiming.track();
         fence(Ordering::SeqCst);
-        if self.is_stopping() {
-            return Err(stopping_error());
-        }
+        self.ensure_accepting_claims()?;
 
         // A disconnected caller can drop its reply, but the owner of the permit
         // must finish the database update and synchronous handoff together.
@@ -197,16 +335,14 @@ impl TaskService {
     }
 
     async fn claim_manual(&self, id: &str, permit: TaskPermit) -> AppResult<StartTaskResult> {
-        if self.is_stopping() {
-            return Err(stopping_error());
-        }
+        self.ensure_accepting_claims()?;
         tasks::ensure_builtin_tasks(self.db()).await?;
-        if self.is_stopping() {
-            return Err(stopping_error());
-        }
+        self.ensure_accepting_claims()?;
         match tasks::start_returning_key(self.db(), id).await? {
             StartTaskKeyResult::Started(key) => {
-                self.enqueue_claimed(key, permit);
+                #[cfg(test)]
+                self.wait_after_persist_gate().await;
+                self.enqueue_or_settle(key, permit).await?;
                 Ok(StartTaskResult::Started)
             }
             StartTaskKeyResult::NotFound => Ok(StartTaskResult::NotFound),
@@ -230,6 +366,9 @@ impl TaskService {
         if *shutdown.borrow() || self.is_stopping() {
             return Ok(());
         }
+        if self.inner.tx.is_closed() {
+            return Err(worker_unavailable());
+        }
         let mut stopping = self.subscribe_stop();
         let mut jobs = self.subscribe_job_shutdown();
         let first = tokio::select! {
@@ -244,6 +383,9 @@ impl TaskService {
         if *shutdown.borrow() || self.is_stopping() {
             return Ok(());
         }
+        if self.inner.tx.is_closed() {
+            return Err(worker_unavailable());
+        }
 
         // Dropping the transaction rolls back any rows locked or updated so far.
         let (tx, keys) = tokio::select! {
@@ -256,12 +398,16 @@ impl TaskService {
                 Ok::<_, AppError>((tx, keys))
             } => result?,
         };
-        if keys.is_empty() {
-            tx.rollback().await?;
-            return Ok(());
-        }
         if *shutdown.borrow() || self.is_stopping() {
             let _ = tx.rollback().await;
+            return Ok(());
+        }
+        if self.inner.tx.is_closed() {
+            let _ = tx.rollback().await;
+            return Err(worker_unavailable());
+        }
+        if keys.is_empty() {
+            tx.rollback().await?;
             return Ok(());
         }
 
@@ -270,11 +416,13 @@ impl TaskService {
         let service = self.clone();
         let (done_tx, done_rx) = oneshot::channel();
         tokio::spawn(async move {
-            let result = tx.commit().await.map(|()| {
-                for (key, permit) in keys.into_iter().zip(permits) {
-                    service.enqueue_claimed(key, permit);
-                }
-            });
+            let result: AppResult<()> = async {
+                tx.commit().await?;
+                #[cfg(test)]
+                service.wait_after_persist_gate().await;
+                service.enqueue_or_settle_batch(keys, permits).await
+            }
+            .await;
             drop(claiming);
             let _ = done_tx.send(result);
         });

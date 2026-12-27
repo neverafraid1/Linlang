@@ -2,10 +2,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context;
-use emby_core::error::AppError;
+use emby_core::error::{AppError, AppResult};
 use emby_core::jobs::CancelReason;
 use emby_core::state::{AppState, FsEvent, FsEventKind};
 use emby_db::repo::tasks;
+use futures_util::FutureExt;
 use serde_json::json;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, watch};
@@ -62,6 +63,45 @@ async fn assert_no_claims(state: &AppState, service: &TaskService) {
     assert!(service.claimed_keys().is_empty());
     assert!(service.wait_for_claims(Duration::ZERO).await);
     assert!(state.wait_for_active_jobs(Duration::ZERO).await);
+}
+
+async fn assert_running_task(service: &TaskService, id: &str) -> anyhow::Result<()> {
+    let row = tasks::get_by_id(service.db(), id)
+        .await?
+        .with_context(|| format!("missing task {id}"))?;
+    assert_eq!(row.state, "Running", "task {id}");
+    assert!(row.started_at.is_some(), "task {id}");
+    Ok(())
+}
+
+#[track_caller]
+fn assert_worker_unavailable(manual: AppResult<StartTaskResult>, scheduled: AppResult<()>) {
+    assert!(
+        matches!(manual, Err(AppError::InternalError(_)))
+            && matches!(scheduled, Err(AppError::InternalError(_))),
+        "expected worker errors, got manual {manual:?} and scheduled {scheduled:?}"
+    );
+}
+
+async fn assert_cancelled_run(
+    state: &AppState,
+    service: &TaskService,
+    id: &str,
+) -> anyhow::Result<()> {
+    let row = idle_task(service, id).await?;
+    let result = row
+        .last_execution_result
+        .with_context(|| format!("missing cancellation result for task {id}"))?;
+    assert_eq!(result["Status"], "Cancelled", "task {id}");
+    assert!(
+        result["ErrorMessage"]
+            .as_str()
+            .is_some_and(|message| !message.trim().is_empty()),
+        "missing cancellation reason for task {id}"
+    );
+    assert!(!state.cancel_running_task(&row.key));
+    assert_no_claims(state, service).await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -221,6 +261,137 @@ async fn closed_task_receiver_prevents_database_claim() -> anyhow::Result<()> {
     ));
     assert!(idle_task(&service, "due").await?.next_run_at.is_some());
     assert_no_claims(&state, &service).await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn receiver_dropped_after_reservation_prevents_claim_before_persistence() -> anyhow::Result<()>
+{
+    let (manual_state, manual_service, commands, _fs_events) = task_test_state(1).await?;
+    tasks::ensure_builtin_tasks(manual_service.db()).await?;
+    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    let mut dispatch = Box::pin(manual_service.dispatch_by_id(id));
+    assert!(futures_util::poll!(&mut dispatch).is_pending());
+    assert_eq!(manual_service.sender().capacity(), 0);
+    // An empty tracker drains on its first poll. Awaiting the zero-duration
+    // timer could yield to the producer before we drop the receiver.
+    assert_ne!(
+        manual_service
+            .wait_for_claims(Duration::ZERO)
+            .now_or_never(),
+        Some(true)
+    );
+    drop(commands);
+    let manual = timeout(Duration::from_secs(3), dispatch).await?;
+
+    let (state, service, commands, _fs_events) = task_test_state(1).await?;
+    insert_startup_tasks(service.db(), &["due"]).await?;
+    tasks::initialize_next_runs(service.db()).await?;
+    let blocker = emby_db::begin_tx(service.db()).await?;
+    let (_stop, mut shutdown) = watch::channel(false);
+    let mut dispatch = Box::pin(service.dispatch_due_tasks(&mut shutdown));
+    assert!(futures_util::poll!(&mut dispatch).is_pending());
+    assert_eq!(service.sender().capacity(), 0);
+    assert!(!service.wait_for_claims(Duration::ZERO).await);
+    drop(commands);
+    blocker.rollback().await?;
+    let scheduled = timeout(Duration::from_secs(3), dispatch).await?;
+
+    assert_worker_unavailable(manual, scheduled);
+    let row = idle_task(&manual_service, id).await?;
+    assert!(row.last_execution_result.is_none());
+    assert!(!manual_state.cancel_running_task(&row.key));
+    assert_no_claims(&manual_state, &manual_service).await;
+    let row = idle_task(&service, "due").await?;
+    assert!(row.next_run_at.is_some());
+    assert!(row.last_execution_result.is_none());
+    assert!(!state.cancel_running_task("due"));
+    assert_no_claims(&state, &service).await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn receiver_dropped_during_persistence_settles_committed_run() -> anyhow::Result<()> {
+    let (manual_state, manual_service, commands, _fs_events) = task_test_state(1).await?;
+    tasks::ensure_builtin_tasks(manual_service.db()).await?;
+    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    let (persisted_rx, resume_tx) = manual_service.arm_after_persist_gate();
+    let producer = manual_service.clone();
+    let dispatch = tokio::spawn(async move { producer.dispatch_by_id(id).await });
+    timeout(Duration::from_secs(3), persisted_rx).await??;
+    assert_running_task(&manual_service, id).await?;
+    drop(commands);
+    let _ = resume_tx.send(());
+    let manual = timeout(Duration::from_secs(3), dispatch).await??;
+
+    let (state, service, commands, _fs_events) = task_test_state(1).await?;
+    insert_startup_tasks(service.db(), &["due"]).await?;
+    tasks::initialize_next_runs(service.db()).await?;
+    let (persisted_rx, resume_tx) = service.arm_after_persist_gate();
+    let (_stop, mut shutdown) = watch::channel(false);
+    let producer = service.clone();
+    let dispatch = tokio::spawn(async move { producer.dispatch_due_tasks(&mut shutdown).await });
+    timeout(Duration::from_secs(3), persisted_rx).await??;
+    assert_running_task(&service, "due").await?;
+    drop(commands);
+    let _ = resume_tx.send(());
+    let scheduled = timeout(Duration::from_secs(3), dispatch).await??;
+
+    assert_worker_unavailable(manual, scheduled);
+    assert_cancelled_run(&manual_state, &manual_service, id).await?;
+    assert_cancelled_run(&state, &service, "due").await?;
+
+    let (fresh_service, mut fresh_commands) = TaskService::channel(manual_state.clone(), 1);
+    assert!(matches!(
+        fresh_service.dispatch_by_id(id).await?,
+        StartTaskResult::Started
+    ));
+    assert_eq!(
+        fresh_commands.try_recv()?.task_key,
+        tasks::REFRESH_RECENT_EPISODES_TASK_KEY
+    );
+    assert_running_task(&fresh_service, id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn dropped_manual_dispatch_after_reservation_completes_claim_and_handoff()
+-> anyhow::Result<()> {
+    let (state, service, mut commands, _fs_events) = task_test_state(1).await?;
+    tasks::ensure_builtin_tasks(service.db()).await?;
+    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    let blocker = emby_db::begin_tx(service.db()).await?;
+    let mut dispatch = Box::pin(service.dispatch_by_id(id));
+    assert!(futures_util::poll!(&mut dispatch).is_pending());
+    assert_eq!(service.sender().capacity(), 0);
+    assert!(!service.wait_for_claims(Duration::ZERO).await);
+    assert_eq!(commands.try_recv(), Err(TryRecvError::Empty));
+
+    tokio::task::yield_now().await;
+    assert!(futures_util::poll!(&mut dispatch).is_pending());
+    assert!(!service.wait_for_claims(Duration::ZERO).await);
+    drop(dispatch);
+    assert!(!service.wait_for_claims(Duration::ZERO).await);
+    assert_eq!(service.sender().capacity(), 0);
+    blocker.rollback().await?;
+    assert!(service.wait_for_claims(Duration::from_secs(3)).await);
+
+    assert_eq!(commands.try_recv()?.task_key, key);
+    assert_eq!(commands.try_recv(), Err(TryRecvError::Empty));
+    assert_running_task(&service, id).await?;
+    assert_eq!(service.claimed_keys(), vec![key.to_owned()]);
+    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(state.cancel_running_task(key));
+    let claim = service.take_claimed(key).context("missing claim")?;
+    assert_eq!(*claim.cancel_rx.borrow(), Some(CancelReason::UserRequested));
+    drop(claim);
+    assert!(!state.cancel_running_task(key));
+    assert_no_claims(&state, &service).await;
+    assert_eq!(service.sender().capacity(), 1);
     Ok(())
 }
 

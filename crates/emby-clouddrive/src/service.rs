@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex as StdMutex};
 
-pub use emby_dto::admin::clouddrive::CloudDriveTestResult as TestConnectionResult;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 
 use crate::{
@@ -11,11 +11,25 @@ use crate::{
     config::CloudDriveConfig,
     models::{
         ChangeMonitorStatusDto, CloudAccountsDto, CloudDriveInfoDto, DirectPlaybackResultDto,
-        NotifyFolderResultDto, PathMappingsDto, PrefetchStatusDto, ResolveResultDto,
+        NotifyFolderResultDto, PathMapping, PathMappingsDto, PrefetchStatusDto, ResolveResultDto,
     },
     monitor::{CloudFsChange, FileSystemChangeMonitor},
     prefetch::{PlaybackInstanceKey, PlaybackPrefetchService},
 };
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct TestConnectionResult {
+    pub ok: bool,
+    pub connected: bool,
+    pub authenticated: bool,
+    pub system_ready: bool,
+    pub account_name: String,
+    pub mount_count: usize,
+    pub mappings: Vec<PathMapping>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
 
 /// Atomic runtime bundle published through a single `watch` channel so config,
 /// HTTP client, and prefetch state never skew across live reloads.

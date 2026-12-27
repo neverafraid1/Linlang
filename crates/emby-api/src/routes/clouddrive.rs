@@ -10,12 +10,13 @@ use axum::{
 use emby_clouddrive::{
     CLOUDDRIVE_SETTING_KEY, ChangeMonitorStatusDto, CloudAccountsDto, CloudDriveConfig,
     CloudDriveInfoDto, CloudDriveService, DirectPlaybackResultDto, NotifyFolderResultDto,
-    PathMappingsDto, PrefetchStatusDto, ResolveResultDto,
+    PathMapping, PathMappingsDto, PrefetchStatusDto, ResolveResultDto, TestConnectionResult,
 };
 use emby_core::{
     error::{AppError, AppResult},
     linlang_version,
 };
+use emby_dto::admin::clouddrive::CloudDrivePathMapping;
 use emby_dto::admin::{CloudDriveConfigView, CloudDriveTestResult, UpdateCloudDriveConfigPayload};
 use serde_json::Value;
 
@@ -57,6 +58,44 @@ fn config_view(cfg: &CloudDriveConfig) -> CloudDriveConfigView {
         enable_playback_prefetch: cfg.enable_playback_prefetch,
         prefetch_head_megabytes: cfg.prefetch_head_megabytes,
         path_prefix_overrides: cfg.path_prefix_overrides.clone(),
+    }
+}
+
+fn mapping_dto(value: PathMapping) -> CloudDrivePathMapping {
+    CloudDrivePathMapping {
+        server_prefix: value.server_prefix,
+        cloud_path: value.cloud_path,
+        is_mounted: value.is_mounted,
+        local_mount: value.local_mount,
+        read_only: value.read_only,
+    }
+}
+
+fn test_result_dto(value: TestConnectionResult) -> CloudDriveTestResult {
+    CloudDriveTestResult {
+        ok: value.ok,
+        connected: value.connected,
+        authenticated: value.authenticated,
+        system_ready: value.system_ready,
+        account_name: value.account_name,
+        mount_count: value.mount_count,
+        mappings: value.mappings.into_iter().map(mapping_dto).collect(),
+        error: value.error,
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct PathMappingsResponse {
+    mappings: Vec<CloudDrivePathMapping>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn mappings_response(value: PathMappingsDto) -> PathMappingsResponse {
+    PathMappingsResponse {
+        mappings: value.mappings.into_iter().map(mapping_dto).collect(),
+        error: value.error,
     }
 }
 
@@ -178,8 +217,10 @@ async fn get_info(
 async fn get_path_mappings(
     State(state): State<ApiState>,
     Extension(_auth): Extension<AuthenticatedUser>,
-) -> Json<PathMappingsDto> {
-    Json(state.clouddrive.get_path_mappings().await)
+) -> Json<PathMappingsResponse> {
+    Json(mappings_response(
+        state.clouddrive.get_path_mappings().await,
+    ))
 }
 
 async fn get_clouds(
@@ -326,13 +367,145 @@ async fn test_connection(
 ) -> AppResult<Json<CloudDriveTestResult>> {
     require_admin(&auth)?;
     let draft = test_config_draft(state.clouddrive.config(), &body)?;
-    Ok(Json(CloudDriveService::test_connection(draft).await))
+    Ok(Json(test_result_dto(
+        CloudDriveService::test_connection(draft).await,
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::middleware::path_normalizer::canonicalize_emby_path;
+    use serde_json::json;
+
+    #[test]
+    fn driver_path_mapping_preserves_all_admin_wire_fields() -> serde_json::Result<()> {
+        let mapping = emby_clouddrive::PathMapping {
+            server_prefix: "/media".into(),
+            cloud_path: "/cloud".into(),
+            is_mounted: true,
+            local_mount: false,
+            read_only: true,
+        };
+        let dto: emby_dto::admin::clouddrive::CloudDrivePathMapping = mapping_dto(mapping);
+        assert_eq!(
+            serde_json::to_value(dto)?,
+            json!({
+                "ServerPrefix": "/media",
+                "CloudPath": "/cloud",
+                "IsMounted": true,
+                "LocalMount": false,
+                "ReadOnly": true
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn driver_test_result_preserves_mount_count_and_omits_absent_error() -> serde_json::Result<()> {
+        let result = emby_clouddrive::TestConnectionResult {
+            ok: true,
+            connected: true,
+            authenticated: true,
+            system_ready: true,
+            account_name: "account".into(),
+            mount_count: 2,
+            mappings: vec![emby_clouddrive::PathMapping {
+                server_prefix: "/media".into(),
+                cloud_path: "/cloud".into(),
+                is_mounted: true,
+                local_mount: false,
+                read_only: true,
+            }],
+            error: None,
+        };
+        let dto = test_result_dto(result);
+        let wire = serde_json::to_value(dto)?;
+        assert_eq!(
+            wire,
+            json!({
+                "Ok": true,
+                "Connected": true,
+                "Authenticated": true,
+                "SystemReady": true,
+                "AccountName": "account",
+                "MountCount": 2,
+                "Mappings": [{
+                    "ServerPrefix": "/media",
+                    "CloudPath": "/cloud",
+                    "IsMounted": true,
+                    "LocalMount": false,
+                    "ReadOnly": true
+                }]
+            })
+        );
+        assert!(wire.get("Error").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn driver_test_result_preserves_partial_status_and_error() -> serde_json::Result<()> {
+        let result = emby_clouddrive::TestConnectionResult {
+            ok: false,
+            connected: true,
+            authenticated: false,
+            system_ready: true,
+            account_name: "account".into(),
+            mount_count: 0,
+            mappings: vec![],
+            error: Some("Unauthenticated".into()),
+        };
+        let dto = test_result_dto(result);
+        assert_eq!(
+            serde_json::to_value(dto)?,
+            json!({
+                "Ok": false,
+                "Connected": true,
+                "Authenticated": false,
+                "SystemReady": true,
+                "AccountName": "account",
+                "MountCount": 0,
+                "Mappings": [],
+                "Error": "Unauthenticated"
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn path_mappings_response_preserves_cached_mappings_on_error() -> serde_json::Result<()> {
+        let response = mappings_response(PathMappingsDto {
+            mappings: vec![emby_clouddrive::PathMapping {
+                server_prefix: "/media".into(),
+                cloud_path: "/cloud".into(),
+                is_mounted: true,
+                local_mount: false,
+                read_only: true,
+            }],
+            error: Some("transient outage".into()),
+        });
+        assert_eq!(
+            serde_json::to_value(response)?,
+            json!({
+                "Mappings": [{
+                    "ServerPrefix": "/media",
+                    "CloudPath": "/cloud",
+                    "IsMounted": true,
+                    "LocalMount": false,
+                    "ReadOnly": true
+                }],
+                "Error": "transient outage"
+            })
+        );
+
+        let response = mappings_response(PathMappingsDto {
+            mappings: vec![],
+            error: None,
+        });
+        let wire = serde_json::to_value(response)?;
+        assert!(wire.get("Error").is_none());
+        Ok(())
+    }
 
     #[test]
     fn connection_test_distinguishes_empty_body_patch_and_invalid_json() -> AppResult<()> {

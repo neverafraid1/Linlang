@@ -1,6 +1,5 @@
 //! Emby-compatible JSON response DTOs mirroring official `ApiModels.cs` 1:1.
 
-pub use emby_dto::admin::clouddrive::CloudDrivePathMapping as PathMappingDto;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,8 +18,18 @@ pub struct CloudDriveInfoDto {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+pub struct PathMapping {
+    pub server_prefix: String,
+    pub cloud_path: String,
+    pub is_mounted: bool,
+    pub local_mount: bool,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
 pub struct PathMappingsDto {
-    pub mappings: Vec<PathMappingDto>,
+    pub mappings: Vec<PathMapping>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

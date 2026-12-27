@@ -1203,7 +1203,6 @@ dependencies = [
  "axum",
  "bytes",
  "chrono",
- "emby-dto",
  "reqwest",
  "serde",
  "serde_json",

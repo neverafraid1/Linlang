@@ -30,7 +30,7 @@ W0_DEPENDENCIES = {
     "emby-media": ("emby-core", "emby-dto"),
     "emby-cover-render": (),
     "emby-metadata": ("emby-core", "emby-db", "emby-scanner"),
-    "emby-clouddrive": ("emby-dto",),
+    "emby-clouddrive": (),
     "emby-app": (
         "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner", "emby-metadata",
         "emby-cover-render",
@@ -515,6 +515,14 @@ suite = { package = "emby-integration-tests", path = "../../tests" }"""),
                 self.assert_b15_diagnostic(
                     self.b15_failure(), path, line, "b15-dependency", source, target
                 )
+
+    def test_b15_rejects_clouddrive_dependency_on_dto(self) -> None:
+        self.write_b15_workspace(baseline=True)
+        path = "crates/emby-clouddrive/Cargo.toml"
+        line = self.append_fixture(path, 'emby-dto = { path = "../emby-dto" }')
+        self.assert_b15_diagnostic(
+            self.b15_failure(), path, line, "b15-dependency", "emby-clouddrive", "emby-dto"
+        )
 
     def test_b15_rejects_production_dependency_on_server(self) -> None:
         self.write_b15_workspace(baseline=True)
@@ -1912,7 +1920,7 @@ path = "external.rs"
 
         self.assertEqual(len(snapshot["production_packages"]), 11)
         self.assertCountEqual(snapshot["production_packages"], W0_DEPENDENCIES)
-        self.assertEqual(len(snapshot["production_edges"]), 32)
+        self.assertEqual(len(snapshot["production_edges"]), 31)
         self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
         audit = snapshot["manual_audit"]
         self.assertIsInstance(audit["limitations"], list)

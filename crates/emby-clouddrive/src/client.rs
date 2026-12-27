@@ -11,8 +11,8 @@ use crate::{
     config::CloudDriveConfig,
     grpc_web::{GrpcStatus, GrpcWebChannel, GrpcWebError, GrpcWebStream},
     models::{
-        CloudAccountDto, CloudAccountsDto, CloudDriveInfoDto, NotifyFolderResultDto,
-        PathMappingDto, PathMappingsDto, ResolveResultDto,
+        CloudAccountDto, CloudAccountsDto, CloudDriveInfoDto, NotifyFolderResultDto, PathMapping,
+        PathMappingsDto, ResolveResultDto,
     },
     path::{
         PathFormat, PathResolver, PrefixOverride, apply_prefix_overrides, join_canonical,
@@ -477,11 +477,11 @@ impl CloudDriveClient {
         info
     }
 
-    pub(crate) fn map_mounts(&self, mounts: Vec<MountPoint>) -> Vec<PathMappingDto> {
+    pub(crate) fn map_mounts(&self, mounts: Vec<MountPoint>) -> Vec<PathMapping> {
         mounts
             .into_iter()
             .filter(|m| !m.mount_path.is_empty() && !m.source_dir.is_empty())
-            .map(|m| PathMappingDto {
+            .map(|m| PathMapping {
                 server_prefix: apply_prefix_overrides(&m.mount_path, &self.overrides),
                 cloud_path: m.source_dir,
                 is_mounted: m.is_mounted,

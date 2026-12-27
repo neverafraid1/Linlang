@@ -94,10 +94,6 @@
       "emby-scanner"
     ],
     [
-      "emby-clouddrive",
-      "emby-dto"
-    ],
-    [
       "emby-core",
       "emby-dto"
     ],

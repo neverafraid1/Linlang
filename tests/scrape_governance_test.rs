@@ -63,6 +63,7 @@ async fn movie(
         item_type: row.item_type,
         name: row.name,
         production_year: row.production_year,
+        observed_version_path: row.path.clone(),
         media_path: row.path,
         ..Default::default()
     })
@@ -129,6 +130,7 @@ async fn scrape_backoff_skips_automatic_work_but_allows_manual_refresh() -> Resu
         item_id: id,
         item_type: row.item_type,
         name: row.name,
+        observed_version_path: row.path.clone(),
         media_path: row.path,
         ..Default::default()
     };

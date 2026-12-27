@@ -727,6 +727,7 @@ fn chinese_season_folder_extracts_season_number_and_enables_contextual_episode_p
 fn hierarchy_item_queues_artwork_refresh_for_scraped_season_missing_primary() {
     let scraped_season = HierarchyItem {
         id: 100,
+        version_path: None,
         needs_scrape: false,
         force_title_search: false,
         display_name: Some("Season 1".into()),
@@ -1140,6 +1141,7 @@ async fn metadata_queue_deduplicates_in_constant_time_and_keeps_local_context() 
             name: "Ignored duplicate".into(),
             item_type: "Movie".into(),
             media_path: Some(PathBuf::from("/media/example.mkv")),
+            observed_version_path: Some("/media/example.mkv".into()),
             sibling_sidecar_checked: true,
             ..Default::default()
         })
@@ -1154,6 +1156,10 @@ async fn metadata_queue_deduplicates_in_constant_time_and_keeps_local_context() 
     assert_eq!(
         queue.media_items[0].media_path,
         Some(PathBuf::from("/media/example.mkv"))
+    );
+    assert_eq!(
+        queue.media_items[0].observed_version_path.as_deref(),
+        Some("/media/example.mkv")
     );
 }
 
@@ -1191,6 +1197,7 @@ async fn metadata_queue_spills_large_media_batches_to_anonymous_storage() {
                 id: index as i64 + 10,
                 name: format!("Movie {index}"),
                 item_type: "Movie".into(),
+                observed_version_path: Some(format!("/media/{index}.mkv")),
                 ..Default::default()
             })
             .await
@@ -1206,6 +1213,7 @@ async fn metadata_queue_spills_large_media_batches_to_anonymous_storage() {
     let first: QueuedMetadataItem =
         serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(first.name, "Movie 0");
+    assert_eq!(first.observed_version_path.as_deref(), Some("/media/0.mkv"));
 }
 
 #[test]

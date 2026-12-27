@@ -51,6 +51,7 @@ fn queue_model_to_item(m: QueueModel) -> AppResult<ScrapeQueueItem> {
         name: m.name,
         production_year: m.production_year,
         media_path: m.media_path,
+        observed_version_path: None,
         nfo_path: m.nfo_path,
         image_paths,
         force_title_search: m.force_title_search,
@@ -214,20 +215,23 @@ pub async fn enqueue_scrape_queue_items(
             continue;
         }
         let mut item = item.clone();
-        if !is_synthetic && item.media_path.is_some() && item.media_path != path {
+        // Only physical items can use the discovery path as a fallback snapshot.
+        let expected_version_path = item.observed_version_path.as_ref().or((!is_synthetic)
+            .then_some(&item.media_path)
+            .and_then(|p| p.as_ref()));
+        if expected_version_path.is_some_and(|exp| Some(exp.as_str()) != path.as_deref()) {
             // The scanner captured pre-rename companions. Drop them for new
             // rows and retain the queue's already rewritten paths on conflict.
             stale.push(id);
+            item.media_path = path;
             item.nfo_path = None;
             item.image_paths.clear();
-        }
-        // Synthetic TV containers keep their primary folder on the version,
-        // but the scanner may have found local assets in a secondary folder.
-        item.media_path = if is_synthetic {
-            item.media_path.or(path)
+        } else if is_synthetic {
+            // An unchanged primary folder can coexist with a secondary folder's assets.
+            item.media_path = item.media_path.or(path);
         } else {
-            path
-        };
+            item.media_path = path;
+        }
         batch.push(item);
     }
     if batch.is_empty() {

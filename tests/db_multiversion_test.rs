@@ -995,6 +995,7 @@ async fn directory_rename_escapes_like_wildcards_and_chapter_marker_updates_pres
         item_type: episode.item_type.clone(),
         name: episode.name.clone(),
         media_path: episode.path.clone(),
+        observed_version_path: episode.path.clone(),
         nfo_path: Some("/media/Show_1/S01E01.nfo".into()),
         image_paths: vec![
             "/media/Show_1/poster.jpg".into(),
@@ -1174,6 +1175,7 @@ async fn check_mixed_scrape_queue_upsert(existing_row: ExistingQueueRow) -> anyh
         library_id: lib_id,
         item_type: movie.item_type,
         name: movie.name,
+        observed_version_path: None,
         ..Default::default()
     };
     assert_eq!(
@@ -1511,6 +1513,7 @@ async fn mixed_enqueue_waits_for_version_delete_before_touching_queue() -> anyho
         library_id: library,
         item_type: "Movie".into(),
         name: "Queue".into(),
+        observed_version_path: None,
         ..Default::default()
     });
     scrape_tracking::enqueue_scrape_queue_items(&pool, &batch[..1]).await?;
@@ -1582,6 +1585,8 @@ async fn stale_enqueue_retains_renamed_companions_and_discards_unmatched_paths()
             library_id: library,
             item_type: movie.item_type,
             name: movie.name,
+            // Physical callers without a separate snapshot still use media_path.
+            observed_version_path: None,
             media_path: movie.path,
             nfo_path: Some(format!("/before/{stem}.nfo")),
             image_paths: vec![format!("/before/{stem}.jpg")],

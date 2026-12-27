@@ -418,6 +418,9 @@ pub struct ScrapeQueueItem {
     pub name: String,
     pub production_year: Option<i32>,
     pub media_path: Option<String>,
+    /// Stored version path at scan time, which can differ from the discovery folder.
+    #[serde(skip)]
+    pub observed_version_path: Option<String>,
     pub nfo_path: Option<String>,
     pub image_paths: Vec<String>,
     pub force_title_search: bool,

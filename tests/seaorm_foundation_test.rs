@@ -638,17 +638,18 @@ async fn synthetic_series_preserves_secondary_folder_scrape_assets() -> anyhow::
     let mut series = empty_media_insert(name.clone(), "Series", library_id);
     series.is_folder = true;
     series.is_synthetic = true;
-    series.path = Some("/primary/show".into());
+    series.path = Some("/tv1/Show".into());
     let item_id = items::insert(&pool, &series).await?;
     let mut item = ScrapeQueueItem {
         item_id,
         library_id,
         item_type: "Series".into(),
         name,
+        observed_version_path: series.path,
         ..Default::default()
     };
     // Check both initial insertion and replacement of a pending folder's assets.
-    for folder in ["/secondary/show", "/third/show"] {
+    for folder in ["/tv2/Show", "/tv3/Show", "/tv2/Show"] {
         item.media_path = Some(folder.into());
         item.nfo_path = Some(format!("{folder}/tvshow.nfo"));
         item.image_paths = vec![format!("{folder}/poster.jpg")];
@@ -681,6 +682,64 @@ async fn synthetic_series_preserves_secondary_folder_scrape_assets() -> anyhow::
             .fetch_optional(&pool)
             .await?;
     assert_eq!(remaining, None);
+    libraries::delete(&pool, library_id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn synthetic_series_enqueue_after_rename_preserves_only_rewritten_assets()
+-> anyhow::Result<()> {
+    use crate::common::{empty_media_insert, insert_test_library, test_pool};
+    use emby_db::models::ScrapeQueueItem;
+    use emby_db::repo::{items, libraries, scrape_tracking};
+
+    let pool = test_pool().await;
+    let name = format!("Renamed TV {}", Uuid::new_v4());
+    let library_id = insert_test_library(&pool, &name, "tvshows").await;
+    let mut series = empty_media_insert(name.clone(), "Series", library_id);
+    series.is_folder = true;
+    series.is_synthetic = true;
+    series.path = Some("/old/Show".into());
+    let item_id = items::insert(&pool, &series).await?;
+    let snapshot = [ScrapeQueueItem {
+        item_id,
+        library_id,
+        item_type: series.item_type,
+        name,
+        observed_version_path: series.path.clone(),
+        media_path: series.path,
+        nfo_path: Some("/old/Show/tvshow.nfo".into()),
+        image_paths: vec!["/old/Show/poster.jpg".into()],
+        ..Default::default()
+    }];
+    let enqueue = || scrape_tracking::enqueue_scrape_queue_items(&pool, &snapshot);
+    let queued_paths = || {
+        sqlx::query_as::<_, (String, Option<String>, serde_json::Value)>(
+            "SELECT media_path, nfo_path, image_paths FROM metadata_scrape_queue WHERE item_id = $1",
+        )
+        .bind(item_id)
+        .fetch_one(&pool)
+    };
+    assert_eq!(enqueue().await?, 1);
+    let renamed = items::migrate_renamed_directory_paths(&pool, library_id, "/old", "/new").await?;
+    assert_eq!(renamed.affected_ids, [item_id]);
+
+    // The rename has already rewritten the pending row when the scan finishes.
+    assert_eq!(enqueue().await?, 1);
+    assert_eq!(
+        queued_paths().await?,
+        (
+            "/new/Show".into(),
+            Some("/new/Show/tvshow.nfo".into()),
+            json!(["/new/Show/poster.jpg"]),
+        )
+    );
+
+    // Without a pending row, the stale snapshot has no valid companions to reuse.
+    scrape_tracking::complete_scrape_queue_item(&pool, item_id).await?;
+    assert_eq!(enqueue().await?, 1);
+    assert_eq!(queued_paths().await?, ("/new/Show".into(), None, json!([])));
     libraries::delete(&pool, library_id).await?;
     Ok(())
 }
@@ -971,6 +1030,7 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
             name: movie.name.clone(),
             production_year: Some(2026),
             media_path: None,
+            observed_version_path: None,
             nfo_path: Some("/tmp/movie.nfo".into()),
             image_paths: vec!["/tmp/poster.jpg".into()],
             force_title_search: false,
@@ -991,6 +1051,7 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
             name: movie.name.clone(),
             production_year: Some(2026),
             media_path: None,
+            observed_version_path: None,
             nfo_path: None,
             image_paths: vec![],
             force_title_search: true,

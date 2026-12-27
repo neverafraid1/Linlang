@@ -13,6 +13,7 @@ use crate::mount_guard::{ScanReadError, probe_path_exists};
 #[derive(Debug, Clone)]
 pub(crate) struct HierarchyItem {
     pub(crate) id: i64,
+    pub(crate) version_path: Option<String>,
     pub(crate) needs_scrape: bool,
     pub(crate) force_title_search: bool,
     pub(crate) display_name: Option<String>,
@@ -89,6 +90,8 @@ pub(crate) struct QueuedMetadataItem {
     pub(crate) year: Option<i32>,
     pub(crate) item_type: String,
     pub(crate) media_path: Option<PathBuf>,
+    #[serde(default)]
+    pub(crate) observed_version_path: Option<String>,
     pub(crate) nfo_path: Option<PathBuf>,
     pub(crate) image_paths: Vec<PathBuf>,
     #[serde(default)]
@@ -148,6 +151,7 @@ impl QueuedMetadataItem {
                 .media_path
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned()),
+            observed_version_path: self.observed_version_path.clone(),
             nfo_path: self
                 .nfo_path
                 .as_ref()
@@ -304,6 +308,9 @@ pub(crate) fn merge_queued_metadata_item(
     existing.force_title_search |= incoming.force_title_search;
     if existing.media_path.is_none() {
         existing.media_path = incoming.media_path;
+    }
+    if existing.observed_version_path.is_none() {
+        existing.observed_version_path = incoming.observed_version_path;
     }
     if existing.nfo_path.is_none() {
         existing.nfo_path = incoming.nfo_path;
@@ -604,6 +611,22 @@ async fn should_update_hierarchy_path(
     path_confirmed_missing(old_path).await
 }
 
+/// Return the primary path as stored after this scan's own folder update.
+async fn resolve_hierarchy_version_path(
+    pool: &emby_db::PgPool,
+    id: i64,
+    stored: Option<String>,
+    discovered: Option<String>,
+) -> anyhow::Result<Option<String>> {
+    if let Some(path) = discovered.as_deref()
+        && should_update_hierarchy_path(stored.as_deref(), path).await?
+    {
+        emby_db::repo::items::update_version_path(pool, id, path).await?;
+        return Ok(discovered);
+    }
+    Ok(stored)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn ensure_series_item(
     pool: &emby_db::PgPool,
@@ -660,15 +683,13 @@ pub(crate) async fn ensure_series_item(
     }
 
     if let Some(row) = existing {
-        if let Some(path_str) = folder_path_str.as_deref()
-            && should_update_hierarchy_path(row.path.as_deref(), path_str).await?
-        {
-            emby_db::repo::items::update_version_path(pool, row.id, path_str).await?;
-        }
+        let version_path =
+            resolve_hierarchy_version_path(pool, row.id, row.path, folder_path_str).await?;
         let has_provider_ids = row.provider_ids != serde_json::json!({});
         if has_provider_ids {
             return Ok(HierarchyItem {
                 id: row.id,
+                version_path,
                 needs_scrape: false,
                 force_title_search: false,
                 display_name: Some(row.name),
@@ -713,6 +734,7 @@ pub(crate) async fn ensure_series_item(
         }
         return Ok(HierarchyItem {
             id: row.id,
+            version_path,
             needs_scrape: true,
             force_title_search: search_changed,
             display_name: Some(row.name),
@@ -746,6 +768,7 @@ pub(crate) async fn ensure_series_item(
     let id = emby_db::repo::items::insert(pool, &row).await?;
     Ok(HierarchyItem {
         id,
+        version_path: row.path,
         needs_scrape: true,
         force_title_search: false,
         display_name: Some(name.to_string()),
@@ -774,11 +797,8 @@ pub(crate) async fn ensure_season_item(
     )
     .await?
     {
-        if let Some(path_str) = folder_path_str.as_deref()
-            && should_update_hierarchy_path(row.path.as_deref(), path_str).await?
-        {
-            emby_db::repo::items::update_version_path(pool, row.id, path_str).await?;
-        }
+        let version_path =
+            resolve_hierarchy_version_path(pool, row.id, row.path, folder_path_str).await?;
         let has_provider_ids = row.provider_ids != serde_json::json!({});
         let display_name = if has_provider_ids { row.name } else { name };
         let needs_extra_update = row.extra_data.get("SeriesName").and_then(|v| v.as_str())
@@ -794,6 +814,7 @@ pub(crate) async fn ensure_season_item(
         }
         return Ok(HierarchyItem {
             id: row.id,
+            version_path,
             needs_scrape: !has_provider_ids,
             force_title_search: false,
             display_name: Some(display_name),
@@ -825,6 +846,7 @@ pub(crate) async fn ensure_season_item(
     let id = emby_db::repo::items::insert(pool, &row).await?;
     Ok(HierarchyItem {
         id,
+        version_path: row.path,
         needs_scrape: true,
         force_title_search: false,
         display_name: Some(name),
@@ -837,6 +859,24 @@ pub(crate) async fn ensure_season_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durable_scrape_keeps_the_observed_primary_path_separate_from_discovery() {
+        let item = QueuedMetadataItem {
+            item_type: "Season".into(),
+            media_path: Some("/tv2/Show/S01".into()),
+            observed_version_path: Some("/tv1/Show/S01".into()),
+            ..Default::default()
+        };
+        let scrape = item.durable_scrape(1);
+        assert_eq!(scrape.media_path.as_deref(), Some("/tv2/Show/S01"));
+        assert_eq!(
+            scrape.observed_version_path.as_deref(),
+            Some("/tv1/Show/S01")
+        );
+        let payload = serde_json::to_value(scrape).unwrap();
+        assert!(payload.get("observed_version_path").is_none());
+    }
 
     #[tokio::test]
     async fn local_series_provider_ids_extracts_bangumi_from_nfo_and_folder() -> anyhow::Result<()>

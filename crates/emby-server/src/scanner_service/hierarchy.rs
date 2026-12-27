@@ -205,6 +205,7 @@ pub(super) async fn resolve_tv_episode_hierarchy(
                 year: episode.year,
                 item_type: "Series".into(),
                 media_path: episode.series_dir.clone(),
+                observed_version_path: series.version_path.clone(),
                 nfo_path: series_nfo,
                 image_paths: series_images,
                 force_title_search: series.force_title_search,
@@ -221,6 +222,7 @@ pub(super) async fn resolve_tv_episode_hierarchy(
                 name: season_display_name.clone(),
                 item_type: "Season".into(),
                 media_path: episode.season_dir.clone(),
+                observed_version_path: season.version_path.clone(),
                 nfo_path: season_nfo,
                 image_paths: season_images,
                 ..Default::default()

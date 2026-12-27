@@ -1,0 +1,717 @@
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use emby_core::error::AppResult;
+use sea_orm::{
+    ColumnTrait, Condition, ConnectionTrait, DbBackend, EntityTrait, ExprTrait, FromQueryResult,
+    JoinType, QueryFilter, QueryOrder, QuerySelect, QueryTrait, RelationTrait, Select, Statement,
+    TransactionTrait,
+    sea_query::{
+        Alias, Asterisk, Expr, Func, PostgresQueryBuilder, Query, extension::postgres::PgExpr,
+    },
+};
+use sqlx::PgPool;
+
+use super::{
+    AssetBucketRow, BreakdownDimension, BreakdownRow, DailyTotalRow, DailyUserUsageRow,
+    LibraryAssetStats, MediaRankingRow, PlaybackActivityRow, PlaybackHistoryFilter,
+    PlaybackOverviewTotals, PlaybackStatsFilter, UserActivitySummaryRow, UserPlaylistRow,
+    add_duration_to_hourly_buckets, build_playlist_name_like_pattern, clamp_tz_offset_mins,
+};
+use crate::{
+    entities::{
+        media_entities::{Column as EntCol, Entity as MediaEntities, Relation as EntRel},
+        media_versions::{Column as VerCol, Entity as MediaVersions},
+        playback_activity::{Column, Entity as PlaybackActivity, Relation},
+        playback_reporting_ignored_users::{Column as IgnoredCol, Entity as IgnoredUsers},
+        users::Column as UserCol,
+    },
+    orm::{col_eq_any, orm_db, orm_err},
+    repo::escape_like_substring,
+};
+
+fn net_seconds() -> Expr {
+    Func::greatest([
+        Column::PlayDurationSecs
+            .into_expr()
+            .sub(Column::PauseDurationSecs.into_expr()),
+        Expr::val(0),
+    ])
+    .into()
+}
+
+fn total_seconds() -> Expr {
+    Func::sum(net_seconds()).if_null(0_i64)
+}
+
+fn count_rows() -> Expr {
+    Func::count(Expr::col(Asterisk)).into()
+}
+
+fn local_time(tz: i32, format: &'static str) -> Expr {
+    Expr::cust_with_exprs(
+        "TO_CHAR(($1 AT TIME ZONE 'UTC') + make_interval(mins => $2), $3)",
+        [
+            Column::StartedAt.into_expr(),
+            Expr::val(clamp_tz_offset_mins(tz)),
+            Expr::val(format),
+        ],
+    )
+}
+
+fn stats_filter_condition(filter: &PlaybackStatsFilter) -> Condition {
+    let mut condition = Condition::all();
+    if let Some(start) = filter.start_utc {
+        condition = condition.add(Column::StartedAt.gte(start));
+    }
+    if let Some(end) = filter.end_utc {
+        condition = condition.add(Column::StartedAt.lt(end));
+    }
+    if let Some(uid) = filter.user_id_raw.as_deref().filter(|s| !s.is_empty()) {
+        condition = condition.add(Column::UserIdRaw.eq(uid));
+    }
+    if !filter.item_types.is_empty() {
+        condition = condition.add(col_eq_any(Column::ItemType, filter.item_types.clone()));
+    }
+    if filter.min_duration_secs > 0 {
+        condition = condition.add(net_seconds().gte(filter.min_duration_secs));
+    }
+    if filter.exclude_ignored_users {
+        let ignored = Query::select()
+            .expr(Expr::val(1))
+            .from(IgnoredUsers)
+            .and_where(
+                IgnoredCol::UserIdRaw
+                    .into_expr()
+                    .equals((PlaybackActivity, Column::UserIdRaw)),
+            )
+            .to_owned();
+        condition = condition.add(Expr::not_exists(ignored));
+    }
+    condition
+}
+
+fn filtered_activity(filter: &PlaybackStatsFilter) -> Select<PlaybackActivity> {
+    PlaybackActivity::find()
+        .select_only()
+        .filter(stats_filter_condition(filter))
+}
+
+pub async fn query_overview_totals(
+    pool: &PgPool,
+    filter: &PlaybackStatsFilter,
+) -> AppResult<PlaybackOverviewTotals> {
+    let count_method =
+        |condition: Expr| -> Expr { Func::count(Expr::col(Asterisk)).filter(condition).into() };
+    let method = Column::PlaybackMethod;
+    let other = method
+        .is_not_in(["DirectPlay", "DirectStream"])
+        .and(method.not_like("Transcode%"));
+    let row = filtered_activity(filter)
+        .column_as(count_rows(), "total_plays")
+        .column_as(total_seconds(), "total_duration_secs")
+        .column_as(
+            Column::UserIdRaw.into_expr().count_distinct(),
+            "active_users",
+        )
+        .column_as(count_method(method.eq("DirectPlay")), "direct_play_count")
+        .column_as(
+            count_method(method.eq("DirectStream")),
+            "direct_stream_count",
+        )
+        .column_as(count_method(method.like("Transcode%")), "transcode_count")
+        .column_as(count_method(other), "other_method_count")
+        .into_model::<PlaybackOverviewTotals>()
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(row.unwrap_or_default())
+}
+
+pub async fn query_daily_totals(
+    pool: &PgPool,
+    filter: &PlaybackStatsFilter,
+) -> AppResult<Vec<DailyTotalRow>> {
+    filtered_activity(filter)
+        .column_as(local_time(filter.tz_offset_mins, "YYYY-MM-DD"), "day")
+        .column_as(count_rows(), "play_count")
+        .column_as(total_seconds(), "total_duration_secs")
+        .group_by(Expr::col(Alias::new("day")))
+        .order_by_asc(Expr::col(Alias::new("day")))
+        .into_model::<DailyTotalRow>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
+pub async fn query_daily_user_usage(
+    pool: &PgPool,
+    filter: &PlaybackStatsFilter,
+    count_mode: bool,
+) -> AppResult<Vec<DailyUserUsageRow>> {
+    let user = Expr::cust_with_expr(
+        "COALESCE(NULLIF($1, ''), 'unknown')",
+        Column::UserIdRaw.into_expr(),
+    );
+    let value = if count_mode {
+        count_rows()
+    } else {
+        total_seconds()
+    };
+    filtered_activity(filter)
+        .column_as(user, "user_id_raw")
+        .column_as(local_time(filter.tz_offset_mins, "YYYY-MM-DD"), "day")
+        .column_as(value, "value")
+        .group_by(Column::UserIdRaw)
+        .group_by(Expr::col(Alias::new("day")))
+        .order_by_asc(Expr::col(Alias::new("user_id_raw")))
+        .order_by_asc(Expr::col(Alias::new("day")))
+        .into_model::<DailyUserUsageRow>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
+#[derive(FromQueryResult)]
+struct HeatmapRow {
+    started_at: DateTime<Utc>,
+    net_secs: i32,
+}
+
+/// Stream a single snapshot in fixed-size batches. The transaction owns the
+/// non-holdable PostgreSQL cursor, including cleanup on cancellation.
+pub async fn accumulate_hourly_heatmap(
+    pool: &PgPool,
+    filter: &PlaybackStatsFilter,
+) -> AppResult<BTreeMap<String, i64>> {
+    let tz = clamp_tz_offset_mins(filter.tz_offset_mins);
+    let mut buckets = BTreeMap::new();
+    for day in 0..7 {
+        for hour in 0..24 {
+            buckets.insert(format!("{day}-{hour:02}"), 0i64);
+        }
+    }
+
+    let (sql, values) = filtered_activity(filter)
+        .column(Column::StartedAt)
+        .column_as(net_seconds(), "net_secs")
+        .into_query()
+        .build(PostgresQueryBuilder);
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    // arch-guard: allow-raw-sql(PG cursor streams one filtered snapshot without the optional SeaORM stream feature)
+    let declare = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        format!("DECLARE playback_heatmap NO SCROLL CURSOR FOR {sql}"),
+        values,
+    );
+    tx.execute_raw(declare).await.map_err(orm_err)?;
+    const BATCH: usize = 512;
+    // arch-guard: allow-raw-sql(PG FETCH bounds heatmap memory independently of history size)
+    let fetch = Statement::from_string(
+        DbBackend::Postgres,
+        format!("FETCH FORWARD {BATCH} FROM playback_heatmap"),
+    );
+    loop {
+        let rows = HeatmapRow::find_by_statement(fetch.clone())
+            .all(&tx)
+            .await
+            .map_err(orm_err)?;
+        let done = rows.len() < BATCH;
+        for row in rows {
+            add_duration_to_hourly_buckets(
+                &mut buckets,
+                row.started_at,
+                i64::from(row.net_secs),
+                tz,
+            );
+        }
+        if done {
+            break;
+        }
+    }
+    tx.commit().await.map_err(orm_err)?;
+    Ok(buckets)
+}
+
+impl BreakdownDimension {
+    fn column_expr(self) -> Expr {
+        let with_fallback = |col: Column| {
+            Expr::cust_with_expr("COALESCE(NULLIF($1, ''), 'Unknown')", col.into_expr())
+        };
+        match self {
+            Self::ItemType => Column::ItemType.into_expr(),
+            Self::PlaybackMethod => Column::PlaybackMethod.into_expr(),
+            Self::ClientName => with_fallback(Column::ClientName),
+            Self::DeviceName => with_fallback(Column::DeviceName),
+            Self::UserId => Column::UserIdRaw.into_expr(),
+        }
+    }
+}
+
+pub async fn query_breakdown(
+    pool: &PgPool,
+    filter: &PlaybackStatsFilter,
+    dimension: BreakdownDimension,
+) -> AppResult<Vec<BreakdownRow>> {
+    query_breakdown_with_limit(pool, filter, dimension, None).await
+}
+
+pub async fn query_breakdown_with_limit(
+    pool: &PgPool,
+    filter: &PlaybackStatsFilter,
+    dimension: BreakdownDimension,
+    limit: Option<i64>,
+) -> AppResult<Vec<BreakdownRow>> {
+    filtered_activity(filter)
+        .column_as(dimension.column_expr(), "label")
+        .column_as(count_rows(), "count")
+        .column_as(total_seconds(), "time_secs")
+        .group_by(Expr::col(Alias::new("label")))
+        .order_by_desc(Expr::col(Alias::new("time_secs")))
+        .order_by_desc(Expr::col(Alias::new("count")))
+        .order_by_asc(Expr::col(Alias::new("label")))
+        .limit(limit.map(|n| Ord::max(n, 0) as u64))
+        .into_model::<BreakdownRow>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
+// Build the inner SELECT with the same bound filters as every other report.
+// PostgreSQL treats a NULL LIMIT as unlimited.
+fn ranking_statement(
+    filtered: Select<PlaybackActivity>,
+    ranking: &str,
+    limit: Option<i64>,
+) -> Statement {
+    let (sql, mut values) = filtered.into_query().build(PostgresQueryBuilder);
+    values.0.push(limit.into());
+    let sql = format!(
+        "WITH filtered AS ({sql}), {ranking} LIMIT ${}",
+        values.0.len()
+    );
+    // arch-guard: allow-raw-sql(PG grouped and DISTINCT ON CTEs share a filtered relation for totals and latest metadata)
+    Statement::from_sql_and_values(DbBackend::Postgres, sql, values)
+}
+
+async fn query_top_media_ranking(
+    pool: &PgPool,
+    filter: &PlaybackStatsFilter,
+    limit: Option<i64>,
+    item_type: &str,
+    group_id: Column,
+    label: Expr,
+) -> AppResult<Vec<MediaRankingRow>> {
+    let group_key = Expr::cust_with_exprs(
+        "COALESCE('id:' || $1::text, 'name:' || $2)",
+        [group_id.into_expr(), label.clone()],
+    );
+    let filtered = filtered_activity(filter)
+        .column_as(group_key, "group_key")
+        .column_as(label, "media_label")
+        .columns([Column::ItemId, Column::StartedAt, Column::Id])
+        .column_as(net_seconds(), "net_secs")
+        .filter(Column::ItemType.eq(item_type));
+    let stmt = ranking_statement(
+        filtered,
+        r#"grouped AS (
+               SELECT group_key, COUNT(*) AS count, SUM(net_secs) AS time_secs
+               FROM filtered
+               GROUP BY group_key
+           ),
+           latest_meta AS (
+               SELECT DISTINCT ON (group_key) group_key, media_label, item_id
+               FROM filtered
+               ORDER BY group_key, started_at DESC, id DESC
+           )
+           SELECT m.media_label AS label, m.item_id, g.count, g.time_secs
+           FROM grouped g
+           JOIN latest_meta m ON m.group_key = g.group_key
+           ORDER BY g.time_secs DESC, g.count DESC, m.media_label ASC"#,
+        limit.map(|n| Ord::max(n, 1)),
+    );
+    MediaRankingRow::find_by_statement(stmt)
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
+pub async fn query_top_movies(
+    pool: &PgPool,
+    filter: &PlaybackStatsFilter,
+    limit: Option<i64>,
+) -> AppResult<Vec<MediaRankingRow>> {
+    query_top_media_ranking(
+        pool,
+        filter,
+        limit,
+        "Movie",
+        Column::EntityId,
+        Column::ItemName.into_expr(),
+    )
+    .await
+}
+
+pub async fn query_top_tv_shows(
+    pool: &PgPool,
+    filter: &PlaybackStatsFilter,
+    limit: Option<i64>,
+) -> AppResult<Vec<MediaRankingRow>> {
+    // Strip the episode suffix first to preserve hyphens in the series title.
+    let label = Expr::cust_with_exprs(
+        r#"COALESCE(
+            NULLIF($1, ''),
+            NULLIF(BTRIM(NULLIF(
+                REGEXP_REPLACE($2, '\s+-\s+s[0-9]+e[0-9]+(\s+-\s+.*)?$', '', 'i'), $2
+            )), ''),
+            NULLIF(SPLIT_PART($2, ' - ', 1), ''),
+            $2
+        )"#,
+        [Column::SeriesName.into_expr(), Column::ItemName.into_expr()],
+    );
+    query_top_media_ranking(pool, filter, limit, "Episode", Column::SeriesId, label).await
+}
+
+pub async fn query_user_activity_summary(
+    pool: &PgPool,
+    filter: &PlaybackStatsFilter,
+) -> AppResult<Vec<UserActivitySummaryRow>> {
+    query_user_activity_summary_with_limit(pool, filter, None).await
+}
+
+/// Full Emby reports use recency order. The dashboard ranks by duration,
+/// preserving recency as the tie breaker before applying the SQL limit.
+pub async fn query_user_activity_summary_with_limit(
+    pool: &PgPool,
+    filter: &PlaybackStatsFilter,
+    limit: Option<i64>,
+) -> AppResult<Vec<UserActivitySummaryRow>> {
+    let filtered = filtered_activity(filter)
+        .columns([
+            Column::Id,
+            Column::StartedAt,
+            Column::UserId,
+            Column::UserIdRaw,
+            Column::UserNameSnapshot,
+            Column::ItemName,
+            Column::DeviceName,
+            Column::ItemId,
+        ])
+        .column_as(net_seconds(), "net_secs");
+    let order = if limit.is_some() {
+        "a.total_time_secs DESC, a.latest_date DESC, a.user_id_raw"
+    } else {
+        "a.latest_date DESC"
+    };
+    let ranking = format!(
+        r#"agg AS (
+               SELECT user_id_raw, MAX(started_at) AS latest_date,
+                      COUNT(*) AS total_count, SUM(net_secs) AS total_time_secs
+               FROM filtered
+               GROUP BY user_id_raw
+           ),
+           latest AS (
+               SELECT DISTINCT ON (user_id_raw)
+                      user_id_raw, user_id, user_name_snapshot, item_name, device_name, item_id
+               FROM filtered
+               ORDER BY user_id_raw, started_at DESC, id DESC
+           )
+           SELECT a.user_id_raw,
+                  COALESCE(NULLIF(u.name, ''), NULLIF(l.user_name_snapshot, ''), 'Not Known') AS user_name,
+                  a.latest_date, a.total_count, a.total_time_secs,
+                  l.item_name AS latest_item_name,
+                  l.device_name AS latest_device_name,
+                  l.item_id AS latest_item_id
+           FROM agg a
+           JOIN latest l ON l.user_id_raw = a.user_id_raw
+           LEFT JOIN users u ON u.id = l.user_id
+           ORDER BY {order}"#
+    );
+    let stmt = ranking_statement(filtered, &ranking, limit.map(|n| Ord::max(n, 0)));
+    UserActivitySummaryRow::find_by_statement(stmt)
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
+fn ilike(expr: Expr, pattern: &str) -> Expr {
+    // PostgreSQL uses backslash by default. SeaQuery 1.0.2 otherwise
+    // parenthesizes the ESCAPE clause inside the ILIKE operand.
+    expr.ilike(pattern)
+}
+
+pub async fn query_user_playlist(
+    pool: &PgPool,
+    filter: &PlaybackStatsFilter,
+    filter_name: Option<&str>,
+    aggregate: bool,
+) -> AppResult<Vec<UserPlaylistRow>> {
+    let time = local_time(filter.tz_offset_mins, "HH24:MI:SS");
+    let mut query = filtered_activity(filter)
+        .column_as(local_time(filter.tz_offset_mins, "YYYY-MM-DD"), "play_date")
+        .columns([
+            Column::UserIdRaw,
+            Column::ItemName,
+            Column::ItemId,
+            Column::ItemType,
+        ]);
+    if let Some(pattern) = filter_name.and_then(build_playlist_name_like_pattern) {
+        query = query.filter(ilike(Column::ItemName.into_expr(), &pattern));
+    }
+    let query = if aggregate {
+        query
+            .column_as(time.min(), "play_time")
+            .column_as(total_seconds(), "duration_secs")
+            .column_as(Column::RemoteAddress.max().if_null(""), "remote_address")
+            .group_by(Expr::col(Alias::new("play_date")))
+            .group_by(Column::UserIdRaw)
+            .group_by(Column::ItemName)
+            .group_by(Column::ItemId)
+            .group_by(Column::ItemType)
+            .order_by_desc(Expr::col(Alias::new("play_date")))
+            .order_by_desc(Expr::col(Alias::new("play_time")))
+    } else {
+        query
+            .column_as(time, "play_time")
+            .column_as(net_seconds().cast_as("bigint"), "duration_secs")
+            .column(Column::RemoteAddress)
+            .order_by_desc(Column::StartedAt)
+            .order_by_desc(Column::Id)
+    };
+    query
+        .into_model::<UserPlaylistRow>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
+fn activity_rows(condition: Condition) -> Select<PlaybackActivity> {
+    let user_name = Expr::cust_with_exprs(
+        "COALESCE(NULLIF($1, ''), NULLIF($2, ''), 'Not Known')",
+        [
+            UserCol::Name.into_expr(),
+            Column::UserNameSnapshot.into_expr(),
+        ],
+    );
+    PlaybackActivity::find()
+        .select_only()
+        .columns([
+            Column::Id,
+            Column::StartedAt,
+            Column::UpdatedAt,
+            Column::UserId,
+            Column::UserIdRaw,
+            Column::ItemId,
+            Column::EntityId,
+            Column::SeriesId,
+            Column::SeriesName,
+            Column::ItemType,
+            Column::ItemName,
+            Column::PlaybackMethod,
+            Column::TranscodeReasons,
+            Column::ClientName,
+            Column::DeviceId,
+            Column::DeviceName,
+            Column::RemoteAddress,
+            Column::PlayDurationSecs,
+            Column::PauseDurationSecs,
+        ])
+        .column_as(user_name, "user_name")
+        .column_as(net_seconds(), "net_duration_secs")
+        .join(JoinType::LeftJoin, Relation::Users.def())
+        .filter(condition)
+}
+
+pub async fn query_user_day_items(
+    pool: &PgPool,
+    filter: &PlaybackStatsFilter,
+) -> AppResult<Vec<PlaybackActivityRow>> {
+    activity_rows(stats_filter_condition(filter))
+        .order_by_asc(Column::StartedAt)
+        .order_by_asc(Column::Id)
+        .into_model::<PlaybackActivityRow>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
+pub async fn query_type_filter_list(pool: &PgPool) -> AppResult<Vec<String>> {
+    PlaybackActivity::find()
+        .select_only()
+        .column(Column::ItemType)
+        .distinct()
+        .filter(Column::ItemType.ne(""))
+        .order_by_asc(Column::ItemType)
+        .into_tuple::<String>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
+fn history_filter_condition(filter: &PlaybackHistoryFilter) -> Condition {
+    let mut condition = stats_filter_condition(&filter.stats);
+    if let Some(search) = filter
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let pattern = escape_like_substring(search);
+        condition = condition.add(
+            Condition::any()
+                .add(ilike(Column::ItemName.into_expr(), &pattern))
+                .add(ilike(Column::SeriesName.into_expr().if_null(""), &pattern))
+                .add(ilike(
+                    UserCol::Name
+                        .into_expr()
+                        .if_null(Column::UserNameSnapshot.into_expr()),
+                    &pattern,
+                )),
+        );
+    }
+    for (column, value) in [
+        (Column::ClientName, filter.client_name.as_deref()),
+        (Column::DeviceName, filter.device_name.as_deref()),
+        (Column::RemoteAddress, filter.remote_address.as_deref()),
+    ] {
+        if let Some(term) = value.map(str::trim).filter(|s| !s.is_empty()) {
+            condition = condition.add(ilike(column.into_expr(), &escape_like_substring(term)));
+        }
+    }
+    condition
+}
+
+pub async fn query_history_page(
+    pool: &PgPool,
+    filter: &PlaybackHistoryFilter,
+) -> AppResult<(Vec<PlaybackActivityRow>, i64)> {
+    let db = orm_db(pool);
+    let query = activity_rows(history_filter_condition(filter));
+    let total = query
+        .clone()
+        .select_only()
+        .column_as(count_rows(), "total")
+        .into_tuple::<i64>()
+        .one(&db)
+        .await
+        .map_err(orm_err)?
+        .unwrap_or_default();
+    let rows = query
+        .order_by_desc(Column::StartedAt)
+        .order_by_desc(Column::Id)
+        .limit(filter.limit.clamp(1, 200) as u64)
+        .offset(Ord::max(filter.start_index, 0) as u64)
+        .into_model::<PlaybackActivityRow>()
+        .all(&db)
+        .await
+        .map_err(orm_err)?;
+    Ok((rows, total))
+}
+
+#[derive(Default, FromQueryResult)]
+struct AssetTotalsRow {
+    movie_count: i64,
+    series_count: i64,
+    episode_count: i64,
+    total_runtime_ticks: i64,
+}
+
+fn playable_media(column: Expr) -> Expr {
+    Expr::cust_with_expr("$1 IN ('Movie', 'Episode', 'Video')", column)
+}
+
+fn resolution_label() -> Expr {
+    let at_least = |width, height| VerCol::Width.gte(width).or(VerCol::Height.gte(height));
+    Expr::case(at_least(3800, 2000), "4K")
+        .case(at_least(1800, 1000), "1080p")
+        .case(at_least(1200, 680), "720p")
+        .case(at_least(1, 1), "SD")
+        .finally("未知")
+        .into()
+}
+
+fn video_codec_label() -> Expr {
+    Expr::cust_with_expr(
+        r#"CASE LOWER(COALESCE(TRIM($1), ''))
+               WHEN 'hevc' THEN 'HEVC / H.265'
+               WHEN 'h265' THEN 'HEVC / H.265'
+               WHEN 'h264' THEN 'H.264 / AVC'
+               WHEN 'avc' THEN 'H.264 / AVC'
+               WHEN 'av1' THEN 'AV1'
+               WHEN 'vp9' THEN 'VP9'
+               WHEN 'mpeg4' THEN 'MPEG-4'
+               WHEN 'mpeg2video' THEN 'MPEG-2'
+               WHEN '' THEN '未知'
+               ELSE UPPER(TRIM($1))
+           END"#,
+        VerCol::VideoCodec.into_expr(),
+    )
+}
+
+async fn asset_buckets(pool: &PgPool, label: Expr) -> AppResult<Vec<AssetBucketRow>> {
+    MediaEntities::find()
+        .select_only()
+        .column_as(label, "label")
+        .column_as(count_rows(), "count")
+        .join(JoinType::InnerJoin, EntRel::MediaVersions3.def())
+        .filter(playable_media(EntCol::Type.into_expr()))
+        .group_by(Expr::col(Alias::new("label")))
+        .order_by_desc(Expr::col(Alias::new("count")))
+        .order_by_asc(Expr::col(Alias::new("label")))
+        .into_model::<AssetBucketRow>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
+/// Count canonical entities once. Runtime and buckets use primary versions,
+/// while storage covers all non-synthetic local versions.
+pub async fn query_library_asset_stats(pool: &PgPool) -> AppResult<LibraryAssetStats> {
+    let db = orm_db(pool);
+    let count_type = |kind: &str| -> Expr {
+        Func::count(Expr::col(Asterisk))
+            .filter(EntCol::Type.eq(kind))
+            .into()
+    };
+    let runtime = Func::sum(VerCol::RunTimeTicks.into_expr())
+        .filter(playable_media(EntCol::Type.into_expr()))
+        .if_null(0_i64)
+        .cast_as("bigint");
+    let totals = MediaEntities::find()
+        .select_only()
+        .column_as(count_type("Movie"), "movie_count")
+        .column_as(count_type("Series"), "series_count")
+        .column_as(count_type("Episode"), "episode_count")
+        .column_as(runtime, "total_runtime_ticks")
+        .join(JoinType::LeftJoin, EntRel::MediaVersions3.def())
+        .into_model::<AssetTotalsRow>()
+        .one(&db)
+        .await
+        .map_err(orm_err)?
+        .unwrap_or_default();
+
+    let local_storage_bytes = MediaVersions::find()
+        .select_only()
+        .column_as(
+            VerCol::Size.sum().if_null(0_i64).cast_as("bigint"),
+            "local_storage_bytes",
+        )
+        .filter(VerCol::IsSynthetic.into_expr().not())
+        .filter(VerCol::StrmTarget.is_null())
+        .filter(playable_media(VerCol::EntityType.into_expr()))
+        .into_tuple::<i64>()
+        .one(&db)
+        .await
+        .map_err(orm_err)?
+        .unwrap_or_default();
+
+    Ok(LibraryAssetStats {
+        movie_count: totals.movie_count,
+        series_count: totals.series_count,
+        episode_count: totals.episode_count,
+        total_runtime_ticks: totals.total_runtime_ticks,
+        local_storage_bytes,
+        by_resolution: asset_buckets(pool, resolution_label()).await?,
+        by_video_codec: asset_buckets(pool, video_codec_label()).await?,
+    })
+}

@@ -1,1 +1,318 @@
-//! SeaORM Batch 2 Task 5 (`playback_reporting`) PostgreSQL 18 integration regressions.
+//! PostgreSQL 18 regressions for playback reporting.
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, Duration, Utc};
+use emby_db::repo::{playback_reporting::*, users};
+use serde_json::json;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::common::{insert_test_library, insert_test_series_and_episodes, test_database_url};
+
+async fn create_isolated_test_pool() -> Result<(PgPool, PgPool, String)> {
+    let url = test_database_url();
+    let admin = emby_db::pool::create_pool(&url, 1).await?;
+    let name = format!("linlang_reporting_{}_test", Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&admin)
+        .await?;
+    let options = admin.connect_options().as_ref().clone().database(&name);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect_lazy_with(options);
+    Ok((pool, admin, name))
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn playback_reporting_fk_23503_fallback_streaming_heatmap_and_analytics() -> Result<()> {
+    // The retention and unknown-user deletes must never see other tests' rows.
+    let (pool, admin, name) = create_isolated_test_pool().await?;
+    // Join even on assertion failure so cleanup also runs when a regression occurs.
+    let result = tokio::spawn(check_reporting(pool.clone())).await;
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE {name} WITH (FORCE)"
+    )))
+    .execute(&admin)
+    .await?;
+    result?
+}
+
+async fn insert_missing_user_activity(
+    pool: &PgPool,
+    missing: Uuid,
+    start: DateTime<Utc>,
+) -> Result<i64> {
+    let activity = NewPlaybackActivity {
+        started_at: start,
+        updated_at: start,
+        user_id: Some(missing),
+        user_id_raw: uuid_to_raw(missing),
+        user_name_snapshot: "Former viewer".into(),
+        item_id: Some(101),
+        entity_id: Some(201),
+        series_id: None,
+        series_name: None,
+        item_type: "Movie".into(),
+        item_name: "100%_Real".into(),
+        playback_method: "DirectPlay".into(),
+        transcode_reasons: String::new(),
+        client_name: "Web".into(),
+        device_id: "device".into(),
+        device_name: "TV".into(),
+        remote_address: "127.0.0.1".into(),
+        play_duration_secs: 30,
+        pause_duration_secs: 90,
+    };
+    let id = insert_activity(pool, &activity).await?;
+    let stored: (Option<Uuid>, String, i32) = sqlx::query_as(
+        "SELECT user_id, user_id_raw, pause_duration_secs FROM playback_activity WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(stored, (None, uuid_to_raw(missing), 30));
+
+    let update = ActivityDurationUpdate {
+        id,
+        play_duration_secs: 3900,
+        pause_duration_secs: 300,
+        playback_method: Some("Transcode (Video)".into()),
+        updated_at: start + Duration::seconds(3900),
+    };
+    update_activity_batch(
+        pool,
+        &[
+            ActivityDurationUpdate {
+                play_duration_secs: 2,
+                ..update.clone()
+            },
+            update,
+        ],
+    )
+    .await?;
+    Ok(id)
+}
+
+async fn import_episode(pool: &PgPool, start: DateTime<Utc>) -> Result<(Uuid, i64)> {
+    let library = insert_test_library(pool, "Shows", "tvshows").await;
+    let (series_id, episodes) = insert_test_series_and_episodes(
+        pool,
+        library,
+        "100XXReal",
+        42,
+        6_000_000_000,
+        &[(1, 1, "Pilot")],
+    )
+    .await;
+    let user = users::insert(pool, "Viewer", "", &json!({}), &json!({})).await?;
+    let ctx = get_playback_context(pool, episodes[0], user, "")
+        .await?
+        .context("missing episode context")?;
+    assert_eq!(ctx.series_id, Some(series_id));
+    assert_eq!(ctx.series_name.as_deref(), Some("100XXReal"));
+    assert_eq!(ctx.user_name.as_deref(), Some("Viewer"));
+    assert_eq!(ctx.session_client_name, None);
+    let later = start + Duration::hours(1);
+    let mut imported = ImportedPlaybackActivity {
+        source_import_key: "source:episode".into(),
+        started_at: later,
+        updated_at: start,
+        user_id: user,
+        user_id_raw: uuid_to_raw(user),
+        user_name_snapshot: "Old name".into(),
+        item_id: None,
+        entity_id: None,
+        series_id: None,
+        series_name: None,
+        item_type: "Episode".into(),
+        item_name: "100XXReal - s01e01 - Pilot".into(),
+        playback_method: "DirectStream".into(),
+        remote_address: String::new(),
+        play_duration_secs: 10,
+    };
+    let first = insert_imported_activities_batch(pool, std::slice::from_ref(&imported)).await?;
+    assert_eq!((first.inserted, first.updated), (1, 0));
+    let short = imported.clone();
+    imported.item_id = Some(episodes[0]);
+    imported.play_duration_secs = 600;
+    let second = insert_imported_activities_batch(pool, &[imported, short.clone()]).await?;
+    assert_eq!(
+        (second.inserted, second.updated, second.conflict_skipped),
+        (0, 1, 0)
+    );
+    let other = users::insert(pool, "Other", "", &json!({}), &json!({})).await?;
+    let conflict = ImportedPlaybackActivity {
+        user_id: other,
+        user_id_raw: uuid_to_raw(other),
+        ..short
+    };
+    assert_eq!(
+        insert_imported_activities_batch(pool, &[conflict])
+            .await?
+            .conflict_skipped,
+        1
+    );
+    Ok((user, episodes[0]))
+}
+
+async fn check_reporting(pool: PgPool) -> Result<()> {
+    emby_db::pool::run_migrations(&pool).await?;
+    let pool = &pool;
+    let start: DateTime<Utc> = "2026-12-19T15:30:00Z".parse()?;
+    let later = start + Duration::hours(1);
+    let missing = Uuid::new_v4();
+    let id = insert_missing_user_activity(pool, missing, start).await?;
+    let (user, episode) = import_episode(pool, start).await?;
+
+    let filter = PlaybackStatsFilter {
+        start_utc: Some(start),
+        end_utc: Some(later + Duration::seconds(1)),
+        tz_offset_mins: 480,
+        item_types: vec!["Movie".into(), "Episode".into()],
+        min_duration_secs: 600,
+        exclude_ignored_users: true,
+        ..Default::default()
+    };
+    let scoped = PlaybackStatsFilter {
+        user_id_raw: Some(uuid_to_raw(missing)),
+        ..filter.clone()
+    };
+    let heatmap = accumulate_hourly_heatmap(pool, &scoped).await?;
+    assert_eq!(heatmap.len(), 168);
+    assert_eq!((heatmap["6-23"], heatmap["0-00"]), (1800, 1800));
+    assert_eq!(heatmap.values().sum::<i64>(), 3600);
+
+    let totals = query_overview_totals(pool, &filter).await?;
+    assert_eq!(
+        (
+            totals.total_plays,
+            totals.total_duration_secs,
+            totals.active_users
+        ),
+        (2, 4200, 2)
+    );
+    assert_eq!((totals.transcode_count, totals.direct_stream_count), (1, 1));
+    let days = query_daily_totals(pool, &filter).await?;
+    assert_eq!(days.len(), 2);
+    assert_eq!(
+        (days[0].day.as_str(), days[0].total_duration_secs),
+        ("2026-12-19", 3600)
+    );
+    assert_eq!(
+        (days[1].day.as_str(), days[1].total_duration_secs),
+        ("2026-12-20", 600)
+    );
+    assert_eq!(
+        query_daily_user_usage(pool, &scoped, false).await?[0].value,
+        3600
+    );
+    let breakdown =
+        query_breakdown_with_limit(pool, &filter, BreakdownDimension::ClientName, Some(1)).await?;
+    assert_eq!(breakdown.len(), 1);
+    assert_eq!(
+        (breakdown[0].label.as_str(), breakdown[0].time_secs),
+        ("Web", 3600)
+    );
+    assert_eq!(
+        query_top_movies(pool, &filter, None).await?[0].item_id,
+        Some(101)
+    );
+    let shows = query_top_tv_shows(pool, &filter, Some(1)).await?;
+    assert_eq!(
+        (shows[0].label.as_str(), shows[0].item_id),
+        ("100XXReal", Some(episode))
+    );
+    let summary = query_user_activity_summary_with_limit(pool, &filter, Some(1)).await?;
+    assert_eq!(summary.len(), 1);
+    assert_eq!(summary[0].user_name, "Former viewer");
+    assert_eq!(
+        query_user_activity_summary(pool, &filter).await?[0].user_name,
+        "Viewer"
+    );
+
+    for (aggregate, literal) in [(false, "100%"), (true, "_real"), (true, "100%_real")] {
+        let playlist = query_user_playlist(pool, &filter, Some(literal), aggregate).await?;
+        assert_eq!(playlist.len(), 1);
+        assert_eq!(
+            (playlist[0].play_time.as_str(), playlist[0].duration_secs),
+            ("23:30:00", 3600)
+        );
+    }
+    let (history, count) = query_history_page(
+        pool,
+        &PlaybackHistoryFilter {
+            stats: filter.clone(),
+            search: Some("viewer".into()),
+            start_index: 1,
+            limit: 1,
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!((count, history.len(), history[0].id), (2, 1, id));
+    assert_eq!(query_type_filter_list(pool).await?, ["Episode", "Movie"]);
+    assert_eq!(
+        query_user_day_items(pool, &filter).await?[1].updated_at,
+        later
+    );
+    let assets = query_library_asset_stats(pool).await?;
+    assert_eq!(
+        (
+            assets.series_count,
+            assets.episode_count,
+            assets.total_runtime_ticks
+        ),
+        (1, 1, 6_000_000_000)
+    );
+    assert_eq!(assets.local_storage_bytes, 500_000_000);
+    assert_eq!(assets.by_resolution[0].label, "1080p");
+    assert_eq!(assets.by_video_codec[0].label, "H.264 / AVC");
+
+    add_ignored_user(pool, &missing.to_string()).await?;
+    add_ignored_user(pool, &uuid_to_raw(missing)).await?;
+    assert_eq!(list_ignored_users(pool).await?, [uuid_to_raw(missing)]);
+    assert_eq!(
+        query_overview_totals(pool, &filter)
+            .await?
+            .total_duration_secs,
+        600
+    );
+    assert!(query_top_movies(pool, &filter, None).await?.is_empty());
+    remove_ignored_user(pool, &missing.to_string()).await?;
+    assert_eq!(delete_older_than_batched(pool, start, 100, None).await?, 0);
+    assert_eq!(delete_unknown_users(pool).await?, 1);
+    assert_eq!(
+        query_user_day_items(pool, &filter).await?[0].user_id,
+        Some(user)
+    );
+    assert_eq!(
+        delete_older_than_batched(pool, later + Duration::seconds(1), 100, None).await?,
+        1
+    );
+    assert_eq!(query_overview_totals(pool, &filter).await?.total_plays, 0);
+
+    // Exercise multiple cursor fetches and multiple retention batches.
+    sqlx::query(
+        "INSERT INTO playback_activity
+            (started_at, user_id_raw, item_type, item_name, play_duration_secs)
+         SELECT $1, $2, 'Movie', 'Short', 600 FROM generate_series(1, 1025)",
+    )
+    .bind(start)
+    .bind(uuid_to_raw(missing))
+    .execute(pool)
+    .await?;
+    let heatmap = accumulate_hourly_heatmap(pool, &scoped).await?;
+    assert_eq!(heatmap["6-23"], 1025 * 600);
+    let (_, cancel) = tokio::sync::watch::channel(true);
+    assert_eq!(
+        delete_older_than_batched(pool, later, 100, Some(&cancel)).await?,
+        0
+    );
+    assert_eq!(
+        delete_older_than_batched(pool, later, 100, None).await?,
+        1025
+    );
+    Ok(())
+}

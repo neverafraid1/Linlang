@@ -24,7 +24,7 @@ use crate::{
         sessions::{Column as SessionCol, Entity as Sessions},
         users::{Column as UserCol, Entity as Users},
     },
-    orm::{col_eq_any, orm_db, orm_err, truncate_to_micros},
+    orm::{col_eq_any, fetch_all, fetch_optional, orm_db, orm_err, truncate_to_micros},
 };
 
 /// Resolves media entity/version/series metadata plus optional user & session
@@ -81,12 +81,12 @@ pub async fn get_playback_context(
             SessionCol::Id.eq((!session_id.trim().is_empty()).then_some(session_id)),
         );
 
-    select
-        .into_model::<super::PlaybackItemContextQueryRow>()
-        .one(&orm_db(pool))
-        .await
-        .map(|row| row.map(PlaybackItemContext::from))
-        .map_err(orm_err)
+    let row = fetch_optional::<super::PlaybackItemContextQueryRow>(
+        &orm_db(pool),
+        select.build(DbBackend::Postgres),
+    )
+    .await?;
+    Ok(row.map(PlaybackItemContext::from))
 }
 
 pub async fn insert_activity(pool: &PgPool, entry: &NewPlaybackActivity) -> AppResult<i64> {
@@ -209,10 +209,7 @@ pub async fn insert_imported_activities_batch(
            RETURNING (xmax = 0) AS inserted"#,
         [payload.into()],
     );
-    let outcomes = ImportOutcome::find_by_statement(stmt)
-        .all(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
+    let outcomes = fetch_all::<ImportOutcome>(&orm_db(pool), stmt).await?;
     let inserted = outcomes.iter().filter(|row| row.inserted).count();
     Ok(ImportPlaybackHistoryResult {
         inserted,

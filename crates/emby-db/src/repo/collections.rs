@@ -9,7 +9,8 @@ use sea_orm::{
     ExprTrait, FromQueryResult, JoinType, Order, QueryFilter, QueryOrder, QueryResult, QuerySelect,
     Select, SelectExt, Statement, TransactionTrait,
     sea_query::{
-        Asterisk, CommonTableExpression, Expr, OnConflict, Query, SelectStatement, WithClause,
+        Asterisk, CommonTableExpression, Expr, LockType, OnConflict, Query, SelectStatement,
+        WithClause,
     },
 };
 use serde_json::Value;
@@ -21,16 +22,18 @@ use crate::{
     entities::{
         collection_items::{Column as ItemCol, Entity as CollectionItems},
         collections::{self, Column as Col, Entity as Collections},
-        external_lists, images,
+        external_lists,
         media_entities::{Column as EntCol, Entity as MediaEntities},
         media_versions::{Column as VerCol, Entity as MediaVersions},
         smart_collections,
         user_collection_data::{self, Column as UserCol, Entity as UserCollectionData},
     },
     models::CollectionRow,
-    orm::{col_eq_any, orm_db, orm_err},
+    orm::{col_eq_any, col_in_scope, fetch_optional_value, fetch_rows, orm_db, orm_err},
     repo::{
         can_use_bigram_index, chinese_search_terms, escape_like_substring,
+        images::delete_owner_image_paths_on,
+        locks::lock_id_exists,
         pagination::{PagedResult, SortKey, SortSpec},
         patterns_from_terms, policy_filter_sql,
         search_index::collection_search_and_sort_keys,
@@ -138,7 +141,10 @@ pub async fn has_any_visible_collection(
         .filter(Expr::exists(
             member_entity()
                 .cond_where(seaorm_visibility_condition("media_entities", policy))
-                .and_where(col_eq_any(EntCol::LibraryId, visible_library_ids.to_vec()))
+                .and_where(col_in_scope(
+                    EntCol::LibraryId,
+                    visible_library_ids.iter().copied(),
+                ))
                 .to_owned(),
         ))
         .exists(&orm_db(pool))
@@ -513,12 +519,9 @@ pub(crate) async fn is_collection_managed_orm(
     let query = Query::select()
         .expr(Expr::exists(smart).or(Expr::exists(external)))
         .to_owned();
-    tx.query_one(&query)
-        .await
-        .map_err(orm_err)?
-        .ok_or_else(|| orm_err(DbErr::RecordNotFound("collection management status".into())))?
-        .try_get_by_index(0)
-        .map_err(orm_err)
+    fetch_optional_value(tx, &query)
+        .await?
+        .ok_or_else(|| orm_err(DbErr::RecordNotFound("collection management status".into())))
 }
 
 /// Lock a global collection for adoption until the caller commits the binding.
@@ -621,14 +624,11 @@ pub(crate) async fn lock_collection_orm(
     tx: &DatabaseTransaction,
     id: i64,
 ) -> AppResult<Option<i64>> {
-    Collections::find_by_id(id)
-        .select_only()
-        .column(Col::Id)
-        .lock_exclusive()
-        .into_tuple::<i64>()
-        .one(tx)
-        .await
-        .map_err(orm_err)
+    Ok(
+        lock_id_exists(tx, Collections, Col::Id, id, LockType::Update)
+            .await?
+            .then_some(id),
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -664,20 +664,7 @@ pub async fn delete(pool: &PgPool, id: i64) -> AppResult<Vec<String>> {
 
 /// Always lock the collection before removing its images, as image writers do.
 pub(crate) async fn delete_locked_orm(tx: &DatabaseTransaction, id: i64) -> AppResult<Vec<String>> {
-    let delete = Query::delete()
-        .from_table(images::Entity)
-        .and_where(images::Column::OwnerType.eq("Collection"))
-        .and_where(images::Column::OwnerId.eq(id))
-        .returning_col(images::Column::Path)
-        .to_owned();
-    let paths = tx
-        .query_all(&delete)
-        .await
-        .map_err(orm_err)?
-        .into_iter()
-        .map(|row| row.try_get_by_index(0))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(orm_err)?;
+    let paths = delete_owner_image_paths_on(tx, "Collection", &[id]).await?;
     Collections::delete_by_id(id)
         .exec(tx)
         .await
@@ -705,7 +692,7 @@ fn sample_entity(scope: &PublicCollectionSampleScope<'_>) -> SelectStatement {
         },
     ));
     if let Some(ids) = scope.allowed_library_ids {
-        entity.and_where(col_eq_any(EntCol::LibraryId, ids.to_vec()));
+        entity.and_where(col_in_scope(EntCol::LibraryId, ids.iter().copied()));
     }
     if scope.exclude_unrated {
         entity.and_where(Expr::cust(inherited_official_rating_sql("media_entities")).is_not_null());
@@ -746,10 +733,7 @@ async fn member_versions(
         .order_by(ItemCol::SortOrder, Order::Asc)
         .order_by(ItemCol::AddedAt, Order::Asc)
         .order_by(ItemCol::DataKey, Order::Asc);
-    MemberVersion::find_by_statement(DbBackend::Postgres.build(&query))
-        .all(&orm_db(pool))
-        .await
-        .map_err(orm_err)
+    fetch_rows(&orm_db(pool), &query).await
 }
 
 /// Fetch ordered member `primary_version_id` lists for up to `max_collections`
@@ -1056,7 +1040,7 @@ fn visible_members(
     entity
         .from_subquery(policy, "policy")
         .and_where(Expr::cust(predicate));
-    entity.and_where(col_eq_any(EntCol::LibraryId, libraries.to_vec()));
+    entity.and_where(col_in_scope(EntCol::LibraryId, libraries.iter().copied()));
     if let Some(ids) = scoped_entity_ids {
         entity.and_where(col_eq_any(EntCol::Id, ids.to_vec()));
     }
@@ -1102,26 +1086,34 @@ fn browse_matches(
     } else {
         r#"lower(collections.name) COLLATE "C""#
     };
-    let favorite_user =
-        (q.include_user_data || q.is_favorite.is_some()).then_some(q.viewer_user_id);
-    let favorite = Expr::cust("COALESCE(user_collection_data.is_favorite, FALSE)");
     let mut candidates = Query::select();
     candidates
         .columns(
             [Col::Id, Col::Name, Col::CreatedAt, Col::DateModified].map(|col| (Collections, col)),
         )
-        .expr_as(favorite.clone(), UserCol::IsFavorite)
         .expr_as(Expr::cust(sort_key), "sort_key")
-        .from(Collections)
-        .left_join(
+        .from(Collections);
+    let user_data = Condition::all()
+        .add(Expr::col((UserCollectionData, UserCol::CollectionId)).equals((Collections, Col::Id)))
+        .add(UserCol::UserId.eq(q.viewer_user_id));
+    let favorite = if q.is_favorite == Some(true) {
+        // Match user_collection_data_favorite_idx even on generic plans.
+        candidates.inner_join(
             UserCollectionData,
-            Condition::all()
-                .add(
-                    Expr::col((UserCollectionData, UserCol::CollectionId))
-                        .equals((Collections, Col::Id)),
-                )
-                .add(UserCol::UserId.eq(favorite_user)),
+            user_data.add(Expr::cust("user_collection_data.is_favorite = TRUE")),
         );
+        Expr::cust("TRUE")
+    } else if q.include_user_data || q.is_favorite == Some(false) {
+        candidates.left_join(UserCollectionData, user_data);
+        let favorite = Expr::cust("COALESCE(user_collection_data.is_favorite, FALSE)");
+        if q.is_favorite == Some(false) {
+            candidates.and_where(favorite.clone().eq(Expr::cust("FALSE")));
+        }
+        favorite
+    } else {
+        Expr::cust("FALSE")
+    };
+    candidates.expr_as(favorite, UserCol::IsFavorite);
     if !q.is_admin {
         candidates.cond_where(
             Condition::any()
@@ -1137,9 +1129,6 @@ fn browse_matches(
             "collections.id::text <> ALL($1)",
             [q.exclude_tokens.to_vec()],
         ));
-    }
-    if let Some(value) = q.is_favorite {
-        candidates.and_where(favorite.eq(value));
     }
     if let Some(term) = q.search_term.map(str::trim).filter(|v| !v.is_empty()) {
         candidates.cond_where(search_predicate(term, q.enable_chinese_search));
@@ -1249,10 +1238,7 @@ pub async fn browse_page_in_scope(
             Expr::col((Collections, Col::Id)).equals(("p", Col::Id)),
         );
     browse_order(&mut query, q);
-    let rows = BrowseResult::find_by_statement(DbBackend::Postgres.build(&query))
-        .all(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
+    let rows = fetch_rows::<BrowseResult>(&orm_db(pool), &query).await?;
     let total_count = rows.first().map_or(0, |row| row.total_count);
     let items = rows.into_iter().filter_map(|row| row.item).collect();
     Ok(PagedResult { items, total_count })

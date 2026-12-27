@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use emby_db::repo::{playback_reporting::*, users};
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::{Connection, PgPool};
 use uuid::Uuid;
 
 use crate::common::{insert_test_library, insert_test_series_and_episodes, test_database_url};
@@ -18,7 +18,8 @@ async fn create_isolated_test_pool() -> Result<(PgPool, PgPool, String)> {
         .await?;
     let options = admin.connect_options().as_ref().clone().database(&name);
     let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(2)
+        // Inspect prepared page and aggregate statements on the same session.
+        .max_connections(1)
         .connect_lazy_with(options);
     Ok((pool, admin, name))
 }
@@ -160,6 +161,9 @@ async fn import_episode(pool: &PgPool, start: DateTime<Utc>) -> Result<(Uuid, i6
 async fn check_reporting(pool: PgPool) -> Result<()> {
     emby_db::pool::run_migrations(&pool).await?;
     let pool = &pool;
+    let empty = query_library_asset_stats(pool).await?;
+    assert_eq!(empty.total_runtime_ticks, 0);
+    assert!(empty.by_resolution.is_empty() && empty.by_video_codec.is_empty());
     let start: DateTime<Utc> = "2026-12-19T15:30:00Z".parse()?;
     let later = start + Duration::hours(1);
     let missing = Uuid::new_v4();
@@ -242,18 +246,32 @@ async fn check_reporting(pool: PgPool) -> Result<()> {
             ("23:30:00", 3600)
         );
     }
-    let (history, count) = query_history_page(
-        pool,
-        &PlaybackHistoryFilter {
-            stats: filter.clone(),
-            search: Some("viewer".into()),
-            start_index: 1,
-            limit: 1,
-            ..Default::default()
-        },
-    )
-    .await?;
+    pool.acquire().await?.clear_cached_statements().await?;
+    let mut history_filter = PlaybackHistoryFilter {
+        stats: filter.clone(),
+        search: Some("viewer".into()),
+        start_index: 1,
+        limit: 10,
+        ..Default::default()
+    };
+    let (history, count) = query_history_page(pool, &history_filter).await?;
     assert_eq!((count, history.len(), history[0].id), (2, 1, id));
+    let statements: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_prepared_statements WHERE statement LIKE '%playback_activity%'
+         AND statement NOT LIKE '%pg_prepared_statements%'",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(
+        statements, 1,
+        "short page should not issue a separate count"
+    );
+    for (start, limit, length) in [(0, 1, 1), (1, 1, 1), (3, 10, 0), (-1, 500, 2)] {
+        history_filter.start_index = start;
+        history_filter.limit = limit;
+        let (history, count) = query_history_page(pool, &history_filter).await?;
+        assert_eq!((count, history.len()), (2, length));
+    }
     assert_eq!(query_type_filter_list(pool).await?, ["Episode", "Movie"]);
     let activities = query_user_day_items(pool, &filter).await?;
     assert_eq!(
@@ -263,6 +281,22 @@ async fn check_reporting(pool: PgPool) -> Result<()> {
             .collect::<Vec<_>>(),
         [(start, start + Duration::seconds(3900)), (later, later)]
     );
+    // Only storage should include the second local version of the episode.
+    sqlx::query(
+        "WITH extra AS (
+            INSERT INTO media_presentations (entity_id, library_id)
+            SELECT entity_id, library_id FROM media_versions WHERE id = $1
+            RETURNING id, entity_id, library_id
+         )
+         INSERT INTO media_versions (presentation_id, entity_id, library_id, path,
+                                     run_time_ticks, width, video_codec, size)
+         SELECT id, entity_id, library_id, '/media/alternate.mkv', 9000000000, 3840, 'hevc', 700000000
+         FROM extra",
+    )
+    .bind(episode)
+    .execute(pool)
+    .await?;
+    pool.acquire().await?.clear_cached_statements().await?;
     let assets = query_library_asset_stats(pool).await?;
     assert_eq!(
         (
@@ -272,9 +306,27 @@ async fn check_reporting(pool: PgPool) -> Result<()> {
         ),
         (1, 1, 6_000_000_000)
     );
-    assert_eq!(assets.local_storage_bytes, 500_000_000);
+    assert_eq!(assets.local_storage_bytes, 1_200_000_000);
+    assert_eq!(
+        (assets.by_resolution.len(), assets.by_video_codec.len()),
+        (1, 1)
+    );
+    assert_eq!(
+        (
+            assets.by_resolution[0].count,
+            assets.by_video_codec[0].count
+        ),
+        (1, 1)
+    );
     assert_eq!(assets.by_resolution[0].label, "1080p");
     assert_eq!(assets.by_video_codec[0].label, "H.264 / AVC");
+    let statements: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_prepared_statements WHERE statement LIKE '%media_versions%'
+         AND statement NOT LIKE '%pg_prepared_statements%'",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(statements, 2, "one primary summary and one storage query");
 
     add_ignored_user(pool, &missing.to_string()).await?;
     add_ignored_user(pool, &uuid_to_raw(missing)).await?;
@@ -303,22 +355,22 @@ async fn check_reporting(pool: PgPool) -> Result<()> {
     sqlx::query(
         "INSERT INTO playback_activity
             (started_at, user_id_raw, item_type, item_name, play_duration_secs)
-         SELECT $1, $2, 'Movie', 'Short', 600 FROM generate_series(1, 1025)",
+         SELECT $1, $2, 'Movie', 'Short', 600 FROM generate_series(1, 16385)",
     )
     .bind(start)
     .bind(uuid_to_raw(missing))
     .execute(pool)
     .await?;
     let heatmap = accumulate_hourly_heatmap(pool, &scoped).await?;
-    assert_eq!(heatmap["6-23"], 1025 * 600);
+    assert_eq!(heatmap["6-23"], 16_385 * 600);
     let (_, cancel) = tokio::sync::watch::channel(true);
     assert_eq!(
         delete_older_than_batched(pool, later, 100, Some(&cancel)).await?,
         0
     );
     assert_eq!(
-        delete_older_than_batched(pool, later, 100, None).await?,
-        1025
+        delete_older_than_batched(pool, later, 10_000, None).await?,
+        16_385
     );
     Ok(())
 }

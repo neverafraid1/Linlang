@@ -12,7 +12,7 @@ use chrono::{DateTime, Datelike, Duration as ChronoDuration, Timelike, Utc};
 use emby_core::error::{AppError, AppResult};
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    EntityTrait, FromQueryResult, QueryOrder, QuerySelect,
+    EntityTrait, FromQueryResult, QueryOrder, QuerySelect, QueryTrait,
     sea_query::OnConflict,
 };
 use serde::Serialize;
@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     entities::playback_reporting_ignored_users::{ActiveModel, Column, Entity as IgnoredUsers},
-    orm::{orm_db, orm_err},
+    orm::{fetch_values, orm_db, orm_err},
     repo::escape_like,
 };
 
@@ -285,15 +285,10 @@ query_result! {
     struct UserPlaylistQueryRow;
 }
 
-query_result! {
-    #[derive(Debug, Clone)]
-    pub struct AssetBucketRow {
-        pub label: String,
-        pub count: i64,
-    }
-
-    #[derive(FromQueryResult)]
-    struct AssetBucketQueryRow;
+#[derive(Debug, Clone)]
+pub struct AssetBucketRow {
+    pub label: String,
+    pub count: i64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -407,14 +402,11 @@ fn build_playlist_name_like_pattern(raw: &str) -> Option<String> {
 // ── Ignored Users (Emby `UserList`) ─────────────────────────────
 
 pub async fn list_ignored_users(pool: &PgPool) -> AppResult<Vec<String>> {
-    IgnoredUsers::find()
+    let query = IgnoredUsers::find()
         .select_only()
         .column(Column::UserIdRaw)
-        .order_by_asc(Column::UserIdRaw)
-        .into_tuple::<String>()
-        .all(&orm_db(pool))
-        .await
-        .map_err(orm_err)
+        .order_by_asc(Column::UserIdRaw);
+    fetch_values(&orm_db(pool), query.as_query()).await
 }
 
 fn validated_user_id(raw: &str) -> AppResult<String> {

@@ -26,8 +26,10 @@ use crate::{
         playback_reporting_ignored_users::{Column as IgnoredCol, Entity as IgnoredUsers},
         users::Column as UserCol,
     },
-    orm::{col_eq_any, orm_db, orm_err},
-    repo::escape_like_substring,
+    orm::{
+        col_in_scope, fetch_all, fetch_optional_value, fetch_rows, fetch_values, orm_db, orm_err,
+    },
+    repo::{escape_like_substring, pagination::derived_total_from_page},
 };
 
 fn net_seconds() -> Expr {
@@ -71,7 +73,10 @@ fn stats_filter_condition(filter: &PlaybackStatsFilter) -> Condition {
         condition = condition.add(Column::UserIdRaw.eq(uid));
     }
     if !filter.item_types.is_empty() {
-        condition = condition.add(col_eq_any(Column::ItemType, filter.item_types.clone()));
+        condition = condition.add(col_in_scope(
+            Column::ItemType,
+            filter.item_types.iter().cloned(),
+        ));
     }
     if filter.min_duration_secs > 0 {
         condition = condition.add(net_seconds().gte(filter.min_duration_secs));
@@ -208,17 +213,14 @@ pub async fn accumulate_hourly_heatmap(
         values,
     );
     tx.execute_raw(declare).await.map_err(orm_err)?;
-    const BATCH: usize = 512;
+    const BATCH: usize = 16_384;
     // arch-guard: allow-raw-sql(PG FETCH bounds heatmap memory independently of history size)
     let fetch = Statement::from_string(
         DbBackend::Postgres,
         format!("FETCH FORWARD {BATCH} FROM playback_heatmap"),
     );
     loop {
-        let rows = HeatmapRow::find_by_statement(fetch.clone())
-            .all(&tx)
-            .await
-            .map_err(orm_err)?;
+        let rows = fetch_all::<HeatmapRow>(&tx, fetch.clone()).await?;
         let done = rows.len() < BATCH;
         for row in rows {
             add_duration_to_hourly_buckets(
@@ -334,11 +336,8 @@ async fn query_top_media_ranking(
            ORDER BY g.time_secs DESC, g.count DESC, m.media_label ASC"#,
         limit.map(|n| Ord::max(n, 1)),
     );
-    super::MediaRankingQueryRow::find_by_statement(stmt)
-        .all(&orm_db(pool))
-        .await
-        .map(|rows| rows.into_iter().map(Into::into).collect())
-        .map_err(orm_err)
+    let rows = fetch_all::<super::MediaRankingQueryRow>(&orm_db(pool), stmt).await?;
+    Ok(rows.into_iter().map(Into::into).collect())
 }
 
 pub async fn query_top_movies(
@@ -433,11 +432,8 @@ pub async fn query_user_activity_summary_with_limit(
            ORDER BY {order}"#
     );
     let stmt = ranking_statement(filtered, &ranking, limit.map(|n| Ord::max(n, 0)));
-    super::UserActivitySummaryQueryRow::find_by_statement(stmt)
-        .all(&orm_db(pool))
-        .await
-        .map(|rows| rows.into_iter().map(Into::into).collect())
-        .map_err(orm_err)
+    let rows = fetch_all::<super::UserActivitySummaryQueryRow>(&orm_db(pool), stmt).await?;
+    Ok(rows.into_iter().map(Into::into).collect())
 }
 
 fn ilike(expr: Expr, pattern: &str) -> Expr {
@@ -544,16 +540,13 @@ pub async fn query_user_day_items(
 }
 
 pub async fn query_type_filter_list(pool: &PgPool) -> AppResult<Vec<String>> {
-    PlaybackActivity::find()
+    let query = PlaybackActivity::find()
         .select_only()
         .column(Column::ItemType)
         .distinct()
         .filter(Column::ItemType.ne(""))
-        .order_by_asc(Column::ItemType)
-        .into_tuple::<String>()
-        .all(&orm_db(pool))
-        .await
-        .map_err(orm_err)
+        .order_by_asc(Column::ItemType);
+    fetch_values(&orm_db(pool), query.as_query()).await
 }
 
 fn history_filter_condition(filter: &PlaybackHistoryFilter) -> Condition {
@@ -595,30 +588,32 @@ pub async fn query_history_page(
 ) -> AppResult<(Vec<PlaybackActivityRow>, i64)> {
     let db = orm_db(pool);
     let query = activity_rows(history_filter_condition(filter));
-    let total = query
+    let limit = filter.limit.clamp(1, 200);
+    let start = Ord::max(filter.start_index, 0);
+    let page = query
         .clone()
-        .select_only()
-        .column_as(count_rows(), "total")
-        .into_tuple::<i64>()
-        .one(&db)
-        .await
-        .map_err(orm_err)?
-        .unwrap_or_default();
-    let rows = query
         .order_by_desc(Column::StartedAt)
         .order_by_desc(Column::Id)
-        .limit(filter.limit.clamp(1, 200) as u64)
-        .offset(Ord::max(filter.start_index, 0) as u64)
-        .into_model::<super::PlaybackActivityQueryRow>()
-        .all(&db)
-        .await
-        .map(|rows| rows.into_iter().map(Into::into).collect())
-        .map_err(orm_err)?;
-    Ok((rows, total))
+        .limit(limit as u64)
+        .offset(start as u64);
+    let rows = fetch_rows::<super::PlaybackActivityQueryRow>(&db, page.as_query()).await?;
+    let total = match derived_total_from_page(start, Some(limit), rows.len()) {
+        Some(total) => total,
+        None => {
+            let count = query.select_only().column_as(count_rows(), "total");
+            fetch_optional_value(&db, count.as_query())
+                .await?
+                .unwrap_or_default()
+        }
+    };
+    Ok((rows.into_iter().map(Into::into).collect(), total))
 }
 
-#[derive(Default, FromQueryResult)]
-struct AssetTotalsRow {
+#[derive(FromQueryResult)]
+struct AssetSummaryRow {
+    resolution: Option<String>,
+    codec: Option<String>,
+    bucket_count: i64,
     movie_count: i64,
     series_count: i64,
     episode_count: i64,
@@ -657,50 +652,59 @@ fn video_codec_label() -> Expr {
     )
 }
 
-async fn asset_buckets(pool: &PgPool, label: Expr) -> AppResult<Vec<AssetBucketRow>> {
-    MediaEntities::find()
-        .select_only()
-        .column_as(label, "label")
-        .column_as(count_rows(), "count")
-        .join(JoinType::InnerJoin, EntRel::MediaVersions3.def())
-        .filter(playable_media(EntCol::Type.into_expr()))
-        .group_by(Expr::col(Alias::new("label")))
-        .order_by_desc(Expr::col(Alias::new("count")))
-        .order_by_asc(Expr::col(Alias::new("label")))
-        .into_model::<super::AssetBucketQueryRow>()
-        .all(&orm_db(pool))
-        .await
-        .map(|rows| rows.into_iter().map(Into::into).collect())
-        .map_err(orm_err)
-}
-
 /// Count canonical entities once. Runtime and buckets use primary versions,
 /// while storage covers all non-synthetic local versions.
 pub async fn query_library_asset_stats(pool: &PgPool) -> AppResult<LibraryAssetStats> {
     let db = orm_db(pool);
-    let count_type = |kind: &str| -> Expr {
-        Func::count(Expr::col(Asterisk))
-            .filter(EntCol::Type.eq(kind))
-            .into()
-    };
-    let runtime = Func::sum(VerCol::RunTimeTicks.into_expr())
-        .filter(playable_media(EntCol::Type.into_expr()))
-        .if_null(0_i64)
-        .cast_as("bigint");
-    let totals = MediaEntities::find()
+    let playable = VerCol::Id
+        .is_not_null()
+        .and(playable_media(EntCol::Type.into_expr()));
+    let (primary, values) = MediaEntities::find()
         .select_only()
-        .column_as(count_type("Movie"), "movie_count")
-        .column_as(count_type("Series"), "series_count")
-        .column_as(count_type("Episode"), "episode_count")
-        .column_as(runtime, "total_runtime_ticks")
+        .column_as(EntCol::Type, "item_type")
+        .column(VerCol::RunTimeTicks)
+        .column_as(playable, "playable")
+        .column_as(resolution_label(), "resolution")
+        .column_as(video_codec_label(), "codec")
         .join(JoinType::LeftJoin, EntRel::MediaVersions3.def())
-        .into_model::<AssetTotalsRow>()
-        .one(&db)
-        .await
-        .map_err(orm_err)?
-        .unwrap_or_default();
+        .into_query()
+        .build(PostgresQueryBuilder);
 
-    let local_storage_bytes = MediaVersions::find()
+    // Labels are non-null even for unknown formats. Only the grand total has
+    // both labels NULL. Keep it even for an empty library or one with only folders.
+    // arch-guard: allow-raw-sql(PostgreSQL GROUPING SETS computes primary totals and both histograms in one scan)
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        format!(
+            r#"SELECT resolution, codec,
+                      COUNT(*) FILTER (WHERE playable) AS bucket_count,
+                      COUNT(*) FILTER (WHERE item_type = 'Movie') AS movie_count,
+                      COUNT(*) FILTER (WHERE item_type = 'Series') AS series_count,
+                      COUNT(*) FILTER (WHERE item_type = 'Episode') AS episode_count,
+                      COALESCE(SUM(run_time_ticks) FILTER (WHERE playable), 0)::bigint AS total_runtime_ticks
+                 FROM ({primary}) AS assets
+                GROUP BY GROUPING SETS ((), (resolution), (codec))
+               HAVING GROUPING(resolution, codec) = 3 OR COUNT(*) FILTER (WHERE playable) > 0
+                ORDER BY bucket_count DESC, resolution ASC, codec ASC"#
+        ),
+        values,
+    );
+    let mut stats = LibraryAssetStats::default();
+    for row in fetch_all::<AssetSummaryRow>(&db, stmt).await? {
+        let count = row.bucket_count;
+        if let Some(label) = row.resolution {
+            stats.by_resolution.push(AssetBucketRow { label, count });
+        } else if let Some(label) = row.codec {
+            stats.by_video_codec.push(AssetBucketRow { label, count });
+        } else {
+            stats.movie_count = row.movie_count;
+            stats.series_count = row.series_count;
+            stats.episode_count = row.episode_count;
+            stats.total_runtime_ticks = row.total_runtime_ticks;
+        }
+    }
+
+    let storage = MediaVersions::find()
         .select_only()
         .column_as(
             VerCol::Size.sum().if_null(0_i64).cast_as("bigint"),
@@ -708,20 +712,9 @@ pub async fn query_library_asset_stats(pool: &PgPool) -> AppResult<LibraryAssetS
         )
         .filter(VerCol::IsSynthetic.into_expr().not())
         .filter(VerCol::StrmTarget.is_null())
-        .filter(playable_media(VerCol::EntityType.into_expr()))
-        .into_tuple::<i64>()
-        .one(&db)
-        .await
-        .map_err(orm_err)?
+        .filter(playable_media(VerCol::EntityType.into_expr()));
+    stats.local_storage_bytes = fetch_optional_value(&db, storage.as_query())
+        .await?
         .unwrap_or_default();
-
-    Ok(LibraryAssetStats {
-        movie_count: totals.movie_count,
-        series_count: totals.series_count,
-        episode_count: totals.episode_count,
-        total_runtime_ticks: totals.total_runtime_ticks,
-        local_storage_bytes,
-        by_resolution: asset_buckets(pool, resolution_label()).await?,
-        by_video_codec: asset_buckets(pool, video_codec_label()).await?,
-    })
+    Ok(stats)
 }

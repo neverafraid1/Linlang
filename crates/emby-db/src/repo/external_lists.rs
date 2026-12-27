@@ -9,7 +9,7 @@ use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DbErr, DerivePartialModel, EntityTrait, ExprTrait,
     FromQueryResult, JoinType, Order, QueryFilter, QueryOrder, QueryResult, QuerySelect,
     RelationTrait, Select, TransactionTrait,
-    sea_query::{Expr, Func, NullOrdering, Query, extension::postgres::PgFunc},
+    sea_query::{Expr, Func, LockType, NullOrdering, Query, extension::postgres::PgFunc},
 };
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
@@ -25,8 +25,8 @@ use crate::{
         media_versions::{Column as VerCol, Entity as MediaVersions, Relation as VerRel},
     },
     models::{ExternalListItemRow, ExternalListRow},
-    orm::{col_eq_any, orm_db, orm_err},
-    repo::{VisibilityPolicy, collections, seaorm_visibility_condition},
+    orm::{col_eq_any, col_in_scope, orm_db, orm_err},
+    repo::{VisibilityPolicy, collections, locks::lock_id_exists, seaorm_visibility_condition},
 };
 
 const INSERT_CHUNK_SIZE: usize = 200;
@@ -555,15 +555,7 @@ pub async fn replace_items(
     items: &[UpsertExternalListItem],
 ) -> AppResult<()> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let list_exists = ExternalLists::find_by_id(list_id)
-        .select_only()
-        .column(Col::Id)
-        .lock_exclusive()
-        .into_tuple::<i64>()
-        .one(&tx)
-        .await
-        .map_err(orm_err)?;
-    if list_exists.is_none() {
+    if !lock_id_exists(&tx, ExternalLists, Col::Id, list_id, LockType::Update).await? {
         tx.rollback().await.map_err(orm_err)?;
         return Ok(());
     }
@@ -790,7 +782,10 @@ pub async fn filter_visible_pinned_targets(
         .column_as(EntCol::Type, "media_type")
         .join(JoinType::InnerJoin, VerRel::MediaEntities2.def())
         .filter(col_eq_any(VerCol::Id, pinned_ids.to_vec()))
-        .filter(col_eq_any(EntCol::LibraryId, allowed_library_ids.to_vec()))
+        .filter(col_in_scope(
+            EntCol::LibraryId,
+            allowed_library_ids.iter().copied(),
+        ))
         .filter(seaorm_visibility_condition("media_entities", policy));
     match collection_type.trim().to_ascii_lowercase().as_str() {
         "movies" => query = query.filter(EntCol::Type.eq("Movie")),
@@ -833,9 +828,9 @@ async fn query_indexed_provider_targets(
         .filter(
             Expr::col((MediaEntities, EntCol::Type)).equals((ProviderIds, ProviderCol::MediaType)),
         )
-        .filter(col_eq_any(
+        .filter(col_in_scope(
             ProviderCol::LibraryId,
-            allowed_library_ids.to_vec(),
+            allowed_library_ids.iter().copied(),
         ))
         .filter(Func::lower(Expr::col((ProviderIds, ProviderCol::Provider))).eq(provider_lower));
     let id = Func::lower(Expr::col((ProviderIds, ProviderCol::ExternalId))).into();
@@ -905,7 +900,10 @@ async fn local_provider_targets(
         .column(EntCol::Type)
         .column_as(external_id.clone(), "external_id")
         .columns([EntCol::Id, EntCol::PrimaryVersionId])
-        .filter(col_eq_any(EntCol::LibraryId, allowed_library_ids.to_vec()))
+        .filter(col_in_scope(
+            EntCol::LibraryId,
+            allowed_library_ids.iter().copied(),
+        ))
         .filter(EntCol::PrimaryVersionId.is_not_null())
         .filter(external_id.eq(PgFunc::any(external_ids_lower.to_vec())))
         .filter(seaorm_visibility_condition("media_entities", policy))
@@ -1028,7 +1026,7 @@ pub async fn match_items_to_local_targets(
 /// IDs inside `allowed_library_ids`, enforcing the caller's [`VisibilityPolicy`].
 pub async fn match_items_to_local_versions(
     pool: &PgPool,
-    entries: &[ExternalListItemRow],
+    entries: &[impl MatchEntry + Sync],
     allowed_library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
 ) -> AppResult<HashMap<i64, i64>> {

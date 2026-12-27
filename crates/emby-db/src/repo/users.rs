@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 
 use chrono::Utc;
-use emby_core::error::AppResult;
+use emby_core::error::{AppError, AppResult};
 use sea_orm::{
-    ActiveValue::{NotSet, Set},
+    ActiveValue::Set,
     ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, DerivePartialModel, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
-    sea_query::Expr,
+    sea_query::{Expr, LockType, Query},
 };
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
@@ -16,11 +16,13 @@ use uuid::Uuid;
 
 use crate::{
     entities::{
-        collections, images, user_images,
+        collections,
+        user_item_data::{Column as DataCol, Entity as UserItemData},
         users::{ActiveModel, Column, Entity as Users, Model},
     },
     models::UserRow,
     orm::{col_eq_any, orm_db, orm_err},
+    repo::{images, locks::lock_id_exists},
 };
 
 fn model_to_row(m: Model) -> UserRow {
@@ -177,6 +179,28 @@ pub async fn find_ids_by_source_identities(
         .collect())
 }
 
+fn new_user(
+    name: &str,
+    password_hash: &str,
+    policy: &JsonValue,
+    configuration: &JsonValue,
+) -> ActiveModel {
+    ActiveModel {
+        id: Set(Uuid::new_v4()),
+        name: Set(name.to_owned()),
+        password_hash: Set(password_hash.to_owned()),
+        policy: Set(policy.clone()),
+        configuration: Set(configuration.clone()),
+        is_disabled: Set(policy_is_disabled_flag(policy)),
+        ..Default::default()
+    }
+}
+
+async fn insert_user_id(conn: &impl ConnectionTrait, model: ActiveModel) -> AppResult<Uuid> {
+    let inserted = Users::insert(model).exec(conn).await.map_err(orm_err)?;
+    Ok(inserted.last_insert_id)
+}
+
 pub async fn insert_imported(
     pool: &PgPool,
     name: &str,
@@ -186,52 +210,12 @@ pub async fn insert_imported(
     source_server_id: &str,
     source_user_id: &str,
 ) -> AppResult<Uuid> {
-    let id = Uuid::new_v4();
     let model = ActiveModel {
-        id: Set(id),
-        name: Set(name.to_owned()),
-        password_hash: Set(password_hash.to_owned()),
-        policy: Set(policy.clone()),
-        configuration: Set(configuration.clone()),
-        is_disabled: Set(policy_is_disabled_flag(policy)),
-        created_at: NotSet,
-        last_login_at: NotSet,
-        last_activity_at: NotSet,
         source_server_id: Set(Some(source_server_id.to_owned())),
         source_user_id: Set(Some(source_user_id.to_owned())),
+        ..new_user(name, password_hash, policy, configuration)
     };
-    let inserted = Users::insert(model)
-        .exec_with_returning(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
-    Ok(inserted.id)
-}
-
-async fn insert_user_row<C: ConnectionTrait>(
-    conn: &C,
-    name: &str,
-    password_hash: &str,
-    policy: &JsonValue,
-    configuration: &JsonValue,
-) -> AppResult<UserRow> {
-    let model = ActiveModel {
-        id: Set(Uuid::new_v4()),
-        name: Set(name.to_owned()),
-        password_hash: Set(password_hash.to_owned()),
-        policy: Set(policy.clone()),
-        configuration: Set(configuration.clone()),
-        is_disabled: Set(policy_is_disabled_flag(policy)),
-        created_at: NotSet,
-        last_login_at: NotSet,
-        last_activity_at: NotSet,
-        source_server_id: NotSet,
-        source_user_id: NotSet,
-    };
-    let saved = Users::insert(model)
-        .exec_with_returning(conn)
-        .await
-        .map_err(orm_err)?;
-    Ok(model_to_row(saved))
+    insert_user_id(&orm_db(pool), model).await
 }
 
 pub async fn insert(
@@ -241,11 +225,8 @@ pub async fn insert(
     policy: &JsonValue,
     configuration: &JsonValue,
 ) -> AppResult<Uuid> {
-    Ok(
-        insert_user_row(&orm_db(pool), name, password_hash, policy, configuration)
-            .await?
-            .id,
-    )
+    let model = new_user(name, password_hash, policy, configuration);
+    insert_user_id(&orm_db(pool), model).await
 }
 
 /// Atomically create a user and optionally copy `user_item_data` playstate
@@ -259,29 +240,42 @@ pub async fn create_with_optional_playstate_copy(
     copy_playstate_from: Option<Uuid>,
 ) -> AppResult<UserRow> {
     let db = orm_db(pool);
+    let insert = Users::insert(new_user(name, password_hash, policy, configuration));
     let Some(source_user_id) = copy_playstate_from else {
-        return insert_user_row(&db, name, password_hash, policy, configuration).await;
+        return insert
+            .exec_with_returning(&db)
+            .await
+            .map(model_to_row)
+            .map_err(orm_err);
     };
     let tx = db.begin().await.map_err(orm_err)?;
-    let row = insert_user_row(&tx, name, password_hash, policy, configuration).await?;
-    // arch-guard: allow-raw-sql(server-side INSERT INTO user_item_data SELECT playstate clone without transferring 150k rows)
-    let stmt = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        r#"INSERT INTO user_item_data (
-                user_id, data_key, playback_position_ticks, play_count,
-                is_favorite, played, last_played_date, rating, hide_from_resume,
-                playback_position_updated_at
-            )
-            SELECT $2, data_key, playback_position_ticks, play_count,
-                   is_favorite, played, last_played_date, rating, hide_from_resume,
-                   playback_position_updated_at
-            FROM user_item_data
-            WHERE user_id = $1"#,
-        [source_user_id.into(), row.id.into()],
-    );
-    tx.execute_raw(stmt).await.map_err(orm_err)?;
+    let row = insert.exec_with_returning(&tx).await.map_err(orm_err)?;
+    // Keep the playstate copy server-side, with a single column list for both sides.
+    let fields = [
+        DataCol::DataKey,
+        DataCol::PlaybackPositionTicks,
+        DataCol::PlayCount,
+        DataCol::IsFavorite,
+        DataCol::Played,
+        DataCol::LastPlayedDate,
+        DataCol::Rating,
+        DataCol::HideFromResume,
+        DataCol::PlaybackPositionUpdatedAt,
+    ];
+    let source = Query::select()
+        .expr(Expr::val(row.id))
+        .columns(fields)
+        .from(UserItemData)
+        .and_where(DataCol::UserId.eq(source_user_id))
+        .take();
+    let mut copy = Query::insert();
+    copy.into_table(UserItemData)
+        .columns([DataCol::UserId].into_iter().chain(fields))
+        .select_from(source)
+        .map_err(|err| AppError::InternalError(err.to_string()))?;
+    tx.execute(&copy).await.map_err(orm_err)?;
     tx.commit().await.map_err(orm_err)?;
-    Ok(row)
+    Ok(model_to_row(row))
 }
 
 pub async fn update_password(pool: &PgPool, id: Uuid, password_hash: &str) -> AppResult<()> {
@@ -571,17 +565,7 @@ async fn delete_user_and_images_in_tx(
     // Take FOR UPDATE before collections to serialize with the user KEY SHARE
     // locks in merge_content_keys_in_tx and new collection FK checks.
     // delete_guarded already holds this lock from locked_user_policy.
-    if !user_already_locked
-        && Users::find_by_id(id)
-            .select_only()
-            .column(Column::Id)
-            .lock_exclusive()
-            .into_tuple::<Uuid>()
-            .one(tx)
-            .await
-            .map_err(orm_err)?
-            .is_none()
-    {
+    if !user_already_locked && !lock_id_exists(tx, Users, Column::Id, id, LockType::Update).await? {
         return Ok(Vec::new());
     }
     // Collection artwork writers lock their owner before touching images.
@@ -597,24 +581,9 @@ async fn delete_user_and_images_in_tx(
         .await
         .map_err(orm_err)?;
 
-    let mut removed_images: Vec<String> = user_images::Entity::delete_many()
-        .filter(user_images::Column::UserId.eq(id))
-        .exec_with_returning(tx)
-        .await
-        .map_err(orm_err)?
-        .into_iter()
-        .map(|m| m.path)
-        .collect();
-
-    let removed_collection_images = images::Entity::delete_many()
-        .filter(images::Column::OwnerType.eq("Collection"))
-        .filter(col_eq_any(images::Column::OwnerId, collection_ids))
-        .exec_with_returning(tx)
-        .await
-        .map_err(orm_err)?
-        .into_iter()
-        .map(|m| m.path);
-    removed_images.extend(removed_collection_images);
+    let mut removed_images = images::delete_user_avatar_paths_on(tx, id).await?;
+    removed_images
+        .extend(images::delete_owner_image_paths_on(tx, "Collection", &collection_ids).await?);
 
     Users::delete_many()
         .filter(Column::Id.eq(id))
@@ -817,7 +786,8 @@ pub async fn create_initial_admin(
         tx.rollback().await.map_err(orm_err)?;
         return Ok(InitialAdminCreateResult::DuplicateUsername);
     }
-    let created = insert_user_row(&tx, username, password_hash, policy, configuration).await?;
+    let model = new_user(username, password_hash, policy, configuration);
+    let id = insert_user_id(&tx, model).await?;
     tx.commit().await.map_err(orm_err)?;
-    Ok(InitialAdminCreateResult::Created(created.id))
+    Ok(InitialAdminCreateResult::Created(id))
 }

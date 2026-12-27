@@ -3,10 +3,10 @@
 use chrono::{DateTime, Utc};
 use emby_core::error::AppResult;
 use sea_orm::{
-    ActiveValue::{NotSet, Set},
+    ActiveValue::Set,
     ColumnTrait, Condition, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, JoinType,
     QueryFilter, QueryOrder, QuerySelect, RelationTrait, Statement, TransactionTrait,
-    sea_query::{Expr, OnConflict},
+    sea_query::{Expr, OnConflict, Query},
 };
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
@@ -21,7 +21,7 @@ use crate::{
         users,
     },
     models::SessionRow,
-    orm::{col_eq_any, orm_db, orm_err},
+    orm::{col_eq_any, fetch_all, orm_db, orm_err},
 };
 
 fn model_to_row(m: Model) -> SessionRow {
@@ -156,12 +156,9 @@ async fn upsert_session_row<C: ConnectionTrait>(
         client_version: Set(client_version.map(str::to_owned)),
         app_version: Set(app_version.map(str::to_owned)),
         remote_end_point: Set(remote_end_point.map(str::to_owned)),
-        last_activity_date: NotSet,
-        now_playing_item_id: NotSet,
-        now_playing_position_ticks: NotSet,
         is_active: Set(true),
         capabilities: Set(capabilities.clone()),
-        created_at: NotSet,
+        ..Default::default()
     };
 
     Sessions::insert(model)
@@ -262,7 +259,7 @@ pub async fn upsert_with_access_token(
     let token_model = TokenActiveModel {
         token: Set(token.to_owned()),
         session_id: Set(session_id.to_owned()),
-        created_at: NotSet,
+        ..Default::default()
     };
     SessionAccessTokens::insert(token_model)
         .on_conflict(
@@ -452,10 +449,7 @@ pub async fn revoke_for_user_except(
            FROM revoked_tokens rt"#,
         [user_id.into(), keep_session_id.map(str::to_owned).into()],
     );
-    let rows = RevokedSessionTokenRow::find_by_statement(stmt)
-        .all(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
+    let rows = fetch_all::<RevokedSessionTokenRow>(&orm_db(pool), stmt).await?;
     Ok(rows.into_iter().map(|r| (r.session_id, r.token)).collect())
 }
 
@@ -528,14 +522,20 @@ pub async fn delete_old(pool: &PgPool, older_than: DateTime<Utc>) -> AppResult<u
 }
 
 pub async fn timeout_inactive(pool: &PgPool, cutoff: DateTime<Utc>) -> AppResult<Vec<String>> {
-    let updated = Sessions::update_many()
-        .col_expr(Column::IsActive, Expr::val(false))
-        .filter(session_is_active_expr())
-        .filter(Column::LastActivityDate.lt(cutoff.fixed_offset()))
-        .exec_with_returning(&orm_db(pool))
+    let update = Query::update()
+        .table(Sessions)
+        .value(Column::IsActive, false)
+        .and_where(session_is_active_expr())
+        .and_where(Column::LastActivityDate.lt(cutoff.fixed_offset()))
+        .returning_col(Column::Id)
+        .take();
+    orm_db(pool)
+        .query_all(&update)
         .await
-        .map_err(orm_err)?;
-    Ok(updated.into_iter().map(|m| m.id).collect())
+        .map_err(orm_err)?
+        .into_iter()
+        .map(|row| row.try_get_by_index(0).map_err(orm_err))
+        .collect()
 }
 
 pub async fn update_capabilities(

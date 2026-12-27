@@ -4,17 +4,17 @@ use emby_core::error::{AppError, AppResult};
 use sea_orm::{
     ColumnTrait, Condition, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
     TransactionTrait,
-    sea_query::{LockType, Query},
+    sea_query::{LockType, Query, UnionType},
 };
 use sqlx::PgPool;
 
 use crate::{
     entities::{
-        libraries::{Column as LibCol, Entity as Libraries},
         media_entities::{Column as EntCol, Entity as MediaEntities},
         media_versions::{Column as VerCol, Entity as MediaVersions},
     },
-    orm::{col_eq_any, col_ne_all, orm_db, orm_err},
+    orm::{col_in_scope, col_ne_all, fetch_values, orm_db, orm_err},
+    repo::locks::pin_libraries_ordered,
 };
 
 #[derive(Clone, Copy)]
@@ -37,35 +37,27 @@ impl MetadataTargets {
             Self::Series => Some(EntCol::SeriesId.eq(version_id)),
             Self::Season => Some(EntCol::SeasonId.eq(version_id)),
         };
-        let parent_library = Query::select()
+        let mut scope = Query::select()
             .column(VerCol::LibraryId)
             .from(MediaVersions)
             .and_where(VerCol::Id.eq(version_id))
             .take();
-        let mut candidates = Condition::any().add(LibCol::Id.in_subquery(parent_library));
         if let Some(children) = &children {
             let child_libraries = Query::select()
+                .distinct()
                 .column(EntCol::LibraryId)
                 .from(MediaEntities)
                 .and_where(children.clone())
                 .take();
-            candidates = candidates.add(LibCol::Id.in_subquery(child_libraries));
+            scope.union(UnionType::All, child_libraries);
         }
 
         let db = orm_db(pool);
         for _ in 0..4 {
             let tx = db.begin().await.map_err(orm_err)?;
             // Library deletion locks the library before cascading to either table.
-            let libraries = Libraries::find()
-                .select_only()
-                .column(LibCol::Id)
-                .filter(candidates.clone())
-                .order_by_asc(LibCol::Id)
-                .lock(LockType::KeyShare)
-                .into_tuple::<i64>()
-                .all(&tx)
-                .await
-                .map_err(orm_err)?;
+            let libraries: Vec<i64> = fetch_values(&tx, &scope).await?;
+            let libraries = pin_libraries_ordered(&tx, &libraries).await?;
 
             // Tier 2a. The composite FK pins the entity to this library too.
             let version = MediaVersions::find_by_id(version_id)
@@ -94,7 +86,7 @@ impl MetadataTargets {
                 .select_only()
                 .column(EntCol::Id)
                 .filter(targets.clone())
-                .filter(col_eq_any(EntCol::LibraryId, libraries.clone()))
+                .filter(col_in_scope(EntCol::LibraryId, libraries.iter().copied()))
                 .order_by_asc(EntCol::Id)
                 .lock(if children.is_some() {
                     LockType::Update

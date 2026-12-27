@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use chrono::{DateTime, Utc};
 use emby_core::error::AppResult;
 use sea_orm::{
-    ActiveValue::{NotSet, Set},
+    ActiveValue::Set,
     ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
     prelude::DateTimeWithTimeZone,
     sea_query::{Expr, OnConflict},
@@ -134,20 +134,7 @@ pub async fn create_with_id(
         scope: Set(scope.to_owned()),
         source_url: Set(source_url.to_owned()),
         message: Set("等待后台任务启动".to_owned()),
-        state: NotSet,
-        phase: NotSet,
-        current_name: NotSet,
-        current_type: NotSet,
-        processed: NotSet,
-        total: NotSet,
-        imported: NotSet,
-        skipped: NotSet,
-        failed: NotSet,
-        error: NotSet,
-        created_at: NotSet,
-        started_at: NotSet,
-        completed_at: NotSet,
-        summary_json: NotSet,
+        ..Default::default()
     })
     .exec_with_returning(&db)
     .await
@@ -359,8 +346,7 @@ pub async fn register_libraries(
                 source_library_id: Set(lib.source_library_id.to_owned()),
                 name: Set(lib.name.to_owned()),
                 collection_type: Set(lib.collection_type.to_owned()),
-                state: NotSet,
-                error: NotSet,
+                ..Default::default()
             })
             .collect();
         if !models.is_empty() {

@@ -3,9 +3,10 @@
 use chrono::Utc;
 use emby_core::error::AppResult;
 use sea_orm::{
-    ActiveValue::{NotSet, Set},
-    ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
-    sea_query::Expr,
+    ActiveValue::Set,
+    ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    QuerySelect,
+    sea_query::{Expr, Query},
 };
 use sqlx::PgPool;
 
@@ -62,17 +63,16 @@ pub async fn insert(
     ip_address: &str,
 ) -> AppResult<()> {
     let model = ActiveModel {
-        id: NotSet,
         key: Set(key.to_owned()),
         name: Set(name.to_owned()),
         user_id: Set(None),
-        created_at: NotSet,
         last_used_at: Set(None),
         app_version: Set(app_version.to_owned()),
         reported_device_id: Set(Some(reported_device_id.to_owned())),
         device_id: Set(Some(device_id)),
         device_name: Set(Some(device_name.to_owned())),
         ip_address: Set(ip_address.to_owned()),
+        ..Default::default()
     };
     ApiKeys::insert(model)
         .exec(&orm_db(pool))
@@ -91,12 +91,18 @@ pub async fn delete_by_key(pool: &PgPool, key: &str) -> AppResult<u64> {
 }
 
 pub async fn delete_by_id(pool: &PgPool, id: i64) -> AppResult<Vec<String>> {
-    let deleted = ApiKeys::delete_many()
-        .filter(Column::Id.eq(id))
-        .exec_with_returning(&orm_db(pool))
+    let delete = Query::delete()
+        .from_table(ApiKeys)
+        .and_where(Column::Id.eq(id))
+        .returning_col(Column::Key)
+        .take();
+    orm_db(pool)
+        .query_all(&delete)
         .await
-        .map_err(orm_err)?;
-    Ok(deleted.into_iter().map(|m| m.key).collect())
+        .map_err(orm_err)?
+        .into_iter()
+        .map(|row| row.try_get_by_index(0).map_err(orm_err))
+        .collect()
 }
 
 pub async fn get_by_key(pool: &PgPool, key: &str) -> AppResult<Option<ApiKeyRow>> {

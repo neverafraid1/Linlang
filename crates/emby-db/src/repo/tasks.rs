@@ -4,10 +4,10 @@ use chrono::{DateTime, Datelike, Duration, Utc};
 use emby_core::error::{AppError, AppResult};
 use emby_core::state::{AppState, FsEvent, FsEventKind};
 use sea_orm::{
-    ActiveValue::{NotSet, Set},
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, FromQueryResult, QueryFilter,
-    QueryOrder, QuerySelect, TransactionTrait,
-    sea_query::{Expr, LockBehavior, LockType, OnConflict},
+    ActiveValue::Set,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect, TransactionTrait,
+    sea_query::{Expr, LockBehavior, LockType, OnConflict, Query, UpdateStatement},
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, watch};
 use crate::{
     DbTransaction,
     entities::scheduled_tasks::{ActiveModel, Column, Entity as ScheduledTasks, Model},
-    orm::{col_eq_any, orm_db, orm_err},
+    orm::{col_eq_any, fetch_optional_value, orm_db, orm_err},
 };
 
 pub const REFRESH_LIBRARY_TASK_KEY: &str = "RefreshLibrary";
@@ -211,13 +211,9 @@ async fn ensure_builtin_tasks_on<C: ConnectionTrait>(conn: &C) -> AppResult<()> 
             name: Set(task.name.to_owned()),
             description: Set(Some(task.description.to_owned())),
             category: Set(Some(task.category.to_owned())),
-            state: NotSet,
-            current_progress: NotSet,
-            last_execution_result: NotSet,
             triggers: Set(builtin_task_triggers(task)),
             is_hidden: Set(false),
-            started_at: NotSet,
-            next_run_at: NotSet,
+            ..Default::default()
         })
         .collect();
 
@@ -342,33 +338,43 @@ enum StartTaskKeyResult {
     NotIdle,
 }
 
+// A generic plan must be able to prove idx_scheduled_tasks_due's predicate.
+fn idle_task() -> Expr {
+    Expr::cust("state = 'Idle'")
+}
+
+fn start_task_update() -> UpdateStatement {
+    Query::update()
+        .table(ScheduledTasks)
+        .value(Column::State, "Running")
+        .value(Column::CurrentProgress, 0.0_f32)
+        .value(Column::StartedAt, Expr::current_timestamp())
+        .value(Column::NextRunAt, Option::<DateTime<Utc>>::None)
+        .take()
+}
+
+async fn task_exists(db: &impl ConnectionTrait, id: &str) -> AppResult<bool> {
+    let select = Query::select()
+        .column(Column::Id)
+        .from(ScheduledTasks)
+        .and_where(Column::Id.eq(id))
+        .take();
+    Ok(db.query_one(&select).await.map_err(orm_err)?.is_some())
+}
+
 async fn start_returning_key(pool: &PgPool, id: &str) -> AppResult<StartTaskKeyResult> {
     let db = orm_db(pool);
-    let updated = ScheduledTasks::update_many()
-        .col_expr(Column::State, Expr::val("Running"))
-        .col_expr(Column::CurrentProgress, Expr::val(Some(0.0_f32)))
-        .col_expr(Column::StartedAt, Expr::current_timestamp())
-        .col_expr(
-            Column::NextRunAt,
-            Expr::val(Option::<sea_orm::prelude::DateTimeWithTimeZone>::None),
-        )
-        .filter(Column::Id.eq(id))
-        .filter(Column::State.eq("Idle"))
-        .exec_with_returning(&db)
-        .await
-        .map_err(orm_err)?;
-    if let Some(started) = updated.into_iter().next() {
-        return Ok(StartTaskKeyResult::Started(started.key));
+    let update = start_task_update()
+        .and_where(Column::Id.eq(id))
+        .and_where(idle_task())
+        .returning_col(Column::Key)
+        .take();
+    if let Some(row) = db.query_one(&update).await.map_err(orm_err)? {
+        return Ok(StartTaskKeyResult::Started(
+            row.try_get_by_index(0).map_err(orm_err)?,
+        ));
     }
-    let exists = ScheduledTasks::find_by_id(id)
-        .select_only()
-        .column(Column::Id)
-        .into_tuple::<String>()
-        .one(&db)
-        .await
-        .map_err(orm_err)?
-        .is_some();
-    Ok(if exists {
+    Ok(if task_exists(&db, id).await? {
         StartTaskKeyResult::NotIdle
     } else {
         StartTaskKeyResult::NotFound
@@ -426,25 +432,19 @@ pub enum CancelTaskResult {
 
 pub async fn request_cancel(pool: &PgPool, id: &str) -> AppResult<CancelTaskResult> {
     let db = orm_db(pool);
-    let updated = ScheduledTasks::update_many()
-        .col_expr(Column::State, Expr::val("Cancelling"))
-        .filter(Column::Id.eq(id))
-        .filter(Column::State.eq("Running"))
-        .exec_with_returning(&db)
-        .await
-        .map_err(orm_err)?;
-    if let Some(cancelling) = updated.into_iter().next() {
-        return Ok(CancelTaskResult::CancelRequested(cancelling.key));
+    let update = Query::update()
+        .table(ScheduledTasks)
+        .value(Column::State, "Cancelling")
+        .and_where(Column::Id.eq(id))
+        .and_where(Column::State.eq("Running"))
+        .returning_col(Column::Key)
+        .take();
+    if let Some(row) = db.query_one(&update).await.map_err(orm_err)? {
+        return Ok(CancelTaskResult::CancelRequested(
+            row.try_get_by_index(0).map_err(orm_err)?,
+        ));
     }
-    let exists = ScheduledTasks::find_by_id(id)
-        .select_only()
-        .column(Column::Id)
-        .into_tuple::<String>()
-        .one(&db)
-        .await
-        .map_err(orm_err)?
-        .is_some();
-    if exists {
+    if task_exists(&db, id).await? {
         Ok(CancelTaskResult::NotRunning)
     } else {
         Ok(CancelTaskResult::NotFound)
@@ -635,7 +635,7 @@ pub async fn initialize_next_runs(pool: &PgPool) -> AppResult<()> {
                 Expr::val(Some(next_run_at.fixed_offset())),
             )
             .filter(Column::Id.eq(task.id))
-            .filter(Column::State.eq("Idle"))
+            .filter(idle_task())
             .exec(&db)
             .await
             .map_err(orm_err)?;
@@ -720,69 +720,46 @@ async fn claim_due_tasks(
     limit: i64,
 ) -> AppResult<(DatabaseTransaction, Vec<String>)> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let claimed_ids = ScheduledTasks::find()
+    let claimed = ScheduledTasks::find()
         .select_only()
-        .column(Column::Id)
-        .filter(Column::State.eq("Idle"))
+        .columns([Column::Id, Column::Key])
+        .filter(idle_task())
+        .filter(Column::NextRunAt.is_not_null())
         .filter(Expr::cust("next_run_at <= NOW()"))
         .order_by_asc(Column::NextRunAt)
         .order_by_asc(Column::Id)
         .limit(Some(limit.max(0) as u64))
         .lock_with_behavior(LockType::Update, LockBehavior::SkipLocked)
-        .into_tuple::<String>()
+        .into_tuple::<(String, String)>()
         .all(&tx)
         .await
         .map_err(orm_err)?;
 
-    if claimed_ids.is_empty() {
-        return Ok((tx, Vec::new()));
+    // The row locks protect both columns. Keep the SELECT's due order directly.
+    let (ids, keys): (Vec<_>, Vec<_>) = claimed.into_iter().unzip();
+    if !ids.is_empty() {
+        let update = start_task_update()
+            .and_where(col_eq_any(Column::Id, ids))
+            .take();
+        tx.execute(&update).await.map_err(orm_err)?;
     }
-
-    let mut updated = ScheduledTasks::update_many()
-        .col_expr(Column::State, Expr::val("Running"))
-        .col_expr(Column::CurrentProgress, Expr::val(Some(0.0_f32)))
-        .col_expr(Column::StartedAt, Expr::current_timestamp())
-        .col_expr(
-            Column::NextRunAt,
-            Expr::val(Option::<sea_orm::prelude::DateTimeWithTimeZone>::None),
-        )
-        .filter(col_eq_any(Column::Id, claimed_ids.clone()))
-        .exec_with_returning(&tx)
-        .await
-        .map_err(orm_err)?;
-
-    // Preserve due claim order matching `claimed_ids`.
-    updated.sort_by_key(|m| {
-        claimed_ids
-            .iter()
-            .position(|cid| cid == &m.id)
-            .unwrap_or(usize::MAX)
-    });
-    let keys = updated.into_iter().map(|m| m.key).collect();
     Ok((tx, keys))
-}
-
-#[derive(Debug, FromQueryResult)]
-struct DueDelayRow {
-    delay_secs: Option<f64>,
 }
 
 /// Returns seconds until the earliest idle scheduled task becomes due according
 /// to PostgreSQL's own clock, avoiding host/database clock-skew spin loops.
 pub async fn next_due_delay_secs(pool: &PgPool) -> AppResult<Option<f64>> {
-    let row = ScheduledTasks::find()
-        .select_only()
-        .column_as(
-            Expr::cust("EXTRACT(EPOCH FROM (MIN(next_run_at) - NOW()))::double precision"),
-            "delay_secs",
-        )
-        .filter(Column::State.eq("Idle"))
-        .filter(Column::NextRunAt.is_not_null())
-        .into_model::<DueDelayRow>()
-        .one(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
-    Ok(row.and_then(|r| r.delay_secs))
+    let select = Query::select()
+        .expr(Expr::cust(
+            "EXTRACT(EPOCH FROM (MIN(next_run_at) - NOW()))::double precision",
+        ))
+        .from(ScheduledTasks)
+        .and_where(idle_task())
+        .and_where(Column::NextRunAt.is_not_null())
+        .take();
+    Ok(fetch_optional_value::<Option<f64>>(&orm_db(pool), &select)
+        .await?
+        .flatten())
 }
 
 pub async fn is_cancelling(pool: &PgPool, key: &str) -> AppResult<bool> {

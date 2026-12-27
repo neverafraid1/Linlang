@@ -17,7 +17,7 @@ pub(super) enum SyncStepError {
 
 pub(super) fn ordered_collection_version_ids(
     list: &ExternalListRow,
-    persisted_items: &[ExternalListItemRow],
+    persisted_items: &[impl external_lists::MatchEntry],
     matched_map: &HashMap<i64, i64>,
 ) -> Vec<i64> {
     let cap = resolve_max_items(list.max_items);
@@ -35,10 +35,11 @@ pub(super) fn ordered_collection_version_ids(
         if ordered_ids.len() >= cap {
             break;
         }
-        if !matches_collection_type(&item.media_type, &list.collection_type) {
+        let (id, media_type, _, _) = item.match_key();
+        if !matches_collection_type(media_type, &list.collection_type) {
             continue;
         }
-        if let Some(&version_id) = matched_map.get(&item.id)
+        if let Some(&version_id) = matched_map.get(&id)
             && seen.insert(version_id)
         {
             ordered_ids.push(version_id);
@@ -49,7 +50,7 @@ pub(super) fn ordered_collection_version_ids(
 
 fn planned_collection_replacement(
     list: &ExternalListRow,
-    persisted_items: &[ExternalListItemRow],
+    persisted_items: &[impl external_lists::MatchEntry],
     matched_map: &HashMap<i64, i64>,
 ) -> Option<(i64, Vec<i64>)> {
     if list.output_mode != "collection" {
@@ -174,7 +175,7 @@ async fn sync_external_list_inner(
     external_lists::replace_items(&state.db, list.id, &fetched_items)
         .await
         .map_err(SyncStepError::Failed)?;
-    let persisted_items = external_lists::list_items(&state.db, list.id)
+    let persisted_items = external_lists::list_item_stubs(&state.db, list.id)
         .await
         .map_err(SyncStepError::Failed)?;
     let matched_map = external_lists::match_items_to_local_versions(
@@ -222,25 +223,21 @@ pub async fn refresh_local_matches_and_collection_locked(
 ) -> AppResult<SyncExternalListOutcome> {
     let effective_library_ids =
         physical_library_ids(state, &list.source_library_ids, None, None).await?;
-    let persisted_items = external_lists::list_items(&state.db, list.id).await?;
+    let eligible_items: Vec<_> = external_lists::list_item_stubs(&state.db, list.id)
+        .await?
+        .into_iter()
+        .filter(|item| matches_collection_type(&item.media_type, &list.collection_type))
+        .take(resolve_max_items(list.max_items))
+        .collect();
     let matched_map = external_lists::match_items_to_local_versions(
         &state.db,
-        &persisted_items,
+        &eligible_items,
         &effective_library_ids,
         VisibilityPolicy::default(),
     )
     .await?;
-    let cap = resolve_max_items(list.max_items);
-    let eligible_items: Vec<ExternalListItemRow> = persisted_items
-        .into_iter()
-        .filter(|item| matches_collection_type(&item.media_type, &list.collection_type))
-        .take(cap)
-        .collect();
     let total_entries = eligible_items.len();
-    let matched_entries = eligible_items
-        .iter()
-        .filter(|item| matched_map.contains_key(&item.id))
-        .count();
+    let matched_entries = matched_map.len();
     let replacement = if list.last_synced_at.is_some() {
         planned_collection_replacement(list, &eligible_items, &matched_map)
     } else {

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use chrono::Utc;
 use emby_core::error::AppResult;
 use sea_orm::{
-    ActiveValue::{NotSet, Set},
+    ActiveValue::Set,
     ColumnTrait, EntityTrait, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
     TransactionTrait,
     sea_query::{Expr, NullOrdering, OnConflict},
@@ -195,10 +195,8 @@ pub async fn upsert_session_device(
     update_options: bool,
 ) -> AppResult<()> {
     let model = ActiveModel {
-        internal_id: NotSet,
         id: Set(device_id.to_owned()),
         name: Set(device_name.map(str::to_owned)),
-        custom_name: NotSet,
         app_name: Set(app_name.map(str::to_owned)),
         app_version: Set(app_version.map(str::to_owned)),
         last_user_id: Set(last_user_id),
@@ -206,6 +204,7 @@ pub async fn upsert_session_device(
         date_last_activity: Set(Some(Utc::now().fixed_offset())),
         is_disabled: Set(false),
         options: Set(options.clone()),
+        ..Default::default()
     };
 
     let mut conflict = OnConflict::column(Column::Id);

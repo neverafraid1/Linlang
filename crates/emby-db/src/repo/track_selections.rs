@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use emby_core::error::AppResult;
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, Condition, DerivePartialModel, EntityTrait, QueryFilter,
-    prelude::DateTimeWithTimeZone, sea_query::OnConflict,
+    sea_query::OnConflict,
 };
 use serde_json::Value;
 use sqlx::PgPool;
@@ -16,35 +16,19 @@ use crate::{
     orm::{orm_db, orm_err},
 };
 
-#[derive(Debug, Clone)]
-pub struct UserTrackSelectionRow {
-    pub scope_type: String,
-    pub scope_id: i64,
-    pub track_type: String,
-    pub selection: Value,
-    pub updated_at: DateTime<Utc>,
-}
-
-#[derive(Debug, DerivePartialModel)]
-#[sea_orm(entity = "UserTrackSelections")]
-struct TrackSelectionPartial {
-    scope_type: String,
-    scope_id: i64,
-    track_type: String,
-    selection: Value,
-    updated_at: DateTimeWithTimeZone,
-}
-
-impl From<TrackSelectionPartial> for UserTrackSelectionRow {
-    fn from(p: TrackSelectionPartial) -> Self {
-        Self {
-            scope_type: p.scope_type,
-            scope_id: p.scope_id,
-            track_type: p.track_type,
-            selection: p.selection,
-            updated_at: p.updated_at.with_timezone(&Utc),
-        }
+query_result! {
+    #[derive(Debug, Clone)]
+    pub struct UserTrackSelectionRow {
+        pub scope_type: String,
+        pub scope_id: i64,
+        pub track_type: String,
+        pub selection: Value,
+        pub updated_at: DateTime<Utc>,
     }
+
+    #[derive(Debug, DerivePartialModel)]
+    #[sea_orm(entity = "UserTrackSelections")]
+    struct TrackSelectionPartial;
 }
 
 /// Upserts a remembered track selection for the item scope and, when present,

@@ -11,7 +11,7 @@ import shlex
 import sys
 import tomllib
 from collections import ChainMap, defaultdict, deque
-from itertools import pairwise
+from itertools import chain, pairwise
 from pathlib import Path
 from typing import NamedTuple
 
@@ -1148,6 +1148,8 @@ def production_sources(src: Path) -> dict[Path, RustFile]:
 TYPE_ITEMS = {"mod", "trait", "type", "union", "struct", "enum"}
 VALUE_ITEMS = {"fn", "const", "static", "struct", "enum"}
 ITEM_DECLARATIONS = TYPE_ITEMS | VALUE_ITEMS
+SCOPE_TOKENS = ITEM_DECLARATIONS | {"{", "}", "use", "pub", "async", "unsafe", "extern"}
+MAX_IMPORT_ROUNDS = 64
 
 
 class RustAlias(NamedTuple):
@@ -1157,25 +1159,50 @@ class RustAlias(NamedTuple):
     declared: bool = False
     restricted_to: tuple[str, ...] = ()
     glob_source: dict[str, RustAlias] | None = None
+    fallback: bool = False
 
-    def visible_in(self, module):
-        """A glob cannot widen the visibility of the item it re-exports."""
+    def visible_in(self, module, seen=frozenset()):
+        """Check every link of a glob re-export, including cycles and withdrawn names."""
         boundary = self.restricted_to if self.public else self.scope.module
         if boundary != module[:len(boundary)]:
             return False
-        return self.glob_source is None or self.glob_source[self.path[-1]].visible_in(module)
+        if self.glob_source is None:
+            return True
+        if self.scope.slot in seen:
+            return False
+        source = self.glob_source.get(self.path[-1])
+        return source is not None and source.visible_in(module, seen | {self.scope.slot})
+
+    def import_target(self, value, previous):
+        """A re-export cannot depend on the binding it would replace."""
+        seen = {(id(previous), value)} if previous and previous is not self else frozenset()
+        return self.target(value=value, strict=True, seen=seen)
+
+    def imported(self, value, previous):
+        """Keep the lower priority of unknown router APIs through re-exports."""
+        path = self.import_target(value, previous)
+        if not path:
+            return None
+        module, name = path[:-1], path[-1]
+        if self.scope.foreign_router(module):
+            modules = self.scope.modules_value if value else self.scope.modules_type
+            source = modules.get(module, {}).get(name)
+            if source is None or source.fallback:
+                return self._replace(fallback=True)
+        return self
 
     def target(self, *, types=False, value=False, strict=False, seen=frozenset()):
         """During import resolution, wait for local targets to provide a namespace."""
         if self.declared:
             return self.path
-        if id(self) in seen:
+        key = (id(self), value)
+        if key in seen:
             return ()
-        seen = seen | {id(self)}
+        seen = seen | {key}
         if self.glob_source is not None:
             # An explicit re-export may supersede the source's own glob later.
-            alias = self.glob_source[self.path[-1]]
-            if not alias.visible_in(self.scope.module):
+            alias = self.glob_source.get(self.path[-1])
+            if alias is None or not alias.visible_in(self.scope.module):
                 return ()
             return alias.target(types=types, value=value, strict=strict, seen=seen)
         path = self.scope.resolve(self.path, types=types, value=value, strict=strict, seen=seen)
@@ -1196,11 +1223,12 @@ class RustAlias(NamedTuple):
 
 class RustTypeBindings(dict[str, RustAlias]):
     """Track possible module prefixes separately from resolved type bindings."""
-    __slots__ = ("imported_names",)
+    __slots__ = ("imported_names", "slot")
 
     def __init__(self):
         super().__init__()
         self.imported_names: set[str] = set()
+        self.slot: int | None = None
 
 
 class RustScope(NamedTuple):
@@ -1209,6 +1237,11 @@ class RustScope(NamedTuple):
     value_bindings: ChainMap[str, RustAlias]
     modules_type: dict[tuple[str, ...], RustTypeBindings]
     modules_value: dict[tuple[str, ...], dict[str, RustAlias]]
+
+    @property
+    def slot(self):
+        """Scopes sharing a module table share one position in the import snapshot."""
+        return self.type_bindings.maps[0].slot
 
     def foreign_router(self, module):
         return module[:1] == ("routes",) and len(module) >= 2 and module[:2] != self.module[:2]
@@ -1260,6 +1293,9 @@ class RustScope(NamedTuple):
                         base = target
                         break
             else:
+                # In use foo::foo the import cannot supply its own crate prefix.
+                if local and len(full) > 1 and names[name].path == full:
+                    return ("::", *full)
                 return ()  # All candidates were cyclic or belonged to the other namespace.
         return base
 
@@ -1304,6 +1340,9 @@ def file_scopes(module, file, modules_type, modules_value, imports, globs):
     stack = []
     i = 0
     while i < len(words):
+        if words[i] not in SCOPE_TOKENS:
+            i += 1
+            continue
         start = i
         i = after_visibility(words, pairs, i)
         if i == len(words):
@@ -1364,8 +1403,41 @@ def file_scopes(module, file, modules_type, modules_value, imports, globs):
     return blocks
 
 
+def binding_state(bindings):
+    """Scope and namespace are positional. A glob's path identifies its source table."""
+    return tuple(
+        frozenset(
+            (name, alias.path, alias.public, alias.declared, alias.restricted_to,
+             alias.glob_source is not None, alias.fallback)
+            for name, alias in namespace.items()
+        )
+        for pair in bindings for namespace in pair
+    )
+
+
+def expand_glob(glob, active, pending):
+    """Read the previous source table and fill only visible, unclaimed names."""
+    scope = glob.scope
+    target = scope.resolve(glob.path[:-1])
+    seen = {scope.slot}
+    for value, tables in enumerate((scope.modules_type, scope.modules_value)):
+        local = pending[value]
+        source = tables.get(target, {})
+        for name, alias in source.items():
+            if name in local or not alias.visible_in(scope.module, seen):
+                continue
+            previous = active[value].get(name)
+            if (previous and previous.glob_source is not source
+                    and not alias.import_target(value, previous)):
+                continue
+            local[name] = RustAlias(
+                scope, (*target, name), glob.public, restricted_to=glob.restricted_to,
+                glob_source=source, fallback=alias.fallback,
+            )
+
+
 def crate_scopes(src, files):
-    """Resolve explicit and glob imports together after indexing all declarations."""
+    """Rebuild imports from declarations until both namespaces stabilize."""
     modules_type, modules_value = defaultdict(RustTypeBindings), defaultdict(dict)
     imports, globs = [], []
     scopes = {}
@@ -1373,34 +1445,52 @@ def crate_scopes(src, files):
         module = () if path == src / "main.rs" else module_name(src, path)
         scopes[path] = file_scopes(module, file, modules_type, modules_value, imports, globs)
 
-    # Each namespace can only gain a binding or upgrade a glob to an explicit
-    # import. Declarations (including type aliases) always keep their slots.
-    changed = True
-    while changed:
-        changed = False
-        for name, alias in imports:
-            scope = alias.scope
-            for value, bindings in ((False, scope.type_bindings), (True, scope.value_bindings)):
-                local = bindings.maps[0]
-                if name in local and local[name].glob_source is None:
-                    continue
-                if alias.target(value=value, strict=True):
-                    local[name] = alias
-                    changed = True
+    # Only scopes with imports can change. Keep their original maps alive for
+    # nested ChainMaps and glob_source references, publishing one whole round at a time.
+    active = []
+    for alias in chain((alias for _, alias in imports), globs):
+        scope = alias.scope
+        if scope.slot is None:
+            types = scope.type_bindings.maps[0]
+            types.slot = len(active)
+            active.append((types, scope.value_bindings.maps[0]))
 
-        for glob in globs:
-            scope = glob.scope
-            target = scope.resolve(glob.path[:-1])
-            for modules, bindings in (
-                (modules_type, scope.type_bindings), (modules_value, scope.value_bindings),
-            ):
-                local = bindings.maps[0]
-                source = modules.get(target, {})
-                for name, alias in source.items():
-                    if name in local or not alias.visible_in(scope.module):
+    base = [(types.copy(), values.copy()) for types, values in active]
+    state = binding_state(base)
+    # Settle local namespaces first. Only unresolved foreign APIs need a second phase.
+    for allow_foreign in (False, True):
+        seen_states = set()
+        for _ in range(MAX_IMPORT_ROUNDS):
+            deferred = False
+            pending = [(types.copy(), values.copy()) for types, values in base]
+            for name, alias in imports:
+                slot = alias.scope.slot
+                for value, local in enumerate(pending[slot]):
+                    if name in local and not local[name].fallback:
                         continue
-                    local[name] = glob._replace(path=(*target, name), glob_source=source)
-                    changed = True
+                    candidate = alias.imported(value, active[slot][value].get(name))
+                    if not candidate:
+                        continue
+                    if candidate.fallback and not allow_foreign:
+                        deferred = True
+                    elif name not in local or not candidate.fallback:
+                        local[name] = candidate
+
+            for glob in globs:
+                slot = glob.scope.slot
+                expand_glob(glob, active[slot], pending[slot])
+
+            next_state = binding_state(pending)
+            if next_state == state or next_state in seen_states:
+                break
+            seen_states.add(state)
+            state = next_state
+            for pair, next_pair in zip(active, pending):
+                for current, updated in zip(pair, next_pair):
+                    current.clear()
+                    current.update(updated)
+        if not deferred:
+            break
     return scopes
 
 
@@ -1912,7 +2002,8 @@ def route_occurrences(root: Path, files=None, scopes=None) -> Occurrences:
         scopes = crate_scopes(src, files)
 
     result = defaultdict(list)
-    for path, file in files.items():
+    # Keep diagnostic locations in source order even when indexing files in reverse.
+    for path, file in sorted(files.items()):
         if not path.is_relative_to(routes) or path == routes / "mod.rs":
             continue
         source = path.relative_to(routes).with_suffix("").parts[0]

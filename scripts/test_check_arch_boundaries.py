@@ -830,6 +830,119 @@ fn f() { users(); }""")
             self.assertEqual([line for _, line in sites[function]], [3])
             self.assertNotIn("sessions / other / users", sites)
 
+    def test_b15_route_edges_wait_for_foreign_reexport_namespaces(self) -> None:
+        self.write_routes("mod library; mod sessions; mod users; mod other;")
+        self.write(f"{ROUTES}/users.rs", "pub fn require_user_scope() {}")
+        self.write(f"{ROUTES}/other.rs", "pub fn users() {}")
+        export = "pub use self::exports::users;"
+        module = "mod exports { pub use crate::routes::users; }"
+        library = "use crate::routes::library::users;"
+        other = "use crate::routes::other::users;"
+        for first, second in ((export, module), (module, export)):
+            self.write(f"{ROUTES}/library.rs", f"{first}\n{second}")
+            for a, b in ((library, other), (other, library)):
+                with self.subTest(export_first=first == export, library_first=a == library):
+                    self.write(f"{ROUTES}/sessions.rs", f"{a}\n{b}\n"
+                               "fn f() { users(); users::require_user_scope(); }")
+                    edges = self.guard.collect_route_edges(self.root)
+                    self.assertEqual(edges["sessions / other / users"], 2)
+                    self.assertEqual(edges["sessions / library / users"], 1)
+                    self.assertEqual(edges["sessions / library / users::require_user_scope"], 1)
+
+    def test_b15_route_edges_reexpand_globs_after_module_override(self) -> None:
+        self.write_routes("mod library; mod sessions; mod other;")
+        self.write(f"{ROUTES}/library/mod.rs", "pub fn users() {}")
+        self.write(f"{ROUTES}/other.rs", "pub fn users() {}")
+        modules = """mod exports { pub use crate::routes::other as z; }
+mod aliases { pub use crate::routes::library as z; }"""
+        for first, second in (("exports", "z"), ("z", "exports")):
+            imports = f"use self::{first}::*;\nuse self::{second}::*;\nuse self::aliases::z;"
+            for parts in ((imports, modules), (modules, imports)):
+                with self.subTest(first_glob=first, imports_first=parts[0] == imports):
+                    source = "\n".join((*parts, "fn f() { users(); }"))
+                    self.write(f"{ROUTES}/sessions/mod.rs", source)
+                    edges = self.guard.collect_route_edges(self.root)
+                    calls = [key for key in edges if key.endswith(" / users")]
+                    self.assertEqual(calls, ["sessions / library / users"])
+                    self.assertEqual(edges["sessions / library / *"], 1)
+
+    def test_b15_route_edges_skip_private_glob_overrides(self) -> None:
+        self.write_routes("mod library; mod sessions; mod users; mod other;")
+        for path in ("library/mod.rs", "users.rs", "other.rs"):
+            self.write(f"{ROUTES}/{path}", "pub fn users() {}")
+        module = """mod z {
+    pub use crate::routes::other::*;
+    use self::helpers::users;
+    mod helpers { pub use crate::routes::library::users; }
+}"""
+        globs = ("self::z", "crate::routes::users")
+        for first, second in (globs, globs[::-1]):
+            imports = f"use {first}::*;\nuse {second}::*;"
+            for parts in ((module, imports), (imports, module)):
+                with self.subTest(first_glob=first, module_first=parts[0] == module):
+                    source = "\n".join((*parts, "fn f() { users(); }"))
+                    self.write(f"{ROUTES}/sessions/mod.rs", source)
+                    edges = self.guard.collect_route_edges(self.root)
+                    self.assertEqual(edges.get("sessions / users / users", 0), 1)
+                    self.assertNotIn("sessions / other / users", edges)
+                    self.assertEqual(edges["sessions / library / users"], 2)
+
+    def test_b15_route_edges_prefer_known_values_to_foreign_fallbacks(self) -> None:
+        self.write_routes("mod library; mod sessions; mod other; mod facade;")
+        self.write(f"{ROUTES}/library.rs", "")
+        self.write(f"{ROUTES}/facade.rs", "pub use crate::routes::library::missing;")
+        self.write(f"{ROUTES}/other.rs", "pub fn missing() {}")
+        chain = """mod a { pub use crate::routes::library::missing; }
+mod b { pub use super::a::missing; }"""
+        known = "use crate::routes::other::missing;"
+        for prefix in ("crate::routes::library", "self::b", "crate::routes::facade"):
+            unknown = f"use {prefix}::missing;"
+            for imports in ((unknown, known), (known, unknown), (unknown,)):
+                with self.subTest(prefix=prefix, imports=imports):
+                    source = "\n".join((chain, *imports, "fn f() { missing(); }"))
+                    self.write(f"{ROUTES}/sessions.rs", source)
+                    sites = self.guard.route_occurrences(self.root)
+                    line = len(imports) + 3
+                    call = [key for key, refs in sites.items() if refs[-1][1] == line]
+                    router = "facade" if prefix.endswith("facade") else "library"
+                    if known in imports:
+                        router = "other"
+                    self.assertEqual(call, [f"sessions / {router} / missing"])
+
+    def test_b15_route_edges_resolve_seeded_glob_cycles(self) -> None:
+        self.write_routes("mod library; mod sessions;")
+        self.write(f"{ROUTES}/library.rs", "pub fn users() {}")
+        module = """mod a {
+    pub use super::b::*;
+    pub use crate::routes::library::*;
+    pub use super::b::looped;
+}"""
+        for symbol in ("*", "users"):
+            with self.subTest(symbol=symbol):
+                self.write(f"{ROUTES}/sessions.rs", f"""{module}
+mod b {{
+    pub use super::a::{symbol};
+    pub use super::a::looped;
+}}
+use self::b::*;
+fn f() {{ users(); looped(); }}""")
+                self.assertEqual(self.guard.collect_route_edges(self.root), {
+                    "sessions / library / *": 1,
+                    "sessions / library / users": 2 if symbol == "users" else 1,
+                })
+
+    def test_b15_route_occurrences_are_stable_across_file_orders(self) -> None:
+        self.write_routes("mod library; mod sessions;")
+        self.write(f"{ROUTES}/library.rs", "pub fn users() {}")
+        self.write(f"{ROUTES}/sessions/mod.rs", "mod detail; use crate::routes::library::users;")
+        self.write(f"{ROUTES}/sessions/detail.rs", "use super::*; fn f() { users(); }")
+        files = self.guard.production_sources(self.root / API / "src")
+        forward = self.guard.route_occurrences(self.root, files)
+        backward = self.guard.route_occurrences(self.root, dict(reversed(files.items())))
+        key = "sessions / library / users"
+        self.assertEqual([path.name for path, _ in forward[key]], ["detail.rs", "mod.rs"])
+        self.assertEqual(backward, forward)
+
     def test_b15_route_edges_separate_value_globs_from_module_paths(self) -> None:
         self.write_b15_workspace()
         self.append_fixture(f"{ROUTES}/mod.rs", "mod users;")

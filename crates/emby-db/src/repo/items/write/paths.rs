@@ -3,12 +3,12 @@ use std::path::Path;
 
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
-    DerivePartialModel, EntityTrait, ExprTrait, QueryFilter, QueryOrder, QuerySelect, SelectExt,
+    DerivePartialModel, EntityTrait, ExprTrait, QueryFilter, QueryOrder, QuerySelect,
     TransactionTrait,
     sea_query::{Expr, LikeExpr, LockType, Query},
 };
 
-use super::{AppResult, JsonValue, PgPool, Uuid};
+use super::{AppError, AppResult, JsonValue, PgPool, Uuid};
 use crate::{
     entities::{
         libraries::{Column as LibCol, Entity as Libraries},
@@ -362,6 +362,7 @@ async fn rename_presentations(
 #[derive(DerivePartialModel)]
 #[sea_orm(entity = "MetadataScrapeQueue")]
 struct QueuedPathQueryRow {
+    item_id: i64,
     media_path: Option<String>,
     nfo_path: Option<String>,
     image_paths: JsonValue,
@@ -373,55 +374,77 @@ async fn rename_queued_paths(
     ids: &[i64],
     rename: Rename<'_>,
 ) -> AppResult<()> {
-    // Avoid a lookup per version when the directory has no pending scrapes.
-    if ids.len() > 1
-        && !MetadataScrapeQueue::find()
+    let queue = || {
+        MetadataScrapeQueue::find()
             .filter(QueueCol::LibraryId.eq(library_id))
             .filter(col_eq_any(QueueCol::ItemId, ids.to_vec()))
-            .exists(tx)
-            .await
-            .map_err(orm_err)?
-    {
-        return Ok(());
-    }
+            .order_by_asc(QueueCol::ItemId)
+    };
 
-    // apply_rename supplies ascending IDs, matching the enqueue order.
-    // After waiting on A, a fresh READ COMMITTED snapshot for B sees any
-    // insert committed by the same batch. One locking SELECT would miss B.
-    for &id in ids {
-        let Some(mut row) = MetadataScrapeQueue::find_by_id(id)
-            .filter(QueueCol::LibraryId.eq(library_id))
+    for _ in 0..8 {
+        let sp = tx.begin().await.map_err(orm_err)?;
+        let queued = queue()
             .lock(LockType::NoKeyUpdate)
             .into_partial_model::<QueuedPathQueryRow>()
-            .one(tx)
-            .await
-            .map_err(orm_err)?
-        else {
-            continue;
-        };
-        for path in [&mut row.media_path, &mut row.nfo_path]
-            .into_iter()
-            .flatten()
-        {
-            if let Some(updated) = rename.rewrite(path) {
-                *path = updated;
-            }
-        }
-        if let Some(images) = row.image_paths.as_array_mut() {
-            for image in images {
-                rename.rewrite_json_path(image);
-            }
-        }
-        MetadataScrapeQueue::update_many()
-            .col_expr(QueueCol::MediaPath, Expr::val(row.media_path))
-            .col_expr(QueueCol::NfoPath, Expr::val(row.nfo_path))
-            .col_expr(QueueCol::ImagePaths, Expr::val(row.image_paths))
-            .col_expr(QueueCol::UpdatedAt, Expr::current_timestamp())
-            .filter(QueueCol::ItemId.eq(id))
-            .exec(tx)
+            .all(&sp)
             .await
             .map_err(orm_err)?;
+
+        // A mixed enqueue can commit new rows while the locking SELECT waits
+        // on an existing row. Check membership in a fresh READ COMMITTED snapshot.
+        let locked_ids: Vec<_> = queued.iter().map(|row| row.item_id).collect();
+        let visible_ids = queue()
+            .select_only()
+            .column(QueueCol::ItemId)
+            .into_tuple::<i64>()
+            .all(&sp)
+            .await
+            .map_err(orm_err)?;
+        if visible_ids != locked_ids {
+            // Release all queue locks before retrying so a newly visible
+            // lower ID is never locked after a higher one.
+            sp.rollback().await.map_err(orm_err)?;
+            continue;
+        }
+
+        for row in queued {
+            update_queued_paths(&sp, row, rename).await?;
+        }
+        sp.commit().await.map_err(orm_err)?;
+        return Ok(());
     }
+    Err(AppError::InternalError(
+        "Scrape queue membership changed repeatedly while renaming paths".into(),
+    ))
+}
+
+async fn update_queued_paths(
+    tx: &DatabaseTransaction,
+    mut row: QueuedPathQueryRow,
+    rename: Rename<'_>,
+) -> AppResult<()> {
+    for path in [&mut row.media_path, &mut row.nfo_path]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(updated) = rename.rewrite(path) {
+            *path = updated;
+        }
+    }
+    if let Some(images) = row.image_paths.as_array_mut() {
+        for image in images {
+            rename.rewrite_json_path(image);
+        }
+    }
+    MetadataScrapeQueue::update_many()
+        .col_expr(QueueCol::MediaPath, Expr::val(row.media_path))
+        .col_expr(QueueCol::NfoPath, Expr::val(row.nfo_path))
+        .col_expr(QueueCol::ImagePaths, Expr::val(row.image_paths))
+        .col_expr(QueueCol::UpdatedAt, Expr::current_timestamp())
+        .filter(QueueCol::ItemId.eq(row.item_id))
+        .exec(tx)
+        .await
+        .map_err(orm_err)?;
     Ok(())
 }
 

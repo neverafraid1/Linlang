@@ -1132,6 +1132,22 @@ async fn directory_rename_escapes_like_wildcards_and_chapter_marker_updates_pres
 #[tokio::test]
 #[ignore = "requires PostgreSQL 18"]
 async fn directory_rename_allows_mixed_scrape_queue_upsert() -> anyhow::Result<()> {
+    check_mixed_scrape_queue_upsert(ExistingQueueRow::LowerId).await
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn directory_rename_revisits_lower_id_insert_after_waiting_on_higher_id() -> anyhow::Result<()>
+{
+    check_mixed_scrape_queue_upsert(ExistingQueueRow::HigherId).await
+}
+
+enum ExistingQueueRow {
+    LowerId,
+    HigherId,
+}
+
+async fn check_mixed_scrape_queue_upsert(existing_row: ExistingQueueRow) -> anyhow::Result<()> {
     use emby_db::models::ScrapeQueueItem;
     use emby_db::repo::{items, scrape_tracking};
 
@@ -1148,8 +1164,13 @@ async fn directory_rename_allows_mixed_scrape_queue_upsert() -> anyhow::Result<(
     let a = items::insert(&pool, &movie).await?;
     movie.path = Some("/before/b.mkv".into());
     let b = items::insert(&pool, &movie).await?;
+    assert!(a < b);
+    let existing_id = match existing_row {
+        ExistingQueueRow::LowerId => a,
+        ExistingQueueRow::HigherId => b,
+    };
     let existing = ScrapeQueueItem {
-        item_id: a,
+        item_id: existing_id,
         library_id: lib_id,
         item_type: movie.item_type,
         name: movie.name,
@@ -1160,13 +1181,30 @@ async fn directory_rename_allows_mixed_scrape_queue_upsert() -> anyhow::Result<(
         1
     );
 
-    // Hold A as the conflict update does. Once the rename waits on A,
-    // it holds both version locks and has already taken its queue snapshot.
+    let upsert = || {
+        sqlx::query(
+            "INSERT INTO metadata_scrape_queue
+                (item_id, library_id, item_type, name, media_path, nfo_path, image_paths)
+             SELECT id, library_id, 'Movie', 'Rescan', path,
+                    replace(path, '.mkv', '.nfo'), jsonb_build_array(replace(path, '.mkv', '.jpg'))
+             FROM media_versions WHERE id IN ($1, $2) ORDER BY id
+             ON CONFLICT (item_id) DO UPDATE SET media_path = EXCLUDED.media_path,
+                 nfo_path = EXCLUDED.nfo_path, image_paths = EXCLUDED.image_paths",
+        )
+        .bind(a)
+        .bind(b)
+    };
     let mut batch = pool.begin().await?;
+    if existing_id == b {
+        // Insert A and update B before rename starts. A stays invisible
+        // until we observe rename waiting on B.
+        assert_eq!(upsert().execute(&mut *batch).await?.rows_affected(), 2);
+    }
+    // For existing A, simulate the conflict lock before inserting B.
     let pid = sqlx::query_scalar(
         "SELECT pg_backend_pid() FROM metadata_scrape_queue WHERE item_id = $1 FOR NO KEY UPDATE",
     )
-    .bind(a)
+    .bind(existing_id)
     .fetch_one(&mut *batch)
     .await?;
     let (renamed, enqueued) = tokio::join!(
@@ -1174,26 +1212,15 @@ async fn directory_rename_allows_mixed_scrape_queue_upsert() -> anyhow::Result<(
         async {
             let (_, query) = crate::common::wait_for_blocked_query(&mut batch, pid).await?;
             assert!(query.contains("metadata_scrape_queue"), "{query}");
-            // Match the queue upsert in this transaction: update A, then
-            // insert B, whose FK check needs KEY SHARE on the locked version.
-            let result = sqlx::query(
-                "INSERT INTO metadata_scrape_queue
-                    (item_id, library_id, item_type, name, media_path, nfo_path, image_paths)
-                 SELECT id, library_id, 'Movie', 'Rescan', path,
-                        replace(path, '.mkv', '.nfo'), jsonb_build_array(replace(path, '.mkv', '.jpg'))
-                 FROM media_versions WHERE id IN ($1, $2) ORDER BY id
-                 ON CONFLICT (item_id) DO UPDATE SET media_path = EXCLUDED.media_path,
-                     nfo_path = EXCLUDED.nfo_path, image_paths = EXCLUDED.image_paths",
-            )
-            .bind(a)
-            .bind(b)
-            .execute(&mut *batch)
-            .await?;
+            if existing_id == a {
+                // B's FK check needs KEY SHARE while rename holds both versions.
+                assert_eq!(upsert().execute(&mut *batch).await?.rows_affected(), 2);
+            }
             batch.commit().await?;
-            anyhow::Ok(result.rows_affected())
+            anyhow::Ok(())
         },
     );
-    assert_eq!(enqueued?, 2);
+    enqueued?;
     let outcome = renamed?;
     assert!(!outcome.conflicted);
     assert_eq!(outcome.affected_ids, vec![a, b]);

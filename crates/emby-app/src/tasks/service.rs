@@ -170,14 +170,11 @@ pub(super) enum SettlementKind {
 }
 
 impl SettlementKind {
-    fn should_emit_webhook(&self, completion: &tasks::TaskCompletion) -> bool {
+    fn should_emit_webhook(&self, cancel_reason: Option<CancelReason>) -> bool {
         match self {
-            Self::Undelivered { .. } => {
-                completion.status == tasks::TaskCompletionStatus::Cancelled
-                    && completion.error_message.is_none()
-            }
+            Self::Undelivered { .. } => cancel_reason == Some(CancelReason::UserRequested),
             Self::Supervised { reason, .. } => {
-                super::supervisor::should_emit_supervised_webhook(*reason, completion)
+                super::supervisor::should_emit_supervised_webhook(*reason)
             }
         }
     }
@@ -544,12 +541,12 @@ impl TaskService {
     async fn try_persist_pending(
         &self,
         key: &PendingRunKey,
-        pending: &PendingSettlement,
+        kind: &SettlementKind,
+        cancel_reason: Option<CancelReason>,
     ) -> AppResult<Option<tasks::TaskCompletion>> {
-        match &pending.kind {
+        match kind {
             SettlementKind::Undelivered { default_error } => {
-                let reason = *pending.claim.cancel_rx.borrow();
-                let error = match reason {
+                let error = match cancel_reason {
                     Some(CancelReason::ServerShutdown) => Some(SERVER_SHUTDOWN_SETTLEMENT),
                     Some(CancelReason::UserRequested) => None,
                     None if self.is_stopping() => Some(SERVER_SHUTDOWN_SETTLEMENT),
@@ -610,8 +607,10 @@ impl TaskService {
         let Some(entry) = guard.pending.as_ref() else {
             return Ok(false);
         };
+        // Use the same cancellation snapshot for the write and its webhook decision.
+        let cancel_reason = *entry.claim.cancel_rx.borrow();
         let completion = self
-            .try_persist_pending(&guard.key, entry)
+            .try_persist_pending(&guard.key, &entry.kind, cancel_reason)
             .await
             .inspect_err(|error| {
                 tracing::error!(
@@ -621,14 +620,14 @@ impl TaskService {
                     "Cannot record scheduled task completion; retaining ownership"
                 );
             })?;
-        // A stale retry owns no notification, even after a lost acknowledgement.
         let updated = completion.is_some();
-        if let Some(completion) = completion {
-            if entry.kind.should_emit_webhook(&completion) {
-                super::supervisor::emit_task_completion_webhook(self.app_state(), completion);
-            }
-            self.notify();
+        if let Some(completion) = completion
+            && entry.kind.should_emit_webhook(cancel_reason)
+        {
+            super::supervisor::emit_task_completion_webhook(self.app_state(), completion);
         }
+        // A previous attempt may have committed the next run time and lost the acknowledgement.
+        self.notify();
         drop(guard.pending.take());
         Ok(updated)
     }
@@ -845,6 +844,9 @@ impl TaskService {
     }
 
     pub async fn request_cancel(&self, id: &str) -> AppResult<tasks::CancelTaskResult> {
+        if self.is_stopping() {
+            return Err(stopping_error());
+        }
         // The request may disconnect between committing the stop and signalling its worker.
         let cancelling = self.inner.cancelling.track();
         let service = self.clone();
@@ -860,6 +862,9 @@ impl TaskService {
 
     async fn cancel_by_id(&self, id: &str) -> AppResult<tasks::CancelTaskResult> {
         tasks::ensure_builtin_tasks(self.db()).await?;
+        if self.is_stopping() {
+            return Err(stopping_error());
+        }
         let (run, first_request) = match tasks::request_cancel_returning_run(self.db(), id).await? {
             CancelTaskRunResult::CancelRequested(run) => (run, true),
             CancelTaskRunResult::AlreadyCancelling(run) => (run, false),

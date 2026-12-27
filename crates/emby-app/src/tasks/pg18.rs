@@ -1503,3 +1503,111 @@ async fn exhausted_terminal_write_retries_retain_ownership_until_recovery() -> a
     }
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn shutdown_first_cancellation_beats_later_user_stop() -> anyhow::Result<()> {
+    let (state, service, commands, events) = supervisor_test_state().await?;
+    let server = Arc::new(FakeServer::default());
+    let (stop, shutdown) = watch::channel(false);
+    let supervisor = server.spawn(&service, commands, shutdown);
+    let id = library_refresh_id(&service).await?;
+    let started_at = start_scan(&service, &server, &id).await?;
+
+    service.stop_accepting();
+    stop.send_replace(true);
+    assert_eq!(state.cancel_all_jobs(CancelReason::ServerShutdown), 1);
+    timeout(SUPERVISOR_TIMEOUT, server.scan_cancelled.notified()).await?;
+    assert!(matches!(
+        timeout(SUPERVISOR_TIMEOUT, service.request_cancel(&id)).await?,
+        Err(AppError::ServiceUnavailable(_))
+    ));
+    assert_eq!(assert_running_task(&service, &id).await?, started_at);
+
+    // A stop already in flight can still commit while the scan cleans up.
+    let key = tasks::REFRESH_LIBRARY_TASK_KEY;
+    assert!(matches!(
+        tasks::request_cancel_returning_run(service.db(), &id).await?,
+        tasks::CancelTaskRunResult::CancelRequested(run)
+            if run.key == key && run.started_at == started_at
+    ));
+    assert!(tasks::is_cancelling(service.db(), key).await?);
+    server.finish_scan.notify_one();
+    let result = terminal_result(&state, &service, &id).await?;
+    timeout(SUPERVISOR_TIMEOUT, supervisor).await??;
+    assert_eq!(result["StartTimeUtc"], json!(started_at));
+    assert_shutdown_result(&result);
+    assert!(events.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn lost_terminal_commit_ack_still_wakes_scheduler_without_duplicate_webhook()
+-> anyhow::Result<()> {
+    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    let mut wakeups = Vec::new();
+    for exhaust_immediate in [false, true] {
+        let (state, service, commands, events) = supervisor_test_state().await?;
+        tasks::ensure_builtin_tasks(service.db()).await?;
+        let hourly = json!([{"Type": "IntervalTrigger", "IntervalTicks": 36_000_000_000_i64}]);
+        assert!(tasks::set_triggers(service.db(), id, hourly).await?);
+
+        let retry_gate = if exhaust_immediate {
+            for attempt in 1..=3 {
+                service.fail_next_settlement(format!("terminal write failure {attempt}"));
+            }
+            Some(service.arm_retry_worker_gate())
+        } else {
+            None
+        };
+        let (committed, lose_ack) = service.arm_lost_ack_gate();
+        let server = Arc::new(FakeServer::default());
+        let (stop, shutdown) = watch::channel(false);
+        let supervisor = server.spawn(&service, commands, shutdown);
+        dispatch_started(&service, id).await?;
+        timeout(SUPERVISOR_TIMEOUT, committed).await??;
+        let row = idle_task(&service, id).await?;
+        assert!(row.next_run_at.is_some());
+        let committed_result = row
+            .last_execution_result
+            .context("missing committed result")?;
+        assert_eq!(committed_result["Status"], "Completed");
+        assert!(events.is_empty());
+
+        // Enable the scheduler waiter just before the retry that observes the idle row.
+        let resume = if let Some((retry_ready, resume_retry)) = retry_gate {
+            assert!(lose_ack.send(()).is_ok());
+            timeout(SUPERVISOR_TIMEOUT, retry_ready).await??;
+            assert_eq!(service.pending_undelivered_count(), 1);
+            resume_retry
+        } else {
+            lose_ack
+        };
+        let woke = service.notifier().notified();
+        tokio::pin!(woke);
+        assert!(!woke.as_mut().enable());
+        assert!(resume.send(()).is_ok());
+        if exhaust_immediate {
+            assert!(
+                service
+                    .wait_for_pending_settlements(SUPERVISOR_TIMEOUT)
+                    .await
+            );
+        }
+        assert_eq!(
+            terminal_result(&state, &service, id).await?,
+            committed_result
+        );
+        wakeups.push(woke.now_or_never().is_some());
+        assert!(events.is_empty());
+        stop.send_replace(true);
+        timeout(SUPERVISOR_TIMEOUT, supervisor).await??;
+    }
+    assert_eq!(
+        wakeups,
+        [true, true],
+        "scheduler wakeups [immediate, deferred]"
+    );
+    Ok(())
+}

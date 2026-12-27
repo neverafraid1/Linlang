@@ -994,8 +994,7 @@ async fn finish_task_for_run(
     }
 
     let end_time = Utc::now();
-    let user_cancelling = task.state == "Cancelling";
-    let cancelled = force_cancel || user_cancelling;
+    let cancelled = force_cancel || task.state == "Cancelling";
     let (status, status_enum) = if cancelled {
         ("Cancelled", TaskCompletionStatus::Cancelled)
     } else if error.is_some() {
@@ -1003,8 +1002,9 @@ async fn finish_task_for_run(
     } else {
         ("Completed", TaskCompletionStatus::Completed)
     };
+    // A late stop can mark the row Cancelling after the supervisor chose the first reason.
     let effective_error = error
-        .filter(|_| !user_cancelling && (force_cancel || !cancelled))
+        .filter(|_| force_cancel || !cancelled)
         .map(str::to_string);
     let mut result = json!({
         "StartTimeUtc": task.started_at.unwrap_or(end_time),
@@ -1407,30 +1407,31 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires disposable PostgreSQL 18"]
-    async fn shutdown_settlement_preserves_an_already_cancelling_run() -> TestResult {
+    async fn forced_shutdown_settlement_preserves_error_over_late_cancelling_state() -> TestResult {
         let _guard = TASK_TESTS.read().await;
         let pool = crate::pool::migrated_test_pool(4).await?;
         let (id, key) = insert_task(&pool, hourly_triggers(), None).await?;
-        assert_started(&pool, id, key).await?;
-        let CancelTaskRunResult::CancelRequested(run) =
-            request_cancel_returning_run(&pool, id).await?
-        else {
-            return Err("task cancellation was not recorded".into());
-        };
-        let completion = finish_cancelled_by_key_for_run(
-            &pool,
-            key,
-            run.started_at,
-            Some("SERVER_SHUTDOWN: stopping"),
-        )
-        .await?
-        .ok_or("missing cancellation")?;
-        assert_eq!(completion.status, TaskCompletionStatus::Cancelled);
-        assert_eq!(completion.error_message, None);
-        let row = task_row(&pool, id).await?;
-        let result = assert_finished(&row, "Cancelled", next_run_after)?;
-        assert_eq!(result["StartTimeUtc"], json!(run.started_at));
-        assert!(result.get("ErrorMessage").is_none());
+        for error in [Some("SERVER_SHUTDOWN: stopping"), None] {
+            assert_started(&pool, id, key).await?;
+            let CancelTaskRunResult::CancelRequested(run) =
+                request_cancel_returning_run(&pool, id).await?
+            else {
+                return Err("task cancellation was not recorded".into());
+            };
+            assert_eq!(task_row(&pool, id).await?.state, "Cancelling");
+            let completion = finish_cancelled_by_key_for_run(&pool, key, run.started_at, error)
+                .await?
+                .ok_or("missing cancellation")?;
+            assert_eq!(completion.status, TaskCompletionStatus::Cancelled);
+            assert_eq!(completion.error_message.as_deref(), error);
+            let row = task_row(&pool, id).await?;
+            let result = assert_finished(&row, "Cancelled", next_run_after)?;
+            assert_eq!(result["StartTimeUtc"], json!(run.started_at));
+            match error {
+                Some(message) => assert_eq!(result["ErrorMessage"], message),
+                None => assert!(result.get("ErrorMessage").is_none()),
+            }
+        }
         delete_tasks(&pool, &[id]).await
     }
 

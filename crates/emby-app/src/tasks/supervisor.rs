@@ -90,12 +90,8 @@ impl TaskSupervisor {
     }
 }
 
-pub(super) fn should_emit_supervised_webhook(
-    reason: Option<CancelReason>,
-    completion: &TaskCompletion,
-) -> bool {
-    // A user stop committed before shutdown clears the shutdown message under the row lock.
-    reason != Some(CancelReason::ServerShutdown) || completion.error_message.is_none()
+pub(super) fn should_emit_supervised_webhook(reason: Option<CancelReason>) -> bool {
+    reason != Some(CancelReason::ServerShutdown)
 }
 
 pub(super) fn emit_task_completion_webhook(state: &AppState, completion: TaskCompletion) {
@@ -220,14 +216,16 @@ async fn finish_scheduled_task(
     )
     .await;
     match completion {
-        Ok(Some(completion)) => {
-            if should_emit_supervised_webhook(reason, &completion) {
+        Ok(completion) => {
+            if let Some(completion) = completion
+                && should_emit_supervised_webhook(reason)
+            {
                 emit_task_completion_webhook(service.app_state(), completion);
             }
+            // A retry can observe an idle row after an earlier commit lost its acknowledgement.
             service.notify();
             drop(claim);
         }
-        Ok(None) => drop(claim),
         Err(error) => {
             error!(task_key = %key, %started_at, %error, "Deferring scheduled task completion");
             service.retain_failed_supervised_settlement(key.to_owned(), claim, outcome, reason);

@@ -1808,14 +1808,11 @@ async fn ordinary_delete_waits_for_adoption_and_preserves_rule_and_images() {
     .await
     .unwrap();
 
-    let mut adoption = pool.begin().await.unwrap();
-    collections::lock_adoptable_global_collection_tx(&mut adoption, id)
+    let adoption = emby_db::begin_tx(&pool).await.unwrap();
+    collections::lock_adoptable_global_collection_tx(&adoption, id)
         .await
         .unwrap();
-    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *adoption)
-        .await
-        .unwrap();
+    let blocker = adoption.backend_pid().await.unwrap();
     let request = app.delete_auth(&format!("/Items/{id}"), &token);
     let delete = tokio::spawn(request.send());
     // Wait for the actual lock conflict before publishing the rule.
@@ -1838,9 +1835,7 @@ async fn ordinary_delete_waits_for_adoption_and_preserves_rule_and_images() {
     })
     .await
     .expect("ordinary deletion must wait for adoption");
-    sqlx::query("INSERT INTO smart_collections (collection_id) VALUES ($1)")
-        .bind(id)
-        .execute(&mut *adoption)
+    emby_db::repo::smart_collections::upsert_tx(&adoption, id, "mixed", &json!({}), 0, None)
         .await
         .unwrap();
     adoption.commit().await.unwrap();

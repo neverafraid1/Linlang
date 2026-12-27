@@ -612,6 +612,102 @@ fn by_for(callbacks: Vec<fn()>) {
         self.assertEqual(self.guard.collect_route_edges(self.root), {key: 2})
         self.assert_violation(path, 4, "b15-route-edge")
 
+    def test_b15_route_edges_handle_block_valued_conditional_initializers(self) -> None:
+        self.write_b15_workspace()
+        self.append_fixture(f"{ROUTES}/mod.rs", "mod users;")
+        self.write(f"{ROUTES}/users.rs", "pub fn require_user_scope() {}")
+        path = f"{ROUTES}/sessions/mod.rs"
+        key = "sessions / users / require_user_scope"
+        imported = "use crate::routes::users::require_user_scope as check;"
+        self.write(path, imported)
+        self.write_b15_baseline()
+
+        with self.subTest(case="loop_block"):
+            self.write(path, imported + """
+fn loop_block(mut iter: std::vec::IntoIter<fn()>) {
+    while let Some(check) = { iter.next() } {
+        check();
+    }
+}""")
+            self.assertEqual(self.guard.collect_route_edges(self.root), {key: 1})
+            self.assert_clean()
+
+        with self.subTest(case="init_call"):
+            self.write(path, imported + """
+fn init_call(cb: Option<fn()>) {
+    if let Some(check) = { check(); cb } {
+        let _ = check;
+    }
+}""")
+            edges = self.guard.collect_route_edges(self.root)
+            status, output = self.run_guard()
+            self.assertEqual(edges, {key: 2}, output)
+            self.assertEqual(status, 1, output)
+            self.assertEqual(output.count(": b15-route-edge: "), 1, output)
+            self.assert_b15_diagnostic(output, path, 3, "b15-route-edge", f"{key} (found 2, allowed 1)")
+
+        with self.subTest(case="complex_headers"):
+            # Start with no allowance so the guard reports the import's line too.
+            self.write(path, "")
+            self.write_b15_baseline()
+            self.write(path, imported + """
+fn complex_headers(cb: Option<fn()>, items: Vec<fn()>) {
+    if let Some(check) = { check(); cb } && { check(); true } {
+        check();
+    }
+    for check in { check(); items } {
+        check();
+    }
+    if let Some(check) = match cb { Some(v) => Some(v), None => None } {
+        check();
+    }
+    if let Some(check) = cb {
+        check();
+    }
+    {
+        check();
+    }
+}""")
+            edges = self.guard.collect_route_edges(self.root)
+            output = self.b15_failure()
+            self.assertEqual(edges, {key: 4}, output)
+            self.assertEqual(output.count(": b15-route-edge: "), 4, output)
+            for line in (1, 3, 6, 16):
+                self.assert_b15_diagnostic(
+                    output, path, line, "b15-route-edge", f"{key} (found 4, allowed 0)"
+                )
+
+    def test_b15_route_edges_separate_value_globs_from_module_paths(self) -> None:
+        self.write_b15_workspace()
+        self.append_fixture(f"{ROUTES}/mod.rs", "mod users;")
+        self.write(f"{ROUTES}/users.rs", "pub fn require_user_scope() {}")
+        (self.root / ROUTES / "library/mod.rs").unlink()
+        self.write(f"{ROUTES}/library.rs", "pub fn users() {}")
+        self.write_b15_baseline()
+        path = f"{ROUTES}/sessions/mod.rs"
+        glob = "sessions / library / *"
+        qualified = "sessions / users / require_user_scope"
+        bare = "sessions / library / users"
+        for symbol, expected in (
+            ("*", {glob: 1, qualified: 1, bare: 1}),
+            ("users", {bare: 2, qualified: 1}),
+        ):
+            with self.subTest(symbol=symbol):
+                self.write(path, f"""use crate::routes::users;
+fn f() {{
+    use crate::routes::library::{symbol};
+    users::require_user_scope();
+    users();
+}}""")
+                edges = self.guard.collect_route_edges(self.root)
+                output = self.b15_failure()
+                self.assertEqual(edges, expected, output)
+                self.assertEqual(output.count(": b15-route-edge: "), 3, output)
+                imported = f"sessions / library / {symbol}"
+                for line, key in ((3, imported), (4, qualified), (5, bare)):
+                    detail = f"{key} (found {expected[key]}, allowed 0)"
+                    self.assert_b15_diagnostic(output, path, line, "b15-route-edge", detail)
+
     def test_b15_route_edges_ignore_same_router_helpers(self) -> None:
         self.write_b15_workspace()
         self.assertEqual(self.guard.collect_route_edges(self.root), {})

@@ -1145,58 +1145,91 @@ def production_sources(src: Path) -> dict[Path, RustFile]:
     return {path: active_rust(*file) for path, file in files.items() if path not in excluded}
 
 
-ITEM_DECLARATIONS = {"fn", "struct", "enum", "trait", "mod", "type", "const", "static", "union"}
+TYPE_ITEMS = {"mod", "trait", "type", "union", "struct", "enum"}
+VALUE_ITEMS = {"fn", "const", "static", "struct", "enum"}
+ITEM_DECLARATIONS = TYPE_ITEMS | VALUE_ITEMS
 
 
 class RustAlias(NamedTuple):
     scope: RustScope
     path: tuple[str, ...]
     public: bool
-    type_only: bool = False
     declared: bool = False
     restricted_to: tuple[str, ...] = ()
+
+    def target(self, *, types=False, value=False, seen=frozenset()):
+        """An explicit use is provisional until its target's namespaces are known."""
+        if self.declared:
+            return self.path
+        if id(self) in seen:
+            return ()
+        path = self.scope.resolve(self.path, types=types, value=value, seen=seen | {id(self)})
+        if not path:
+            return ()
+        # Route resolution stops at a router's public API. Check the final name
+        # there too, leaving foreign and otherwise unknown symbols available.
+        module, name = path[:-1], path[-1]
+        in_types = name in self.scope.modules_type.get(module, {})
+        in_values = name in self.scope.modules_value.get(module, {})
+        if (in_types or in_values) and not (in_values if value else in_types):
+            return ()
+        return path
 
 
 class RustScope(NamedTuple):
     module: tuple[str, ...]
-    bindings: ChainMap[str, RustAlias]
-    modules: dict[tuple[str, ...], dict[str, RustAlias]]
+    type_bindings: ChainMap[str, RustAlias]
+    value_bindings: ChainMap[str, RustAlias]
+    modules_type: dict[tuple[str, ...], dict[str, RustAlias]]
+    modules_value: dict[tuple[str, ...], dict[str, RustAlias]]
 
-    def resolve(self, full: tuple[str, ...], *, types=False, seen=frozenset()) -> tuple[str, ...]:
-        """Resolve aliases in their declaring scope, stopping at other routers' public paths."""
+    def resolve(
+        self, full: tuple[str, ...], *, types=False, value=False, seen=frozenset(),
+    ) -> tuple[str, ...]:
+        """Only the last segment can name a value. State types follow re-exports across routers."""
         base = self.module
-        bindings = self.bindings
-        if full[0] in ("crate", "self", "super"):
+        lexical = full[0] not in ("crate", "self", "super")
+        if not lexical:
             if full[0] == "crate":
                 base, full = (), full[1:]
             elif full[0] == "self":
                 full = full[1:]
             while full and full[0] == "super":
                 base, full = base[:-1], full[1:]
-            bindings = self.modules.get(base, {})
-        elif full[0] not in bindings and base + full[:1] not in self.modules:
-            # Keep foreign paths distinct from crate-local modules of the same name.
-            return ("::", *full)
 
-        while full:
+        for i, name in enumerate(full):
             if not types and base[:1] == ("routes",) and len(base) >= 2 and base[:2] != self.module[:2]:
-                break
-            alias = bindings.get(full[0])
-            if alias is None:
-                base += full[:1]
-            elif alias.type_only and not types:
-                return ()
-            elif alias.declared:
-                base = alias.path
+                return base + full[i:]
+            as_value = value and i == len(full) - 1
+            local = lexical and i == 0
+            if local:
+                names, other = self.type_bindings, self.value_bindings
             else:
-                if id(alias) in seen:
+                names, other = self.modules_type.get(base, {}), self.modules_value.get(base, {})
+            if as_value:
+                names, other = other, names
+            if name not in names:
+                if name in other:
                     return ()
-                base = alias.scope.resolve(alias.path, types=types, seen=seen | {id(alias)})
-                if not base:
-                    return ()
-            full = full[1:]
-            bindings = self.modules.get(base, {})
-        return base + full
+                if local and (*base, name) not in self.modules_type:
+                    return ("::", *full)
+                base = (*base, name)
+                continue
+
+            # A use of a function can share a name with an outer module, and vice versa.
+            for bindings in (names.maps if local else (names,)):
+                if name in bindings:
+                    target = bindings[name].target(types=types, value=as_value, seen=seen)
+                    if target:
+                        base = target
+                        break
+            else:
+                return ()  # All candidates were cyclic or belonged to the other namespace.
+        return base
+
+    def route_path(self, full):
+        """An import or qualified path can name an item in either namespace."""
+        return self.resolve(full) or self.resolve(full, value=True)
 
 
 def after_visibility(words, pairs, i):
@@ -1217,10 +1250,16 @@ def declaration_keyword(words, i):
     return j if j < len(words) and words[j] in ("fn", "trait") else i
 
 
-def file_scopes(module, file, modules, globs):
+def file_scopes(module, file, modules_type, modules_value, imports, globs):
     """Index hoisted items by opening brace. Inline modules start a new namespace."""
+    def module_scope(path):
+        return RustScope(
+            path, ChainMap(modules_type[path]), ChainMap(modules_value[path]),
+            modules_type, modules_value,
+        )
+
     words, lines, pairs = file
-    scope = RustScope(module, ChainMap(modules[module]), modules)
+    scope = module_scope(module)
     blocks = {-1: scope}
     stack = []
     i = 0
@@ -1245,16 +1284,20 @@ def file_scopes(module, file, modules, globs):
                 if local == "*" and len(full) > 1:
                     globs.append(alias)
                 elif local not in ("_", "*"):
-                    scope.bindings[local] = alias
+                    scope.type_bindings.maps[0].setdefault(local, alias)
+                    scope.value_bindings.maps[0].setdefault(local, alias)
+                    imports.append((local, alias))
             i = end + 1
             continue
         if word == "{":
             stack.append(scope)
             if i >= 2 and words[i - 2] == "mod":
-                child = (*scope.module, words[i - 1])
-                scope = RustScope(child, ChainMap(modules[child]), modules)
+                scope = module_scope((*scope.module, words[i - 1]))
             else:
-                scope = scope._replace(bindings=scope.bindings.new_child())
+                scope = scope._replace(
+                    type_bindings=scope.type_bindings.new_child(),
+                    value_bindings=scope.value_bindings.new_child(),
+                )
             blocks[i] = scope
         elif word == "}" and stack:
             scope = stack.pop()
@@ -1264,50 +1307,68 @@ def file_scopes(module, file, modules, globs):
             name = words[i + 1]
             # Only module-level items enter the module's glob exports.
             # Impl methods and nested items stay in their block.
-            scope.bindings[name] = RustAlias(
-                scope, (*scope.module, name), public, type_only=word in ("trait", "type", "union"),
-                declared=True, restricted_to=restriction,
+            alias = RustAlias(
+                scope, (*scope.module, name), public, declared=True, restricted_to=restriction,
             )
             if word == "type":
                 eq = type_boundary(words, pairs, i + 2, ("=", ";", "}"))
                 if words[eq:eq + 1] == ["="]:
                     target = receiver_path(words[eq + 1:statement_end(words, pairs, eq + 1)])
                     if target:
-                        scope.bindings[name] = RustAlias(
-                            scope, target, public, type_only=True, restricted_to=restriction,
-                        )
+                        alias = RustAlias(scope, target, public, restricted_to=restriction)
+            if word in TYPE_ITEMS:
+                scope.type_bindings[name] = alias
+            if word in VALUE_ITEMS:
+                scope.value_bindings[name] = alias
         i += 1
     return blocks
 
 
 def crate_scopes(src, files):
     """Populate glob imports after indexing all modules, including chains of re-exports."""
-    modules = defaultdict(dict)
-    globs = []
+    modules_type, modules_value = defaultdict(dict), defaultdict(dict)
+    imports, globs = [], []
     scopes = {}
     for path, file in files.items():
         module = () if path == src / "main.rs" else module_name(src, path)
-        scopes[path] = file_scopes(module, file, modules, globs)
+        scopes[path] = file_scopes(module, file, modules_type, modules_value, imports, globs)
+
+    # With all declarations indexed, release provisional bindings in the wrong
+    # namespace so a second import or glob in the same block can supply that name.
+    for name, alias in imports:
+        scope = alias.scope
+        for value, bindings in ((False, scope.type_bindings), (True, scope.value_bindings)):
+            local = bindings.maps[0]
+            if name in local and local[name] is not alias:
+                continue
+            if alias.target(value=value):
+                local[name] = alias
+            else:
+                local.pop(name, None)
+
     changed = True
     while changed:
         changed = False
         for glob in globs:
             scope = glob.scope
             target = scope.resolve(glob.path[:-1])
-            local = scope.bindings.maps[0]
-            for name, alias in modules.get(target, {}).items():
-                if name in local:
-                    continue
-                # Descendants see private items via super::*. A glob re-export
-                # cannot widen the original item's visibility.
-                boundary = alias.restricted_to if alias.public else target
-                if boundary != scope.module[:len(boundary)]:
-                    continue
-                local[name] = alias._replace(
-                    public=glob.public and alias.public,
-                    restricted_to=max(glob.restricted_to, boundary, key=len),
-                )
-                changed = True
+            for modules, bindings in (
+                (modules_type, scope.type_bindings), (modules_value, scope.value_bindings),
+            ):
+                local = bindings.maps[0]
+                for name, alias in modules.get(target, {}).items():
+                    if name in local:
+                        continue
+                    # Descendants see private items via super::*. A glob re-export
+                    # cannot widen the original item's visibility.
+                    boundary = alias.restricted_to if alias.public else target
+                    if boundary != scope.module[:len(boundary)]:
+                        continue
+                    local[name] = alias._replace(
+                        public=glob.public and alias.public,
+                        restricted_to=max(glob.restricted_to, boundary, key=len),
+                    )
+                    changed = True
     return scopes
 
 
@@ -1618,27 +1679,84 @@ def pattern_names(words, start, end):
             yield words[i]
 
 
-def pattern_scope(words, pairs, i):
-    """Find the body and optional let-chain tail where a successful pattern binds."""
+def pattern_separator(words, pairs, i):
+    """Locate the initializer after a let pattern or a for loop's in keyword."""
     separator = "in" if words[i] == "for" else "="
     sep = type_boundary(words, pairs, i + 1, (separator, ";", "{"))
     if sep in pairs and words[sep] == "{":  # e.g. for Handler { check } in handlers
         sep = pairs[sep] + 1
-    if words[sep:sep + 1] != [separator]:
-        return None  # Includes impl Trait for Type.
-    body = item_boundary(words, pairs, sep + 1)
-    if body not in pairs or words[body] != "{":
+    return sep if words[sep:sep + 1] == [separator] else None
+
+
+BLOCK_PREFIXES = {
+    "=", "in", "&", "|", "!", "+", "-", "*", "/", "%", "^", "<", ">", ":", ",",
+    ";", "(", "[", "{", "@", ".", "unsafe", "async", "move", "const", "try", "loop",
+    "match", "else", "return", "break", "yield",
+}
+
+
+def header_continues(words, i):
+    """A postfix or binary operator after a block continues the expression."""
+    return i < len(words) and (
+        words[i] in (".", "?", "as", "+", "-", "*", "/", "%", "^", "&", "|", "<", ">")
+        or words[i:i + 2] in (["=", "="], ["!", "="])
+    )
+
+
+def header_bounds(words, pairs, start, *, nested=False):
+    """Find the body brace and the first top-level && in a Rust control-flow header."""
+    chain = None
+    i = start
+    while i < len(words):
+        word = words[i]
+        if word in (";", "}", ")", "]"):
+            return None
+        if word == "let":
+            sep = pattern_separator(words, pairs, i)
+            if sep is None:
+                return None
+            i = sep + 1
+            continue
+        if word in ("match", "if", "while", "for"):
+            sep = pattern_separator(words, pairs, i) if word == "for" else i
+            if sep is None:
+                return None
+            inner = header_bounds(words, pairs, sep + 1, nested=True)
+            if inner is None:
+                return None
+            # Skip the nested body. An else-if is another nested header, and
+            # an else block is an expression introduced by the else keyword.
+            i = pairs[inner[0]] + 1
+            continue
+        if word == "{":
+            if i not in pairs:
+                return None
+            # A postfix ? leaves the preceding expression complete.
+            previous = i - 1
+            while previous >= start and words[previous] == "?":
+                previous -= 1
+            starts_block = previous < start or words[previous] in BLOCK_PREFIXES
+            # Operators following a nested match/if body belong to the caller.
+            # A second standalone block does not extend a complete header.
+            if not starts_block and (nested or not header_continues(words, pairs[i] + 1)):
+                return i, chain
+        if chain is None and i > start and words[i:i + 2] == ["&", "&"]:
+            chain = i
+        i = pairs.get(i, i) + 1
+    return None
+
+
+def pattern_scope(words, pairs, i):
+    """Activate a pattern after its initializer, through the chain and body."""
+    sep = pattern_separator(words, pairs, i)
+    if sep is None:  # Includes impl Trait for Type.
         return None
+    bounds = header_bounds(words, pairs, sep + 1)
+    if bounds is None:
+        return None
+    body, chain = bounds
     names = dict.fromkeys(pattern_names(words, i + 1, sep), True)
-    if words[i] == "let":
-        # The initializer sees the previous binding. Only subsequent operands
-        # of a top-level && can see the newly matched value.
-        j = sep + 1
-        while j < body:
-            if j > sep + 1 and words[j:j + 2] == ["&", "&"]:
-                return names, body, j
-            j = pairs.get(j, j) + 1
-    return names, body, None
+    return names, body, chain if words[i] == "let" else None
 
 
 def closure_scope(words, pairs, i):
@@ -1693,7 +1811,7 @@ def route_references(file, blocks):
         if word == "use":
             end = statement_end(words, pairs, i + 1)
             for full, _, line in parse_use_tree(words, lines, pairs, i + 1, end):
-                yield scope.resolve(full), line, public
+                yield scope.route_path(full), line, public
             i = end + 1
             continue
         if word == "fn" and (signature := function_signature(words, pairs, i)):
@@ -1733,7 +1851,10 @@ def route_references(file, blocks):
             else:
                 # Block items take precedence over outer locals. Patterns and
                 # subsequent lets can in turn shadow these items.
-                local = dict.fromkeys(block.bindings.maps[0], False)
+                local = {
+                    name: False for name, alias in block.value_bindings.maps[0].items()
+                    if alias.target(value=True)
+                }
                 local.update(bindings)
                 values = values.new_child(local)
             scope = block
@@ -1742,13 +1863,13 @@ def route_references(file, blocks):
         elif word.isidentifier():
             full = rust_path(words, i)
             if len(full) > 1:
-                yield scope.resolve(full), lines[i], False
+                yield scope.route_path(full), lines[i], False
                 i += 2 * (len(full) - 1)
             elif (
                 i not in variants and is_call(words, pairs, i)
-                and not values.get(word) and scope.bindings.get(word)
+                and not values.get(word) and scope.value_bindings.get(word)
             ):
-                yield scope.resolve(full), lines[i], False
+                yield scope.resolve(full, value=True), lines[i], False
         i += 1
 
 

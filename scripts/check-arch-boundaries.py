@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import os
 import re
@@ -2293,13 +2294,61 @@ def cargo_test_roots(member: Path) -> set[Path]:
     return {path for path in roots if path.is_file()}
 
 
+PG18_TARGET_CFG = {
+    "target_os": "linux",
+    "target_family": "unix",
+    "target_env": "gnu",
+    "target_vendor": "unknown",
+    "target_pointer_width": "64",
+}
+
+
+def cfg_string(literal: str) -> str | None:
+    """Decode a Rust string token for comparison with the CI target values."""
+    if raw := re.fullmatch(r'r(#*)"(.*)"\1', literal, re.S):
+        return raw[2]
+    if len(literal) < 2 or literal[0] != '"' or literal[-1] != '"':
+        return None
+
+    def unescape(match):
+        if digits := match[1] or match[2]:
+            return chr(int(digits.replace("_", ""), 16))
+        return {"n": "\n", "r": "\r", "t": "\t", "0": "\0"}.get(match[3], match[3] or "")
+
+    try:
+        return re.sub(r"""\\(?:x([0-7][\da-fA-F])|u\{([\da-fA-F_]+)\}|([nrt0'"\\])|\r?\n\s*)""",
+                      unescape, literal[1:-1])
+    except ValueError:
+        return None
+
+
+def cfg_active(expr: list[str]) -> bool:
+    """Evaluate cfg for the PG18 Linux test build. Unlisted predicates are off."""
+    if len(expr) == 1:
+        return expr[0] in ("test", "debug_assertions", "unix", "true")
+    if len(expr) == 3 and expr[1] == "=":
+        return expr[0] in PG18_TARGET_CFG and cfg_string(expr[2]) == PG18_TARGET_CFG[expr[0]]
+    if len(expr) < 3 or expr[1] != "(" or expr[-1] != ")":
+        return False
+    if expr[0] == "all":
+        return all(cfg_active(arg) for arg in arguments(expr))
+    if expr[0] == "any":
+        return any(cfg_active(arg) for arg in arguments(expr))
+    if expr[0] in ("cfg", "not"):
+        args = list(arguments(expr))
+        if len(args) == 1:
+            active = cfg_active(args[0])
+            return not active if expr[0] == "not" else active
+    return False
+
+
 def test_build_attributes(attrs):
-    """Expand cfg_attr(test, ...) before choosing a module path or test attributes."""
-    for _, _, attr in attrs:
+    """Expand nested cfg_attr before checking gates, module paths and test attributes."""
+    for pos, inner, attr in attrs:
         if attr[:2] == ["cfg_attr", "("]:
             args = arguments(attr)
-            if next(args, []) == ["test"]:
-                yield from args
+            if cfg_active(next(args, [])):
+                yield from test_build_attributes((pos, inner, arg) for arg in args)
         else:
             yield attr
 
@@ -2317,7 +2366,7 @@ def ignored_test_items(path: Path, module=(), directory=None, ancestors=frozense
         while i < len(words) and words[i] != "}":
             i, raw = attributes(words, pairs, i)
             attrs = list(test_build_attributes(raw)) if raw else []
-            if ["cfg", "(", "not", "(", "test", ")", ")"] in attrs:
+            if any(a[:2] == ["cfg", "("] and not cfg_active(a) for a in attrs):
                 i = skip_test_item(words, pairs, i, raw[0][1])
                 continue
             if raw and raw[0][1]:
@@ -2393,18 +2442,30 @@ def workflow_fields(lines):
 
 
 def workflow_scalar(field, *, script=False):
-    """Decode a scalar or block without treating a shell script as a YAML mapping."""
+    """Fold continuation lines and decode just the outer YAML scalar."""
     value, block = field
-    if value.startswith(("|", ">")):
-        separator = " " if value.startswith(">") else "\n"
-        value = separator.join(line.strip() for line in block)
-        if script:
-            return value
-    if quoted := re.fullmatch(r"'((?:[^']|'')*)'(?:\s+#.*)?", value):
+    # The optional indentation and chomping indicators do not change the block style.
+    multiline = value.startswith(("|", ">"))
+    separator = "\n" if value.startswith("|") else " "
+    lines = block if multiline else [value, *block]
+    if multiline and script:
+        return separator.join(line.strip() for line in lines)
+
+    # Preserve quoted hashes and strip comments before folding, so a comment on
+    # the first line cannot hide a continuation of the condition.
+    text = "\n".join(line.strip() for line in lines)
+    text = re.sub(
+        r"""'(?:[^']|'')*'|"(?:[^"\\]|\\.)*"|(?<!\S)#[^\n]*""",
+        lambda match: "" if match[0].startswith("#") else match[0], text,
+    )
+    value = separator.join(line.strip() for line in text.splitlines() if line.strip())
+    if multiline:
+        return value
+    if quoted := re.fullmatch(r"'((?:[^']|'')*)'", value):
         return quoted[1].replace("''", "'")
-    if quoted := re.fullmatch(r'("(?:[^"\\]|\\.)*")(?:\s+#.*)?', value):
-        return json.loads(quoted[1])
-    return re.split(r"(?:^|\s+)#", value, maxsplit=1)[0].strip()
+    if re.fullmatch(r'"(?:[^"\\]|\\.)*"', value):
+        return json.loads(value)
+    return value
 
 
 def workflow_value(field, env):
@@ -2420,7 +2481,13 @@ def workflow_value(field, env):
 def workflow_condition(fields):
     if "if" not in fields:
         return "unconditional"
-    value = workflow_value(fields["if"], {}).strip().lower()
+    # Quotes inside a GitHub expression denote a string, even in ${{ 'false' }}.
+    value = workflow_scalar(fields["if"]).strip()
+    if value.startswith("${{") and value.endswith("}}"):
+        inner = value[3:-2]
+        if "${{" not in inner and "}}" not in inner:
+            value = inner.strip()
+    value = value.lower()
     if value in ("true", "success()", "always()"):
         return "unconditional"
     if value in ("false", "0", "", "null", "!true"):
@@ -2439,7 +2506,7 @@ def workflow_env(fields, inherited):
 
 
 def pg18_steps(job):
-    """Pair each runnable step with its conditions and effective environment."""
+    """Audit every run step. Only unconditional steps can establish coverage."""
     env = workflow_env(job, {})
     _, lines = job.get("steps", ("", []))
     steps = []
@@ -2451,9 +2518,8 @@ def pg18_steps(job):
 
     for step in steps:
         fields = workflow_fields(step)
-        condition = workflow_condition(fields)
-        if "run" in fields and condition != "disabled":
-            yield condition, workflow_env(fields, env), workflow_scalar(fields["run"], script=True)
+        if "run" in fields:
+            yield workflow_condition(fields), workflow_env(fields, env), workflow_scalar(fields["run"], script=True)
 
 
 def shell_commands(script):
@@ -2507,6 +2573,14 @@ class Pg18Command(NamedTuple):
         return (not self.filters or self.matches(name, self.filters)) and not self.matches(name, self.skips)
 
 
+def cargo_package_matches(spec: str, packages) -> set[str]:
+    pattern = spec.partition("@")[0]
+    matches = {name for name in packages if fnmatch.fnmatchcase(name, pattern)}
+    if not matches:
+        raise ValueError(f"Cargo package selector {spec!r} matches no workspace packages")
+    return matches
+
+
 def cargo_ignored_tests(args, env, packages, *, unconditional=True):
     """Cargo's positional test name and libtest's filters are passed to the same harness."""
     if "--" not in args:
@@ -2517,8 +2591,8 @@ def cargo_ignored_tests(args, env, packages, *, unconditional=True):
         return
     if not {"--ignored", "--include-ignored"}.intersection(harness):
         return
-    selected, excluded = set(), set()
-    workspace_wide = False
+    specs, excluded = [], []
+    whole_workspace = False
     filters, skips = [], []
     values = {"-j", "--jobs", "--features", "-F", "--manifest-path", "--target", "--target-dir",
               "--profile", "--color", "--bin", "--test", "--example", "--bench", "--config",
@@ -2528,23 +2602,30 @@ def cargo_ignored_tests(args, env, packages, *, unconditional=True):
         for word in words:
             flag, eq, value = word.partition("=")
             if is_cargo and flag in ("--workspace", "--all"):
-                workspace_wide = True
+                whole_workspace = True
             elif is_cargo and flag in ("-p", "--package", "--exclude"):
-                target = excluded if flag == "--exclude" else selected
-                target.add(value if eq else next(words, ""))
+                target = excluded if flag == "--exclude" else specs
+                target.append(value if eq else next(words, ""))
             elif is_cargo and word.startswith("-p"):
-                selected.add(word[2:])
+                specs.append(word[2:])
             elif not is_cargo and flag == "--skip":
                 skips.append(value if eq else next(words, ""))
             elif flag in values and not eq:
                 next(words, None)
             elif not word.startswith("-"):
                 filters.append(word)
-    if workspace_wide or not selected:
-        workspace_wide = True
-        selected = set(packages) - excluded
-        if not selected:
-            raise ValueError("workspace-wide ignored tests select no packages")
+    # A broad glob is unsafe, but only its actual matches participate in the DB audit.
+    workspace_wide = whole_workspace or not specs
+    selected = set(packages) if workspace_wide else set()
+    for spec in specs:
+        matches = cargo_package_matches(spec, packages)
+        selected.update(matches)
+        if len(matches) > 1:
+            workspace_wide = True
+    for spec in excluded:
+        selected.difference_update(cargo_package_matches(spec, packages))
+    if not selected:
+        raise ValueError("ignored tests select no workspace packages")
     test_db = postgres_database(env["TEST_DATABASE_URL"]) if "TEST_DATABASE_URL" in env else None
     fallback = postgres_database(env["DATABASE_URL"]) if "DATABASE_URL" in env else None
     for package in sorted(selected):

@@ -1466,6 +1466,48 @@ fn read(state: &AppState) { let _ = state.db; }""")
             self.assert_clean()
             self.assert_ignored_pg_tests("emby-integration-tests", {"integration_smoke"})
 
+    def test_b15_pg18_ledger_respects_test_build_cfg(self) -> None:
+        ledger = self.write_pg18_workspace()
+        self.assert_clean()
+        main = "crates/emby-server/src/main.rs"
+        source = (self.root / main).read_text(encoding="utf-8")
+        tests = (self.root / SERVER_TESTS).read_text(encoding="utf-8")
+        scanner = {f"scanner_service::tests::{name}" for name in W0_SCANNER_ORIGINS}
+        server = scanner | {f"tests::{name}" for name in W0_SERVER_ORIGINS}
+
+        def assert_gated(case: str, package: str, expected: set[str]) -> None:
+            with self.subTest(case=case, check="inventory"):
+                self.assert_ignored_pg_tests(package, expected)
+            with self.subTest(case=case, check="ledger"):
+                self.assert_pg18_violation()
+
+        for cfg in (
+            "all(test, unix)", 'all(test, target_os = "linux")',
+            "any(test, debug_assertions)", "not(windows)",
+        ):
+            with self.subTest(cfg=cfg):
+                self.write(main, source.replace("#[cfg(test)]", f"#[cfg({cfg})]"))
+                self.assert_ignored_pg_tests("linlang-server", server)
+                self.assert_clean()
+
+        for cfg in ("any()", "false", "all(test, any())", "windows", 'feature = "disabled"'):
+            self.write(main, source.replace("#[cfg(test)]", f"#[cfg({cfg})]"))
+            assert_gated(f"#[cfg({cfg})] mod tests", "linlang-server", scanner)
+
+        self.write(main, source)
+        self.write(SERVER_TESTS, "#![cfg(any())]\n" + tests)
+        assert_gated("tests.rs inner cfg", "linlang-server", scanner)
+
+        startup = pg18_test(STARTUP_ORIGIN)
+        self.write(SERVER_TESTS, tests.replace(startup, "#[cfg(any())]\n" + startup))
+        assert_gated("single function", "linlang-server", server - {f"tests::{STARTUP_ORIGIN}"})
+
+        self.write(SERVER_TESTS, tests)
+        self.move_startup_to_app(ledger, STARTUP_ORIGIN)
+        self.assert_clean()
+        self.write(f"{APP}/src/tasks/mod.rs", "#[cfg(any())]\nmod pg18;")
+        assert_gated("tasks::pg18", "emby-app", set())
+
     def test_b15_pg18_ledger_rejects_disabled_or_conditional_ci_steps(self) -> None:
         ledger = self.write_pg18_workspace()
         self.move_startup_to_app(ledger, STARTUP_ORIGIN)
@@ -1477,6 +1519,12 @@ fn read(state: &AppState) { let _ = state.db; }""")
             self.assertEqual(workflow.count(step), 1)
             self.write(CI_WORKFLOW, workflow.replace(step, f"{step}        if: {condition}\n"))
 
+        conditions_without_coverage = (
+            "true\n          && false",
+            "${{ true }}\n          && false",
+            "true\n          && github.ref == 'refs/heads/main'",
+            "${{ 'false' }}",
+        )
         for package in ("linlang-server", "emby-app"):
             step = f"Test {package} against PostgreSQL 18"
             for condition in ("true", "${{ true }}", "success()", "${{ success() }}"):
@@ -1486,13 +1534,14 @@ fn read(state: &AppState) { let _ = state.db; }""")
             for condition in (
                 "false", "${{ false }}", "'false'", '"false"', "0", "${{ 0 }}",
                 "github.event_name == 'workflow_dispatch'", "|\n          ${{ false }}",
+                *conditions_without_coverage,
             ):
                 with self.subTest(step=step, condition=condition):
                     condition_step(step, condition)
                     self.assert_pg18_violation()
 
         main_only = "github.ref == 'refs/heads/main'"
-        for condition in ("${{ false }}", main_only):
+        for condition in ("${{ false }}", main_only, *conditions_without_coverage):
             with self.subTest(step="create databases", condition=condition):
                 condition_step("Create isolated test databases", condition)
                 self.assert_pg18_violation()
@@ -1553,22 +1602,47 @@ fn read(state: &AppState) { let _ = state.db; }""")
         self.write(CI_WORKFLOW, workflow)
         self.assert_clean()
 
-        workspace = "cargo test --workspace --locked -- --ignored"
-        for command, condition in (
-            (workspace, ""),
-            ("cargo test --all --locked -- --include-ignored", ""),
-            ("cargo test --locked -- --ignored", ""),
-            ("cargo test --workspace --exclude emby-integration-tests --locked -- --ignored", ""),
-            (workspace, "github.event_name == 'workflow_dispatch'"),
-        ):
-            with self.subTest(command=command, condition=condition):
+        def assert_unsafe_step(
+            command: str, condition: str = "", database: str = "linlang_ci_extra_test",
+        ) -> None:
+            with self.subTest(command=command, condition=condition, database=database):
                 gate = f"\n        if: {condition}" if condition else ""
                 self.write(CI_WORKFLOW, workflow + f"""
       - name: Extra ignored tests{gate}
         env:
-          TEST_DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/linlang_ci_extra_test
+          TEST_DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/{database}
         run: {command}""")
                 self.assert_pg18_violation()
+
+        workspace = "cargo test --workspace --locked -- --ignored"
+        wildcard = "cargo test -p '*' --locked -- --ignored"
+        for command in (
+            workspace,
+            "cargo test --all --locked -- --include-ignored",
+            "cargo test --locked -- --ignored",
+            "cargo test --workspace --exclude emby-integration-tests --locked -- --ignored",
+            wildcard,
+            "cargo test --package='*' --locked -- --ignored",
+            "cargo test -p 'emby-*' --locked -- --ignored",
+            "cargo test -p 'emby-app*' --locked -- --ignored",
+            "cargo test -p 'emby-ap?' --locked -- --ignored",
+            "cargo test --package emby-app@0.1.0 --locked -- --ignored",
+            "cargo test --workspace --exclude 'emby-integration-*' --locked -- --ignored",
+        ):
+            assert_unsafe_step(command)
+
+        assert_unsafe_step(workspace, "github.event_name == 'workflow_dispatch'")
+        for condition in (
+            "${{ 'false' }}", "\"${{ 'false' }}\"", "${{ '0' }}", "false", "${{ false }}",
+        ):
+            assert_unsafe_step(workspace, condition)
+            assert_unsafe_step(wildcard, condition)
+
+        # Exercise excluded tests and shared databases independently of broad selectors.
+        assert_unsafe_step("cargo test -p emby-app --locked -- --ignored", "false")
+        assert_unsafe_step(
+            "cargo test -p emby-db --locked -- --ignored", "${{ false }}", "linlang_ci_server_test",
+        )
 
     def test_repository_b15_pg18_ledger_is_complete_and_portable(self) -> None:
         root = self.guard.ROOT

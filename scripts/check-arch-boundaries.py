@@ -12,6 +12,7 @@ import shlex
 import sys
 import tomllib
 from collections import ChainMap, Counter, defaultdict, deque
+from functools import cache
 from itertools import chain, pairwise
 from pathlib import Path
 from typing import NamedTuple
@@ -2280,18 +2281,18 @@ def excluded_ignored_test(reason: str, body: list[str]) -> bool:
     return any(marker in evidence for marker in markers)
 
 
-def cargo_test_roots(member: Path) -> set[Path]:
-    """Explicit targets override auto-discovery, including targets with test = false."""
+def cargo_test_targets(member: Path) -> list[tuple[Path, bool]]:
+    """Pair each test root with its target's proc_macro cfg. Explicit targets override defaults."""
     manifest = member / "Cargo.toml"
     src = member / "src"
     if not manifest.is_file():
-        return {path for path in (src / "lib.rs", src / "main.rs") if path.is_file()}
+        return [(path, False) for path in (src / "lib.rs", src / "main.rs") if path.is_file()]
 
     data = tomllib.loads(manifest.read_text(encoding="utf-8"))
     package, lib = data.get("package", {}), data.get("lib", {})
-    roots = set()
+    targets = set()
     if lib.get("test", True) and ("path" in lib or package.get("autolib", True)):
-        roots.add(member / lib.get("path", "src/lib.rs"))
+        targets.add((member / lib.get("path", "src/lib.rs"), bool(lib.get("proc-macro", False))))
 
     for kind, base in (("bin", src / "bin"), ("test", member / "tests")):
         defaults = {p.parent.name: p for p in base.glob("*/main.rs")}
@@ -2305,10 +2306,14 @@ def cargo_test_roots(member: Path) -> set[Path]:
             if path is not None:
                 explicit.add(path)
                 if target.get("test", True):
-                    roots.add(path)
+                    targets.add((path, False))
         if package.get(f"auto{kind}s", True):
-            roots.update(set(defaults.values()) - explicit)
-    return {path for path in roots if path.is_file()}
+            targets.update((path, False) for path in set(defaults.values()) - explicit)
+    return sorted((path, proc_macro) for path, proc_macro in targets if path.is_file())
+
+
+def cargo_test_roots(member: Path) -> set[Path]:
+    return {path for path, _ in cargo_test_targets(member)}
 
 
 # rustc 1.100.1 --test --print cfg on x86_64-unknown-linux-gnu.
@@ -2363,9 +2368,11 @@ def cfg_or(*values: bool | None) -> bool | None:
     return None if None in values else False
 
 
-def cfg_eval(expr: list[str]) -> bool | None:
+def cfg_eval(expr: list[str], *, proc_macro: bool = False) -> bool | None:
     """Keep unknown predicates unknown under negation in the PG18 CI build."""
     if len(expr) == 1:
+        if expr[0] == "proc_macro":
+            return proc_macro
         if expr[0] in ("test", "debug_assertions", "unix", "true"):
             return True
         if expr[0] in ("windows", "miri", "doc", "doctest", "false"):
@@ -2383,7 +2390,7 @@ def cfg_eval(expr: list[str]) -> bool | None:
         return None
     if len(expr) < 3 or expr[1] != "(" or expr[-1] != ")":
         return None
-    values = [cfg_eval(arg) for arg in arguments(expr)]
+    values = [cfg_eval(arg, proc_macro=proc_macro) for arg in arguments(expr)]
     if expr[0] == "all":
         return cfg_and(*values)
     if expr[0] == "any":
@@ -2396,31 +2403,49 @@ def cfg_eval(expr: list[str]) -> bool | None:
     return None
 
 
-def cfg_active(expr: list[str]) -> bool:
-    return cfg_eval(expr) is True
+def cfg_active(expr: list[str], *, possible: bool = False, proc_macro: bool = False) -> bool:
+    value = cfg_eval(expr, proc_macro=proc_macro)
+    return value is not False if possible else value is True
 
 
-def test_build_attributes(attrs, guard: bool | None = True):
-    """Expand nested cfg_attr, crediting only tests reachable under every possible guard."""
+def test_build_attr_entries(
+    attrs, guard: bool | None = True, *, possible: bool = False, proc_macro: bool = False,
+):
+    """Expand cfg_attr, retaining uncertain guards for the safety inventory."""
     for pos, inner, attr in attrs:
         if attr[:2] == ["cfg_attr", "("]:
             args = arguments(attr)
-            next_guard = cfg_and(guard, cfg_eval(next(args, [])))
+            next_guard = cfg_and(guard, cfg_eval(next(args, []), proc_macro=proc_macro))
             if next_guard is not False:
                 nested = ((pos, inner, arg) for arg in args)
-                yield from test_build_attributes(nested, guard=next_guard)
+                yield from test_build_attr_entries(
+                    nested, next_guard, possible=possible, proc_macro=proc_macro,
+                )
         elif guard is True:
-            yield attr
+            yield attr, True
         elif guard is None:
-            # A guarded cfg requires (!guard OR cfg). A possible path redirect also
-            # makes the module uncertain. Other conditional attributes give no credit.
-            if attr[:2] == ["path", "="] or (
-                attr[:2] == ["cfg", "("] and cfg_or(cfg_not(guard), cfg_eval(attr)) is not True
+            # A guarded cfg requires (!guard OR cfg), so it cannot rule out possible reachability.
+            if possible:
+                if attr[:2] != ["cfg", "("]:
+                    yield attr, None
+            elif attr[:2] == ["path", "="] or (
+                attr[:2] == ["cfg", "("]
+                and cfg_or(cfg_not(guard), cfg_eval(attr, proc_macro=proc_macro)) is not True
             ):
-                yield ["cfg", "(", "false", ")"]
+                yield ["cfg", "(", "false", ")"], True
 
 
-def ignored_test_items(path: Path, module=(), directory=None, ancestors=frozenset()):
+def test_build_attributes(
+    attrs, guard: bool | None = True, *, possible: bool = False, proc_macro: bool = False,
+):
+    for attr, _ in test_build_attr_entries(attrs, guard, possible=possible, proc_macro=proc_macro):
+        yield attr
+
+
+def ignored_test_items(
+    path: Path, module=(), directory=None, ancestors=frozenset(), *,
+    possible: bool = False, proc_macro: bool = False,
+):
     """Follow declarations from a test target. Only cycles on the current path are skipped."""
     resolved = path.resolve()
     if not path.is_file() or resolved in ancestors:
@@ -2432,8 +2457,9 @@ def ignored_test_items(path: Path, module=(), directory=None, ancestors=frozense
     def items(prefix, directory, path_base, i):
         while i < len(words) and words[i] != "}":
             i, raw = attributes(words, pairs, i)
-            attrs = list(test_build_attributes(raw)) if raw else []
-            if any(a[:2] == ["cfg", "("] and not cfg_active(a) for a in attrs):
+            entries = list(test_build_attr_entries(raw, possible=possible, proc_macro=proc_macro)) if raw else []
+            if any(a[:2] == ["cfg", "("] and not cfg_active(a, possible=possible, proc_macro=proc_macro)
+                   for a, _ in entries):
                 i = skip_test_item(words, pairs, i, raw[0][1])
                 continue
             if raw and raw[0][1]:
@@ -2444,17 +2470,29 @@ def ignored_test_items(path: Path, module=(), directory=None, ancestors=frozense
             if i + 2 < len(words) and words[i] == "mod":
                 name, delimiter = words[i + 1:i + 3]
                 child = (*prefix, name)
-                explicit = next((p for a in attrs if (p := path_attribute(a, path_base))), None)
+                explicit = [(p, guard) for a, guard in entries if (p := path_attribute(a, path_base))]
+                if not possible:
+                    explicit = explicit[:1]
+                # A conditional redirect leaves the default path reachable unless another path is certain.
+                use_default = not any(guard is True for _, guard in explicit)
                 if delimiter == "{":
-                    base = explicit or directory / name
-                    yield from items(child, base, base, i + 3)
+                    bases = {p for p, _ in explicit}
+                    if use_default:
+                        bases.add(directory / name)
+                    for base in sorted(bases):
+                        yield from items(child, base, base, i + 3)
                 elif delimiter == ";":
                     # Only an implicit foo.rs owns foo/ for its child modules.
-                    target = explicit or directory / f"{name}.rs"
-                    if not explicit and not target.is_file():
-                        target = directory / name / "mod.rs"
-                    base = target.parent if explicit else directory / name
-                    yield from ignored_test_items(target, child, base, ancestors)
+                    targets = {(p, p.parent) for p, _ in explicit}
+                    if use_default:
+                        target = directory / f"{name}.rs"
+                        if not target.is_file():
+                            target = directory / name / "mod.rs"
+                        targets.add((target, directory / name))
+                    for target, base in sorted(targets):
+                        yield from ignored_test_items(
+                            target, child, base, ancestors, possible=possible, proc_macro=proc_macro,
+                        )
                 i = pairs.get(i + 2, i + 2) + 1
                 continue
             if words[i:i + 2] == ["include", "!"] and i + 2 in pairs:
@@ -2462,16 +2500,21 @@ def ignored_test_items(path: Path, module=(), directory=None, ancestors=frozense
                 args = words[i + 3:end]
                 if args and args[1:] in ([], [","]):
                     if target := rust_path_literal(args[0], path.parent):
-                        yield from ignored_test_items(target, prefix, target.parent, ancestors)
+                        yield from ignored_test_items(
+                            target, prefix, target.parent, ancestors, possible=possible, proc_macro=proc_macro,
+                        )
                 i = end + 1
                 continue
             if words[i:i + 1] == ["fn"] and (signature := function_signature(words, pairs, i)):
                 _, body = signature
-                paths = [a[:a.index("(")] if "(" in a else a for a in attrs]
-                ignore = next((a for a in attrs if a[:1] == ["ignore"]), None)
-                if ignore and any(p == ["test"] or p[-2:] == ["::", "test"] for p in paths):
-                    reason = ignore[2] if ignore[1:2] == ["="] and len(ignore) == 3 else ""
-                    excluded = excluded_ignored_test(reason, words[body + 1:pairs[body]])
+                paths = [a[:a.index("(")] if "(" in a else a for a, _ in entries]
+                reasons = [
+                    a[2] if len(a) == 3 and a[1] == "=" else ""
+                    for a, _ in entries if a[:1] == ["ignore"]
+                ]
+                if reasons and any(p == ["test"] or p[-2:] == ["::", "test"] for p in paths):
+                    body_words = words[body + 1:pairs[body]]
+                    excluded = any(excluded_ignored_test(reason, body_words) for reason in reasons)
                     yield "::".join((*prefix, words[i + 1])), excluded
                 i = pairs[body] + 1
             else:
@@ -2480,11 +2523,11 @@ def ignored_test_items(path: Path, module=(), directory=None, ancestors=frozense
     yield from items(module, directory or path.parent, path.parent, 0)
 
 
-def ignored_test_inventory(member: Path | None) -> tuple[set[str], set[str]]:
+def ignored_test_inventory(member: Path | None, *, possible: bool = False) -> tuple[set[str], set[str]]:
     pg, excluded = set(), set()
     if member is not None:
-        for root in sorted(cargo_test_roots(member)):
-            for name, skip in ignored_test_items(root):
+        for root, proc_macro in cargo_test_targets(member):
+            for name, skip in ignored_test_items(root, possible=possible, proc_macro=proc_macro):
                 (excluded if skip else pg).add(name)
     return pg - excluded, excluded
 
@@ -2784,7 +2827,7 @@ def named_fields(entry, *keys):
     return isinstance(entry, dict) and all(nonempty(entry.get(key)) for key in keys)
 
 
-def pg18_group_errors(groups, destinations, inventory, databases, commands):
+def pg18_group_errors(groups, destinations, possible_inventory, databases, commands):
     owners = defaultdict(set)
     for name, group in groups.items():
         if (not nonempty(name) or not named_fields(group, "package", "database")
@@ -2819,7 +2862,7 @@ def pg18_group_errors(groups, destinations, inventory, databases, commands):
         for database in targets:
             if database:
                 owners[database].add(command.package)
-        _, excluded = inventory(command.package)
+        _, excluded = possible_inventory(command.package)
         if excluded and (not command.filters
                          or any(command.matches(t, command.filters) for t in excluded)):
             yield f"{command.package}: CI must filter out ignored backup/live-service tests"
@@ -2835,7 +2878,7 @@ def pg18_group_errors(groups, destinations, inventory, databases, commands):
             yield f"PG18 database {database} is shared by {names}"
 
 
-def pg18_registration_errors(data, inventory, destinations):
+def pg18_registration_errors(data, definite_inventory, possible_inventory, destinations):
     counts = Counter()
     origins, registered = set(), set()
     for index, entry in enumerate(data["tests"]):
@@ -2862,10 +2905,9 @@ def pg18_registration_errors(data, inventory, destinations):
             if group not in data["ci_groups"]:
                 yield f"{name}: unknown ci_group {group!r}"
             destinations[group].append((owner, test))
-            pg, excluded = inventory(owner)
-            if test in excluded:
+            if test in possible_inventory(owner)[1]:
                 yield f"{owner} {test}: backup/live-service tests must not be registered as PG18"
-            elif test not in pg:
+            elif test not in definite_inventory(owner)[0]:
                 yield f"{name}: missing ignored PG18 test {owner} {test}"
 
     expected = {path: len(names) for path, names in B15_SERVER_PG18_ORIGINS.items()}
@@ -2881,7 +2923,7 @@ def pg18_registration_errors(data, inventory, destinations):
             or Counter(migrations) != Counter(B15_W1_PG18_MIGRATION_ORIGINS)):
         yield "w1_migration_origins must contain exactly the four frozen W1 task origins"
 
-    for test in sorted(inventory("linlang-server")[0]):
+    for test in sorted(possible_inventory("linlang-server")[0]):
         if ("linlang-server", test) not in registered:
             yield f"unregistered ignored server PG18 test {test}"
 
@@ -2891,7 +2933,7 @@ def pg18_registration_errors(data, inventory, destinations):
             yield "invalid excluded_tests entry"
             continue
         owner, test = entry["package"], entry["test"]
-        if ((owner, test) in documented or test not in inventory(owner)[1]
+        if ((owner, test) in documented or test not in possible_inventory(owner)[1]
                 or entry["environment"] == "TEST_DATABASE_URL"):
             yield f"invalid or duplicate excluded test {owner} {test}"
         documented.add((owner, test))
@@ -2915,21 +2957,23 @@ def pg18_ledger_violations(root: Path):
         members = list(workspace_manifests(root))
         packages = {name: path.parent for name, path, *_ in members if name}
         versions = package_versions(root, members)
-        inventories = {}
 
-        def inventory(package):
-            if package not in inventories:
-                inventories[package] = ignored_test_inventory(packages.get(package))
-            return inventories[package]
+        @cache
+        def definite_inventory(package):
+            return ignored_test_inventory(packages.get(package), possible=False)
+
+        @cache
+        def possible_inventory(package):
+            return ignored_test_inventory(packages.get(package), possible=True)
 
         destinations = defaultdict(list)
-        for error in pg18_registration_errors(data, inventory, destinations):
+        for error in pg18_registration_errors(data, definite_inventory, possible_inventory, destinations):
             yield path, 1, PG18_RULE, error
         workflow = root / ".github/workflows/ci.yml"
         condition, databases, commands = pg18_ci(workflow.read_text(encoding="utf-8"), versions)
         if condition != "unconditional":
             yield workflow, 1, PG18_RULE, f"pg18-integration job is {condition}, must be unconditional"
-        for error in pg18_group_errors(data["ci_groups"], destinations, inventory, databases, commands):
+        for error in pg18_group_errors(data["ci_groups"], destinations, possible_inventory, databases, commands):
             yield path, 1, PG18_RULE, error
     except (OSError, ValueError) as error:
         yield path, 1, PG18_RULE, f"cannot check PG18 workspace or workflow: {error}"

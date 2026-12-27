@@ -336,6 +336,10 @@ mod tests;""")
         self.assertIsNotNone(collect, "missing collect_ignored_pg_tests(root, package)")
         self.assertEqual(collect(self.root, package), expected)
 
+    def assert_pg18_errors(self, *expected: str) -> None:
+        errors = [message for *_, message in self.guard.pg18_ledger_violations(self.root)]
+        self.assertCountEqual(errors, expected)
+
     def assert_pg18_violation(self, *, count: int | None = None) -> None:
         status, output = self.run_guard()
         self.assertIn(": b15-pg18-ledger: ", output)
@@ -1548,6 +1552,7 @@ fn read(state: &AppState) { let _ = state.db; }""")
             ('not(target_feature = "neon"), cfg(any())', scanner),
             ('target_feature = "neon", cfg(any())', server),
             ('target_feature = "sse2", cfg(any())', scanner),
+            ("proc_macro, cfg(any())", server),
             ("custom_unknown_cfg, cfg(any())", scanner),
             ("custom_unknown_cfg, cfg(test)", server),
             ("custom_unknown_cfg, cfg(all())", server),
@@ -1579,6 +1584,13 @@ fn read(state: &AppState) { let _ = state.db; }""")
                 assert_server_tests(expected)
 
         startup = pg18_test(STARTUP_ORIGIN)
+        missing = f"{STARTUP_ORIGIN}: missing ignored PG18 test linlang-server tests::{STARTUP_ORIGIN}"
+        for predicate, errors in (("custom_unknown_cfg", [missing]), ("proc_macro", [])):
+            with self.subTest(required=predicate):
+                gated = f"#[cfg_attr({predicate}, cfg(any()))]\n{startup}"
+                self.write(SERVER_TESTS, tests.replace(startup, gated))
+                self.assert_pg18_errors(*errors)
+
         for gated in (
             "#[cfg(any())]\n" + startup,
             startup.replace(
@@ -1596,6 +1608,118 @@ fn read(state: &AppState) { let _ = state.db; }""")
         self.write(f"{APP}/src/tasks/mod.rs", "#[cfg(any())]\nmod pg18;")
         self.assert_ignored_pg_tests("emby-app", set())
         self.assert_pg18_violation()
+
+    def test_b15_pg18_ledger_audits_possibly_reachable_tests(self) -> None:
+        self.write_pg18_workspace()
+        member = self.root / "crates/emby-server"
+        self.append_fixture("crates/emby-server/src/main.rs", "mod extra;")
+        registered, _ = self.guard.ignored_test_inventory(member)
+        errors = (
+            "unregistered ignored server PG18 test extra::unlisted",
+            "linlang-server: CI must filter out ignored backup/live-service tests",
+        )
+        normal = "#[test] #[ignore]"
+        for guard, reach in (
+            (f"#[cfg_attr(proc_macro, cfg(any()))] {normal}", "definite"),
+            (f"#[cfg_attr(custom_unknown_cfg, cfg(any()))] {normal}", "possible"),
+            (f"#[cfg(custom_unknown_cfg)] {normal}", "possible"),
+            ("#[cfg_attr(custom_unknown_cfg, test)] #[ignore]", "possible"),
+            ("#[test] #[cfg_attr(custom_unknown_cfg, ignore)]", "possible"),
+            ("#![cfg_attr(custom_unknown_cfg, cfg(any()))]", "possible"),
+            (f"#[cfg(any())] {normal}", "disabled"),
+            (f"#[cfg(windows)] {normal}", "disabled"),
+        ):
+            with self.subTest(guard=guard):
+                inner, attrs = (guard, normal) if guard.startswith("#!") else ("", guard)
+                self.write("crates/emby-server/src/extra.rs", f"""{inner}
+{attrs}
+fn unlisted() {{ let _ = std::env::var("TEST_DATABASE_URL"); }}
+{attrs}
+fn backup() {{ let _ = std::env::var("LINLANG_BACKUP_TEST_DATABASE_URL"); }}""")
+                self.assert_pg18_errors(*(errors if reach != "disabled" else ()))
+                expected = (registered | {"extra::unlisted"}, {"extra::backup"})
+                self.assertEqual(self.guard.ignored_test_inventory(member),
+                                 expected if reach == "definite" else (registered, set()))
+
+    def test_b15_pg18_ledger_audits_conditional_module_paths(self) -> None:
+        self.write_pg18_workspace()
+        self.append_fixture("crates/emby-server/src/main.rs", """
+#[cfg_attr(custom_unknown_cfg, path = "alt_tests.rs")]
+mod extra;
+#[cfg_attr(custom_unknown_cfg, path = "redirect")]
+mod inline { mod nested; }""")
+        cases = (
+            ("extra.rs", "extra", "default_file"),
+            ("alt_tests.rs", "extra", "alternate_file"),
+            ("inline/nested.rs", "inline::nested", "default_base"),
+            ("redirect/nested.rs", "inline::nested", "alternate_base"),
+        )
+        for file, _, name in cases:
+            self.write(f"crates/emby-server/src/{file}", f"""
+#[test] #[ignore] fn {name}() {{}}
+#[test] #[ignore = "pg_dump"] fn backup_{name}() {{}}""")
+        self.assert_pg18_errors(
+            *(f"unregistered ignored server PG18 test {module}::{name}" for _, module, name in cases),
+            "linlang-server: CI must filter out ignored backup/live-service tests",
+        )
+        member = self.root / "crates/emby-server"
+        registered, excluded = self.guard.ignored_test_inventory(member)
+        self.assertEqual((len(registered), excluded), (28, set()))
+        self.assertEqual(self.guard.ignored_test_inventory(member, possible=True), (
+            registered | {f"{module}::{name}" for _, module, name in cases},
+            {f"{module}::backup_{name}" for _, module, name in cases},
+        ))
+
+    def test_b15_pg18_ledger_checks_possible_exclusions(self) -> None:
+        ledger = self.write_pg18_workspace()
+        test = f"tests::{STARTUP_ORIGIN}"
+        ledger["excluded_tests"] = [{
+            "package": "linlang-server", "test": test, "environment": "LINLANG_BACKUP_TEST_DATABASE_URL",
+        }]
+        self.write_pg18_config(ledger)
+        source = (self.root / SERVER_TESTS).read_text(encoding="utf-8")
+        startup = pg18_test(STARTUP_ORIGIN)
+        for predicate in ("custom_unknown_cfg", "windows"):
+            with self.subTest(predicate=predicate):
+                extra = f'#[cfg_attr({predicate}, ignore = "pg_restore")]'
+                changed = startup.replace("#[ignore]", f"#[ignore]\n{extra}")
+                self.write(SERVER_TESTS, source.replace(startup, changed))
+                if predicate == "windows":
+                    self.assert_pg18_errors(f"invalid or duplicate excluded test linlang-server {test}")
+                else:
+                    self.assert_pg18_errors(
+                        f"linlang-server {test}: backup/live-service tests must not be registered as PG18",
+                        "linlang-server: CI must filter out ignored backup/live-service tests",
+                    )
+
+    def test_b15_pg18_proc_macro_cfg_is_target_specific(self) -> None:
+        self.write_pg18_workspace()
+        self.append_fixture(f"{APP}/Cargo.toml", """[lib]
+proc-macro = true
+[[bin]]
+name = "tool"
+path = "tool.rs"
+[[test]]
+name = "external"
+path = "external.rs"
+""")
+        self.write(f"{APP}/src/lib.rs", "mod nested;")
+        self.write(f"{APP}/src/nested.rs", 'include!("included.rs");')
+        for path, name in (
+            ("src/included.rs", "library"), ("tool.rs", "binary"),
+            ("external.rs", "explicit"), ("tests/auto.rs", "auto"),
+        ):
+            self.write(f"{APP}/{path}", f"""
+#[cfg_attr(not(proc_macro), cfg(any()))]
+#[test] #[ignore] fn macro_{name}() {{}}
+#[cfg_attr(proc_macro, cfg(any()))]
+#[test] #[ignore] fn ordinary_{name}() {{}}
+#[cfg(all(proc_macro, custom_unknown_cfg))]
+#[test] #[ignore] fn possible_{name}() {{}}""")
+        expected = {"nested::macro_library", "ordinary_binary", "ordinary_explicit", "ordinary_auto"}
+        self.assert_ignored_pg_tests("emby-app", expected)
+        self.assertEqual(self.guard.ignored_test_inventory(self.root / APP, possible=True),
+                         (expected | {"nested::possible_library"}, set()))
 
     def test_b15_pg18_ledger_rejects_disabled_or_conditional_ci_steps(self) -> None:
         ledger = self.write_pg18_workspace()

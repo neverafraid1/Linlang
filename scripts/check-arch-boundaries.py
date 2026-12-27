@@ -725,10 +725,17 @@ def migrated_repo_violations(root: Path):
     if not repo_dir.is_dir():
         return
 
-    for filename in MIGRATED_SEAORM_REPOS:
-        path = repo_dir / filename
-        if not path.is_file():
-            continue
+    migrated_paths: list[Path] = []
+    for entry in MIGRATED_SEAORM_REPOS:
+        candidate = repo_dir / entry
+        if candidate.is_file():
+            migrated_paths.append(candidate)
+        stem_dir = repo_dir / entry.removesuffix(".rs")
+        if stem_dir.is_dir():
+            migrated_paths.extend(sorted(stem_dir.rglob("*.rs")))
+
+    for path in migrated_paths:
+        filename = path.relative_to(repo_dir).as_posix()
         words, lines = lex(path.read_text(encoding="utf-8"))
         pairs = delimiter_pairs(words)
         aliases, bindings = collect_active_bindings(words, lines, pairs, skip_tests=False)

@@ -593,6 +593,12 @@ const EXAMPLE: &str = r#"#[allow(clippy::cognitive_complexity)]"#;
         self.assert_violation(repo_file, 4, "repo-raw-sql-guard")
         (self.root / repo_file).unlink()
 
+        # 6. Directory-backed migrated repo (`crates/emby-db/src/repo/<stem>/*.rs`) is also scanned
+        dir_repo_file = "crates/emby-db/src/repo/settings/submod.rs"
+        self.write(dir_repo_file, 'fn f() { let _ = sqlx::query("SELECT 1"); }')
+        self.assert_violation(dir_repo_file, 1, "migrated-repo-no-sqlx")
+        (self.root / dir_repo_file).unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

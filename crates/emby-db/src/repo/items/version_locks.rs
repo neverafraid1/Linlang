@@ -17,9 +17,9 @@ use sea_orm::{
     ExprTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
     sea_query::{Expr, InsertStatement, LockType, Query},
 };
-use sqlx::PgPool;
 
 use crate::{
+    PgPool,
     entities::{
         images,
         media_entities::{Column as EntCol, Entity as MediaEntities},
@@ -613,11 +613,13 @@ mod tests {
 
     async fn seed_family() -> TestResult<(PgPool, Family)> {
         let url = std::env::var("TEST_DATABASE_URL")?;
-        let options: sqlx::postgres::PgConnectOptions = url.parse()?;
+        let db_name = url
+            .split(['?', '#'])
+            .next()
+            .and_then(|base| base.rsplit('/').next());
         assert!(
-            options
-                .get_database()
-                .is_some_and(|name| name.ends_with("_test"))
+            db_name.is_some_and(|name| name.ends_with("_test")),
+            "TEST_DATABASE_URL must target a *_test database, got {db_name:?}"
         );
         let pool = crate::pool::create_pool(&url, 5).await?;
         crate::pool::run_migrations(&pool).await?;

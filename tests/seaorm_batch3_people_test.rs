@@ -8,6 +8,7 @@ use people::{
 };
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, PgPool};
+use std::time::Duration;
 use uuid::Uuid;
 
 // Dirty markers and the backfill completion setting apply to the whole database.
@@ -252,6 +253,83 @@ async fn check_writes(pool: PgPool) -> Result<()> {
             .await?,
         legacy.id.to_string()
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn materialization_waits_for_version_reassignment() -> Result<()> {
+    isolated(check_version_reassignment).await
+}
+
+async fn check_version_reassignment(pool: PgPool) -> Result<()> {
+    emby_db::pool::run_migrations(&pool).await?;
+    let library = insert_test_library(&pool, "move", "movies").await;
+    let mut source = empty_media_insert("Source".into(), "Movie", library);
+    source.path = Some("/media/source.mkv".into());
+    source.people = json!([{"Id":"old","Name":"Old"}]);
+    let (version, old_entity, _) = items::insert_with_status(&pool, &source).await?;
+    let mut target = empty_media_insert("Target".into(), "Movie", library);
+    target.path = Some("/media/target.mkv".into());
+    target.people = json!([{"Id":"new","Name":"New"}]);
+    let (_, new_entity, _) = items::insert_with_status(&pool, &target).await?;
+    assert_ne!(old_entity, new_entity);
+
+    // The single-connection pool is the materializer. Keep the presentation
+    // move uncommitted on a second session until PostgreSQL reports the wait.
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&pool)
+        .await?;
+    let mut mover = PgConnection::connect_with(&pool.connect_options()).await?;
+    let mut tx = mover.begin().await?;
+    let presentation: i64 =
+        sqlx::query_scalar("SELECT presentation_id FROM media_versions WHERE id = $1 FOR UPDATE")
+            .bind(version)
+            .fetch_one(&mut *tx)
+            .await?;
+    sqlx::query("UPDATE media_presentations SET entity_id = $1 WHERE id = $2")
+        .bind(new_entity)
+        .bind(presentation)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE media_versions SET entity_id = $1 WHERE id = $2")
+        .bind(new_entity)
+        .bind(version)
+        .execute(&mut *tx)
+        .await?;
+
+    let commit_move = async {
+        while !sqlx::query_scalar::<_, bool>("SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))")
+            .bind(writer_pid)
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tx.commit().await
+    };
+    let (moved, materialized) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            commit_move,
+            people::materialize_item_credits(&pool, version)
+        )
+    })
+    .await?;
+    moved?;
+    materialized?;
+
+    assert!(people::get_by_identity(&pool, "old").await?.is_none());
+    let person = people::get_by_identity(&pool, "new").await?.unwrap();
+    let original: Value = sqlx::query_scalar("SELECT people FROM media_entities WHERE id = $1")
+        .bind(old_entity)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(original, source.people);
+    let projected: Value = sqlx::query_scalar("SELECT people FROM media_entities WHERE id = $1")
+        .bind(new_entity)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(projected[0]["PublicId"], person.id.to_string());
     Ok(())
 }
 

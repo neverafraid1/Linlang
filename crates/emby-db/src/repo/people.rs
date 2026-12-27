@@ -21,6 +21,7 @@ use uuid::Uuid;
 use crate::{
     entities::{
         media_entities::{Column as EntityCol, Entity as MediaEntities},
+        media_versions::{Column as VersionCol, Entity as MediaVersions},
         people::{Column as Col, Entity as People},
         person_credits::{Column as CreditCol, Entity as Credits},
         person_library_credits::{Column as LibraryCreditCol, Entity as LibraryCredits},
@@ -543,7 +544,7 @@ pub async fn get_by_identity(pool: &PgPool, identity_key: &str) -> AppResult<Opt
 }
 
 async fn visible_person(
-    pool: &PgPool,
+    db: &DatabaseConnection,
     library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
     predicate: Expr,
@@ -553,7 +554,7 @@ async fn visible_person(
         .and_where(predicate)
         .order_by_expr(person_col(Col::IdentityKey), Order::Asc)
         .limit(1);
-    Ok(person_rows(&orm_db(pool), select).await?.pop())
+    Ok(person_rows(db, select).await?.pop())
 }
 
 pub async fn get_by_identity_in_libraries(
@@ -563,7 +564,7 @@ pub async fn get_by_identity_in_libraries(
     policy: VisibilityPolicy<'_>,
 ) -> AppResult<Option<PersonRow>> {
     visible_person(
-        pool,
+        &orm_db(pool),
         library_ids,
         policy,
         person_col(Col::IdentityKey).eq(identity_key),
@@ -578,7 +579,7 @@ pub async fn get_by_name_in_libraries(
     policy: VisibilityPolicy<'_>,
 ) -> AppResult<Option<PersonRow>> {
     visible_person(
-        pool,
+        &orm_db(pool),
         library_ids,
         policy,
         Func::lower(person_col(Col::Name)).eq(Func::lower(Expr::val(name))),
@@ -715,7 +716,13 @@ pub async fn get_by_id_in_libraries(
     library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
 ) -> AppResult<Option<PersonRow>> {
-    visible_person(pool, library_ids, policy, person_col(Col::Id).eq(id)).await
+    visible_person(
+        &orm_db(pool),
+        library_ids,
+        policy,
+        person_col(Col::Id).eq(id),
+    )
+    .await
 }
 
 /// Resolves a set of client-facing person IDs within the caller's visible
@@ -790,17 +797,35 @@ const PERSON_CREDIT_PROJECTION_AGG_SQL: &str = r#"COALESCE(
     '[]'::jsonb
 )"#;
 
+// Tier 2a: FOR SHARE pins the version's entity_id before any Tier 2c entity
+// lock, so insertion and projection see the same mapping at READ COMMITTED.
+async fn lock_version_for_credits(
+    tx: &DatabaseTransaction,
+    item_id: i64,
+) -> AppResult<Option<i64>> {
+    MediaVersions::find_by_id(item_id)
+        .select_only()
+        .column(VersionCol::EntityId)
+        .lock_shared()
+        .into_tuple::<i64>()
+        .one(tx)
+        .await
+        .map_err(orm_err)
+}
+
 /// Rebuilds the denormalized client projection for one media entity. `Id`
 /// remains the canonical identity key used by `person_credits`; `PublicId`
 /// and `PrimaryImageTag` are read caches that can be regenerated from
 /// `people`.
 pub async fn cache_item_person_projection(pool: &PgPool, item_id: i64) -> AppResult<()> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    cache_projection(&tx, item_id).await?;
+    if let Some(entity_id) = lock_version_for_credits(&tx, item_id).await? {
+        cache_projection(&tx, entity_id).await?;
+    }
     tx.commit().await.map_err(orm_err)
 }
 
-async fn cache_projection(tx: &DatabaseTransaction, item_id: i64) -> AppResult<()> {
+async fn cache_projection(tx: &DatabaseTransaction, entity_id: i64) -> AppResult<()> {
     let sql = format!(
         r#"WITH target AS MATERIALIZED (
                SELECT entity.id,
@@ -817,11 +842,7 @@ async fn cache_projection(tx: &DatabaseTransaction, item_id: i64) -> AppResult<(
                             ON person.identity_key = BTRIM(credit.value->>'Id')
                       ) AS new_people
                FROM media_entities AS entity
-               WHERE entity.id = (
-                   SELECT version.entity_id
-                   FROM media_versions AS version
-                   WHERE version.id = $1
-               )
+               WHERE entity.id = $1
            ), updated AS (
                UPDATE media_entities AS entity
                SET people = target.new_people
@@ -838,7 +859,7 @@ async fn cache_projection(tx: &DatabaseTransaction, item_id: i64) -> AppResult<(
     );
     for _ in 0..4 {
         // arch-guard: allow-raw-sql(PG18 MATERIALIZED snapshot and optimistic JSONB projection retry)
-        let stmt = Statement::from_sql_and_values(DbBackend::Postgres, &sql, [item_id.into()]);
+        let stmt = Statement::from_sql_and_values(DbBackend::Postgres, &sql, [entity_id.into()]);
         let conflicted: bool = tx
             .query_one_raw(stmt)
             .await
@@ -860,20 +881,21 @@ async fn cache_projection(tx: &DatabaseTransaction, item_id: i64) -> AppResult<(
 /// editor, whose People payload may introduce identities outside a scrape.
 pub async fn materialize_item_credits(pool: &PgPool, item_id: i64) -> AppResult<()> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    insert_missing_credits(&tx, item_id).await?;
-    cache_projection(&tx, item_id).await?;
+    if let Some(entity_id) = lock_version_for_credits(&tx, item_id).await? {
+        insert_missing_credits(&tx, entity_id).await?;
+        cache_projection(&tx, entity_id).await?;
+    }
     tx.commit().await.map_err(orm_err)
 }
 
-async fn insert_missing_credits(tx: &DatabaseTransaction, item_id: i64) -> AppResult<()> {
+async fn insert_missing_credits(tx: &DatabaseTransaction, entity_id: i64) -> AppResult<()> {
     // arch-guard: allow-raw-sql(PG18 lock entity FOR NO KEY UPDATE and expand DISTINCT ON JSONB credits)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
         r#"WITH target AS (
                SELECT entity.people
-               FROM media_versions AS version
-               JOIN media_entities AS entity ON entity.id = version.entity_id
-               WHERE version.id = $1
+               FROM media_entities AS entity
+               WHERE entity.id = $1
                FOR NO KEY UPDATE OF entity
            )
            INSERT INTO people (identity_key, name, provider_ids, image_url)
@@ -896,7 +918,7 @@ async fn insert_missing_credits(tx: &DatabaseTransaction, item_id: i64) -> AppRe
            ORDER BY BTRIM(credit.value->>'Id')
            ON CONFLICT (identity_key) DO NOTHING
            RETURNING id, name"#,
-        [item_id.into()],
+        [entity_id.into()],
     );
     let inserted = tx.query_all_raw(stmt).await.map_err(orm_err)?;
     if !inserted.is_empty() {
@@ -1266,13 +1288,13 @@ pub async fn set_local_image_if_unchanged(
             None => column.is_null(),
         });
     }
-    update_local_image(pool, filter, Some((image_path, primary_image_tag))).await
+    update_local_image(&orm_db(pool), filter, Some((image_path, primary_image_tag))).await
 }
 
 // PostgreSQL 18 exposes the old row in RETURNING. The UPDATE rechecks the
 // snapshot predicate after waiting for any concurrent portrait writer.
 async fn update_local_image(
-    pool: &PgPool,
+    db: &DatabaseConnection,
     filter: Condition,
     image: Option<(&str, &str)>,
 ) -> AppResult<ConditionalLocalImageUpdate> {
@@ -1287,7 +1309,7 @@ async fn update_local_image(
     if image.is_none() {
         update.value(Col::ImageUrl, None::<String>);
     }
-    match orm_db(pool).query_one(&update).await.map_err(orm_err)? {
+    match db.query_one(&update).await.map_err(orm_err)? {
         Some(row) => Ok(ConditionalLocalImageUpdate::Updated(
             row.try_get_by_index(0).map_err(orm_err)?,
         )),
@@ -1296,11 +1318,11 @@ async fn update_local_image(
 }
 
 async fn set_local_image_by_column(
-    pool: &PgPool,
+    db: &DatabaseConnection,
     key: Expr,
     image: Option<(&str, &str)>,
 ) -> AppResult<Option<String>> {
-    match update_local_image(pool, Condition::all().add(key), image).await? {
+    match update_local_image(db, Condition::all().add(key), image).await? {
         ConditionalLocalImageUpdate::Updated(previous) => Ok(previous),
         ConditionalLocalImageUpdate::Stale => Ok(None),
     }
@@ -1316,7 +1338,7 @@ pub async fn set_local_image(
     primary_image_tag: &str,
 ) -> AppResult<Option<String>> {
     set_local_image_by_column(
-        pool,
+        &orm_db(pool),
         Col::IdentityKey.eq(identity_key),
         Some((image_path, primary_image_tag)),
     )
@@ -1332,7 +1354,7 @@ pub async fn set_local_image_by_id(
     primary_image_tag: &str,
 ) -> AppResult<Option<String>> {
     set_local_image_by_column(
-        pool,
+        &orm_db(pool),
         Col::Id.eq(person_id),
         Some((image_path, primary_image_tag)),
     )
@@ -1342,7 +1364,7 @@ pub async fn set_local_image_by_id(
 /// Clear a canonical person's local and remote primary image by primary ID,
 /// returning any previously stored local file path for post-commit cleanup.
 pub async fn clear_local_image_by_id(pool: &PgPool, person_id: i64) -> AppResult<Option<String>> {
-    set_local_image_by_column(pool, Col::Id.eq(person_id), None).await
+    set_local_image_by_column(&orm_db(pool), Col::Id.eq(person_id), None).await
 }
 
 #[cfg(test)]

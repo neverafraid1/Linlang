@@ -4,8 +4,8 @@ pub(crate) mod visibility;
 pub use pagination::{PagedResult, SortClause, SortDirection, SortKey, SortSpec};
 pub use visibility::VisibilityPolicy;
 pub(crate) use visibility::{
-    normalize_policy_tags, policy_filter_sql, positional_policy_filter, push_normalized_tag_filter,
-    push_parental_rating_filter, seaorm_visibility_condition, tag_policy_filter_sql,
+    normalize_policy_tags, policy_filter_sql, positional_policy_filter,
+    seaorm_visibility_condition, tag_policy_filter_sql,
 };
 
 // SQLx 0.9 requires an explicit audit boundary around dynamically assembled

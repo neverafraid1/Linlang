@@ -308,27 +308,6 @@ pub(super) async fn fetch_identifiers(
     }
 }
 
-/// Plan captures replay the final two parameters as offset then limit.
-/// Keep both on the same ordered select so the planner can cost a bounded
-/// index scan. SeaQuery serializes them in the opposite order.
-fn page_statement(select: &SelectStatement) -> Statement {
-    let mut stmt = DbBackend::Postgres.build(select);
-    if let Some(Values(values)) = &mut stmt.values
-        && values.len() >= 2
-    {
-        let last = values.len();
-        let clause = format!("LIMIT ${} OFFSET ${last}", last - 1);
-        if let Some(pos) = stmt.sql.rfind(&clause) {
-            stmt.sql.replace_range(
-                pos..pos + clause.len(),
-                &format!("OFFSET ${} LIMIT ${last}", last - 1),
-            );
-            values.swap(last - 2, last - 1);
-        }
-    }
-    stmt
-}
-
 pub(super) async fn fetch_page(
     db: &DatabaseConnection,
     plan: &QueryPlan<'_>,
@@ -341,26 +320,19 @@ pub(super) async fn fetch_page(
         return Ok((rows, None));
     }
     let lite = q.lite_projection;
-    let stmt = if plan.collapse && !plan.entity {
-        collapsed_statement(plan)
+    let rows = if plan.collapse && !plan.entity {
+        let stmt = collapsed_statement(plan);
+        if plan.window {
+            return fetch_counted_media_items_from_statement(db, stmt, WINDOW_COL, lite).await;
+        }
+        fetch_media_items_from_statement(db, stmt, lite).await?
     } else {
         let select = plan.page_select();
-        if plan.limit.is_none() {
-            return if plan.window {
-                fetch_counted_media_items_from_select(db, &select, WINDOW_COL, lite).await
-            } else {
-                Ok((
-                    fetch_media_items_from_select(db, &select, lite).await?,
-                    None,
-                ))
-            };
+        if plan.window {
+            return fetch_counted_media_items_from_select(db, &select, WINDOW_COL, lite).await;
         }
-        page_statement(&select)
+        fetch_media_items_from_select(db, &select, lite).await?
     };
-    if plan.window {
-        return fetch_counted_media_items_from_statement(db, stmt, WINDOW_COL, lite).await;
-    }
-    let rows = fetch_media_items_from_statement(db, stmt, lite).await?;
     Ok((rows, None))
 }
 
@@ -661,16 +633,16 @@ mod tests {
             ..Default::default()
         };
         let plan = QueryPlan::new(&query, Projection::Rows);
-        let stmt = page_statement(&plan.page_select());
+        let stmt = DbBackend::Postgres.build(&plan.page_select());
         let sql = stmt.sql.replace('"', "");
         assert!(sql.contains("media_items.type = 'Movie'"));
         assert!(
             sql.contains(
-                "ORDER BY media_items.date_created DESC, media_items.id DESC OFFSET $2 LIMIT $3"
+                "ORDER BY media_items.date_created DESC, media_items.id DESC LIMIT $2 OFFSET $3"
             ),
             "{sql}"
         );
-        assert!(stmt.to_string().contains("OFFSET 40 LIMIT 10"));
+        assert!(stmt.to_string().contains("LIMIT 10 OFFSET 40"));
         assert!(!sql.contains("NULLS LAST"));
         assert!(!sql.contains("version.media_sources"));
     }

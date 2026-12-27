@@ -410,15 +410,6 @@ fn type_condition(q: &ItemQuery) -> Condition {
             alias_col_eq_any(Alias::new("media_items"), EntityCol::Type, types.to_vec())
         };
         cond = cond.add(predicate);
-        // Season-scoped prepared statements also carry the requested child
-        // type after the two season IDs. Check that parameter once, keeping
-        // the indexed column comparison above literal even on generic plans.
-        if q.season_id.is_some()
-            && let [kind] = types
-            && kind == "Episode"
-        {
-            cond = cond.add(Expr::val(kind.clone()).eq(Expr::Constant("Episode".into())));
-        }
     }
     if let Some(types) = q.exclude_item_types.as_ref().filter(|v| !v.is_empty()) {
         cond = cond.add(item(EntityCol::Type).ne(PgFunc::all(types.clone())));

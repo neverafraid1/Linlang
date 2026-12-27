@@ -7,8 +7,8 @@ use crate::{
 };
 use emby_core::error::AppResult;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, ExprTrait,
-    sea_query::{Asterisk, Expr, Func, Query, SelectStatement},
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, ExprTrait,
+    sea_query::{Asterisk, Expr, Func, Query},
 };
 
 pub(super) fn should_use_window_total_count(q: &ItemQuery, effective_limit: Option<i64>) -> bool {
@@ -87,23 +87,6 @@ async fn count_compact_library_items(
     Ok(total.filter(|&n| n >= min_expected))
 }
 
-async fn fetch_count(db: &DatabaseConnection, select: &SelectStatement) -> AppResult<i64> {
-    let mut stmt = DbBackend::Postgres.build(select);
-    // Keep the established count prefix used to identify prepared catalog
-    // statements in pg_prepared_statements. Only the fixed alias spelling changes.
-    stmt.sql = stmt.sql.replacen(
-        r#"SELECT COUNT(*) FROM "media_entities" AS "media_items" "#,
-        "SELECT COUNT(*) FROM media_entities media_items ",
-        1,
-    );
-    db.query_one_raw(stmt)
-        .await
-        .map_err(orm_err)?
-        .ok_or_else(|| orm_err(DbErr::RecordNotFound("item count".into())))?
-        .try_get_by_index(0)
-        .map_err(orm_err)
-}
-
 async fn live_count(db: &DatabaseConnection, plan: &QueryPlan<'_>) -> AppResult<i64> {
     let mut select = plan.filtered_select(false);
     if plan.collapse && !plan.entity {
@@ -111,7 +94,12 @@ async fn live_count(db: &DatabaseConnection, plan: &QueryPlan<'_>) -> AppResult<
     } else {
         select.expr(Func::count(Expr::col(Asterisk)));
     }
-    fetch_count(db, &select).await
+    db.query_one(&select)
+        .await
+        .map_err(orm_err)?
+        .ok_or_else(|| orm_err(DbErr::RecordNotFound("item count".into())))?
+        .try_get_by_index(0)
+        .map_err(orm_err)
 }
 
 pub(super) async fn total_count(

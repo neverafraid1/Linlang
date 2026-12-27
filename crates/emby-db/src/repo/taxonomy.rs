@@ -19,10 +19,11 @@ use crate::{
         taxonomy_items::{Column as GenreCol, Entity as TaxonomyItems, Model as TaxonomyItem},
     },
     orm::{col_eq_any, orm_db, orm_err},
-    projections::person::{fetch_person_rows_from_statement, person_select_list_sql},
+    projections::person::person_select_list_sql,
     repo::{
         VisibilityPolicy, can_use_bigram_index, escape_like_substring, normalize_policy_tags,
-        parent_scope_sql, positional_policy_filter, seaorm_visibility_condition, search_patterns,
+        parent_scope_sql, people::fetch_person_rows_from_statement, positional_policy_filter,
+        seaorm_visibility_condition, search_patterns,
     },
 };
 
@@ -445,15 +446,96 @@ pub fn can_use_fast_person_taxonomy(
         && covers_all_video_item_types(video_item_types)
 }
 
-/// Single-pass indexed fast path for unfiltered, library-scoped `/Persons`
-/// pagination that returns canonical [`crate::repo::people::PersonRow`] records
-/// directly without a second `people` query.
-///
-/// Streams `people` in `people_ascii_sort_name_idx` order (forward for `ASC`,
-/// backward for `DESC`), probes `person_credits_identity_library_idx` via an
-/// Index Only Scan, terminates as soon as `OFFSET + LIMIT` distinct names are
-/// produced, and resolves each page entry to its canonical lowest-`identity_key`
-/// visible `people` row via `people_name_ci_idx`.
+enum PersonPageProjection {
+    Names,
+    Rows,
+}
+
+impl PersonPageProjection {
+    fn statement(self, library_ids: &[i64], descending: bool, start: i64, limit: i64) -> Statement {
+        let dir = if descending { "DESC" } else { "ASC" };
+        // Stream the ASCII sort index, but choose one visible representative
+        // *within* each locale-folded name via people_name_ci_idx. A global
+        // DISTINCT ON the ASCII key would merge Irmak and irmak in tr-TR.
+        // Prefer the spelling whose sort key matches the folded name. Only
+        // legacy padded names without an unpadded match need the second probe.
+        let page = format!(
+            r#"SELECT BTRIM(p.name) AS taxonomy_name,
+                      LOWER(p.name) AS lower_name,
+                      translate(p.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C" AS sort_key,
+                      p.identity_key AS page_identity_key
+                 FROM people p
+                WHERE BTRIM(p.name) <> ''
+                  AND EXISTS (
+                      SELECT 1 FROM person_credits pc
+                       WHERE pc.identity_key = p.identity_key AND pc.library_id = ANY($1)
+                  )
+                  AND COALESCE((
+                      SELECT DISTINCT ON (LOWER(BTRIM(p2.name)) COLLATE "C")
+                             p2.identity_key = p.identity_key
+                        FROM people p2
+                       WHERE LOWER(p2.name) = LOWER(BTRIM(p.name))
+                         AND EXISTS (
+                             SELECT 1 FROM person_credits pc2
+                              WHERE pc2.identity_key = p2.identity_key AND pc2.library_id = ANY($1)
+                         )
+                       ORDER BY LOWER(BTRIM(p2.name)) COLLATE "C",
+                                (LOWER(p2.name) COLLATE "C" = translate(p2.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C") DESC,
+                                p2.identity_key {dir}
+                  ), NOT EXISTS (
+                      SELECT 1 FROM people padded
+                       WHERE padded.identity_key < p.identity_key
+                         AND BTRIM(padded.name) <> ''
+                         AND LOWER(BTRIM(padded.name)) COLLATE "C" = LOWER(BTRIM(p.name)) COLLATE "C"
+                         AND EXISTS (
+                             SELECT 1 FROM person_credits pc4
+                              WHERE pc4.identity_key = padded.identity_key AND pc4.library_id = ANY($1)
+                         )
+                  ))
+                ORDER BY sort_key {dir}, p.identity_key {dir}
+                OFFSET $2 LIMIT $3"#
+        );
+        let sql = match self {
+            Self::Names => format!(
+                "SELECT taxonomy_name FROM ({page}) page ORDER BY sort_key {dir}, page_identity_key {dir}"
+            ),
+            Self::Rows => {
+                let person_cols = person_select_list_sql("person");
+                let inner_cols = person_select_list_sql("p3");
+                format!(
+                    r#"WITH page AS MATERIALIZED ({page})
+                       SELECT {person_cols}
+                         FROM page
+                         CROSS JOIN LATERAL (
+                             SELECT {inner_cols}
+                               FROM people p3
+                              WHERE LOWER(p3.name) = page.lower_name
+                                AND EXISTS (
+                                    SELECT 1 FROM person_credits pc3
+                                     WHERE pc3.identity_key = p3.identity_key AND pc3.library_id = ANY($1)
+                                )
+                              ORDER BY p3.identity_key ASC
+                              LIMIT 1
+                         ) AS person
+                        ORDER BY page.sort_key {dir}, page.page_identity_key {dir}"#
+                )
+            }
+        };
+        // arch-guard: allow-raw-sql(PG18 indexed DISTINCT ON per folded name and optional LATERAL hydration)
+        Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            sql,
+            [
+                library_ids.to_vec().into(),
+                Ord::max(start, 0).into(),
+                limit.into(),
+            ],
+        )
+    }
+}
+
+/// Hydrate only the page, choosing the lowest visible identity per name
+/// independently of the requested display direction.
 pub async fn list_person_rows_page_fast(
     pool: &PgPool,
     visible_library_ids: &[i64],
@@ -461,88 +543,14 @@ pub async fn list_person_rows_page_fast(
     start: i64,
     limit: i64,
 ) -> AppResult<Vec<crate::repo::people::PersonRow>> {
-    let start = Ord::max(start, 0);
-    let limit = Ord::max(limit, 0);
-    if visible_library_ids.is_empty() || limit == 0 {
+    if visible_library_ids.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
-    let order_dir = if descending { "DESC" } else { "ASC" };
-    let person_cols = person_select_list_sql("person");
-    let inner_cols = person_select_list_sql("p3");
-    let sql = format!(
-        r#"WITH page AS MATERIALIZED (
-               SELECT DISTINCT ON (
-                   translate(p.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C"
-               )
-                   LOWER(p.name) AS lower_name,
-                   translate(p.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C" AS sort_key,
-                   p.identity_key AS page_identity_key
-                 FROM people p
-                WHERE BTRIM(p.name) <> ''
-                  AND EXISTS (
-                      SELECT 1
-                        FROM person_credits pc
-                       WHERE pc.identity_key = p.identity_key
-                         AND pc.library_id = ANY($1)
-                  )
-                  AND (
-                      LOWER(p.name) COLLATE "C" = translate(p.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C"
-                      OR NOT EXISTS (
-                          SELECT 1
-                            FROM people p2
-                           WHERE LOWER(p2.name) = LOWER(p.name)
-                             AND p2.identity_key <> p.identity_key
-                             AND (
-                                 LOWER(p2.name) COLLATE "C" = translate(p2.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C"
-                                 OR p2.identity_key < p.identity_key
-                             )
-                             AND EXISTS (
-                                 SELECT 1
-                                   FROM person_credits pc2
-                                  WHERE pc2.identity_key = p2.identity_key
-                                    AND pc2.library_id = ANY($1)
-                             )
-                      )
-                  )
-                ORDER BY translate(p.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C" {order_dir},
-                         p.identity_key {order_dir}
-                OFFSET $2 LIMIT $3
-           )
-           SELECT {person_cols}
-             FROM page
-             CROSS JOIN LATERAL (
-                 SELECT {inner_cols}
-                   FROM people p3
-                  WHERE LOWER(p3.name) = page.lower_name
-                    AND EXISTS (
-                        SELECT 1
-                          FROM person_credits pc3
-                         WHERE pc3.identity_key = p3.identity_key
-                           AND pc3.library_id = ANY($1)
-                    )
-                  ORDER BY p3.identity_key ASC
-                  LIMIT 1
-             ) AS person
-            ORDER BY page.sort_key {order_dir}, page.page_identity_key {order_dir}"#
-    );
-    // arch-guard: allow-raw-sql(PG18 MATERIALIZED DISTINCT ON ASCII sort page + LATERAL person row hydration)
-    let stmt = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        sql,
-        [
-            visible_library_ids.to_vec().into(),
-            start.into(),
-            limit.into(),
-        ],
-    );
+    let stmt = PersonPageProjection::Rows.statement(visible_library_ids, descending, start, limit);
     fetch_person_rows_from_statement(&orm_db(pool), stmt).await
 }
 
-/// Indexed fast path for unfiltered, library-scoped `/Persons` name pagination.
-/// Streams `people` in `people_ascii_sort_name_idx` order (forward for `ASC`,
-/// backward for `DESC`), probes `person_credits_identity_library_idx` via an
-/// Index Only Scan, and deduplicates case-insensitively while terminating as
-/// soon as `OFFSET + LIMIT` distinct names are produced.
+/// Indexed, unfiltered, library-scoped `/Persons` name pagination.
 pub async fn list_person_page_fast(
     pool: &PgPool,
     visible_library_ids: &[i64],
@@ -550,57 +558,10 @@ pub async fn list_person_page_fast(
     start: i64,
     limit: i64,
 ) -> AppResult<Vec<String>> {
-    let start = Ord::max(start, 0);
-    let limit = Ord::max(limit, 0);
-    if visible_library_ids.is_empty() || limit == 0 {
+    if visible_library_ids.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
-    let order_dir = if descending { "DESC" } else { "ASC" };
-    let sql = format!(
-        r#"SELECT DISTINCT ON (
-               translate(p.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C"
-           ) BTRIM(p.name) AS taxonomy_name
-             FROM people p
-            WHERE BTRIM(p.name) <> ''
-              AND EXISTS (
-                  SELECT 1
-                    FROM person_credits pc
-                   WHERE pc.identity_key = p.identity_key
-                     AND pc.library_id = ANY($1)
-              )
-              AND (
-                  LOWER(p.name) COLLATE "C" = translate(p.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C"
-                  OR NOT EXISTS (
-                      SELECT 1
-                        FROM people p2
-                       WHERE LOWER(p2.name) = LOWER(p.name)
-                         AND p2.identity_key <> p.identity_key
-                         AND (
-                             LOWER(p2.name) COLLATE "C" = translate(p2.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C"
-                             OR p2.identity_key < p.identity_key
-                         )
-                         AND EXISTS (
-                             SELECT 1
-                               FROM person_credits pc2
-                              WHERE pc2.identity_key = p2.identity_key
-                                AND pc2.library_id = ANY($1)
-                         )
-                  )
-              )
-            ORDER BY translate(p.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C" {order_dir},
-                     p.identity_key {order_dir}
-            OFFSET $2 LIMIT $3"#
-    );
-    // arch-guard: allow-raw-sql(PG18 DISTINCT ON and C collation match people_ascii_sort_name_idx in both directions)
-    let stmt = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        sql,
-        [
-            visible_library_ids.to_vec().into(),
-            start.into(),
-            limit.into(),
-        ],
-    );
+    let stmt = PersonPageProjection::Names.statement(visible_library_ids, descending, start, limit);
     fetch_values(pool, stmt).await
 }
 
@@ -843,7 +804,7 @@ pub async fn list_official_ratings_scoped(
         .column(EntCol::OfficialRating)
         .and_where(EntCol::OfficialRating.is_not_null())
         .order_by(EntCol::OfficialRating, Order::Asc);
-    fetch_values(pool, DbBackend::Postgres.build(&select)).await
+    crate::orm::fetch_values(&orm_db(pool), &select).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -916,7 +877,7 @@ pub async fn list_name_prefixes_scoped(
         .expr_as(Expr::cust(prefix), Alias::new("prefix"))
         .and_where(Expr::cust(format!("{sort_key} <> ''")))
         .order_by(Alias::new("prefix"), Order::Asc);
-    fetch_values(pool, DbBackend::Postgres.build(&select)).await
+    crate::orm::fetch_values(&orm_db(pool), &select).await
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1013,7 +974,7 @@ pub async fn list_dictionary_values_scoped(
                 .distinct()
                 .expr(Expr::col(EntCol::ProductionYear).cast_as(Alias::new("text")))
                 .and_where(EntCol::ProductionYear.is_not_null());
-            return fetch_values(pool, DbBackend::Postgres.build(&source)).await;
+            return crate::orm::fetch_values(&orm_db(pool), &source).await;
         }
         DictionaryKind::Tags => {
             source.column(EntCol::Tags);

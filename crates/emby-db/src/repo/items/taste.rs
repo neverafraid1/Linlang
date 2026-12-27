@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use emby_core::error::AppResult;
 use sea_orm::{
-    DbBackend, ExprTrait, FromQueryResult, JoinType, Order,
+    ExprTrait, JoinType, Order,
     sea_query::{Alias, Asterisk, Expr, Func, NullOrdering, Query, SelectStatement},
 };
 use serde_json::Value as JsonValue;
@@ -17,7 +17,7 @@ use crate::{
         media_versions::{Column as VerCol, Entity as MediaVersions},
         user_item_data::{Column as UserCol, Entity as UserItemData},
     },
-    orm::{alias_col_eq_any, orm_db, orm_err},
+    orm::{alias_col_eq_any, fetch_rows, orm_db},
 };
 
 const MAX_SEED_ROWS: u64 = 200;
@@ -239,7 +239,7 @@ fn episode_series_seeds(
             EntCol::LibraryId,
             allowed_library_ids.to_vec(),
         ))
-        .and_where(Expr::col(("ep", EntCol::Type)).eq("Episode"))
+        .and_where(Expr::col(("ep", EntCol::Type)).eq(Expr::Constant("Episode".into())))
         .and_where(Expr::col(("ep", EntCol::SeriesId)).is_not_null())
         .and_where(Expr::col(("s", EntCol::Type)).eq("Series"))
         .and_where(Expr::cust("ep.user_data_key <> ''"))
@@ -264,24 +264,22 @@ pub async fn load_user_taste_profile(
     }
     let clamped_days = seed_days.clamp(1, 365);
     let db = orm_db(pool);
-    let fetch = async |query: SelectStatement| {
-        TasteSeedRow::find_by_statement(DbBackend::Postgres.build(&query))
-            .all(&db)
-            .await
-            .map_err(orm_err)
-    };
-    let direct_rows = fetch(direct_seeds(user_id, clamped_days, allowed_library_ids)).await?;
-    let episode_series_rows = fetch(episode_series_seeds(
-        user_id,
-        clamped_days,
-        allowed_library_ids,
-    ))
+    let direct_rows = fetch_rows(
+        &db,
+        &direct_seeds(user_id, clamped_days, allowed_library_ids),
+    )
+    .await?;
+    let episode_series_rows = fetch_rows(
+        &db,
+        &episode_series_seeds(user_id, clamped_days, allowed_library_ids),
+    )
     .await?;
     Ok(build_taste_profile(direct_rows, episode_series_rows))
 }
 
 #[cfg(test)]
 mod tests {
+    use sea_orm::DbBackend;
     use serde_json::json;
 
     use super::*;
@@ -296,6 +294,12 @@ mod tests {
             assert!(sql.contains(&format!("{alias}.user_data_key <> ''")));
             assert!(sql.contains("uid.is_favorite = TRUE"));
             assert!(sql.contains("uid.played = TRUE"));
+            if alias == "ep" {
+                assert!(
+                    sql.replace('"', "").contains("ep.type = 'Episode'"),
+                    "{sql}"
+                );
+            }
         }
     }
 

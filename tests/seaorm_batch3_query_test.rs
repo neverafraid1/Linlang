@@ -3,7 +3,7 @@ use crate::common::{empty_media_insert, insert_test_library, test_pool_with_size
 use anyhow::Result;
 use emby_db::repo::{
     items::{self, ItemQuery, UserTasteProfile, VirtualLibraryQuery},
-    playstate, users,
+    people, playstate, users,
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -26,13 +26,22 @@ async fn assert_projections(pool: &PgPool, q: &ItemQuery, expected: &[i64]) -> R
     .await?;
     assert!(count.items.is_empty());
     assert_eq!(count.total_count, page.total_count);
-    assert_eq!(
-        items::query_matching_targets(pool, q).await?,
-        page.items
-            .iter()
-            .map(|row| (row.entity_id, row.id))
-            .collect::<Vec<_>>()
-    );
+    let mut targets = items::query_matching_targets(pool, q).await?;
+    let mut pairs: Vec<_> = page
+        .items
+        .iter()
+        .map(|row| (row.entity_id, row.id))
+        .collect();
+    if q.virtual_rule.as_ref().is_none_or(|rule| {
+        rule.pinned_item_ids.is_empty()
+            && rule.deterministic_random_seed.is_none()
+            && rule.max_pool_items.is_none()
+            && rule.taste_profile.is_none()
+    }) {
+        targets.sort_unstable();
+        pairs.sort_unstable();
+    }
+    assert_eq!(targets, pairs);
     Ok(())
 }
 
@@ -53,8 +62,10 @@ async fn query_items_multi_version_user_state_collapse_virtual_pool_and_targets_
     let mut movie = empty_media_insert("Watched".into(), "Movie", library);
     movie.path = Some(format!("/media/{library}/a.mkv"));
     movie.run_time_ticks = Some(30_000_000_000);
+    movie.width = Some(1280);
     let a = items::insert(&pool, &movie).await?;
     movie.path = Some(format!("/media/{library}/b.mkv"));
+    movie.width = Some(3840);
     let b = items::insert(&pool, &movie).await?;
     items::merge_versions_into_primary(&pool, a, &[b]).await?;
     let entities = items::entity_ids_for_versions(&pool, &[a, b]).await?;
@@ -75,6 +86,34 @@ async fn query_items_multi_version_user_state_collapse_virtual_pool_and_targets_
         collapse_media_versions: true,
         ..Default::default()
     };
+    // Only the secondary passes the width filter. An uncapped rule tests
+    // membership, whereas browse and bounded pools select a matching version.
+    let mut wide = ItemQuery {
+        virtual_rule: Some(VirtualLibraryQuery {
+            min_video_width: Some(3840),
+            ..Default::default()
+        }),
+        ..base.clone()
+    };
+    assert_eq!(items::query_ordered_version_ids(&pool, &wide).await?, [b]);
+    assert_eq!(
+        items::query_matching_targets(&pool, &wide).await?,
+        [(entities[&a], a)]
+    );
+    let membership: String = sqlx::query_scalar(
+        "SELECT statement FROM pg_prepared_statements
+         WHERE statement LIKE 'SELECT DISTINCT %COALESCE(media_items.primary_version_id, version.id)%'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(!membership.contains("DISTINCT ON"), "{membership}");
+    assert!(!membership.contains("ORDER BY"), "{membership}");
+    wide.virtual_rule.as_mut().unwrap().max_pool_items = Some(1);
+    assert_eq!(
+        items::query_matching_targets(&pool, &wide).await?,
+        [(entities[&a], b)]
+    );
+
     let rule = VirtualLibraryQuery {
         pinned_item_ids: vec![b],
         deterministic_random_seed: Some("pool".into()),
@@ -269,10 +308,30 @@ async fn query_episodes_lite_fast_path_and_cjk_vs_ascii_search_window_count() ->
             policy_blocked_tags: Some(vec![" FAMILY ".into()]),
             policy_tag_blocking_mode_inclusive: true,
             parental_rating_limit: Some(8),
-            ..q
+            ..q.clone()
         },
         &ids[1..3],
         2,
+    )
+    .await?;
+
+    // Oversized inherited ratings must be treated as unknown without
+    // attempting an overflowing integer cast.
+    sqlx::query(
+        "UPDATE media_entities SET official_rating = CASE WHEN type = 'Series'
+         THEN '999999999999999999999999' ELSE NULL END WHERE library_id = $1",
+    )
+    .bind(library)
+    .execute(&pool)
+    .await?;
+    assert_episodes(
+        &pool,
+        &ItemQuery {
+            parental_rating_limit: Some(9),
+            ..q
+        },
+        &[],
+        0,
     )
     .await?;
 
@@ -301,6 +360,64 @@ async fn query_episodes_lite_fast_path_and_cjk_vs_ascii_search_window_count() ->
             assert_eq!(page.total_count, total, "{term}, offset {start_index}");
             assert_eq!(page.items.len(), usize::from(start_index == 0));
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn filtered_people_page_hydrates_only_selected_keys_in_rust_order() -> Result<()> {
+    let pool = test_pool_with_size(1).await;
+    let library = insert_test_library(&pool, "People fallback", "movies").await;
+    let stubs = ["Alice", "Bob", "Chris", "Drew"].map(|name| people::PersonStub {
+        identity_key: format!("actor-{library}-{name}"),
+        name: name.into(),
+        provider_ids: json!({"Example": name}),
+        image_url: None,
+    });
+    let keys = people::upsert_person_stubs_keys(&pool, &stubs).await?;
+    // Unchanged stubs do not trigger an UPDATE but still count as persisted.
+    assert_eq!(people::upsert_person_stubs_keys(&pool, &stubs).await?, keys);
+    sqlx::query("UPDATE people SET overview = repeat(name, 100) WHERE identity_key = ANY($1)")
+        .bind(&keys)
+        .execute(&pool)
+        .await?;
+    let mut movie = empty_media_insert("Cast".into(), "Movie", library);
+    movie.path = Some(format!("/media/{library}/cast.mkv"));
+    movie.people = json!(
+        stubs
+            .iter()
+            .map(|stub| json!({
+                "Id": stub.identity_key, "Name": stub.name, "Type": "Actor"
+            }))
+            .collect::<Vec<_>>()
+    );
+    items::insert(&pool, &movie).await?;
+
+    let q = ItemQuery {
+        start_index: 1,
+        limit: Some(2),
+        ..Default::default()
+    };
+    let page =
+        people::filtered_people_page(&pool, &[library], Default::default(), &q, |candidates| {
+            assert_eq!(candidates.len(), 4);
+            assert!(candidates.iter().all(|row| row.provider_ids.is_none()));
+            candidates.retain(|row| row.name != "Bob");
+            candidates.sort_by(|a, b| b.name.cmp(&a.name));
+        })
+        .await?;
+    assert_eq!(page.total_count, 3);
+    assert_eq!(
+        page.items
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Chris", "Alice"]
+    );
+    for row in page.items {
+        assert_eq!(row.overview, Some(row.name.repeat(100)));
+        assert_eq!(row.provider_ids["Example"], row.name);
     }
     Ok(())
 }

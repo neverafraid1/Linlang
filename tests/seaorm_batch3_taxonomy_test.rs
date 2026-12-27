@@ -334,6 +334,44 @@ async fn fast_person_pages_deduplicate_turkish_dotless_i_before_paging() -> Resu
 }
 
 #[tokio::test]
+#[ignore = "requires PostgreSQL with ICU"]
+async fn fast_person_pages_keep_distinct_turkish_names_with_the_same_ascii_sort_key() -> Result<()>
+{
+    with_taxonomy_db(Locale::Turkish, |pool| async move {
+        let library = insert_test_library(&pool, "Turkish collisions", "movies").await;
+        sqlx::query("INSERT INTO people (identity_key, name) VALUES ('a', 'Irmak'), ('b', 'irmak')")
+            .execute(&pool)
+            .await?;
+        sqlx::query(
+            r#"INSERT INTO media_entities (library_id, name, type, people)
+               VALUES ($1, 'Movie', 'Movie', '[{"Id":"a","Name":"Irmak"},{"Id":"b","Name":"irmak"}]')"#,
+        )
+        .bind(library)
+        .execute(&pool)
+        .await?;
+
+        let libraries = &[library];
+        assert_eq!(taxonomy::count_person_taxonomy_fast(&pool, libraries).await?, 2);
+        for (descending, expected) in [
+            (false, [("a", "Irmak"), ("b", "irmak")]),
+            (true, [("b", "irmak"), ("a", "Irmak")]),
+        ] {
+            for (start, (key, name)) in expected.into_iter().enumerate() {
+                let names = taxonomy::list_person_page_fast(&pool, libraries, descending, start as i64, 1).await?;
+                let rows = taxonomy::list_person_rows_page_fast(&pool, libraries, descending, start as i64, 1).await?;
+                assert_eq!(names, [name]);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].identity_key, key);
+            }
+        }
+        items::refresh_library_item_counts(&pool, library).await?;
+        assert_eq!(taxonomy::count_person_taxonomy_fast(&pool, libraries).await?, 2);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn fast_person_taxonomy_rollup_clean_vs_dirty_and_ascii_sort_page() -> Result<()> {
     with_taxonomy_db(Locale::Default, check_person_rollup).await

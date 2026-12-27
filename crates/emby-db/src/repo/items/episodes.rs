@@ -2,7 +2,7 @@
 //! shared lite projection omits the ten wide JSONB columns.
 use super::{
     ItemQuery, PagedResult, derived_total_from_page,
-    query::{effective_item_query_limit, hierarchy_scope, visibility},
+    query::{effective_item_query_limit, hierarchy_scope, library_scope, visibility},
     sort::{SortKey, SortSpec, SqlSortTerm, apply_projected_sort_orders},
 };
 use crate::{
@@ -11,13 +11,13 @@ use crate::{
         media_versions::Entity as MediaVersions,
     },
     models::MediaItemRow,
-    orm::{alias_col_eq_any, orm_db, orm_err},
+    orm::{fetch_optional_value, orm_db, orm_err},
     projections::media_item::{apply_media_item_projection, fetch_media_items_from_select},
     repo::visibility::seaorm_visibility_condition,
 };
 use emby_core::error::AppResult;
 use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DbErr, ExprTrait, JoinType,
+    DatabaseConnection, DbErr, ExprTrait, JoinType,
     sea_query::{
         Alias, Asterisk, CommonTableExpression, Expr, Func, Query, SelectStatement, WithClause,
     },
@@ -72,15 +72,8 @@ fn episode_scope(q: &ItemQuery) -> SelectStatement {
     select
         .from_as(MediaEntities, "media_items")
         .and_where(Expr::cust("media_items.type = 'Episode'"))
-        .and_where(Expr::col(("media_items", EntCol::PrimaryVersionId)).is_not_null());
-    if let Some(ids) = &q.library_ids {
-        select.and_where(alias_col_eq_any(
-            Alias::new("media_items"),
-            EntCol::LibraryId,
-            ids.clone(),
-        ));
-    }
-    select
+        .and_where(Expr::col(("media_items", EntCol::PrimaryVersionId)).is_not_null())
+        .cond_where(library_scope("media_items", q))
         .cond_where(hierarchy_scope(q))
         .cond_where(seaorm_visibility_condition("media_items", visibility(q)));
     select
@@ -205,12 +198,9 @@ pub async fn query_episodes_lite(
 async fn count_episodes(db: &DatabaseConnection, q: &ItemQuery) -> AppResult<i64> {
     let mut query = episode_scope(q);
     query.expr(Func::count(Expr::col(Asterisk)));
-    db.query_one(&query)
-        .await
-        .map_err(orm_err)?
-        .ok_or_else(|| orm_err(DbErr::RecordNotFound("episode count".into())))?
-        .try_get_by_index(0)
-        .map_err(orm_err)
+    fetch_optional_value(db, &query)
+        .await?
+        .ok_or_else(|| orm_err(DbErr::RecordNotFound("episode count".into())))
 }
 
 #[cfg(test)]

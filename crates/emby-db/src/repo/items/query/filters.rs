@@ -17,7 +17,7 @@ use crate::{
         person_credits::Entity as PersonCredits,
         user_item_data::Entity as UserItemData,
     },
-    orm::alias_col_eq_any,
+    orm::{alias_col_eq_any, col_in_scope},
     repo::{
         SearchPattern, can_use_bigram_index, can_use_catalog_search_index,
         items::inherited_official_rating_sql,
@@ -328,15 +328,20 @@ fn item(column: EntityCol) -> Expr {
     Expr::col(("media_items", column))
 }
 
-fn library_scope(alias: &'static str, q: &ItemQuery) -> Condition {
-    let col = Expr::col((alias, "library_id"));
-    Condition::all()
-        .add_option(q.library_id.map(|id| col.clone().eq(id)))
-        .add_option(
-            q.library_ids
-                .as_ref()
-                .map(|ids| col.eq(PgFunc::any(ids.clone()))),
-        )
+pub(in crate::repo::items) fn library_scope(alias: &'static str, q: &ItemQuery) -> Condition {
+    let ids = match (q.library_id.as_ref(), q.library_ids.as_deref()) {
+        (Some(id), Some(visible)) if !visible.contains(id) => &[][..],
+        (Some(id), _) => std::slice::from_ref(id),
+        (None, Some(visible)) => visible,
+        (None, None) => return Condition::all(),
+    };
+    // col_in_scope qualifies the LHS with the base table. These scopes all
+    // use aliases, including person_credits and the external-ID fallback.
+    let mut predicate = col_in_scope(EntityCol::LibraryId, ids.iter().copied());
+    if let Expr::Binary(lhs, _, _) = &mut predicate {
+        **lhs = Expr::col((alias, EntityCol::LibraryId));
+    }
+    Condition::all().add(predicate)
 }
 
 pub(in crate::repo::items) fn hierarchy_scope(q: &ItemQuery) -> Condition {
@@ -1094,6 +1099,31 @@ mod tests {
     use super::super::Projection;
     use super::*;
     use sea_orm::DbBackend;
+
+    #[test]
+    fn library_scope_intersects_permissions_before_qualifying_the_alias() {
+        for (id, ids, expected) in [
+            (None, vec![], "FALSE"),
+            (Some(2), vec![1], "FALSE"),
+            (None, vec![1], "person.library_id = $1"),
+            (Some(2), vec![1, 2], "person.library_id = $1"),
+            (None, vec![1, 2], "person.library_id = ANY($1)"),
+        ] {
+            let q = ItemQuery {
+                library_id: id,
+                library_ids: Some(ids),
+                ..Default::default()
+            };
+            let select = Query::select()
+                .expr(Expr::cust("1"))
+                .from_as(PersonCredits, "person")
+                .cond_where(library_scope("person", &q))
+                .take();
+            let sql = DbBackend::Postgres.build(&select).sql.replace('"', "");
+            assert!(sql.ends_with(expected), "{sql}");
+        }
+    }
+
     #[test]
     fn search_condition_routes_catalog_cjk_unigrams_to_partial_gin() {
         let render = |term: &str, chinese: bool, catalog_only: bool| {

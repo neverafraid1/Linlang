@@ -1551,7 +1551,7 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
     check_page!(
         "Home Latest",
         items::query_items(&capture, &latest),
-        [movies, &visible, 20_i64, 0_i64],
+        [movies, 20_i64, 0_i64],
         20,
         &[&[
             "media_entities_library_type_created_idx",
@@ -1613,15 +1613,7 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
     check_page!(
         "Items PersonIds",
         items::query_items(&capture, &by_person),
-        [
-            movies,
-            &visible,
-            &person_ids,
-            movies,
-            &visible,
-            20_i64,
-            0_i64
-        ],
+        [movies, &person_ids, movies, 20_i64, 0_i64],
         1,
         credit_index,
     );
@@ -2820,7 +2812,6 @@ async fn library_date_created_desc_deep_offset_uses_covering_index_only_scan() {
 
         clear_search_statements(&capture).await;
         let deep_query = ItemQuery {
-            library_id: Some(lib_id),
             library_ids: Some(vec![lib_id]),
             item_types: Some(vec!["Movie".into()]),
             sort_by: Some("DateCreated".into()),
@@ -2853,7 +2844,6 @@ async fn library_date_created_desc_deep_offset_uses_covering_index_only_scan() {
             statements[0]
         )))
         .bind(lib_id)
-        .bind(vec![lib_id])
         .bind(10_i64)
         .bind(40_i64)
         .fetch_one(&mut *tx)

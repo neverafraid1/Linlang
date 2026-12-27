@@ -161,7 +161,7 @@ pub async fn extract_video_preview_thumbnails(state: &AppState, task_key: &str) 
 
     for (library_id, mode) in libraries {
         let chapter_flush = ChapterFlushAccumulator::new(library_id);
-        let mut cursor: Option<(chrono::DateTime<chrono::Utc>, i64)> = None;
+        let mut cursor = None;
         let mut loop_error: Option<anyhow::Error> = None;
         loop {
             if *cancel_rx.borrow() {
@@ -186,7 +186,7 @@ pub async fn extract_video_preview_thumbnails(state: &AppState, task_key: &str) 
                 break;
             }
             let page_len = page.len() as i64;
-            cursor = page.last().map(|row| (row.date_created, row.id));
+            cursor = page.last().map(|row| row.id);
             let processed_ref = Arc::clone(&processed);
             let succeeded_ref = Arc::clone(&succeeded);
             let failed_ref = Arc::clone(&failed);

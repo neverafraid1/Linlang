@@ -39,7 +39,7 @@ CASE
     WHEN UPPER(BTRIM(media_items.official_rating)) IN ('R', 'M', 'TV-MA', 'BR-18', 'FR-16') THEN 9
     WHEN UPPER(BTRIM(media_items.official_rating)) IN ('NC-17', 'RU-18+') THEN 10
     WHEN UPPER(BTRIM(media_items.official_rating)) IN ('AO', 'RP', 'UR', 'X', 'XXX') THEN 15
-    WHEN BTRIM(media_items.official_rating) ~ '^[0-9]+$' THEN BTRIM(media_items.official_rating)::INTEGER
+    WHEN BTRIM(media_items.official_rating) ~ '^[0-9]{1,4}$' THEN BTRIM(media_items.official_rating)::INTEGER
     ELSE 1000
 END
 "#;
@@ -54,7 +54,12 @@ pub fn inherited_parental_rating_value_sql(item_alias: &str) -> String {
          JOIN media_entities series_entity ON series_entity.id = series_version.entity_id \
          WHERE series_version.id = {item_alias}.series_id AND series_entity.type = 'Series'))"
     );
-    PARENTAL_RATING_VALUE_SQL.replace("media_items.official_rating", &effective_rating)
+    // Preserve the NULL-only fallback used by direct item access. OFFSET 0
+    // prevents PostgreSQL from inlining the series lookup into every CASE arm.
+    format!(
+        "(SELECT {PARENTAL_RATING_VALUE_SQL} FROM \
+         (SELECT {effective_rating} AS official_rating OFFSET 0) AS media_items)"
+    )
 }
 
 /// Return the item's own official rating, falling back to the containing
@@ -88,7 +93,10 @@ pub fn parental_rating_value(official_rating: Option<&str>) -> i32 {
         "R" | "M" | "TV-MA" | "BR-18" | "FR-16" => 9,
         "NC-17" | "RU-18+" => 10,
         "AO" | "RP" | "UR" | "X" | "XXX" => 15,
-        _ => value.parse::<i32>().unwrap_or(1000),
+        _ if value.len() <= 4 && value.bytes().all(|b| b.is_ascii_digit()) => {
+            value.parse::<i32>().unwrap_or(1000)
+        }
+        _ => 1000,
     }
 }
 
@@ -217,4 +225,20 @@ pub(crate) fn seaorm_visibility_condition(
         }
     }
     cond
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inherited_rating_uses_one_series_lookup_and_bounded_digits() {
+        let sql = inherited_parental_rating_value_sql("media_items");
+        assert_eq!(sql.matches("FROM media_versions series_version").count(), 1);
+        assert!(sql.contains("~ '^[0-9]{1,4}$'"));
+        assert_eq!(parental_rating_value(Some(" 9999 ")), 9999);
+        for invalid in ["00001", "999999999999999", "+1", "-5", "１２"] {
+            assert_eq!(parental_rating_value(Some(invalid)), 1000);
+        }
+    }
 }

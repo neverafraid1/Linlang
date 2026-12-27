@@ -1,14 +1,14 @@
 //! Search window totals, compact library rollups and exact live aggregates.
 use super::{ItemQuery, QueryPlan, has_extra_filters};
 use crate::{
-    entities::library_item_counts::{Column as CountCol, Entity as LibraryItemCounts},
-    orm::{col_eq_any, orm_err},
-    repo::items::{counts::has_complete_library_item_counts, derived_total_from_page},
+    entities::library_item_counts::Column as CountCol,
+    orm::{fetch_optional_value, orm_err},
+    repo::items::{counts::compact_library_counts, derived_total_from_page},
 };
 use emby_core::error::AppResult;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, ExprTrait,
-    sea_query::{Asterisk, Expr, Func, Query},
+    ColumnTrait, DatabaseConnection, DbErr,
+    sea_query::{Asterisk, Expr, Func},
 };
 
 pub(super) fn should_use_window_total_count(q: &ItemQuery, effective_limit: Option<i64>) -> bool {
@@ -57,34 +57,12 @@ async fn count_compact_library_items(
     item_type: &str,
     min_expected: i64,
 ) -> AppResult<Option<i64>> {
-    if !has_complete_library_item_counts(
-        db.get_postgres_connection_pool(),
-        q.library_id,
-        q.library_ids.as_deref(),
-    )
-    .await?
-    {
-        return Ok(None);
-    }
-    let mut query = Query::select();
-    query
-        .expr(CountCol::ItemCount.sum().cast_as("bigint"))
-        .from(LibraryItemCounts)
-        .and_where(CountCol::ItemType.eq(item_type));
-    if let Some(id) = q.library_id {
-        query.and_where(CountCol::LibraryId.eq(id));
-    }
-    if let Some(ids) = &q.library_ids {
-        query.and_where(col_eq_any(CountCol::LibraryId, ids.clone()));
-    }
-    let total: Option<i64> = db
-        .query_one(&query)
-        .await
-        .map_err(orm_err)?
-        .ok_or_else(|| orm_err(DbErr::RecordNotFound("library count".into())))?
-        .try_get_by_index(0)
-        .map_err(orm_err)?;
-    Ok(total.filter(|&n| n >= min_expected))
+    let mut query = compact_library_counts(q.library_id, q.library_ids.as_deref());
+    query.and_where(CountCol::ItemType.eq(item_type));
+    Ok(fetch_optional_value::<(String, i64)>(db, &query)
+        .await?
+        .map(|(_, total)| total)
+        .filter(|&n| n >= min_expected))
 }
 
 async fn live_count(db: &DatabaseConnection, plan: &QueryPlan<'_>) -> AppResult<i64> {
@@ -94,12 +72,9 @@ async fn live_count(db: &DatabaseConnection, plan: &QueryPlan<'_>) -> AppResult<
     } else {
         select.expr(Func::count(Expr::col(Asterisk)));
     }
-    db.query_one(&select)
-        .await
-        .map_err(orm_err)?
-        .ok_or_else(|| orm_err(DbErr::RecordNotFound("item count".into())))?
-        .try_get_by_index(0)
-        .map_err(orm_err)
+    fetch_optional_value(db, &select)
+        .await?
+        .ok_or_else(|| orm_err(DbErr::RecordNotFound("item count".into())))
 }
 
 pub(super) async fn total_count(

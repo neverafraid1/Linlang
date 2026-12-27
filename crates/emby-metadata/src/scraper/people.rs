@@ -79,8 +79,8 @@ async fn persist_person_stubs(
             })
         })
         .collect::<Vec<_>>();
-    let rows = match upsert_stubs(pool, &stubs).await {
-        Ok(rows) => rows,
+    let keys = match emby_db::repo::people::upsert_person_stubs_keys(pool, &stubs).await {
+        Ok(keys) => keys,
         Err(error) => {
             warn!(%error, "Cannot persist person stubs");
             return HashMap::new();
@@ -89,7 +89,7 @@ async fn persist_person_stubs(
     if let Err(error) = emby_db::repo::people::cache_item_person_projection(pool, item_id).await {
         warn!(%error, "Cannot update person wire-ID cache");
     }
-    let persisted: HashSet<_> = rows.into_iter().map(|row| row.identity_key).collect();
+    let persisted: HashSet<_> = keys.into_iter().collect();
     unique_people.retain(|key, _| persisted.contains(key));
     unique_people
 }

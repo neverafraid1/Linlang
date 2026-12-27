@@ -2214,3 +2214,214 @@ async fn show_episodes_cache_invalidates_on_playstate_and_metadata_updates() {
     libraries::delete(&pool, library).await.unwrap();
     users::delete(&pool, user_id).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn seaorm_episode_structure_split_tag_edits_and_metadata_reset_contracts()
+-> anyhow::Result<()> {
+    use crate::common::{
+        empty_media_insert, insert_test_library, insert_test_series_and_episodes, unique_tmdb_id,
+    };
+    use emby_db::repo::{
+        items::{self, EpisodeStructureUpdate, MediaItemUpdate, MigrationSeasonTarget},
+        libraries,
+        search_index::entity_search_and_sort_keys,
+    };
+    use serde_json::{Value, json};
+
+    let pool = test_pool().await;
+    let name = format!("episode-split-{}", uuid::Uuid::new_v4());
+    let library = insert_test_library(&pool, &name, "tvshows").await;
+    let tmdb = unique_tmdb_id();
+    let (series, _) = insert_test_series_and_episodes(&pool, library, &name, tmdb, 0, &[]).await;
+    let mut season = empty_media_insert("Season 1".into(), "Season", library);
+    season.is_folder = true;
+    season.is_synthetic = true;
+    season.parent_id = Some(series);
+    season.series_id = Some(series);
+    let first = items::insert(&pool, &season).await?;
+    season.name = "Season 2".into();
+    season.index_number = Some(2);
+    let second = items::insert(&pool, &season).await?;
+
+    let mut episode = empty_media_insert("Pilot".into(), "Episode", library);
+    episode.parent_id = Some(first);
+    episode.series_id = Some(series);
+    episode.season_id = Some(first);
+    episode.index_number = Some(1);
+    episode.original_title = Some("Old title".into());
+    episode.extra_data = json!({"ParsedName": "Old file"});
+    episode.source_group = Some(format!("/media/{name}"));
+    episode.path = Some(format!("/media/{name}/1080p.mkv"));
+    let sibling = items::insert(&pool, &episode).await?;
+    episode.path = Some(format!("/media/{name}/4k.mkv"));
+    episode.media_streams = json!([{"Type": "Video", "Index": 0}]);
+    episode.media_sources = json!([{"Id": "main"}, {"Id": "alternate"}]);
+    let edited = items::insert(&pool, &episode).await?;
+
+    // An import can learn the season number after both files have landed.
+    let target = MigrationSeasonTarget {
+        id: first,
+        index_number: None,
+    };
+    let numbered = target.supply_number(&pool, series, 1).await?;
+    assert_eq!(numbered.index_number, Some(1));
+    assert_eq!(target.supply_number(&pool, series, 9).await?, numbered);
+    let before = items::get_by_id(&pool, edited).await?.unwrap();
+    assert_eq!(before.parent_index_number, Some(1));
+    let original_key = format!("episode:tmdb:{tmdb}:s1:e1");
+    let keys = items::user_data_keys_for_versions(&pool, &[first, sibling, edited]).await?;
+    assert_eq!(keys[&first], format!("season:tmdb:{tmdb}:s1"));
+    assert_eq!(keys[&sibling], original_key);
+    assert_eq!(keys[&edited], original_key);
+
+    let labels = json!({"SeriesName": "三体", "SeasonName": "Season 2", "Ignored": 1});
+    let move_episode = async |patch: &Value| {
+        items::update_tv_episode_structure(
+            &pool,
+            edited,
+            second,
+            series,
+            second,
+            Some(3),
+            Some(2),
+            patch,
+        )
+        .await
+    };
+    assert_eq!(
+        move_episode(&json!({"SeriesName": "三体"})).await?,
+        EpisodeStructureUpdate::IdentityReset
+    );
+    assert_eq!(
+        move_episode(&labels).await?,
+        EpisodeStructureUpdate::LabelsOnly
+    );
+    assert_eq!(
+        move_episode(&labels).await?,
+        EpisodeStructureUpdate::Unchanged
+    );
+    let moved = items::get_by_id(&pool, edited).await?.unwrap();
+    let unchanged = items::get_by_id(&pool, sibling).await?.unwrap();
+    assert_ne!(moved.entity_id, before.entity_id);
+    assert_ne!(moved.presentation_id, before.presentation_id);
+    assert_eq!(moved.parent_id, Some(second));
+    assert_eq!(moved.season_id, Some(second));
+    assert_eq!(moved.parent_index_number, Some(2));
+    assert_eq!(moved.index_number, Some(3));
+    assert_eq!(moved.original_title, None);
+    assert_eq!(
+        moved.extra_data,
+        json!({"SeriesName": "三体", "SeasonName": "Season 2"})
+    );
+    assert_eq!(unchanged.entity_id, before.entity_id);
+    assert_eq!(unchanged.presentation_id, before.presentation_id);
+    assert_eq!(unchanged.season_id, Some(first));
+    assert_eq!(unchanged.index_number, Some(1));
+    assert_eq!(unchanged.original_title, before.original_title);
+    let keys = items::user_data_keys_for_versions(&pool, &[sibling, edited]).await?;
+    assert_eq!(keys[&sibling], original_key);
+    assert_eq!(keys[&edited], format!("episode:tmdb:{tmdb}:s2:e3"));
+
+    let entity = moved.entity_id;
+    let search_keys = || {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT search_text, pinyin_sort_name FROM media_entities WHERE id = $1",
+        )
+        .bind(entity)
+        .fetch_one(&pool)
+    };
+    assert_eq!(
+        search_keys().await?,
+        entity_search_and_sort_keys("Pilot", None, Some("pilot"), &moved.extra_data)
+    );
+    let metadata = MediaItemUpdate {
+        overview: Some("Scraped overview".into()),
+        provider_ids: Some(json!({"Tmdb": unique_tmdb_id().to_string()})),
+        tags: Some(json!(["Drama"])),
+        is_locked: Some(true),
+        locked_fields: Some(json!(["Overview"])),
+        ..Default::default()
+    };
+    items::update_metadata(&pool, edited, &metadata).await?;
+    let tags = || {
+        sqlx::query_as::<_, (Value, Value)>(
+            "SELECT tags, linlang_normalized_text_array(tags) AS normalized_tags
+             FROM media_entities WHERE id = $1",
+        )
+        .bind(entity)
+        .fetch_one(&pool)
+    };
+    items::add_entity_tags_for_version(
+        &pool,
+        edited,
+        &[
+            " drama ".into(),
+            " SciFi ".into(),
+            "SCIFI".into(),
+            " ".into(),
+        ],
+    )
+    .await?;
+    assert_eq!(
+        tags().await?,
+        (json!(["Drama", "SciFi"]), json!(["drama", "scifi"]))
+    );
+    items::remove_entity_tags_for_version(&pool, edited, &[" DRAMA ".into()]).await?;
+    assert_eq!(tags().await?, (json!(["SciFi"]), json!(["scifi"])));
+
+    items::set_item_public(&pool, edited, true).await?;
+    items::update_scanned_display_name(&pool, edited, "黎明 HD").await?;
+    assert_eq!(
+        search_keys().await?,
+        entity_search_and_sort_keys("黎明 HD", None, Some("黎明 hd"), &moved.extra_data)
+    );
+    let count = items::edit_media_streams(&pool, edited, |streams| {
+        streams.push(json!({"Type": "Subtitle", "IsExternal": true, "Index": 1}));
+        Ok(streams.len())
+    })
+    .await?;
+    assert_eq!(count, 2);
+    let updated = items::get_by_id(&pool, edited).await?.unwrap();
+    assert_eq!(updated.extra_data["IsPublic"], true);
+    assert_eq!(updated.extra_data["SeriesName"], "三体");
+    assert_eq!(updated.overview.as_deref(), Some("Scraped overview"));
+    assert!(updated.is_locked);
+    let sources = updated.media_sources.as_array().unwrap();
+    assert_eq!(sources.len(), 2);
+    assert_eq!(updated.media_streams[1]["IsExternal"], true);
+    for source in sources {
+        assert_eq!(source["MediaStreams"], updated.media_streams);
+    }
+    assert!(items::remove_alternate_media_sources(&pool, edited).await?);
+    assert!(!items::remove_alternate_media_sources(&pool, edited).await?);
+
+    let has_binding = || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM media_entity_provider_ids WHERE entity_id = $1)",
+        )
+        .bind(entity)
+        .fetch_one(&pool)
+    };
+    assert!(has_binding().await?);
+    items::reset_metadata_fields_for_versions(&pool, &[edited]).await?;
+    assert!(!has_binding().await?);
+    let reset = items::get_by_id(&pool, edited).await?.unwrap();
+    assert_eq!(reset.overview, None);
+    assert_eq!(reset.provider_ids, json!({}));
+    assert_eq!(reset.locked_fields, json!([]));
+    assert!(!reset.is_locked);
+    assert_eq!(tags().await?, (json!([]), json!([])));
+    assert_eq!(reset.name, "黎明 HD");
+    assert_eq!(reset.media_sources, json!([sources[0]]));
+    assert_eq!(reset.media_streams, updated.media_streams);
+
+    // Clearing the series identity also invalidates keys of unedited descendants.
+    items::reset_metadata_fields_for_versions(&pool, &[series]).await?;
+    let keys = items::user_data_keys_for_versions(&pool, &[sibling, edited]).await?;
+    assert_eq!(keys[&sibling], format!("entity:{}", unchanged.entity_id));
+    assert_eq!(keys[&edited], format!("entity:{entity}"));
+
+    libraries::delete(&pool, library).await?;
+    Ok(())
+}

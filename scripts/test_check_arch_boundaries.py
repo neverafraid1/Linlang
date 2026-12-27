@@ -1381,6 +1381,39 @@ fn read(state: &AppState) { let _ = state.db; }""")
         self.write_pg18_config(ledger)
         self.assert_pg18_violation()
 
+    def test_b15_pg18_ledger_validates_cargo_package_versions(self) -> None:
+        self.write_pg18_workspace()
+        workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
+        selector = "--package linlang-server"
+        self.assertEqual(workflow.count(selector), 1)
+        manifest = "crates/emby-server/Cargo.toml"
+        server = (self.root / manifest).read_text(encoding="utf-8")
+        self.assertIn('version = "0.1.0"', server)
+
+        def check_selectors(version_source: str) -> None:
+            for spec, valid in (
+                ("linlang-server@0.1.0", True),
+                ("linlang-server@0.1", True),
+                ("linlang-server@0", True),
+                ("linlang-server@99.0.0", False),
+                ("linlang-server@0.2", False),
+                ("linlang-server@0.1.1", False),
+                ("linlang-server@bad", False),
+                ("linlang-server@", False),
+                ("'linlang-*@0.1.0'", False),
+            ):
+                with self.subTest(version_source=version_source, spec=spec):
+                    self.write(CI_WORKFLOW, workflow.replace(selector, f"--package {spec}"))
+                    if valid:
+                        self.assert_clean()
+                    else:
+                        self.assert_pg18_violation()
+
+        check_selectors("explicit")
+        self.append_fixture("Cargo.toml", '[workspace.package]\nversion = "0.1.0"')
+        self.write(manifest, server.replace('version = "0.1.0"', "version.workspace = true"))
+        check_selectors("inherited")
+
     def test_b15_pg18_ledger_excludes_backup_and_live_services(self) -> None:
         ledger = self.write_pg18_workspace()
         self.write_excluded_ignored_tests()
@@ -1484,13 +1517,20 @@ fn read(state: &AppState) { let _ = state.db; }""")
         for cfg in (
             "all(test, unix)", 'all(test, target_os = "linux")',
             "any(test, debug_assertions)", "not(windows)",
+            'all(test, target_endian = "little")', 'all(test, target_arch = "x86_64")',
+            'all(test, not(feature = "disabled"))', "any(test, custom_unknown_cfg)",
         ):
-            with self.subTest(cfg=cfg):
-                self.write(main, source.replace("#[cfg(test)]", f"#[cfg({cfg})]"))
+            self.write(main, source.replace("#[cfg(test)]", f"#[cfg({cfg})]"))
+            with self.subTest(cfg=cfg, check="inventory"):
                 self.assert_ignored_pg_tests("linlang-server", server)
+            with self.subTest(cfg=cfg, check="ledger"):
                 self.assert_clean()
 
-        for cfg in ("any()", "false", "all(test, any())", "windows", 'feature = "disabled"'):
+        for cfg in (
+            "any()", "false", "all(test, any())", "windows", 'feature = "disabled"',
+            'all(test, not(target_endian = "little"))', "all(test, not(custom_unknown_cfg))",
+            'all(test, not(target_os = "linux"))', 'all(test, not(unknown_key = "val"))',
+        ):
             self.write(main, source.replace("#[cfg(test)]", f"#[cfg({cfg})]"))
             assert_gated(f"#[cfg({cfg})] mod tests", "linlang-server", scanner)
 

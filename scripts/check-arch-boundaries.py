@@ -273,6 +273,23 @@ def workspace_packages(root: Path) -> dict[str, Path]:
     return {name: path.parent for name, path, *_ in workspace_manifests(root) if name}
 
 
+def package_versions(root: Path, members=None) -> dict[str, str | None]:
+    """Resolve explicit and workspace-inherited versions for Cargo package selectors."""
+    workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8")).get("workspace", {})
+    inherited = workspace.get("package", {}).get("version")
+    if members is None:
+        members = workspace_manifests(root)
+    versions = {}
+    for name, _, _, manifest, _ in members:
+        if not name:
+            continue
+        version = manifest["package"].get("version")
+        if isinstance(version, dict) and version.get("workspace") is True:
+            version = inherited
+        versions[name] = version if isinstance(version, str) else None
+    return versions
+
+
 def internal_dependencies(root, members):
     packages = {name for name, *_ in members if name}
     for name, path, source, manifest, inherited in members:
@@ -2300,6 +2317,9 @@ PG18_TARGET_CFG = {
     "target_env": "gnu",
     "target_vendor": "unknown",
     "target_pointer_width": "64",
+    "target_endian": "little",
+    "target_arch": "x86_64",
+    "target_abi": "",
 }
 
 
@@ -2322,24 +2342,44 @@ def cfg_string(literal: str) -> str | None:
         return None
 
 
-def cfg_active(expr: list[str]) -> bool:
-    """Evaluate cfg for the PG18 Linux test build. Unlisted predicates are off."""
+def cfg_eval(expr: list[str]) -> bool | None:
+    """Keep unknown predicates unknown under negation in the PG18 CI build."""
     if len(expr) == 1:
-        return expr[0] in ("test", "debug_assertions", "unix", "true")
+        if expr[0] in ("test", "debug_assertions", "unix", "true"):
+            return True
+        if expr[0] in ("windows", "miri", "doc", "doctest", "false"):
+            return False
+        return None
     if len(expr) == 3 and expr[1] == "=":
-        return expr[0] in PG18_TARGET_CFG and cfg_string(expr[2]) == PG18_TARGET_CFG[expr[0]]
+        value = cfg_string(expr[2])
+        if value is None:
+            return None
+        if expr[0] == "feature":
+            return False
+        if expr[0] in PG18_TARGET_CFG:
+            return value == PG18_TARGET_CFG[expr[0]]
+        return None
     if len(expr) < 3 or expr[1] != "(" or expr[-1] != ")":
-        return False
+        return None
+    values = [cfg_eval(arg) for arg in arguments(expr)]
     if expr[0] == "all":
-        return all(cfg_active(arg) for arg in arguments(expr))
+        if False in values:
+            return False
+        return None if None in values else True
     if expr[0] == "any":
-        return any(cfg_active(arg) for arg in arguments(expr))
-    if expr[0] in ("cfg", "not"):
-        args = list(arguments(expr))
-        if len(args) == 1:
-            active = cfg_active(args[0])
-            return not active if expr[0] == "not" else active
-    return False
+        if True in values:
+            return True
+        return None if None in values else False
+    if len(values) == 1:
+        if expr[0] == "cfg":
+            return values[0]
+        if expr[0] == "not" and values[0] is not None:
+            return not values[0]
+    return None
+
+
+def cfg_active(expr: list[str]) -> bool:
+    return cfg_eval(expr) is True
 
 
 def test_build_attributes(attrs):
@@ -2573,9 +2613,41 @@ class Pg18Command(NamedTuple):
         return (not self.filters or self.matches(name, self.filters)) and not self.matches(name, self.skips)
 
 
-def cargo_package_matches(spec: str, packages) -> set[str]:
-    pattern = spec.partition("@")[0]
-    matches = {name for name in packages if fnmatch.fnmatchcase(name, pattern)}
+SEMVER_NUMBER = r"0|[1-9][0-9]*"
+SEMVER_IDENTIFIERS = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
+CARGO_VERSION = re.compile(
+    rf"(?P<major>{SEMVER_NUMBER})"
+    rf"(?:\.(?P<minor>{SEMVER_NUMBER})"
+    rf"(?:\.(?P<patch>{SEMVER_NUMBER})"
+    rf"(?:-(?P<pre>{SEMVER_IDENTIFIERS}))?"
+    rf"(?:\+(?P<build>{SEMVER_IDENTIFIERS}))?"
+    r")?)?"
+)
+
+
+def cargo_version_matches(actual: str, requested: str) -> bool:
+    """Match a Cargo package ID's partial or full version against a manifest SemVer."""
+    if not isinstance(actual, str) or not isinstance(requested, str):
+        return False
+    have = CARGO_VERSION.fullmatch(actual)
+    want = CARGO_VERSION.fullmatch(requested)
+    if not have or have["patch"] is None or not want or have["pre"] != want["pre"]:
+        return False
+    # Numeric prerelease identifiers forbid leading zeros. Build metadata permits them.
+    if have["pre"] and any(re.fullmatch(r"0[0-9]+", part) for part in have["pre"].split(".")):
+        return False
+    return all(want[key] is None or have[key] == want[key] for key in ("major", "minor", "patch", "build"))
+
+
+def cargo_package_matches(spec: str, package_versions: dict[str, str | None]) -> set[str]:
+    if "@" in spec:
+        name, requested = spec.split("@", 1)
+        if not name or not requested or any(char in name for char in "*?["):
+            raise ValueError(f"invalid versioned Cargo package selector {spec!r}")
+        actual = package_versions.get(name) if isinstance(package_versions, dict) else None
+        matches = {name} if cargo_version_matches(actual, requested) else set()
+    else:
+        matches = {name for name in package_versions if fnmatch.fnmatchcase(name, spec)}
     if not matches:
         raise ValueError(f"Cargo package selector {spec!r} matches no workspace packages")
     return matches
@@ -2813,7 +2885,9 @@ def pg18_ledger_violations(root: Path):
         return
 
     try:
-        packages = workspace_packages(root)
+        members = list(workspace_manifests(root))
+        packages = {name: path.parent for name, path, *_ in members if name}
+        versions = package_versions(root, members)
         inventories = {}
 
         def inventory(package):
@@ -2825,7 +2899,7 @@ def pg18_ledger_violations(root: Path):
         for error in pg18_registration_errors(data, inventory, destinations):
             yield path, 1, PG18_RULE, error
         workflow = root / ".github/workflows/ci.yml"
-        condition, databases, commands = pg18_ci(workflow.read_text(encoding="utf-8"), packages)
+        condition, databases, commands = pg18_ci(workflow.read_text(encoding="utf-8"), versions)
         if condition != "unconditional":
             yield workflow, 1, PG18_RULE, f"pg18-integration job is {condition}, must be unconditional"
         for error in pg18_group_errors(data["ci_groups"], destinations, inventory, databases, commands):

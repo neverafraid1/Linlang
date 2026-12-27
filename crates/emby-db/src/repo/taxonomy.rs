@@ -486,8 +486,7 @@ pub async fn list_person_rows_page_fast(
                          AND pc.library_id = ANY($1)
                   )
                   AND (
-                      p.name !~ '[^\x00-\x7F]'
-                      OR LOWER(p.name) COLLATE "C" = translate(p.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C"
+                      LOWER(p.name) COLLATE "C" = translate(p.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C"
                       OR NOT EXISTS (
                           SELECT 1
                             FROM people p2
@@ -570,8 +569,7 @@ pub async fn list_person_page_fast(
                      AND pc.library_id = ANY($1)
               )
               AND (
-                  p.name !~ '[^\x00-\x7F]'
-                  OR LOWER(p.name) COLLATE "C" = translate(p.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C"
+                  LOWER(p.name) COLLATE "C" = translate(p.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C"
                   OR NOT EXISTS (
                       SELECT 1
                         FROM people p2

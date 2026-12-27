@@ -10,17 +10,31 @@ use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+enum Locale {
+    Default,
+    Turkish,
+}
+
 // The dirty marker and the case-insensitive genre namespace are database-wide.
 // Run each fixture independently and clean up even if an assertion panics.
-async fn with_taxonomy_db<F>(check: impl FnOnce(PgPool) -> F + Send + 'static) -> Result<()>
+async fn with_taxonomy_db<F>(
+    locale: Locale,
+    check: impl FnOnce(PgPool) -> F + Send + 'static,
+) -> Result<()>
 where
     F: Future<Output = Result<()>> + Send,
 {
     let admin = emby_db::pool::create_pool(&test_database_url(), 1).await?;
     let name = format!("linlang_b3_t3_{}_test", Uuid::new_v4().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&admin)
-        .await?;
+    let locale_options = match locale {
+        Locale::Default => "",
+        Locale::Turkish => " TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'tr-TR'",
+    };
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE DATABASE {name}{locale_options}"
+    )))
+    .execute(&admin)
+    .await?;
     let options = admin.connect_options().as_ref().clone().database(&name);
     let result = tokio::spawn(async move {
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -42,7 +56,7 @@ where
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn genre_taxonomy_crud_and_scoped_facets_prefixes_ratings_dictionaries() -> Result<()> {
-    with_taxonomy_db(check_facets).await
+    with_taxonomy_db(Locale::Default, check_facets).await
 }
 
 async fn check_genre_rows(pool: &PgPool) -> Result<()> {
@@ -277,9 +291,52 @@ async fn check_facets(pool: PgPool) -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires PostgreSQL with ICU"]
+async fn fast_person_pages_deduplicate_turkish_dotless_i_before_paging() -> Result<()> {
+    with_taxonomy_db(Locale::Turkish, |pool| async move {
+        let library = insert_test_library(&pool, "Turkish", "movies").await;
+        sqlx::query("INSERT INTO people (identity_key, name) VALUES ('a', 'Irmak'), ('b', 'ırmak')")
+            .execute(&pool)
+            .await?;
+        sqlx::query(
+            r#"INSERT INTO media_entities (library_id, name, type, people)
+               VALUES ($1, 'Movie', 'Movie', '[{"Id":"a","Name":"Irmak"},{"Id":"b","Name":"ırmak"}]')"#,
+        )
+        .bind(library)
+        .execute(&pool)
+        .await?;
+
+        // Turkish LOWER maps both names to ırmak. Only 'b' has a matching sort key,
+        // while hydration must still choose the lowest visible identity key 'a'.
+        let libraries = &[library];
+        assert_eq!(taxonomy::count_person_taxonomy_fast(&pool, libraries).await?, 1);
+        for descending in [false, true] {
+            let names = taxonomy::list_person_page_fast(&pool, libraries, descending, 0, 2).await?;
+            assert_eq!(names, ["ırmak"]);
+            let rows =
+                taxonomy::list_person_rows_page_fast(&pool, libraries, descending, 0, 2).await?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].identity_key, "a");
+            assert!(
+                taxonomy::list_person_page_fast(&pool, libraries, descending, 1, 1)
+                    .await?
+                    .is_empty()
+            );
+            assert!(
+                taxonomy::list_person_rows_page_fast(&pool, libraries, descending, 1, 1)
+                    .await?
+                    .is_empty()
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn fast_person_taxonomy_rollup_clean_vs_dirty_and_ascii_sort_page() -> Result<()> {
-    with_taxonomy_db(check_person_rollup).await
+    with_taxonomy_db(Locale::Default, check_person_rollup).await
 }
 
 async fn check_person_rollup(pool: PgPool) -> Result<()> {

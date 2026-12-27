@@ -259,17 +259,28 @@ async fn check_writes(pool: PgPool) -> Result<()> {
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn materialization_waits_for_version_reassignment() -> Result<()> {
-    isolated(check_version_reassignment).await
+    isolated(|pool| check_version_reassignment(pool, false)).await
 }
 
-async fn check_version_reassignment(pool: PgPool) -> Result<()> {
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn materialization_retries_after_cross_library_version_reassignment() -> Result<()> {
+    isolated(|pool| check_version_reassignment(pool, true)).await
+}
+
+async fn check_version_reassignment(pool: PgPool, cross_library: bool) -> Result<()> {
     emby_db::pool::run_migrations(&pool).await?;
     let library = insert_test_library(&pool, "move", "movies").await;
     let mut source = empty_media_insert("Source".into(), "Movie", library);
     source.path = Some("/media/source.mkv".into());
     source.people = json!([{"Id":"old","Name":"Old"}]);
     let (version, old_entity, _) = items::insert_with_status(&pool, &source).await?;
-    let mut target = empty_media_insert("Target".into(), "Movie", library);
+    let destination = if cross_library {
+        insert_test_library(&pool, "destination", "movies").await
+    } else {
+        library
+    };
+    let mut target = empty_media_insert("Target".into(), "Movie", destination);
     target.path = Some("/media/target.mkv".into());
     target.people = json!([{"Id":"new","Name":"New"}]);
     let (_, new_entity, _) = items::insert_with_status(&pool, &target).await?;
@@ -287,13 +298,15 @@ async fn check_version_reassignment(pool: PgPool) -> Result<()> {
             .bind(version)
             .fetch_one(&mut *tx)
             .await?;
-    sqlx::query("UPDATE media_presentations SET entity_id = $1 WHERE id = $2")
+    sqlx::query("UPDATE media_presentations SET entity_id = $1, library_id = $2 WHERE id = $3")
         .bind(new_entity)
+        .bind(destination)
         .bind(presentation)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("UPDATE media_versions SET entity_id = $1 WHERE id = $2")
+    sqlx::query("UPDATE media_versions SET entity_id = $1, library_id = $2 WHERE id = $3")
         .bind(new_entity)
+        .bind(destination)
         .bind(version)
         .execute(&mut *tx)
         .await?;
@@ -608,6 +621,31 @@ async fn check_reads(pool: PgPool) -> Result<()> {
         )
         .await?;
         assert_eq!((page.len(), total), (5, 5));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn credit_writes_lock_library_before_concurrent_delete() -> Result<()> {
+    let pool = crate::common::test_pool_with_size(3).await;
+    for materialize in [true, false] {
+        let library = insert_test_library(&pool, "Credit lock", "movies").await;
+        let mut movie = empty_media_insert("Film".into(), "Movie", library);
+        movie.path = Some(format!("/media/{library}/credits.mkv"));
+        movie.people =
+            json!([{"Id": format!("cast:{library}"), "Name":"Actor", "PublicId":"stale"}]);
+        let version = items::insert(&pool, &movie).await?;
+        crate::common::assert_metadata_serializes_with_delete(&pool, version, &[library], async {
+            if materialize {
+                people::materialize_item_credits(&pool, version).await
+            } else {
+                people::cache_item_person_projection(&pool, version).await
+            }
+        })
+        .await?;
+        people::materialize_item_credits(&pool, version).await?;
+        people::cache_item_person_projection(&pool, version).await?;
     }
     Ok(())
 }

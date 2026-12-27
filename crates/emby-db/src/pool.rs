@@ -1,3 +1,4 @@
+use emby_core::error::AppResult;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::str::FromStr;
@@ -9,7 +10,7 @@ use std::time::Duration;
 /// （无需额外 PgBouncer 代理，避免破坏服务端 prepared statement 缓存与增加网络跳数）。
 /// 调大单连接 prepared statement 缓存至 256 并关闭 `test_before_acquire`，避免每次
 /// 借用连接前多做一次 Ping 往返。
-pub async fn create_pool(database_url: &str, max_connections: u32) -> Result<PgPool, sqlx::Error> {
+pub async fn create_pool(database_url: &str, max_connections: u32) -> AppResult<PgPool> {
     let connect_options = PgConnectOptions::from_str(database_url)?
         .application_name("linlang")
         .statement_cache_capacity(256)
@@ -51,7 +52,7 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateE
 /// Drops and recreates the `public` schema using a dedicated short-lived
 /// connection so a full backup restore can load dumps from older migrations
 /// without failing on newer tables' foreign keys to `users(id)` etc.
-pub async fn reset_public_schema(database_url: &str) -> Result<(), sqlx::Error> {
+pub async fn reset_public_schema(database_url: &str) -> AppResult<()> {
     use sqlx::{Connection, Executor};
 
     let options = PgConnectOptions::from_str(database_url)?;

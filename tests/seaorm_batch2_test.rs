@@ -344,12 +344,7 @@ async fn user_delete_serializes_content_key_merge_before_playstate_locks() {
     };
     let delete_pid = wait_for_blocked_backend(&pool, gate_pid).await;
     let (merged, unlocked) = tokio::join!(
-        async {
-            let mut tx = pool.begin().await?;
-            user_data_key::merge_content_keys_in_tx(&mut tx, &[old], &[new]).await?;
-            tx.commit().await?;
-            Ok::<_, AppError>(())
-        },
+        async { user_data_key::merge_content_keys(&pool, &[old], &[new]).await },
         async {
             wait_for_blocked_backend(&pool, delete_pid).await;
             // Release the barrier before asserting so an inverted lock order
@@ -423,25 +418,39 @@ async fn content_key_merge_takes_key_share_on_each_affected_owner() {
     .await
     .unwrap();
 
-    let mut tx = pool.begin().await.unwrap();
-    user_data_key::merge_content_keys_in_tx(&mut tx, &[old], &[new])
-        .await
-        .unwrap();
-    let owners = [source, target, collection_owner, playlist_owner, unrelated];
-    // KEY SHARE allows non-key updates, but excludes deletion until commit.
-    sqlx::query("SELECT id FROM users WHERE id = ANY($1) FOR NO KEY UPDATE NOWAIT")
-        .bind(&owners[..])
-        .execute(&pool)
-        .await
-        .unwrap();
-    let available: Vec<Uuid> =
-        sqlx::query_scalar("SELECT id FROM users WHERE id = ANY($1) FOR UPDATE SKIP LOCKED")
+    // Hold the first playstate row so the merge is paused after locking all owners.
+    let mut gate = pool.begin().await.unwrap();
+    let pid = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM user_item_data WHERE user_id = $1 AND data_key = $2 FOR UPDATE",
+    )
+    .bind(source)
+    .bind(&old)
+    .fetch_one(&mut *gate)
+    .await
+    .unwrap();
+    let (merged, ()) = tokio::join!(
+        async { user_data_key::merge_content_keys(&pool, &[old], &[new]).await },
+        async {
+            wait_for_blocked_backend(&pool, pid).await;
+            let owners = [source, target, collection_owner, playlist_owner, unrelated];
+            // KEY SHARE allows non-key updates, but excludes deletion until commit.
+            sqlx::query("SELECT id FROM users WHERE id = ANY($1) FOR NO KEY UPDATE NOWAIT")
+                .bind(&owners[..])
+                .execute(&pool)
+                .await
+                .unwrap();
+            let available: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM users WHERE id = ANY($1) FOR UPDATE SKIP LOCKED",
+            )
             .bind(&owners[..])
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(available, [unrelated]);
-    tx.rollback().await.unwrap();
+            assert_eq!(available, [unrelated]);
+            gate.rollback().await.unwrap();
+        }
+    );
+    merged.unwrap();
 }
 
 #[tokio::test]

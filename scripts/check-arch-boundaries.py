@@ -49,6 +49,7 @@ MIGRATED_SEAORM_REPOS = (
     "items/taste.rs",
     "libraries.rs",
     "notifications.rs",
+    "pagination.rs",
     "people.rs",
     "playback_reporting",
     "playlists.rs",
@@ -65,7 +66,9 @@ MIGRATED_SEAORM_REPOS = (
     "taxonomy.rs",
     "track_selections.rs",
     "users.rs",
+    "visibility.rs",
 )
+FORBIDDEN_PUBLIC_SQLX_TYPES = frozenset({"Result", "Error", "Executor", "Transaction"})
 FORBIDDEN_MIGRATED_SQLX_ITEMS = frozenset({
     "query",
     "query_as",
@@ -633,16 +636,28 @@ def strip_local_module_prefix(full: tuple[str, ...]) -> tuple[str, ...]:
     return full
 
 
+def migrated_repo_files(repo_dir: Path, entry: str):
+    """Include both the module file and any submodules under its stem."""
+    stem = entry.removesuffix(".rs")
+    candidate = repo_dir / f"{stem}.rs"
+    if candidate.is_file():
+        yield candidate
+    yield from sorted(path for path in (repo_dir / stem).rglob("*.rs") if path.is_file())
+
+
 def emby_db_public_surface_violations(root: Path):
-    """Prevent `emby-db` from publicly re-exporting `sea_orm` or internal ORM/entity modules."""
+    """Keep ORM types, SQLx execution/errors and migrated row decoders internal."""
     src = root / "crates" / "emby-db" / "src"
     if not src.is_dir():
         return
     private_roots = {
         src / "entities",
         src / "entities_ext.rs",
-        src / "orm.rs",
         src / "projections",
+    }
+    migrated = {
+        path for entry in MIGRATED_SEAORM_REPOS
+        for path in migrated_repo_files(src / "repo", entry)
     }
     for path in sorted(src.rglob("*.rs")):
         if path in private_roots or private_roots.intersection(path.parents):
@@ -651,12 +666,25 @@ def emby_db_public_surface_violations(root: Path):
         pairs = delimiter_pairs(words)
         aliases, bindings = collect_active_bindings(words, lines, pairs, skip_tests=True)
         sea_roots = roots_for("sea_orm", aliases)
+        sqlx_roots = roots_for("sqlx", aliases)
+        sqlx_types = set()
+        from_row = {"FromRow"}
         forbidden_type_locals = set()
         for full, local, line_no, is_ext_pub in bindings:
             stripped = strip_local_module_prefix(full)
             if not stripped:
                 continue
             head = stripped[0]
+            if head in sqlx_roots and len(stripped) > 1:
+                if stripped[-1] == "FromRow":
+                    from_row.add(local)
+                if stripped[-1] in FORBIDDEN_PUBLIC_SQLX_TYPES:
+                    sqlx_types.add(local)
+                    if is_ext_pub:
+                        yield (
+                            path, line_no, "emby-db-no-public-sqlx",
+                            f"emby-db must not publicly re-export sqlx::{stripped[-1]}",
+                        )
             if head in sea_roots and local not in SAFE_SEAORM_VALUE_ALIASES and local not in ("_", "*"):
                 forbidden_type_locals.add(local)
             if head in INTERNAL_EMBY_DB_MODULES and stripped not in ALLOWED_EMBY_DB_INTERNAL_REEXPORTS:
@@ -687,6 +715,18 @@ def emby_db_public_surface_violations(root: Path):
                 if any(test_only(attr) or attr[:3] == ["tokio", "::", "test"] for _, _, attr in attrs):
                     i = skip_test_item(words, pairs, attr_end, attrs[0][1])
                     continue
+                if words[attr_end:attr_end + 2] == ["pub", "struct"] and (
+                    path in migrated or words[attr_end + 2:attr_end + 3] == ["MediaItemRow"]
+                ):
+                    for pos, _, attr in attrs:
+                        if attr[:2] == ["derive", "("] and from_row.intersection(attr):
+                            yield (
+                                path, lines[pos], "emby-db-no-public-sqlx",
+                                "migrated public structs must not derive FromRow",
+                            )
+                if attrs:
+                    i = attr_end
+                    continue
             if word == "pub" and words[i + 1:i + 2] != ["("]:
                 k = i + 1
                 if words[k:k + 1] == ["async"]:
@@ -705,6 +745,15 @@ def emby_db_public_surface_violations(root: Path):
                     end = item_boundary(words, pairs, k + 1)
                     for pos in range(k + 1, min(end, len(words))):
                         tok = words[pos]
+                        if (tok in sqlx_types and words[pos - 1] != "::") or (
+                            tok in sqlx_roots and words[pos + 1:pos + 2] == ["::"]
+                            and pos + 2 < end and words[pos + 2] in FORBIDDEN_PUBLIC_SQLX_TYPES
+                        ):
+                            yield (
+                                path, lines[pos], "emby-db-no-public-sqlx",
+                                f"emby-db public {kw} signature must not expose SQLx errors or executors",
+                            )
+                            break
                         if tok in sea_roots or tok in INTERNAL_EMBY_DB_MODULES or tok in forbidden_type_locals:
                             yield (
                                 path,
@@ -741,14 +790,7 @@ def migrated_repo_violations(root: Path):
     repo_dir = root / "crates" / "emby-db" / "src" / "repo"
     migrated_paths: list[Path] = []
     for entry in MIGRATED_SEAORM_REPOS:
-        stem = entry.removesuffix(".rs")
-        candidate = repo_dir / f"{stem}.rs"
-        matches = []
-        if candidate.is_file():
-            matches.append(candidate)
-        stem_dir = repo_dir / stem
-        if stem_dir.is_dir():
-            matches.extend(sorted(path for path in stem_dir.rglob("*.rs") if path.is_file()))
+        matches = list(migrated_repo_files(repo_dir, entry))
         if not matches:
             yield (
                 repo_dir, 1, "migrated-repo-missing",

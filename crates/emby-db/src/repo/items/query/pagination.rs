@@ -665,9 +665,7 @@ mod tests {
             .replace('"', "");
         for predicate in [
             "media_items.type IN ('Movie', 'Series', 'Episode')",
-            "subs.entity_id = media_items.id",
-            "subs.id = version.id",
-            "subs.has_subtitles = TRUE",
+            "version.has_subtitles = TRUE",
             "jsonb_typeof(media_items.tags) = 'array' AND media_items.tags <> '[]'::jsonb",
             "user_data.playback_position_ticks > 0",
             "user_data.played = FALSE",

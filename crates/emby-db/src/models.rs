@@ -10,7 +10,7 @@ use uuid::Uuid;
 // Media item projection
 // ============================================================
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 pub struct MediaItemRow {
     /// Externally addressable playable/version record.
     pub id: i64,
@@ -70,19 +70,12 @@ pub struct MediaItemRow {
     pub locked_fields: JsonValue,
     pub extra_data: JsonValue,
     // Typed promoted columns (migration 008)
-    #[sqlx(default)]
     pub is_locked: bool,
-    #[sqlx(default)]
     pub tmdb_collection_id: Option<String>,
-    #[sqlx(default)]
     pub tmdb_collection_name: Option<String>,
-    #[sqlx(default)]
     pub strm_target: Option<String>,
-    #[sqlx(default)]
     pub intro_start_ticks: Option<i64>,
-    #[sqlx(default)]
     pub intro_end_ticks: Option<i64>,
-    #[sqlx(default)]
     pub credits_start_ticks: Option<i64>,
 }
 

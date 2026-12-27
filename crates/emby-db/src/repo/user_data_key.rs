@@ -305,7 +305,7 @@ pub fn cross_library_scopes_for_provider_ids(
 
 /// Acquire Tier 1d cross-library `user_data_key` advisory locks in ascending
 /// lexicographic order BEFORE acquiring any Tier 2 row locks.
-pub async fn lock_udk_scopes_advisory(
+pub(crate) async fn lock_udk_scopes_advisory(
     tx: &mut Transaction<'_, Postgres>,
     scopes: &[String],
 ) -> AppResult<()> {
@@ -1124,6 +1124,18 @@ pub async fn resolve_media_refs_locked_in_tx(
     resolve_media_refs_locked_orm(tx.conn(), refs).await
 }
 
+/// Merge inactive aliases into their canonical content keys in one transaction.
+pub async fn merge_content_keys(
+    pool: &PgPool,
+    old_keys: &[String],
+    new_keys: &[String],
+) -> AppResult<()> {
+    let mut tx = pool.begin().await?;
+    merge_content_keys_in_tx(&mut tx, old_keys, new_keys).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Merge `user_item_data`, `collection_items`, and `playlist_items` from `old_keys`
 /// into `new_keys` inside an existing transaction (Tier 3 lock order: strictly after
 /// `media_entities` have already been updated to their new `user_data_key`).
@@ -1133,7 +1145,7 @@ pub async fn resolve_media_refs_locked_in_tx(
 ///    across all three tables; prevents cross-library alias resurrection), and
 /// 2. Actually have rows in at least one state table (zero-lock fast path for
 ///    fresh scrapes).
-pub async fn merge_content_keys_in_tx(
+pub(crate) async fn merge_content_keys_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     old_keys: &[String],
     new_keys: &[String],
@@ -1443,7 +1455,7 @@ pub async fn merge_content_keys_in_tx(
 ///
 /// Callers MUST have already locked all `entity_ids` in ascending UUID order
 /// (Tier 2c) before invoking this function.
-pub async fn sync_locked_entities_user_data_keys(
+pub(crate) async fn sync_locked_entities_user_data_keys(
     tx: &mut Transaction<'_, Postgres>,
     entity_ids: &[i64],
     extra: &KeySyncExtra,
@@ -1584,7 +1596,7 @@ pub async fn sync_locked_entities_user_data_keys(
 /// Migrate absorbed provisional keys from deleted secondary entities into
 /// `target_entity_id`'s `user_data_key` (used by manual version merge AFTER the
 /// unused secondary entities have been deleted).
-pub async fn merge_absorbed_entity_keys_into_target(
+pub(crate) async fn merge_absorbed_entity_keys_into_target(
     tx: &mut Transaction<'_, Postgres>,
     source_keys: &[String],
     target_entity_id: i64,

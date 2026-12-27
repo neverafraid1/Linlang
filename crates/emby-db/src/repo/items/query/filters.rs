@@ -697,17 +697,7 @@ fn stream_condition(q: &ItemQuery) -> Condition {
         }
     }
     match q.has_subtitles {
-        Some(true) => {
-            // Probe both keys of the partial index, matching only the candidate version.
-            let subtitled = Query::select()
-                .expr(Expr::cust("1"))
-                .from_as(MediaVersions, "subs")
-                .and_where(Expr::col(("subs", "entity_id")).equals(("media_items", "id")))
-                .and_where(Expr::col(("subs", "id")).equals(("version", "id")))
-                .and_where(Expr::cust("subs.has_subtitles = TRUE"))
-                .take();
-            cond.add(Expr::exists(subtitled))
-        }
+        Some(true) => cond.add(Expr::cust("version.has_subtitles = TRUE")),
         Some(false) => cond.add(Expr::cust("version.has_subtitles = FALSE")),
         None => cond,
     }

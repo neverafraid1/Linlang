@@ -2,9 +2,8 @@
 
 use emby_core::error::AppResult;
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
-    ExprTrait, FromQueryResult, JoinType, QueryFilter, QueryOrder, QuerySelect, Statement,
-    TransactionTrait,
+    ConnectionTrait, DatabaseTransaction, DbBackend, ExprTrait, FromQueryResult, JoinType,
+    Statement,
     sea_query::{Expr, Query},
 };
 use serde_json::Value;
@@ -16,7 +15,7 @@ use crate::{
         media_versions::{Column as VerCol, Entity as MediaVersions},
     },
     orm::{col_eq_any, orm_db, orm_err},
-    repo::search_index::entity_search_and_sort_keys,
+    repo::{libraries::MetadataTargets, search_index::entity_search_and_sort_keys},
 };
 
 pub struct SeriesHierarchy {
@@ -75,10 +74,8 @@ pub async fn propagate_series_name(
     series_id: i64,
     series_name: &str,
 ) -> AppResult<()> {
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    lock_parent_version(&tx, series_id).await?;
-    let targets = Condition::all().add(EntCol::SeriesId.eq(series_id));
-    propagate_extra_name_in_tx(&tx, targets, "SeriesName", series_name).await?;
+    let (tx, ids) = MetadataTargets::Series.lock(pool, series_id).await?;
+    propagate_extra_name_in_tx(&tx, ids, "SeriesName", series_name).await?;
     tx.commit().await.map_err(orm_err)
 }
 
@@ -87,25 +84,9 @@ pub async fn propagate_season_name(
     season_id: i64,
     season_name: &str,
 ) -> AppResult<()> {
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let season_entity_id = lock_parent_version(&tx, season_id).await?;
-    let targets = Condition::any()
-        .add(EntCol::SeasonId.eq(season_id))
-        .add_option(season_entity_id.map(|id| EntCol::Id.eq(id)));
-    propagate_extra_name_in_tx(&tx, targets, "SeasonName", season_name).await?;
+    let (tx, ids) = MetadataTargets::Season.lock(pool, season_id).await?;
+    propagate_extra_name_in_tx(&tx, ids, "SeasonName", season_name).await?;
     tx.commit().await.map_err(orm_err)
-}
-
-// Tier 2a: hold the parent version FOR SHARE until the search keys are committed.
-async fn lock_parent_version(tx: &DatabaseTransaction, id: i64) -> AppResult<Option<i64>> {
-    MediaVersions::find_by_id(id)
-        .select_only()
-        .column(VerCol::EntityId)
-        .lock_shared()
-        .into_tuple::<i64>()
-        .one(tx)
-        .await
-        .map_err(orm_err)
 }
 
 #[derive(FromQueryResult)]
@@ -119,21 +100,10 @@ struct EntitySearchKeyRow {
 
 async fn propagate_extra_name_in_tx(
     tx: &DatabaseTransaction,
-    targets: Condition,
+    locked_ids: Vec<i64>,
     extra_key: &str,
     new_name: &str,
 ) -> AppResult<()> {
-    // Tier 2c: acquire all entity locks in ascending ID order before updating.
-    let locked_ids = MediaEntities::find()
-        .select_only()
-        .column(EntCol::Id)
-        .filter(targets)
-        .order_by_asc(EntCol::Id)
-        .lock_exclusive()
-        .into_tuple::<i64>()
-        .all(tx)
-        .await
-        .map_err(orm_err)?;
     if locked_ids.is_empty() {
         return Ok(());
     }

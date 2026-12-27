@@ -1,5 +1,9 @@
 //! Repository for `libraries` table.
 
+mod metadata;
+
+pub(super) use metadata::MetadataTargets;
+
 use chrono::Utc;
 use emby_core::error::AppResult;
 use sea_orm::{

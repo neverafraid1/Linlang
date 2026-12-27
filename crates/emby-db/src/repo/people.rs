@@ -3,14 +3,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use emby_core::error::{AppError, AppResult};
+use emby_core::error::AppResult;
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend,
     DbErr, EntityTrait, ExprTrait, FromQueryResult, JoinType, Order, QueryFilter, QuerySelect,
     SelectExt, Statement, TransactionTrait,
     sea_query::{
-        Alias, Asterisk, Expr, Func, OnConflict, PostgresQueryBuilder, Query, SelectStatement,
+        Alias, Asterisk, Expr, Func, OnConflict, Query, SelectStatement,
         extension::postgres::{PgBinOper, PgExpr, PgFunc},
     },
 };
@@ -21,7 +21,6 @@ use uuid::Uuid;
 use crate::{
     entities::{
         media_entities::{Column as EntityCol, Entity as MediaEntities},
-        media_versions::{Column as VersionCol, Entity as MediaVersions},
         people::{Column as Col, Entity as People},
         person_credits::{Column as CreditCol, Entity as Credits},
         person_library_credits::{Column as LibraryCreditCol, Entity as LibraryCredits},
@@ -34,9 +33,9 @@ use crate::{
         person_row_from_model, person_select_list_sql,
     },
     repo::{
-        VisibilityPolicy, can_use_bigram_index, escape_like_substring, normalize_policy_tags,
-        positional_policy_filter, seaorm_visibility_condition, search_index::person_search_text,
-        search_patterns,
+        VisibilityPolicy, can_use_bigram_index, escape_like_substring, libraries::MetadataTargets,
+        normalize_policy_tags, positional_policy_filter, seaorm_visibility_condition,
+        search_index::person_search_text, search_patterns,
     },
 };
 
@@ -315,18 +314,6 @@ async fn person_rows(
     fetch_person_rows_from_select(db, &select).await
 }
 
-fn page_statement(mut select: SelectStatement, start: i64, limit: i64) -> Statement {
-    apply_person_projection(&mut select, Alias::new("person"));
-    // SeaQuery emits LIMIT first. The catalog plan probes replay OFFSET first.
-    let (sql, mut values) = select.build(PostgresQueryBuilder);
-    let offset_slot = values.0.len() + 1;
-    let sql = format!("{sql} OFFSET ${offset_slot} LIMIT ${}", offset_slot + 1);
-    values.0.push(Ord::max(start, 0).into());
-    values.0.push(limit.into());
-    // arch-guard: allow-raw-sql(PG18 OFFSET before LIMIT preserves the catalog plan replay bind order)
-    Statement::from_sql_and_values(DbBackend::Postgres, sql, values)
-}
-
 /// Query a page and optionally count it with the exact same scope.
 #[allow(clippy::too_many_arguments)]
 pub async fn people_page(
@@ -375,7 +362,8 @@ pub async fn people_page(
             descending,
             mixed && favorite.is_none(),
         );
-        fetch_person_rows_from_statement(&db, page_statement(scope, start, limit)).await?
+        scope.limit(limit as u64).offset(Ord::max(start, 0) as u64);
+        person_rows(&db, scope).await?
     };
     let total = match count {
         Some(query) => count_people(&db, &query).await?,
@@ -797,39 +785,24 @@ const PERSON_CREDIT_PROJECTION_AGG_SQL: &str = r#"COALESCE(
     '[]'::jsonb
 )"#;
 
-// Tier 2a: FOR SHARE pins the version's entity_id before any Tier 2c entity
-// lock, so insertion and projection see the same mapping at READ COMMITTED.
-async fn lock_version_for_credits(
-    tx: &DatabaseTransaction,
-    item_id: i64,
-) -> AppResult<Option<i64>> {
-    MediaVersions::find_by_id(item_id)
-        .select_only()
-        .column(VersionCol::EntityId)
-        .lock_shared()
-        .into_tuple::<i64>()
-        .one(tx)
-        .await
-        .map_err(orm_err)
-}
-
 /// Rebuilds the denormalized client projection for one media entity. `Id`
 /// remains the canonical identity key used by `person_credits`; `PublicId`
 /// and `PrimaryImageTag` are read caches that can be regenerated from
 /// `people`.
 pub async fn cache_item_person_projection(pool: &PgPool, item_id: i64) -> AppResult<()> {
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    if let Some(entity_id) = lock_version_for_credits(&tx, item_id).await? {
+    let (tx, entities) = MetadataTargets::Credits.lock(pool, item_id).await?;
+    if let Some(&entity_id) = entities.first() {
         cache_projection(&tx, entity_id).await?;
     }
     tx.commit().await.map_err(orm_err)
 }
 
+// MetadataTargets::Credits holds FOR NO KEY UPDATE until commit, so the
+// projection cannot race an edit of the underlying cast.
 async fn cache_projection(tx: &DatabaseTransaction, entity_id: i64) -> AppResult<()> {
     let sql = format!(
         r#"WITH target AS MATERIALIZED (
                SELECT entity.id,
-                      entity.people AS old_people,
                       (
                           SELECT {PERSON_CREDIT_PROJECTION_AGG_SQL}
                           FROM jsonb_array_elements(
@@ -843,45 +816,25 @@ async fn cache_projection(tx: &DatabaseTransaction, entity_id: i64) -> AppResult
                       ) AS new_people
                FROM media_entities AS entity
                WHERE entity.id = $1
-           ), updated AS (
-               UPDATE media_entities AS entity
-               SET people = target.new_people
-               FROM target
-               WHERE entity.id = target.id
-                 AND entity.people IS NOT DISTINCT FROM target.old_people
-                 AND target.old_people IS DISTINCT FROM target.new_people
-               RETURNING entity.id
            )
-           SELECT EXISTS (
-               SELECT 1 FROM target
-               WHERE old_people IS DISTINCT FROM new_people
-           ) AND NOT EXISTS (SELECT 1 FROM updated)"#
+           UPDATE media_entities AS entity
+           SET people = target.new_people
+           FROM target
+           WHERE entity.id = target.id
+             AND entity.people IS DISTINCT FROM target.new_people"#
     );
-    for _ in 0..4 {
-        // arch-guard: allow-raw-sql(PG18 MATERIALIZED snapshot and optimistic JSONB projection retry)
-        let stmt = Statement::from_sql_and_values(DbBackend::Postgres, &sql, [entity_id.into()]);
-        let conflicted: bool = tx
-            .query_one_raw(stmt)
-            .await
-            .map_err(orm_err)?
-            .ok_or_else(|| orm_err(DbErr::RecordNotFound("missing projection status".into())))?
-            .try_get_by_index(0)
-            .map_err(orm_err)?;
-        if !conflicted {
-            return Ok(());
-        }
-    }
-    Err(AppError::InternalError(
-        "Cast changed repeatedly while refreshing person credits".into(),
-    ))
+    // arch-guard: allow-raw-sql(PG18 MATERIALIZED computes the ordered JSONB projection once)
+    let stmt = Statement::from_sql_and_values(DbBackend::Postgres, sql, [entity_id.into()]);
+    tx.execute_raw(stmt).await.map_err(orm_err)?;
+    Ok(())
 }
 
 /// Materializes any missing canonical person rows for one item's credits and
 /// refreshes its projection cache. This is used by the administrator metadata
 /// editor, whose People payload may introduce identities outside a scrape.
 pub async fn materialize_item_credits(pool: &PgPool, item_id: i64) -> AppResult<()> {
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    if let Some(entity_id) = lock_version_for_credits(&tx, item_id).await? {
+    let (tx, entities) = MetadataTargets::Credits.lock(pool, item_id).await?;
+    if let Some(&entity_id) = entities.first() {
         insert_missing_credits(&tx, entity_id).await?;
         cache_projection(&tx, entity_id).await?;
     }
@@ -889,16 +842,10 @@ pub async fn materialize_item_credits(pool: &PgPool, item_id: i64) -> AppResult<
 }
 
 async fn insert_missing_credits(tx: &DatabaseTransaction, entity_id: i64) -> AppResult<()> {
-    // arch-guard: allow-raw-sql(PG18 lock entity FOR NO KEY UPDATE and expand DISTINCT ON JSONB credits)
+    // arch-guard: allow-raw-sql(PG18 DISTINCT ON expands JSONB credits for the locked entity)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
-        r#"WITH target AS (
-               SELECT entity.people
-               FROM media_entities AS entity
-               WHERE entity.id = $1
-               FOR NO KEY UPDATE OF entity
-           )
-           INSERT INTO people (identity_key, name, provider_ids, image_url)
+        r#"INSERT INTO people (identity_key, name, provider_ids, image_url)
            SELECT DISTINCT ON (BTRIM(credit.value->>'Id'))
                   BTRIM(credit.value->>'Id'),
                   BTRIM(credit.value->>'Name'),
@@ -908,12 +855,13 @@ async fn insert_missing_credits(tx: &DatabaseTransaction, entity_id: i64) -> App
                       ELSE '{}'::jsonb
                   END,
                   NULLIF(BTRIM(credit.value->>'ImageUrl'), '')
-           FROM target AS entity
+           FROM media_entities AS entity
            CROSS JOIN LATERAL jsonb_array_elements(
                CASE WHEN jsonb_typeof(entity.people) = 'array'
                     THEN entity.people ELSE '[]'::jsonb END
            ) AS credit(value)
-           WHERE NULLIF(BTRIM(credit.value->>'Id'), '') IS NOT NULL
+           WHERE entity.id = $1
+             AND NULLIF(BTRIM(credit.value->>'Id'), '') IS NOT NULL
              AND NULLIF(BTRIM(credit.value->>'Name'), '') IS NOT NULL
            ORDER BY BTRIM(credit.value->>'Id')
            ON CONFLICT (identity_key) DO NOTHING
@@ -1037,7 +985,7 @@ async fn repair_projections(tx: &DatabaseTransaction) -> AppResult<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PortraitSnapshot {
     pub identity_key: String,
     image_path: Option<String>,

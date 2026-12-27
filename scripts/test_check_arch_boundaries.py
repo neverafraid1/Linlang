@@ -553,6 +553,56 @@ const EXAMPLE: &str = r#"#[allow(clippy::cognitive_complexity)]"#;
             for entry in entries[1:]
         ])
 
+    def test_emby_db_rejects_public_sqlx_types(self) -> None:
+        path = "crates/emby-db/src/repo/other.rs"
+        for source in (
+            "pub fn bad_one() -> sqlx::Result<()> { todo!() }",
+            "pub fn bad_two() -> Result<(), sqlx::Error> { todo!() }",
+            "pub async fn bad<E: sqlx::Executor<'static>>(db: E) {}",
+            "use sqlx as pg; pub type Tx = pg::Transaction<'static, pg::Postgres>;",
+            "use sqlx::{Error as DbError}; pub fn bad() -> DbError { todo!() }",
+            "pub use sqlx::Result as DbResult;",
+        ):
+            with self.subTest(source=source):
+                self.write(path, source)
+                self.assert_violation(path, 1, "emby-db-no-public-sqlx")
+
+    def test_emby_db_accepts_pool_and_private_sqlx_errors(self) -> None:
+        self.write("crates/emby-db/src/repo/people.rs", """\
+use sqlx::PgPool;
+pub async fn read(pool: &PgPool) -> AppResult<()> { todo!() }
+pub async fn write(pool: &sqlx::PgPool) -> AppResult<()> { todo!() }""")
+        for module in ("orm", "pool"):
+            self.write(f"crates/emby-db/src/{module}.rs", """\
+use sqlx::Error;
+pub fn convert() -> AppResult<()> { Err(sqlx::Error::RowNotFound.into()) }
+pub(crate) fn private() -> Result<(), Error> { todo!() }""")
+        self.assert_clean()
+
+    def test_emby_db_rejects_public_from_row_on_migrated_structs(self) -> None:
+        src = "crates/emby-db/src"
+        for relative, source in (
+            ("models.rs", "#[derive(Debug, FromRow)] pub struct MediaItemRow {}"),
+            ("models.rs", "use sqlx::FromRow as Row; #[derive(Row)] pub struct MediaItemRow {}"),
+            ("repo/people.rs", "#[derive(Debug, FromRow)] pub struct PersonRow {}"),
+            ("repo/items/query/sub.rs", "#[derive(sqlx::FromRow)] pub struct Item {}"),
+        ):
+            with self.subTest(relative=relative, source=source):
+                path = f"{src}/{relative}"
+                self.write(path, source)
+                self.assert_violation(path, 1, "emby-db-no-public-sqlx")
+                self.write(path, "")
+        self.write(f"{src}/models.rs", "#[derive(FromRow)] pub struct LegacyRow {}")
+        self.assert_clean()
+
+    def test_pagination_and_visibility_are_guarded(self) -> None:
+        for name in ("pagination.rs", "visibility.rs"):
+            with self.subTest(name=name):
+                path = f"crates/emby-db/src/repo/{name}"
+                self.write(path, 'fn f() { sqlx::query("SELECT 1"); }')
+                self.assert_violation(path, 1, "migrated-repo-no-sqlx")
+                self.write(path, "")
+
     def test_emby_db_projections_must_stay_internal(self) -> None:
         db_lib = "crates/emby-db/src/lib.rs"
         self.write(db_lib, "pub mod projections;")

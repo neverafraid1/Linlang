@@ -814,6 +814,84 @@ async fn http_heartbeats_flush_progress_and_activity() -> Result<(), Box<dyn std
     Ok(())
 }
 
+pub async fn wait_for_blocked_query(
+    conn: &mut sqlx::PgConnection,
+    blocker: i32,
+) -> anyhow::Result<(i32, String)> {
+    for _ in 0..500 {
+        sqlx::query("SELECT pg_stat_clear_snapshot()")
+            .execute(&mut *conn)
+            .await?;
+        if let Some(peer) = sqlx::query_as(
+            "SELECT pid, query FROM pg_stat_activity
+             WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(blocker)
+        .fetch_optional(&mut *conn)
+        .await?
+        {
+            return Ok(peer);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    anyhow::bail!("no session blocked by backend {blocker}")
+}
+
+/// Hold the version as a barrier between two repository sessions. The writer
+/// must protect every target library before it can reach the version. Deletion
+/// must then wait on the library itself, before entering the cascade.
+pub async fn assert_metadata_serializes_with_delete(
+    pool: &sqlx::PgPool,
+    version: i64,
+    libraries: &[i64],
+    write: impl Future<Output = AppResult<()>>,
+) -> anyhow::Result<()> {
+    use emby_db::repo::libraries;
+
+    let mut barrier = pool.begin().await?;
+    let pid =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM media_versions WHERE id = $1 FOR UPDATE")
+            .bind(version)
+            .fetch_one(&mut *barrier)
+            .await?;
+    let (written, deleted) = tokio::join!(write, async {
+        let (writer, query) = wait_for_blocked_query(&mut barrier, pid).await?;
+        assert!(
+            query.contains("media_versions") && query.contains("FOR SHARE"),
+            "{query}"
+        );
+        // KEY SHARE must remain compatible with ordinary library edits.
+        sqlx::query("SELECT id FROM libraries WHERE id = ANY($1) FOR NO KEY UPDATE NOWAIT")
+            .bind(libraries)
+            .execute(pool)
+            .await?;
+        let unlocked: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM libraries WHERE id = ANY($1) FOR UPDATE SKIP LOCKED",
+        )
+        .bind(libraries)
+        .fetch_all(&mut *barrier)
+        .await?;
+        assert!(unlocked.is_empty(), "missing library locks: {unlocked:?}");
+
+        let (deleted, released) = tokio::join!(libraries::delete(pool, libraries[0]), async {
+            let (_, query) = wait_for_blocked_query(&mut barrier, writer).await?;
+            assert!(
+                query.contains("libraries") && query.contains("FOR UPDATE"),
+                "{query}"
+            );
+            barrier.commit().await?;
+            anyhow::Ok(())
+        });
+        released?;
+        deleted?;
+        anyhow::Ok(())
+    });
+    written?;
+    deleted?;
+    assert!(libraries::get_by_id(pool, libraries[0]).await?.is_none());
+    Ok(())
+}
+
 #[cfg(test)]
 mod disposable_db_guard_tests {
     use super::*;

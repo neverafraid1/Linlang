@@ -1169,9 +1169,7 @@ async fn test_pg18_planner_uses_pruned_partial_indexes() {
         "expected partial media_entities_normalized_tags_idx under generic plan, got:\n{p_tags}"
     );
 
-    // HasSubtitles = true uses partial media_versions_has_subtitles_idx on the
-    // exact items/query.rs join shape (entity_id join without version.library_id
-    // filter) even under forced generic prepared plans.
+    // Keep the minimal join as a baseline for the full page query below.
     sqlx::query(
         "PREPARE has_sub_plan(bigint) AS \
          SELECT version.id, media_items.name \
@@ -1192,6 +1190,45 @@ async fn test_pg18_planner_uses_pruned_partial_indexes() {
     assert!(
         p_subs.contains("media_versions_has_subtitles_idx"),
         "expected partial media_versions_has_subtitles_idx under generic prepared plan, got:\n{p_subs}"
+    );
+
+    // Replay the actual production page with the original parameter placeholders.
+    use sqlx::Row;
+    clear_search_statements(&capture).await;
+    let query = ItemQuery {
+        library_id: Some(lib_id),
+        item_type: Some("Movie".into()),
+        has_subtitles: Some(true),
+        skip_total_count: true,
+        limit: Some(20),
+        ..Default::default()
+    };
+    let result = items::query_items(&capture, &query).await.unwrap();
+    assert_eq!(result.items.len(), 1);
+    assert_eq!(result.items[0].id, movie_id);
+    let statements: Vec<String> = sqlx::query_scalar(
+        "SELECT statement FROM pg_prepared_statements
+         WHERE statement LIKE '%media_versions%' AND statement NOT LIKE '%pg_prepared_statements%'",
+    )
+    .fetch_all(&capture)
+    .await
+    .unwrap();
+    assert_eq!(statements.len(), 1, "{statements:#?}");
+    let sql = &statements[0];
+    assert!(sql.contains("version.has_subtitles = TRUE"), "{sql}");
+    let plan = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (GENERIC_PLAN, COSTS OFF) {sql}"
+    )))
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| row.get::<&str, _>(0))
+    .collect::<Vec<_>>()
+    .join("\n");
+    assert!(
+        plan.contains("media_versions_has_subtitles_idx"),
+        "expected subtitle index for query_items under a generic plan:\n{sql}\n{plan}"
     );
     // Also verify the index key leads with entity_id (not library_id) so cross-library
     // and entity-joined queries never skip-scan library_id.
@@ -1671,7 +1708,7 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
             0,
             20,
         ),
-        [&visible, actor, &pattern, 0_i64, 20_i64],
+        [&visible, actor, &pattern, 20_i64, 0_i64],
         1,
         credit_index,
         fetch_all,

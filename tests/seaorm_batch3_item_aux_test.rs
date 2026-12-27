@@ -232,3 +232,113 @@ async fn library_item_counts_fast_vs_filtered_and_user_taste_profile_episode_rol
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn name_propagation_locks_parent_and_child_libraries_before_concurrent_delete() -> Result<()>
+{
+    let pool = test_pool_with_size(3).await;
+    for season in [false, true] {
+        // A child can reference a version in a different library. Create its
+        // library first so the parent is not the first lock in ID order.
+        let child = insert_test_library(&pool, "Child", "tvshows").await;
+        let parent = insert_test_library(&pool, "Parent", "tvshows").await;
+        let (series_id, _) =
+            insert_test_series_and_episodes(&pool, parent, "Original", unique_tmdb_id(), 0, &[])
+                .await;
+        let mut folder = empty_media_insert("Season 1".into(), "Season", parent);
+        folder.is_folder = true;
+        folder.is_synthetic = true;
+        folder.parent_id = Some(series_id);
+        folder.series_id = Some(series_id);
+        folder.index_number = Some(1);
+        let season_id = items::insert(&pool, &folder).await?;
+        sqlx::query(
+            "INSERT INTO media_entities (library_id, type, name, series_id, season_id)
+             VALUES ($1, 'Episode', 'Child', $2, $3)",
+        )
+        .bind(child)
+        .bind(series_id)
+        .bind(season_id)
+        .execute(&pool)
+        .await?;
+        let version = if season { season_id } else { series_id };
+        crate::common::assert_metadata_serializes_with_delete(
+            &pool,
+            version,
+            &[parent, child],
+            async {
+                if season {
+                    items::propagate_season_name(&pool, season_id, "New season").await
+                } else {
+                    items::propagate_series_name(&pool, series_id, "New series").await
+                }
+            },
+        )
+        .await?;
+        let extra: Value =
+            sqlx::query_scalar("SELECT extra_data FROM media_entities WHERE library_id = $1")
+                .bind(child)
+                .fetch_one(&pool)
+                .await?;
+        if season {
+            assert_eq!(extra["SeasonName"], "New season");
+        } else {
+            assert_eq!(extra["SeriesName"], "New series");
+        }
+        items::propagate_series_name(&pool, series_id, "Deleted").await?;
+        items::propagate_season_name(&pool, season_id, "Deleted").await?;
+        emby_db::repo::libraries::delete(&pool, child).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn series_propagation_retries_when_a_child_moves_while_waiting() -> Result<()> {
+    let pool = test_pool_with_size(2).await;
+    let parent = insert_test_library(&pool, "Before", "tvshows").await;
+    let destination = insert_test_library(&pool, "After", "tvshows").await;
+    let (series, _) =
+        insert_test_series_and_episodes(&pool, parent, "Series", unique_tmdb_id(), 0, &[]).await;
+    let child: i64 = sqlx::query_scalar(
+        "INSERT INTO media_entities (library_id, type, name, series_id)
+         VALUES ($1, 'Episode', 'Moving', $2) RETURNING id",
+    )
+    .bind(parent)
+    .bind(series)
+    .fetch_one(&pool)
+    .await?;
+    let mut barrier = pool.begin().await?;
+    let pid =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM media_versions WHERE id = $1 FOR UPDATE")
+            .bind(series)
+            .fetch_one(&mut *barrier)
+            .await?;
+    let (written, moved) = tokio::join!(
+        items::propagate_series_name(&pool, series, "Renamed"),
+        async {
+            crate::common::wait_for_blocked_query(&mut barrier, pid).await?;
+            sqlx::query("UPDATE media_entities SET library_id = $1 WHERE id = $2")
+                .bind(destination)
+                .bind(child)
+                .execute(&mut *barrier)
+                .await?;
+            barrier.commit().await?;
+            anyhow::Ok(())
+        }
+    );
+    moved?;
+    written?;
+    let name: String = sqlx::query_scalar(
+        "SELECT extra_data->>'SeriesName' FROM media_entities WHERE id = $1 AND library_id = $2",
+    )
+    .bind(child)
+    .bind(destination)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(name, "Renamed");
+    emby_db::repo::libraries::delete(&pool, parent).await?;
+    emby_db::repo::libraries::delete(&pool, destination).await?;
+    Ok(())
+}

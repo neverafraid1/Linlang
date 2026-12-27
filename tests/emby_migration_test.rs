@@ -1687,22 +1687,17 @@ async fn test_emby_migration_deferred_attach_preserves_manual_mark_unplayed_zero
     .await
     .unwrap();
 
-    // 4. Subsequent scraping promotes `old_key` -> `target_key` via `merge_content_keys_in_tx`.
-    let mut tx = pool.begin().await.unwrap();
-    sqlx::query("UPDATE media_entities SET user_data_key = $1 WHERE user_data_key = $2")
-        .bind(&target_key)
-        .bind(&old_key)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    emby_db::repo::user_data_key::merge_content_keys_in_tx(
-        &mut tx,
-        &[old_key],
-        std::slice::from_ref(&target_key),
+    // 4. Let the actual metadata write promote the provisional key and merge state atomically.
+    emby_db::repo::items::update_metadata(
+        &pool,
+        movie_ver,
+        &emby_db::repo::items::MediaItemUpdate {
+            provider_ids: Some(json!({"Tmdb": tmdb})),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
-    tx.commit().await.unwrap();
 
     // 5. Final state MUST preserve manual Mark Unplayed (played=false, play_count=0, last_played_date=NULL)
     //    while merging is_favorite=true!
@@ -6188,7 +6183,6 @@ mod verified_playback {
             format!("entity:9{}", unique_tmdb()),
             format!("movie:imdb:tt{}", unique_tmdb()),
         ];
-        let mut tx = pool.begin().await.unwrap();
         sqlx::query(
             "INSERT INTO user_item_data (user_id, data_key, played, play_count, is_favorite)
              VALUES ($1, $2, FALSE, 0, TRUE), ($1, $3, TRUE, 3, FALSE)",
@@ -6196,13 +6190,12 @@ mod verified_playback {
         .bind(user)
         .bind(&old[0])
         .bind(&old[1])
-        .execute(&mut *tx)
+        .execute(&pool)
         .await
         .unwrap();
-        user_data_key::merge_content_keys_in_tx(&mut tx, &old, &[key.clone(), key.clone()])
+        user_data_key::merge_content_keys(&pool, &old, &[key.clone(), key.clone()])
             .await
             .unwrap();
-        tx.commit().await.unwrap();
         let rows: Vec<(String, bool, i32, bool)> = sqlx::query_as(
             "SELECT data_key, played, play_count, is_favorite
              FROM user_item_data WHERE user_id = $1",
@@ -6223,7 +6216,6 @@ mod verified_playback {
         let watched = format!("movie:tmdb:{suffix}1");
         let reset = format!("movie:tmdb:{suffix}2");
         let new = [watched.clone(), watched.clone(), reset.clone(), reset];
-        let mut tx = pool.begin().await.unwrap();
         sqlx::query(
             "INSERT INTO user_item_data
                 (user_id, data_key, played, play_count, hide_from_resume,
@@ -6238,13 +6230,12 @@ mod verified_playback {
         .bind(&old[1])
         .bind(&old[2])
         .bind(&old[3])
-        .execute(&mut *tx)
+        .execute(&pool)
         .await
         .unwrap();
-        user_data_key::merge_content_keys_in_tx(&mut tx, &old, &new)
+        user_data_key::merge_content_keys(&pool, &old, &new)
             .await
             .unwrap();
-        tx.commit().await.unwrap();
         let row: (i32, bool) = sqlx::query_as(
             "SELECT play_count, hide_from_resume FROM user_item_data
              WHERE user_id = $1 AND data_key = $2",

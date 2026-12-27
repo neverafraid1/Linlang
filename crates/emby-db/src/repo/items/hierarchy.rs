@@ -6,10 +6,28 @@ use sqlx::PgPool;
 use std::collections::HashMap;
 use uuid::Uuid;
 
-use super::select_cols_for;
-use crate::models::MediaItemRow;
+use crate::{
+    entities::{
+        images::{Column as ImageCol, Entity as Images},
+        media_entities::{Column as EntCol, Entity as MediaEntities},
+        media_versions::{Column as VerCol, Entity as MediaVersions},
+    },
+    models::MediaItemRow,
+    orm::{col_eq_any, orm_db, orm_err},
+    projections::media_item::{
+        fetch_counted_media_items_from_statement, media_item_select_list_sql,
+    },
+    repo::{
+        VisibilityPolicy, positional_policy_filter, seaorm_visibility_condition,
+        tag_policy_filter_sql,
+    },
+};
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, DbBackend, FromQueryResult, Statement, Value,
+    sea_query::{Expr, Query},
+};
 
-#[derive(Debug, Clone, Copy, sqlx::FromRow)]
+#[derive(Debug, Clone, Copy)]
 pub struct TvFolderCountRow {
     pub item_id: i64,
     pub child_count: i64,
@@ -17,6 +35,29 @@ pub struct TvFolderCountRow {
     pub series_season_count: i64,
     pub series_episode_count: i64,
     pub unplayed_item_count: i64,
+}
+
+#[derive(FromQueryResult)]
+struct TvFolderCountQueryRow {
+    item_id: i64,
+    child_count: i64,
+    recursive_item_count: i64,
+    series_season_count: i64,
+    series_episode_count: i64,
+    unplayed_item_count: i64,
+}
+
+impl From<TvFolderCountQueryRow> for TvFolderCountRow {
+    fn from(row: TvFolderCountQueryRow) -> Self {
+        Self {
+            item_id: row.item_id,
+            child_count: row.child_count,
+            recursive_item_count: row.recursive_item_count,
+            series_season_count: row.series_season_count,
+            series_episode_count: row.series_episode_count,
+            unplayed_item_count: row.unplayed_item_count,
+        }
+    }
 }
 
 /// Fetch one representative Episode file path for each requested Series/Season
@@ -29,7 +70,9 @@ pub async fn get_tv_folder_child_paths(
     if series_ids.is_empty() && season_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows = sqlx::query_as::<_, (i64, Option<String>)>(
+    // arch-guard: allow-raw-sql(UNNEST retains empty TV folders for correlated first-path probes)
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
         r#"SELECT target.id AS item_id,
                   (
                       SELECT version.path FROM media_versions version
@@ -51,12 +94,15 @@ pub async fn get_tv_folder_child_paths(
                       LIMIT 1
                   ) AS child_path
            FROM unnest($2::bigint[]) AS target(id)"#,
-    )
-    .bind(series_ids)
-    .bind(season_ids)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows.into_iter().collect())
+        [series_ids.to_vec().into(), season_ids.to_vec().into()],
+    );
+    orm_db(pool)
+        .query_all_raw(stmt)
+        .await
+        .map_err(orm_err)?
+        .into_iter()
+        .map(|row| row.try_get_many_by_index().map_err(orm_err))
+        .collect()
 }
 
 /// Fetch ordered backdrop image tags stored in `images` for Series items whose
@@ -65,24 +111,32 @@ pub async fn get_series_backdrop_tags(
     pool: &PgPool,
     series_ids: &[i64],
 ) -> AppResult<HashMap<i64, Vec<String>>> {
+    use sea_orm::ExprTrait;
     if series_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows = sqlx::query_as::<_, (i64, Vec<String>)>(
-        r#"SELECT version.id AS item_id,
-                  ARRAY_AGG(image.tag ORDER BY image.image_index ASC) AS backdrop_tags
-           FROM media_versions version
-           JOIN images image
-             ON image.owner_type = 'Entity'
-            AND image.owner_id = version.entity_id
-            AND image.image_type IN ('Backdrop', 'backdrop')
-           WHERE version.id = ANY($1)
-           GROUP BY version.id"#,
-    )
-    .bind(series_ids)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows.into_iter().collect())
+    let query = Query::select()
+        .column((MediaVersions, VerCol::Id))
+        .expr(Expr::cust(
+            "ARRAY_AGG(images.tag ORDER BY images.image_index ASC)",
+        ))
+        .from(MediaVersions)
+        .inner_join(
+            Images,
+            Expr::col((Images, ImageCol::OwnerId)).equals((MediaVersions, VerCol::EntityId)),
+        )
+        .and_where(Expr::col((Images, ImageCol::OwnerType)).eq(Expr::Constant("Entity".into())))
+        .and_where(Expr::col((Images, ImageCol::ImageType)).is_in(["Backdrop", "backdrop"]))
+        .and_where(col_eq_any(VerCol::Id, series_ids.to_vec()))
+        .group_by_col((MediaVersions, VerCol::Id))
+        .to_owned();
+    orm_db(pool)
+        .query_all(&query)
+        .await
+        .map_err(orm_err)?
+        .into_iter()
+        .map(|row| row.try_get_many_by_index().map_err(orm_err))
+        .collect()
 }
 
 /// Collect fallback people arrays from Seasons/Episodes for Series whose own
@@ -94,7 +148,9 @@ pub async fn get_series_child_people(
     if series_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = sqlx::query_as::<_, (i64, JsonValue)>(
+    // arch-guard: allow-raw-sql(Partitioned row_number caps fallback people at 25 children per series)
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
         r#"WITH ranked AS (
                SELECT entity.series_id AS item_id, entity.people,
                       row_number() OVER (
@@ -107,11 +163,15 @@ pub async fn get_series_child_people(
                  AND jsonb_typeof(entity.people) = 'array' AND jsonb_array_length(entity.people) > 0
            )
            SELECT item_id, people FROM ranked WHERE row_number <= 25 ORDER BY item_id, row_number"#,
-    )
-    .bind(series_ids)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
+        [series_ids.to_vec().into()],
+    );
+    orm_db(pool)
+        .query_all_raw(stmt)
+        .await
+        .map_err(orm_err)?
+        .into_iter()
+        .map(|row| row.try_get_many_by_index().map_err(orm_err))
+        .collect()
 }
 
 /// Average episode runtime ticks for Series/Season items lacking an explicit
@@ -124,12 +184,9 @@ pub async fn get_tv_folder_avg_runtimes(
     if series_ids.is_empty() && season_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    #[derive(sqlx::FromRow)]
-    struct RuntimeRow {
-        item_id: i64,
-        run_time_ticks: Option<i64>,
-    }
-    let rows = sqlx::query_as::<_, RuntimeRow>(
+    // arch-guard: allow-raw-sql(UNNEST keeps requested series and seasons with no episode runtimes)
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
         r#"SELECT target.id AS item_id, AVG(version.run_time_ticks)::BIGINT AS run_time_ticks
            FROM unnest($1::bigint[]) AS target(id)
            LEFT JOIN media_entities entity
@@ -143,15 +200,15 @@ pub async fn get_tv_folder_avg_runtimes(
              ON entity.type = 'Episode' AND entity.season_id = target.id
            LEFT JOIN media_versions version ON version.entity_id = entity.id
            GROUP BY target.id"#,
-    )
-    .bind(series_ids)
-    .bind(season_ids)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows
+        [series_ids.to_vec().into(), season_ids.to_vec().into()],
+    );
+    orm_db(pool)
+        .query_all_raw(stmt)
+        .await
+        .map_err(orm_err)?
         .into_iter()
-        .map(|row| (row.item_id, row.run_time_ticks))
-        .collect())
+        .map(|row| row.try_get_many_by_index().map_err(orm_err))
+        .collect()
 }
 
 /// Compute season/episode/unplayed child counts for Series and Season folders
@@ -164,10 +221,11 @@ pub async fn get_tv_folder_counts(
     series_ids: &[i64],
     season_ids: &[i64],
     user_id: Uuid,
-    policy: crate::repo::VisibilityPolicy<'_>,
+    policy: VisibilityPolicy<'_>,
 ) -> AppResult<HashMap<i64, TvFolderCountRow>> {
+    let db = orm_db(pool);
     let mut results = HashMap::with_capacity(series_ids.len() + season_ids.len());
-    let (normalized_tags, policy_filter) = crate::repo::positional_policy_filter(
+    let (normalized_tags, policy_filter) = positional_policy_filter(
         "entity",
         3,
         policy.blocked_tags,
@@ -175,8 +233,11 @@ pub async fn get_tv_folder_counts(
     );
 
     if !series_ids.is_empty() {
-        let rows = sqlx::query_as::<_, TvFolderCountRow>(trusted_sql!(
-            r#"SELECT target.id AS item_id,
+        // arch-guard: allow-raw-sql(UNNEST retains zero counts for every requested series after policy filtering)
+        let stmt = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            format!(
+                r#"SELECT target.id AS item_id,
                       0::BIGINT AS child_count,
                       0::BIGINT AS recursive_item_count,
                       COUNT(entity.id) FILTER (WHERE entity.type = 'Season')::BIGINT AS series_season_count,
@@ -195,23 +256,31 @@ pub async fn get_tv_folder_counts(
                LEFT JOIN media_entities entity
                  ON entity.series_id = target.id
                 AND {policy_filter}
-               GROUP BY target.id"#,
-        ))
-        .bind(series_ids)
-        .bind(user_id)
-        .bind(policy.parental_rating_limit)
-        .bind(normalized_tags.as_deref())
-        .bind(policy.tag_blocking_mode_inclusive)
-        .fetch_all(pool)
-        .await?;
-        for row in rows {
-            results.insert(row.item_id, row);
+               GROUP BY target.id"#
+            ),
+            [
+                series_ids.to_vec().into(),
+                user_id.into(),
+                policy.parental_rating_limit.into(),
+                normalized_tags.clone().into(),
+                policy.tag_blocking_mode_inclusive.into(),
+            ],
+        );
+        for row in TvFolderCountQueryRow::find_by_statement(stmt)
+            .all(&db)
+            .await
+            .map_err(orm_err)?
+        {
+            results.insert(row.item_id, row.into());
         }
     }
 
     if !season_ids.is_empty() {
-        let rows = sqlx::query_as::<_, TvFolderCountRow>(trusted_sql!(
-            r#"SELECT target.id AS item_id,
+        // arch-guard: allow-raw-sql(UNNEST retains zero counts for every requested season after policy filtering)
+        let stmt = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            format!(
+                r#"SELECT target.id AS item_id,
                       COUNT(entity.id)::BIGINT AS child_count,
                       COUNT(entity.id)::BIGINT AS recursive_item_count,
                       0::BIGINT AS series_season_count,
@@ -230,17 +299,22 @@ pub async fn get_tv_folder_counts(
                  ON entity.type = 'Episode'
                 AND (entity.parent_id = target.id OR entity.season_id = target.id)
                 AND {policy_filter}
-               GROUP BY target.id"#,
-        ))
-        .bind(season_ids)
-        .bind(user_id)
-        .bind(policy.parental_rating_limit)
-        .bind(normalized_tags.as_deref())
-        .bind(policy.tag_blocking_mode_inclusive)
-        .fetch_all(pool)
-        .await?;
-        for row in rows {
-            results.insert(row.item_id, row);
+               GROUP BY target.id"#
+            ),
+            [
+                season_ids.to_vec().into(),
+                user_id.into(),
+                policy.parental_rating_limit.into(),
+                normalized_tags.into(),
+                policy.tag_blocking_mode_inclusive.into(),
+            ],
+        );
+        for row in TvFolderCountQueryRow::find_by_statement(stmt)
+            .all(&db)
+            .await
+            .map_err(orm_err)?
+        {
+            results.insert(row.item_id, row.into());
         }
     }
 
@@ -252,44 +326,31 @@ pub async fn get_tv_folder_counts(
 pub async fn get_library_root_entity_counts(
     pool: &PgPool,
     library_ids: &[i64],
-    policy: crate::repo::VisibilityPolicy<'_>,
+    policy: VisibilityPolicy<'_>,
 ) -> AppResult<HashMap<i64, (i64, i64, i64)>> {
     if library_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let (normalized_tags, policy_filter) = crate::repo::positional_policy_filter(
-        "entity",
-        2,
-        policy.blocked_tags,
-        policy.tag_blocking_mode_inclusive,
-    );
-    let rows: Vec<(i64, i64, i64, i64)> = sqlx::query_as(trusted_sql!(
-        r#"SELECT entity.library_id,
-                  COUNT(*) FILTER (WHERE entity.type = 'Movie') AS movie_count,
-                  COUNT(*) FILTER (WHERE entity.type = 'Series') AS series_count,
-                  COUNT(*) FILTER (WHERE entity.parent_id IS NULL) AS root_count
-           FROM media_entities AS entity
-           WHERE entity.library_id = ANY($1)
-             AND {policy_filter}
-           GROUP BY entity.library_id"#,
-    ))
-    .bind(library_ids)
-    .bind(policy.parental_rating_limit)
-    .bind(normalized_tags.as_deref())
-    .bind(policy.tag_blocking_mode_inclusive)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows
+    let query = Query::select()
+        .column(EntCol::LibraryId)
+        .expr(Expr::cust("COUNT(*) FILTER (WHERE type = 'Movie')"))
+        .expr(Expr::cust("COUNT(*) FILTER (WHERE type = 'Series')"))
+        .expr(Expr::cust("COUNT(*) FILTER (WHERE parent_id IS NULL)"))
+        .from(MediaEntities)
+        .and_where(col_eq_any(EntCol::LibraryId, library_ids.to_vec()))
+        .cond_where(seaorm_visibility_condition("media_entities", policy))
+        .group_by_col(EntCol::LibraryId)
+        .to_owned();
+    orm_db(pool)
+        .query_all(&query)
+        .await
+        .map_err(orm_err)?
         .into_iter()
-        .map(|(library_id, movies, series, roots)| (library_id, (movies, series, roots)))
-        .collect())
-}
-
-#[derive(sqlx::FromRow)]
-struct CountedMediaItemRow {
-    __total_count: i64,
-    #[sqlx(flatten)]
-    item: MediaItemRow,
+        .map(|row| {
+            let (library, movies, series, roots) = row.try_get_many_by_index().map_err(orm_err)?;
+            Ok((library, (movies, series, roots)))
+        })
+        .collect()
 }
 
 /// Emby's Next Up feed for a single explicitly selected series: returns every
@@ -340,15 +401,15 @@ pub async fn get_next_up_for_series_projected(
     if !include_total_count && limit <= 0 {
         return Ok((Vec::new(), 0));
     }
-    let select_cols = select_cols_for(lite_projection);
+    let select_cols = media_item_select_list_sql("media_items", "version", lite_projection);
     let count_sql = if include_total_count {
         "COUNT(*) OVER ()"
     } else {
         "0::bigint"
     };
     let (normalized_tags, candidate_policy_filter) =
-        crate::repo::positional_policy_filter("media_items", 4, policy_tags, policy_inclusive);
-    let watched_tag_filter = crate::repo::tag_policy_filter_sql(
+        positional_policy_filter("media_items", 4, policy_tags, policy_inclusive);
+    let watched_tag_filter = tag_policy_filter_sql(
         "media_items",
         "$5",
         "$6",
@@ -413,37 +474,24 @@ pub async fn get_next_up_for_series_projected(
     );
     let safe_limit = limit.max(0);
     let safe_start = start_index.max(0);
-    let counted_rows = sqlx::query_as::<_, CountedMediaItemRow>(sqlx::AssertSqlSafe(rows_sql))
-        .bind(user_id)
-        .bind(series_id)
-        .bind(visible_library_ids)
-        .bind(rating_limit)
-        .bind(normalized_tags.as_deref())
-        .bind(policy_inclusive)
-        .bind(safe_limit)
-        .bind(safe_start)
-        .fetch_all(pool)
-        .await?;
-    let total = if !include_total_count {
-        0
-    } else if let Some(first) = counted_rows.first() {
-        first.__total_count
-    } else if safe_start == 0 && safe_limit > 0 {
-        0
-    } else {
-        let total_sql = format!("{series_cte} SELECT COUNT(*) {series_from_where}");
-        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(total_sql))
-            .bind(user_id)
-            .bind(series_id)
-            .bind(visible_library_ids)
-            .bind(rating_limit)
-            .bind(normalized_tags.as_deref())
-            .bind(policy_inclusive)
-            .fetch_one(pool)
-            .await?
+    let page = NextUpPage {
+        params: [
+            user_id.into(),
+            series_id.into(),
+            visible_library_ids.to_vec().into(),
+            rating_limit.into(),
+            normalized_tags.into(),
+            policy_inclusive.into(),
+        ],
+        start: safe_start,
+        limit: safe_limit,
+        include_total_count,
+        lite_projection,
     };
-    let rows = counted_rows.into_iter().map(|row| row.item).collect();
-    Ok((rows, total.min(i64::from(i32::MAX)) as i32))
+    page.fetch(&orm_db(pool), rows_sql, || {
+        format!("{series_cte} SELECT COUNT(*) {series_from_where}")
+    })
+    .await
 }
 
 /// Emby's global Next Up feed: each watched show contributes the single episode
@@ -523,7 +571,7 @@ pub async fn get_next_up_global_scoped_projected(
     if !include_total_count && limit <= 0 {
         return Ok((Vec::new(), 0));
     }
-    let select_cols = select_cols_for(lite_projection);
+    let select_cols = media_item_select_list_sql("media_items", "version", lite_projection);
     let count_sql = if include_total_count {
         "COUNT(*) OVER ()"
     } else {
@@ -533,14 +581,9 @@ pub async fn get_next_up_global_scoped_projected(
         return Ok((Vec::new(), 0));
     }
     let (normalized_tags, candidate_policy_filter) =
-        crate::repo::positional_policy_filter("m", 4, policy_tags, policy_inclusive);
-    let watched_tag_filter = crate::repo::tag_policy_filter_sql(
-        "m",
-        "$5",
-        "$6",
-        normalized_tags.is_some(),
-        policy_inclusive,
-    );
+        positional_policy_filter("m", 4, policy_tags, policy_inclusive);
+    let watched_tag_filter =
+        tag_policy_filter_sql("m", "$5", "$6", normalized_tags.is_some(), policy_inclusive);
     let candidates_cte = format!(
         r#"
         WITH latest_watched AS (
@@ -647,35 +690,72 @@ pub async fn get_next_up_global_scoped_projected(
                  version.id ASC
         "#,
     );
-    let counted_rows = sqlx::query_as::<_, CountedMediaItemRow>(sqlx::AssertSqlSafe(rows_sql))
-        .bind(user_id)
-        .bind(visible_library_ids)
-        .bind(allowed_series_ids)
-        .bind(rating_limit)
-        .bind(normalized_tags.as_deref())
-        .bind(policy_inclusive)
-        .bind(safe_limit)
-        .bind(safe_start)
-        .fetch_all(pool)
-        .await?;
-    let total = if !include_total_count {
-        0
-    } else if let Some(first) = counted_rows.first() {
-        first.__total_count
-    } else if safe_start == 0 && safe_limit > 0 {
-        0
-    } else {
-        let total_sql = format!("{candidates_cte} SELECT COUNT(*) FROM candidates");
-        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(total_sql))
-            .bind(user_id)
-            .bind(visible_library_ids)
-            .bind(allowed_series_ids)
-            .bind(rating_limit)
-            .bind(normalized_tags.as_deref())
-            .bind(policy_inclusive)
-            .fetch_one(pool)
-            .await?
+    let page = NextUpPage {
+        params: [
+            user_id.into(),
+            visible_library_ids.to_vec().into(),
+            allowed_series_ids.map(<[i64]>::to_vec).into(),
+            rating_limit.into(),
+            normalized_tags.into(),
+            policy_inclusive.into(),
+        ],
+        start: safe_start,
+        limit: safe_limit,
+        include_total_count,
+        lite_projection,
     };
-    let rows = counted_rows.into_iter().map(|row| row.item).collect();
-    Ok((rows, total.min(i64::from(i32::MAX)) as i32))
+    page.fetch(&orm_db(pool), rows_sql, || {
+        format!("{candidates_cte} SELECT COUNT(*) FROM candidates")
+    })
+    .await
+}
+
+struct NextUpPage {
+    params: [Value; 6],
+    start: i64,
+    limit: i64,
+    include_total_count: bool,
+    lite_projection: bool,
+}
+
+impl NextUpPage {
+    async fn fetch(
+        self,
+        db: &DatabaseConnection,
+        rows_sql: String,
+        count_sql: impl FnOnce() -> String,
+    ) -> AppResult<(Vec<MediaItemRow>, i32)> {
+        let params = self
+            .params
+            .iter()
+            .cloned()
+            .chain([self.limit.into(), self.start.into()]);
+        // arch-guard: allow-raw-sql(Next Up windowed pages over latest-watched and DISTINCT ON candidate CTEs)
+        let stmt = Statement::from_sql_and_values(DbBackend::Postgres, rows_sql, params);
+        let (items, count) = fetch_counted_media_items_from_statement(
+            db,
+            stmt,
+            "__total_count",
+            self.lite_projection,
+        )
+        .await?;
+        let total = if !self.include_total_count {
+            0
+        } else if let Some(count) = count {
+            count
+        } else if self.start == 0 && self.limit > 0 {
+            0
+        } else {
+            // arch-guard: allow-raw-sql(Empty offsets need the same latest-watched or DISTINCT ON CTE without pagination)
+            let stmt =
+                Statement::from_sql_and_values(DbBackend::Postgres, count_sql(), self.params);
+            db.query_one_raw(stmt)
+                .await
+                .map_err(orm_err)?
+                .ok_or_else(|| orm_err(sea_orm::DbErr::RecordNotFound("Next Up count".into())))?
+                .try_get_by_index(0)
+                .map_err(orm_err)?
+        };
+        Ok((items, total.min(i64::from(i32::MAX)) as i32))
+    }
 }

@@ -1,1 +1,573 @@
+//! PostgreSQL regression coverage for catalog lookups, TV folders and Next Up.
 
+use crate::common::{empty_media_insert, insert_test_library, test_pool_with_size, unique_tmdb_id};
+use anyhow::Result;
+use chrono::Utc;
+use emby_db::repo::{VisibilityPolicy, items, playstate, users};
+use serde_json::json;
+use sqlx::{PgPool, Row};
+use uuid::Uuid;
+
+struct Show {
+    series: i64,
+    season: i64,
+    episodes: Vec<i64>,
+    name: String,
+    path: String,
+    tmdb: String,
+}
+
+async fn insert_show(pool: &PgPool, library: i64) -> Result<Show> {
+    let tmdb = unique_tmdb_id().to_string();
+    let name = format!("Series {tmdb}");
+    let path = format!("/media/{name}");
+    let mut show = empty_media_insert(name.clone(), "Series", library);
+    show.path = Some(path.clone());
+    show.is_folder = true;
+    show.is_synthetic = true;
+    show.production_year = Some(2024);
+    show.provider_ids = json!({"Tmdb": tmdb});
+    let series = items::insert(pool, &show).await?;
+    // Plain item insertion stores the JSON. Scanner reconciliation also indexes the identity.
+    sqlx::query("INSERT INTO media_entity_provider_ids (entity_id, library_id, media_type, provider, external_id)
+        SELECT entity_id, library_id, 'Series', 'tmdb', $1 FROM media_versions WHERE id = $2")
+        .bind(&tmdb).bind(series).execute(pool).await?;
+
+    let mut folder = empty_media_insert("Season 1".into(), "Season", library);
+    folder.is_folder = true;
+    folder.is_synthetic = true;
+    folder.series_id = Some(series);
+    folder.parent_id = Some(series);
+    folder.index_number = Some(1);
+    let season = items::insert(pool, &folder).await?;
+
+    let mut episodes = Vec::new();
+    for n in 1..=3 {
+        let mut ep = empty_media_insert(format!("S01E0{n}"), "Episode", library);
+        ep.path = Some(format!("{path}/{}.mkv", ep.name));
+        ep.parent_id = Some(season);
+        ep.series_id = Some(series);
+        ep.season_id = Some(season);
+        ep.parent_index_number = Some(1);
+        ep.index_number = Some(n);
+        ep.run_time_ticks = Some(i64::from(n) * 100);
+        ep.provider_ids = json!({"Tmdb": unique_tmdb_id().to_string()});
+        if n == 2 {
+            ep.people = json!([{"Name": "Guest", "Type": "Actor"}]);
+        }
+        if n == 3 {
+            ep.tags = json!(["BlockedTags"]);
+        }
+        episodes.push(items::insert(pool, &ep).await?);
+    }
+    Ok(Show {
+        series,
+        season,
+        episodes,
+        name,
+        path,
+        tmdb,
+    })
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_generic_plan()
+-> Result<()> {
+    // One session keeps the repository's actual prepared SQL available for EXPLAIN.
+    let pool = test_pool_with_size(1).await;
+    let library = insert_test_library(&pool, "Lookup", "mixed").await;
+    let mut movie = empty_media_insert("First".into(), "Movie", library);
+    let dir = format!("/media/{library}_100%");
+    let path = format!("{dir}/one.mkv");
+    movie.path = Some(path.clone());
+    movie.genres = json!(["Mystery"]);
+    movie.media_sources = json!([{"Id":"alternate"}]);
+    movie.media_streams = json!([{"Type":"Video"}]);
+    movie.extra_data = json!({"LinlangEmbyImport":{"ItemId":"a", "ServerId":dir}});
+    let first = items::insert(&pool, &movie).await?;
+    let full = items::get_by_id_projected(&pool, first, false)
+        .await?
+        .unwrap();
+    let lite = items::get_by_id_projected(&pool, first, true)
+        .await?
+        .unwrap();
+    assert_eq!((full.id, lite.id), (first, first));
+    assert_eq!(full.genres, movie.genres);
+    assert_eq!(lite.genres, json!([]));
+    assert_eq!(lite.media_streams, json!([]));
+    assert_eq!(
+        items::entity_id_for_version(&pool, first).await?,
+        Some(full.entity_id)
+    );
+    assert_eq!(
+        items::entity_ids_for_versions(&pool, &[first]).await?[&first],
+        full.entity_id
+    );
+    assert_eq!(
+        items::existing_version_ids(&pool, &[first, -1]).await?,
+        [first]
+    );
+    assert_eq!(
+        items::get_by_entity_ids(&pool, &[full.entity_id]).await?[0].id,
+        first
+    );
+    assert_eq!(
+        items::get_by_presentation_ids(&pool, &[full.presentation_id]).await?[0].id,
+        first
+    );
+    assert_eq!(
+        items::get_by_entity_media_source_id(&pool, full.entity_id, "alternate")
+            .await?
+            .unwrap()
+            .id,
+        first
+    );
+    assert_eq!(items::get_by_path(&pool, &path).await?.unwrap().id, first);
+    assert_eq!(
+        items::get_by_path_in_library(&pool, library, &path)
+            .await?
+            .unwrap()
+            .id,
+        first
+    );
+    assert!(
+        items::get_by_path_in_library(&pool, -1, &path)
+            .await?
+            .is_none()
+    );
+    let paths = std::slice::from_ref(&path);
+    let scanner = items::get_scanner_items_by_paths(&pool, library, paths).await?;
+    assert_eq!(scanner.len(), 1);
+    assert_eq!(scanner[0].r#type, "Movie");
+    assert_eq!(scanner[0].media_streams, movie.media_streams);
+    assert_eq!(scanner[0].extra_data, full.extra_data);
+    assert_eq!(
+        items::version_candidates_by_paths(&pool, paths).await?[&path][0].version_id,
+        first
+    );
+    assert_eq!(
+        items::version_candidates_by_emby_import(&pool, &dir, &["a".into()]).await?["a"][0]
+            .entity_id,
+        full.entity_id
+    );
+    assert_eq!(
+        items::cover_candidates(&pool, &[first]).await?[0].entity_id,
+        full.entity_id
+    );
+    assert!(!items::user_data_keys_for_versions(&pool, &[first]).await?[&first].is_empty());
+
+    // Equal timestamps exercise the ID tie-breaker on page two.
+    movie.path = Some(format!("{dir}/two.mkv"));
+    movie.name = "Second".into();
+    movie.extra_data = json!({});
+    let second = items::insert(&pool, &movie).await?;
+    let mut after = None;
+    let mut after_id = None;
+    for expected in [first, second] {
+        let page =
+            items::list_library_video_items_after(&pool, library, &["Movie"], after, 1).await?;
+        let physical =
+            items::list_library_physical_paths_after(&pool, library, after_id, 1).await?;
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].id, expected);
+        assert_eq!(physical, [(expected, page[0].path.clone().unwrap())]);
+        after = Some((page[0].date_created, expected));
+        after_id = Some(expected);
+    }
+    assert_eq!(
+        items::count_library_physical_versions(&pool, library).await?,
+        2
+    );
+    assert_eq!(
+        items::count_library_paths_under_prefix(&pool, library, &dir).await?,
+        2
+    );
+    assert_eq!(
+        items::list_library_paths_under_prefix(&pool, library, &dir, 1).await?,
+        [path]
+    );
+    let similar = items::get_similar_items_projected(
+        &pool,
+        first,
+        "Movie",
+        &[library],
+        None,
+        None,
+        false,
+        5,
+        true,
+    )
+    .await?;
+    assert_eq!(similar.len(), 1);
+    assert_eq!(similar[0].id, second);
+    assert_genres_plan(&pool, library).await?;
+
+    let Show {
+        series,
+        season,
+        episodes,
+        path,
+        name,
+        tmdb,
+    } = insert_show(&pool, library).await?;
+    let providers = [("Tmdb".to_owned(), tmdb.clone())];
+    let key = ("Series".to_owned(), "tmdb".to_owned(), tmdb.clone());
+    let matches = items::entity_candidates_by_providers(&pool, std::slice::from_ref(&key)).await?;
+    assert_eq!(matches[&key][0].version_id, series);
+    assert_eq!(
+        items::get_provider_ids_for_version(&pool, series).await?,
+        Some(json!({"Tmdb":tmdb}))
+    );
+    let metadata = items::playback_history_item_meta_by_versions(&pool, &episodes).await?;
+    assert_eq!(
+        metadata[&episodes[1]].series_name.as_deref(),
+        Some(name.as_str())
+    );
+    assert_eq!(
+        items::find_synthetic_series_by_path(&pool, library, &path)
+            .await?
+            .unwrap()
+            .id,
+        series
+    );
+    assert_eq!(
+        items::find_synthetic_series_by_provider_ids(&pool, library, &providers)
+            .await?
+            .unwrap()
+            .id,
+        series
+    );
+    assert_eq!(
+        items::find_synthetic_series_by_name_and_year(
+            &pool,
+            library,
+            &name,
+            Some(2024),
+            &providers
+        )
+        .await?
+        .unwrap()
+        .id,
+        series
+    );
+    assert!(
+        items::find_synthetic_series_by_name_and_year(
+            &pool,
+            library,
+            &name,
+            None,
+            &[("Tmdb".into(), "wrong".into())]
+        )
+        .await?
+        .is_none()
+    );
+    assert_eq!(
+        items::find_canonical_entity_row_by_provider(&pool, library, "Series", " TMDB ", &tmdb)
+            .await?
+            .unwrap()
+            .id,
+        series
+    );
+    assert_eq!(
+        items::find_synthetic_season_by_number(&pool, library, series, Some(1))
+            .await?
+            .unwrap()
+            .id,
+        season
+    );
+    assert_eq!(
+        items::find_scraped_episode_by_hierarchy(&pool, library, series, 1, 1)
+            .await?
+            .unwrap()
+            .id,
+        episodes[0]
+    );
+    assert_eq!(
+        items::MigrationSeasonTarget::find_for_import(
+            &pool,
+            library,
+            series,
+            "server",
+            None,
+            Some(1)
+        )
+        .await?
+        .unwrap()
+        .id,
+        season
+    );
+    let children = items::tv_child_candidates_by_series_providers(
+        &pool,
+        &[
+            ("tmdb".into(), tmdb.clone(), "Season".into(), None, Some(1)),
+            ("tmdb".into(), tmdb, "Episode".into(), Some(1), Some(2)),
+        ],
+    )
+    .await?;
+    assert_eq!(
+        children.iter().map(|c| c.version_id).collect::<Vec<_>>(),
+        [season, episodes[1]]
+    );
+    let targets = items::playlist_targets(&pool, &[series, season, first]).await?;
+    assert_eq!(targets[&series].item_ids, episodes);
+    assert_eq!(targets[&season].item_ids, episodes);
+    assert_eq!(targets[&first].item_ids, [first]);
+    assert_eq!(
+        items::get_episode_ids_by_series(&pool, &[series]).await?[&series],
+        episodes
+    );
+    assert_eq!(
+        items::get_episode_ids_by_seasons(&pool, &[season]).await?[&season],
+        episodes
+    );
+    assert_eq!(items::get_item_tree_ids(&pool, series).await?.len(), 5);
+    assert_eq!(items::get_item_tree_paths(&pool, series).await?.len(), 4);
+    assert_eq!(
+        items::get_recursive_refresh_version_ids(&pool, series, "Series").await?[0].0,
+        series
+    );
+    assert_eq!(
+        items::list_marker_series(&pool, &[library]).await?[0].id,
+        series
+    );
+    assert_eq!(
+        items::list_marker_episodes(&pool, series).await?[1].id,
+        episodes[1]
+    );
+    let newest = items::list_recent_episodes_for_catch_up_page(&pool, library, 7, None, 1).await?;
+    let cursor = Some((newest[0].date_created, newest[0].id));
+    let older = items::list_recent_episodes_for_catch_up_page(&pool, library, 7, cursor, 5).await?;
+    assert_eq!(older.len(), 2);
+    assert!(older.iter().all(|row| row.id != newest[0].id));
+    sqlx::query(
+        "UPDATE media_versions SET intro_start_ticks = 2, intro_end_ticks = 20 WHERE id = $1",
+    )
+    .bind(episodes[0])
+    .execute(&pool)
+    .await?;
+    assert!(items::list_episode_intros(&pool).await?.contains(&(
+        episodes[0],
+        format!("{path}/S01E01.mkv"),
+        2,
+        20
+    )));
+
+    sqlx::query(
+        "UPDATE media_entities SET parent_id = $1, is_locked = TRUE WHERE primary_version_id = $2",
+    )
+    .bind(season)
+    .bind(series)
+    .execute(&pool)
+    .await?;
+    assert!(items::is_version_locked(&pool, series).await?);
+    let locked = items::locked_hierarchy_targets(&pool, &[series, season]).await?;
+    assert_eq!(locked.len(), 1);
+    assert_eq!(locked[&series], matches[&key][0].entity_id);
+    let chain = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        items::get_ancestors(&pool, episodes[0]),
+    )
+    .await??;
+    assert_eq!(
+        chain.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [season, series]
+    );
+    let chain = items::get_ancestors(&pool, series).await?;
+    assert_eq!(chain.iter().map(|row| row.id).collect::<Vec<_>>(), [season]);
+    Ok(())
+}
+
+async fn assert_genres_plan(pool: &PgPool, library: i64) -> Result<()> {
+    let sql: String = sqlx::query_scalar(
+        "SELECT statement FROM pg_prepared_statements WHERE statement LIKE '%ranked_entities%'
+         AND statement NOT LIKE '%pg_prepared_statements%'",
+    )
+    .fetch_one(pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    // Give the planner a realistic population of nonmatching rows even on an empty test DB.
+    sqlx::query(
+        "INSERT INTO media_entities (library_id, type, name)
+        SELECT $1, 'Movie', 'Other ' || n FROM generate_series(1, 3000) n",
+    )
+    .bind(library)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::raw_sql("ANALYZE media_entities; SET LOCAL plan_cache_mode = force_generic_plan")
+        .execute(&mut *tx)
+        .await?;
+    let plan = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (GENERIC_PLAN, COSTS OFF) {sql}"
+    )))
+    .fetch_all(&mut *tx)
+    .await?
+    .iter()
+    .map(|row| row.get::<&str, _>(0))
+    .collect::<Vec<_>>()
+    .join("\n");
+    tx.rollback().await?;
+    assert!(plan.contains("media_entities_genres_idx"), "{plan}");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn hierarchy_tv_folder_counts_policy_isolation_and_next_up_lite_projection() -> Result<()> {
+    let pool = test_pool_with_size(1).await;
+    let library = insert_test_library(&pool, "TV counts", "tvshows").await;
+    let user = users::insert(
+        &pool,
+        &Uuid::new_v4().to_string(),
+        "",
+        &json!({}),
+        &json!({}),
+    )
+    .await?;
+    let a = insert_show(&pool, library).await?;
+    let b = insert_show(&pool, library).await?;
+    let series = [a.series, b.series];
+    let seasons = [a.season, b.season];
+    playstate::mark_played(&pool, user, a.episodes[0], Utc::now()).await?;
+    let tags = [" BLOCKEDTAGS ".to_owned()];
+    let policy = VisibilityPolicy {
+        blocked_tags: Some(&tags),
+        ..Default::default()
+    };
+    let counts = items::get_tv_folder_counts(&pool, &series, &seasons, user, policy).await?;
+    let all =
+        items::get_tv_folder_counts(&pool, &series, &seasons, user, VisibilityPolicy::default())
+            .await?;
+    let paths = items::get_tv_folder_child_paths(&pool, &series, &seasons).await?;
+    let runtimes = items::get_tv_folder_avg_runtimes(&pool, &series, &seasons).await?;
+    let people = items::get_series_child_people(&pool, &series).await?;
+    for (show, unplayed) in [(&a, 1), (&b, 2)] {
+        let parent = counts[&show.series];
+        let child = counts[&show.season];
+        assert_eq!(
+            (parent.series_season_count, parent.series_episode_count),
+            (1, 2)
+        );
+        assert_eq!((child.child_count, child.recursive_item_count), (2, 2));
+        for id in [show.series, show.season] {
+            assert_eq!(counts[&id].unplayed_item_count, unplayed);
+            assert_eq!(all[&id].unplayed_item_count, unplayed + 1);
+            assert_eq!(paths[&id], Some(format!("{}/S01E01.mkv", show.path)));
+            assert_eq!(runtimes[&id], Some(200));
+        }
+        assert!(people.contains(&(show.series, json!([{"Name":"Guest", "Type":"Actor"}]))));
+    }
+    sqlx::query(
+        "INSERT INTO images (owner_id, image_type, image_index, path, tag)
+        SELECT entity_id, 'Backdrop', n, 'image-' || n, 'tag-' || n
+        FROM media_versions CROSS JOIN (VALUES (2), (1)) AS slots(n) WHERE id = $1",
+    )
+    .bind(a.series)
+    .execute(&pool)
+    .await?;
+    assert_eq!(
+        items::get_series_backdrop_tags(&pool, &series).await?[&a.series],
+        ["tag-1", "tag-2"]
+    );
+
+    sqlx::query(
+        "UPDATE media_entities SET tags = '[\"BlockedTags\"]' WHERE primary_version_id = $1",
+    )
+    .bind(b.series)
+    .execute(&pool)
+    .await?;
+    assert_eq!(
+        items::get_library_root_entity_counts(&pool, &[library], policy).await?[&library],
+        (0, 1, 1)
+    );
+    assert_eq!(
+        items::get_library_root_entity_counts(&pool, &[library], VisibilityPolicy::default())
+            .await?[&library],
+        (0, 2, 2)
+    );
+
+    for lite in [true, false] {
+        for (include_total, start) in [(true, 0), (false, 0), (true, 10)] {
+            let single = items::get_next_up_for_series_projected(
+                &pool,
+                user,
+                a.series,
+                &[library],
+                Some(&tags),
+                false,
+                None,
+                start,
+                10,
+                include_total,
+                lite,
+            )
+            .await?;
+            let global = items::get_next_up_global_scoped_projected(
+                &pool,
+                user,
+                &[library],
+                Some(&series),
+                Some(&tags),
+                false,
+                None,
+                start,
+                10,
+                include_total,
+                lite,
+            )
+            .await?;
+            for (page, count) in [single, global] {
+                assert_eq!(count, i32::from(include_total));
+                if start > 0 {
+                    assert!(page.is_empty());
+                } else {
+                    assert_eq!(page.len(), 1);
+                    assert_eq!(page[0].id, a.episodes[1]);
+                    assert_eq!(page[0].name, "S01E02");
+                    assert_eq!(page[0].people.as_array().unwrap().len(), usize::from(!lite));
+                }
+            }
+        }
+        if lite {
+            assert_lite_next_up_sql(&pool).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn assert_lite_next_up_sql(pool: &PgPool) -> Result<()> {
+    let statements: Vec<String> = sqlx::query_scalar(
+        "SELECT statement FROM pg_prepared_statements WHERE statement LIKE '%latest_watched%'
+         AND statement LIKE '%__total_count%' AND statement NOT LIKE '%pg_prepared_statements%'",
+    )
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(statements.len(), 4);
+    for statement in statements {
+        // Policy predicates still need tags. Inspect only the outer SELECT list.
+        let sql = statement.replace('"', "");
+        let projection = sql
+            .split_once("__total_count,")
+            .unwrap()
+            .1
+            .split_once("FROM ")
+            .unwrap()
+            .0;
+        assert!(projection.contains("version.id") && projection.contains("media_items.name"));
+        for column in [
+            "media_sources",
+            "media_streams",
+            "people",
+            "genres",
+            "studios",
+            "tags",
+            "chapters",
+            "external_urls",
+            "remote_trailers",
+            "locked_fields",
+        ] {
+            assert!(!projection.contains(&format!(".{column}")), "{projection}");
+        }
+    }
+    Ok(())
+}

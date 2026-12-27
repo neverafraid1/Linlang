@@ -1,18 +1,26 @@
-use super::*;
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, ExprTrait,
+    QuerySelect, TransactionTrait,
+    sea_query::{Expr, Func, LockType, Query, UpdateStatement},
+};
 
-async fn lock_media_streams(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    id: i64,
-) -> AppResult<Vec<JsonValue>> {
-    // A probe never changes a version key. NO KEY UPDATE serializes stream
-    // edits while allowing ownership checks on a concurrently promoted sibling.
-    let streams = sqlx::query_scalar::<_, JsonValue>(
-        "SELECT media_streams FROM media_versions WHERE id = $1 FOR NO KEY UPDATE",
-    )
-    .bind(id)
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
+use super::*;
+use crate::entities::media_versions::{Column as VerCol, Entity as MediaVersions};
+use crate::orm::{orm_db, orm_err};
+use crate::repo::items::version_locks::begin_version_change;
+
+async fn lock_media_streams(tx: &DatabaseTransaction, id: i64) -> AppResult<Vec<JsonValue>> {
+    // FOR NO KEY UPDATE serializes stream edits but permits ownership checks
+    // on a concurrently promoted sibling. Probes never change a version key.
+    let streams = MediaVersions::find_by_id(id)
+        .select_only()
+        .column(VerCol::MediaStreams)
+        .lock(LockType::NoKeyUpdate)
+        .into_tuple::<JsonValue>()
+        .one(tx)
+        .await
+        .map_err(orm_err)?
+        .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
     Ok(match streams {
         JsonValue::Array(streams) => streams,
         _ => Vec::new(),
@@ -216,7 +224,7 @@ impl super::super::ScannerMediaItemRow {
         if !existing_external_subtitles_differ(existing, desired, dir) {
             return Ok(false);
         }
-        sync_scanner_subtitles(pool, self.id, desired, dir).await
+        sync_scanner_subtitles(&orm_db(pool), self.id, desired, dir).await
     }
 }
 
@@ -226,47 +234,51 @@ pub async fn sync_external_subtitles(
     version_id: i64,
     desired: &[JsonValue],
 ) -> AppResult<bool> {
-    sync_scanner_subtitles(pool, version_id, desired, None).await
+    sync_scanner_subtitles(&orm_db(pool), version_id, desired, None).await
+}
+
+fn stream_update(id: i64, sources: JsonValue, streams: JsonValue) -> UpdateStatement {
+    Query::update()
+        .table(MediaVersions)
+        .value(VerCol::MediaSources, sources)
+        .value(VerCol::MediaStreams, streams)
+        .value(VerCol::DateModified, Expr::current_timestamp())
+        .and_where(VerCol::Id.eq(id))
+        .take()
 }
 
 async fn sync_scanner_subtitles(
-    pool: &PgPool,
+    db: &DatabaseConnection,
     version_id: i64,
     desired: &[JsonValue],
     managed_subtitles_dir: Option<&Path>,
 ) -> AppResult<bool> {
-    let mut tx = pool.begin().await?;
-    let Some((mut sources, streams)): Option<(JsonValue, JsonValue)> = sqlx::query_as(
-        "SELECT media_sources, media_streams FROM media_versions WHERE id = $1 FOR UPDATE",
-    )
-    .bind(version_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    else {
-        tx.commit().await?;
+    let tx = db.begin().await.map_err(orm_err)?;
+    let current = MediaVersions::find_by_id(version_id)
+        .select_only()
+        .columns([VerCol::MediaSources, VerCol::MediaStreams])
+        .lock_exclusive()
+        .into_tuple::<(JsonValue, JsonValue)>()
+        .one(&tx)
+        .await
+        .map_err(orm_err)?;
+    let Some((mut sources, streams)) = current else {
+        tx.commit().await.map_err(orm_err)?;
         return Ok(false);
     };
-    let existing = match streams {
-        JsonValue::Array(arr) => arr,
-        _ => Vec::new(),
-    };
+    let existing = streams.as_array().map(Vec::as_slice).unwrap_or_default();
     let Some(updated_streams) =
-        reconcile_external_subtitle_streams(&existing, desired, managed_subtitles_dir)
+        reconcile_external_subtitle_streams(existing, desired, managed_subtitles_dir)
     else {
-        tx.commit().await?;
+        tx.commit().await.map_err(orm_err)?;
         return Ok(false);
     };
-    let streams_json = JsonValue::Array(updated_streams);
-    sync_source_streams(&mut sources, &streams_json);
-    sqlx::query(
-        "UPDATE media_versions SET media_sources = $2, media_streams = $3, date_modified = NOW() WHERE id = $1",
-    )
-    .bind(version_id)
-    .bind(&sources)
-    .bind(&streams_json)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
+    let streams = JsonValue::Array(updated_streams);
+    sync_source_streams(&mut sources, &streams);
+    tx.execute(&stream_update(version_id, sources, streams))
+        .await
+        .map_err(orm_err)?;
+    tx.commit().await.map_err(orm_err)?;
     Ok(true)
 }
 
@@ -287,41 +299,29 @@ pub async fn update_media_info(
 ) -> AppResult<()> {
     // A successful probe can only promote this row. Clearing a runtime can
     // instead promote any sibling, which must be locked before the entity.
-    let mut tx = if run_time_ticks.is_some() {
-        pool.begin().await?
+    let tx = if run_time_ticks.is_some() {
+        orm_db(pool).begin().await.map_err(orm_err)?
     } else {
         begin_version_change(pool, &[id]).await?
     };
-    let existing = lock_media_streams(&mut tx, id).await?;
+    let existing = lock_media_streams(&tx, id).await?;
     let merged = merge_external_subtitles(media_streams, existing);
     let mut sources = media_sources.clone();
     if merged != *media_streams {
         sync_source_streams(&mut sources, &merged);
     }
-    sqlx::query(
-        r#"UPDATE media_versions SET
-               media_sources=$2, media_streams=$3,
-               video_codec=$4, audio_codec=$5,
-               width=$6, height=$7, average_frame_rate=$8,
-               container=$9, size=$10, run_time_ticks=$11,
-               date_modified=NOW()
-           WHERE id=$1"#,
-    )
-    .bind(id)
-    .bind(&sources)
-    .bind(&merged)
-    .bind(video_codec)
-    .bind(audio_codec)
-    .bind(width)
-    .bind(height)
-    .bind(average_frame_rate)
-    .bind(container)
-    .bind(size)
-    .bind(run_time_ticks)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
+    let mut update = stream_update(id, sources, merged);
+    update
+        .value(VerCol::VideoCodec, video_codec)
+        .value(VerCol::AudioCodec, audio_codec)
+        .value(VerCol::Width, width)
+        .value(VerCol::Height, height)
+        .value(VerCol::AverageFrameRate, average_frame_rate)
+        .value(VerCol::Container, container)
+        .value(VerCol::Size, size)
+        .value(VerCol::RunTimeTicks, run_time_ticks);
+    tx.execute(&update).await.map_err(orm_err)?;
+    tx.commit().await.map_err(orm_err)
 }
 
 /// Persist probed technical metadata into `media_versions`, preserving any
@@ -379,58 +379,59 @@ pub async fn replace_media_content(
     id: i64,
     new_target: Option<&str>,
 ) -> AppResult<()> {
-    let mut tx = begin_version_change(pool, &[id]).await?;
-    let (raw_streams, raw_chapters): (JsonValue, JsonValue) = sqlx::query_as(
-        "SELECT media_streams, chapters FROM media_versions WHERE id = $1 FOR NO KEY UPDATE",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
+    let tx = begin_version_change(pool, &[id]).await?;
+    let (raw_streams, raw_chapters) = MediaVersions::find_by_id(id)
+        .select_only()
+        .columns([VerCol::MediaStreams, VerCol::Chapters])
+        .lock(LockType::NoKeyUpdate)
+        .into_tuple::<(JsonValue, JsonValue)>()
+        .one(&tx)
+        .await
+        .map_err(orm_err)?
+        .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
     let mut streams = match raw_streams {
         JsonValue::Array(streams) => streams,
         _ => Vec::new(),
     };
     streams.retain(is_external_subtitle);
     let chapters = strip_chapter_image_fields(raw_chapters);
-    sqlx::query(
-        r#"UPDATE media_versions SET
-               media_sources = '[]'::jsonb,
-               media_streams = $2,
-               chapters = $3,
-               strm_target = COALESCE($4, strm_target),
-               video_codec = NULL,
-               audio_codec = NULL,
-               width = NULL,
-               height = NULL,
-               average_frame_rate = NULL,
-               container = NULL,
-               size = NULL,
-               run_time_ticks = NULL,
-               extra_data = COALESCE(extra_data, '{}'::jsonb) - 'ChaptersProbedEmpty',
-               date_modified = NOW()
-           WHERE id = $1"#,
-    )
-    .bind(id)
-    .bind(JsonValue::Array(streams))
-    .bind(chapters)
-    .bind(new_target)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
+    let extra_data: Expr = Func::coalesce([
+        Expr::col(VerCol::ExtraData),
+        Expr::val(serde_json::json!({})),
+    ])
+    .into();
+    let mut update = stream_update(id, serde_json::json!([]), JsonValue::Array(streams));
+    update
+        .value(VerCol::Chapters, chapters)
+        .value(VerCol::VideoCodec, None::<String>)
+        .value(VerCol::AudioCodec, None::<String>)
+        .value(VerCol::Width, None::<i32>)
+        .value(VerCol::Height, None::<i32>)
+        .value(VerCol::AverageFrameRate, None::<f32>)
+        .value(VerCol::Container, None::<String>)
+        .value(VerCol::Size, None::<i64>)
+        .value(VerCol::RunTimeTicks, None::<i64>)
+        .value(
+            VerCol::ExtraData,
+            extra_data.sub(Expr::val("ChaptersProbedEmpty").cast_as("text")),
+        );
+    if let Some(target) = new_target {
+        update.value(VerCol::StrmTarget, target);
+    }
+    tx.execute(&update).await.map_err(orm_err)?;
+    tx.commit().await.map_err(orm_err)
 }
 
 /// A signed URL refresh changes only the typed target. Source JSON is a
 /// probe snapshot, never the authority for a STRM item's current path.
 pub async fn update_strm_target(pool: &PgPool, id: i64, strm_target: &str) -> AppResult<()> {
-    let result = sqlx::query(
-        "UPDATE media_versions SET strm_target = $2, date_modified = NOW() WHERE id = $1",
-    )
-    .bind(id)
-    .bind(strm_target)
-    .execute(pool)
-    .await?;
+    let update = Query::update()
+        .table(MediaVersions)
+        .value(VerCol::StrmTarget, strm_target)
+        .value(VerCol::DateModified, Expr::current_timestamp())
+        .and_where(VerCol::Id.eq(id))
+        .take();
+    let result = orm_db(pool).execute(&update).await.map_err(orm_err)?;
     if result.rows_affected() == 0 {
         return Err(AppError::NotFound(format!("Item {id} not found")));
     }

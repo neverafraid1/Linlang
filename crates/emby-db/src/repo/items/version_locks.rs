@@ -613,15 +613,18 @@ mod tests {
 
     async fn seed_family() -> TestResult<(PgPool, Family)> {
         let url = std::env::var("TEST_DATABASE_URL")?;
-        let db_name = url
-            .split(['?', '#'])
-            .next()
-            .and_then(|base| base.rsplit('/').next());
-        assert!(
-            db_name.is_some_and(|name| name.ends_with("_test")),
-            "TEST_DATABASE_URL must target a *_test database, got {db_name:?}"
-        );
         let pool = crate::pool::create_pool(&url, 5).await?;
+        let mut active_db = Query::select();
+        active_db.expr(Expr::cust("current_database()"));
+        let active_db: String = orm_db(&pool)
+            .query_one(&active_db)
+            .await?
+            .ok_or("current_database() returned no row")?
+            .try_get_by_index(0)?;
+        assert!(
+            active_db.ends_with("_test"),
+            "refusing to run version_locks tests against non-_test database: {active_db}"
+        );
         crate::pool::run_migrations(&pool).await?;
         let tx = orm_db(&pool).begin().await?;
         let library = libraries::ActiveModel {

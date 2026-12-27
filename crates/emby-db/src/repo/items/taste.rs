@@ -3,11 +3,24 @@
 use std::collections::{HashMap, HashSet};
 
 use emby_core::error::AppResult;
+use sea_orm::{
+    DbBackend, ExprTrait, FromQueryResult, JoinType, Order,
+    sea_query::{Alias, Asterisk, Expr, Func, NullOrdering, Query, SelectStatement},
+};
 use serde_json::Value as JsonValue;
-use sqlx::{FromRow, PgPool};
+use sqlx::PgPool;
 use uuid::Uuid;
 
-const MAX_SEED_ROWS: i64 = 200;
+use crate::{
+    entities::{
+        media_entities::{Column as EntCol, Entity as MediaEntities},
+        media_versions::{Column as VerCol, Entity as MediaVersions},
+        user_item_data::{Column as UserCol, Entity as UserItemData},
+    },
+    orm::{alias_col_eq_any, orm_db, orm_err},
+};
+
+const MAX_SEED_ROWS: u64 = 200;
 const TOP_GENRES_LIMIT: usize = 12;
 const TOP_STUDIOS_LIMIT: usize = 8;
 const TOP_TAGS_LIMIT: usize = 8;
@@ -23,7 +36,7 @@ pub struct UserTasteProfile {
     pub seed_count: usize,
 }
 
-#[derive(Debug, FromRow)]
+#[derive(Debug, sea_orm::FromQueryResult)]
 struct TasteSeedRow {
     entity_id: i64,
     genres: JsonValue,
@@ -140,6 +153,103 @@ fn build_taste_profile(
     }
 }
 
+fn last_played() -> Expr {
+    Func::coalesce([
+        Expr::col(("uid", UserCol::LastPlayedDate)),
+        Expr::col(("uid", UserCol::PlaybackPositionUpdatedAt)),
+    ])
+    .into()
+}
+
+fn seed_query(
+    source: &'static str,
+    user_id: Uuid,
+    seed_days: i32,
+    allowed_library_ids: &[i64],
+) -> SelectStatement {
+    let cutoff = Expr::cust_with_values("NOW() - make_interval(days => $1)", [seed_days]);
+    Query::select()
+        .from_as(UserItemData, "uid")
+        .join_as(
+            JoinType::InnerJoin,
+            MediaEntities,
+            source,
+            Expr::col((source, EntCol::UserDataKey)).equals(("uid", UserCol::DataKey)),
+        )
+        .and_where(Expr::col(("uid", UserCol::UserId)).eq(user_id))
+        .and_where(alias_col_eq_any(
+            Alias::new(source),
+            EntCol::LibraryId,
+            allowed_library_ids.to_vec(),
+        ))
+        // Keep the two partial user_item_data index predicates literal in generic plans.
+        .and_where(
+            Expr::cust("uid.is_favorite = TRUE")
+                .or(Expr::cust("uid.played = TRUE").and(last_played().gte(cutoff))),
+        )
+        .limit(MAX_SEED_ROWS)
+        .to_owned()
+}
+
+fn direct_seeds(user_id: Uuid, seed_days: i32, allowed_library_ids: &[i64]) -> SelectStatement {
+    let mut query = seed_query("me", user_id, seed_days, allowed_library_ids);
+    query
+        .expr_as(Expr::col(("me", EntCol::Id)), "entity_id")
+        .columns([EntCol::Genres, EntCol::Studios, EntCol::Tags].map(|col| ("me", col)))
+        .column(("uid", UserCol::IsFavorite))
+        .column(("uid", UserCol::PlayCount))
+        .and_where(Expr::col(("me", EntCol::Type)).is_in(["Movie", "Series"]))
+        .and_where(Expr::cust("me.user_data_key <> ''"))
+        .order_by(("uid", UserCol::IsFavorite), Order::Desc)
+        .order_by_expr_with_nulls(last_played(), Order::Desc, NullOrdering::Last)
+        .order_by(("me", EntCol::Id), Order::Desc);
+    query
+}
+
+fn episode_series_seeds(
+    user_id: Uuid,
+    seed_days: i32,
+    allowed_library_ids: &[i64],
+) -> SelectStatement {
+    let mut query = seed_query("ep", user_id, seed_days, allowed_library_ids);
+    let favorite = Func::cust("bool_or").arg(Expr::col(("uid", UserCol::IsFavorite)));
+    let play_count = Func::greatest([
+        Expr::col(Asterisk).count().cast_as("integer"),
+        Expr::col(("uid", UserCol::PlayCount)).max().if_null(1),
+    ]);
+    query
+        .expr_as(Expr::col(("s", EntCol::Id)), "entity_id")
+        .columns([EntCol::Genres, EntCol::Studios, EntCol::Tags].map(|col| ("s", col)))
+        .expr_as(favorite, "is_favorite")
+        .expr_as(play_count, "play_count")
+        .join_as(
+            JoinType::InnerJoin,
+            MediaVersions,
+            "sv",
+            Expr::col(("sv", VerCol::Id)).equals(("ep", EntCol::SeriesId)),
+        )
+        .join_as(
+            JoinType::InnerJoin,
+            MediaEntities,
+            "s",
+            Expr::col(("s", EntCol::Id)).equals(("sv", VerCol::EntityId)),
+        )
+        .and_where(alias_col_eq_any(
+            Alias::new("s"),
+            EntCol::LibraryId,
+            allowed_library_ids.to_vec(),
+        ))
+        .and_where(Expr::col(("ep", EntCol::Type)).eq("Episode"))
+        .and_where(Expr::col(("ep", EntCol::SeriesId)).is_not_null())
+        .and_where(Expr::col(("s", EntCol::Type)).eq("Series"))
+        .and_where(Expr::cust("ep.user_data_key <> ''"))
+        .group_by_col(("s", EntCol::Id))
+        .order_by("is_favorite", Order::Desc)
+        .order_by_expr_with_nulls(last_played().max(), Order::Desc, NullOrdering::Last)
+        .order_by(("s", EntCol::Id), Order::Desc);
+    query
+}
+
 /// Build a per-user taste profile from recently played or favorited Movies,
 /// Series, and Episodes (rolled up to their parent Series) within
 /// `allowed_library_ids`.
@@ -153,85 +263,20 @@ pub async fn load_user_taste_profile(
         return Ok(UserTasteProfile::default());
     }
     let clamped_days = seed_days.clamp(1, 365);
-
-    let direct_rows = sqlx::query_as::<_, TasteSeedRow>(
-        r#"SELECT
-               me.id AS entity_id,
-               me.genres,
-               me.studios,
-               me.tags,
-               uid.is_favorite,
-               uid.play_count
-           FROM user_item_data uid
-           JOIN media_entities me
-             ON me.user_data_key = uid.data_key
-           WHERE uid.user_id = $1
-             AND me.library_id = ANY($3)
-             AND me.type IN ('Movie', 'Series')
-             AND me.user_data_key <> ''
-             AND (
-                 uid.is_favorite = TRUE
-                 OR (
-                     uid.played = TRUE
-                     AND COALESCE(uid.last_played_date, uid.playback_position_updated_at)
-                         >= NOW() - make_interval(days => $2)
-                 )
-             )
-           ORDER BY uid.is_favorite DESC,
-                    COALESCE(uid.last_played_date, uid.playback_position_updated_at) DESC NULLS LAST,
-                    me.id DESC
-           LIMIT $4"#,
-    )
-    .bind(user_id)
-    .bind(clamped_days)
-    .bind(allowed_library_ids)
-    .bind(MAX_SEED_ROWS)
-    .fetch_all(pool)
+    let db = orm_db(pool);
+    let fetch = async |query: SelectStatement| {
+        TasteSeedRow::find_by_statement(DbBackend::Postgres.build(&query))
+            .all(&db)
+            .await
+            .map_err(orm_err)
+    };
+    let direct_rows = fetch(direct_seeds(user_id, clamped_days, allowed_library_ids)).await?;
+    let episode_series_rows = fetch(episode_series_seeds(
+        user_id,
+        clamped_days,
+        allowed_library_ids,
+    ))
     .await?;
-
-    let episode_series_rows = sqlx::query_as::<_, TasteSeedRow>(
-        r#"SELECT
-               s.id AS entity_id,
-               s.genres,
-               s.studios,
-               s.tags,
-               BOOL_OR(uid.is_favorite) AS is_favorite,
-               GREATEST(COUNT(*)::INTEGER, COALESCE(MAX(uid.play_count), 1)) AS play_count
-           FROM user_item_data uid
-           JOIN media_entities ep
-             ON ep.user_data_key = uid.data_key
-           JOIN media_versions sv
-             ON sv.id = ep.series_id
-           JOIN media_entities s
-             ON s.id = sv.entity_id
-           WHERE uid.user_id = $1
-             AND ep.library_id = ANY($3)
-             AND s.library_id = ANY($3)
-             AND ep.type = 'Episode'
-             AND ep.series_id IS NOT NULL
-             AND s.type = 'Series'
-             AND ep.user_data_key <> ''
-             AND (
-                 uid.is_favorite = TRUE
-                 OR (
-                     uid.played = TRUE
-                     AND COALESCE(uid.last_played_date, uid.playback_position_updated_at)
-                         >= NOW() - make_interval(days => $2)
-                 )
-             )
-           GROUP BY s.id
-           ORDER BY BOOL_OR(uid.is_favorite) DESC,
-                    MAX(COALESCE(uid.last_played_date, uid.playback_position_updated_at)) DESC NULLS LAST,
-                    s.id DESC
-           LIMIT $4"#,
-    )
-    .bind(user_id)
-    .bind(clamped_days)
-    .bind(allowed_library_ids)
-    .bind(MAX_SEED_ROWS)
-    .fetch_all(pool)
-    .await?;
-
     Ok(build_taste_profile(direct_rows, episode_series_rows))
 }
 
@@ -240,6 +285,19 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn seed_queries_keep_partial_index_predicates_literal() {
+        for (alias, query) in [
+            ("me", direct_seeds(Uuid::nil(), 30, &[1])),
+            ("ep", episode_series_seeds(Uuid::nil(), 30, &[1])),
+        ] {
+            let sql = DbBackend::Postgres.build(&query).sql;
+            assert!(sql.contains(&format!("{alias}.user_data_key <> ''")));
+            assert!(sql.contains("uid.is_favorite = TRUE"));
+            assert!(sql.contains("uid.played = TRUE"));
+        }
+    }
 
     #[test]
     fn deduplicates_entities_taking_max_weight_and_normalizes_top_buckets() {

@@ -735,7 +735,7 @@ async fn next_image_index(
     tx.query_one(&query)
         .await
         .map_err(orm_err)?
-        .ok_or(AppError::DatabaseError(sqlx::Error::RowNotFound))?
+        .ok_or_else(|| orm_err(sea_orm::DbErr::RecordNotFound("image index".into())))?
         .try_get_by_index(0)
         .map_err(orm_err)
 }
@@ -851,7 +851,9 @@ pub async fn replace_entity_images(
 ) -> AppResult<Vec<String>> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     if !lock_image_owner_exists(&tx, "Entity", entity_id).await? {
-        return Err(AppError::DatabaseError(sqlx::Error::RowNotFound));
+        return Err(orm_err(sea_orm::DbErr::RecordNotFound(
+            "image owner".into(),
+        )));
     }
     let types: Vec<_> = images
         .iter()

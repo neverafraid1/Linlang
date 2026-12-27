@@ -299,10 +299,11 @@ pub async fn update_media_info(
 ) -> AppResult<()> {
     // A successful probe can only promote this row. Clearing a runtime can
     // instead promote any sibling, which must be locked before the entity.
+    let db = orm_db(pool);
     let tx = if run_time_ticks.is_some() {
-        orm_db(pool).begin().await.map_err(orm_err)?
+        db.begin().await.map_err(orm_err)?
     } else {
-        begin_version_change(pool, &[id]).await?
+        begin_version_change(&db, &[id]).await?
     };
     let existing = lock_media_streams(&tx, id).await?;
     let merged = merge_external_subtitles(media_streams, existing);
@@ -379,7 +380,7 @@ pub async fn replace_media_content(
     id: i64,
     new_target: Option<&str>,
 ) -> AppResult<()> {
-    let tx = begin_version_change(pool, &[id]).await?;
+    let tx = begin_version_change(&orm_db(pool), &[id]).await?;
     let (raw_streams, raw_chapters) = MediaVersions::find_by_id(id)
         .select_only()
         .columns([VerCol::MediaStreams, VerCol::Chapters])

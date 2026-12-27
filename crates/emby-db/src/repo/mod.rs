@@ -1,5 +1,3 @@
-use sqlx::{Postgres, Transaction};
-
 pub(crate) mod visibility;
 pub use pagination::{PagedResult, SortClause, SortDirection, SortKey, SortSpec};
 pub use visibility::VisibilityPolicy;
@@ -7,15 +5,6 @@ pub(crate) use visibility::{
     normalize_policy_tags, policy_filter_sql, positional_policy_filter,
     seaorm_visibility_condition, tag_policy_filter_sql,
 };
-
-// SQLx 0.9 requires an explicit audit boundary around dynamically assembled
-// SQL. This macro is only for repository-owned column lists and allowlisted
-// clauses; request values must continue to use bind parameters.
-macro_rules! trusted_sql {
-    ($($tokens:tt)*) => {
-        sqlx::AssertSqlSafe(format!($($tokens)*))
-    };
-}
 
 /// Escapes SQL `LIKE` / `ILIKE` wildcard characters (`\`, `%`, `_`) using `\`
 /// as the escape character (`ESCAPE '\'`).
@@ -116,17 +105,6 @@ fn patterns_from_terms(
             term,
             raw,
         })
-}
-
-pub(crate) async fn lock_text_advisory_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    key: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(key)
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
 }
 
 pub(crate) async fn lock_text_advisory_orm(

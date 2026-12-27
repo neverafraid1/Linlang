@@ -30,52 +30,9 @@ LOWER_CRATES = (
 )
 NON_DB_LOWER_CRATES = tuple(crate for crate in LOWER_CRATES if crate != "emby-db")
 DEPENDENCY_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
-MIGRATED_SEAORM_REPOS = (
-    "activity.rs",
-    "api_keys.rs",
-    "collections.rs",
-    "devices.rs",
-    "episode_catalog.rs",
-    "external_lists.rs",
-    "images.rs",
-    "import_jobs.rs",
-    "items/counts.rs",
-    "items/episodes.rs",
-    "items/hierarchy.rs",
-    "items/lookup.rs",
-    "items/query",
-    "items/series_metadata.rs",
-    "items/sort.rs",
-    "items/taste.rs",
-    "libraries.rs",
-    "notifications.rs",
-    "pagination.rs",
-    "people.rs",
-    "playback_reporting",
-    "playlists.rs",
-    "playstate.rs",
-    "posterizarr.rs",
-    "resource_ids.rs",
-    "scrape_tracking.rs",
-    "scrobble.rs",
-    "search_index.rs",
-    "sessions.rs",
-    "settings.rs",
-    "smart_collections.rs",
-    "tasks.rs",
-    "taxonomy.rs",
-    "track_selections.rs",
-    "users.rs",
-    "visibility.rs",
-)
 FORBIDDEN_PUBLIC_SQLX_TYPES = frozenset({"Result", "Error", "Executor", "Transaction"})
 FORBIDDEN_MIGRATED_SQLX_ITEMS = frozenset({
-    "query",
-    "query_as",
-    "query_scalar",
-    "query_file",
-    "query_file_as",
-    "query_file_scalar",
+    "AssertSqlSafe",
     "raw_sql",
     "QueryBuilder",
     "Transaction",
@@ -636,17 +593,16 @@ def strip_local_module_prefix(full: tuple[str, ...]) -> tuple[str, ...]:
     return full
 
 
-def migrated_repo_files(repo_dir: Path, entry: str):
-    """Include both the module file and any submodules under its stem."""
-    stem = entry.removesuffix(".rs")
-    candidate = repo_dir / f"{stem}.rs"
-    if candidate.is_file():
-        yield candidate
-    yield from sorted(path for path in (repo_dir / stem).rglob("*.rs") if path.is_file())
+def is_local_path(words: list[str], pos: int, sqlx_roots: set[str]) -> bool:
+    """A qualified alias can name a local import through any depth of modules."""
+    start = pos
+    while start >= 2 and words[start - 1] == "::" and words[start - 2].isidentifier():
+        start -= 2
+    return start == pos or words[start] in ("crate", "self", "super") or words[start] in sqlx_roots
 
 
 def emby_db_public_surface_violations(root: Path):
-    """Keep ORM types, SQLx execution/errors and migrated row decoders internal."""
+    """Keep ORM types, SQLx execution/errors and row decoders internal."""
     src = root / "crates" / "emby-db" / "src"
     if not src.is_dir():
         return
@@ -654,10 +610,6 @@ def emby_db_public_surface_violations(root: Path):
         src / "entities",
         src / "entities_ext.rs",
         src / "projections",
-    }
-    migrated = {
-        path for entry in MIGRATED_SEAORM_REPOS
-        for path in migrated_repo_files(src / "repo", entry)
     }
     for path in sorted(src.rglob("*.rs")):
         if path in private_roots or private_roots.intersection(path.parents):
@@ -716,13 +668,13 @@ def emby_db_public_surface_violations(root: Path):
                     i = skip_test_item(words, pairs, attr_end, attrs[0][1])
                     continue
                 if words[attr_end:attr_end + 2] == ["pub", "struct"] and (
-                    path in migrated or words[attr_end + 2:attr_end + 3] == ["MediaItemRow"]
+                    path == src / "models.rs" or src / "repo" in path.parents
                 ):
                     for pos, _, attr in attrs:
                         if attr[:2] == ["derive", "("] and from_row.intersection(attr):
                             yield (
                                 path, lines[pos], "emby-db-no-public-sqlx",
-                                "migrated public structs must not derive FromRow",
+                                "public model and repository structs must not derive FromRow",
                             )
                 if attrs:
                     i = attr_end
@@ -745,7 +697,7 @@ def emby_db_public_surface_violations(root: Path):
                     end = item_boundary(words, pairs, k + 1)
                     for pos in range(k + 1, min(end, len(words))):
                         tok = words[pos]
-                        if (tok in sqlx_types and words[pos - 1] != "::") or (
+                        if (tok in sqlx_types and is_local_path(words, pos, sqlx_roots)) or (
                             tok in sqlx_roots and words[pos + 1:pos + 2] == ["::"]
                             and pos + 2 < end and words[pos + 2] in FORBIDDEN_PUBLIC_SQLX_TYPES
                         ):
@@ -785,28 +737,25 @@ def tests_source_violations(root: Path):
                 yield path, lines[i], "tests-no-sea-orm", "tests must not reference sea_orm"
 
 
-def migrated_repo_violations(root: Path):
-    """Protect migrated SeaORM repos from sqlx query regressions and enforce allow-raw-sql guards."""
-    repo_dir = root / "crates" / "emby-db" / "src" / "repo"
-    migrated_paths: list[Path] = []
-    for entry in MIGRATED_SEAORM_REPOS:
-        matches = list(migrated_repo_files(repo_dir, entry))
-        if not matches:
-            yield (
-                repo_dir, 1, "migrated-repo-missing",
-                f"MIGRATED_SEAORM_REPOS entry {entry!r} matched no .rs files",
-            )
-        migrated_paths.extend(matches)
+def forbidden_sqlx_item(name: str) -> bool:
+    return name.startswith("query") or name in FORBIDDEN_MIGRATED_SQLX_ITEMS
 
-    for path in dict.fromkeys(migrated_paths):
-        filename = path.relative_to(repo_dir).as_posix()
-        words, lines = lex(path.read_text(encoding="utf-8"))
+
+def migrated_repo_violations(root: Path):
+    """Enforce SeaORM and per-call raw SQL guards in every repository and model."""
+    src = root / "crates" / "emby-db" / "src"
+    for path in (src / "models.rs", *sorted((src / "repo").rglob("*.rs"))):
+        if not path.is_file():
+            continue
+        filename = path.relative_to(src).as_posix()
+        source = path.read_text(encoding="utf-8")
+        words, lines = lex(source)
         pairs = delimiter_pairs(words)
         aliases, bindings = collect_active_bindings(words, lines, pairs, skip_tests=False)
         sqlx_roots = roots_for("sqlx", aliases)
         for full, _, line_no, _ in bindings:
             if len(full) >= 2 and full[0] == "sqlx":
-                if full[1] in FORBIDDEN_MIGRATED_SQLX_ITEMS or full[1] == "*":
+                if forbidden_sqlx_item(full[1]) or full[1] == "*":
                     yield (
                         path,
                         line_no,
@@ -822,17 +771,22 @@ def migrated_repo_violations(root: Path):
                     i = pairs.get(i, i) + 1
                 i += 1
                 continue
-            if word == "trusted_sql" and words[i + 1:i + 2] == ["!"]:
+            if word == "derive" and words[i + 1:i + 2] == ["("] and i + 1 in pairs:
+                # Include bare names and re-exports, even inside cfg_attr or test modules.
+                end = pairs[i + 1] + 1
+                if any(arg[-1] == "FromRow" for arg in arguments(words[i:end])):
+                    yield path, lines[i], "migrated-repo-no-sqlx", f"{filename} must not derive FromRow"
+                    i = end
+                    continue
+            elif word == "trusted_sql" and words[i + 1:i + 2] == ["!"]:
                 yield path, lines[i], "migrated-repo-no-sqlx", f"{filename} must not use trusted_sql!"
             elif word in sqlx_roots and words[i + 1:i + 2] == ["::"]:
                 nxt = words[i + 2] if i + 2 < len(words) else ""
-                if nxt in FORBIDDEN_MIGRATED_SQLX_ITEMS:
+                if forbidden_sqlx_item(nxt):
                     yield path, lines[i], "migrated-repo-no-sqlx", f"{filename} must not use sqlx::{nxt}"
             i += 1
 
-    for path in sorted(repo_dir.rglob("*.rs")):
-        raw_lines = path.read_text(encoding="utf-8").splitlines()
-        words, lines = lex("\n".join(raw_lines))
+        raw_lines = source.splitlines()
         consumed_guards: set[int] = set()
         prev_call_line = 0
         for i, word in enumerate(words):

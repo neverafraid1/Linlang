@@ -29,7 +29,10 @@ use sea_orm::{
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
-use super::version_locks;
+use super::version_locks::{
+    lock_entities_ordered, lock_presentations_ordered, lock_version_families,
+    version_membership_locked,
+};
 use crate::{
     PgPool,
     entities::{
@@ -46,55 +49,6 @@ use crate::{
         },
     },
 };
-
-// LEGACY_WAVE2_SHIM_START
-// Unmigrated sibling modules import these through `use super::*`.
-#[allow(unused_imports)]
-use super::versions::{
-    CanonicalResolution, CanonicalResolveOptions, CanonicalVersion, LockedReset, LockedVersion,
-    begin_version_change, canonical_entity_for_version_with_options,
-    clear_entity_provider_identity_tx, create_provisional_entity, lock_entities_ordered,
-    lock_presentations_ordered, lock_provider_identities, lock_reset_source, lock_source_group,
-    lock_version_families, lock_versions_ordered_mixed, migrate_version_references,
-    move_presentation_to_entity, required_entity_id_for_version_tx, version_membership_locked,
-};
-#[allow(unused_imports)]
-use crate::repo::user_data_key::{merge_content_keys_in_tx, sync_locked_entities_user_data_keys};
-#[allow(unused_imports)]
-use sqlx::{Postgres, Transaction};
-
-#[allow(dead_code)]
-async fn sync_canonical_keys_in_tx(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    canonical: &CanonicalVersion,
-    replace_provider_ids: bool,
-) -> AppResult<()> {
-    let mut entities_to_sync = vec![canonical.entity_id];
-    entities_to_sync.extend(canonical.locked_descendant_entity_ids.iter().copied());
-    entities_to_sync.sort_unstable();
-    entities_to_sync.dedup();
-    // Separate surviving-target key upgrades from source re-identification:
-    // - When redirecting onto an existing target B, `key_sync_extra` isolates any
-    //   re-identified/conflicted source keys & children while target B's own
-    //   enrichment (e.g. IMDb -> TMDB) uses `Enrich`.
-    // - When staying on the source entity itself, manual re-identification or a
-    //   conflicting NFO identity uses `Reidentify` so old work history never leaks.
-    let sync_mode = if canonical.redirected_to_existing_entity {
-        KeySyncMode::Enrich
-    } else if replace_provider_ids || canonical.source_conflicted {
-        KeySyncMode::Reidentify
-    } else {
-        KeySyncMode::Enrich
-    };
-    sync_locked_entities_user_data_keys(
-        transaction,
-        &entities_to_sync,
-        &canonical.key_sync_extra,
-        sync_mode,
-    )
-    .await
-}
-// LEGACY_WAVE2_SHIM_END
 
 pub(super) fn normalized_community_rating(value: Option<f32>) -> Option<f32> {
     value.filter(|value| value.is_finite() && (0.0..=10.0).contains(value))
@@ -249,11 +203,11 @@ impl super::lookup::MigrationSeasonTarget {
             scopes.extend(cross_library_key_lock_scope(&key));
         }
         lock_udk_scopes_advisory_orm(&tx, &scopes).await?;
-        let versions = version_locks::lock_version_families(&tx, &ids, &[]).await?;
+        let versions = lock_version_families(&tx, &ids, &[]).await?;
         let entities: Vec<_> = versions.iter().map(|v| v.entity_id).collect();
         let locked: Vec<_> = versions.iter().map(|v| v.id).collect();
-        version_locks::lock_entities_ordered(&tx, &entities).await?;
-        if !version_locks::version_membership_locked(&tx, &entities, &locked).await? {
+        lock_entities_ordered(&tx, &entities).await?;
+        if !version_membership_locked(&tx, &entities, &locked).await? {
             return Err(AppError::Conflict(
                 "Season membership changed during number reconciliation".into(),
             ));
@@ -411,7 +365,7 @@ pub async fn reset_metadata_fields_for_versions(pool: &PgPool, item_ids: &[i64])
         return tx.commit().await.map_err(orm_err);
     }
     let presentation_ids: Vec<_> = targets.iter().map(|(_, p, _)| *p).collect();
-    version_locks::lock_presentations_ordered(&tx, &presentation_ids).await?;
+    lock_presentations_ordered(&tx, &presentation_ids).await?;
     let version_ids: Vec<_> = targets.iter().map(|(v, _, _)| *v).collect();
     let mut entity_ids: Vec<_> = targets.iter().map(|(_, _, e)| *e).collect();
     entity_ids.sort_unstable();
@@ -428,7 +382,7 @@ pub async fn reset_metadata_fields_for_versions(pool: &PgPool, item_ids: &[i64])
         .await
         .map_err(orm_err)?;
     affected.extend_from_slice(&entity_ids);
-    let locked = version_locks::lock_entities_ordered(&tx, &affected).await?;
+    let locked = lock_entities_ordered(&tx, &affected).await?;
 
     media_entity_provider_ids::Entity::delete_many()
         .filter(col_eq_any(

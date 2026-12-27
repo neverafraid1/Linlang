@@ -10,7 +10,6 @@ import tempfile
 import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from unittest.mock import patch
 
 GUARD_SCRIPT = pathlib.Path(__file__).resolve().with_name("check-arch-boundaries.py")
 APP = "crates/emby-app"
@@ -44,8 +43,6 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         self.write(f"{APP}/Cargo.toml", '[dependencies]\nemby-db = { path = "../emby-db" }')
         self.write(f"{API}/Cargo.toml", '[dependencies]\nemby-app = { path = "../emby-app" }')
         self.write("crates/emby-db/Cargo.toml", "[dependencies]\nsqlx.workspace = true")
-        for entry in self.guard.MIGRATED_SEAORM_REPOS:
-            self.write(f"crates/emby-db/src/repo/{entry.removesuffix('.rs')}.rs", "")
         self.write(f"{APP}/src/lib.rs", "pub use emby_db::models;")
         self.write(f"{API}/src/lib.rs", "use axum::Json;")
 
@@ -515,43 +512,45 @@ const EXAMPLE: &str = r#"#[allow(clippy::cognitive_complexity)]"#;
         self.assert_clean()
         (self.root / repo_file).unlink()
 
-    def test_extensionless_migrated_repo_checks_root_and_submodules(self) -> None:
-        repo = "crates/emby-db/src/repo/playback_reporting"
-        paths = [f"{repo}.rs", f"{repo}/write.rs"]
-        for path in paths:
-            self.write(path, 'fn f() { let _ = sqlx::query("SELECT 1"); }')
-        violations = list(self.guard.migrated_repo_violations(self.root))
-        self.assertEqual(
-            [(path, line, rule) for path, line, rule, _ in violations],
-            [(self.root / path, 1, "migrated-repo-no-sqlx") for path in paths],
-        )
-        entries = ("playback_reporting", "playback_reporting.rs")
-        with patch.object(self.guard, "MIGRATED_SEAORM_REPOS", entries):
-            self.assertEqual(list(self.guard.migrated_repo_violations(self.root)), violations)
+    def test_sqlx_lockout_covers_models_and_every_repo_module(self) -> None:
+        for relative in (
+            "models.rs", "repo/mod.rs", "repo/future_feature.rs",
+            "repo/future_feature/sub.rs", "repo/items/write/new_op.rs",
+        ):
+            path = f"crates/emby-db/src/{relative}"
+            for source in (
+                'fn f() { sqlx::query("SELECT 1"); }',
+                'fn f() { sqlx::query_scalar_unchecked!("SELECT 1"); }',
+                "use sqlx::{query_as_with as fetch, PgPool};",
+                "use sqlx::AssertSqlSafe;",
+                'use sqlx as pg; fn f() { pg::QueryBuilder::new(""); }',
+                '#[derive(sqlx::FromRow)] struct Row {}',
+                "type Tx = sqlx::Transaction<'static, sqlx::Postgres>;",
+                "use sqlx::Executor as _;",
+                '#[cfg(test)] fn f() { trusted_sql!("SELECT 1"); }',
+            ):
+                with self.subTest(relative=relative, source=source):
+                    self.write(path, source)
+                    self.assert_violation(path, 1, "migrated-repo-no-sqlx")
+            self.write(path, "")
 
-    def test_nested_migrated_repo_checks_files_and_directories(self) -> None:
-        repo = "crates/emby-db/src/repo"
-        paths = ["items/counts.rs", "items/query/mod.rs", "items/query/filters/search.rs"]
-        for path in paths:
-            self.write(f"{repo}/{path}", 'fn f() { let _ = sqlx::query("SELECT 1"); }')
-        with patch.object(self.guard, "MIGRATED_SEAORM_REPOS", ("items/counts.rs", "items/query")):
-            violations = list(self.guard.migrated_repo_violations(self.root))
-        self.assertCountEqual(
-            [(path, line, rule) for path, line, rule, _ in violations],
-            [(self.root / repo / path, 1, "migrated-repo-no-sqlx") for path in paths],
-        )
+    def test_emby_db_rejects_qualified_local_sqlx_aliases(self) -> None:
+        path = "crates/emby-db/src/repo/mod.rs"
+        for prefix in ("self", "crate::repo", "super", "super::super::repo"):
+            for item in ("Error", "Result", "Transaction", "Executor"):
+                with self.subTest(prefix=prefix, item=item):
+                    self.write(
+                        path,
+                        f"use sqlx::{item} as Db{item};\n"
+                        f"pub fn bad() -> {prefix}::Db{item} {{ todo!() }}",
+                    )
+                    self.assert_violation(path, 2, "emby-db-no-public-sqlx")
 
-    def test_missing_migrated_repo_reports_each_unmatched_entry(self) -> None:
-        repo = "crates/emby-db/src/repo"
-        self.write(f"{repo}/items/empty/README.md", "No Rust modules")
-        entries = ("settings.rs", "items/missing.rs", "items/empty")
-        with patch.object(self.guard, "MIGRATED_SEAORM_REPOS", entries):
-            violations = list(self.guard.migrated_repo_violations(self.root))
-        self.assertEqual(violations, [
-            (self.root / repo, 1, "migrated-repo-missing",
-             f"MIGRATED_SEAORM_REPOS entry {entry!r} matched no .rs files")
-            for entry in entries[1:]
-        ])
+    def test_emby_db_allows_foreign_paths_with_same_name_as_sqlx_alias(self) -> None:
+        self.write("crates/emby-db/src/orm.rs", """\
+use sqlx::{Error, Result};
+pub fn read() -> std::result::Result<(), std::io::Error> { todo!() }""")
+        self.assert_clean()
 
     def test_emby_db_rejects_public_sqlx_types(self) -> None:
         path = "crates/emby-db/src/repo/other.rs"
@@ -579,11 +578,12 @@ pub fn convert() -> AppResult<()> { Err(sqlx::Error::RowNotFound.into()) }
 pub(crate) fn private() -> Result<(), Error> { todo!() }""")
         self.assert_clean()
 
-    def test_emby_db_rejects_public_from_row_on_migrated_structs(self) -> None:
+    def test_emby_db_rejects_public_from_row_on_all_models_and_repos(self) -> None:
         src = "crates/emby-db/src"
         for relative, source in (
             ("models.rs", "#[derive(Debug, FromRow)] pub struct MediaItemRow {}"),
             ("models.rs", "use sqlx::FromRow as Row; #[derive(Row)] pub struct MediaItemRow {}"),
+            ("models.rs", "#[derive(FromRow)] pub struct LegacyRow {}"),
             ("repo/people.rs", "#[derive(Debug, FromRow)] pub struct PersonRow {}"),
             ("repo/items/query/sub.rs", "#[derive(sqlx::FromRow)] pub struct Item {}"),
         ):
@@ -592,8 +592,21 @@ pub(crate) fn private() -> Result<(), Error> { todo!() }""")
                 self.write(path, source)
                 self.assert_violation(path, 1, "emby-db-no-public-sqlx")
                 self.write(path, "")
-        self.write(f"{src}/models.rs", "#[derive(FromRow)] pub struct LegacyRow {}")
-        self.assert_clean()
+
+    def test_emby_db_rejects_private_from_row_derives(self) -> None:
+        for relative in ("models.rs", "repo/future_feature.rs", "repo/items/write/new_op.rs"):
+            path = f"crates/emby-db/src/{relative}"
+            for source in (
+                "#[derive(Debug, FromRow)] struct Row {}",
+                "#[derive(FromRow)] pub(crate) struct Row(i64);",
+                "#[derive(Debug, crate::prelude::FromRow)] struct Row {}",
+                "#[cfg_attr(feature = \"db\", derive(FromRow))] struct Row;",
+                "#[cfg(test)] mod tests { #[derive(FromRow)] struct Row; }",
+            ):
+                with self.subTest(relative=relative, source=source):
+                    self.write(path, source)
+                    self.assert_violation(path, 1, "migrated-repo-no-sqlx")
+            self.write(path, "")
 
     def test_pagination_and_visibility_are_guarded(self) -> None:
         for name in ("pagination.rs", "visibility.rs"):

@@ -110,7 +110,7 @@ impl MediaItemInsert {
             parent_index_number: self.parent_index_number,
             ..Default::default()
         };
-        let result = update_metadata_with_status(pool, version_id, &merge_update, false).await;
+        let result = update_metadata_with_status(&db, version_id, &merge_update, false).await;
         match result {
             Ok(mut outcome) => {
                 outcome.created = outcome.version_id == version_id;

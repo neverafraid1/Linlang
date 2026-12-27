@@ -1,30 +1,15 @@
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, QuerySelect,
-    TransactionTrait,
-    sea_query::{Expr, Query, UpdateStatement, extension::postgres::PgExpr},
+    DatabaseConnection, DatabaseTransaction,
+    sea_query::{UpdateStatement, extension::postgres::PgExpr},
 };
 
-use super::super::versions::entity_shared_elsewhere;
+use super::super::versions::{
+    CanonicalResolution, CanonicalResolveOptions, CanonicalVersion, LockedReset,
+    canonical_entity_for_version_with_options, entity_shared_elsewhere, lock_reset_source,
+};
 use super::*;
 use crate::repo::items::version_locks::{
     clear_entity_provider_identity_tx, create_provisional_entity, move_presentation_to_entity,
-};
-use crate::{
-    entities::{
-        media_entities::{Column as EntCol, Entity as MediaEntities},
-        media_versions::{Column as VerCol, Entity as MediaVersions},
-    },
-    orm::{orm_db, orm_err},
-    repo::{
-        search_index::entity_search_and_sort_keys,
-        user_data_key::sync_locked_entities_user_data_keys_orm,
-    },
-};
-
-// Wave 2 compile isolation. Remove this reference with the private helper in
-// write/mod.rs. Metadata no longer calls it, even on a retry.
-const _: () = {
-    let _ = super::sync_canonical_keys_in_tx;
 };
 
 async fn sync_canonical_keys_in_tx_orm(
@@ -63,7 +48,7 @@ fn provider_ids_value(ids: &JsonValue, replace: bool) -> Expr {
 /// identity resolution. For normal files this is `id`; a duplicate synthetic
 /// Series/Season is collapsed into the canonical hierarchy version.
 pub async fn update_metadata(pool: &PgPool, id: i64, row: &MediaItemUpdate) -> AppResult<i64> {
-    let write = update_metadata_with_status(pool, id, row, false).await?;
+    let write = update_metadata_with_status(&orm_db(pool), id, row, false).await?;
     Ok(write.version_id)
 }
 
@@ -76,12 +61,12 @@ impl MediaItemUpdate {
         id: i64,
         _hierarchy: bool,
     ) -> AppResult<MigrationWrite> {
-        update_metadata_with_status(pool, id, self, true).await
+        update_metadata_with_status(&orm_db(pool), id, self, true).await
     }
 }
 
 pub(super) async fn update_metadata_with_status(
-    pool: &PgPool,
+    db: &DatabaseConnection,
     id: i64,
     row: &MediaItemUpdate,
     abort_if_source_locked: bool,
@@ -92,7 +77,6 @@ pub(super) async fn update_metadata_with_status(
         || row.index_number.is_some()
         || row.parent_index_number.is_some();
 
-    let db = orm_db(pool);
     for _attempt in 0..4 {
         let transaction = db.begin().await.map_err(orm_err)?;
         let canonical = match canonical_entity_for_version_with_options(
@@ -387,7 +371,7 @@ pub async fn reset_provider_identity_for_version(pool: &PgPool, id: i64) -> AppR
         presentation_id,
         mut entity_id,
         descendant_ids,
-    } = lock_reset_source(pool, id).await?;
+    } = lock_reset_source(&orm_db(pool), id).await?;
     let (extra_data, production_year, locked) = MediaEntities::find_by_id(entity_id)
         .select_only()
         .columns([EntCol::ExtraData, EntCol::ProductionYear, EntCol::IsLocked])

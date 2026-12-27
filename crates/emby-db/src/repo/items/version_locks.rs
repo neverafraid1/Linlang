@@ -1,8 +1,3 @@
-#![allow(
-    dead_code,
-    reason = "consumed by Wave 2 items/versions and items/write migrations"
-)]
-
 //! Shared version write primitives. Acquire advisory locks (source group,
 //! presentation, provider identities, then user-data scopes) before any rows.
 //! Replacement writes pin the library FOR KEY SHARE before locking versions.
@@ -13,13 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use emby_core::error::{AppError, AppResult};
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, DbErr, EntityTrait,
-    ExprTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend,
+    DbErr, EntityTrait, ExprTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect,
+    Statement, TransactionTrait,
     sea_query::{Expr, InsertStatement, LockType, Query},
 };
 
 use crate::{
-    PgPool,
     entities::{
         images,
         media_entities::{Column as EntCol, Entity as MediaEntities},
@@ -27,7 +22,7 @@ use crate::{
         media_presentations::{Column as PresCol, Entity as Presentations},
         media_versions::{Column as VerCol, Entity as MediaVersions},
     },
-    orm::{col_eq_any, col_ne_all, orm_db, orm_err},
+    orm::{col_eq_any, col_ne_all, orm_err},
     repo::lock_text_advisory_orm,
 };
 
@@ -304,10 +299,9 @@ pub(super) async fn lock_version_families(
 /// A new sibling discovered after taking entity locks requires a fresh
 /// transaction so the next version lock still precedes every entity lock.
 pub(super) async fn begin_version_change(
-    pool: &PgPool,
+    db: &DatabaseConnection,
     ids: &[i64],
 ) -> AppResult<DatabaseTransaction> {
-    let db = orm_db(pool);
     loop {
         let tx = db.begin().await.map_err(orm_err)?;
         let versions = lock_version_families(&tx, ids, &[]).await?;
@@ -566,6 +560,7 @@ mod tests {
         activity_log, images, libraries, media_entities, media_entity_provider_ids,
         media_presentations, media_versions, sessions,
     };
+    use crate::orm::orm_db;
     use sea_orm::{ActiveModelTrait, Set, sea_query::LockBehavior};
     use serde_json::json;
     use std::time::Duration;
@@ -611,12 +606,13 @@ mod tests {
         parent: i64,
     }
 
-    async fn seed_family() -> TestResult<(PgPool, Family)> {
+    async fn seed_family() -> TestResult<(DatabaseConnection, Family)> {
         let url = std::env::var("TEST_DATABASE_URL")?;
         let pool = crate::pool::create_pool(&url, 5).await?;
+        let db = orm_db(&pool);
         let mut active_db = Query::select();
         active_db.expr(Expr::cust("current_database()"));
-        let active_db: String = orm_db(&pool)
+        let active_db: String = db
             .query_one(&active_db)
             .await?
             .ok_or("current_database() returned no row")?
@@ -626,7 +622,7 @@ mod tests {
             "refusing to run version_locks tests against non-_test database: {active_db}"
         );
         crate::pool::run_migrations(&pool).await?;
-        let tx = orm_db(&pool).begin().await?;
+        let tx = db.begin().await?;
         let library = libraries::ActiveModel {
             name: Set(format!("Version locks {}", uuid::Uuid::new_v4())),
             r#type: Set("movies".into()),
@@ -683,7 +679,7 @@ mod tests {
             .id;
         tx.commit().await?;
         Ok((
-            pool,
+            db,
             Family {
                 library,
                 entity,
@@ -698,8 +694,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires PostgreSQL 18"]
     async fn advisory_and_mixed_locks_serialize_opposite_orders() -> TestResult {
-        let (pool, f) = seed_family().await?;
-        let db = orm_db(&pool);
+        let (db, f) = seed_family().await?;
         let tx = db.begin().await?;
         assert_eq!(
             lock_version_scope_advisory(&tx, f.first).await?,
@@ -780,8 +775,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires PostgreSQL 18"]
     async fn family_locks_cover_siblings_parents_and_membership() -> TestResult {
-        let (pool, f) = seed_family().await?;
-        let db = orm_db(&pool);
+        let (db, f) = seed_family().await?;
         let tx = db.begin().await?;
         let versions = lock_version_families(&tx, &[f.second], &[f.parent]).await?;
         let ids: Vec<_> = versions.iter().map(|v| v.id).collect();
@@ -835,7 +829,7 @@ mod tests {
             TestResult::Ok(())
         };
         let requested = [f.second];
-        let change = async { TestResult::Ok(begin_version_change(&pool, &requested).await?) };
+        let change = async { TestResult::Ok(begin_version_change(&db, &requested).await?) };
         let (tx, ()) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::try_join!(change, grow_family)
         })
@@ -873,8 +867,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires PostgreSQL 18"]
     async fn split_and_move_promote_primaries_and_reclaim_only_unused_entities() -> TestResult {
-        let (pool, f) = seed_family().await?;
-        let tx = begin_version_change(&pool, &[f.second]).await?;
+        let (db, f) = seed_family().await?;
+        let tx = begin_version_change(&db, &[f.second]).await?;
         let provisional = create_provisional_entity(&tx, f.entity).await?;
         let shell = media_entities::Entity::find_by_id(provisional)
             .one(&tx)
@@ -954,17 +948,15 @@ mod tests {
             f.entity
         );
         tx.commit().await?;
-        libraries::Entity::delete_by_id(f.library)
-            .exec(&orm_db(&pool))
-            .await?;
+        libraries::Entity::delete_by_id(f.library).exec(&db).await?;
         Ok(())
     }
 
     #[tokio::test]
     #[ignore = "requires PostgreSQL 18"]
     async fn clear_bindings_and_migrate_both_version_references() -> TestResult {
-        let (pool, f) = seed_family().await?;
-        let tx = begin_version_change(&pool, &[f.first]).await?;
+        let (db, f) = seed_family().await?;
+        let tx = begin_version_change(&db, &[f.first]).await?;
         media_entity_provider_ids::ActiveModel {
             entity_id: Set(f.entity),
             library_id: Set(f.library),
@@ -1024,17 +1016,15 @@ mod tests {
             Some(f.first)
         );
         tx.rollback().await?;
-        libraries::Entity::delete_by_id(f.library)
-            .exec(&orm_db(&pool))
-            .await?;
+        libraries::Entity::delete_by_id(f.library).exec(&db).await?;
         Ok(())
     }
 
     #[tokio::test]
     #[ignore = "requires PostgreSQL 18"]
     async fn missing_rows_and_stale_presentation_writes_keep_the_original_errors() -> TestResult {
-        let (pool, f) = seed_family().await?;
-        let tx = orm_db(&pool).begin().await?;
+        let (db, f) = seed_family().await?;
+        let tx = db.begin().await?;
         assert!(
             lock_version_scope_advisory(&tx, -1)
                 .await
@@ -1059,9 +1049,7 @@ mod tests {
             Err(AppError::InternalError(s)) if s == "Media version changed while splitting a source package")
         );
         tx.rollback().await?;
-        libraries::Entity::delete_by_id(f.library)
-            .exec(&orm_db(&pool))
-            .await?;
+        libraries::Entity::delete_by_id(f.library).exec(&db).await?;
         Ok(())
     }
 }

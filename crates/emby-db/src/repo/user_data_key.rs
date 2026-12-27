@@ -334,120 +334,14 @@ pub(crate) async fn lock_udk_scopes_advisory_orm(
 
 /// Live locked snapshot of a `media_versions` row and its canonical `media_entities` row
 /// acquired under Tier 2a (`media_versions FOR SHARE`) -> Tier 2c (`media_entities FOR SHARE`).
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone)]
 struct LockedVersionEntity {
-    id: i64,
     user_data_key: String,
     media_type: String,
     provider_ids: JsonValue,
     series_id: Option<i64>,
     parent_index_number: Option<i32>,
     index_number: Option<i32>,
-}
-
-async fn lock_version_entity_ids(
-    tx: &mut Transaction<'_, Postgres>,
-    version_ids: &[i64],
-) -> AppResult<(Vec<(i64, i64)>, Vec<i64>)> {
-    if version_ids.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-
-    let mut unique_versions = version_ids.to_vec();
-    unique_versions.sort_unstable();
-    unique_versions.dedup();
-
-    // Tier 2a: lock versions in ascending ID order and read live `entity_id`.
-    let version_entities: Vec<(i64, i64)> = sqlx::query_as(
-        r#"SELECT id, entity_id
-             FROM media_versions
-            WHERE id = ANY($1)
-            ORDER BY id
-              FOR SHARE"#,
-    )
-    .bind(&unique_versions)
-    .fetch_all(&mut **tx)
-    .await?;
-
-    let mut entity_ids: Vec<i64> = version_entities.iter().map(|(_, e)| *e).collect();
-    entity_ids.sort_unstable();
-    entity_ids.dedup();
-
-    Ok((version_entities, entity_ids))
-}
-
-async fn resolve_locked_version_entities(
-    tx: &mut Transaction<'_, Postgres>,
-    version_ids: &[i64],
-) -> AppResult<HashMap<i64, LockedVersionEntity>> {
-    let (version_entities, entity_ids) = lock_version_entity_ids(tx, version_ids).await?;
-    if entity_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    // Tier 2c: lock live entities in ascending ID order.
-    let entity_rows: HashMap<i64, LockedVersionEntity> = sqlx::query_as::<_, LockedVersionEntity>(
-        r#"SELECT id, user_data_key, type AS media_type, provider_ids,
-                  series_id, parent_index_number, index_number
-             FROM media_entities
-            WHERE id = ANY($1)
-            ORDER BY id
-              FOR SHARE"#,
-    )
-    .bind(&entity_ids)
-    .fetch_all(&mut **tx)
-    .await?
-    .into_iter()
-    .map(|entity| (entity.id, entity))
-    .collect();
-
-    Ok(version_entities
-        .into_iter()
-        .filter_map(|(version_id, entity_id)| {
-            entity_rows
-                .get(&entity_id)
-                .map(|info| (version_id, info.clone()))
-        })
-        .collect())
-}
-
-/// Resolve `version_ids -> entity.user_data_key` inside an active transaction
-/// while strictly obeying the global lock hierarchy:
-/// `Tier 2a (media_versions ORDER BY id FOR SHARE)` ->
-/// `Tier 2c (media_entities ORDER BY id FOR SHARE)`.
-///
-/// Locking `media_versions` FIRST guarantees that a concurrent
-/// `move_presentation_to_entity` (which holds `FOR UPDATE` on `media_versions`)
-/// commits before we read `version.entity_id`, so we never wait on a deleted
-/// provisional entity and silently drop user writes.
-pub async fn resolve_version_data_keys_locked(
-    tx: &mut Transaction<'_, Postgres>,
-    version_ids: &[i64],
-) -> AppResult<HashMap<i64, String>> {
-    let (versions, entity_ids) = lock_version_entity_ids(tx, version_ids).await?;
-    if entity_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let keys: HashMap<_, _> = sqlx::query_as::<_, (i64, String)>(
-        "SELECT id, user_data_key FROM media_entities WHERE id = ANY($1) ORDER BY id FOR SHARE",
-    )
-    .bind(&entity_ids)
-    .fetch_all(&mut **tx)
-    .await?
-    .into_iter()
-    .collect();
-    Ok(versions
-        .into_iter()
-        .filter_map(|(version, entity)| keys.get(&entity).map(|key| (version, key.clone())))
-        .collect())
-}
-
-/// Convenience helper for single-version writes obeying Tier 2a -> Tier 2c.
-pub async fn resolve_single_version_data_key_locked(
-    tx: &mut Transaction<'_, Postgres>,
-    version_id: i64,
-) -> AppResult<Option<String>> {
-    let mut map = resolve_version_data_keys_locked(tx, &[version_id]).await?;
-    Ok(map.remove(&version_id))
 }
 
 #[derive(Debug, sea_orm::DerivePartialModel)]
@@ -526,7 +420,6 @@ async fn resolve_locked_version_entities_orm(
             (
                 p.id,
                 LockedVersionEntity {
-                    id: p.id,
                     user_data_key: p.user_data_key,
                     media_type: p.r#type,
                     provider_ids: p.provider_ids,
@@ -997,104 +890,6 @@ fn collect_deferred_query_inputs(refs: &[ResolvedMediaRef]) -> Vec<DeferredQuery
     inputs
 }
 
-async fn lock_deferred_scopes(
-    tx: &mut Transaction<'_, Postgres>,
-    refs: &[ResolvedMediaRef],
-) -> AppResult<()> {
-    let scopes = collect_deferred_lock_scopes(refs);
-    if !scopes.is_empty() {
-        lock_udk_scopes_advisory(tx, &scopes).await?;
-    }
-    Ok(())
-}
-
-/// Keep the original slot through both lookup routes. A hit that conflicts or
-/// is ambiguous must never fall back to writing the deferred key.
-#[derive(sqlx::FromRow)]
-struct LandedCandidate {
-    slot: i64,
-    #[sqlx(flatten)]
-    target: MigrationTarget,
-}
-
-async fn deferred_candidates(
-    tx: &mut Transaction<'_, Postgres>,
-    refs: &[ResolvedMediaRef],
-) -> AppResult<HashMap<i64, Vec<MigrationTarget>>> {
-    let inputs = collect_deferred_query_inputs(refs);
-    if inputs.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let mut slots = Vec::with_capacity(inputs.len());
-    let mut types = Vec::with_capacity(inputs.len());
-    let mut providers = Vec::with_capacity(inputs.len());
-    let mut external_ids = Vec::with_capacity(inputs.len());
-    let mut via_series = Vec::with_capacity(inputs.len());
-    let mut parent_indices = Vec::with_capacity(inputs.len());
-    let mut indices = Vec::with_capacity(inputs.len());
-    for item in &inputs {
-        slots.push(item.slot);
-        types.push(item.media_type);
-        providers.push(item.provider);
-        external_ids.push(item.external_id);
-        via_series.push(item.via_series);
-        parent_indices.push(item.parent_idx);
-        indices.push(item.idx);
-    }
-
-    let landed = sqlx::query_as::<_, LandedCandidate>(trusted_sql!(
-        r#"WITH queries AS (
-               SELECT * FROM UNNEST($1::bigint[], $2::text[], $3::text[], $4::text[],
-                                    $5::boolean[], $6::integer[], $7::integer[])
-                 AS q(slot, media_type, provider, external_id, via_series, parent_idx, idx)
-           ), hits AS (
-               SELECT q.slot, p.entity_id
-                 FROM queries q
-                 JOIN media_entity_provider_ids p
-                   ON p.media_type = q.media_type
-                  AND LOWER(p.provider) = q.provider
-                  AND LOWER(p.external_id) = q.external_id
-                WHERE NOT q.via_series
-               UNION ALL
-               SELECT q.slot, child.id
-                 FROM queries q
-                 JOIN media_entity_provider_ids p
-                   ON p.media_type = 'Series'
-                  AND LOWER(p.provider) = q.provider
-                  AND LOWER(p.external_id) = q.external_id
-                 JOIN media_versions parent ON parent.entity_id = p.entity_id
-                 JOIN media_entities child
-                   ON child.series_id = parent.id AND child.type = q.media_type
-                  AND child.index_number IS NOT DISTINCT FROM q.idx
-                  AND (q.media_type = 'Season'
-                       OR child.parent_index_number IS NOT DISTINCT FROM q.parent_idx)
-                WHERE q.via_series
-           )
-           SELECT hits.slot, e.primary_version_id AS version_id, {TARGET_COLUMNS}
-             FROM hits
-             JOIN media_entities e ON e.id = hits.entity_id
-             LEFT JOIN media_versions sv ON sv.id = e.series_id
-             LEFT JOIN media_entities se ON se.id = sv.entity_id
-            WHERE e.primary_version_id IS NOT NULL
-            ORDER BY hits.slot, e.date_created, e.id"#
-    ))
-    .bind(&slots)
-    .bind(&types)
-    .bind(&providers)
-    .bind(&external_ids)
-    .bind(&via_series)
-    .bind(&parent_indices)
-    .bind(&indices)
-    .fetch_all(&mut **tx)
-    .await?;
-
-    let mut by_slot: HashMap<i64, Vec<MigrationTarget>> = HashMap::new();
-    for row in landed {
-        by_slot.entry(row.slot).or_default().push(row.target);
-    }
-    Ok(by_slot)
-}
-
 impl ResolvedMediaRef {
     fn promote_deferred(&self, hits: Option<&[MigrationTarget]>) -> Option<Cow<'_, Self>> {
         let Self::DeferredProviderKey {
@@ -1184,34 +979,6 @@ impl ResolvedMediaRef {
             is_deferred: false,
         })
     }
-}
-
-/// Resolve all imports through the same verification path. Include observed
-/// Series versions in the original sorted lock set so hierarchy verification
-/// never acquires a version lock after an entity lock. A changed series_id
-/// invalidates the snapshot even if its new parent was also in this batch.
-pub async fn resolve_media_refs_locked(
-    tx: &mut Transaction<'_, Postgres>,
-    refs: &[ResolvedMediaRef],
-) -> AppResult<Vec<Option<ResolvedLockedKey>>> {
-    lock_deferred_scopes(tx, refs).await?;
-    let landed = deferred_candidates(tx, refs).await?;
-    let planned: Vec<_> = refs
-        .iter()
-        .enumerate()
-        .map(|(slot, r)| r.promote_deferred(landed.get(&(slot as i64)).map(Vec::as_slice)))
-        .collect();
-    let version_ids: Vec<_> = planned
-        .iter()
-        .flatten()
-        .flat_map(|r| r.lock_ids())
-        .flatten()
-        .collect();
-    let locked = resolve_locked_version_entities(tx, &version_ids).await?;
-    Ok(planned
-        .into_iter()
-        .map(|reference| reference.and_then(|r| r.resolve_locked(&locked)))
-        .collect())
 }
 
 #[derive(serde::Serialize)]
@@ -1850,7 +1617,6 @@ mod tests {
             target: None,
         };
         let mut episode = LockedVersionEntity {
-            id: 22,
             user_data_key: "episode:tmdb:100:s0:e1".into(),
             media_type: "Episode".into(),
             provider_ids: json!({"TmdbSeries": "100"}),
@@ -1859,7 +1625,6 @@ mod tests {
             index_number: Some(1),
         };
         let mut series = LockedVersionEntity {
-            id: 10,
             user_data_key: "series:tmdb:100".into(),
             media_type: "Series".into(),
             provider_ids: json!({"Tmdb": "100"}),

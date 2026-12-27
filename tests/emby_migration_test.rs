@@ -1578,11 +1578,11 @@ async fn test_emby_migration_locked_deferred_ambiguity_skips_prewrite() {
     }
 
     // Two distinct local UDKs exist for the same IMDb ID.
-    // Under lock, resolve_media_refs_locked MUST detect ambiguity and return None
+    // Under lock, resolve_media_refs_locked_in_tx MUST detect ambiguity and return None
     // (NOT fall back to pre-writing `movie:imdb:{shared_imdb}`).
-    let mut tx = pool.begin().await.unwrap();
-    let resolved = emby_db::repo::user_data_key::resolve_media_refs_locked(
-        &mut tx,
+    let tx = emby_db::begin_tx(&pool).await.unwrap();
+    let resolved = emby_db::repo::user_data_key::resolve_media_refs_locked_in_tx(
+        &tx,
         &[
             emby_db::repo::user_data_key::ResolvedMediaRef::DeferredProviderKey {
                 canonical_key: format!("movie:imdb:{shared_imdb}"),
@@ -2153,9 +2153,9 @@ async fn test_emby_migration_local_version_concurrent_reidentify_conflict_skips(
 
     // Checked reference expecting tmdb_100 MUST return None under lock instead of
     // writing tmdb_100's watch state onto tmdb_200; legitimate enrichment (same tmdb_200) succeeds.
-    let mut tx = pool.begin().await.unwrap();
-    let resolved = emby_db::repo::user_data_key::resolve_media_refs_locked(
-        &mut tx,
+    let tx = emby_db::begin_tx(&pool).await.unwrap();
+    let resolved = emby_db::repo::user_data_key::resolve_media_refs_locked_in_tx(
+        &tx,
         &[
             emby_db::repo::user_data_key::ResolvedMediaRef::local_checked(
                 movie_ver,
@@ -2670,7 +2670,7 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
     // A local match that lands after initial resolution must bind to the
     // selected local key, and still satisfy the source coordinates.
     use emby_db::repo::user_data_key::{
-        ResolvedLockedKey, ResolvedMediaRef, resolve_media_refs_locked,
+        ResolvedLockedKey, ResolvedMediaRef, resolve_media_refs_locked_in_tx,
     };
     let direct = |number| ResolvedMediaRef::DeferredProviderKey {
         canonical_key: format!("episode:tmdb_id:{ep_tmdb}"),
@@ -2688,8 +2688,8 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
         parent_index_number: Some(1),
         index_number: Some(1),
     };
-    let mut tx = pool.begin().await.unwrap();
-    let resolved = resolve_media_refs_locked(&mut tx, &[direct(1), direct(2), by_series])
+    let tx = emby_db::begin_tx(&pool).await.unwrap();
+    let resolved = resolve_media_refs_locked_in_tx(&tx, &[direct(1), direct(2), by_series])
         .await
         .unwrap();
     tx.commit().await.unwrap();

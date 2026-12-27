@@ -745,6 +745,229 @@ async fn user_data_key_lifecycle_promotion_alias_recovery_reidentify_isolation_a
     let _ = emby_db::repo::users::delete(&pool, user_id).await;
 }
 
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn seaorm_manual_reidentify_isolates_history_while_version_merge_absorbs_state()
+-> AppResult<()> {
+    use emby_db::repo::{
+        collections,
+        items::{self, AttachCanonicalOutcome, MediaItemUpdate, MergeVersionsResult},
+        libraries, playlists, playstate, users,
+    };
+
+    let pool = test_pool().await;
+    let suffix = Uuid::new_v4();
+    let user = users::insert(
+        &pool,
+        &format!("identify-{suffix}"),
+        "",
+        &json!({}),
+        &json!({}),
+    )
+    .await?;
+    let library =
+        crate::common::insert_test_library(&pool, &format!("Identify {suffix}"), "mixed").await;
+    let old_id = random_numeric_id(841);
+    let new_id = random_numeric_id(842);
+    let new_ids = json!({"Tmdb": new_id});
+    let mut movie = empty_media_insert("Wrong match".into(), "Movie", library);
+    movie.path = Some(format!("/media/{suffix}/primary.mkv"));
+    movie.provider_ids = json!({"Tmdb": old_id});
+    let (primary, entity, _) = items::insert_with_status(&pool, &movie).await?;
+    playstate::mark_played(&pool, user, primary, Utc::now()).await?;
+    playstate::set_favorite(&pool, user, primary, true).await?;
+    let old_collection = collections::insert_with_items(
+        &pool,
+        &format!("Original {suffix}"),
+        None,
+        &[primary],
+        false,
+    )
+    .await?;
+
+    assert_eq!(
+        items::apply_manual_identification(&pool, primary, &new_ids).await?,
+        Some((primary, vec![]))
+    );
+    assert!(playstate::get(&pool, user, primary).await?.is_none());
+    assert!(
+        collections::get_item_ids(&pool, old_collection)
+            .await?
+            .is_empty()
+    );
+    movie.path = Some(format!("/media/{suffix}/original.mkv"));
+    let original = items::insert(&pool, &movie).await?;
+    let history = playstate::get(&pool, user, original).await?.unwrap();
+    assert!(history.played && history.is_favorite);
+    assert_eq!(
+        collections::get_item_ids(&pool, old_collection).await?,
+        vec![original]
+    );
+
+    assert!(items::reset_provider_identity_for_version(&pool, primary).await?);
+    assert_eq!(
+        items::get_provider_ids_for_version(&pool, primary).await?,
+        Some(json!({}))
+    );
+    assert_eq!(
+        items::user_data_keys_for_versions(&pool, &[primary]).await?[&primary],
+        format!("entity:{entity}")
+    );
+    items::update_metadata(
+        &pool,
+        primary,
+        &MediaItemUpdate {
+            provider_ids: Some(new_ids),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(
+        items::canonical_hierarchy_version_id(&pool, primary).await?,
+        None
+    );
+
+    // Only the provisional secondary's state should follow the manual merge.
+    movie.path = Some(format!("/media/{suffix}/alternate.mkv"));
+    movie.provider_ids = json!({});
+    let (secondary, orphan, _) = items::insert_with_status(&pool, &movie).await?;
+    playstate::update_from_user_data(&pool, user, secondary, 123_456, false, Some(1)).await?;
+    let collection = collections::insert_with_items(
+        &pool,
+        &format!("Versions {suffix}"),
+        None,
+        &[secondary],
+        false,
+    )
+    .await?;
+    let (playlist, _) = playlists::insert_with_items(
+        &pool,
+        &format!("Versions {suffix}"),
+        user,
+        Some("Video"),
+        &[primary, secondary],
+    )
+    .await?;
+    let before = playlists::get_items(&pool, playlist).await?;
+    assert_eq!(before.len(), 2);
+    assert_ne!(before[0].data_key, before[1].data_key);
+    assert!(matches!(
+        items::merge_versions_into_primary(&pool, primary, &[secondary]).await?,
+        MergeVersionsResult::Merged(paths) if paths.is_empty()
+    ));
+    assert_eq!(
+        items::entity_id_for_version(&pool, secondary).await?,
+        Some(entity)
+    );
+    let state = playstate::get(&pool, user, primary).await?.unwrap();
+    assert_eq!(state.data_key, format!("movie:tmdb:{new_id}"));
+    assert_eq!(state.playback_position_ticks, 123_456);
+    assert!(!state.is_favorite);
+    let after = playlists::get_items(&pool, playlist).await?;
+    assert_eq!(after.len(), before.len());
+    for (old, new) in before.iter().zip(&after) {
+        assert_eq!(new.entry_id, old.entry_id);
+        assert_eq!(new.sort_order, old.sort_order);
+        assert_eq!(new.data_key, state.data_key);
+    }
+    let keys: Vec<String> =
+        sqlx::query_scalar("SELECT data_key FROM collection_items WHERE collection_id = $1")
+            .bind(collection)
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(keys, vec![state.data_key]);
+    let leftovers: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM media_entities WHERE id = $1)
+             OR EXISTS (SELECT 1 FROM user_item_data WHERE user_id = $2 AND data_key = $3)",
+    )
+    .bind(orphan)
+    .bind(user)
+    .bind(format!("entity:{orphan}"))
+    .fetch_one(&pool)
+    .await?;
+    assert!(!leftovers);
+
+    // Conditional attachment can reuse a locked hierarchy without editing it.
+    let mut series = empty_media_insert("Protected".into(), "Series", library);
+    series.is_folder = true;
+    series.is_synthetic = true;
+    let (target, target_entity, _) = items::insert_with_status(&pool, &series).await?;
+    let ids = json!({"Tmdb": random_numeric_id(843)});
+    items::update_metadata(
+        &pool,
+        target,
+        &MediaItemUpdate {
+            provider_ids: Some(ids.clone()),
+            is_locked: Some(true),
+            ..Default::default()
+        },
+    )
+    .await?;
+    series.name = "Duplicate".into();
+    let duplicate = items::insert(&pool, &series).await?;
+    assert_eq!(
+        items::attach_version_to_existing_entity(
+            &pool,
+            duplicate,
+            target_entity,
+            &json!({"Tmdb": random_numeric_id(844)}),
+            None
+        )
+        .await?,
+        AttachCanonicalOutcome::TargetChanged
+    );
+    assert_eq!(
+        items::canonical_hierarchy_version_id(&pool, duplicate).await?,
+        Some(duplicate)
+    );
+    assert_eq!(
+        items::attach_version_to_existing_entity(&pool, duplicate, target_entity, &ids, None)
+            .await?,
+        AttachCanonicalOutcome::Attached(target)
+    );
+    assert_eq!(
+        items::canonical_hierarchy_version_id(&pool, duplicate).await?,
+        None
+    );
+    assert_eq!(
+        items::canonical_hierarchy_version_id(&pool, target).await?,
+        Some(target)
+    );
+    assert!(!items::reset_provider_identity_for_version(&pool, target).await?);
+    assert_eq!(
+        items::apply_manual_identification(&pool, target, &json!({"Tmdb": random_numeric_id(846)}))
+            .await?,
+        None
+    );
+    let imported = items::insert(&pool, &series).await?;
+    let mut enriched = ids.clone();
+    enriched["Imdb"] = json!(format!("tt{}", random_numeric_id(845)));
+    let write = MediaItemUpdate {
+        name: Some("Overwrite".into()),
+        provider_ids: Some(enriched),
+        ..Default::default()
+    }
+    .apply_migration(&pool, imported, true)
+    .await?;
+    assert!(write.preserved_locked_target);
+    assert_eq!(write.version_id, target);
+    assert_eq!(
+        items::get_by_id(&pool, target).await?.unwrap().name,
+        "Protected"
+    );
+    assert_eq!(
+        items::get_provider_ids_for_version(&pool, target).await?,
+        Some(ids)
+    );
+
+    playlists::delete(&pool, playlist).await?;
+    collections::delete(&pool, collection).await?;
+    collections::delete(&pool, old_collection).await?;
+    libraries::delete(&pool, library).await?;
+    users::delete(&pool, user).await?;
+    Ok(())
+}
+
 struct CountingMockTmdb {
     search_calls: AtomicUsize,
     metadata_calls: AtomicUsize,

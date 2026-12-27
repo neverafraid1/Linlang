@@ -1,4 +1,63 @@
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, QuerySelect,
+    TransactionTrait,
+    sea_query::{Expr, Query, UpdateStatement, extension::postgres::PgExpr},
+};
+
+use super::super::versions::entity_shared_elsewhere;
 use super::*;
+use crate::repo::items::version_locks::{
+    clear_entity_provider_identity_tx, create_provisional_entity, move_presentation_to_entity,
+};
+use crate::{
+    entities::{
+        media_entities::{Column as EntCol, Entity as MediaEntities},
+        media_versions::{Column as VerCol, Entity as MediaVersions},
+    },
+    orm::{orm_db, orm_err},
+    repo::{
+        search_index::entity_search_and_sort_keys,
+        user_data_key::sync_locked_entities_user_data_keys_orm,
+    },
+};
+
+// Wave 2 compile isolation. Remove this reference with the private helper in
+// write/mod.rs. Metadata no longer calls it, even on a retry.
+const _: () = {
+    let _ = super::sync_canonical_keys_in_tx;
+};
+
+async fn sync_canonical_keys_in_tx_orm(
+    tx: &DatabaseTransaction,
+    canonical: &CanonicalVersion,
+    replace_provider_ids: bool,
+) -> AppResult<()> {
+    let mut entities = vec![canonical.entity_id];
+    entities.extend_from_slice(&canonical.locked_descendant_entity_ids);
+    entities.sort_unstable();
+    entities.dedup();
+
+    // A redirect can enrich the survivor. The pre-mutation exclusions in
+    // key_sync_extra keep the old source and its descendants isolated.
+    let mode = if !canonical.redirected_to_existing_entity
+        && (replace_provider_ids || canonical.source_conflicted)
+    {
+        KeySyncMode::Reidentify
+    } else {
+        KeySyncMode::Enrich
+    };
+    sync_locked_entities_user_data_keys_orm(tx, &entities, &canonical.key_sync_extra, mode).await
+}
+
+fn provider_ids_value(ids: &JsonValue, replace: bool) -> Expr {
+    if replace {
+        Expr::val(ids.clone())
+    } else {
+        // A malformed stored value must never turn the JSONB merge into an array.
+        Expr::cust("CASE WHEN jsonb_typeof(provider_ids) = 'object' THEN provider_ids ELSE '{}'::jsonb END")
+            .concatenate(ids.clone())
+    }
+}
 
 /// Persist metadata and return the version that remains addressable after
 /// identity resolution. For normal files this is `id`; a duplicate synthetic
@@ -27,66 +86,17 @@ pub(super) async fn update_metadata_with_status(
     row: &MediaItemUpdate,
     abort_if_source_locked: bool,
 ) -> AppResult<MigrationWrite> {
-    let community_rating = normalized_community_rating(row.community_rating);
     let provider_ids_obj = row.provider_ids.as_ref().filter(|v| v.is_object());
-    let image_tags_obj = row.image_tags.as_ref().filter(|v| v.is_object());
-    let backdrop_arr = row.backdrop_image_tags.as_ref().filter(|v| v.is_array());
-    let people_arr = row.people.as_ref().filter(|v| v.is_array());
-    let genres_arr = row.genres.as_ref().filter(|v| v.is_array());
-    let studios_arr = row.studios.as_ref().filter(|v| v.is_array());
-    let tags_arr = row.tags.as_ref().filter(|v| v.is_array());
-    let external_urls_arr = row.external_urls.as_ref().filter(|v| v.is_array());
-    let remote_trailers_arr = row.remote_trailers.as_ref().filter(|v| v.is_array());
-    let locked_fields_arr = row.locked_fields.as_ref().filter(|v| v.is_array());
-
-    let mut is_locked = row.is_locked;
-    let mut tmdb_collection_id = non_empty_trimmed(row.tmdb_collection_id.as_deref());
-    let mut tmdb_collection_name = non_empty_trimmed(row.tmdb_collection_name.as_deref());
-    let cleaned_extra_data = row
-        .extra_data
-        .as_ref()
-        .filter(|v| v.is_object())
-        .and_then(|v| {
-            let mut cloned = v.clone();
-            if let Some(obj) = cloned.as_object_mut() {
-                if let Some(lock) = obj.remove("LockData").and_then(|val| val.as_bool())
-                    && is_locked.is_none()
-                {
-                    is_locked = Some(lock);
-                }
-                if let Some(cid) = obj
-                    .remove("TmdbCollectionId")
-                    .and_then(|val| val.as_str().map(str::to_string))
-                    && tmdb_collection_id.is_none()
-                {
-                    tmdb_collection_id = non_empty_trimmed(Some(&cid));
-                }
-                if let Some(cname) = obj
-                    .remove("TmdbCollectionName")
-                    .and_then(|val| val.as_str().map(str::to_string))
-                    && tmdb_collection_name.is_none()
-                {
-                    tmdb_collection_name = non_empty_trimmed(Some(&cname));
-                }
-                for key in STRIPPED_ENTITY_EXTRA_KEYS {
-                    obj.remove(key);
-                }
-                if obj.is_empty() {
-                    return None;
-                }
-            }
-            Some(cloned)
-        });
-
     let replace_provider_ids = row.replace_provider_ids && provider_ids_obj.is_some();
     let will_sync_key = provider_ids_obj.is_some()
         || row.index_number.is_some()
         || row.parent_index_number.is_some();
 
+    let db = orm_db(pool);
     for _attempt in 0..4 {
-        let mut transaction = pool.begin().await?;
+        let transaction = db.begin().await.map_err(orm_err)?;
         let canonical = match canonical_entity_for_version_with_options(
-            &mut transaction,
+            &transaction,
             id,
             provider_ids_obj,
             CanonicalResolveOptions {
@@ -101,11 +111,11 @@ pub(super) async fn update_metadata_with_status(
         {
             CanonicalResolution::Resolved(canonical) => canonical,
             CanonicalResolution::TargetChanged => {
-                transaction.rollback().await?;
+                transaction.rollback().await.map_err(orm_err)?;
                 continue;
             }
             CanonicalResolution::SourceLocked(entity_id) => {
-                transaction.rollback().await?;
+                transaction.rollback().await.map_err(orm_err)?;
                 return Ok(MigrationWrite::preserved(id, entity_id));
             }
         };
@@ -119,128 +129,32 @@ pub(super) async fn update_metadata_with_status(
         let preserved_locked_target =
             canonical.redirected_to_existing_entity && canonical.target_is_locked;
         if !preserved_locked_target {
-            let current: Option<(String, Option<String>, Option<String>, JsonValue)> =
-                sqlx::query_as(
-                    "SELECT name, original_title, sort_name, extra_data FROM media_entities WHERE id = $1",
-                )
-                .bind(entity_id)
-                .fetch_optional(&mut *transaction)
-                .await?;
-            if let Some((cur_name, cur_original_title, cur_sort_name, cur_extra_data)) = current {
-                let next_name = row.name.as_deref().unwrap_or(&cur_name);
-                let next_original_title = row
-                    .original_title
-                    .as_deref()
-                    .or(cur_original_title.as_deref());
-                let next_sort_name = row.sort_name.as_deref().or(cur_sort_name.as_deref());
-                let next_extra_data = if cleaned_extra_data.is_some() || !cur_extra_data.is_object()
-                {
-                    merge_entity_extra_data(&cur_extra_data, cleaned_extra_data.as_ref(), &[])
-                } else {
-                    cur_extra_data
-                };
-                let (search_text, pinyin_sort_name) =
-                    crate::repo::search_index::entity_search_and_sort_keys(
-                        next_name,
-                        next_original_title,
-                        next_sort_name,
-                        &next_extra_data,
-                    );
-                sqlx::query(
-                    r#"UPDATE media_entities SET
-               name = COALESCE($2, name),
-               original_title = COALESCE($3, original_title),
-               sort_name = COALESCE($4, sort_name),
-               overview = COALESCE($5, overview),
-               tagline = COALESCE($6, tagline),
-               production_year = CASE WHEN $28 THEN NULL ELSE COALESCE($7, production_year) END,
-               community_rating = CASE WHEN $29 THEN NULL ELSE COALESCE($8, community_rating) END,
-               official_rating = COALESCE($9, official_rating),
-               premiere_date = COALESCE($10, premiere_date),
-               provider_ids = CASE
-                   WHEN $11::jsonb IS NULL THEN provider_ids
-                   WHEN $30 THEN $11::jsonb
-                   ELSE (
-                       CASE WHEN jsonb_typeof(COALESCE(provider_ids, '{}'::jsonb)) = 'object'
-                            THEN COALESCE(provider_ids, '{}'::jsonb)
-                            ELSE '{}'::jsonb
-                       END
-                   ) || $11::jsonb
-               END,
-               image_tags = COALESCE($12, image_tags),
-               backdrop_image_tags = COALESCE($13, backdrop_image_tags),
-               people = COALESCE($14, people),
-               genres = COALESCE($15, genres),
-               studios = COALESCE($16, studios),
-               tags = COALESCE($17, tags),
-               end_date = COALESCE($18, end_date),
-               extra_data = $19,
-               index_number = COALESCE($20, index_number),
-               parent_index_number = COALESCE($21, parent_index_number),
-               external_urls = COALESCE($22, external_urls),
-               remote_trailers = COALESCE($23, remote_trailers),
-               locked_fields = COALESCE($24, locked_fields),
-               is_locked = COALESCE($25, is_locked),
-               tmdb_collection_id = COALESCE($26, tmdb_collection_id),
-               tmdb_collection_name = COALESCE($27, tmdb_collection_name),
-               search_text = $31,
-               pinyin_sort_name = $32,
-               date_modified = NOW()
-           WHERE id = $1"#,
-                )
-                .bind(entity_id)
-                .bind(&row.name)
-                .bind(&row.original_title)
-                .bind(&row.sort_name)
-                .bind(&row.overview)
-                .bind(&row.tagline)
-                .bind(row.production_year)
-                .bind(community_rating)
-                .bind(&row.official_rating)
-                .bind(row.premiere_date)
-                .bind(canonical_provider_ids)
-                .bind(image_tags_obj)
-                .bind(backdrop_arr)
-                .bind(people_arr)
-                .bind(genres_arr)
-                .bind(studios_arr)
-                .bind(tags_arr)
-                .bind(row.end_date)
-                .bind(&next_extra_data)
-                .bind(row.index_number)
-                .bind(row.parent_index_number)
-                .bind(external_urls_arr)
-                .bind(remote_trailers_arr)
-                .bind(locked_fields_arr)
-                .bind(is_locked)
-                .bind(&tmdb_collection_id)
-                .bind(&tmdb_collection_name)
-                .bind(row.clear_production_year)
-                .bind(row.clear_community_rating)
-                .bind(effective_replace_provider_ids)
-                .bind(&search_text)
-                .bind(&pinyin_sort_name)
-                .execute(&mut *transaction)
-                .await?;
-            }
+            write_entity_metadata(
+                &transaction,
+                entity_id,
+                row,
+                canonical_provider_ids,
+                effective_replace_provider_ids,
+            )
+            .await?;
         }
 
         if will_sync_key || canonical.key_sync_extra.has_pending_work() {
-            sync_canonical_keys_in_tx(&mut transaction, &canonical, replace_provider_ids).await?;
+            sync_canonical_keys_in_tx_orm(&transaction, &canonical, replace_provider_ids).await?;
         }
 
         if let Some(run_time_ticks) = row.run_time_ticks
             && (!preserved_locked_target || canonical.version_id == id)
         {
-            sqlx::query(
-                "UPDATE media_versions SET run_time_ticks = $2, date_modified = NOW() WHERE id = $1",
-            )
-            .bind(canonical.version_id)
-            .bind(run_time_ticks)
-            .execute(&mut *transaction)
-            .await?;
+            let update = Query::update()
+                .table(MediaVersions)
+                .value(VerCol::RunTimeTicks, run_time_ticks)
+                .value(VerCol::DateModified, Expr::current_timestamp())
+                .and_where(VerCol::Id.eq(canonical.version_id))
+                .take();
+            transaction.execute(&update).await.map_err(orm_err)?;
         }
-        transaction.commit().await?;
+        transaction.commit().await.map_err(orm_err)?;
         return Ok(MigrationWrite {
             version_id: canonical.version_id,
             entity_id,
@@ -252,6 +166,133 @@ pub(super) async fn update_metadata_with_status(
     Err(AppError::InternalError(
         "Canonical entity target changed repeatedly while updating metadata".into(),
     ))
+}
+
+/// Skip absent or malformed fields. Explicit clears take priority over values.
+fn metadata_fields(row: &MediaItemUpdate) -> (UpdateStatement, Option<JsonValue>) {
+    let extra = row.extra_data.as_ref().and_then(JsonValue::as_object);
+    let is_locked = row.is_locked.or_else(|| extra?.get("LockData")?.as_bool());
+    let collection_field = |value: Option<&str>, key: &str| {
+        non_empty_trimmed(value).or_else(|| non_empty_trimmed(extra?.get(key)?.as_str()))
+    };
+    let tmdb_collection_id =
+        collection_field(row.tmdb_collection_id.as_deref(), "TmdbCollectionId");
+    let tmdb_collection_name =
+        collection_field(row.tmdb_collection_name.as_deref(), "TmdbCollectionName");
+    let cleaned_extra_data = extra.cloned().and_then(|mut fields| {
+        for key in STRIPPED_ENTITY_EXTRA_KEYS {
+            fields.remove(key);
+        }
+        (!fields.is_empty()).then_some(JsonValue::Object(fields))
+    });
+
+    let mut update = Query::update();
+    update.table(MediaEntities);
+    for (column, value) in [
+        (EntCol::Name, &row.name),
+        (EntCol::OriginalTitle, &row.original_title),
+        (EntCol::SortName, &row.sort_name),
+        (EntCol::Overview, &row.overview),
+        (EntCol::Tagline, &row.tagline),
+        (EntCol::OfficialRating, &row.official_rating),
+        (EntCol::TmdbCollectionId, &tmdb_collection_id),
+        (EntCol::TmdbCollectionName, &tmdb_collection_name),
+    ] {
+        if let Some(value) = value {
+            update.value(column, value.clone());
+        }
+    }
+    for (column, value) in [
+        (EntCol::BackdropImageTags, &row.backdrop_image_tags),
+        (EntCol::People, &row.people),
+        (EntCol::Genres, &row.genres),
+        (EntCol::Studios, &row.studios),
+        (EntCol::Tags, &row.tags),
+        (EntCol::ExternalUrls, &row.external_urls),
+        (EntCol::RemoteTrailers, &row.remote_trailers),
+        (EntCol::LockedFields, &row.locked_fields),
+    ] {
+        if let Some(array) = value.as_ref().filter(|v| v.is_array()) {
+            update.value(column, array.clone());
+        }
+    }
+    if let Some(tags) = row.image_tags.as_ref().filter(|v| v.is_object()) {
+        update.value(EntCol::ImageTags, tags.clone());
+    }
+    if row.clear_production_year {
+        update.value(EntCol::ProductionYear, None::<i32>);
+    } else if let Some(year) = row.production_year {
+        update.value(EntCol::ProductionYear, year);
+    }
+    if row.clear_community_rating {
+        update.value(EntCol::CommunityRating, None::<f32>);
+    } else if let Some(rating) = normalized_community_rating(row.community_rating) {
+        update.value(EntCol::CommunityRating, rating);
+    }
+    if let Some(value) = row.premiere_date {
+        update.value(EntCol::PremiereDate, value);
+    }
+    if let Some(value) = row.end_date {
+        update.value(EntCol::EndDate, value);
+    }
+    if let Some(value) = row.index_number {
+        update.value(EntCol::IndexNumber, value);
+    }
+    if let Some(value) = row.parent_index_number {
+        update.value(EntCol::ParentIndexNumber, value);
+    }
+    if let Some(value) = is_locked {
+        update.value(EntCol::IsLocked, value);
+    }
+    (update, cleaned_extra_data)
+}
+
+async fn write_entity_metadata(
+    tx: &DatabaseTransaction,
+    entity_id: i64,
+    row: &MediaItemUpdate,
+    provider_ids: Option<&JsonValue>,
+    replace: bool,
+) -> AppResult<()> {
+    let current = MediaEntities::find_by_id(entity_id)
+        .select_only()
+        .columns([
+            EntCol::Name,
+            EntCol::OriginalTitle,
+            EntCol::SortName,
+            EntCol::ExtraData,
+        ])
+        .into_tuple::<(String, Option<String>, Option<String>, JsonValue)>()
+        .one(tx)
+        .await
+        .map_err(orm_err)?;
+    let Some((name, original_title, sort_name, extra_data)) = current else {
+        return Ok(());
+    };
+
+    let (mut update, patch) = metadata_fields(row);
+    let extra_data = if patch.is_some() || !extra_data.is_object() {
+        merge_entity_extra_data(&extra_data, patch.as_ref(), &[])
+    } else {
+        extra_data
+    };
+    let (search_text, pinyin_sort_name) = entity_search_and_sort_keys(
+        row.name.as_deref().unwrap_or(&name),
+        row.original_title.as_deref().or(original_title.as_deref()),
+        row.sort_name.as_deref().or(sort_name.as_deref()),
+        &extra_data,
+    );
+    if let Some(ids) = provider_ids {
+        update.value(EntCol::ProviderIds, provider_ids_value(ids, replace));
+    }
+    update
+        .value(EntCol::ExtraData, extra_data)
+        .value(EntCol::SearchText, search_text)
+        .value(EntCol::PinyinSortName, pinyin_sort_name)
+        .value(EntCol::DateModified, Expr::current_timestamp())
+        .and_where(EntCol::Id.eq(entity_id));
+    tx.execute(&update).await.map_err(orm_err)?;
+    Ok(())
 }
 
 /// Atomically apply manual remote-search identification in ONE transaction:
@@ -273,10 +314,11 @@ pub async fn apply_manual_identification(
         ));
     }
 
+    let db = orm_db(pool);
     for _attempt in 0..4 {
-        let mut transaction = pool.begin().await?;
+        let transaction = db.begin().await.map_err(orm_err)?;
         let canonical = match canonical_entity_for_version_with_options(
-            &mut transaction,
+            &transaction,
             id,
             Some(provider_ids),
             CanonicalResolveOptions {
@@ -292,11 +334,11 @@ pub async fn apply_manual_identification(
         {
             CanonicalResolution::Resolved(canonical) => canonical,
             CanonicalResolution::TargetChanged => {
-                transaction.rollback().await?;
+                transaction.rollback().await.map_err(orm_err)?;
                 continue;
             }
             CanonicalResolution::SourceLocked(_) => {
-                transaction.rollback().await?;
+                transaction.rollback().await.map_err(orm_err)?;
                 return Ok(None);
             }
         };
@@ -307,30 +349,21 @@ pub async fn apply_manual_identification(
         if !(canonical.redirected_to_existing_entity && canonical.target_is_locked)
             && let Some(pids) = canonical_provider_ids
         {
-            sqlx::query(
-                r#"UPDATE media_entities
-                      SET provider_ids = CASE
-                              WHEN $3 THEN $2::jsonb
-                              ELSE (
-                                  CASE WHEN jsonb_typeof(COALESCE(provider_ids, '{}'::jsonb)) = 'object'
-                                       THEN COALESCE(provider_ids, '{}'::jsonb)
-                                       ELSE '{}'::jsonb
-                                  END
-                              ) || $2::jsonb
-                          END,
-                          date_modified = NOW()
-                    WHERE id = $1"#,
-            )
-            .bind(entity_id)
-            .bind(pids)
-            .bind(effective_replace_provider_ids)
-            .execute(&mut *transaction)
-            .await?;
+            let update = Query::update()
+                .table(MediaEntities)
+                .value(
+                    EntCol::ProviderIds,
+                    provider_ids_value(pids, effective_replace_provider_ids),
+                )
+                .value(EntCol::DateModified, Expr::current_timestamp())
+                .and_where(EntCol::Id.eq(entity_id))
+                .take();
+            transaction.execute(&update).await.map_err(orm_err)?;
         }
 
-        sync_canonical_keys_in_tx(&mut transaction, &canonical, true).await?;
+        sync_canonical_keys_in_tx_orm(&transaction, &canonical, true).await?;
 
-        transaction.commit().await?;
+        transaction.commit().await.map_err(orm_err)?;
         return Ok(Some((
             canonical.version_id,
             canonical.unlocked_descendant_representative_ids,
@@ -350,50 +383,36 @@ pub async fn apply_manual_identification(
 /// scanner grouping cannot erase another directory's trusted identity.
 pub async fn reset_provider_identity_for_version(pool: &PgPool, id: i64) -> AppResult<bool> {
     let LockedReset {
-        mut transaction,
+        transaction,
         presentation_id,
         mut entity_id,
         descendant_ids,
     } = lock_reset_source(pool, id).await?;
-    let (extra_data, production_year, locked): (JsonValue, Option<i32>, bool) = sqlx::query_as(
-        "SELECT extra_data, production_year, is_locked FROM media_entities WHERE id = $1",
-    )
-    .bind(entity_id)
-    .fetch_one(&mut *transaction)
-    .await?;
+    let (extra_data, production_year, locked) = MediaEntities::find_by_id(entity_id)
+        .select_only()
+        .columns([EntCol::ExtraData, EntCol::ProductionYear, EntCol::IsLocked])
+        .into_tuple::<(JsonValue, Option<i32>, bool)>()
+        .one(&transaction)
+        .await
+        .map_err(orm_err)?
+        .ok_or_else(|| orm_err(DbErr::RecordNotFound("reset source".into())))?;
 
     if locked {
-        transaction.commit().await?;
+        transaction.commit().await.map_err(orm_err)?;
         return Ok(false);
     }
-    let shared_elsewhere = sqlx::query_scalar::<_, bool>(
-        r#"SELECT EXISTS (
-               SELECT 1
-                 FROM media_versions other
-                WHERE other.entity_id = $1
-                  AND other.presentation_id <> $2
-           )"#,
-    )
-    .bind(entity_id)
-    .bind(presentation_id)
-    .fetch_one(&mut *transaction)
-    .await?;
-    if shared_elsewhere {
-        let provisional_entity_id = create_provisional_entity(&mut transaction, entity_id).await?;
-        sqlx::query(
-            r#"UPDATE media_entities
-                  SET extra_data = $2,
-                      production_year = $3,
-                      date_modified = NOW()
-                WHERE id = $1"#,
-        )
-        .bind(provisional_entity_id)
-        .bind(extra_data)
-        .bind(production_year)
-        .execute(&mut *transaction)
-        .await?;
+    if entity_shared_elsewhere(&transaction, entity_id, presentation_id).await? {
+        let provisional_entity_id = create_provisional_entity(&transaction, entity_id).await?;
+        let update = Query::update()
+            .table(MediaEntities)
+            .value(EntCol::ExtraData, extra_data)
+            .value(EntCol::ProductionYear, production_year)
+            .value(EntCol::DateModified, Expr::current_timestamp())
+            .and_where(EntCol::Id.eq(provisional_entity_id))
+            .take();
+        transaction.execute(&update).await.map_err(orm_err)?;
         let _ = move_presentation_to_entity(
-            &mut transaction,
+            &transaction,
             presentation_id,
             entity_id,
             provisional_entity_id,
@@ -402,18 +421,18 @@ pub async fn reset_provider_identity_for_version(pool: &PgPool, id: i64) -> AppR
         entity_id = provisional_entity_id;
     }
 
-    clear_entity_provider_identity_tx(&mut transaction, entity_id).await?;
+    clear_entity_provider_identity_tx(&transaction, entity_id).await?;
     let mut entities_to_sync = vec![entity_id];
     entities_to_sync.extend(descendant_ids);
     entities_to_sync.sort_unstable();
     entities_to_sync.dedup();
-    sync_locked_entities_user_data_keys(
-        &mut transaction,
+    sync_locked_entities_user_data_keys_orm(
+        &transaction,
         &entities_to_sync,
         &KeySyncExtra::default(),
         KeySyncMode::Reidentify,
     )
     .await?;
-    transaction.commit().await?;
+    transaction.commit().await.map_err(orm_err)?;
     Ok(true)
 }

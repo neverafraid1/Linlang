@@ -987,6 +987,7 @@ async fn directory_rename_escapes_like_wildcards_and_chapter_marker_updates_pres
     let mut sibling = empty_media_insert("Sibling".into(), "Episode", lib_id);
     sibling.path = Some("/media/ShowA1/S01E01.mkv".into());
     sibling.source_group = Some("/media/ShowA1".into());
+    sibling.date_modified = Some(chrono::DateTime::UNIX_EPOCH);
     let sibling_id = items::insert(&pool, &sibling).await.unwrap();
     let queued = ScrapeQueueItem {
         item_id: id,
@@ -1035,14 +1036,9 @@ async fn directory_rename_escapes_like_wildcards_and_chapter_marker_updates_pres
             .await
             .unwrap();
     assert_eq!(missing, items::RenamedPathOutcome::default());
-    assert_eq!(
-        items::get_by_id(&pool, sibling_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .path,
-        sibling.path
-    );
+    let untouched = items::get_by_id(&pool, sibling_id).await.unwrap().unwrap();
+    assert_eq!(untouched.path, sibling.path);
+    assert_eq!(untouched.date_modified, sibling.date_modified);
 
     let renamed = items::get_by_id(&pool, id).await.unwrap().unwrap();
     let target = "/media/Show_1_Renamed/S01E01.mkv";
@@ -1131,6 +1127,101 @@ async fn directory_rename_escapes_like_wildcards_and_chapter_marker_updates_pres
     emby_db::repo::libraries::delete(&pool, lib_id)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn directory_rename_allows_mixed_scrape_queue_upsert() -> anyhow::Result<()> {
+    use emby_db::models::ScrapeQueueItem;
+    use emby_db::repo::{items, scrape_tracking};
+
+    let pool = crate::common::test_pool_with_size(2).await;
+    let lib_id = crate::common::insert_test_library(
+        &pool,
+        &format!("Rename queue {}", Uuid::new_v4()),
+        "movies",
+    )
+    .await;
+    let mut movie = empty_media_insert("Movie".into(), "Movie", lib_id);
+    movie.source_group = Some("/before".into());
+    movie.path = Some("/before/a.mkv".into());
+    let a = items::insert(&pool, &movie).await?;
+    movie.path = Some("/before/b.mkv".into());
+    let b = items::insert(&pool, &movie).await?;
+    let existing = ScrapeQueueItem {
+        item_id: a,
+        library_id: lib_id,
+        item_type: movie.item_type,
+        name: movie.name,
+        ..Default::default()
+    };
+    assert_eq!(
+        scrape_tracking::enqueue_scrape_queue_items(&pool, &[existing]).await?,
+        1
+    );
+
+    // Hold A as the conflict update does. Once the rename waits on A,
+    // it holds both version locks and has already taken its queue snapshot.
+    let mut batch = pool.begin().await?;
+    let pid = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM metadata_scrape_queue WHERE item_id = $1 FOR NO KEY UPDATE",
+    )
+    .bind(a)
+    .fetch_one(&mut *batch)
+    .await?;
+    let (renamed, enqueued) = tokio::join!(
+        items::migrate_renamed_directory_paths(&pool, lib_id, "/before", "/after"),
+        async {
+            let (_, query) = crate::common::wait_for_blocked_query(&mut batch, pid).await?;
+            assert!(query.contains("metadata_scrape_queue"), "{query}");
+            // Match the queue upsert in this transaction: update A, then
+            // insert B, whose FK check needs KEY SHARE on the locked version.
+            let result = sqlx::query(
+                "INSERT INTO metadata_scrape_queue
+                    (item_id, library_id, item_type, name, media_path, nfo_path, image_paths)
+                 SELECT id, library_id, 'Movie', 'Rescan', path,
+                        replace(path, '.mkv', '.nfo'), jsonb_build_array(replace(path, '.mkv', '.jpg'))
+                 FROM media_versions WHERE id IN ($1, $2) ORDER BY id
+                 ON CONFLICT (item_id) DO UPDATE SET media_path = EXCLUDED.media_path,
+                     nfo_path = EXCLUDED.nfo_path, image_paths = EXCLUDED.image_paths",
+            )
+            .bind(a)
+            .bind(b)
+            .execute(&mut *batch)
+            .await?;
+            batch.commit().await?;
+            anyhow::Ok(result.rows_affected())
+        },
+    );
+    assert_eq!(enqueued?, 2);
+    let outcome = renamed?;
+    assert!(!outcome.conflicted);
+    assert_eq!(outcome.affected_ids, vec![a, b]);
+    for (id, stem) in [(a, "a"), (b, "b")] {
+        let (path, group, presentation, media, nfo, images): (
+            String,
+            String,
+            String,
+            String,
+            String,
+            Value,
+        ) = sqlx::query_as(
+            "SELECT v.path, v.source_group, p.source_group, q.media_path, q.nfo_path, q.image_paths
+             FROM media_versions v JOIN media_presentations p ON p.id = v.presentation_id
+             JOIN metadata_scrape_queue q ON q.item_id = v.id WHERE v.id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(path, format!("/after/{stem}.mkv"));
+        assert_eq!(group, "/after");
+        assert_eq!(presentation, group);
+        assert_eq!(media, path);
+        assert_eq!(nfo, format!("/after/{stem}.nfo"));
+        assert_eq!(images, json!([format!("/after/{stem}.jpg")]));
+    }
+    emby_db::repo::libraries::delete(&pool, lib_id).await?;
+    Ok(())
 }
 
 #[tokio::test]

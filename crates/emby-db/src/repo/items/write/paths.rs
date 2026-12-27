@@ -3,7 +3,7 @@ use std::path::Path;
 
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
-    DerivePartialModel, EntityTrait, ExprTrait, QueryFilter, QueryOrder, QuerySelect,
+    DerivePartialModel, EntityTrait, ExprTrait, QueryFilter, QueryOrder, QuerySelect, SelectExt,
     TransactionTrait,
     sea_query::{Expr, LikeExpr, LockType, Query},
 };
@@ -203,11 +203,13 @@ async fn apply_rename(
             .add(in_directory(VerCol::Path, old))
             .add(in_directory(VerCol::SourceGroup, old)),
     };
+    // Allow a batch enqueue holding a queue row to take KEY SHARE on
+    // another version for its foreign key check.
     let versions = MediaVersions::find()
         .filter(VerCol::LibraryId.eq(library_id))
         .filter(candidates)
         .order_by_asc(VerCol::Id)
-        .lock_exclusive()
+        .lock(LockType::NoKeyUpdate)
         .into_partial_model::<VersionPathQueryRow>()
         .all(tx)
         .await
@@ -338,7 +340,7 @@ async fn rename_presentations(
         .filter(PresCol::LibraryId.eq(library_id))
         .filter(in_directory(PresCol::SourceGroup, old))
         .order_by_asc(PresCol::Id)
-        .lock_exclusive()
+        .lock(LockType::NoKeyUpdate)
         .into_tuple::<(i64, String)>()
         .all(tx)
         .await
@@ -360,7 +362,6 @@ async fn rename_presentations(
 #[derive(DerivePartialModel)]
 #[sea_orm(entity = "MetadataScrapeQueue")]
 struct QueuedPathQueryRow {
-    item_id: i64,
     media_path: Option<String>,
     nfo_path: Option<String>,
     image_paths: JsonValue,
@@ -372,16 +373,32 @@ async fn rename_queued_paths(
     ids: &[i64],
     rename: Rename<'_>,
 ) -> AppResult<()> {
-    let queued = MetadataScrapeQueue::find()
-        .filter(QueueCol::LibraryId.eq(library_id))
-        .filter(col_eq_any(QueueCol::ItemId, ids.to_vec()))
-        .order_by_asc(QueueCol::ItemId)
-        .lock_exclusive()
-        .into_partial_model::<QueuedPathQueryRow>()
-        .all(tx)
-        .await
-        .map_err(orm_err)?;
-    for mut row in queued {
+    // Avoid a lookup per version when the directory has no pending scrapes.
+    if ids.len() > 1
+        && !MetadataScrapeQueue::find()
+            .filter(QueueCol::LibraryId.eq(library_id))
+            .filter(col_eq_any(QueueCol::ItemId, ids.to_vec()))
+            .exists(tx)
+            .await
+            .map_err(orm_err)?
+    {
+        return Ok(());
+    }
+
+    // apply_rename supplies ascending IDs, matching the enqueue order.
+    // After waiting on A, a fresh READ COMMITTED snapshot for B sees any
+    // insert committed by the same batch. One locking SELECT would miss B.
+    for &id in ids {
+        let Some(mut row) = MetadataScrapeQueue::find_by_id(id)
+            .filter(QueueCol::LibraryId.eq(library_id))
+            .lock(LockType::NoKeyUpdate)
+            .into_partial_model::<QueuedPathQueryRow>()
+            .one(tx)
+            .await
+            .map_err(orm_err)?
+        else {
+            continue;
+        };
         for path in [&mut row.media_path, &mut row.nfo_path]
             .into_iter()
             .flatten()
@@ -400,7 +417,7 @@ async fn rename_queued_paths(
             .col_expr(QueueCol::NfoPath, Expr::val(row.nfo_path))
             .col_expr(QueueCol::ImagePaths, Expr::val(row.image_paths))
             .col_expr(QueueCol::UpdatedAt, Expr::current_timestamp())
-            .filter(QueueCol::ItemId.eq(row.item_id))
+            .filter(QueueCol::ItemId.eq(id))
             .exec(tx)
             .await
             .map_err(orm_err)?;

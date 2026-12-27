@@ -1156,14 +1156,29 @@ class RustAlias(NamedTuple):
     public: bool
     declared: bool = False
     restricted_to: tuple[str, ...] = ()
+    glob_source: dict[str, RustAlias] | None = None
 
-    def target(self, *, types=False, value=False, seen=frozenset()):
-        """An explicit use is provisional until its target's namespaces are known."""
+    def visible_in(self, module):
+        """A glob cannot widen the visibility of the item it re-exports."""
+        boundary = self.restricted_to if self.public else self.scope.module
+        if boundary != module[:len(boundary)]:
+            return False
+        return self.glob_source is None or self.glob_source[self.path[-1]].visible_in(module)
+
+    def target(self, *, types=False, value=False, strict=False, seen=frozenset()):
+        """During import resolution, wait for local targets to provide a namespace."""
         if self.declared:
             return self.path
         if id(self) in seen:
             return ()
-        path = self.scope.resolve(self.path, types=types, value=value, seen=seen | {id(self)})
+        seen = seen | {id(self)}
+        if self.glob_source is not None:
+            # An explicit re-export may supersede the source's own glob later.
+            alias = self.glob_source[self.path[-1]]
+            if not alias.visible_in(self.scope.module):
+                return ()
+            return alias.target(types=types, value=value, strict=strict, seen=seen)
+        path = self.scope.resolve(self.path, types=types, value=value, strict=strict, seen=seen)
         if not path:
             return ()
         # Route resolution stops at a router's public API. Check the final name
@@ -1173,18 +1188,33 @@ class RustAlias(NamedTuple):
         in_values = name in self.scope.modules_value.get(module, {})
         if (in_types or in_values) and not (in_values if value else in_types):
             return ()
+        if (strict and not in_types and not in_values and module in self.scope.modules_type
+                and (types or not self.scope.foreign_router(module))):
+            return ()
         return path
+
+
+class RustTypeBindings(dict[str, RustAlias]):
+    """Track possible module prefixes separately from resolved type bindings."""
+    __slots__ = ("imported_names",)
+
+    def __init__(self):
+        super().__init__()
+        self.imported_names: set[str] = set()
 
 
 class RustScope(NamedTuple):
     module: tuple[str, ...]
     type_bindings: ChainMap[str, RustAlias]
     value_bindings: ChainMap[str, RustAlias]
-    modules_type: dict[tuple[str, ...], dict[str, RustAlias]]
+    modules_type: dict[tuple[str, ...], RustTypeBindings]
     modules_value: dict[tuple[str, ...], dict[str, RustAlias]]
 
+    def foreign_router(self, module):
+        return module[:1] == ("routes",) and len(module) >= 2 and module[:2] != self.module[:2]
+
     def resolve(
-        self, full: tuple[str, ...], *, types=False, value=False, seen=frozenset(),
+        self, full: tuple[str, ...], *, types=False, value=False, strict=False, seen=frozenset(),
     ) -> tuple[str, ...]:
         """Only the last segment can name a value. State types follow re-exports across routers."""
         base = self.module
@@ -1198,7 +1228,7 @@ class RustScope(NamedTuple):
                 base, full = base[:-1], full[1:]
 
         for i, name in enumerate(full):
-            if not types and base[:1] == ("routes",) and len(base) >= 2 and base[:2] != self.module[:2]:
+            if not types and self.foreign_router(base):
                 return base + full[i:]
             as_value = value and i == len(full) - 1
             local = lexical and i == 0
@@ -1208,18 +1238,24 @@ class RustScope(NamedTuple):
                 names, other = self.modules_type.get(base, {}), self.modules_value.get(base, {})
             if as_value:
                 names, other = other, names
+            candidates = names.maps if local else (names,)
             if name not in names:
                 if name in other:
                     return ()
+                # A forward module alias can look like an external crate until
+                # its own use has resolved. Wait before choosing a namespace.
+                if strict and i + 1 < len(full) and (local or base in self.modules_type):
+                    if any(name in bindings.imported_names for bindings in candidates):
+                        return ()
                 if local and (*base, name) not in self.modules_type:
                     return ("::", *full)
                 base = (*base, name)
                 continue
 
             # A use of a function can share a name with an outer module, and vice versa.
-            for bindings in (names.maps if local else (names,)):
+            for bindings in candidates:
                 if name in bindings:
-                    target = bindings[name].target(types=types, value=as_value, seen=seen)
+                    target = bindings[name].target(types=types, value=as_value, strict=strict, seen=seen)
                     if target:
                         base = target
                         break
@@ -1227,8 +1263,10 @@ class RustScope(NamedTuple):
                 return ()  # All candidates were cyclic or belonged to the other namespace.
         return base
 
-    def route_path(self, full):
-        """An import or qualified path can name an item in either namespace."""
+    def route_path(self, full, *, prefer_value=False):
+        """Qualified calls prefer values. Imports and other paths prefer types."""
+        if prefer_value:
+            return self.resolve(full, value=True) or self.resolve(full)
         return self.resolve(full) or self.resolve(full, value=True)
 
 
@@ -1253,6 +1291,8 @@ def declaration_keyword(words, i):
 def file_scopes(module, file, modules_type, modules_value, imports, globs):
     """Index hoisted items by opening brace. Inline modules start a new namespace."""
     def module_scope(path):
+        # Index even empty modules so pending local imports are distinguishable
+        # from external symbols during namespace resolution.
         return RustScope(
             path, ChainMap(modules_type[path]), ChainMap(modules_value[path]),
             modules_type, modules_value,
@@ -1284,9 +1324,9 @@ def file_scopes(module, file, modules_type, modules_value, imports, globs):
                 if local == "*" and len(full) > 1:
                     globs.append(alias)
                 elif local not in ("_", "*"):
-                    scope.type_bindings.maps[0].setdefault(local, alias)
-                    scope.value_bindings.maps[0].setdefault(local, alias)
                     imports.append((local, alias))
+                    if full[0] != local:  # use foo::foo can name an external crate.
+                        scope.type_bindings.maps[0].imported_names.add(local)
             i = end + 1
             continue
         if word == "{":
@@ -1295,7 +1335,7 @@ def file_scopes(module, file, modules_type, modules_value, imports, globs):
                 scope = module_scope((*scope.module, words[i - 1]))
             else:
                 scope = scope._replace(
-                    type_bindings=scope.type_bindings.new_child(),
+                    type_bindings=scope.type_bindings.new_child(RustTypeBindings()),
                     value_bindings=scope.value_bindings.new_child(),
                 )
             blocks[i] = scope
@@ -1325,30 +1365,29 @@ def file_scopes(module, file, modules_type, modules_value, imports, globs):
 
 
 def crate_scopes(src, files):
-    """Populate glob imports after indexing all modules, including chains of re-exports."""
-    modules_type, modules_value = defaultdict(dict), defaultdict(dict)
+    """Resolve explicit and glob imports together after indexing all declarations."""
+    modules_type, modules_value = defaultdict(RustTypeBindings), defaultdict(dict)
     imports, globs = [], []
     scopes = {}
     for path, file in files.items():
         module = () if path == src / "main.rs" else module_name(src, path)
         scopes[path] = file_scopes(module, file, modules_type, modules_value, imports, globs)
 
-    # With all declarations indexed, release provisional bindings in the wrong
-    # namespace so a second import or glob in the same block can supply that name.
-    for name, alias in imports:
-        scope = alias.scope
-        for value, bindings in ((False, scope.type_bindings), (True, scope.value_bindings)):
-            local = bindings.maps[0]
-            if name in local and local[name] is not alias:
-                continue
-            if alias.target(value=value):
-                local[name] = alias
-            else:
-                local.pop(name, None)
-
+    # Each namespace can only gain a binding or upgrade a glob to an explicit
+    # import. Declarations (including type aliases) always keep their slots.
     changed = True
     while changed:
         changed = False
+        for name, alias in imports:
+            scope = alias.scope
+            for value, bindings in ((False, scope.type_bindings), (True, scope.value_bindings)):
+                local = bindings.maps[0]
+                if name in local and local[name].glob_source is None:
+                    continue
+                if alias.target(value=value, strict=True):
+                    local[name] = alias
+                    changed = True
+
         for glob in globs:
             scope = glob.scope
             target = scope.resolve(glob.path[:-1])
@@ -1356,18 +1395,11 @@ def crate_scopes(src, files):
                 (modules_type, scope.type_bindings), (modules_value, scope.value_bindings),
             ):
                 local = bindings.maps[0]
-                for name, alias in modules.get(target, {}).items():
-                    if name in local:
+                source = modules.get(target, {})
+                for name, alias in source.items():
+                    if name in local or not alias.visible_in(scope.module):
                         continue
-                    # Descendants see private items via super::*. A glob re-export
-                    # cannot widen the original item's visibility.
-                    boundary = alias.restricted_to if alias.public else target
-                    if boundary != scope.module[:len(boundary)]:
-                        continue
-                    local[name] = alias._replace(
-                        public=glob.public and alias.public,
-                        restricted_to=max(glob.restricted_to, boundary, key=len),
-                    )
+                    local[name] = glob._replace(path=(*target, name), glob_source=source)
                     changed = True
     return scopes
 
@@ -1661,13 +1693,18 @@ def collect_state_uses(root: Path) -> dict[str, int]:
     return {key: len(sites) for key, sites in uses.items()}
 
 
-def is_call(words, pairs, i):
-    """Match a call or a turbofish followed by arguments, excluding method and path tails."""
-    if i and (words[i - 1] in (".", "::") or words[i - 1] in ITEM_DECLARATIONS):
-        return False
+def has_call_arguments(words, pairs, i):
+    """Check for arguments after the last path segment and any turbofish."""
     if words[i + 1:i + 3] == ["::", "<"]:
         i = type_boundary(words, pairs, i + 3, (">",))
     return words[i + 1:i + 2] == ["("]
+
+
+def is_call(words, pairs, i):
+    """Exclude methods, path tails and declarations from bare calls."""
+    if i and (words[i - 1] in (".", "::") or words[i - 1] in ITEM_DECLARATIONS):
+        return False
+    return has_call_arguments(words, pairs, i)
 
 
 def pattern_names(words, start, end):
@@ -1695,15 +1732,7 @@ BLOCK_PREFIXES = {
 }
 
 
-def header_continues(words, i):
-    """A postfix or binary operator after a block continues the expression."""
-    return i < len(words) and (
-        words[i] in (".", "?", "as", "+", "-", "*", "/", "%", "^", "&", "|", "<", ">")
-        or words[i:i + 2] in (["=", "="], ["!", "="])
-    )
-
-
-def header_bounds(words, pairs, start, *, nested=False):
+def header_bounds(words, pairs, start):
     """Find the body brace and the first top-level && in a Rust control-flow header."""
     chain = None
     i = start
@@ -1721,7 +1750,7 @@ def header_bounds(words, pairs, start, *, nested=False):
             sep = pattern_separator(words, pairs, i) if word == "for" else i
             if sep is None:
                 return None
-            inner = header_bounds(words, pairs, sep + 1, nested=True)
+            inner = header_bounds(words, pairs, sep + 1)
             if inner is None:
                 return None
             # Skip the nested body. An else-if is another nested header, and
@@ -1736,9 +1765,8 @@ def header_bounds(words, pairs, start, *, nested=False):
             while previous >= start and words[previous] == "?":
                 previous -= 1
             starts_block = previous < start or words[previous] in BLOCK_PREFIXES
-            # Operators following a nested match/if body belong to the caller.
-            # A second standalone block does not extend a complete header.
-            if not starts_block and (nested or not header_continues(words, pairs[i] + 1)):
+            # A brace after a complete operand starts the control-flow body.
+            if not starts_block:
                 return i, chain
         if chain is None and i > start and words[i:i + 2] == ["&", "&"]:
             chain = i
@@ -1863,8 +1891,10 @@ def route_references(file, blocks):
         elif word.isidentifier():
             full = rust_path(words, i)
             if len(full) > 1:
-                yield scope.route_path(full), lines[i], False
-                i += 2 * (len(full) - 1)
+                end = i + 2 * (len(full) - 1)
+                call = has_call_arguments(words, pairs, end)
+                yield scope.route_path(full, prefer_value=call), lines[i], False
+                i = end
             elif (
                 i not in variants and is_call(words, pairs, i)
                 and not values.get(word) and scope.value_bindings.get(word)

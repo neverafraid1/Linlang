@@ -677,6 +677,159 @@ fn complex_headers(cb: Option<fn()>, items: Vec<fn()>) {
                     output, path, line, "b15-route-edge", f"{key} (found 4, allowed 0)"
                 )
 
+    def test_b15_route_edges_end_pattern_scopes_at_the_body(self) -> None:
+        self.write_b15_workspace()
+        path = f"{ROUTES}/sessions/mod.rs"
+        key = "sessions / library / check"
+        self.write(f"{ROUTES}/library/mod.rs", "pub fn check() {}")
+        # Keep the body and the following statement on separate lines. A false
+        # positive in the body can otherwise cancel a missed initializer call.
+        for case, body, expected in (
+            ("deref", """if let Some(check) = cb { check(); }
+    *out = true;""", [1]),
+            ("initializer", """if let Some(check) = cb { let _ = check; }
+    *out = Data { value: check() };""", [1, 4]),
+            ("both_calls", """if let Some(check) = cb { check(); }
+    *out = Data { value: check() };""", [1, 4]),
+            ("operators", """if let Some(check) = cb { check(); }
+    &x; check();
+    if let Some(check) = cb { check(); }
+    -x; check();
+    if let Some(check) = cb { check(); }
+    <T as U>::f(); check();""", [1, 4, 6, 8]),
+            ("operands", """if let Some(check) = { a } * b { check(); }
+    if let Some(check) = { check(); cb } && { check(); true } { check(); }""", [1, 4]),
+            ("nested", """if let Some(check) = match cb { x => x } { check(); }
+    *out = true;
+    if flag {} else if let Some(check) = cb { check(); }
+    *out = Data { value: check() };""", [1, 6]),
+            ("loops", """while let Some(check) = { iter.next() } { check(); }
+    *out = true;
+    for check in { check(); items } { check(); }
+    *out = true;""", [1, 5]),
+        ):
+            with self.subTest(case=case):
+                self.write(path, f"""use crate::routes::library::check;
+fn f() {{
+    {body}
+}}""")
+                sites = self.guard.route_occurrences(self.root)
+                self.assertEqual([line for _, line in sites[key]], expected)
+
+    def test_b15_route_edges_prefer_values_for_qualified_calls(self) -> None:
+        self.write_b15_workspace()
+        self.append_fixture(f"{ROUTES}/mod.rs", "mod users;")
+        self.write(f"{ROUTES}/users.rs", "pub fn require_user_scope() {}")
+        self.write(f"{ROUTES}/library/mod.rs", "pub fn users<T>() {}")
+        path = f"{ROUTES}/sessions/mod.rs"
+        imports = """use crate::routes::users;
+use crate::routes::library::users;"""
+        function = "sessions / library / users"
+        helper = "sessions / users / require_user_scope"
+        for case, source, expected in (
+            ("self", imports + "\nfn f() { self::users(); }", {function: 2}),
+            ("mixed", imports + """
+fn f() {
+    let users = 1;
+    self::users();
+    self::users::<u8>();
+    self::users::require_user_scope();
+    crate::routes::sessions::users();
+    let _ = self::users;
+}""", {function: 4, helper: 1}),
+            ("nested", """mod z {
+    pub use crate::routes::users;
+    pub use crate::routes::library::users;
+}
+fn f() { z::users(); }""", {"sessions / users / self": 1, function: 2}),
+            ("non_call", imports + "\nfn f() { let _ = self::users; }", {function: 1}),
+        ):
+            with self.subTest(case=case):
+                self.write(path, source)
+                self.assertEqual(self.guard.collect_route_edges(self.root), expected)
+
+    def test_b15_route_edges_resolve_reexports_in_either_order(self) -> None:
+        self.write_b15_workspace()
+        self.append_fixture(f"{ROUTES}/mod.rs", "mod users;\nmod other;")
+        self.write(f"{ROUTES}/users.rs", "pub fn require_user_scope() {}")
+        self.write(f"{ROUTES}/library/mod.rs", "pub fn users() {}")
+        self.write(f"{ROUTES}/other.rs", "pub fn users() {}")
+        path = f"{ROUTES}/sessions/mod.rs"
+        imported = "use self::z::users;"
+        function = "sessions / library / users"
+        for symbol in ("users", "*"):
+            module = f"""mod z {{
+    pub use crate::routes::users;
+    pub use crate::routes::library::{symbol};
+}}"""
+            for case, source in (
+                ("before", f"{imported}\n{module}"),
+                ("after", f"{module}\n{imported}"),
+                ("outer_glob", f"use crate::routes::other::*;\n{imported}\n{module}"),
+                ("chain", f"""use self::a::users;
+mod a {{ pub(in crate::routes::sessions) use super::z::users; }}
+{module}"""),
+            ):
+                with self.subTest(symbol=symbol, case=case):
+                    self.write(path, source + "\nfn f() { users(); users::require_user_scope(); }")
+                    edges = self.guard.collect_route_edges(self.root)
+                    self.assertEqual(edges.get(function, 0), 2 if symbol == "users" else 1)
+                    self.assertEqual(edges["sessions / users / require_user_scope"], 1)
+                    self.assertNotIn("sessions / other / users", edges)
+
+        with self.subTest(case="downstream_glob"):
+            self.write(path, """use self::z::users;
+use crate::routes::other::*;
+mod z {
+    pub use crate::routes::users;
+    pub use crate::routes::library::*;
+}
+mod child {
+    use super::*;
+    fn f() { users(); }
+}""")
+            edges = self.guard.collect_route_edges(self.root)
+            self.assertEqual(edges.get(function, 0), 1)
+            self.assertNotIn("sessions / other / users", edges)
+
+        with self.subTest(case="block_import"):
+            self.write(path, """fn f() {
+    let users = 1;
+    {
+        use self::z::users;
+        users();
+    }
+}
+mod z {
+    pub use crate::routes::users;
+    pub use crate::routes::library::users;
+}""")
+            self.assertEqual(self.guard.collect_route_edges(self.root)[function], 2)
+
+        for prefix in ("z", "self::z"):
+            with self.subTest(prefix=prefix):
+                self.write(path, f"""use {prefix}::users;
+use self::exports as z;
+use crate::routes::library::users;
+mod exports {{ pub use crate::routes::users; }}
+fn f() {{ users(); users::require_user_scope(); }}""")
+                edges = self.guard.collect_route_edges(self.root)
+                self.assertEqual(edges[function], 2)
+                self.assertEqual(edges["sessions / users / require_user_scope"], 1)
+
+        with self.subTest(case="private_override"):
+            self.write(path, """mod z {
+    pub use crate::routes::other::*;
+    use self::y::users;
+    mod y { pub use crate::routes::library::*; }
+}
+use self::z::*;
+fn f() { users(); }""")
+            # Only the private import in z can see the library function.
+            sites = self.guard.route_occurrences(self.root)
+            self.assertEqual([line for _, line in sites[function]], [3])
+            self.assertNotIn("sessions / other / users", sites)
+
     def test_b15_route_edges_separate_value_globs_from_module_paths(self) -> None:
         self.write_b15_workspace()
         self.append_fixture(f"{ROUTES}/mod.rs", "mod users;")

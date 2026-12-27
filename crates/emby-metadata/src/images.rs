@@ -329,7 +329,7 @@ pub async fn remove_unreferenced_image_paths(
     pool: &sqlx::PgPool,
     cache_dir: &Path,
     paths: &[String],
-) -> Result<u64, sqlx::Error> {
+) -> emby_core::error::AppResult<u64> {
     if paths.is_empty() {
         return Ok(0);
     }

@@ -219,7 +219,26 @@ async fn delete_many_in_locked_tx(
     let unreferenced_image_paths = if deleted_image_paths.is_empty() {
         Vec::new()
     } else {
-        crate::repo::images::unreferenced_paths(&mut **transaction, &deleted_image_paths).await?
+        // TODO(seaorm-batch4): switch to images::unreferenced_paths_on(&tx, ...)
+        sqlx::query_scalar(
+            r#"SELECT DISTINCT candidate.path
+               FROM UNNEST($1::text[]) AS candidate(path)
+               WHERE NULLIF(candidate.path, '') IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM images image WHERE image.path = candidate.path)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM user_images user_image
+                      WHERE user_image.path = candidate.path
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM people person
+                      WHERE person.image_path = candidate.path
+                        AND person.image_path IS NOT NULL
+                        AND person.image_path <> ''
+                 )"#,
+        )
+        .bind(&deleted_image_paths)
+        .fetch_all(&mut **transaction)
+        .await?
     };
 
     Ok(DeletedMediaCleanup {

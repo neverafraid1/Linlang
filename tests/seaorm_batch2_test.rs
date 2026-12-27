@@ -1,5 +1,6 @@
 use crate::common::{empty_media_insert, insert_test_library, test_pool};
-use emby_db::repo::items;
+use emby_core::error::AppError;
+use emby_db::repo::{collections, images, items, users};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -149,5 +150,283 @@ async fn media_item_projection_lite_vs_full_and_tx_backend_pid() {
         ] {
             assert_eq!(actual, if lite { &empty } else { populated });
         }
+    }
+}
+
+async fn assert_movie_artwork(pool: &sqlx::PgPool, entity: i64, expected: &[&str]) {
+    // Read the index slots and both published tag sets from the same snapshot.
+    let (indices, tags, backdrops, primary): (
+        Vec<i32>,
+        Vec<String>,
+        serde_json::Value,
+        serde_json::Value,
+    ) = sqlx::query_as(
+        "SELECT array_agg(i.image_index ORDER BY i.image_index),
+                array_agg(i.tag ORDER BY i.image_index), e.backdrop_image_tags, e.image_tags
+         FROM media_entities e JOIN images i ON i.owner_id = e.id AND i.owner_type = 'Entity'
+         WHERE e.id = $1 AND i.image_type = 'Backdrop' GROUP BY e.id",
+    )
+    .bind(entity)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(indices, (0..expected.len() as i32).collect::<Vec<_>>());
+    assert_eq!(tags, expected);
+    assert_eq!(backdrops, json!(expected));
+    assert_eq!(primary, json!({"Primary": "poster"}));
+}
+
+// Hold the second collection so deletion pauses after locking the first.
+// A race alone can pass even with inverted locks if one writer wins early.
+async fn check_delete_locks(
+    pool: &sqlx::PgPool,
+    uid: Uuid,
+    first: i64,
+    barrier: &tokio::sync::Barrier,
+) {
+    let second = collections::insert(pool, &format!("second-{uid}"), Some(uid), false)
+        .await
+        .unwrap();
+    assert!(first < second);
+    let mut gate = pool.begin().await.unwrap();
+    let blocker: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM collections WHERE id = $1 FOR UPDATE")
+            .bind(second)
+            .fetch_one(&mut *gate)
+            .await
+            .unwrap();
+    barrier.wait().await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.expect("user deletion did not wait for its second collection");
+
+    // FOR UPDATE on each owner must block KEY SHARE. Neither image may be locked yet.
+    let available: (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE SKIP LOCKED),
+                EXISTS (SELECT 1 FROM collections WHERE id = $2 FOR KEY SHARE SKIP LOCKED)",
+    )
+    .bind(uid)
+    .bind(first)
+    .fetch_one(&mut *gate)
+    .await
+    .unwrap();
+    assert_eq!(available, (false, false));
+    sqlx::query(
+        "SELECT ui.id, i.id FROM user_images ui CROSS JOIN images i
+         WHERE ui.user_id = $1 AND i.owner_type = 'Collection' AND i.owner_id = $2
+         FOR UPDATE NOWAIT",
+    )
+    .bind(uid)
+    .bind(first)
+    .fetch_one(&mut *gate)
+    .await
+    .expect("image locked before all collection owners");
+    gate.commit().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn images_compaction_reference_checks_and_user_collection_lock_order() {
+    let pool = test_pool().await;
+    let name = format!("artwork-{}", Uuid::new_v4());
+    let library = insert_test_library(&pool, &name, "movies").await;
+    let entity: i64 = sqlx::query_scalar(
+        "INSERT INTO media_entities (name, type, library_id) VALUES ($1, 'Movie', $2) RETURNING id",
+    )
+    .bind(&name)
+    .bind(library)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let path = |tag: &str| format!("/tmp/{name}-{tag}.jpg");
+    for (kind, index, tag) in [
+        ("Backdrop", 0, "a"),
+        ("Backdrop", 1, "b"),
+        ("Backdrop", 2, "c"),
+        ("Primary", 0, "poster"),
+    ] {
+        let slot = images::upsert_owner_image(
+            &pool,
+            "Entity",
+            entity,
+            kind,
+            None,
+            &path(tag),
+            tag,
+            None,
+            None,
+            42,
+            "jpg",
+        )
+        .await
+        .unwrap();
+        assert_eq!(slot, index);
+    }
+    assert_movie_artwork(&pool, entity, &["a", "b", "c"]).await;
+    let removed = images::delete_owner_images(&pool, "Entity", entity, "Backdrop", Some(1))
+        .await
+        .unwrap();
+    assert_eq!(removed, [path("b")]);
+    assert_movie_artwork(&pool, entity, &["a", "c"]).await;
+    assert!(
+        images::swap_owner_image_index(&pool, "Entity", entity, "Backdrop", 0, 1)
+            .await
+            .unwrap()
+    );
+    assert_movie_artwork(&pool, entity, &["c", "a"]).await;
+
+    let image = images::get_owner_image(&pool, "Entity", entity, "Backdrop", 0)
+        .await
+        .unwrap()
+        .unwrap();
+    for (tag, changed) in [("stale", false), ("c", true), ("c", false)] {
+        assert_eq!(
+            images::backfill_dimensions_if_missing(&pool, image.id, tag, &path("c"), 800, 450)
+                .await
+                .unwrap(),
+            changed
+        );
+    }
+    for (tag, deleted) in [("stale", false), ("c", true)] {
+        assert_eq!(
+            images::delete_missing_file_record(&pool, image.id, &path(tag), "Entity", entity)
+                .await
+                .unwrap(),
+            deleted
+        );
+    }
+    assert_movie_artwork(&pool, entity, &["a"]).await;
+    let err = images::replace_entity_images(&pool, -1, &[])
+        .await
+        .unwrap_err();
+    assert!(err.is_db_not_found(), "{err:?}");
+
+    sqlx::query("INSERT INTO people (identity_key, name, image_path) VALUES ($1, $1, $2)")
+        .bind(&name)
+        .bind(path("c"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    for round in 0..8 {
+        let username = format!("{name}-{round}");
+        let uid = users::insert(&pool, &username, "", &json!({}), &json!({}))
+            .await
+            .unwrap();
+        let col_id = collections::insert(&pool, &username, Some(uid), false)
+            .await
+            .unwrap();
+        images::upsert_owner_image(
+            &pool,
+            "Collection",
+            col_id,
+            "Primary",
+            Some(0),
+            &path("old"),
+            "old",
+            None,
+            None,
+            42,
+            "jpg",
+        )
+        .await
+        .unwrap();
+        for tag in ["previous", "avatar"] {
+            images::upsert_user_image(
+                &pool,
+                uid,
+                "Primary",
+                None,
+                &path(tag),
+                tag,
+                None,
+                None,
+                42,
+                "jpg",
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            images::delete_user_images(&pool, uid, "Primary", Some(0))
+                .await
+                .unwrap(),
+            [path("previous")]
+        );
+        let avatars = images::list_user_primary_images(&pool, &[uid])
+            .await
+            .unwrap();
+        assert_eq!(avatars.len(), 1);
+        assert_eq!(avatars[0].tag, "avatar");
+        let candidates = [
+            path("a"),
+            path("avatar"),
+            path("c"),
+            path("b"),
+            path("b"),
+            String::new(),
+        ];
+        assert_eq!(
+            images::unreferenced_paths(&pool, &candidates)
+                .await
+                .unwrap(),
+            [path("b")]
+        );
+
+        let barrier = tokio::sync::Barrier::new(3);
+        let (deleted, updated, ()) = tokio::join!(
+            async {
+                barrier.wait().await;
+                users::delete(&pool, uid).await
+            },
+            async {
+                barrier.wait().await;
+                images::upsert_owner_image(
+                    &pool,
+                    "Collection",
+                    col_id,
+                    "Primary",
+                    Some(0),
+                    &path("new"),
+                    "new",
+                    None,
+                    None,
+                    42,
+                    "jpg",
+                )
+                .await
+            },
+            async {
+                if round == 0 {
+                    check_delete_locks(&pool, uid, col_id, &barrier).await;
+                } else {
+                    barrier.wait().await;
+                }
+            }
+        );
+        let removed = deleted.unwrap_or_else(|err| panic!("delete round {round}: {err:?}"));
+        let cover = match updated {
+            Ok(0) => path("new"),
+            Err(AppError::NotFound(_)) => path("old"),
+            other => panic!("collection upsert round {round}: {other:?}"),
+        };
+        assert_eq!(removed, [path("avatar"), cover]);
+        assert!(
+            images::get_owner_image(&pool, "Collection", col_id, "Primary", 0)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

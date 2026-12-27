@@ -8,7 +8,7 @@ use sea_orm::{
     ActiveValue::{NotSet, Set},
     ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, DerivePartialModel, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
-    sea_query::{Expr, Query},
+    sea_query::Expr,
 };
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
@@ -560,7 +560,36 @@ pub async fn touch_login(pool: &PgPool, id: Uuid) -> AppResult<()> {
 async fn delete_user_and_images_in_tx(
     tx: &DatabaseTransaction,
     id: Uuid,
+    user_already_locked: bool,
 ) -> AppResult<Vec<String>> {
+    // delete_guarded already holds this lock from locked_user_policy. FOR UPDATE
+    // also blocks new collections from taking a foreign-key lock on this user.
+    if !user_already_locked
+        && Users::find_by_id(id)
+            .select_only()
+            .column(Column::Id)
+            .lock_exclusive()
+            .into_tuple::<Uuid>()
+            .one(tx)
+            .await
+            .map_err(orm_err)?
+            .is_none()
+    {
+        return Ok(Vec::new());
+    }
+    // Collection artwork writers lock their owner before touching images.
+    // Take every owner lock in a stable order before deleting either kind of image.
+    let collection_ids = collections::Entity::find()
+        .select_only()
+        .column(collections::Column::Id)
+        .filter(collections::Column::UserId.eq(id))
+        .order_by_asc(collections::Column::Id)
+        .lock_exclusive()
+        .into_tuple::<i64>()
+        .all(tx)
+        .await
+        .map_err(orm_err)?;
+
     let mut removed_images: Vec<String> = user_images::Entity::delete_many()
         .filter(user_images::Column::UserId.eq(id))
         .exec_with_returning(tx)
@@ -570,14 +599,9 @@ async fn delete_user_and_images_in_tx(
         .map(|m| m.path)
         .collect();
 
-    let owned_collections_subquery = Query::select()
-        .column(collections::Column::Id)
-        .from(collections::Entity)
-        .and_where(collections::Column::UserId.eq(id))
-        .to_owned();
     let removed_collection_images = images::Entity::delete_many()
         .filter(images::Column::OwnerType.eq("Collection"))
-        .filter(images::Column::OwnerId.in_subquery(owned_collections_subquery))
+        .filter(col_eq_any(images::Column::OwnerId, collection_ids))
         .exec_with_returning(tx)
         .await
         .map_err(orm_err)?
@@ -597,7 +621,7 @@ async fn delete_user_and_images_in_tx(
 /// removed image paths for post-commit unreferenced file cleanup.
 pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<Vec<String>> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let removed_images = delete_user_and_images_in_tx(&tx, id).await?;
+    let removed_images = delete_user_and_images_in_tx(&tx, id, false).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok(removed_images)
 }
@@ -614,7 +638,7 @@ pub async fn delete_guarded(pool: &PgPool, id: Uuid) -> AppResult<DeleteUserResu
         tx.rollback().await.map_err(orm_err)?;
         return Ok(DeleteUserResult::LastActiveAdmin);
     }
-    let removed_images = delete_user_and_images_in_tx(&tx, id).await?;
+    let removed_images = delete_user_and_images_in_tx(&tx, id, true).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok(DeleteUserResult::Deleted(removed_images))
 }

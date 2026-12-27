@@ -35,6 +35,7 @@ MIGRATED_SEAORM_REPOS = (
     "api_keys.rs",
     "devices.rs",
     "episode_catalog.rs",
+    "images.rs",
     "import_jobs.rs",
     "libraries.rs",
     "notifications.rs",

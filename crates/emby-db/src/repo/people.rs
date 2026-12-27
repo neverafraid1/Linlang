@@ -745,7 +745,9 @@ pub async fn filtered_people_page(
         select.expr_as(Expr::cust("NULL::jsonb"), Col::ProviderIds);
     }
     let overview = if query.has_overview.is_some() {
-        Expr::cust("COALESCE(person.overview ~ '[^[:space:]]', FALSE)")
+        // Match Rust str::trim even when the database locale classifies
+        // non-breaking spaces as printable text.
+        Expr::cust(r#"COALESCE(person.overview COLLATE "pg_unicode_fast" ~ '[^[:space:]]', FALSE)"#)
     } else {
         Expr::Constant(false.into())
     };

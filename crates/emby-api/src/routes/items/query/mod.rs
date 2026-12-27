@@ -48,12 +48,11 @@ use super::parent::{
     resolve_boxsets_library_parent, root_browse_mode,
 };
 use super::people::{
-    apply_person_filters, can_page_virtual_people_in_database, find_person_item_dto_for_user,
-    person_dtos_for_mixed_items, person_dtos_page_for_mixed_items,
-    project_person_rows_with_user_data, projected_requested_virtual_people,
+    apply_person_filters, find_person_item_dto_for_user, projected_requested_virtual_people,
     remove_person_aspect_ratio, remove_series_runtime_ticks, requested_item_types_are_only_person,
     requested_item_types_exclude_person, should_include_people_in_mixed_items,
     should_include_requested_virtual_people, sort_projected_items, stable_numeric_id,
+    virtual_people_page,
 };
 use super::projection::{
     ItemProjection, project_item_dto_with_image_options, project_items_with_image_options,
@@ -499,7 +498,6 @@ async fn execute_items_query(
     let sort_order = q.sort_order.clone();
     let start_index = q.start_index.unwrap_or(0);
     let limit = q.limit;
-    let search_term = q.search_term.clone();
     let requested_collections = collections_requested_by_id(state, &requested_ids).await?;
     let requested_collection_ids: Vec<i64> = requested_collections
         .iter()
@@ -536,7 +534,7 @@ async fn execute_items_query(
         collapse_media_versions: has_user_context,
         is_folder: requested_is_folder(q),
         has_subtitles: q.has_subtitles,
-        name_contains: search_term.clone(),
+        name_contains: q.search_term.clone(),
         enable_chinese_search,
         enable_pinyin_sort,
         is_played,
@@ -645,9 +643,10 @@ async fn execute_items_query(
     let include_people = parent_virtual_library.is_none()
         && !ctx.is_user_scoped
         && should_include_people_in_mixed_items(q, &query);
-    if include_people && let Some(limit) = limit {
+    if include_people {
+        // Apply the offset once, after merging the two ordered prefixes.
         query.start_index = 0;
-        query.limit = Some(start_index.saturating_add(limit).max(0));
+        query.limit = limit.map(|limit| start_index.max(0).saturating_add(limit.max(0)));
     }
 
     let has_search_term = query
@@ -727,32 +726,15 @@ async fn execute_items_query(
     }
 
     if include_people {
-        let include_person_user_data = q.enable_user_data != Some(false);
-        let requested_count = start_index.saturating_add(limit.unwrap_or(i64::MAX)).max(0);
-        let (people_dtos, people_total) =
-            if can_page_virtual_people_in_database(&query) && exclude_tokens.is_empty() {
-                person_dtos_page_for_mixed_items(
-                    state,
-                    ctx.visibility_user_id,
-                    &query,
-                    include_person_user_data,
-                    requested_count,
-                    !query.skip_total_count,
-                )
-                .await?
-            } else {
-                let people = person_dtos_for_mixed_items(
-                    state,
-                    ctx.visibility_user_id,
-                    search_term.as_deref(),
-                    &query,
-                    &exclude_tokens,
-                    include_person_user_data,
-                )
-                .await?;
-                let total = people.len() as i64;
-                (people, total)
-            };
+        let (people_dtos, people_total) = virtual_people_page(
+            state,
+            ctx.visibility_user_id,
+            query,
+            &exclude_tokens,
+            q.enable_user_data != Some(false),
+            true,
+        )
+        .await?;
         let total = result.total_count + people_total;
         let combined = items.into_iter().map(|dto| (dto, projection)).chain(
             people_dtos
@@ -1272,7 +1254,9 @@ pub(super) async fn user_person_only_items(
 ) -> AppResult<Json<Value>> {
     let enable_chinese_search = state.search_sort_flags().await.enable_chinese_search;
     let mut query = ItemQuery {
-        user_id: Some(user_id),
+        start_index: q.start_index.unwrap_or(0),
+        limit: q.limit,
+        skip_total_count: q.enable_total_record_count == Some(false),
         sort_by: q.sort_by.clone(),
         sort_order: q.sort_order.clone(),
         is_folder: requested_is_folder(q),
@@ -1286,79 +1270,24 @@ pub(super) async fn user_person_only_items(
     let access = UserAccessContext::load(state, user_id).await?;
     access.apply_to_item_query(&mut query);
     let exclude_tokens = csv_values(q.exclude_item_ids.as_deref());
-    let include_user_data = q.enable_user_data != Some(false);
-    let policy = access.visibility_policy();
-
-    if can_page_virtual_people_in_database(&query) && exclude_tokens.is_empty() {
-        let library_ids = query.library_ids.as_deref().unwrap_or_default();
-        let start = q.start_index.unwrap_or(0).max(0);
-        let take = q.limit.unwrap_or(i64::MAX).max(0);
-        let search_term = q
-            .search_term
-            .as_deref()
-            .map(str::trim)
-            .filter(|term| !term.is_empty());
-        let sort_spec =
-            emby_db::repo::items::SortSpec::parse(q.sort_by.as_deref(), q.sort_order.as_deref());
-        let sort_by_date_created = sort_spec.is_primary_date_created();
-        let descending = sort_spec.primary_direction.is_descending();
-        let filter =
-            query
-                .is_favorite
-                .map(|is_favorite| emby_db::repo::people::PeopleFavoriteFilter {
-                    user_id,
-                    is_favorite,
-                    include_item_types: None,
-                    parent_id: None,
-                    recursive: true,
-                    entity_ids: None,
-                });
-        let (rows, total) = emby_db::repo::people::people_page(
-            &state.db,
-            library_ids,
-            policy,
-            filter.as_ref(),
-            search_term,
-            enable_chinese_search,
-            sort_by_date_created,
-            descending,
-            false,
-            start,
-            take,
-            q.enable_total_record_count != Some(false),
-        )
-        .await?;
-        let items = project_person_rows_with_user_data(
-            state,
-            user_id,
-            rows,
-            query.is_favorite,
-            include_user_data,
-            q.fields.as_deref(),
-            q.enable_images,
-            q.enable_image_types.as_deref(),
-            q.image_type_limit,
-        )
-        .await?;
-        let total = total as i32;
-        return Ok(Json(q.paged_items(items, total)));
-    }
-
-    let people_dtos = person_dtos_for_mixed_items(
+    let (people, total) = virtual_people_page(
         state,
         user_id,
-        q.search_term.as_deref(),
-        &query,
+        query,
         &exclude_tokens,
-        include_user_data,
+        q.enable_user_data != Some(false),
+        false,
     )
     .await?;
-    let total = people_dtos.len() as i32;
-    let people = people_dtos
-        .into_iter()
-        .map(|dto| (dto, ItemProjection::Person));
-    let items = sorted_projected_page(people, q);
-    Ok(Json(q.paged_items(items, total)))
+    let items = project_items_with_image_options(
+        people,
+        ItemProjection::Person,
+        q.fields.as_deref(),
+        q.enable_images,
+        q.enable_image_types.as_deref(),
+        q.image_type_limit,
+    );
+    Ok(Json(q.paged_items(items, total as i32)))
 }
 
 pub(super) async fn get_user_items(

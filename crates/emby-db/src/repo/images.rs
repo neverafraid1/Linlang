@@ -134,7 +134,6 @@ pub(crate) async fn delete_owner_image_paths_on<C: ConnectionTrait>(
     delete_paths(conn, filter, Col::Path).await
 }
 
-#[allow(dead_code)]
 pub(crate) async fn delete_entity_image_paths_on<C: ConnectionTrait>(
     conn: &C,
     entity_ids: &[i64],
@@ -142,7 +141,6 @@ pub(crate) async fn delete_entity_image_paths_on<C: ConnectionTrait>(
     delete_owner_image_paths_on(conn, "item", entity_ids).await
 }
 
-#[allow(dead_code)]
 pub(crate) async fn delete_user_avatar_paths_on<C: ConnectionTrait>(
     conn: &C,
     user_id: Uuid,

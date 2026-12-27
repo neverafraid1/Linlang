@@ -44,7 +44,6 @@ use emby_db::repo::{
     },
     people::{
         PersonMetadataRefresh, PersonStub, PortraitSnapshot, complete_claimed_metadata_refresh,
-        upsert_stubs,
     },
     scrape_tracking::{ScrapeResult, finish_scrape_attempt, sanitize_scrape_error},
 };

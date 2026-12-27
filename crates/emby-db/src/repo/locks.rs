@@ -77,7 +77,6 @@ where
     fetch_values(tx, &query).await
 }
 
-#[allow(dead_code)]
 pub(crate) async fn pin_libraries_ordered(
     tx: &DatabaseTransaction,
     library_ids: &[i64],
@@ -85,7 +84,6 @@ pub(crate) async fn pin_libraries_ordered(
     pin_ids_ordered(tx, libraries::Column::Id, library_ids).await
 }
 
-#[allow(dead_code)]
 pub(crate) async fn pin_users_ordered(
     tx: &DatabaseTransaction,
     user_ids: &[Uuid],

@@ -89,6 +89,94 @@ fn response_names(body: &Value) -> Vec<String> {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
+async fn virtual_person_fallback_pages_filtered_profiles_and_merges_media() -> anyhow::Result<()> {
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let library = insert_test_library(&pool, "Person fallback", "movies").await;
+    let username = format!("person-page-{library}");
+    let policy = json!({
+        "EnableAllFolders": false, "EnabledFolders": [library.to_string()],
+        "EnableAllDevices": true
+    });
+    let user = users::insert(&pool, &username, "", &policy, &json!({})).await?;
+    let token = app.authenticate_token(&username, &username).await;
+    let stubs = ["Alice", "Bravo", "Charlie", "Delta", "Echo"].map(|name| people::PersonStub {
+        identity_key: format!("page-{library}-{name}"),
+        name: name.into(),
+        provider_ids: json!({"Tmdb": name}),
+        image_url: None,
+    });
+    let rows = people::upsert_stubs(&pool, &stubs).await?;
+    let mut movie = empty_media_insert("Baker".into(), "Movie", library);
+    movie.path = Some(format!("/media/{library}/baker.mkv"));
+    movie.production_year = Some(2001);
+    movie.people = json!(
+        rows.iter()
+            .map(|row| json!({
+                "Id": row.identity_key, "Name": row.name, "Type": "Actor"
+            }))
+            .collect::<Vec<_>>()
+    );
+    items::insert(&pool, &movie).await?;
+    for (name, year) in [
+        ("Alice", 1999),
+        ("Bravo", 2000),
+        ("Charlie", 2002),
+        ("Delta", 2003),
+    ] {
+        sqlx::query("UPDATE people SET overview = name, premiere_date = make_date($2, 1, 1) WHERE identity_key = $1")
+            .bind(format!("page-{library}-{name}")).bind(year).execute(&pool).await?;
+    }
+    let id = |name: &str| rows.iter().find(|row| row.name == name).unwrap().id;
+    sqlx::query("UPDATE people SET overview = $2 WHERE id = $1")
+        .bind(id("Echo"))
+        .bind("\u{a0}\u{202f}")
+        .execute(&pool)
+        .await?;
+    people::set_favorite(&pool, user, id("Alice"), true).await?;
+    let fetch = async |url: &str| {
+        let response = app.get_auth(url, &token).send().await.unwrap();
+        assert_eq!(response.status(), 200, "{url}");
+        response.json::<Value>().await.unwrap()
+    };
+
+    // Favourite sorting must happen before slicing even though the projection
+    // omits the sort fields. Hydration must restore original casing and IDs.
+    let persons = format!("/Users/{user}/Items?Recursive=true&IncludeItemTypes=Person");
+    let page = fetch(&format!(
+        "{persons}&HasOverview=true&HasTmdbId=true&ExcludeItemIds={}&SortBy=IsFavorite,Name&SortOrder=Descending&StartIndex=1&Limit=1&Fields=ProviderIds&EnableImages=false",
+        id("Bravo")
+    )).await;
+    assert_eq!(page["TotalRecordCount"], 3);
+    assert_eq!(response_names(&page), ["Delta"]);
+    assert_eq!(page["Items"][0]["Id"], id("Delta").to_string());
+    assert_eq!(page["Items"][0]["ProviderIds"]["tmdb"], "Delta");
+    assert!(page["Items"][0].get("ImageTags").is_none());
+    let favorites = fetch(&format!(
+        "{persons}&IsFavorite=true&EnableUserData=false&SearchTerm=ali&SortBy=ProductionYear"
+    ))
+    .await;
+    assert_eq!(response_names(&favorites), ["Alice"]);
+    assert!(favorites["Items"][0].get("UserData").is_none());
+
+    // The first two people precede the movie. Offset belongs to the merged
+    // list, and missing years sort last even when there is no limit.
+    let mixed = "/Items?Recursive=true&IncludeItemTypes=Movie,Person&SortBy=ProductionYear,Name&StartIndex=2";
+    let page = fetch(&format!("{mixed}&Limit=2")).await;
+    assert_eq!(page["TotalRecordCount"], 6);
+    assert_eq!(response_names(&page), ["Baker", "Charlie"]);
+    assert_eq!(page["Items"][1]["Type"], "Person");
+    assert_eq!(
+        response_names(&fetch(mixed).await),
+        ["Baker", "Charlie", "Delta", "Echo"]
+    );
+    users::delete(&pool, user).await?;
+    libraries::delete(&pool, library).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
 async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;

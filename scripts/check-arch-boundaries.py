@@ -10,7 +10,7 @@ import re
 import shlex
 import sys
 import tomllib
-from collections import ChainMap, defaultdict
+from collections import ChainMap, defaultdict, deque
 from itertools import pairwise
 from pathlib import Path
 from typing import NamedTuple
@@ -140,11 +140,11 @@ def dependency_line(source: str, keys: tuple[str, ...]) -> int:
     return 1
 
 
-def dependencies(
+def dependency_specs(
     manifest: dict, inherited: dict, *,
     manifest_dir: Path | None = None, workspace_root: Path | None = None,
 ):
-    """Retain the local declaration keys even when Cargo resolves a different package."""
+    """Share Cargo table traversal and path bases between member and edge discovery."""
     scopes = [((), manifest)]
     for target, tables in manifest.get("target", {}).items():
         scopes.append((("target", target), tables))
@@ -155,15 +155,24 @@ def dependencies(
                 if isinstance(spec, dict) and spec.get("workspace"):
                     spec = inherited.get(name, spec)
                     base = workspace_root
-                package = name
-                if isinstance(spec, dict):
-                    package = spec.get("package", name)
-                    if base is not None and "path" in spec:
-                        target = base / spec["path"] / "Cargo.toml"
-                        if target.is_file():
-                            data = tomllib.loads(target.read_text(encoding="utf-8"))
-                            package = data.get("package", {}).get("name", package)
-                yield (*prefix, table, name), package
+                if not isinstance(spec, dict):
+                    spec = {}
+                directory = base / spec["path"] if base is not None and "path" in spec else None
+                yield (*prefix, table, name), spec.get("package", name), directory
+
+
+def dependencies(
+    manifest: dict, inherited: dict, *,
+    manifest_dir: Path | None = None, workspace_root: Path | None = None,
+):
+    """Retain the local declaration keys even when Cargo resolves a different package."""
+    for keys, package, directory in dependency_specs(
+        manifest, inherited, manifest_dir=manifest_dir, workspace_root=workspace_root,
+    ):
+        if directory is not None and (directory / "Cargo.toml").is_file():
+            data = tomllib.loads((directory / "Cargo.toml").read_text(encoding="utf-8"))
+            package = data.get("package", {}).get("name", package)
+        yield keys, package
 
 
 def workspace_members(root: Path, patterns: list[str]):
@@ -183,14 +192,40 @@ def workspace_directories(root: Path, workspace: dict) -> list[str]:
 
 
 def workspace_manifests(root: Path):
+    """Follow in-tree path dependencies from explicit members, including inherited paths."""
     data = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
     workspace = data.get("workspace", {})
-    for directory in workspace_directories(root, workspace):
+    inherited = workspace.get("dependencies", {})
+    base = root.resolve()
+    excluded = {(root / d).resolve() for d in workspace_members(root, workspace.get("exclude", []))}
+    explicit = workspace_directories(root, workspace)
+    pending = deque(explicit)
+    seen = {(root / d).resolve() for d in explicit}
+    members = {}
+    while pending:
+        directory = pending.popleft()
         path = root / directory / "Cargo.toml"
         source = path.read_text(encoding="utf-8") if path.is_file() else ""
         manifest = tomllib.loads(source)
+        if directory not in explicit and "workspace" in manifest:
+            continue
         name = manifest.get("package", {}).get("name")
-        yield name, path, source, manifest, workspace.get("dependencies", {})
+        members[directory] = name, path, source, manifest, inherited
+        for _, _, target in dependency_specs(
+            manifest, inherited, manifest_dir=path.parent, workspace_root=root,
+        ):
+            if target is None:
+                continue
+            target = target.resolve()
+            if target in seen or target == base or not target.is_relative_to(base):
+                continue
+            seen.add(target)
+            if any(target.is_relative_to(d) for d in excluded) or not (target / "Cargo.toml").is_file():
+                continue
+            pending.append(target.relative_to(base).as_posix())
+
+    for directory in sorted(members):
+        yield members[directory]
 
 
 def workspace_packages(root: Path) -> dict[str, Path]:
@@ -1110,6 +1145,134 @@ def production_sources(src: Path) -> dict[Path, RustFile]:
     return {path: active_rust(*file) for path, file in files.items() if path not in excluded}
 
 
+ITEM_DECLARATIONS = {"fn", "struct", "enum", "trait", "mod", "type", "const", "static", "union"}
+
+
+class RustAlias(NamedTuple):
+    scope: RustScope
+    path: tuple[str, ...]
+    public: bool
+    type_only: bool = False
+
+
+class RustScope(NamedTuple):
+    module: tuple[str, ...]
+    bindings: ChainMap[str, RustAlias | None]
+    modules: dict[tuple[str, ...], dict[str, RustAlias | None]]
+
+    def resolve(self, full: tuple[str, ...], *, types=False, seen=frozenset()) -> tuple[str, ...]:
+        """Resolve aliases in their declaring scope, stopping at other routers' public paths."""
+        base = self.module
+        bindings = self.bindings
+        if full[0] in ("crate", "self", "super"):
+            if full[0] == "crate":
+                base, full = (), full[1:]
+            elif full[0] == "self":
+                full = full[1:]
+            while full and full[0] == "super":
+                base, full = base[:-1], full[1:]
+            bindings = self.modules.get(base, {})
+        elif full[0] not in bindings and base + full[:1] not in self.modules:
+            # Keep foreign paths distinct from crate-local modules of the same name.
+            return ("::", *full)
+
+        while full:
+            if not types and base[:1] == ("routes",) and len(base) >= 2 and base[:2] != self.module[:2]:
+                break
+            alias = bindings.get(full[0])
+            if alias is None:
+                base += full[:1]
+            else:
+                if id(alias) in seen or (alias.type_only and not types):
+                    return ()
+                base = alias.scope.resolve(alias.path, types=types, seen=seen | {id(alias)})
+                if not base:
+                    return ()
+            full = full[1:]
+            bindings = self.modules.get(base, {})
+        return base + full
+
+
+def after_visibility(words, pairs, i):
+    """Skip pub and its optional restriction, including paths in pub(in ...)."""
+    if words[i] != "pub":
+        return i
+    i += 1
+    return pairs[i] + 1 if i in pairs and words[i] == "(" else i
+
+
+def file_scopes(module, file, modules, globs):
+    """Index hoisted items by opening brace. Inline modules start a new namespace."""
+    words, lines, pairs = file
+    scope = RustScope(module, ChainMap(modules[module]), modules)
+    blocks = {-1: scope}
+    stack = []
+    i = 0
+    while i < len(words):
+        public = words[i] == "pub"
+        i = after_visibility(words, pairs, i)
+        if i == len(words):
+            break
+        word = words[i]
+        if word == "use":
+            end = statement_end(words, pairs, i + 1)
+            for full, local, _ in parse_use_tree(words, lines, pairs, i + 1, end):
+                if local == "*" and len(full) > 1:
+                    globs.append((scope, full[:-1], public))
+                elif local not in ("_", "*"):
+                    scope.bindings[local] = RustAlias(scope, full, public)
+            i = end + 1
+            continue
+        if word == "{":
+            stack.append(scope)
+            if i >= 2 and words[i - 2] == "mod":
+                child = (*scope.module, words[i - 1])
+                scope = RustScope(child, ChainMap(modules[child]), modules)
+            else:
+                scope = scope._replace(bindings=scope.bindings.new_child())
+            blocks[i] = scope
+        elif word == "}" and stack:
+            scope = stack.pop()
+        elif word in ITEM_DECLARATIONS and i + 1 < len(words) and words[i + 1].isidentifier():
+            name = words[i + 1]
+            # A local item wins over any enclosing binding or glob import.
+            scope.bindings[name] = None
+            if word == "type":
+                eq = type_boundary(words, pairs, i + 2, ("=", ";", "}"))
+                if words[eq:eq + 1] == ["="]:
+                    target = receiver_path(words[eq + 1:statement_end(words, pairs, eq + 1)])
+                    if target:
+                        scope.bindings[name] = RustAlias(scope, target, public, type_only=True)
+        i += 1
+    return blocks
+
+
+def crate_scopes(src, files):
+    """Populate glob imports after indexing all modules, including chains of re-exports."""
+    modules = defaultdict(dict)
+    globs = []
+    scopes = {}
+    for path, file in files.items():
+        module = () if path == src / "main.rs" else module_name(src, path)
+        scopes[path] = file_scopes(module, file, modules, globs)
+    changed = True
+    while changed:
+        changed = False
+        for scope, full, public in globs:
+            target = scope.resolve(full)
+            local = scope.bindings.maps[0]
+            for name, alias in modules.get(target, {}).items():
+                if alias is None or name in local:
+                    continue
+                # Descendants see private imports via super::*. In the opposite
+                # direction only re-exports can flow back through use child::*.
+                if not alias.public and target != scope.module[:len(target)]:
+                    continue
+                local[name] = alias._replace(public=public and alias.public)
+                changed = True
+    return scopes
+
+
 def struct_fields(file: RustFile):
     """Yield named structs and field positions, independent of field visibility."""
     words, _, pairs = file
@@ -1124,7 +1287,7 @@ def struct_fields(file: RustFile):
             colon = type_boundary(words, pairs, start, (":", ",", "}"))
             if start < colon < end:
                 fields[words[colon - 1]] = (colon - 1, words[colon + 1:end])
-        yield words[i + 1], fields
+        yield words[i + 1], body, fields
 
 
 def state_declarations(root: Path) -> dict[str, dict[str, Location]]:
@@ -1135,13 +1298,13 @@ def state_declarations(root: Path) -> dict[str, dict[str, Location]]:
             continue
         words, lines = lex(path.read_text(encoding="utf-8"))
         file = active_rust(words, lines, delimiter_pairs(words))
-        for struct, fields in struct_fields(file):
+        for struct, _, fields in struct_fields(file):
             if struct == name:
                 result[name] = {key: (path, file.lines[pos]) for key, (pos, _) in fields.items()}
     return result
 
 
-def receiver_type(tokens):
+def receiver_path(tokens):
     """Peel references, lifetimes, paths and transparent wrappers."""
     i = 0
     while i < len(tokens):
@@ -1153,48 +1316,73 @@ def receiver_type(tokens):
             path = rust_path(tokens, i)
             i += len(path) * 2 - 1
             if path[-1] not in ("Arc", "Box", "State") or tokens[i:i + 1] != ["<"]:
-                return path[-1]
+                return path
             i += 1
         else:
             break
-    return None
+    return ()
 
 
-def state_containers(files):
+def receiver_type(scope, path, owner=None):
+    if not path:
+        return None
+    resolved = scope.resolve(path, types=True)
+    if not resolved:
+        return None
+    return owner if resolved[-1] == "Self" else resolved[-1]
+
+
+def state_containers(files, scopes):
     """Follow crate-local field chains such as PostScan.scan -> LibraryScan.state."""
     containers = defaultdict(dict)
-    for file in files.values():
-        for struct, fields in struct_fields(file):
+    for path, file in files.items():
+        for struct, body, fields in struct_fields(file):
             for name, (_, tokens) in fields.items():
-                kind = receiver_type(tokens)
+                kind = receiver_type(scopes[path][body], receiver_path(tokens), struct)
                 if kind:
                     containers[struct][name] = kind
     return containers
 
 
-def impl_type(words, pairs, start):
+def impl_type(words, pairs, start, scope):
     # impl<'a> Trait<T> for Context<'a> where ...
     if words[start:start + 1] == ["<"]:
         start = type_boundary(words, pairs, start + 1, (">",)) + 1
     stop = type_boundary(words, pairs, start, ("for", "where", "{", ";"))
     if words[stop:stop + 1] == ["for"]:
         start = stop + 1
-    return receiver_type(words[start:item_boundary(words, pairs, start)])
+    return receiver_type(scope, receiver_path(words[start:item_boundary(words, pairs, start)]))
 
 
-def function_parameters(file, opening, owner):
-    words, _, pairs = file
-    bindings = {}
+def function_signature(words, pairs, i):
+    """Find a named function's parameter list and body, skipping fn pointers and declarations."""
+    if i + 1 >= len(words) or not words[i + 1].isidentifier():
+        return None
+    args = type_boundary(words, pairs, i + 2, ("(", ";", "{"))
+    if args in pairs and words[args] == "(":
+        body = item_boundary(words, pairs, pairs[args] + 1)
+        if body in pairs:
+            return args, body
+    return None
+
+
+def parameter_ranges(words, pairs, opening):
     for start, end in field_ranges(words, pairs, opening):
         colon = type_boundary(words, pairs, start, (":", ",", ")"))
+        yield start, min(colon, end), end
+
+
+def function_parameters(file, opening, owner, scope):
+    words, _, pairs = file
+    bindings = {}
+    for start, colon, end in parameter_ranges(words, pairs, opening):
         pattern = words[start:colon]
         if "self" in pattern:
             bindings["self"] = owner
         elif pattern and colon < end:
             # State(value): State<ApiState> binds value inside the handler.
             name = pattern[-2] if pattern[-1] == ")" and len(pattern) >= 3 else pattern[-1]
-            kind = receiver_type(words[colon + 1:end])
-            bindings[name] = owner if kind == "Self" else kind
+            bindings[name] = receiver_type(scope, receiver_path(words[colon + 1:end]), owner)
     return bindings
 
 
@@ -1204,7 +1392,7 @@ def field_type(kind, field, containers):
     return containers.get(kind, {}).get(field)
 
 
-def initializer_type(words, pairs, start, bindings, containers, owner):
+def initializer_type(words, pairs, start, bindings, containers, owner, scope):
     """Infer simple constructors and borrows/clones of already typed receivers."""
     i = start
     while i < len(words) and words[i] in ("&", "mut", "*"):
@@ -1214,16 +1402,14 @@ def initializer_type(words, pairs, start, bindings, containers, owner):
     path = rust_path(words, i)
     i += 2 * len(path) - 1
     if path[-1] in ("new", "clone") and len(path) > 1 and i in pairs:
-        kind = path[-2]
+        kind = receiver_type(scope, path[:-1], owner)
         if kind in ("Arc", "Box"):
-            kind = initializer_type(words, pairs, i + 1, bindings, containers, owner)
+            kind = initializer_type(words, pairs, i + 1, bindings, containers, owner, scope)
         i = pairs[i] + 1
     elif words[i:i + 1] == ["{"]:
-        kind = path[-1]
+        kind = receiver_type(scope, path, owner)
     else:
         kind = bindings.get(path[0])
-    if kind == "Self":
-        kind = owner
     while kind and words[i:i + 1] == ["."] and i + 1 < len(words):
         field = words[i + 1]
         i += 2
@@ -1243,7 +1429,7 @@ def statement_end(words, pairs, start):
     return start
 
 
-def local_binding(file, start, bindings, containers, owner):
+def local_binding(file, start, bindings, containers, owner, scope):
     words, _, pairs = file
     sep = type_boundary(words, pairs, start, (":", "=", ";", "}"))
     if sep >= len(words) or words[sep] not in (":", "="):
@@ -1263,14 +1449,14 @@ def local_binding(file, start, bindings, containers, owner):
         name += 1
     if words[sep] == ":":
         stop = type_boundary(words, pairs, sep + 1, ("=", ";"))
-        kind = receiver_type(words[sep + 1:stop])
+        kind = receiver_type(scope, receiver_path(words[sep + 1:stop]), owner)
     else:
-        kind = initializer_type(words, pairs, sep + 1, bindings, containers, owner)
+        kind = initializer_type(words, pairs, sep + 1, bindings, containers, owner, scope)
     # A shadowing let does not take effect inside its own initializer.
     end = statement_end(words, pairs, sep + 1)
     if words[end:end + 1] == [";"]:
         if words[start + 1:start + 2] == ["{"] and start + 1 in pairs:
-            struct = containers.get(words[start], {})
+            struct = containers.get(receiver_type(scope, (words[start],), owner), {})
             fields = {}
             for a, b in field_ranges(words, pairs, start + 1):
                 if a < b and words[a] in struct and words[b - 1].isidentifier():
@@ -1305,10 +1491,11 @@ def state_access(words, pos, bindings, containers, fields):
     return None
 
 
-def scan_state_file(file, path, module, containers, fields, uses, candidates):
+def scan_state_file(file, path, module, blocks, containers, fields, uses, candidates):
     words, lines, pairs = file
     names = fields["ApiState"].keys() | fields["AppState"].keys()
     scopes, bodies, pending = [], {}, {}
+    scope = blocks[-1]
     owner, function, bindings = None, None, {}
     for i, word in enumerate(words):
         if i in pending:
@@ -1316,24 +1503,22 @@ def scan_state_file(file, path, module, containers, fields, uses, candidates):
         if word == "impl" and function is None:
             body = item_boundary(words, pairs, i + 1)
             if body in pairs and body not in bodies:
-                bodies[body] = (impl_type(words, pairs, i + 1), None, {})
-        elif word == "fn" and i + 1 < len(words) and words[i + 1].isidentifier():
-            args = type_boundary(words, pairs, i + 2, ("(", ";", "{"))
-            if args in pairs and words[args] == "(":
-                body = item_boundary(words, pairs, pairs[args] + 1)
-                if body in pairs:
-                    params = function_parameters(file, args, owner)
-                    bodies[body] = (owner, words[i + 1], params)
+                bodies[body] = (impl_type(words, pairs, i + 1, scope), None, {})
+        elif word == "fn" and (signature := function_signature(words, pairs, i)):
+            args, body = signature
+            params = function_parameters(file, args, owner, scope)
+            bodies[body] = (owner, words[i + 1], params)
         elif word == "{":
-            scopes.append((owner, function, bindings))
+            scopes.append((owner, function, bindings, scope))
+            scope = blocks.get(i, scope)
             if i in bodies:
                 owner, function, bindings = bodies.pop(i)
             else:
                 bindings = bindings.copy()
         elif word == "}" and scopes:
-            owner, function, bindings = scopes.pop()
+            owner, function, bindings, scope = scopes.pop()
         elif function and word == "let" and words[i - 1] not in ("if", "while", "&"):
-            binding = local_binding(file, i + 1, bindings, containers, owner)
+            binding = local_binding(file, i + 1, bindings, containers, owner, scope)
             if binding:
                 end, names_by_binding = binding
                 pending[end] = names_by_binding
@@ -1343,26 +1528,31 @@ def scan_state_file(file, path, module, containers, fields, uses, candidates):
             if kind:
                 uses[f"{site} / {kind} / {word}"].append((path, lines[i]))
             elif words[i - 2] == ")":
-                candidates[site].add(f"call result .{word}")
+                candidates[site][f"call result .{word}"].append((path, lines[i]))
             elif (words[i - 2].endswith("state") or words[i - 2] in ("app", "inner")) and word != "inner":
-                candidates[site].add(f"unresolved {words[i - 2]}.{word}")
+                reason = f"unresolved {words[i - 2]}.{word}"
+                candidates[site][reason].append((path, lines[i]))
         elif function and word == "app_state" and words[i - 1] == ".":
-            candidates[f"{module} / {function}"].add("app_state() return type")
+            candidates[f"{module} / {function}"]["app_state() return type"].append((path, lines[i]))
 
 
 def scan_sources(root, fields):
-    uses, routes, candidates = defaultdict(list), {}, defaultdict(set)
+    uses, routes = defaultdict(list), {}
+    candidates: dict[str, Occurrences] = defaultdict(lambda: defaultdict(list))
     for package, member in workspace_packages(root).items():
         if package in B15_TEST_MEMBERS:
             continue
         src = member / "src"
         files = production_sources(src)
+        scopes = crate_scopes(src, files)
         if package == "emby-api":
-            routes = route_occurrences(root, files)
-        containers = state_containers(files)
+            routes = route_occurrences(root, files, scopes)
+        containers = state_containers(files, scopes)
         for path, file in files.items():
             module = "::".join(module_name(src, path)) or path.stem
-            scan_state_file(file, path, f"{package} / {module}", containers, fields, uses, candidates)
+            scan_state_file(
+                file, path, f"{package} / {module}", scopes[path], containers, fields, uses, candidates,
+            )
     return uses, routes, candidates
 
 
@@ -1372,104 +1562,139 @@ def collect_state_uses(root: Path) -> dict[str, int]:
     return {key: len(sites) for key, sites in uses.items()}
 
 
-class RouteReference(NamedTuple):
-    path: Path
-    line: int
-    module: tuple[str, ...]
-    scope: ChainMap
-    full: tuple[str, ...]
-    local: str | None
-    public: bool
+def is_call(words, pairs, i):
+    """Match a call or a turbofish followed by arguments, excluding method and path tails."""
+    if i and (words[i - 1] in (".", "::") or words[i - 1] in ITEM_DECLARATIONS):
+        return False
+    if words[i + 1:i + 3] == ["::", "<"]:
+        i = type_boundary(words, pairs, i + 3, (">",))
+    return words[i + 1:i + 2] == ["("]
 
 
-def route_references(src, path, file, aliases):
-    """Keep imports and qualified uses in their own block or inline module scope."""
+def pattern_names(words, start, end):
+    """Extract value bindings from a parameter pattern, ignoring constructors and paths."""
+    for i in range(start, end):
+        if words[i - 1] == "::" or (i + 1 < end and words[i + 1] in ("::", "(", "{", ":")):
+            continue
+        if words[i].isidentifier() and words[i] not in ("mut", "ref", "_"):
+            yield words[i]
+
+
+def closure_scope(words, pairs, i):
+    """Find a closure's parameters and the end of its block or expression body."""
+    if words[i - 1] not in ("(", "[", "{", "=", ",", "move", "async", "return", ">", ":"):
+        return None
+    start = i + 1
+    names = {}
+    while start < len(words):
+        end = type_boundary(words, pairs, start, (",", "|", ";", "}"))
+        if end >= len(words) or words[end] not in (",", "|"):
+            return None
+        colon = type_boundary(words, pairs, start, (":", ",", "|"))
+        names.update(dict.fromkeys(pattern_names(words, start, colon)))
+        if words[end] == "|":
+            break
+        start = end + 1
+    if not names:
+        return None
+    body = end + 1
+    if words[body:body + 2] == ["-", ">"]:
+        body = item_boundary(words, pairs, body + 2)
+    if body in pairs and words[body] == "{":
+        return names, pairs[body] + 1
+    while body < len(words) and words[body] not in (",", ";", ")", "]", "}"):
+        if words[body:body + 2] == ["::", "<"]:
+            body = type_boundary(words, pairs, body + 2, (">",))
+        body = pairs.get(body, body) + 1
+    return names, body
+
+
+def route_references(file, blocks):
+    """Yield resolved paths in source order, keeping local value shadows time-dependent."""
     words, lines, pairs = file
-    module = module_name(src, path)
-    scope = ChainMap(aliases[module])
+    scope = blocks[-1]
     stack = []
+    parameters, pending, closures = {}, {}, {}
+    variants = set()
     i = 0
     while i < len(words):
+        if i in closures:
+            scope = closures.pop(i)
+        if i in pending:
+            scope.bindings.maps[0].update(pending.pop(i))
         public = words[i] == "pub"
-        if public:
-            i += 1
-            if i in pairs and words[i] == "(":
-                i = pairs[i] + 1  # Skip the visibility restriction in pub(in crate::routes::...).
-            if i == len(words):
-                break
-        if words[i] == "use":
+        i = after_visibility(words, pairs, i)
+        if i == len(words):
+            break
+        word = words[i]
+        if word == "use":
             end = statement_end(words, pairs, i + 1)
-            for full, local, line in parse_use_tree(words, lines, pairs, i + 1, end):
-                yield RouteReference(path, line, module, scope, full, local, public)
+            for full, _, line in parse_use_tree(words, lines, pairs, i + 1, end):
+                yield scope.resolve(full), line, public
             i = end + 1
-        elif words[i] == "{":
-            stack.append((module, scope))
-            if i >= 2 and words[i - 2] == "mod":
-                module = (*module, words[i - 1])
-                scope = ChainMap(aliases[module])
+            continue
+        if word == "fn" and (signature := function_signature(words, pairs, i)):
+            args, body = signature
+            parameters[body] = {
+                name: None
+                for start, colon, _ in parameter_ranges(words, pairs, args)
+                for name in pattern_names(words, start, colon)
+            }
+        elif word == "enum":
+            body = item_boundary(words, pairs, i + 1)
+            if body in pairs:
+                variants.update(start for start, _ in field_ranges(words, pairs, body))
+        elif word == "let" and words[i - 1] not in ("if", "while", "&"):
+            sep = type_boundary(words, pairs, i + 1, (":", "=", ";"))
+            end = statement_end(words, pairs, sep)
+            pending[end] = dict.fromkeys(pattern_names(words, i + 1, sep))
+        elif word == "|":
+            closure = closure_scope(words, pairs, i)
+            if closure:
+                params, end = closure
+                closures.setdefault(end, scope)
+                scope = scope._replace(bindings=scope.bindings.new_child(params))
+        elif word == "{":
+            stack.append(scope)
+            block = blocks[i]
+            if block.module != scope.module or i in parameters:
+                scope = block._replace(bindings=block.bindings.new_child(parameters.pop(i, {})))
             else:
-                scope = scope.new_child()
-            i += 1
-        elif words[i] == "}" and stack:
-            module, scope = stack.pop()
-            i += 1
-        elif words[i].isidentifier() and words[i + 1:i + 2] == ["::"]:
+                # Block items shadow outer locals, then lets shadow those items in order.
+                bindings = scope.bindings.new_child(block.bindings.maps[0]).new_child()
+                scope = block._replace(bindings=bindings)
+        elif word == "}" and stack:
+            scope = stack.pop()
+        elif word.isidentifier():
             full = rust_path(words, i)
             if len(full) > 1:
-                yield RouteReference(path, lines[i], module, scope, full, None, False)
-            i += 2 * len(full) - 1
-        else:
-            i += 1
+                yield scope.resolve(full), lines[i], False
+                i += 2 * (len(full) - 1)
+            elif i not in variants and is_call(words, pairs, i) and scope.bindings.get(word):
+                yield scope.resolve(full), lines[i], False
+        i += 1
 
 
-def resolve_route(ref, aliases, seen=frozenset()):
-    """Follow local aliases on demand, including declarations later in the file."""
-    if id(ref) in seen:
-        return ()
-    full = ref.full
-    if full[0] == "crate":
-        return full[1:]
-    if full[0] in ("self", "super"):
-        base = ref.module
-        if full[0] == "self":
-            full = full[1:]
-        while full and full[0] == "super":
-            base, full = base[:-1], full[1:]
-        if not full or full[0] not in aliases[base]:
-            return base + full
-        binding = aliases[base][full[0]]
-    else:
-        binding = ref.scope.get(full[0])
-        if binding is None:
-            return ()
-    target = resolve_route(binding, aliases, seen | {id(ref)})
-    return target + full[1:] if target else ()
-
-
-def route_occurrences(root: Path, files=None) -> Occurrences:
+def route_occurrences(root: Path, files=None, scopes=None) -> Occurrences:
     src = root / B15_PRODUCTION_MEMBERS["emby-api"] / "src"
     routes = src / "routes"
-    aliases = defaultdict(dict)
-    refs = []
     if files is None:
         files = production_sources(src)
-    for path, file in files.items():
-        if path.is_relative_to(routes) and path != routes / "mod.rs":
-            refs.extend(route_references(src, path, file, aliases))
-
-    for ref in refs:
-        if ref.local not in (None, "*", "_"):
-            ref.scope[ref.local] = ref
+    if scopes is None:
+        scopes = crate_scopes(src, files)
 
     result = defaultdict(list)
-    for ref in refs:
-        full = resolve_route(ref, aliases)
-        if len(full) < 2 or full[0] != "routes" or full[1] in ("*", ref.module[1]):
+    for path, file in files.items():
+        if not path.is_relative_to(routes) or path == routes / "mod.rs":
             continue
-        if len(full) == 2 and not (ref.local and ref.public):
-            continue
-        symbol = "::".join(full[2:]) or "self"
-        result[f"{ref.module[1]} / {full[1]} / {symbol}"].append((ref.path, ref.line))
+        source = path.relative_to(routes).with_suffix("").parts[0]
+        for full, line, public in route_references(file, scopes[path]):
+            if len(full) < 2 or full[0] != "routes" or full[1] in ("*", source):
+                continue
+            if len(full) == 2 and not public:
+                continue
+            symbol = "::".join(full[2:]) or "self"
+            result[f"{source} / {full[1]} / {symbol}"].append((path, line))
     return result
 
 
@@ -1537,7 +1762,10 @@ def b15_snapshot(edges, fields, uses, routes, candidates):
                 "Check method-return receivers and indirect borrows with Rust type information.",
                 "Candidates flag state-like names and call results for review. Some belong to unrelated types.",
             ],
-            "candidates": {site: sorted(reasons) for site, reasons in candidates.items()},
+            "candidates": {
+                site: {reason: len(locations) for reason, locations in reasons.items()}
+                for site, reasons in candidates.items()
+            },
         },
     }
 
@@ -1582,9 +1810,17 @@ def valid_b15_snapshot(data) -> bool:
             if record.get("wave") not in ("W1", "W2", "W3", "W4", "W5"):
                 return False
     audit = data.get("manual_audit")
-    return (isinstance(audit, dict) and strings(audit.get("limitations")) and bool(audit["limitations"])
-            and isinstance(audit.get("candidates"), dict)
-            and all(strings(reasons) for reasons in audit["candidates"].values()))
+    if not isinstance(audit, dict) or not strings(audit.get("limitations")) or not audit["limitations"]:
+        return False
+    if not isinstance(audit.get("candidates"), dict):
+        return False
+    for site, reasons in audit["candidates"].items():
+        if not isinstance(site, str) or not site.strip() or not isinstance(reasons, dict) or not reasons:
+            return False
+        for reason, count in reasons.items():
+            if not isinstance(reason, str) or not reason.strip() or type(count) is not int or count < 1:
+                return False
+    return True
 
 
 def b15_violations(root: Path, *, write_baseline: bool = False):
@@ -1635,6 +1871,17 @@ def b15_violations(root: Path, *, write_baseline: bool = False):
             allowed = saved[section].get(key, {}).get("count", 0)
             for path, line in sites[allowed:]:
                 yield path, line, rule, f"{key} (found {len(sites)}, allowed {allowed})"
+
+    registered = saved["manual_audit"]["candidates"]
+    for site, reasons in candidates.items():
+        for reason, locations in reasons.items():
+            allowed = registered.get(site, {}).get(reason, 0)
+            for path, line in locations[allowed:]:
+                yield (
+                    path, line, "b15-manual-audit",
+                    f"{site} / {reason} (found {len(locations)}, allowed {allowed}); "
+                    "review receiver type or update manual_audit",
+                )
 
 
 def main(

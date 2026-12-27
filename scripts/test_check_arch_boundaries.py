@@ -245,6 +245,56 @@ alias = { package = "emby-app", path = "../emby-app" }""")
         self.write("crates/emby-mystery/src/lib.rs", "")
         self.assert_b15_diagnostic(self.b15_failure(), path, 2, "b15-workspace-member", "emby-mystery")
 
+    def test_b15_discovers_implicit_workspace_members_and_respects_exclusions(self) -> None:
+        self.write_b15_workspace(baseline=True)
+        implicit = {"emby-sneaky", "emby-hidden", "emby-inherited"}
+        outside = {"excluded-tool", "nested-tool"}
+        for name in implicit | outside:
+            self.write(f"crates/{name}/Cargo.toml", f"""[package]
+name = "{name}"
+version = "0.1.0"
+[dependencies]""")
+            self.write(f"crates/{name}/src/lib.rs", "")
+        self.append_fixture("crates/nested-tool/Cargo.toml", "[workspace]")
+        workspace = (self.root / "Cargo.toml").read_text(encoding="utf-8")
+        self.write("Cargo.toml", workspace.replace("[workspace.dependencies]", """\
+exclude = ["crates/excluded-tool"]
+[workspace.dependencies]
+shared = { package = "emby-inherited", path = "crates/emby-inherited" }"""))
+        core = "crates/emby-core/Cargo.toml"
+        self.append_fixture(core, """excluded-tool = { path = "../excluded-tool" }
+nested-tool = { path = "../nested-tool" }""")
+        hidden = self.append_fixture(
+            "crates/emby-sneaky/Cargo.toml", 'emby-hidden = { path = "../emby-hidden" }'
+        )
+        # The implicit crates are still unreachable from any member.
+        self.assert_clean()
+        first = self.append_fixture(core, """emby-sneaky = { path = "../emby-sneaky" }
+shared = { workspace = true }""")
+        packages = self.guard.workspace_packages(self.root)
+        edges = self.guard.workspace_edges(self.root)
+        status, output = self.run_guard()
+        for name in outside:
+            self.assertNotIn(name, packages)
+            self.assertNotIn(("emby-core", name), edges)
+            self.assertNotIn(name, output)
+        self.assertEqual(set(packages), {*W0_DEPENDENCIES, "emby-integration-tests", *implicit})
+        self.assertEqual(status, 1, output)
+        for source, target, line in (
+            ("emby-core", "emby-sneaky", first),
+            ("emby-sneaky", "emby-hidden", hidden),
+            ("emby-core", "emby-inherited", first + 1),
+        ):
+            with self.subTest(target=target):
+                self.assertEqual(packages[target], self.root / "crates" / target)
+                self.assertIn((source, target), edges)
+                self.assert_b15_diagnostic(
+                    output, f"crates/{target}/Cargo.toml", 2, "b15-workspace-member", target
+                )
+                self.assert_b15_diagnostic(
+                    output, f"crates/{source}/Cargo.toml", line, "b15-dependency", source, target
+                )
+
     def test_b15_rejects_reverse_test_dependency(self) -> None:
         self.write_b15_workspace(baseline=True)
         target = "emby-integration-tests"
@@ -328,6 +378,45 @@ fn sessions(state: &ApiState) { let _ = state.sessions; }""")
         self.assertEqual(baseline.read_bytes(), saved)
         self.assertEqual(baseline.stat().st_mtime_ns, modified)
 
+    def test_b15_state_uses_resolve_imported_and_local_type_aliases(self) -> None:
+        self.write_b15_workspace(baseline=True)
+        path = f"{ROUTES}/items/mod.rs"
+        self.write(path, """use emby_core::state::AppState as S;
+fn load(s: &S) { let _ = &s.db; }
+use emby_core::state::{AppState as Shared};
+use crate::state::{ApiState as Web};
+fn grouped(State(w): State<Web>, sh: &Shared) {
+    let _ = w.sessions;
+    let _ = w.db;
+    let _ = sh.config;
+}
+type AliasState = Shared;
+struct Holder { inner_s: AliasState }
+fn via_holder(h: &Holder) { let _ = h.inner_s.db; }
+fn scoped() {
+    use emby_core::state::AppState as LocalState;
+    fn inner(s: &LocalState) { let _ = s.db; }
+    let (a, _, _) = LocalState::new();
+    let _ = a.config;
+}""")
+        expected = {
+            2: "load / AppState / db",
+            6: "grouped / ApiState / sessions",
+            7: "grouped / AppState / db",
+            8: "grouped / AppState / config",
+            12: "via_holder / AppState / db",
+            15: "inner / AppState / db",
+            17: "scoped / AppState / config",
+        }
+        prefix = "emby-api / routes::items / "
+        uses = self.guard.collect_state_uses(self.root)
+        status, output = self.run_guard()
+        self.assertEqual(uses, {prefix + key: 1 for key in expected.values()})
+        self.assertEqual(status, 1, output)
+        for line, key in expected.items():
+            with self.subTest(access=key):
+                self.assert_b15_diagnostic(output, path, line, "b15-state-use", prefix + key)
+
     def test_b15_route_edges_resolve_super_grouped_imports_and_reexports(self) -> None:
         self.write_b15_workspace(baseline=True)
         path = f"{ROUTES}/sessions/mod.rs"
@@ -360,6 +449,47 @@ fn show() {
         for key, (file, line) in expected.items():
             with self.subTest(key=key):
                 self.assert_b15_diagnostic(output, file, line, "b15-route-edge", key)
+
+    def test_b15_route_edges_count_unqualified_and_renamed_calls(self) -> None:
+        self.write_b15_workspace()
+        path = f"{ROUTES}/sessions/mod.rs"
+        self.write(path, """use crate::routes::library::{stable_tag, emby_date as format_date};
+fn show() {
+    stable_tag();
+    format_date();
+    format_date::<u8>();
+}
+mod child {
+    use super::*;
+    fn nested() { stable_tag(); }
+}""")
+        positive = self.guard.collect_route_edges(self.root)
+        self.append_fixture(path, """fn unrelated(x: Other) {
+    x.stable_tag();
+    let format_date = || {};
+    format_date();
+}
+fn local_def(stable_tag: i32) {}""")
+        self.write_b15_baseline()
+        self.assert_clean()
+        before = self.guard.collect_route_edges(self.root)
+        self.assertEqual(before, positive)
+
+        first = self.append_fixture(path, """fn more() {
+    stable_tag();
+    format_date();
+}""")
+        after = self.guard.collect_route_edges(self.root)
+        status, output = self.run_guard()
+        tag = "sessions / library / stable_tag"
+        date = "sessions / library / emby_date"
+        # Each symbol starts with one import and two calls.
+        self.assertEqual(before, {tag: 3, date: 3})
+        self.assertEqual(after, {tag: 4, date: 4})
+        self.assertEqual(status, 1, output)
+        self.assertEqual(output.count(": b15-route-edge: "), 2, output)
+        self.assert_b15_diagnostic(output, path, first + 1, "b15-route-edge", tag)
+        self.assert_b15_diagnostic(output, path, first + 2, "b15-route-edge", date)
 
     def test_b15_route_edges_ignore_same_router_helpers(self) -> None:
         self.write_b15_workspace()
@@ -419,6 +549,41 @@ fn show(state: &AppState) {{ {body} }}""")
                 output = self.b15_failure()
                 self.assert_b15_diagnostic(output, path, 2, "b15-state-use", state + field)
                 self.assert_b15_diagnostic(output, path, 2, "b15-route-edge", route + symbol)
+
+    def test_b15_manual_audit_enforces_registered_candidates_and_rejects_new_ones(self) -> None:
+        self.write_b15_workspace()
+        path = f"{ROUTES}/items/mod.rs"
+        existing = "emby-api / routes::items / existing"
+        sneaky = "emby-api / routes::items / sneaky"
+        self.write(path, "fn existing(state: UnknownContext) { let _ = state.db; }")
+        self.write_b15_baseline()
+        baseline = self.root / B15_BASELINE
+        saved = baseline.read_bytes()
+        self.assert_clean()
+        self.write(path, "fn existing(state: UnknownContext) {}")
+        self.assert_clean()
+        self.assertEqual(baseline.read_bytes(), saved)
+
+        # The new reason comes first so it cannot consume the allowance for state.db.
+        self.write(path, """fn existing(state: UnknownContext) {
+    let _ = state.config;
+    let _ = state.db;
+    let _ = state.db;
+}
+fn sneaky(state: UnknownContext) { let _ = state.config; }""")
+        output = self.b15_failure()
+        self.assertEqual(output.count(": b15-manual-audit: "), 3, output)
+        for line, site, reason in (
+            (2, existing, "unresolved state.config"),
+            (4, existing, "unresolved state.db"),
+            (6, sneaky, "unresolved state.config"),
+        ):
+            with self.subTest(line=line):
+                self.assert_b15_diagnostic(output, path, line, "b15-manual-audit", site, reason)
+        self.assertEqual(json.loads(saved)["manual_audit"]["candidates"], {
+            existing: {"unresolved state.db": 1},
+        })
+        self.assertEqual(baseline.read_bytes(), saved)
 
     def test_b15_ignores_comments_strings_and_test_only_modules(self) -> None:
         self.write_b15_workspace(baseline=True)
@@ -485,10 +650,19 @@ fn read(state: &AppState) { let _ = state.db; }""")
         self.assertIsInstance(audit["limitations"], list)
         self.assertTrue(audit["limitations"])
         self.assertIsInstance(audit["candidates"], dict)
-        for site, reasons in audit["candidates"].items():
-            self.assertEqual(len(site.split(" / ")), 3, site)
-            self.assertIsInstance(reasons, list)
-            self.assertTrue(reasons, site)
+        with self.subTest(check="manual audit counts"):
+            for site, reasons in audit["candidates"].items():
+                self.assertEqual(len(site.split(" / ")), 3, site)
+                self.assertIsInstance(reasons, dict, site)
+                self.assertTrue(reasons, site)
+                for reason, count in reasons.items():
+                    self.assertIsInstance(reason, str, site)
+                    self.assertTrue(reason.strip(), site)
+                    self.assertIs(type(count), int, site)
+                    self.assertGreater(count, 0, site)
+        with self.subTest(check="playstate import and three bare calls"):
+            key = "sessions / users / require_user_scope"
+            self.assertGreaterEqual(snapshot["route_edges"][key]["count"], 4, key)
         for section in ("state_uses", "route_edges"):
             self.assertTrue(snapshot[section])
             for key, entry in snapshot[section].items():

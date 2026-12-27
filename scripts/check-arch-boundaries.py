@@ -2311,7 +2311,9 @@ def cargo_test_roots(member: Path) -> set[Path]:
     return {path for path in roots if path.is_file()}
 
 
+# rustc 1.100.1 --test --print cfg on x86_64-unknown-linux-gnu.
 PG18_TARGET_CFG = {
+    "panic": "unwind",
     "target_os": "linux",
     "target_family": "unix",
     "target_env": "gnu",
@@ -2320,6 +2322,9 @@ PG18_TARGET_CFG = {
     "target_endian": "little",
     "target_arch": "x86_64",
     "target_abi": "",
+    "target_feature": frozenset({"fxsr", "sse", "sse2"}),
+    "target_has_atomic": frozenset({"8", "16", "32", "64", "ptr"}),
+    "target_has_atomic_primitive_alignment": frozenset({"8", "16", "32", "64", "ptr"}),
 }
 
 
@@ -2342,6 +2347,22 @@ def cfg_string(literal: str) -> str | None:
         return None
 
 
+def cfg_not(value: bool | None) -> bool | None:
+    return None if value is None else not value
+
+
+def cfg_and(*values: bool | None) -> bool | None:
+    if False in values:
+        return False
+    return None if None in values else True
+
+
+def cfg_or(*values: bool | None) -> bool | None:
+    if True in values:
+        return True
+    return None if None in values else False
+
+
 def cfg_eval(expr: list[str]) -> bool | None:
     """Keep unknown predicates unknown under negation in the PG18 CI build."""
     if len(expr) == 1:
@@ -2357,24 +2378,21 @@ def cfg_eval(expr: list[str]) -> bool | None:
         if expr[0] == "feature":
             return False
         if expr[0] in PG18_TARGET_CFG:
-            return value == PG18_TARGET_CFG[expr[0]]
+            target = PG18_TARGET_CFG[expr[0]]
+            return value in target if isinstance(target, frozenset) else value == target
         return None
     if len(expr) < 3 or expr[1] != "(" or expr[-1] != ")":
         return None
     values = [cfg_eval(arg) for arg in arguments(expr)]
     if expr[0] == "all":
-        if False in values:
-            return False
-        return None if None in values else True
+        return cfg_and(*values)
     if expr[0] == "any":
-        if True in values:
-            return True
-        return None if None in values else False
+        return cfg_or(*values)
     if len(values) == 1:
         if expr[0] == "cfg":
             return values[0]
-        if expr[0] == "not" and values[0] is not None:
-            return not values[0]
+        if expr[0] == "not":
+            return cfg_not(values[0])
     return None
 
 
@@ -2382,15 +2400,24 @@ def cfg_active(expr: list[str]) -> bool:
     return cfg_eval(expr) is True
 
 
-def test_build_attributes(attrs):
-    """Expand nested cfg_attr before checking gates, module paths and test attributes."""
+def test_build_attributes(attrs, guard: bool | None = True):
+    """Expand nested cfg_attr, crediting only tests reachable under every possible guard."""
     for pos, inner, attr in attrs:
         if attr[:2] == ["cfg_attr", "("]:
             args = arguments(attr)
-            if cfg_active(next(args, [])):
-                yield from test_build_attributes((pos, inner, arg) for arg in args)
-        else:
+            next_guard = cfg_and(guard, cfg_eval(next(args, [])))
+            if next_guard is not False:
+                nested = ((pos, inner, arg) for arg in args)
+                yield from test_build_attributes(nested, guard=next_guard)
+        elif guard is True:
             yield attr
+        elif guard is None:
+            # A guarded cfg requires (!guard OR cfg). A possible path redirect also
+            # makes the module uncertain. Other conditional attributes give no credit.
+            if attr[:2] == ["path", "="] or (
+                attr[:2] == ["cfg", "("] and cfg_or(cfg_not(guard), cfg_eval(attr)) is not True
+            ):
+                yield ["cfg", "(", "false", ")"]
 
 
 def ignored_test_items(path: Path, module=(), directory=None, ancestors=frozenset()):

@@ -336,12 +336,14 @@ mod tests;""")
         self.assertIsNotNone(collect, "missing collect_ignored_pg_tests(root, package)")
         self.assertEqual(collect(self.root, package), expected)
 
-    def assert_pg18_violation(self) -> None:
+    def assert_pg18_violation(self, *, count: int | None = None) -> None:
         status, output = self.run_guard()
         self.assertIn(": b15-pg18-ledger: ", output)
         self.assertEqual(status, 1, output)
         violations = list(self.guard.pg18_ledger_violations(self.root))
         self.assertTrue(violations)
+        if count is not None:
+            self.assertEqual(len(violations), count)
         for path, line, rule, message in violations:
             self.assertEqual(rule, "b15-pg18-ledger")
             relative = path.relative_to(self.root).as_posix()
@@ -1508,45 +1510,92 @@ fn read(state: &AppState) { let _ = state.db; }""")
         scanner = {f"scanner_service::tests::{name}" for name in W0_SCANNER_ORIGINS}
         server = scanner | {f"tests::{name}" for name in W0_SERVER_ORIGINS}
 
-        def assert_gated(case: str, package: str, expected: set[str]) -> None:
-            with self.subTest(case=case, check="inventory"):
-                self.assert_ignored_pg_tests(package, expected)
-            with self.subTest(case=case, check="ledger"):
-                self.assert_pg18_violation()
+        def assert_server_tests(expected: set[str]) -> None:
+            self.assert_ignored_pg_tests("linlang-server", expected)
+            if expected == server:
+                self.assert_clean()
+            else:
+                self.assert_pg18_violation(count=len(server - expected))
 
         for cfg in (
             "all(test, unix)", 'all(test, target_os = "linux")',
             "any(test, debug_assertions)", "not(windows)",
             'all(test, target_endian = "little")', 'all(test, target_arch = "x86_64")',
             'all(test, not(feature = "disabled"))', "any(test, custom_unknown_cfg)",
+            'not(target_feature = "neon")', 'target_feature = "sse2"',
+            'target_feature = "fxsr"', 'target_feature = "sse"',
+            'not(target_feature = "x87")', 'not(target_feature = "avx2")',
+            'not(target_feature = "crt-static")', 'target_has_atomic = "64"',
+            'not(target_has_atomic = "128")', 'target_has_atomic_primitive_alignment = "64"',
+            'not(target_has_atomic_primitive_alignment = "128")', 'panic = "unwind"',
         ):
-            self.write(main, source.replace("#[cfg(test)]", f"#[cfg({cfg})]"))
-            with self.subTest(cfg=cfg, check="inventory"):
-                self.assert_ignored_pg_tests("linlang-server", server)
-            with self.subTest(cfg=cfg, check="ledger"):
-                self.assert_clean()
+            with self.subTest(cfg=cfg):
+                self.write(main, source.replace("#[cfg(test)]", f"#[cfg({cfg})]"))
+                assert_server_tests(server)
 
         for cfg in (
             "any()", "false", "all(test, any())", "windows", 'feature = "disabled"',
             'all(test, not(target_endian = "little"))', "all(test, not(custom_unknown_cfg))",
             'all(test, not(target_os = "linux"))', 'all(test, not(unknown_key = "val"))',
+            'target_feature = "avx2"', 'target_feature = "x87"',
+            'target_has_atomic = "128"', 'panic = "abort"',
         ):
-            self.write(main, source.replace("#[cfg(test)]", f"#[cfg({cfg})]"))
-            assert_gated(f"#[cfg({cfg})] mod tests", "linlang-server", scanner)
+            with self.subTest(cfg=cfg):
+                self.write(main, source.replace("#[cfg(test)]", f"#[cfg({cfg})]"))
+                assert_server_tests(scanner)
+
+        for cfg_attr, expected in (
+            ('not(target_feature = "neon"), cfg(any())', scanner),
+            ('target_feature = "neon", cfg(any())', server),
+            ('target_feature = "sse2", cfg(any())', scanner),
+            ("custom_unknown_cfg, cfg(any())", scanner),
+            ("custom_unknown_cfg, cfg(test)", server),
+            ("custom_unknown_cfg, cfg(all())", server),
+            ("custom_unknown_cfg, cfg(not(test))", scanner),
+            ("custom_unknown_cfg, cfg(other_unknown)", scanner),
+            ("custom_unknown_cfg, allow(dead_code)", server),
+            ('custom_unknown_cfg, path = "other.rs"', scanner),
+            ("custom_unknown_cfg, cfg_attr(true, cfg(any()))", scanner),
+            ("custom_unknown_cfg, cfg_attr(false, cfg(any()))", server),
+            ('custom_unknown_cfg, cfg_attr(false, path = "other.rs")', server),
+            ("test, cfg_attr(custom_unknown_cfg, cfg(any()))", scanner),
+            ('custom_unknown_cfg, cfg_attr(other_unknown, path = "other.rs")', scanner),
+            ('custom_unknown_cfg, cfg_attr(target_feature = "sse2", cfg(any()))', scanner),
+            ('custom_unknown_cfg, cfg_attr(target_feature = "neon", cfg(any()))', server),
+            ("custom_unknown_cfg, allow(dead_code), cfg(any())", scanner),
+        ):
+            with self.subTest(cfg_attr=cfg_attr):
+                self.write(main, source.replace("#[cfg(test)]", f"#[cfg_attr({cfg_attr})]"))
+                assert_server_tests(expected)
 
         self.write(main, source)
-        self.write(SERVER_TESTS, "#![cfg(any())]\n" + tests)
-        assert_gated("tests.rs inner cfg", "linlang-server", scanner)
+        for inner, expected in (
+            ("#![cfg(any())]", scanner),
+            ("#![cfg_attr(custom_unknown_cfg, cfg(any()))]", scanner),
+            ("#![cfg_attr(custom_unknown_cfg, cfg(test))]", server),
+        ):
+            with self.subTest(inner=inner):
+                self.write(SERVER_TESTS, inner + "\n" + tests)
+                assert_server_tests(expected)
 
         startup = pg18_test(STARTUP_ORIGIN)
-        self.write(SERVER_TESTS, tests.replace(startup, "#[cfg(any())]\n" + startup))
-        assert_gated("single function", "linlang-server", server - {f"tests::{STARTUP_ORIGIN}"})
+        for gated in (
+            "#[cfg(any())]\n" + startup,
+            startup.replace(
+                '#[tokio::test(flavor = "current_thread")]', "#[cfg_attr(custom_unknown_cfg, test)]"
+            ),
+            startup.replace("#[ignore]", "#[cfg_attr(custom_unknown_cfg, ignore)]"),
+        ):
+            with self.subTest(function=gated):
+                self.write(SERVER_TESTS, tests.replace(startup, gated))
+                assert_server_tests(server - {f"tests::{STARTUP_ORIGIN}"})
 
         self.write(SERVER_TESTS, tests)
         self.move_startup_to_app(ledger, STARTUP_ORIGIN)
         self.assert_clean()
         self.write(f"{APP}/src/tasks/mod.rs", "#[cfg(any())]\nmod pg18;")
-        assert_gated("tasks::pg18", "emby-app", set())
+        self.assert_ignored_pg_tests("emby-app", set())
+        self.assert_pg18_violation()
 
     def test_b15_pg18_ledger_rejects_disabled_or_conditional_ci_steps(self) -> None:
         ledger = self.write_pg18_workspace()

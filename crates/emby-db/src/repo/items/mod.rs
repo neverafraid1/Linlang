@@ -9,6 +9,7 @@ mod query;
 mod series_metadata;
 mod sort;
 mod taste;
+mod version_locks;
 mod versions;
 mod write;
 

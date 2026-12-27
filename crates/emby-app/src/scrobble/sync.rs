@@ -640,7 +640,18 @@ pub async fn export_user(
             .get_collection_shows(ctx, cancel_rx.as_deref_mut())
             .await?;
 
-        let col_movies = missing_collection_movies(&local_movies, remote_col_movies);
+        let missing_candidates = select_missing_collection_movies(&local_movies, remote_col_movies);
+        let missing_version_ids: Vec<i64> = missing_candidates
+            .iter()
+            .map(|(m, _)| m.version_id)
+            .collect();
+        let media_by_version = emby_db::repo::scrobble::get_movie_collection_media_by_versions(
+            &app_state.db,
+            &missing_version_ids,
+        )
+        .await?;
+        let col_movies =
+            build_missing_collection_movie_payloads(&missing_candidates, &media_by_version);
         let col_shows = missing_collection_items(
             local_series
                 .iter()

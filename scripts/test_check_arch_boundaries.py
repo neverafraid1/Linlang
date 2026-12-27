@@ -512,6 +512,72 @@ const EXAMPLE: &str = r#"#[allow(clippy::cognitive_complexity)]"#;
         self.assert_clean()
         (self.root / repo_file).unlink()
 
+    def test_catches_raw_pool_begin_aliases_public_reexports_and_shared_raw_sql_guards(self) -> None:
+        # 1. Historical baseline `state.db.begin().await?` in emby-api and `pool.begin().await?` in emby-app
+        api_route = f"{ROUTES}/enhancements.rs"
+        self.write(api_route, "async fn save(state: AppState) { let _tx = state.db.begin().await; }")
+        self.assert_violation(api_route, 1, "emby-api-no-db-tx")
+        (self.root / api_route).unlink()
+
+        app_svc = f"{APP}/src/tracker.rs"
+        self.write(app_svc, "async fn save(pool: Pool) { let _tx = pool.begin().await; }")
+        self.assert_violation(app_svc, 1, "emby-app-no-raw-pool-tx")
+        # Non-zero-arg domain `.begin(a, b)` must NOT false-positive:
+        self.write(app_svc, "async fn run(stage: Stage) { stage.begin(1, 2).await; }")
+        self.assert_clean()
+        (self.root / app_svc).unlink()
+
+        # 2. Aliased `use emby_db as db; db::begin_tx(...)` and grouped alias in emby-api
+        self.write(api_route, "use {std::sync::Arc, emby_db as db};\nasync fn f() { let _ = db::begin_tx(todo!()); }")
+        self.assert_violation(api_route, 2, "emby-api-no-db-tx")
+        (self.root / api_route).unlink()
+
+        # 3. Aliased `use sqlx as pg; pg::query(...)` and `sqlx::raw_sql(...)` in migrated repo
+        repo_file = "crates/emby-db/src/repo/settings.rs"
+        self.write(repo_file, 'use sqlx as pg;\nfn f() { let _ = pg::query("SELECT 1"); }')
+        self.assert_violation(repo_file, 2, "migrated-repo-no-sqlx")
+
+        self.write(repo_file, 'fn f() { let _ = sqlx::raw_sql("SELECT 1"); }')
+        self.assert_violation(repo_file, 1, "migrated-repo-no-sqlx")
+        (self.root / repo_file).unlink()
+
+        # 4. `emby-db` must not publicly re-export `sea_orm` or internal `entities`/`orm`
+        db_lib = "crates/emby-db/src/lib.rs"
+        db_entity = "crates/emby-db/src/entities/libraries.rs"
+        self.write(db_entity, "use sea_orm::entity::prelude::*;\npub struct Model { pub r#type: String }")
+        self.write(db_lib, "pub(crate) mod entities;\npub(crate) mod orm;\npub use orm::{DbTransaction, begin_tx};")
+        self.assert_clean()
+
+        self.write(db_lib, "pub use sea_orm::DatabaseConnection;")
+        self.assert_violation(db_lib, 1, "emby-db-no-public-sea-orm")
+
+        self.write(db_lib, "pub mod entities;")
+        self.assert_violation(db_lib, 1, "emby-db-no-public-sea-orm")
+
+        self.write(db_lib, "use sea_orm::DatabaseConnection;\npub fn leak() -> DatabaseConnection { todo!() }")
+        self.assert_violation(db_lib, 2, "emby-db-no-public-sea-orm")
+        (self.root / db_lib).unlink()
+        (self.root / db_entity).unlink()
+
+        # 5. Empty `allow-raw-sql()` reason and sharing a single guard comment across two raw SQL calls
+        self.write(
+            repo_file,
+            "// arch-guard: allow-raw-sql(   )\n"
+            'fn f() { let _ = Statement::from_sql_and_values(DbBackend::Postgres, "SELECT 1", []); }',
+        )
+        self.assert_violation(repo_file, 2, "repo-raw-sql-guard")
+
+        self.write(
+            repo_file,
+            "// arch-guard: allow-raw-sql(first query only)\n"
+            'fn f() {\n'
+            '    let _ = Statement::from_sql_and_values(DbBackend::Postgres, "SELECT 1", []);\n'
+            '    let _ = Statement::from_string(DbBackend::Postgres, "SELECT 2");\n'
+            '}',
+        )
+        self.assert_violation(repo_file, 4, "repo-raw-sql-guard")
+        (self.root / repo_file).unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

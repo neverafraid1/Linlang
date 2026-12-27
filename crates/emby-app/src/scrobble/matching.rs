@@ -370,10 +370,10 @@ pub(super) fn missing_episode_history(
     missing_episodes
 }
 
-pub(super) fn missing_collection_movies(
+pub(super) fn select_missing_collection_movies(
     local_movies: &[SyncableMovieRow],
     remote: Vec<ExternalMediaIds>,
-) -> Vec<Value> {
+) -> Vec<(&SyncableMovieRow, Value)> {
     let index = collection_index(&remote);
     local_movies
         .iter()
@@ -382,13 +382,30 @@ pub(super) fn missing_collection_movies(
             if ids.is_empty() || index.find(&ids, None).is_some() {
                 return None;
             }
-            let mut entry = json!({ "ids": ids.to_trakt_ids_json()?, "title": movie.name });
+            Some((movie, ids.to_trakt_ids_json()?))
+        })
+        .collect()
+}
+
+pub(super) fn build_missing_collection_movie_payloads(
+    missing: &[(&SyncableMovieRow, Value)],
+    media_by_version: &HashMap<i64, emby_db::repo::scrobble::MovieCollectionMediaRow>,
+) -> Vec<Value> {
+    let empty_streams = json!([]);
+    missing
+        .iter()
+        .map(|(movie, trakt_ids)| {
+            let mut entry = json!({ "ids": trakt_ids, "title": movie.name });
             if let Some(year) = movie.production_year {
                 entry["year"] = json!(year);
             }
-            let specs = extract_trakt_media_specs(&movie.media_streams, movie.width, movie.height);
+            let (streams, width, height) = match media_by_version.get(&movie.version_id) {
+                Some(m) => (&m.media_streams, m.width, m.height),
+                None => (&empty_streams, None, None),
+            };
+            let specs = extract_trakt_media_specs(streams, width, height);
             specs.apply_to_trakt_object(&mut entry);
-            Some(entry)
+            entry
         })
         .collect()
 }
@@ -654,9 +671,6 @@ mod tests {
             name: "Movie".into(),
             production_year: None,
             provider_ids: json!({"Tmdb":"101"}),
-            width: None,
-            height: None,
-            media_streams: json!([]),
             run_time_ticks: None,
             played: true,
             play_count: 1,
@@ -749,9 +763,6 @@ mod tests {
             name: format!("Movie {tmdb}"),
             production_year: Some(2024),
             provider_ids: json!({ "Tmdb": tmdb.to_string() }),
-            width: None,
-            height: None,
-            media_streams: json!([]),
             run_time_ticks: Some(runtime),
             played: false,
             play_count: 0,
@@ -1010,23 +1021,6 @@ mod tests {
             name: "Dune".into(),
             production_year: Some(2021),
             provider_ids: json!({ "Tmdb": "438631" }),
-            width: Some(3840),
-            height: Some(1600),
-            media_streams: json!([
-                {
-                    "Type": "Video",
-                    "Width": 3840,
-                    "Height": 1600,
-                    "ExtendedVideoType": "DolbyVision"
-                },
-                {
-                    "Type": "Audio",
-                    "Codec": "truehd",
-                    "Profile": "Dolby TrueHD + Dolby Atmos",
-                    "Channels": 8,
-                    "IsDefault": true
-                }
-            ]),
             run_time_ticks: Some(90_000_000_000),
             played: false,
             play_count: 0,
@@ -1034,7 +1028,33 @@ mod tests {
             playback_position_ticks: 0,
             playback_position_updated_at: None,
         };
-        let col = missing_collection_movies(&[movie], Vec::new());
+        let mut specs = HashMap::new();
+        specs.insert(
+            400,
+            emby_db::repo::scrobble::MovieCollectionMediaRow {
+                id: 400,
+                width: Some(3840),
+                height: Some(1600),
+                media_streams: json!([
+                    {
+                        "Type": "Video",
+                        "Width": 3840,
+                        "Height": 1600,
+                        "ExtendedVideoType": "DolbyVision"
+                    },
+                    {
+                        "Type": "Audio",
+                        "Codec": "truehd",
+                        "Profile": "Dolby TrueHD + Dolby Atmos",
+                        "Channels": 8,
+                        "IsDefault": true
+                    }
+                ]),
+            },
+        );
+        let movies = [movie];
+        let selected = select_missing_collection_movies(&movies, Vec::new());
+        let col = build_missing_collection_movie_payloads(&selected, &specs);
         assert_eq!(col.len(), 1);
         assert_eq!(col[0]["media_type"], "digital");
         assert_eq!(col[0]["resolution"], "uhd_4k");

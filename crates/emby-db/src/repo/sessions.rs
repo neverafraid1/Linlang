@@ -61,9 +61,16 @@ pub async fn get_by_id(pool: &PgPool, id: &str) -> AppResult<Option<SessionRow>>
     Ok(row.map(model_to_row))
 }
 
+/// Literal `sessions.is_active = TRUE` predicate so PostgreSQL's generic
+/// prepared-statement planner always matches partial index `idx_sessions_active`
+/// (`WHERE (is_active = true)`).
+fn session_is_active_expr() -> sea_orm::sea_query::SimpleExpr {
+    Expr::cust("sessions.is_active = TRUE")
+}
+
 pub async fn get_active(pool: &PgPool) -> AppResult<Vec<SessionRow>> {
     let rows = Sessions::find()
-        .filter(Column::IsActive.eq(true))
+        .filter(session_is_active_expr())
         .order_by_desc(Column::LastActivityDate)
         .all(&orm_db(pool))
         .await
@@ -76,7 +83,7 @@ pub async fn get_active(pool: &PgPool) -> AppResult<Vec<SessionRow>> {
 pub async fn get_active_by_id(pool: &PgPool, id: &str) -> AppResult<Option<SessionRow>> {
     let row = Sessions::find()
         .filter(Column::Id.eq(id))
-        .filter(Column::IsActive.eq(true))
+        .filter(session_is_active_expr())
         .one(&orm_db(pool))
         .await
         .map_err(orm_err)?;
@@ -89,7 +96,7 @@ pub async fn get_active_by_id(pool: &PgPool, id: &str) -> AppResult<Option<Sessi
 pub async fn get_active_by_device(pool: &PgPool, device_id: &str) -> AppResult<Vec<SessionRow>> {
     let rows = Sessions::find()
         .filter(Column::DeviceId.eq(device_id))
-        .filter(Column::IsActive.eq(true))
+        .filter(session_is_active_expr())
         .order_by_desc(Column::LastActivityDate)
         .all(&orm_db(pool))
         .await
@@ -103,7 +110,7 @@ pub async fn get_latest_active_by_device(
 ) -> AppResult<Option<SessionRow>> {
     let row = Sessions::find()
         .filter(Column::DeviceId.eq(device_id))
-        .filter(Column::IsActive.eq(true))
+        .filter(session_is_active_expr())
         .order_by_desc(Column::LastActivityDate)
         .one(&orm_db(pool))
         .await
@@ -119,7 +126,7 @@ pub async fn get_active_by_user_and_device(
     let row = Sessions::find()
         .filter(Column::UserId.eq(user_id))
         .filter(Column::DeviceId.eq(device_id))
-        .filter(Column::IsActive.eq(true))
+        .filter(session_is_active_expr())
         .order_by_desc(Column::LastActivityDate)
         .one(&orm_db(pool))
         .await
@@ -523,7 +530,7 @@ pub async fn delete_old(pool: &PgPool, older_than: DateTime<Utc>) -> AppResult<u
 pub async fn timeout_inactive(pool: &PgPool, cutoff: DateTime<Utc>) -> AppResult<Vec<String>> {
     let updated = Sessions::update_many()
         .col_expr(Column::IsActive, Expr::val(false))
-        .filter(Column::IsActive.eq(true))
+        .filter(session_is_active_expr())
         .filter(Column::LastActivityDate.lt(cutoff.fixed_offset()))
         .exec_with_returning(&orm_db(pool))
         .await

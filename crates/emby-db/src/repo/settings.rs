@@ -3,11 +3,11 @@
 
 use std::collections::HashMap;
 
-use chrono::Utc;
 use emby_core::error::AppResult;
 use sea_orm::{
-    ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect,
-    TransactionTrait, sea_query::OnConflict,
+    ActiveValue::{NotSet, Set},
+    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
+    sea_query::{Expr, OnConflict},
 };
 use sqlx::PgPool;
 
@@ -31,8 +31,8 @@ pub async fn get(pool: &PgPool, key: &str) -> AppResult<Option<String>> {
 
 /// Read a single setting value under a `FOR UPDATE` row lock inside an active
 /// `emby-db` transaction.
-pub(crate) async fn get_locked_on<C: ConnectionTrait>(
-    conn: &C,
+pub(crate) async fn get_locked_on(
+    tx: &sea_orm::DatabaseTransaction,
     key: &str,
 ) -> AppResult<Option<String>> {
     ServerSettings::find_by_id(key)
@@ -40,7 +40,7 @@ pub(crate) async fn get_locked_on<C: ConnectionTrait>(
         .column(Column::Value)
         .lock_exclusive()
         .into_tuple::<String>()
-        .one(conn)
+        .one(tx)
         .await
         .map_err(orm_err)
 }
@@ -71,12 +71,13 @@ pub(crate) async fn set_on<C: ConnectionTrait>(conn: &C, key: &str, value: &str)
     let model = ActiveModel {
         key: Set(key.to_owned()),
         value: Set(value.to_owned()),
-        updated_at: Set(Utc::now().fixed_offset()),
+        updated_at: NotSet,
     };
     ServerSettings::insert(model)
         .on_conflict(
             OnConflict::column(Column::Key)
-                .update_columns([Column::Value, Column::UpdatedAt])
+                .update_column(Column::Value)
+                .value(Column::UpdatedAt, Expr::current_timestamp())
                 .to_owned(),
         )
         .exec(conn)

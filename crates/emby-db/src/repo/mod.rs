@@ -128,12 +128,13 @@ pub(crate) async fn lock_text_advisory_tx(
     Ok(())
 }
 
-pub(crate) async fn lock_text_advisory_orm<C: sea_orm::ConnectionTrait>(
-    conn: &C,
+pub(crate) async fn lock_text_advisory_orm(
+    tx: &sea_orm::DatabaseTransaction,
     key: &str,
 ) -> emby_core::error::AppResult<()> {
+    use sea_orm::ConnectionTrait;
     // arch-guard: allow-raw-sql(PostgreSQL transaction-scoped pg_advisory_xact_lock with hashtextextended)
-    conn.execute_raw(sea_orm::Statement::from_sql_and_values(
+    tx.execute_raw(sea_orm::Statement::from_sql_and_values(
         sea_orm::DbBackend::Postgres,
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
         [key.into()],
@@ -143,12 +144,13 @@ pub(crate) async fn lock_text_advisory_orm<C: sea_orm::ConnectionTrait>(
     Ok(())
 }
 
-pub(crate) async fn lock_int_advisory_orm<C: sea_orm::ConnectionTrait>(
-    conn: &C,
+pub(crate) async fn lock_int_advisory_orm(
+    tx: &sea_orm::DatabaseTransaction,
     lock_id: i64,
 ) -> emby_core::error::AppResult<()> {
+    use sea_orm::ConnectionTrait;
     // arch-guard: allow-raw-sql(PostgreSQL transaction-scoped integer pg_advisory_xact_lock)
-    conn.execute_raw(sea_orm::Statement::from_sql_and_values(
+    tx.execute_raw(sea_orm::Statement::from_sql_and_values(
         sea_orm::DbBackend::Postgres,
         "SELECT pg_advisory_xact_lock($1)",
         [lock_id.into()],

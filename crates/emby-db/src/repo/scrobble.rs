@@ -1,14 +1,14 @@
 //! PostgreSQL repository for Trakt & DuckLog per-user bindings and sync state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Utc};
 use emby_core::error::{AppError, AppResult};
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    ColumnTrait, Condition, ConnectionTrait, DbBackend, EntityTrait, ExprTrait, FromQueryResult,
-    JoinType, QueryFilter, QueryOrder, QuerySelect, QueryTrait, RelationTrait, Statement,
-    TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, DerivePartialModel,
+    EntityTrait, ExprTrait, FromQueryResult, JoinType, QueryFilter, QueryOrder, QuerySelect,
+    QueryTrait, RelationTrait, Statement, TransactionTrait,
     prelude::DateTimeWithTimeZone,
     sea_query::{Alias, Expr, LockType, OnConflict, Query},
 };
@@ -70,6 +70,11 @@ pub struct ScrobbleMediaTarget {
 }
 
 /// Deduplicated local movie candidate for Pull/Push synchronization.
+///
+/// Intentionally omits heavy `media_versions.media_streams` JSONB so regular
+/// watched/resume syncs never read or deserialize TOAST stream payloads across
+/// the movie catalog; Trakt Collection export fetches technical specs lazily
+/// via [`get_movie_collection_media_by_versions`] only for missing items.
 #[derive(Debug, Clone)]
 pub struct SyncableMovieRow {
     pub version_id: i64,
@@ -78,15 +83,23 @@ pub struct SyncableMovieRow {
     pub name: String,
     pub production_year: Option<i32>,
     pub provider_ids: JsonValue,
-    pub width: Option<i32>,
-    pub height: Option<i32>,
-    pub media_streams: JsonValue,
     pub run_time_ticks: Option<i64>,
     pub played: bool,
     pub play_count: i32,
     pub last_played_date: Option<DateTime<Utc>>,
     pub playback_position_ticks: i64,
     pub playback_position_updated_at: Option<DateTime<Utc>>,
+}
+
+/// On-demand technical stream metadata fetched only for movies missing from a
+/// user's remote Trakt Collection.
+#[derive(Debug, Clone, DerivePartialModel)]
+#[sea_orm(entity = "MediaVersions")]
+pub struct MovieCollectionMediaRow {
+    pub id: i64,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub media_streams: JsonValue,
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -97,9 +110,6 @@ struct SyncableMovieQueryRow {
     name: String,
     production_year: Option<i32>,
     provider_ids: JsonValue,
-    width: Option<i32>,
-    height: Option<i32>,
-    media_streams: JsonValue,
     run_time_ticks: Option<i64>,
     played: bool,
     play_count: i32,
@@ -117,9 +127,6 @@ impl From<SyncableMovieQueryRow> for SyncableMovieRow {
             name: r.name,
             production_year: r.production_year,
             provider_ids: r.provider_ids,
-            width: r.width,
-            height: r.height,
-            media_streams: r.media_streams,
             run_time_ticks: r.run_time_ticks,
             played: r.played,
             play_count: r.play_count,
@@ -895,9 +902,6 @@ async fn list_syncable_movies_impl(
         .column(EntCol::Name)
         .column(EntCol::ProductionYear)
         .column(EntCol::ProviderIds)
-        .column(VerCol::Width)
-        .column(VerCol::Height)
-        .column(VerCol::MediaStreams)
         .column(VerCol::RunTimeTicks)
         .column_as(
             Expr::cust("COALESCE(user_item_data.played, FALSE)"),
@@ -931,6 +935,25 @@ async fn list_syncable_movies_impl(
         .await
         .map_err(orm_err)?;
     Ok(rows.into_iter().map(Into::into).collect())
+}
+
+/// Fetches `(width, height, media_streams)` ONLY for the specific `version_ids`
+/// missing from a user's Trakt Collection so routine syncs skip heavy JSONB.
+pub async fn get_movie_collection_media_by_versions(
+    pool: &PgPool,
+    version_ids: &[i64],
+) -> AppResult<HashMap<i64, MovieCollectionMediaRow>> {
+    if version_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let db = orm_db(pool);
+    let rows = MediaVersions::find()
+        .filter(col_eq_any(VerCol::Id, version_ids.to_vec()))
+        .into_partial_model::<MovieCollectionMediaRow>()
+        .all(&db)
+        .await
+        .map_err(orm_err)?;
+    Ok(rows.into_iter().map(|r| (r.id, r)).collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1072,23 +1095,20 @@ pub async fn list_syncable_series(
 /// Lock the user before the binding, then versions and entities. User deletion
 /// locks the parent before cascading to the binding, so waiting for the
 /// user_item_data foreign key check to lock the parent can deadlock.
-async fn lock_matching_updates<'a, C, T>(
-    conn: &C,
+async fn lock_matching_updates<'a, T>(
+    tx: &DatabaseTransaction,
     user_id: Uuid,
     provider: &str,
     expected_binding_version: i64,
     updates: &'a [T],
     identity: impl Fn(&T) -> (i64, &str),
-) -> Result<Vec<&'a T>, BindingWriteError>
-where
-    C: ConnectionTrait,
-{
+) -> Result<Vec<&'a T>, BindingWriteError> {
     Users::find_by_id(user_id)
         .lock(LockType::KeyShare)
         .select_only()
         .column(UserCol::Id)
         .into_tuple::<Uuid>()
-        .one(conn)
+        .one(tx)
         .await
         .map_err(orm_err)?
         .ok_or(BindingWriteError::StaleBinding)?;
@@ -1100,13 +1120,13 @@ where
         .select_only()
         .column(AccCol::UserId)
         .into_tuple::<Uuid>()
-        .one(conn)
+        .one(tx)
         .await
         .map_err(orm_err)?
         .ok_or(BindingWriteError::StaleBinding)?;
 
     let version_ids: Vec<_> = updates.iter().map(|u| identity(u).0).collect();
-    let keys = resolve_version_data_keys_locked_orm(conn, &version_ids).await?;
+    let keys = resolve_version_data_keys_locked_orm(tx, &version_ids).await?;
     Ok(updates
         .iter()
         .filter(|u| {

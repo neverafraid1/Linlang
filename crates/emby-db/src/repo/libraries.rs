@@ -4,8 +4,8 @@ use chrono::Utc;
 use emby_core::error::AppResult;
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    ColumnTrait, Condition, ConnectionTrait, DerivePartialModel, EntityTrait, JoinType,
-    QueryFilter, QueryOrder, QuerySelect, RelationTrait, TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, EntityTrait, JoinType, QueryFilter, QueryOrder,
+    QuerySelect, RelationTrait, TransactionTrait,
     sea_query::Expr,
 };
 use serde_json::Value as JsonValue;
@@ -71,35 +71,23 @@ pub async fn list_ids(pool: &PgPool) -> AppResult<Vec<i64>> {
         .map_err(orm_err)
 }
 
-#[derive(Debug, DerivePartialModel)]
-#[sea_orm(entity = "Libraries")]
-struct LibraryTypePartial {
-    id: i64,
-    r#type: String,
-    paths: JsonValue,
-    options: JsonValue,
-}
-
 pub async fn list_ids_and_types(pool: &PgPool) -> AppResult<Vec<(i64, bool)>> {
-    let rows = Libraries::find()
+    Libraries::find()
+        .select_only()
+        .column(Column::Id)
+        .column_as(
+            Expr::cust(
+                "LOWER(type) = 'boxsets' \
+                 AND COALESCE((options->>'LinlangSystemBoxsets')::boolean, FALSE) = TRUE \
+                 AND paths = '[]'::jsonb",
+            ),
+            "is_system_boxsets",
+        )
         .order_by_asc(Column::Name)
-        .into_partial_model::<LibraryTypePartial>()
+        .into_tuple::<(i64, bool)>()
         .all(&orm_db(pool))
         .await
-        .map_err(orm_err)?;
-    Ok(rows
-        .into_iter()
-        .map(|row| {
-            let is_sys = row.r#type.eq_ignore_ascii_case("boxsets")
-                && row
-                    .options
-                    .get(SYSTEM_BOXSETS_OPTION_KEY)
-                    .and_then(JsonValue::as_bool)
-                    == Some(true)
-                && row.paths.as_array().is_some_and(Vec::is_empty);
-            (row.id, is_sys)
-        })
-        .collect())
+        .map_err(orm_err)
 }
 
 async fn has_any_collections<C: ConnectionTrait>(conn: &C) -> AppResult<bool> {

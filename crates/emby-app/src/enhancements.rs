@@ -87,12 +87,15 @@ pub fn merge_enhancement_global_patch(
 
 /// Atomically persist global enhancement settings, episode catch-up default
 /// schedule trigger, and per-library enhancement flags inside one database
-/// transaction, updating in-memory gates and caches only after commit.
+/// transaction, holding `system_config_update_lock` from initial settings read
+/// through post-commit runtime-config synchronization.
 pub async fn apply_enhancements_update(
     state: &AppState,
     global_patch: Option<Value>,
     resolved_patches: Vec<(i64, LibraryEnhancementPatch)>,
 ) -> AppResult<EnhancementsPayload> {
+    let _config_guard = state.system_config_update_lock.lock().await;
+
     let global_update = match global_patch {
         Some(patch) => {
             let current_global =
@@ -227,11 +230,9 @@ impl Drop for AtomicFlagResetGuard {
 }
 
 /// Spawns a non-blocking background full rebuild of Chinese search & pinyin
-/// sort keys protected by `running_flag`.
-pub fn trigger_search_index_rebuild(
-    state: &AppState,
-    running_flag: &Arc<AtomicBool>,
-) -> BackgroundTriggerResponse {
+/// sort keys protected by `state.search_index_rebuild_running`.
+pub fn trigger_search_index_rebuild(state: &AppState) -> BackgroundTriggerResponse {
+    let running_flag = &state.search_index_rebuild_running;
     if running_flag
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()

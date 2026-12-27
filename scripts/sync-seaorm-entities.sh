@@ -25,16 +25,27 @@ fi
 
 BASE_DB_URL="${TEST_DATABASE_URL:-${DATABASE_URL:-}}"
 if [[ -z "$BASE_DB_URL" ]]; then
-  echo "Set TEST_DATABASE_URL or DATABASE_URL to a PostgreSQL 18 connection URL" >&2
+  echo "Set TEST_DATABASE_URL or DATABASE_URL to a local/test PostgreSQL 18 connection URL" >&2
   exit 1
 fi
 
-# Strip query string if present and connect to maintenance `postgres` DB.
+# Preserve optional query parameters while targeting maintenance `postgres` and a disposable `*_test` DB.
+URL_QUERY=""
+if [[ "$BASE_DB_URL" == *\?* ]]; then
+  URL_QUERY="?${BASE_DB_URL#*\?}"
+fi
 BASE_NO_QUERY="${BASE_DB_URL%%\?*}"
 URL_PREFIX="${BASE_NO_QUERY%/*}"
-ADMIN_URL="${URL_PREFIX}/postgres"
+TARGET_DB_NAME="${BASE_NO_QUERY##*/}"
+
+if [[ -z "${TEST_DATABASE_URL:-}" && "$TARGET_DB_NAME" != *_test && "${ALLOW_NON_TEST_CODEGEN_DB:-0}" != "1" ]]; then
+  echo "Refusing to use non-test DATABASE_URL ('$TARGET_DB_NAME'); set TEST_DATABASE_URL or ALLOW_NON_TEST_CODEGEN_DB=1" >&2
+  exit 1
+fi
+
+ADMIN_URL="${URL_PREFIX}/postgres${URL_QUERY}"
 TEMP_DB="linlang_seaorm_codegen_${RANDOM}_$$_test"
-CODEGEN_URL="${URL_PREFIX}/${TEMP_DB}"
+CODEGEN_URL="${URL_PREFIX}/${TEMP_DB}${URL_QUERY}"
 
 GENERATED_DIR="crates/emby-db/src/entities"
 mkdir -p "$GENERATED_DIR"

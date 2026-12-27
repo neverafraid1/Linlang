@@ -5,7 +5,7 @@ use emby_core::error::AppResult;
 use sea_orm::{
     ActiveValue::{NotSet, Set},
     ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
-    sea_query::OnConflict,
+    sea_query::{Expr, OnConflict},
 };
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
@@ -114,7 +114,7 @@ pub async fn upsert(
         options: Set(entry.options.clone()),
         custom_headers: Set(entry.custom_headers.clone()),
         created_at: NotSet,
-        updated_at: Set(Utc::now().fixed_offset()),
+        updated_at: NotSet,
     };
     let saved = UserNotifications::insert(model)
         .on_conflict(
@@ -132,8 +132,8 @@ pub async fn upsert(
                     Column::GroupItems,
                     Column::Options,
                     Column::CustomHeaders,
-                    Column::UpdatedAt,
                 ])
+                .value(Column::UpdatedAt, Expr::current_timestamp())
                 .to_owned(),
         )
         .exec_with_returning(&orm_db(pool))

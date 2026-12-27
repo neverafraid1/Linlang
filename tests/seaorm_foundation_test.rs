@@ -2,6 +2,42 @@ use chrono::{Duration, Utc};
 use serde_json::json;
 use uuid::Uuid;
 
+async fn create_isolated_test_pool(tag: &str) -> (sqlx::PgPool, sqlx::PgPool, String) {
+    let suffix = Uuid::new_v4().simple().to_string();
+    let base_url = crate::common::test_database_url();
+    let without_query = base_url.split('?').next().unwrap_or(&base_url);
+    let slash = without_query.rfind('/').expect("valid postgres url");
+    let prefix = &without_query[..slash];
+    let admin_url = format!("{prefix}/postgres");
+    let iso_db_name = format!("linlang_{tag}_{suffix}_test");
+    let iso_url = format!("{prefix}/{iso_db_name}");
+
+    let admin_pool = emby_db::pool::create_pool(&admin_url, 1).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE DATABASE {iso_db_name}"
+    )))
+    .execute(&admin_pool)
+    .await
+    .unwrap();
+    let iso_pool = emby_db::pool::create_pool(&iso_url, 2).await.unwrap();
+    emby_db::pool::run_migrations(&iso_pool).await.unwrap();
+    (iso_pool, admin_pool, iso_db_name)
+}
+
+async fn drop_isolated_test_pool(
+    iso_pool: sqlx::PgPool,
+    admin_pool: sqlx::PgPool,
+    iso_db_name: &str,
+) {
+    iso_pool.close().await;
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS {iso_db_name} WITH (FORCE)"
+    )))
+    .execute(&admin_pool)
+    .await;
+    admin_pool.close().await;
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn seaorm_entities_cover_all_42_public_tables() {
@@ -60,7 +96,6 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
     // 2. api_keys (insert, count_all, list_page, get_by_key, touch_last_used, delete_by_id, delete_by_key)
     let key_a = format!("key_a_{suffix}");
     let key_b = format!("key_b_{suffix}");
-    let before_count = api_keys::count_all(&pool).await.unwrap();
     api_keys::insert(
         &pool,
         &key_a,
@@ -85,7 +120,9 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
     )
     .await
     .unwrap();
-    assert_eq!(api_keys::count_all(&pool).await.unwrap(), before_count + 2);
+    assert!(api_keys::count_all(&pool).await.unwrap() >= 2);
+    assert!(api_keys::get_by_key(&pool, &key_a).await.unwrap().is_some());
+    assert!(api_keys::get_by_key(&pool, &key_b).await.unwrap().is_some());
     api_keys::touch_last_used(&pool, &key_a).await.unwrap();
     let fetched_a = api_keys::get_by_key(&pool, &key_a).await.unwrap().unwrap();
     assert!(fetched_a.last_used_at.is_some());
@@ -94,6 +131,8 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
     let removed_keys = api_keys::delete_by_id(&pool, fetched_a.id).await.unwrap();
     assert_eq!(removed_keys, vec![key_a.clone()]);
     assert_eq!(api_keys::delete_by_key(&pool, &key_b).await.unwrap(), 1);
+    assert!(api_keys::get_by_key(&pool, &key_a).await.unwrap().is_none());
+    assert!(api_keys::get_by_key(&pool, &key_b).await.unwrap().is_none());
 
     // 3. user_track_selections & user_notifications
     let uid = users::insert(
@@ -161,6 +200,7 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
     .await
     .unwrap();
     assert_eq!(saved.library_ids, vec![11, 22]);
+    assert!(saved.updated_at >= saved.created_at);
     assert!(
         notifications::list_enabled_webhooks(&pool)
             .await
@@ -190,7 +230,18 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
     series_ins.is_folder = true;
     series_ins.path = Some(format!("/tmp/leaflib_{suffix}/ShowA"));
     series_ins.provider_ids = json!({"Tmdb": format!("9911_{suffix}")});
-    let series_vid = items::insert(&pool, &series_ins).await.unwrap();
+    let (series_vid, series_eid) = items::insert_migrated_item(&pool, &series_ins)
+        .await
+        .unwrap();
+
+    let mut ep_ins =
+        crate::common::empty_media_insert(format!("LeafEp_{suffix}"), "Episode", lib_id);
+    ep_ins.series_id = Some(series_vid);
+    ep_ins.parent_id = Some(series_vid);
+    ep_ins.parent_index_number = Some(1);
+    ep_ins.index_number = Some(2);
+    ep_ins.path = Some(format!("/tmp/leaflib_{suffix}/ShowA/S01E02.mkv"));
+    let (ep_vid, _) = items::insert_migrated_item(&pool, &ep_ins).await.unwrap();
 
     let found_assets = posterizarr::find_assets(
         &pool,
@@ -210,6 +261,54 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
     .unwrap();
     assert_eq!(found_assets.len(), 1);
     assert_eq!(found_assets[0].0, series_vid);
+
+    let found_ep_untagged = posterizarr::find_assets(
+        &pool,
+        &posterizarr::AssetLookup {
+            library_id: lib_id,
+            item_type: "Episode",
+            tmdb: None,
+            tvdb: None,
+            tagged: false,
+            folder: "ShowA",
+            title: &format!("LeafSeries_{suffix}"),
+            season: Some(1),
+            episode: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(found_ep_untagged.len(), 1);
+    assert_eq!(found_ep_untagged[0].0, ep_vid);
+
+    // Locked indexed provider match must return empty instead of falling back to another unlocked item with the same title.
+    let mut decoy_ins =
+        crate::common::empty_media_insert(format!("LeafSeries_{suffix}"), "Series", lib_id);
+    decoy_ins.is_folder = true;
+    decoy_ins.path = Some(format!("/tmp/leaflib_{suffix}/ShowA_Decoy"));
+    let _decoy_vid = items::insert(&pool, &decoy_ins).await.unwrap();
+    sqlx::query("UPDATE media_entities SET is_locked = TRUE WHERE id = $1")
+        .bind(series_eid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let locked_indexed = posterizarr::find_assets(
+        &pool,
+        &posterizarr::AssetLookup {
+            library_id: lib_id,
+            item_type: "Series",
+            tmdb: Some(&format!("9911_{suffix}")),
+            tvdb: None,
+            tagged: true,
+            folder: "ShowA_Decoy",
+            title: &format!("LeafSeries_{suffix}"),
+            season: None,
+            episode: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(locked_indexed.is_empty());
 
     let past = Utc::now() - Duration::days(2);
     let future = Utc::now() + Duration::days(5);
@@ -410,10 +509,12 @@ async fn devices_upsert_session_device_preserves_identity_and_merges_options() {
 #[ignore = "requires PostgreSQL"]
 async fn db_transaction_rolls_back_settings_and_tasks_when_library_patch_fails() {
     use emby_core::error::AppError;
-    use emby_db::repo::{libraries, settings, tasks};
+    use emby_db::repo::{libraries, playback_reporting, settings, tasks};
 
-    let _app = crate::common::TestApp::spawn().await;
-    let pool = crate::common::test_pool().await;
+    // Isolate global `scheduled_tasks` triggers and `playback_reporting_ignored_users`
+    // in a dedicated disposable `*_test` database so concurrent `library_test` /
+    // `playback_reporting_test` runs never race.
+    let (pool, admin_pool, iso_db_name) = create_isolated_test_pool("tx_rb").await;
     let suffix = Uuid::new_v4().simple().to_string();
 
     tasks::ensure_builtin_tasks(&pool).await.unwrap();
@@ -456,7 +557,41 @@ async fn db_transaction_rolls_back_settings_and_tasks_when_library_patch_fails()
         .unwrap();
     assert_eq!(catchup.triggers, json!([]));
 
-    let _ = libraries::delete(&pool, vlib_id).await;
+    // Verify `playback_reporting::replace_ignored_users_tx` normalization, deduplication, and rollback.
+    let u1 = Uuid::new_v4();
+    let u2 = Uuid::new_v4();
+    let tx_ign = emby_db::begin_tx(&pool).await.unwrap();
+    playback_reporting::replace_ignored_users_tx(
+        &tx_ign,
+        &[
+            u1.to_string(),
+            format!("  {}  ", u1.simple().to_string().to_uppercase()),
+            "   ".to_string(),
+            u2.to_string(),
+        ],
+    )
+    .await
+    .unwrap();
+    tx_ign.commit().await.unwrap();
+
+    let mut expected_ignored = vec![u1.simple().to_string(), u2.simple().to_string()];
+    expected_ignored.sort();
+    assert_eq!(
+        playback_reporting::list_ignored_users(&pool).await.unwrap(),
+        expected_ignored
+    );
+
+    let tx_ign_rb = emby_db::begin_tx(&pool).await.unwrap();
+    playback_reporting::replace_ignored_users_tx(&tx_ign_rb, &[])
+        .await
+        .unwrap();
+    tx_ign_rb.rollback().await.unwrap();
+    assert_eq!(
+        playback_reporting::list_ignored_users(&pool).await.unwrap(),
+        expected_ignored
+    );
+
+    drop_isolated_test_pool(pool, admin_pool, &iso_db_name).await;
 }
 
 #[tokio::test]
@@ -600,23 +735,10 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
     assert!(import_jobs::delete_finished(&pool, job_id).await.unwrap());
 
     // Run `cancel_interrupted` (startup-wide sweep of all Queued/Running jobs)
-    // against an isolated disposable `*_test` database so concurrent
-    // `emby_migration_test` suites sharing `TestApp` are never cancelled.
+    // and malformed `metadata_scrape_queue.image_paths` error propagation against
+    // an isolated disposable `*_test` database.
     {
-        let base_url = crate::common::test_database_url();
-        let slash = base_url.rfind('/').unwrap();
-        let admin_url = format!("{}/postgres", &base_url[..slash]);
-        let iso_db_name = format!("linlang_cancel_iso_{suffix}_test");
-        let iso_url = format!("{}/{iso_db_name}", &base_url[..slash]);
-        let admin_pool = emby_db::pool::create_pool(&admin_url, 1).await.unwrap();
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "CREATE DATABASE {iso_db_name}"
-        )))
-        .execute(&admin_pool)
-        .await
-        .unwrap();
-        let iso_pool = emby_db::pool::create_pool(&iso_url, 2).await.unwrap();
-        emby_db::pool::run_migrations(&iso_pool).await.unwrap();
+        let (iso_pool, admin_pool, iso_db_name) = create_isolated_test_pool("cancel_iso").await;
 
         let interrupted_id = Uuid::new_v4();
         import_jobs::create_with_id(&iso_pool, interrupted_id, "Users", "https://emby.invalid")
@@ -629,13 +751,37 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
                 .unwrap()
         );
 
-        iso_pool.close().await;
-        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP DATABASE IF EXISTS {iso_db_name} WITH (FORCE)"
-        )))
-        .execute(&admin_pool)
-        .await;
-        admin_pool.close().await;
+        let bad_lib = libraries::insert(
+            &iso_pool,
+            "CorruptQueueLib",
+            "movies",
+            &json!(["/tmp/corrupt_q"]),
+            &json!({}),
+        )
+        .await
+        .unwrap();
+        let mut bad_movie =
+            crate::common::empty_media_insert("CorruptQueueMovie".into(), "Movie", bad_lib);
+        bad_movie.path = Some("/tmp/corrupt_q/bad.mkv".into());
+        let bad_vid = items::insert(&iso_pool, &bad_movie).await.unwrap();
+        sqlx::query(
+            "INSERT INTO metadata_scrape_queue (item_id, library_id, item_type, name, image_paths)
+             VALUES ($1, $2, 'Movie', 'CorruptQueueMovie', '[\"/tmp/ok.jpg\", 123]'::jsonb)",
+        )
+        .bind(bad_vid)
+        .bind(bad_lib)
+        .execute(&iso_pool)
+        .await
+        .unwrap();
+        let decode_err = scrape_tracking::list_due_scrape_queue_items(&iso_pool, 10)
+            .await
+            .unwrap_err();
+        assert!(
+            decode_err.to_string().contains(&bad_vid.to_string()),
+            "expected item_id in decode error, got: {decode_err:?}"
+        );
+
+        drop_isolated_test_pool(iso_pool, admin_pool, &iso_db_name).await;
     }
 
     // 2. scrape_tracking lifecycle
@@ -1262,15 +1408,21 @@ async fn seaorm_sqlstate_visibility_policy_and_udk_locked_orm_contracts() {
     );
 
     // 3. `resolve_single_version_data_key_locked_in_tx` & `resolve_media_refs_locked_in_tx`
-    let tx = emby_db::begin_tx(&pool).await.unwrap();
-    let pg_udk = resolve_single_version_data_key_locked_in_tx(&tx, pg_vid)
+    //    Use separate transactions so Tier 1d advisory locks inside `resolve_media_refs_locked_in_tx`
+    //    always precede Tier 2a/2c version/entity locks per the global lock hierarchy.
+    let tx_pg = emby_db::begin_tx(&pool).await.unwrap();
+    let pg_udk = resolve_single_version_data_key_locked_in_tx(&tx_pg, pg_vid)
         .await
         .unwrap()
         .unwrap();
-    let ep_udk = resolve_single_version_data_key_locked_in_tx(&tx, ep_vid)
+    tx_pg.commit().await.unwrap();
+
+    let tx_ep = emby_db::begin_tx(&pool).await.unwrap();
+    let ep_udk = resolve_single_version_data_key_locked_in_tx(&tx_ep, ep_vid)
         .await
         .unwrap()
         .unwrap();
+    tx_ep.commit().await.unwrap();
 
     let deferred_unlanded_key = format!("movie:tmdb:unlanded_{suffix}");
     let refs = vec![
@@ -1300,7 +1452,10 @@ async fn seaorm_sqlstate_visibility_policy_and_udk_locked_orm_contracts() {
             index_number: None,
         },
     ];
-    let resolved = resolve_media_refs_locked_in_tx(&tx, &refs).await.unwrap();
+    let tx_batch = emby_db::begin_tx(&pool).await.unwrap();
+    let resolved = resolve_media_refs_locked_in_tx(&tx_batch, &refs)
+        .await
+        .unwrap();
     assert_eq!(resolved.len(), 4);
     assert!(!resolved[0].as_ref().unwrap().is_deferred);
     assert_eq!(resolved[1].as_ref().unwrap().data_key, pg_udk);
@@ -1312,7 +1467,7 @@ async fn seaorm_sqlstate_visibility_policy_and_udk_locked_orm_contracts() {
         deferred_unlanded_key
     );
     assert!(resolved[3].as_ref().unwrap().is_deferred);
-    tx.commit().await.unwrap();
+    tx_batch.commit().await.unwrap();
 
     let _ = libraries::delete(&pool, lib_id).await;
     let _ = users::delete(&pool, uid).await;

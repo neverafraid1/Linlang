@@ -31,22 +31,28 @@ pub fn sanitize_scrape_error(error: &str) -> String {
         .collect()
 }
 
-fn queue_model_to_item(m: QueueModel) -> ScrapeQueueItem {
-    ScrapeQueueItem {
-        item_id: m.item_id,
+fn queue_model_to_item(m: QueueModel) -> AppResult<ScrapeQueueItem> {
+    let item_id = m.item_id;
+    let image_paths = serde_json::from_value::<Vec<String>>(m.image_paths).map_err(|e| {
+        AppError::InternalError(format!(
+            "decode metadata_scrape_queue.image_paths for item_id={item_id}: {e}"
+        ))
+    })?;
+    Ok(ScrapeQueueItem {
+        item_id,
         library_id: m.library_id,
         item_type: m.item_type,
         name: m.name,
         production_year: m.production_year,
         media_path: m.media_path,
         nfo_path: m.nfo_path,
-        image_paths: serde_json::from_value::<Vec<String>>(m.image_paths).unwrap_or_default(),
+        image_paths,
         force_title_search: m.force_title_search,
         is_new: m.is_new,
         attempts: m.attempts,
         next_retry_at: m.next_retry_at.with_timezone(&Utc),
         last_error: m.last_error,
-    }
+    })
 }
 
 pub(crate) async fn record_scrape_outcome_on<C: ConnectionTrait>(
@@ -241,7 +247,7 @@ pub async fn list_due_scrapes_excluding_libraries(
         .all(&db)
         .await
         .map_err(orm_err)?;
-    Ok(rows.into_iter().map(queue_model_to_item).collect())
+    rows.into_iter().map(queue_model_to_item).collect()
 }
 
 /// Recheck after waiting on the concurrency gate. A manual refresh may
@@ -482,44 +488,63 @@ impl MetadataIssue {
     }
 }
 
+#[derive(Debug, FromQueryResult)]
+struct ScrapeCountsRow {
+    queue_count: i64,
+    failed_count: i64,
+    no_match_count: i64,
+}
+
 /// Counts use the same library scope as RetryFailed, independent of the page.
+/// Evaluated in a single PostgreSQL SELECT so queue, failed, and no_match share one MVCC snapshot.
 pub async fn scrape_counts(pool: &PgPool, library_id: Option<i64>) -> AppResult<(i64, i64, i64)> {
+    use sea_orm::sea_query::{Query, QueryStatementBuilder};
+
+    let mut queue_subquery = Query::select();
+    queue_subquery
+        .expr(Expr::cust("COUNT(*)"))
+        .from(MetadataScrapeQueue);
+    if let Some(lid) = library_id {
+        queue_subquery.and_where(QueueCol::LibraryId.eq(lid));
+    }
+
+    let mut select = Query::select();
+    select
+        .expr_as(
+            Expr::SubQuery(None, Box::new(queue_subquery.into_sub_query_statement())),
+            "queue_count",
+        )
+        .expr_as(
+            Expr::cust("COUNT(*) FILTER (WHERE scrape_status = 'failed')"),
+            "failed_count",
+        )
+        .expr_as(
+            Expr::cust("COUNT(*) FILTER (WHERE scrape_status = 'no_match')"),
+            "no_match_count",
+        )
+        .from(MediaEntities)
+        .and_where(Expr::cust(
+            "scrape_status IN ('failed', 'no_match') \
+             AND NOT is_locked \
+             AND primary_version_id IS NOT NULL \
+             AND type IN ('Movie', 'Series', 'Season', 'Episode')",
+        ));
+    if let Some(lid) = library_id {
+        select.and_where(EntCol::LibraryId.eq(lid));
+    }
+
     let db = orm_db(pool);
-    let mut queue_query = MetadataScrapeQueue::find();
-    if let Some(lid) = library_id {
-        queue_query = queue_query.filter(QueueCol::LibraryId.eq(lid));
-    }
-    let queue_count =
-        i64::try_from(queue_query.count(&db).await.map_err(orm_err)?).unwrap_or(i64::MAX);
-
-    let mut entity_query = MediaEntities::find()
-        .select_only()
-        .column(EntCol::ScrapeStatus)
-        .column_as(EntCol::Id.count(), "cnt")
-        .filter(EntCol::ScrapeStatus.is_in(["failed", "no_match"]))
-        .filter(EntCol::IsLocked.eq(false))
-        .filter(EntCol::PrimaryVersionId.is_not_null())
-        .filter(EntCol::Type.is_in(["Movie", "Series", "Season", "Episode"]))
-        .group_by(EntCol::ScrapeStatus);
-    if let Some(lid) = library_id {
-        entity_query = entity_query.filter(EntCol::LibraryId.eq(lid));
-    }
-    let status_counts = entity_query
-        .into_tuple::<(Option<String>, i64)>()
-        .all(&db)
+    let stmt = db.get_database_backend().build(&select);
+    let row = ScrapeCountsRow::find_by_statement(stmt)
+        .one(&db)
         .await
-        .map_err(orm_err)?;
-
-    let mut failed_count = 0_i64;
-    let mut no_match_count = 0_i64;
-    for (status, cnt) in status_counts {
-        match status.as_deref() {
-            Some("failed") => failed_count = cnt,
-            Some("no_match") => no_match_count = cnt,
-            _ => {}
-        }
-    }
-    Ok((queue_count, failed_count, no_match_count))
+        .map_err(orm_err)?
+        .unwrap_or(ScrapeCountsRow {
+            queue_count: 0,
+            failed_count: 0,
+            no_match_count: 0,
+        });
+    Ok((row.queue_count, row.failed_count, row.no_match_count))
 }
 
 /// Explicit admin retries bypass backoff and start a fresh retry budget.

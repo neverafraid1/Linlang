@@ -318,16 +318,16 @@ pub async fn lock_udk_scopes_advisory(
     Ok(())
 }
 
-/// SeaORM `ConnectionTrait` counterpart of [`lock_udk_scopes_advisory`].
-pub(crate) async fn lock_udk_scopes_advisory_orm<C: sea_orm::ConnectionTrait>(
-    conn: &C,
+/// SeaORM `DatabaseTransaction` counterpart of [`lock_udk_scopes_advisory`].
+pub(crate) async fn lock_udk_scopes_advisory_orm(
+    tx: &sea_orm::DatabaseTransaction,
     scopes: &[String],
 ) -> AppResult<()> {
     let mut sorted = scopes.to_vec();
     sorted.sort();
     sorted.dedup();
     for scope in &sorted {
-        crate::repo::lock_text_advisory_orm(conn, scope).await?;
+        crate::repo::lock_text_advisory_orm(tx, scope).await?;
     }
     Ok(())
 }
@@ -462,8 +462,8 @@ struct LockedEntityPartial {
     index_number: Option<i32>,
 }
 
-async fn lock_version_entity_ids_orm<C: sea_orm::ConnectionTrait>(
-    conn: &C,
+async fn lock_version_entity_ids_orm(
+    tx: &sea_orm::DatabaseTransaction,
     version_ids: &[i64],
 ) -> AppResult<(Vec<(i64, i64)>, Vec<i64>)> {
     use crate::{
@@ -488,7 +488,7 @@ async fn lock_version_entity_ids_orm<C: sea_orm::ConnectionTrait>(
         .order_by_asc(VerCol::Id)
         .lock_shared()
         .into_tuple::<(i64, i64)>()
-        .all(conn)
+        .all(tx)
         .await
         .map_err(orm_err)?;
 
@@ -498,8 +498,8 @@ async fn lock_version_entity_ids_orm<C: sea_orm::ConnectionTrait>(
     Ok((version_entities, entity_ids))
 }
 
-async fn resolve_locked_version_entities_orm<C: sea_orm::ConnectionTrait>(
-    conn: &C,
+async fn resolve_locked_version_entities_orm(
+    tx: &sea_orm::DatabaseTransaction,
     version_ids: &[i64],
 ) -> AppResult<HashMap<i64, LockedVersionEntity>> {
     use crate::{
@@ -508,7 +508,7 @@ async fn resolve_locked_version_entities_orm<C: sea_orm::ConnectionTrait>(
     };
     use sea_orm::{EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 
-    let (version_entities, entity_ids) = lock_version_entity_ids_orm(conn, version_ids).await?;
+    let (version_entities, entity_ids) = lock_version_entity_ids_orm(tx, version_ids).await?;
     if entity_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -518,7 +518,7 @@ async fn resolve_locked_version_entities_orm<C: sea_orm::ConnectionTrait>(
         .order_by_asc(EntCol::Id)
         .lock_shared()
         .into_partial_model::<LockedEntityPartial>()
-        .all(conn)
+        .all(tx)
         .await
         .map_err(orm_err)?
         .into_iter()
@@ -548,11 +548,11 @@ async fn resolve_locked_version_entities_orm<C: sea_orm::ConnectionTrait>(
         .collect())
 }
 
-/// SeaORM `ConnectionTrait` counterpart of [`resolve_version_data_keys_locked`],
+/// SeaORM `DatabaseTransaction` counterpart of [`resolve_version_data_keys_locked`],
 /// strictly obeying `Tier 2a (media_versions ORDER BY id FOR SHARE)` ->
 /// `Tier 2c (media_entities ORDER BY id FOR SHARE)`.
-pub(crate) async fn resolve_version_data_keys_locked_orm<C: sea_orm::ConnectionTrait>(
-    conn: &C,
+pub(crate) async fn resolve_version_data_keys_locked_orm(
+    tx: &sea_orm::DatabaseTransaction,
     version_ids: &[i64],
 ) -> AppResult<HashMap<i64, String>> {
     use crate::{
@@ -561,7 +561,7 @@ pub(crate) async fn resolve_version_data_keys_locked_orm<C: sea_orm::ConnectionT
     };
     use sea_orm::{EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 
-    let (versions, entity_ids) = lock_version_entity_ids_orm(conn, version_ids).await?;
+    let (versions, entity_ids) = lock_version_entity_ids_orm(tx, version_ids).await?;
     if entity_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -573,7 +573,7 @@ pub(crate) async fn resolve_version_data_keys_locked_orm<C: sea_orm::ConnectionT
         .order_by_asc(EntCol::Id)
         .lock_shared()
         .into_tuple::<(i64, String)>()
-        .all(conn)
+        .all(tx)
         .await
         .map_err(orm_err)?
         .into_iter()
@@ -585,12 +585,12 @@ pub(crate) async fn resolve_version_data_keys_locked_orm<C: sea_orm::ConnectionT
         .collect())
 }
 
-/// SeaORM `ConnectionTrait` counterpart of [`resolve_single_version_data_key_locked`].
-pub(crate) async fn resolve_single_version_data_key_locked_orm<C: sea_orm::ConnectionTrait>(
-    conn: &C,
+/// SeaORM `DatabaseTransaction` counterpart of [`resolve_single_version_data_key_locked`].
+pub(crate) async fn resolve_single_version_data_key_locked_orm(
+    tx: &sea_orm::DatabaseTransaction,
     version_id: i64,
 ) -> AppResult<Option<String>> {
-    let mut map = resolve_version_data_keys_locked_orm(conn, &[version_id]).await?;
+    let mut map = resolve_version_data_keys_locked_orm(tx, &[version_id]).await?;
     Ok(map.remove(&version_id))
 }
 
@@ -1238,19 +1238,19 @@ struct LandedCandidateOrm {
     index_number: Option<i32>,
 }
 
-async fn lock_deferred_scopes_orm<C: sea_orm::ConnectionTrait>(
-    conn: &C,
+async fn lock_deferred_scopes_orm(
+    tx: &sea_orm::DatabaseTransaction,
     refs: &[ResolvedMediaRef],
 ) -> AppResult<()> {
     let scopes = collect_deferred_lock_scopes(refs);
     if !scopes.is_empty() {
-        lock_udk_scopes_advisory_orm(conn, &scopes).await?;
+        lock_udk_scopes_advisory_orm(tx, &scopes).await?;
     }
     Ok(())
 }
 
-async fn deferred_candidates_orm<C: sea_orm::ConnectionTrait>(
-    conn: &C,
+async fn deferred_candidates_orm(
+    tx: &sea_orm::DatabaseTransaction,
     refs: &[ResolvedMediaRef],
 ) -> AppResult<HashMap<i64, Vec<MigrationTarget>>> {
     use sea_orm::{DbBackend, FromQueryResult, Statement};
@@ -1304,7 +1304,7 @@ async fn deferred_candidates_orm<C: sea_orm::ConnectionTrait>(
         sql,
         [payload.into()],
     ))
-    .all(conn)
+    .all(tx)
     .await
     .map_err(crate::orm::orm_err)?;
 
@@ -1324,13 +1324,13 @@ async fn deferred_candidates_orm<C: sea_orm::ConnectionTrait>(
     Ok(by_slot)
 }
 
-/// SeaORM `ConnectionTrait` counterpart of [`resolve_media_refs_locked`].
-pub(crate) async fn resolve_media_refs_locked_orm<C: sea_orm::ConnectionTrait>(
-    conn: &C,
+/// SeaORM `DatabaseTransaction` counterpart of [`resolve_media_refs_locked`].
+pub(crate) async fn resolve_media_refs_locked_orm(
+    tx: &sea_orm::DatabaseTransaction,
     refs: &[ResolvedMediaRef],
 ) -> AppResult<Vec<Option<ResolvedLockedKey>>> {
-    lock_deferred_scopes_orm(conn, refs).await?;
-    let landed = deferred_candidates_orm(conn, refs).await?;
+    lock_deferred_scopes_orm(tx, refs).await?;
+    let landed = deferred_candidates_orm(tx, refs).await?;
     let planned: Vec<_> = refs
         .iter()
         .enumerate()
@@ -1342,7 +1342,7 @@ pub(crate) async fn resolve_media_refs_locked_orm<C: sea_orm::ConnectionTrait>(
         .flat_map(|r| r.lock_ids())
         .flatten()
         .collect();
-    let locked = resolve_locked_version_entities_orm(conn, &version_ids).await?;
+    let locked = resolve_locked_version_entities_orm(tx, &version_ids).await?;
     Ok(planned
         .into_iter()
         .map(|reference| reference.and_then(|r| r.resolve_locked(&locked)))

@@ -13,9 +13,13 @@ from itertools import pairwise
 from pathlib import Path
 
 try:
-    from rust_lex import arguments, attributes, delimiter_pairs, skip_test_item, test_only, tokens
+    from rust_lex import (
+        arguments, attributes, delimiter_pairs, item_boundary, skip_test_item, test_only, tokens,
+    )
 except ModuleNotFoundError:  # Loaded from the repository root by unittest.
-    from scripts.rust_lex import arguments, attributes, delimiter_pairs, skip_test_item, test_only, tokens
+    from scripts.rust_lex import (
+        arguments, attributes, delimiter_pairs, item_boundary, skip_test_item, test_only, tokens,
+    )
 
 ROOT = Path(__file__).resolve().parents[1]
 # Post-extraction baseline in crates/emby-api/src/routes/ (down from 12 to 7).
@@ -47,6 +51,10 @@ FORBIDDEN_MIGRATED_SQLX_ITEMS = frozenset({
     "query",
     "query_as",
     "query_scalar",
+    "query_file",
+    "query_file_as",
+    "query_file_scalar",
+    "raw_sql",
     "QueryBuilder",
     "Transaction",
     "Executor",
@@ -56,6 +64,21 @@ SEAORM_RAW_SQL_CALLS = frozenset({
     "from_sql_and_values",
     "from_string",
     "execute_unprepared",
+})
+RAW_SQL_GUARD_RE = re.compile(r"//\s*arch-guard:\s*allow-raw-sql\(\s*[^)\s][^)]*\)")
+INTERNAL_EMBY_DB_MODULES = frozenset({"entities", "entities_ext", "orm"})
+ALLOWED_EMBY_DB_INTERNAL_REEXPORTS = frozenset({
+    ("entities_ext", "covered_seaorm_table_names"),
+    ("orm", "DbTransaction"),
+    ("orm", "begin_tx"),
+})
+SAFE_SEAORM_VALUE_ALIASES = frozenset({
+    "Uuid",
+    "Json",
+    "DateTime",
+    "DateTimeUtc",
+    "DateTimeWithTimeZone",
+    "Decimal",
 })
 MANIFEST_RULES = {
     "emby-app": (
@@ -259,6 +282,123 @@ def use_roots(words: list[str], pairs: dict[int, int], i: int):
         yield i
 
 
+def parse_use_tree(
+    words: list[str],
+    lines: list[int],
+    pairs: dict[int, int],
+    start: int,
+    end: int,
+    prefix: tuple[str, ...] = (),
+):
+    """Yield (full_path_segments, local_binding_name, line_no) for a Rust `use` subtree."""
+    if start >= end:
+        return
+    if not prefix and words[start:start + 1] == ["::"]:
+        start += 1
+    cur = start
+    segs: list[str] = []
+    while cur < end:
+        tok = words[cur]
+        if tok == "{" and cur in pairs:
+            brace_end = min(pairs[cur], end)
+            sub_start = cur + 1
+            k = sub_start
+            while k <= brace_end:
+                if k == brace_end or words[k] == ",":
+                    if sub_start < k:
+                        yield from parse_use_tree(
+                            words, lines, pairs, sub_start, k, prefix + tuple(segs)
+                        )
+                    sub_start = k + 1
+                    k += 1
+                else:
+                    k = pairs.get(k, k) + 1
+            return
+        if tok == "*":
+            yield (prefix + tuple(segs) + ("*",), "*", lines[cur])
+            return
+        seg_line = lines[cur]
+        cur += 1
+        if cur < end and words[cur] == "::":
+            segs.append(tok)
+            cur += 1
+            continue
+        alias = tok
+        if cur + 1 < end and words[cur] == "as":
+            alias = words[cur + 1]
+        if tok == "self":
+            full = prefix + tuple(segs)
+            local = alias if alias != "self" else (full[-1] if full else "self")
+            if full:
+                yield (full, local, seg_line)
+        else:
+            yield (prefix + tuple(segs) + (tok,), alias, seg_line)
+        return
+
+
+def collect_active_bindings(
+    words: list[str],
+    lines: list[int],
+    pairs: dict[int, int],
+    *,
+    skip_tests: bool,
+) -> tuple[dict[str, str], list[tuple[tuple[str, ...], str, int, bool]]]:
+    """Collect root crate/module aliases and normalized `use` bindings `(path, local, line, is_external_pub)`."""
+    raw_bindings: list[tuple[tuple[str, ...], str, int, bool]] = []
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if skip_tests and word == "#":
+            attr_end, attrs = attributes(words, pairs, i)
+            if any(test_only(attr) or attr[:3] == ["tokio", "::", "test"] for _, _, attr in attrs):
+                i = skip_test_item(words, pairs, attr_end, attrs[0][1])
+                continue
+        is_ext_pub = (
+            i > 0
+            and words[i - 1] == "pub"
+            and words[i:i + 1] != ["("]
+        )
+        if word == "use":
+            semi = i + 1
+            while semi < len(words) and words[semi] != ";":
+                semi = pairs.get(semi, semi) + 1
+            for full, local, line_no in parse_use_tree(words, lines, pairs, i + 1, semi):
+                raw_bindings.append((full, local, line_no, is_ext_pub))
+            i = semi + 1
+            continue
+        if word == "extern" and words[i + 1:i + 2] == ["crate"] and i + 2 < len(words):
+            target = words[i + 2]
+            local = words[i + 4] if words[i + 3:i + 4] == ["as"] and i + 4 < len(words) else target
+            ext_pub = i > 0 and words[i - 1] == "pub"
+            raw_bindings.append(((target,), local, lines[i + 2], ext_pub))
+        i += 1
+
+    direct_aliases: dict[str, str] = {}
+    for full, local, _, _ in raw_bindings:
+        if len(full) == 1 and local not in ("_", "*"):
+            direct_aliases[local] = full[0]
+
+    def resolve_root(name: str) -> str:
+        seen = set()
+        cur = name
+        while cur in direct_aliases and direct_aliases[cur] != cur and cur not in seen:
+            seen.add(cur)
+            cur = direct_aliases[cur]
+        return cur
+
+    resolved_aliases = {local: resolve_root(target) for local, target in direct_aliases.items()}
+    normalized: list[tuple[tuple[str, ...], str, int, bool]] = []
+    for full, local, line_no, is_ext_pub in raw_bindings:
+        if full:
+            norm_full = (resolve_root(full[0]), *full[1:])
+        else:
+            norm_full = full
+        normalized.append((norm_full, local, line_no, is_ext_pub))
+    return resolved_aliases, normalized
+
+
+def roots_for(target: str, resolved_aliases: dict[str, str]) -> set[str]:
+    return {target} | {local for local, mapped in resolved_aliases.items() if mapped == target}
 def path_attribute(attr: list[str], base: Path) -> Path | None:
     if len(attr) == 3 and attr[:2] == ["path", "="]:
         match = re.fullmatch(r'(?:r#*)?"([^"]+)"#*', attr[2])
@@ -387,12 +527,14 @@ def source_violations(root: Path, ceiling: int):
         yield path, line, "emby-api-route-complexity-ceiling", message
 
     yield from api_tx_violations(root)
+    yield from app_tx_violations(root)
+    yield from emby_db_public_surface_violations(root)
     yield from tests_source_violations(root)
     yield from migrated_repo_violations(root)
 
 
 def api_tx_violations(root: Path):
-    """Forbid direct emby_db::begin_tx / DbTransaction orchestration inside emby-api."""
+    """Forbid direct pool `.begin()` and `emby_db::begin_tx` / `DbTransaction` orchestration inside emby-api."""
     src = root / "crates" / "emby-api" / "src"
     if not src.is_dir():
         return
@@ -411,6 +553,16 @@ def api_tx_violations(root: Path):
     for path, (words, lines, pairs) in parsed.items():
         if path in excluded:
             continue
+        aliases, bindings = collect_active_bindings(words, lines, pairs, skip_tests=True)
+        db_roots = roots_for("emby_db", aliases)
+        imported_tx_locals = set()
+        for full, local, line_no, _ in bindings:
+            if len(full) >= 2 and full[0] == "emby_db" and (full[1] in tx_symbols or full[1] == "*"):
+                sym = full[1]
+                yield path, line_no, "emby-api-no-db-tx", f"emby-api must delegate {sym} transactions to emby-app"
+                if local not in ("_", "*"):
+                    imported_tx_locals.add(local)
+
         i = 0
         while i < len(words):
             word = words[i]
@@ -419,20 +571,130 @@ def api_tx_violations(root: Path):
                 if any(test_only(attr) or attr[:3] == ["tokio", "::", "test"] for _, _, attr in attrs):
                     i = skip_test_item(words, pairs, attr_end, attrs[0][1])
                     continue
+            if word == "use":
+                while i < len(words) and words[i] != ";":
+                    i = pairs.get(i, i) + 1
+                i += 1
+                continue
             if (
-                word == "emby_db"
+                word in db_roots
                 and words[i + 1:i + 2] == ["::"]
                 and words[i + 2:i + 3]
                 and words[i + 2] in tx_symbols
             ):
                 sym = words[i + 2]
                 yield path, lines[i], "emby-api-no-db-tx", f"emby-api must delegate {sym} transactions to emby-app"
-            elif word == "use" and "emby_db" in words[i:min(len(words), i + 16)]:
-                j = i + 1
-                while j < len(words) and words[j] != ";":
-                    if words[j] in tx_symbols:
-                        yield path, lines[j], "emby-api-no-db-tx", f"emby-api must delegate {words[j]} transactions to emby-app"
-                    j += 1
+            elif word in imported_tx_locals:
+                yield path, lines[i], "emby-api-no-db-tx", f"emby-api must delegate {word} transactions to emby-app"
+            elif word == "begin" and i > 0 and words[i - 1] == "." and words[i + 1:i + 3] == ["(", ")"]:
+                yield path, lines[i], "emby-api-no-db-tx", "emby-api must not call .begin() directly; delegate transactions to emby-app"
+            i += 1
+
+
+def app_tx_violations(root: Path):
+    """Forbid raw sqlx pool `.begin()` inside emby-app; cross-repo transactions must use `emby_db::begin_tx`."""
+    src = root / "crates" / "emby-app" / "src"
+    if not src.is_dir():
+        return
+    for path in sorted(src.rglob("*.rs")):
+        words, lines = lex(path.read_text(encoding="utf-8"))
+        for i, word in enumerate(words):
+            if word == "begin" and i > 0 and words[i - 1] == "." and words[i + 1:i + 3] == ["(", ")"]:
+                yield (
+                    path,
+                    lines[i],
+                    "emby-app-no-raw-pool-tx",
+                    "emby-app must use emby_db::begin_tx(&pool) instead of raw pool .begin()",
+                )
+
+
+def strip_local_module_prefix(full: tuple[str, ...]) -> tuple[str, ...]:
+    while full and full[0] in ("crate", "self", "super"):
+        full = full[1:]
+    return full
+
+
+def emby_db_public_surface_violations(root: Path):
+    """Prevent `emby-db` from publicly re-exporting `sea_orm` or internal ORM/entity modules."""
+    src = root / "crates" / "emby-db" / "src"
+    if not src.is_dir():
+        return
+    private_roots = {
+        src / "entities_ext.rs",
+        src / "orm.rs",
+    }
+    entities_dir = src / "entities"
+    for path in sorted(src.rglob("*.rs")):
+        if path in private_roots or entities_dir in path.parents:
+            continue
+        words, lines = lex(path.read_text(encoding="utf-8"))
+        pairs = delimiter_pairs(words)
+        aliases, bindings = collect_active_bindings(words, lines, pairs, skip_tests=True)
+        sea_roots = roots_for("sea_orm", aliases)
+        forbidden_type_locals = set()
+        for full, local, line_no, is_ext_pub in bindings:
+            stripped = strip_local_module_prefix(full)
+            if not stripped:
+                continue
+            head = stripped[0]
+            if head in sea_roots and local not in SAFE_SEAORM_VALUE_ALIASES and local not in ("_", "*"):
+                forbidden_type_locals.add(local)
+            if head in INTERNAL_EMBY_DB_MODULES and stripped not in ALLOWED_EMBY_DB_INTERNAL_REEXPORTS:
+                if local not in ("_", "*"):
+                    forbidden_type_locals.add(local)
+            if is_ext_pub:
+                if head in sea_roots:
+                    yield (
+                        path,
+                        line_no,
+                        "emby-db-no-public-sea-orm",
+                        "emby-db must not publicly re-export sea_orm symbols",
+                    )
+                elif head in INTERNAL_EMBY_DB_MODULES and stripped not in ALLOWED_EMBY_DB_INTERNAL_REEXPORTS:
+                    joined = "::".join(stripped)
+                    yield (
+                        path,
+                        line_no,
+                        "emby-db-no-public-sea-orm",
+                        f"emby-db must not publicly re-export internal ORM item {joined}",
+                    )
+
+        i = 0
+        while i < len(words):
+            word = words[i]
+            if word == "#":
+                attr_end, attrs = attributes(words, pairs, i)
+                if any(test_only(attr) or attr[:3] == ["tokio", "::", "test"] for _, _, attr in attrs):
+                    i = skip_test_item(words, pairs, attr_end, attrs[0][1])
+                    continue
+            if word == "pub" and words[i + 1:i + 2] != ["("]:
+                k = i + 1
+                if words[k:k + 1] == ["async"]:
+                    k += 1
+                kw = words[k] if k < len(words) else ""
+                if kw == "mod" and k + 1 < len(words) and words[k + 1] in INTERNAL_EMBY_DB_MODULES:
+                    yield (
+                        path,
+                        lines[k + 1],
+                        "emby-db-no-public-sea-orm",
+                        f"emby-db module `{words[k + 1]}` must stay pub(crate)",
+                    )
+                elif kw in ("fn", "type", "const", "static", "trait") and not (
+                    kw == "type" and words[k + 1:k + 2] == [":"]
+                ):
+                    end = item_boundary(words, pairs, k + 1)
+                    for pos in range(k + 1, min(end, len(words))):
+                        tok = words[pos]
+                        if tok in sea_roots or tok in INTERNAL_EMBY_DB_MODULES or tok in forbidden_type_locals:
+                            yield (
+                                path,
+                                lines[pos],
+                                "emby-db-no-public-sea-orm",
+                                f"emby-db public {kw} signature must not expose `{tok}`",
+                            )
+                            break
+                    i = pairs.get(end, end) + 1
+                    continue
             i += 1
 
 
@@ -465,26 +727,40 @@ def migrated_repo_violations(root: Path):
         if not path.is_file():
             continue
         words, lines = lex(path.read_text(encoding="utf-8"))
-        for i, word in enumerate(words):
+        pairs = delimiter_pairs(words)
+        aliases, bindings = collect_active_bindings(words, lines, pairs, skip_tests=False)
+        sqlx_roots = roots_for("sqlx", aliases)
+        for full, _, line_no, _ in bindings:
+            if len(full) >= 2 and full[0] == "sqlx":
+                if full[1] in FORBIDDEN_MIGRATED_SQLX_ITEMS or full[1] == "*":
+                    yield (
+                        path,
+                        line_no,
+                        "migrated-repo-no-sqlx",
+                        f"{filename} must not import sqlx::{full[1]}",
+                    )
+
+        i = 0
+        while i < len(words):
+            word = words[i]
+            if word == "use":
+                while i < len(words) and words[i] != ";":
+                    i = pairs.get(i, i) + 1
+                i += 1
+                continue
             if word == "trusted_sql" and words[i + 1:i + 2] == ["!"]:
                 yield path, lines[i], "migrated-repo-no-sqlx", f"{filename} must not use trusted_sql!"
-            elif word == "sqlx" and words[i + 1:i + 2] == ["::"]:
+            elif word in sqlx_roots and words[i + 1:i + 2] == ["::"]:
                 nxt = words[i + 2] if i + 2 < len(words) else ""
                 if nxt in FORBIDDEN_MIGRATED_SQLX_ITEMS:
                     yield path, lines[i], "migrated-repo-no-sqlx", f"{filename} must not use sqlx::{nxt}"
-            elif word == "use":
-                j = i + 1
-                saw_sqlx = False
-                while j < len(words) and words[j] != ";":
-                    if words[j] == "sqlx":
-                        saw_sqlx = True
-                    elif saw_sqlx and words[j] in FORBIDDEN_MIGRATED_SQLX_ITEMS:
-                        yield path, lines[j], "migrated-repo-no-sqlx", f"{filename} must not import sqlx::{words[j]}"
-                    j += 1
+            i += 1
 
     for path in sorted(repo_dir.rglob("*.rs")):
         raw_lines = path.read_text(encoding="utf-8").splitlines()
         words, lines = lex("\n".join(raw_lines))
+        consumed_guards: set[int] = set()
+        prev_call_line = 0
         for i, word in enumerate(words):
             is_raw_call = (
                 word in SEAORM_RAW_SQL_CALLS
@@ -495,15 +771,24 @@ def migrated_repo_violations(root: Path):
             if not is_raw_call:
                 continue
             line_no = lines[i]
-            window_start = max(0, line_no - 6)
-            window = "\n".join(raw_lines[window_start:line_no])
-            if "arch-guard: allow-raw-sql(" not in window:
+            lower_bound = max(1, line_no - 5, prev_call_line)
+            matched_guard = None
+            for cand in range(line_no, lower_bound - 1, -1):
+                if cand in consumed_guards:
+                    continue
+                if RAW_SQL_GUARD_RE.search(raw_lines[cand - 1]):
+                    matched_guard = cand
+                    break
+            prev_call_line = line_no
+            if matched_guard is None:
                 yield (
                     path,
                     line_no,
                     "repo-raw-sql-guard",
-                    f"{word}() requires adjacent '// arch-guard: allow-raw-sql(<reason>)' comment",
+                    f"{word}() requires its own adjacent '// arch-guard: allow-raw-sql(<non-empty reason>)' comment",
                 )
+            else:
+                consumed_guards.add(matched_guard)
 
 
 def main(

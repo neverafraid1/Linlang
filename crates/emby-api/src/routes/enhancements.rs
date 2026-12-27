@@ -56,7 +56,6 @@ async fn update_enhancements(
     Json(body): Json<IncomingEnhancementsPatch>,
 ) -> AppResult<Json<EnhancementsPayload>> {
     require_admin(&auth)?;
-    let _config_guard = state.system_config_update_lock.lock().await;
 
     let mut resolved_patches: Vec<(i64, LibraryEnhancementPatch)> = Vec::new();
     if let Some(patches) = body.libraries {
@@ -87,7 +86,6 @@ async fn rebuild_search_index(
     require_admin(&auth)?;
     Ok(Json(emby_app::enhancements::trigger_search_index_rebuild(
         &state.inner,
-        &state.search_index_rebuild_running,
     )))
 }
 

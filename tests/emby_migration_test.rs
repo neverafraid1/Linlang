@@ -6329,3 +6329,202 @@ mod verified_playback {
         assert_eq!(reset_watermark(&pool, user).await, reset);
     }
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn seaorm_replace_and_delete_preserve_shared_artwork_and_external_subtitles()
+-> anyhow::Result<()> {
+    use crate::common::{empty_media_insert, insert_test_library, wait_for_blocked_query};
+    use emby_db::repo::{images, items, libraries};
+
+    let pool = test_pool().await;
+    let root = format!("/media/{}", Uuid::new_v4());
+    let library = insert_test_library(&pool, &root, "tvshows").await;
+    let tmdb = unique_tmdb();
+    let mut series = empty_media_insert("Series".into(), "Series", library);
+    series.is_folder = true;
+    series.is_synthetic = true;
+    series.provider_ids = json!({"Tmdb": tmdb.to_string(), "Imdb": format!("tt{tmdb}")});
+    let (series_id, series_entity) = items::insert_migrated_item(&pool, &series).await?;
+    let mut season = empty_media_insert("Season 1".into(), "Season", library);
+    season.is_folder = true;
+    season.is_synthetic = true;
+    season.parent_id = Some(series_id);
+    season.series_id = Some(series_id);
+    season.index_number = Some(1);
+    let (season_id, _) = items::insert_migrated_item(&pool, &season).await?;
+    let mut episode = empty_media_insert("Episode 2".into(), "Episode", library);
+    episode.parent_id = Some(season_id);
+    episode.season_id = Some(season_id);
+    episode.series_id = Some(series_id);
+    episode.parent_index_number = Some(1);
+    episode.index_number = Some(2);
+    episode.path = Some(format!("{root}/S01E02.mkv"));
+    episode.media_sources = json!([{"Id": "old"}, {"Id": "alternate"}]);
+    let (episode_id, _) = items::insert_migrated_item(&pool, &episode).await?;
+    let imported = items::get_by_id(&pool, episode_id).await?.unwrap();
+    assert_eq!(
+        imported.media_sources[0]["Id"],
+        format!("mediasource_{episode_id}")
+    );
+    assert_eq!(
+        imported.media_sources[1]["Id"],
+        format!("mediasource_{episode_id}_1")
+    );
+    assert_eq!(imported.media_sources[1]["ItemId"], episode_id.to_string());
+
+    for kind in ["Season", "Series"] {
+        let cleanup =
+            items::delete_orphaned_synthetic_tv_containers(&pool, library, kind, None).await?;
+        assert!(cleanup.version_ids.is_empty());
+    }
+    let keys =
+        items::user_data_keys_for_versions(&pool, &[series_id, season_id, episode_id]).await?;
+    assert_eq!(keys[&series_id], format!("series:tmdb:{tmdb}"));
+    assert_eq!(keys[&season_id], format!("season:tmdb:{tmdb}:s1"));
+    assert_eq!(keys[&episode_id], format!("episode:tmdb:{tmdb}:s1:e2"));
+
+    let fields = emby_core::media_info::ProbedMediaFields {
+        media_streams: json!([{"Type": "Video", "Index": 0}]),
+        media_sources: imported.media_sources,
+        video_codec: Some("h264".into()),
+        audio_codec: None,
+        width: None,
+        height: None,
+        frame_rate: None,
+        container: None,
+        size: None,
+        bitrate: None,
+        run_time_ticks: Some(900_000),
+        has_av_stream: true,
+    };
+    // Queue the scanner first so the probe must merge a newly committed
+    // sidecar whose initial index collides with the probed video stream.
+    let mut gate = pool.begin().await?;
+    let gate_pid =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM media_versions WHERE id = $1 FOR UPDATE")
+            .bind(episode_id)
+            .fetch_one(&mut *gate)
+            .await?;
+    let path = format!("{root}/S01E02.srt");
+    let subtitles = [json!({
+        "Type": "Subtitle", "IsExternal": true, "Index": 0, "Path": path
+    })];
+    let scanner_pool = pool.clone();
+    let scanner = tokio::spawn(async move {
+        items::sync_external_subtitles(&scanner_pool, episode_id, &subtitles).await
+    });
+    let (scanner_pid, query) = wait_for_blocked_query(&mut gate, gate_pid).await?;
+    assert!(query.contains("FOR UPDATE"), "{query}");
+    let probe_pool = pool.clone();
+    let probe =
+        tokio::spawn(
+            async move { items::persist_probed_media(&probe_pool, episode_id, &fields).await },
+        );
+    let (_, query) = wait_for_blocked_query(&mut gate, scanner_pid).await?;
+    assert!(query.contains("FOR NO KEY UPDATE"), "{query}");
+    gate.rollback().await?;
+    assert!(scanner.await??);
+    probe.await??;
+    let probed = items::get_by_id(&pool, episode_id).await?.unwrap();
+    assert_eq!(probed.media_streams.as_array().unwrap().len(), 2);
+    assert_eq!(probed.media_streams[0]["Type"], "Video");
+    assert_eq!(probed.media_streams[1]["Path"], path);
+    assert_eq!(probed.media_streams[1]["IsExternal"], true);
+    assert_eq!(probed.media_streams[1]["Index"], 1);
+    let sources = probed.media_sources.as_array().unwrap();
+    assert_eq!(sources.len(), 2);
+    for source in sources {
+        assert_eq!(source["MediaStreams"], probed.media_streams);
+    }
+
+    let mut movie = empty_media_insert("Movie".into(), "Movie", library);
+    movie.source_group = Some(root.clone());
+    movie.path = Some(format!("{root}/alternate.mkv"));
+    let (survivor, entity, _) = items::insert_with_status(&pool, &movie).await?;
+    movie.path = Some(format!("{root}/primary.mkv"));
+    movie.run_time_ticks = Some(900_000);
+    let primary = items::insert(&pool, &movie).await?;
+    let primary_version = async || {
+        sqlx::query_scalar::<_, i64>("SELECT primary_version_id FROM media_entities WHERE id = $1")
+            .bind(entity)
+            .fetch_one(&pool)
+            .await
+    };
+    assert_eq!(primary_version().await?, primary);
+    let activity: i64 = sqlx::query_scalar(
+        "INSERT INTO activity_log (name, type, item_id) VALUES ('Playing', 'Video', $1) RETURNING id",
+    )
+    .bind(primary)
+    .fetch_one(&pool)
+    .await?;
+    let poster = format!("{root}/poster.jpg");
+    for owner in [entity, series_entity] {
+        images::upsert_owner_image(
+            &pool, "Entity", owner, "Primary", 0, &poster, "shared", None, None, 128, "jpeg",
+        )
+        .await?;
+    }
+
+    // While the library blocks replacement, both versions must still be lockable.
+    let mut barrier = pool.begin().await?;
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid() FROM libraries WHERE id = $1 FOR UPDATE")
+        .bind(library)
+        .fetch_one(&mut *barrier)
+        .await?;
+    movie.source_group = None;
+    let (replacement, check) = tokio::join!(
+        items::replace_version_with_insert(&pool, primary, &movie),
+        async {
+            let (_, query) = wait_for_blocked_query(&mut barrier, pid).await?;
+            assert!(
+                query.contains("libraries") && query.contains("FOR KEY SHARE"),
+                "{query}"
+            );
+            sqlx::query("SELECT id FROM media_versions WHERE entity_id = $1 FOR UPDATE NOWAIT")
+                .bind(entity)
+                .execute(&mut *barrier)
+                .await?;
+            barrier.rollback().await?;
+            Ok::<_, anyhow::Error>(())
+        }
+    );
+    check?;
+    let (new_id, _, created, cleanup) = replacement?;
+    assert!(created);
+    assert_eq!(cleanup.version_ids, [primary]);
+    assert!(cleanup.entity_ids.is_empty() && cleanup.image_paths.is_empty());
+    assert_eq!(primary_version().await?, survivor);
+    let redirected: i64 =
+        sqlx::query_scalar("DELETE FROM activity_log WHERE id = $1 RETURNING item_id")
+            .bind(activity)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(redirected, survivor);
+    let artwork = images::get_entity_artwork_paths(&pool, &[entity]).await?;
+    assert_eq!(artwork[&(entity, false)], poster);
+    let cleanup = items::delete(&pool, survivor).await?;
+    assert_eq!(cleanup.entity_ids, [entity]);
+    assert!(cleanup.image_paths.is_empty());
+
+    items::delete_many(&pool, &[episode_id, new_id]).await?;
+    let removed = items::delete_orphaned_synthetic_tv_containers(
+        &pool,
+        library,
+        "Season",
+        Some(&[season_id]),
+    )
+    .await?;
+    assert_eq!(removed.version_ids, [season_id]);
+    let removed = items::delete_orphaned_synthetic_tv_containers(
+        &pool,
+        library,
+        "Series",
+        Some(&[series_id]),
+    )
+    .await?;
+    assert_eq!(removed.version_ids, [series_id]);
+    assert_eq!(removed.image_paths, [poster]);
+    libraries::delete(&pool, library).await?;
+    Ok(())
+}

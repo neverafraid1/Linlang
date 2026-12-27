@@ -91,6 +91,7 @@ pub fn merge_enhancement_global_patch(
 /// through post-commit runtime-config synchronization.
 pub async fn apply_enhancements_update(
     state: &AppState,
+    tasks: &crate::tasks::TaskService,
     global_patch: Option<Value>,
     resolved_patches: Vec<(i64, LibraryEnhancementPatch)>,
 ) -> AppResult<EnhancementsPayload> {
@@ -205,7 +206,7 @@ pub async fn apply_enhancements_update(
     let global_changed = if let Some((sanitized, _)) = global_update {
         state.sync_enhancement_gates(&sanitized);
         state.runtime_config.write().await.enhancements = sanitized;
-        state.notify_scheduled_tasks();
+        tasks.notify();
         true
     } else {
         false
@@ -274,22 +275,22 @@ pub fn trigger_search_index_rebuild(state: &AppState) -> BackgroundTriggerRespon
     }
 }
 
-pub async fn trigger_catch_up_refresh(state: &AppState) -> AppResult<BackgroundTriggerResponse> {
-    match emby_db::repo::tasks::dispatch_by_id(
-        state,
-        emby_db::repo::tasks::REFRESH_RECENT_EPISODES_TASK_ID,
-    )
-    .await?
+pub async fn trigger_catch_up_refresh(
+    tasks: &crate::tasks::TaskService,
+) -> AppResult<BackgroundTriggerResponse> {
+    match tasks
+        .dispatch_by_id(emby_db::repo::tasks::REFRESH_RECENT_EPISODES_TASK_ID)
+        .await?
     {
-        emby_db::repo::tasks::StartTaskResult::Started => Ok(BackgroundTriggerResponse {
+        crate::tasks::StartTaskResult::Started => Ok(BackgroundTriggerResponse {
             started: true,
             reason: None,
         }),
-        emby_db::repo::tasks::StartTaskResult::NotIdle => Ok(BackgroundTriggerResponse {
+        crate::tasks::StartTaskResult::NotIdle => Ok(BackgroundTriggerResponse {
             started: false,
             reason: Some("AlreadyRunning".into()),
         }),
-        emby_db::repo::tasks::StartTaskResult::NotFound => Err(AppError::InternalError(
+        crate::tasks::StartTaskResult::NotFound => Err(AppError::InternalError(
             "Catch-up scheduled task registration missing".into(),
         )),
     }

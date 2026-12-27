@@ -370,7 +370,7 @@
       ],
       "environment": "TEST_DATABASE_URL",
       "kind": "pg18",
-      "notes": "Stay in linlang-server. Update task terminal-state assertion call sites at crates/emby-server/src/tests.rs:3775-3815 in W1.",
+      "notes": "Retained in linlang-server. Starts tasks through the repository and checks application completion for both Completed and Cancelled.",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silence"
@@ -378,14 +378,14 @@
     {
       "destinations": [
         {
-          "ci_group": "server",
-          "package": "linlang-server",
-          "test": "tests::server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel_webhook"
+          "ci_group": "app",
+          "package": "emby-app",
+          "test": "tasks::pg18::server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel_webhook"
         }
       ],
       "environment": "TEST_DATABASE_URL",
       "kind": "pg18",
-      "notes": "Migrate to emby-app::tasks::pg18 in W1.",
+      "notes": "Migrated to emby-app::tasks::pg18 with the dedicated task queue and supervisor.",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel_webhook"
@@ -393,14 +393,14 @@
     {
       "destinations": [
         {
-          "ci_group": "server",
-          "package": "linlang-server",
-          "test": "tests::shutdown_settles_claims_still_in_the_event_queue"
+          "ci_group": "app",
+          "package": "emby-app",
+          "test": "tasks::pg18::shutdown_settles_claims_still_in_the_task_queue"
         }
       ],
       "environment": "TEST_DATABASE_URL",
       "kind": "pg18",
-      "notes": "Migrate to emby-app::tasks::pg18 in W1.",
+      "notes": "Migrated to emby-app::tasks::pg18 with the dedicated task queue and supervisor.",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "shutdown_settles_claims_still_in_the_event_queue"

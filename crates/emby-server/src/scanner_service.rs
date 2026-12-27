@@ -25,7 +25,6 @@ use tracing::{debug, error, info, warn};
 use crate::media_parser::*;
 use crate::metadata_queue::*;
 use crate::mount_guard::*;
-use crate::scheduled_tasks::dispatch_scheduled_task;
 use crate::workers::{
     DeletedMediaEvent, MAX_LIBRARY_CHANGED_ITEM_IDS, broadcast_library_changed,
     flush_deleted_media_events, record_deleted_media_event, start_deleted_media_refresher,
@@ -94,17 +93,38 @@ async fn invalidate_version_media_info(
 pub(crate) const SCAN_RECONCILE_DELETE_BATCH_SIZE: usize = 1_000;
 pub(crate) const MAX_RECONCILE_REMOVED_PATH_LOGS: usize = 100;
 
-/// Start the filesystem watcher background task.
-/// Returns `(deleted_media_refresher_handle, scan_dispatcher_handle)` so
-/// shutdown can flush buffered library count refreshes and drain active library
-/// scan tasks cleanly before the server process exits.
+pub(crate) struct ServerScanHandle {
+    pending: Arc<tokio::sync::Mutex<PendingScanQueue>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl emby_app::tasks::ScanHandle for ServerScanHandle {
+    fn refresh_library(
+        &self,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let (completion, result) = oneshot::channel();
+            let refresh = ScheduledRefresh {
+                cancel_rx,
+                completion,
+            };
+            queue_scan_request(&self.pending, None, Some(refresh)).await;
+            self.notify.notify_one();
+            result
+                .await
+                .map_err(|_| "Library scan worker stopped".to_string())?
+        })
+    }
+}
+
+/// Return the two worker handles for shutdown and a port into their shared scan queue.
 pub(crate) async fn start_fs_watcher(
     fs_event_rx: mpsc::Receiver<FsEvent>,
     app_state: AppState,
-    scrobble_state: Arc<emby_app::scrobble::ScrobbleState>,
     mount_protection: SharedMountProtection,
     shutdown_rx: watch::Receiver<bool>,
-) -> (JoinHandle<()>, JoinHandle<()>) {
+) -> (JoinHandle<()>, JoinHandle<()>, ServerScanHandle) {
     let debounce_secs = emby_core::config::DEFAULT_FS_WATCHER_DEBOUNCE_SECS;
     let fs_event_buffer = emby_core::config::DEFAULT_FS_WATCHER_CHANNEL_BUFFER;
     let (watcher_tx, watcher_rx) = mpsc::channel(fs_event_buffer.max(1));
@@ -134,7 +154,6 @@ pub(crate) async fn start_fs_watcher(
     let pending_for_events = Arc::clone(&pending_scans);
     let notify_for_events = Arc::clone(&scan_notify);
     let state_for_events = app_state.clone();
-    let scrobble_for_events = Arc::clone(&scrobble_state);
     tokio::spawn(async move {
         let mut delete_retry_interval = tokio::time::interval(DELETE_RETRY_INTERVAL);
         delete_retry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -162,17 +181,6 @@ pub(crate) async fn start_fs_watcher(
                 break;
             };
             debug!("FS event: {:?} at {}", event.kind, event.path.display());
-
-            if let FsEventKind::RunScheduledTask { key } = event.kind {
-                dispatch_scheduled_task(
-                    &state_for_events,
-                    key,
-                    &pending_for_events,
-                    &notify_for_events,
-                    &scrobble_for_events,
-                );
-                continue;
-            }
 
             if let FsEventKind::Renamed { from } = &event.kind
                 && let Some(library_id) = event.library_id
@@ -271,6 +279,10 @@ pub(crate) async fn start_fs_watcher(
         }
     });
 
+    let scan_handle = ServerScanHandle {
+        pending: Arc::clone(&pending_scans),
+        notify: Arc::clone(&scan_notify),
+    };
     let state_for_scan = app_state.clone();
     let scan_dispatcher_handle = tokio::spawn(run_scan_dispatcher(
         state_for_scan,
@@ -334,7 +346,7 @@ pub(crate) async fn start_fs_watcher(
     });
 
     info!("Filesystem watcher started (debounce: {debounce_secs}s)");
-    (deleted_media_handle, scan_dispatcher_handle)
+    (deleted_media_handle, scan_dispatcher_handle, scan_handle)
 }
 
 pub(crate) async fn reconcile_library_watchers(
@@ -3536,6 +3548,47 @@ mod tests {
         with_mount_protection(&protection, |guard| {
             assert!(guard.pending_renames.is_empty())
         });
+    }
+
+    #[tokio::test]
+    async fn scheduled_refresh_waits_for_actual_scan_completion() -> anyhow::Result<()> {
+        use anyhow::Context;
+        use emby_app::tasks::ScanHandle;
+
+        let handle = ServerScanHandle {
+            pending: Arc::default(),
+            notify: Arc::default(),
+        };
+        for outcome in [Some(Ok(())), Some(Err("scan failed".to_string())), None] {
+            let (cancel, cancel_rx) = watch::channel(false);
+            let mut refresh = handle.refresh_library(cancel_rx);
+            assert!(futures_util::poll!(&mut refresh).is_pending());
+            tokio::time::timeout(Duration::from_secs(1), handle.notify.notified()).await?;
+            let request = take_scan_request(&handle.pending)
+                .await
+                .context("refresh was not queued")?;
+            assert_eq!(request.library_id, None);
+            let scheduled = request.refresh.context("missing scheduled scan")?;
+            cancel.send_replace(true);
+            assert!(*scheduled.cancel_rx.borrow());
+            assert!(futures_util::poll!(&mut refresh).is_pending());
+
+            let expected = match outcome {
+                Some(result) => {
+                    assert!(scheduled.completion.send(result.clone()).is_ok());
+                    result
+                }
+                None => {
+                    drop(scheduled.completion);
+                    Err("Library scan worker stopped".to_string())
+                }
+            };
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), refresh).await?,
+                expected
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

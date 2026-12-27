@@ -239,6 +239,7 @@ pub(crate) struct SearchSortFlags {
 pub struct ApiState {
     /// Core application state (DB, config, sessions, etc.)
     pub inner: AppState,
+    tasks: Option<emby_app::tasks::TaskService>,
     /// Transcode manager for FFmpeg operations
     pub transcode_manager: Arc<TranscodeManager>,
     /// Process-wide HTTP client for remote STRM relay.  Reqwest clients own
@@ -345,6 +346,7 @@ impl ApiState {
     pub fn new(inner: AppState, transcode_manager: Arc<TranscodeManager>) -> Self {
         Self {
             inner,
+            tasks: None,
             transcode_manager,
             strm_relay: StrmRelayHandler::new(),
             clouddrive: CloudDriveService::new(CloudDriveConfig::default()),
@@ -387,6 +389,17 @@ impl ApiState {
             backup_operation: Arc::new(StdMutex::new(BackupStatus::default())),
             login_rate_limiter: Arc::new(LoginRateLimiter::default()),
         }
+    }
+
+    pub fn with_tasks(mut self, tasks: emby_app::tasks::TaskService) -> Self {
+        self.tasks = Some(tasks);
+        self
+    }
+
+    pub(crate) fn task_service(&self) -> AppResult<&emby_app::tasks::TaskService> {
+        self.tasks.as_ref().ok_or_else(|| {
+            AppError::ServiceUnavailable("Scheduled task service is unavailable".into())
+        })
     }
 
     pub fn with_server_control(mut self, tx: watch::Sender<ServerControl>) -> Self {

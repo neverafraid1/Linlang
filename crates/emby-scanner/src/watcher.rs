@@ -25,7 +25,7 @@ use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
 /// Keep native rename cookies private to the watcher and its debounce queue.
-/// Other producers (CloudDrive2, API, scheduled tasks) already send FsEvents.
+/// Other producers (CloudDrive2, API, automatic library refreshes) already send FsEvents.
 #[derive(Debug)]
 pub struct WatcherEvent {
     event: FsEvent,
@@ -536,9 +536,8 @@ impl PendingFsEvent {
     }
 }
 
-/// Merge native events and already translated events in one bounded debounce
-/// window so a scheduled task still bypasses the queue and both inputs share
-/// the same per-library path ordering.
+/// Merge native and translated events in one bounded debounce window so
+/// both inputs share the same per-library path ordering.
 pub async fn run_debounce_loop(
     raw_rx: mpsc::Receiver<FsEvent>,
     watcher_rx: mpsc::Receiver<WatcherEvent>,
@@ -572,11 +571,6 @@ pub async fn run_debounce_loop_with_max_wait(
         let due = state.next_due();
         tokio::select! {
             event = raw_rx.recv(), if raw_open => match event {
-                Some(event) if matches!(event.kind, FsEventKind::RunScheduledTask { .. }) => {
-                    if debounced_tx.send(event).await.is_err() {
-                        return;
-                    }
-                }
                 Some(event) => state.push(event.into(), Instant::now()),
                 None => raw_open = false,
             },
@@ -612,7 +606,7 @@ fn flush_priority(kind: &FsEventKind) -> u8 {
         FsEventKind::Deleted => 0,
         FsEventKind::Renamed { .. } => 1,
         FsEventKind::Created | FsEventKind::Modified => 2,
-        _ => 3,
+        FsEventKind::ManualRefresh => 3,
     }
 }
 

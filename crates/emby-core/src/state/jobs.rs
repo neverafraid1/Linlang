@@ -26,14 +26,6 @@ impl Drop for TaskCancellationGuard {
     }
 }
 
-/// The queue and the supervisor transfer exclusive ownership of a persisted run.
-/// Keep cancellation registered until after its terminal write and webhook.
-pub struct ClaimedTask {
-    pub cancel_rx: watch::Receiver<Option<CancelReason>>,
-    _registration: JobCancelGuard,
-    _active: ActiveJobGuard,
-}
-
 impl AppState {
     pub fn begin_library_import(&self, library_id: i64) -> LibraryImportGuard {
         self.active_library_imports.insert(library_id, ());
@@ -103,10 +95,6 @@ impl AppState {
         self.library_watchers_notify.notify_one();
     }
 
-    pub fn notify_scheduled_tasks(&self) {
-        self.scheduled_tasks_notify.notify_one();
-    }
-
     pub fn notify_scrape_queue(&self) {
         self.scrape_queue_notify.notify_one();
     }
@@ -148,31 +136,6 @@ impl AppState {
 
     pub async fn wait_for_active_jobs(&self, timeout: Duration) -> bool {
         self.active_jobs.wait_for_drain(timeout).await
-    }
-
-    pub fn track_claimed_task(&self, key: &str) {
-        let active = self.track_active_job();
-        let (cancel_rx, registration) = self.register_job_cancellation(format!("task:{key}"));
-        self.claimed_tasks.insert(
-            key.to_owned(),
-            ClaimedTask {
-                cancel_rx,
-                _registration: registration,
-                _active: active,
-            },
-        );
-    }
-
-    pub fn claimed_task_keys(&self) -> Vec<String> {
-        self.claimed_tasks
-            .iter()
-            .map(|entry| entry.key().clone())
-            .collect()
-    }
-
-    /// Only one of dispatch, enqueue failure, or shutdown can settle this claim.
-    pub fn take_claimed_task(&self, key: &str) -> Option<ClaimedTask> {
-        self.claimed_tasks.remove(key).map(|(_, claim)| claim)
     }
 
     /// Subscribe to the supervisor's registration without replacing it. A worker

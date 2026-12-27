@@ -20,6 +20,15 @@
       "emby-app / posterizarr / config": {
         "call result .config": 1
       },
+      "emby-app / tasks::service / try_settle_guarded": {
+        "app_state() return type": 1
+      },
+      "emby-app / tasks::supervisor / finish_scheduled_task": {
+        "app_state() return type": 1
+      },
+      "emby-app / tasks::supervisor / spawn": {
+        "app_state() return type": 1
+      },
       "emby-clouddrive / service / config": {
         "call result .config": 1
       }
@@ -1255,6 +1264,7 @@
       "session_updates",
       "software_encoder_settings",
       "strm_relay",
+      "tasks",
       "transcode_manager",
       "video_codec_info",
       "webhooks"
@@ -1271,7 +1281,6 @@
       "background_probe_gate",
       "bangumi_rate_limiter",
       "catalog_media_cache_epoch",
-      "claimed_tasks",
       "config",
       "db",
       "device_disabled",
@@ -1298,7 +1307,6 @@
       "redis",
       "remote_strm_throttle",
       "runtime_config",
-      "scheduled_tasks_notify",
       "scrape_queue_notify",
       "scrobble_active_users",
       "scrobble_tx",
@@ -1769,10 +1777,6 @@
       "wave": "W5"
     },
     "emby-api / routes::enhancements / rebuild_search_index / ApiState / inner": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::enhancements / trigger_catch_up_refresh / ApiState / inner": {
       "count": 1,
       "wave": "W5"
     },
@@ -3236,26 +3240,6 @@
       "count": 1,
       "wave": "W5"
     },
-    "emby-api / routes::system::tasks / get_scheduled_task / AppState / db": {
-      "count": 2,
-      "wave": "W1"
-    },
-    "emby-api / routes::system::tasks / list_scheduled_tasks / AppState / db": {
-      "count": 2,
-      "wave": "W1"
-    },
-    "emby-api / routes::system::tasks / start_task / ApiState / inner": {
-      "count": 1,
-      "wave": "W1"
-    },
-    "emby-api / routes::system::tasks / stop_task / AppState / db": {
-      "count": 2,
-      "wave": "W1"
-    },
-    "emby-api / routes::system::tasks / update_task_triggers / AppState / db": {
-      "count": 3,
-      "wave": "W1"
-    },
     "emby-api / routes::taxonomy / cached_fast_person_taxonomy_rows_page / AppState / db": {
       "count": 2,
       "wave": "W3"
@@ -3744,6 +3728,10 @@
       "count": 1,
       "wave": "W2"
     },
+    "emby-api / state / task_service / ApiState / tasks": {
+      "count": 1,
+      "wave": "W2"
+    },
     "emby-api / state / try_begin_emby_migration / ApiState / emby_migration_semaphore": {
       "count": 1,
       "wave": "W2"
@@ -3777,6 +3765,10 @@
       "wave": "W2"
     },
     "emby-api / state / with_server_control / ApiState / server_control_tx": {
+      "count": 1,
+      "wave": "W2"
+    },
+    "emby-api / state / with_tasks / ApiState / tasks": {
       "count": 1,
       "wave": "W2"
     },
@@ -4424,6 +4416,14 @@
       "count": 2,
       "wave": "W3"
     },
+    "emby-app / tasks::execution / prune_playback_history / AppState / db": {
+      "count": 2,
+      "wave": "W2"
+    },
+    "emby-app / tasks::execution / register_task_unless_cancelling / AppState / db": {
+      "count": 1,
+      "wave": "W2"
+    },
     "emby-app / tasks::service / db / AppState / db": {
       "count": 1,
       "wave": "W2"
@@ -4952,10 +4952,6 @@
       "count": 1,
       "wave": "W2"
     },
-    "emby-core / state::jobs / claimed_task_keys / AppState / claimed_tasks": {
-      "count": 1,
-      "wave": "W2"
-    },
     "emby-core / state::jobs / is_library_import_active / AppState / active_library_imports": {
       "count": 1,
       "wave": "W2"
@@ -4973,10 +4969,6 @@
       "wave": "W2"
     },
     "emby-core / state::jobs / notify_library_watchers / AppState / library_watchers_notify": {
-      "count": 1,
-      "wave": "W2"
-    },
-    "emby-core / state::jobs / notify_scheduled_tasks / AppState / scheduled_tasks_notify": {
       "count": 1,
       "wave": "W2"
     },
@@ -5008,19 +5000,11 @@
       "count": 1,
       "wave": "W2"
     },
-    "emby-core / state::jobs / take_claimed_task / AppState / claimed_tasks": {
-      "count": 1,
-      "wave": "W2"
-    },
     "emby-core / state::jobs / take_tv_orphan_prune_needed / AppState / pending_tv_orphan_prunes": {
       "count": 1,
       "wave": "W2"
     },
     "emby-core / state::jobs / track_active_job / AppState / active_jobs": {
-      "count": 1,
-      "wave": "W2"
-    },
-    "emby-core / state::jobs / track_claimed_task / AppState / claimed_tasks": {
       "count": 1,
       "wave": "W2"
     },
@@ -5139,22 +5123,6 @@
     "emby-core / state::media_cache / user_media_read_cache_epoch / AppState / user_media_cache_epochs": {
       "count": 1,
       "wave": "W2"
-    },
-    "emby-db / repo::tasks / dispatch_by_id / AppState / db": {
-      "count": 2,
-      "wave": "W1"
-    },
-    "emby-db / repo::tasks / dispatch_due_tasks / AppState / db": {
-      "count": 1,
-      "wave": "W1"
-    },
-    "emby-db / repo::tasks / dispatch_due_tasks / AppState / fs_event_tx": {
-      "count": 1,
-      "wave": "W1"
-    },
-    "emby-db / repo::tasks / reserve_task_slot / AppState / fs_event_tx": {
-      "count": 1,
-      "wave": "W1"
     },
     "emby-metadata / scraper::sources / from_app_state / AppState / bangumi_rate_limiter": {
       "count": 1,
@@ -5472,21 +5440,9 @@
       "count": 1,
       "wave": "W5"
     },
-    "linlang-server / scheduled_tasks / dispatch_scheduled_task / AppState / db": {
+    "linlang-server / task_adapters / detect_markers / AppState / db": {
       "count": 1,
-      "wave": "W1"
-    },
-    "linlang-server / scheduled_tasks / finish_scheduled_task / AppState / db": {
-      "count": 3,
-      "wave": "W1"
-    },
-    "linlang-server / scheduled_tasks / prune_playback_history / AppState / db": {
-      "count": 2,
-      "wave": "W1"
-    },
-    "linlang-server / scheduled_tasks / register_task_unless_cancelling / AppState / db": {
-      "count": 1,
-      "wave": "W1"
+      "wave": "W5"
     },
     "linlang-server / video_previews / extract_chapter_marker_images / AppState / config": {
       "count": 3,
@@ -5551,14 +5507,6 @@
     "linlang-server / workers / flush_playback_progress / AppState / db": {
       "count": 2,
       "wave": "W5"
-    },
-    "linlang-server / workers / start_scheduled_task_runner / AppState / db": {
-      "count": 1,
-      "wave": "W1"
-    },
-    "linlang-server / workers / start_scheduled_task_runner / AppState / scheduled_tasks_notify": {
-      "count": 1,
-      "wave": "W1"
     }
   },
   "test_packages": {
@@ -5569,7 +5517,8 @@
       "emby-core",
       "emby-db",
       "emby-media",
-      "emby-metadata"
+      "emby-metadata",
+      "linlang-server"
     ]
   },
   "wave": "W0"

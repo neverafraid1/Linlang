@@ -26,15 +26,8 @@ pub enum FsEventKind {
     Created,
     Modified,
     Deleted,
-    Renamed {
-        from: std::path::PathBuf,
-    },
+    Renamed { from: std::path::PathBuf },
     ManualRefresh,
-    /// Execute a persisted ScheduledTaskService task. This bypasses filesystem
-    /// debounce so manual task runs keep their own completion state.
-    RunScheduledTask {
-        key: String,
-    },
 }
 
 /// WebSocket 消息，用于向客户端推送事件

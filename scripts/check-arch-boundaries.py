@@ -109,7 +109,7 @@ B15_TEST_MEMBERS = {"emby-integration-tests": "tests"}
 B15_ALLOWED_TEST_INTERNAL = {
     "emby-integration-tests": {
         "emby-app", "emby-api", "emby-clouddrive", "emby-core", "emby-db", "emby-media",
-        "emby-metadata",
+        "emby-metadata", "linlang-server",
     },
 }
 LOWER_CRATES = (
@@ -2116,6 +2116,7 @@ def cleanup_wave(key: str) -> str:
             or (package == "emby-api" and module.startswith("routes::system::tasks"))):
         return "W1"
     if (package == "emby-core" or (package == "emby-metadata" and domain == "provider")
+            or (package == "emby-app" and domain == "tasks")
             or (package == "emby-api" and domain in ("middleware", "state"))):
         return "W2"
     if domain in CATALOG_PLAYBACK_MODULES:

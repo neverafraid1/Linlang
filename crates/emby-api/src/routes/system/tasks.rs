@@ -1,4 +1,5 @@
 use super::*;
+use emby_app::tasks::{CancelTaskResult, ScheduledTaskRow, StartTaskResult};
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase")]
@@ -7,7 +8,7 @@ pub(super) struct ScheduledTasksQuery {
     is_enabled: Option<bool>,
 }
 
-fn scheduled_task_json(task: emby_db::repo::tasks::ScheduledTaskRow) -> Value {
+fn scheduled_task_json(task: ScheduledTaskRow) -> Value {
     let mut result = json!({
         "Name": task.name,
         "State": task.state,
@@ -25,14 +26,22 @@ fn scheduled_task_json(task: emby_db::repo::tasks::ScheduledTaskRow) -> Value {
     result
 }
 
+fn task_not_found() -> AppError {
+    AppError::PlainText {
+        status: StatusCode::NOT_FOUND,
+        message: "Task not found".into(),
+    }
+}
+
 pub(super) async fn list_scheduled_tasks(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<ScheduledTasksQuery>,
 ) -> AppResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
-    emby_db::repo::tasks::ensure_builtin_tasks(&state.db).await?;
-    let tasks = emby_db::repo::tasks::list(&state.db, query.is_hidden, query.is_enabled)
+    let tasks = state.task_service()?;
+    let tasks = tasks
+        .list(query.is_hidden, query.is_enabled)
         .await?
         .into_iter()
         .map(scheduled_task_json)
@@ -46,13 +55,8 @@ pub(super) async fn get_scheduled_task(
     Path(id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
-    emby_db::repo::tasks::ensure_builtin_tasks(&state.db).await?;
-    let task = emby_db::repo::tasks::get_by_id(&state.db, &id)
-        .await?
-        .ok_or_else(|| AppError::PlainText {
-            status: StatusCode::NOT_FOUND,
-            message: "Task not found".into(),
-        })?;
+    let tasks = state.task_service()?;
+    let task = tasks.get(&id).await?.ok_or_else(task_not_found)?;
     Ok(Json(scheduled_task_json(task)))
 }
 
@@ -63,19 +67,10 @@ pub(super) async fn update_task_triggers(
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
-    emby_db::repo::tasks::ensure_builtin_tasks(&state.db).await?;
-    if emby_db::repo::tasks::get_by_id(&state.db, &id)
-        .await?
-        .is_none()
-    {
-        return Err(AppError::PlainText {
-            status: StatusCode::NOT_FOUND,
-            message: "Task not found".into(),
-        });
+    let tasks = state.task_service()?;
+    if !tasks.update_triggers(&id, body).await? {
+        return Err(task_not_found());
     }
-    emby_db::repo::tasks::validate_triggers(&body).map_err(AppError::ValidationError)?;
-    let _ = emby_db::repo::tasks::set_triggers(&state.db, &id, body).await?;
-    state.notify_scheduled_tasks();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -85,16 +80,14 @@ pub(super) async fn start_task(
     Path(id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
-    match emby_db::repo::tasks::dispatch_by_id(&state.inner, &id).await? {
-        emby_db::repo::tasks::StartTaskResult::NotFound => Err(AppError::PlainText {
-            status: StatusCode::NOT_FOUND,
-            message: "Task not found".into(),
-        }),
-        emby_db::repo::tasks::StartTaskResult::NotIdle => Err(AppError::PlainText {
+    let tasks = state.task_service()?;
+    match tasks.dispatch_by_id(&id).await? {
+        StartTaskResult::NotFound => Err(task_not_found()),
+        StartTaskResult::NotIdle => Err(AppError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "Cannot run a Task unless it is in the Idle state.".into(),
         }),
-        emby_db::repo::tasks::StartTaskResult::Started => Ok(StatusCode::NO_CONTENT),
+        StartTaskResult::Started => Ok(StatusCode::NO_CONTENT),
     }
 }
 
@@ -104,18 +97,11 @@ pub(super) async fn stop_task(
     Path(id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
-    emby_db::repo::tasks::ensure_builtin_tasks(&state.db).await?;
-    match emby_db::repo::tasks::request_cancel(&state.db, &id).await? {
-        emby_db::repo::tasks::CancelTaskResult::CancelRequested(key) => {
-            state.cancel_running_task(&key);
+    let tasks = state.task_service()?;
+    match tasks.request_cancel(&id).await? {
+        CancelTaskResult::NotFound => Err(task_not_found()),
+        CancelTaskResult::CancelRequested(_) | CancelTaskResult::NotRunning => {
+            Ok(StatusCode::NO_CONTENT)
         }
-        emby_db::repo::tasks::CancelTaskResult::NotFound => {
-            return Err(AppError::PlainText {
-                status: StatusCode::NOT_FOUND,
-                message: "Task not found".into(),
-            });
-        }
-        emby_db::repo::tasks::CancelTaskResult::NotRunning => {}
     }
-    Ok(StatusCode::NO_CONTENT)
 }

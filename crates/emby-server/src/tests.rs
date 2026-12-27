@@ -9,7 +9,6 @@ use crate::media_parser::*;
 use crate::metadata_queue::*;
 use crate::mount_guard::*;
 use crate::scanner_service::*;
-use crate::scheduled_tasks::spawn_supervised_scheduled_task;
 use crate::workers::*;
 
 #[test]
@@ -2874,150 +2873,26 @@ async fn shutdown_waits_for_scheduler_and_final_webhook_before_flushing() -> any
             drop(guard);
         });
     });
-    let shutdown = drain_jobs_and_flush_workers(&state, scheduler, stop, [("webhooks", worker)]);
+    let wiring = linlang_server::wiring::build_task_wiring(&state);
+    let (exited, mut observed_exit) = oneshot::channel();
+    let supervisor = tokio::spawn(async move {
+        drop(wiring.commands);
+        let _ = exited.send(());
+    });
+    let shutdown = drain_jobs_and_flush_workers(
+        &state,
+        &wiring.service,
+        scheduler,
+        supervisor,
+        stop,
+        [("webhooks", worker)],
+    );
     tokio::time::timeout(Duration::from_secs(1), shutdown).await?;
+    observed_exit.try_recv()?;
     assert!(matches!(
         observed.await??,
         WebhookEvent::ScheduledTask { .. }
     ));
-    Ok(())
-}
-
-// Startup recovery and due-task claims scan the whole table. Keep these tests
-// isolated from other concurrent tests with a session-local copy of its schema.
-async fn scheduled_task_test_state() -> anyhow::Result<(AppState, mpsc::Receiver<FsEvent>)> {
-    let (url, _) = disposable_test_pool().await?;
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .after_connect(|conn, _| {
-            Box::pin(async move {
-                sqlx::query(
-                    "CREATE TEMP TABLE scheduled_tasks (LIKE public.scheduled_tasks INCLUDING ALL)",
-                )
-                .execute(conn)
-                .await?;
-                Ok(())
-            })
-        })
-        .connect(&url)
-        .await?;
-    let config = server_test_config(Path::new("."), url);
-    let (tx, events) = mpsc::channel(1);
-    let (state, _, _) = AppState::new(pool, config, tx, None);
-    Ok((state, events))
-}
-
-#[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 database"]
-async fn shutdown_settles_claims_still_in_the_event_queue() -> anyhow::Result<()> {
-    use anyhow::Context;
-    use emby_db::repo::tasks;
-
-    let (state, mut events) = scheduled_task_test_state().await?;
-    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
-    assert!(matches!(
-        tasks::dispatch_by_id(&state, tasks::REFRESH_RECENT_EPISODES_TASK_ID).await?,
-        tasks::StartTaskResult::Started
-    ));
-    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
-    assert_eq!(state.cancel_all_jobs(CancelReason::ServerShutdown), 1);
-    cancel_queued_scheduled_tasks(&state);
-    assert!(state.wait_for_active_jobs(Duration::from_secs(3)).await);
-    let task = tasks::get_by_key(&state.db, key)
-        .await?
-        .context("missing task")?;
-    assert_eq!(task.state, "Idle");
-    let result = task.last_execution_result.context("missing cancellation")?;
-    assert_eq!(result["Status"], "Cancelled");
-    assert!(
-        result["ErrorMessage"]
-            .as_str()
-            .is_some_and(|s| s.starts_with("SERVER_SHUTDOWN:"))
-    );
-    assert!(events.try_recv().is_ok());
-    assert!(state.take_claimed_task(key).is_none());
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 database"]
-async fn server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel_webhook()
--> anyhow::Result<()> {
-    use anyhow::Context;
-    use emby_core::webhook::{TaskWebhookKind, WebhookEvent};
-    use emby_db::repo::tasks;
-
-    for (reason, shutdown_after_cancel) in [
-        (CancelReason::UserRequested, false),
-        (CancelReason::UserRequested, true),
-        (CancelReason::ServerShutdown, false),
-    ] {
-        let (state, mut queue) = scheduled_task_test_state().await?;
-        let (tx, mut events) = mpsc::channel(8);
-        let state = state.with_webhook_sender(tx);
-        let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
-        assert!(matches!(
-            tasks::dispatch_by_id(&state, id).await?,
-            tasks::StartTaskResult::Started
-        ));
-        let emby_core::state::FsEventKind::RunScheduledTask { key } = queue.try_recv()?.kind else {
-            anyhow::bail!("expected a scheduled task");
-        };
-
-        let (started, ready) = tokio::sync::oneshot::channel();
-        let worker = state.clone();
-        let worker_key = key.clone();
-        spawn_supervised_scheduled_task(state.clone(), key.clone(), async move {
-            let (mut rx, _guard) = worker.register_task_cancellation(worker_key);
-            let _ = started.send(());
-            let _ = rx.wait_for(|cancelled| *cancelled).await;
-            Err("worker interrupted".into())
-        });
-        tokio::time::timeout(Duration::from_secs(5), ready).await??;
-        assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
-        match reason {
-            CancelReason::UserRequested => {
-                assert!(matches!(
-                    tasks::request_cancel(&state.db, id).await?,
-                    tasks::CancelTaskResult::CancelRequested(_)
-                ));
-                assert!(state.cancel_running_task(&key));
-                if shutdown_after_cancel {
-                    assert_eq!(state.cancel_all_jobs(CancelReason::ServerShutdown), 0);
-                }
-            }
-            CancelReason::ServerShutdown => assert_eq!(state.cancel_all_jobs(reason), 1),
-        }
-        assert!(state.wait_for_active_jobs(Duration::from_secs(5)).await);
-        assert!(!state.cancel_running_task(&key));
-        let row = tasks::get_by_key(&state.db, &key)
-            .await?
-            .context("scheduled task missing after cancellation")?;
-        assert_eq!(row.state, "Idle");
-        let result = row
-            .last_execution_result
-            .context("missing cancellation result")?;
-        assert_eq!(result["Status"], "Cancelled");
-        match reason {
-            CancelReason::ServerShutdown => assert_eq!(
-                result["ErrorMessage"],
-                "SERVER_SHUTDOWN: Server shut down before this task completed."
-            ),
-            CancelReason::UserRequested => {
-                assert!(result.get("ErrorMessage").is_none());
-                assert!(matches!(
-                    events.try_recv()?,
-                    WebhookEvent::ScheduledTask {
-                        kind: TaskWebhookKind::Cancelled,
-                        task_key,
-                        error_message: None,
-                        ..
-                    } if task_key == key
-                ));
-            }
-        }
-        assert!(events.is_empty());
-    }
     Ok(())
 }
 
@@ -3603,18 +3478,22 @@ async fn real_scanner_keeps_distinct_provider_same_name_series_separate_and_upda
 
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
-async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silence() {
-    let (database_url, pool) = disposable_test_pool().await.unwrap();
+async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silence()
+-> anyhow::Result<()> {
+    use anyhow::Context;
+    use emby_db::repo::tasks;
+
+    let (database_url, pool) = disposable_test_pool().await?;
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
-    let temp_dir = tempfile::tempdir().unwrap();
+    let temp_dir = tempfile::tempdir()?;
     let media_root = temp_dir.path().join("movies");
     let movie_dir = media_root.join("Inception (2010)");
-    std::fs::create_dir_all(&movie_dir).unwrap();
+    std::fs::create_dir_all(&movie_dir)?;
     let v1 = movie_dir.join("Inception (2010) - 1080p.mkv");
     let v2 = movie_dir.join("Inception (2010) - 2160p.mkv");
-    std::fs::write(&v1, b"fake-video-1080p").unwrap();
-    std::fs::write(&v2, b"fake-video-2160p").unwrap();
+    std::fs::write(&v1, b"fake-video-1080p")?;
+    std::fs::write(&v2, b"fake-video-2160p")?;
 
     let config = server_test_config(&temp_dir.path().join("data"), database_url);
     let (fs_event_tx, _fs_event_rx) = mpsc::channel(64);
@@ -3631,13 +3510,10 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
         &serde_json::json!([media_root.to_string_lossy()]),
         &serde_json::json!({ "LinlangAllowMassDelete": true }),
     )
-    .await
-    .unwrap();
+    .await?;
 
     // 1. Scan 2 sibling versions in one movie folder -> only 1 library.new event (for the newly created entity).
-    run_library_scan(&state, Some(library_id), None, false, false, None, None)
-        .await
-        .unwrap();
+    run_library_scan(&state, Some(library_id), None, false, false, None, None).await?;
 
     let mut new_events = Vec::new();
     while let Ok(ev) = webhook_rx.try_recv() {
@@ -3652,10 +3528,8 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
     );
 
     // 2. Remove one file and re-scan -> emits library.deleted with summary.
-    std::fs::remove_file(&v2).unwrap();
-    run_library_scan(&state, Some(library_id), None, true, false, None, None)
-        .await
-        .unwrap();
+    std::fs::remove_file(&v2)?;
+    run_library_scan(&state, Some(library_id), None, true, false, None, None).await?;
 
     let mut deleted_paths = Vec::new();
     while let Ok(ev) = webhook_rx.try_recv() {
@@ -3669,64 +3543,43 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
     // 3. During active Emby library import, both library.new and library.deleted stay silent.
     let _import_guard = state.begin_library_import(library_id);
     let imported_movie = media_root.join("Interstellar (2014).mkv");
-    std::fs::write(&imported_movie, b"fake-video").unwrap();
-    std::fs::remove_file(&v1).unwrap();
-    run_library_scan(&state, Some(library_id), None, true, true, None, None)
-        .await
-        .unwrap();
+    std::fs::write(&imported_movie, b"fake-video")?;
+    std::fs::remove_file(&v1)?;
+    run_library_scan(&state, Some(library_id), None, true, true, None, None).await?;
     assert!(
         webhook_rx.try_recv().is_err(),
         "library import must suppress library.new and library.deleted webhooks"
     );
     drop(_import_guard);
 
-    // 4. Scheduled task finish_by_key reports Completed and Cancelled accurately.
-    emby_db::repo::tasks::ensure_builtin_tasks(&pool)
-        .await
-        .unwrap();
-    let task =
-        emby_db::repo::tasks::get_by_key(&pool, emby_db::repo::tasks::REFRESH_LIBRARY_TASK_KEY)
-            .await
-            .unwrap()
-            .unwrap();
-    let _ = emby_db::repo::tasks::dispatch_by_id(&state, &task.id)
-        .await
-        .unwrap();
-    let completed = emby_db::repo::tasks::finish_by_key(
-        &pool,
-        emby_db::repo::tasks::REFRESH_LIBRARY_TASK_KEY,
-        None,
-    )
-    .await
-    .unwrap()
-    .expect("completed status");
-    assert_eq!(
-        completed.status,
-        emby_db::repo::tasks::TaskCompletionStatus::Completed
-    );
+    // 4. The application completion path must observe a cancellation recorded in the DB.
+    tasks::ensure_builtin_tasks(&pool).await?;
+    let key = tasks::REFRESH_LIBRARY_TASK_KEY;
+    let task = tasks::get_by_key(&pool, key)
+        .await?
+        .context("missing library refresh task")?;
+    for expected in [
+        tasks::TaskCompletionStatus::Completed,
+        tasks::TaskCompletionStatus::Cancelled,
+    ] {
+        assert_eq!(
+            tasks::start_returning_key(&pool, &task.id).await?,
+            tasks::StartTaskKeyResult::Started(key.into())
+        );
+        if expected == tasks::TaskCompletionStatus::Cancelled {
+            assert!(matches!(
+                tasks::request_cancel(&pool, &task.id).await?,
+                tasks::CancelTaskResult::CancelRequested(cancelled) if cancelled == key
+            ));
+        }
+        let finished = emby_app::tasks::finish_by_key(&pool, key, None)
+            .await?
+            .context("missing task completion")?;
+        assert_eq!(finished.status, expected);
+    }
 
-    let _ = emby_db::repo::tasks::dispatch_by_id(&state, &task.id)
-        .await
-        .unwrap();
-    let _ = emby_db::repo::tasks::request_cancel(&pool, &task.id)
-        .await
-        .unwrap();
-    let cancelled = emby_db::repo::tasks::finish_by_key(
-        &pool,
-        emby_db::repo::tasks::REFRESH_LIBRARY_TASK_KEY,
-        None,
-    )
-    .await
-    .unwrap()
-    .expect("cancelled status");
-    assert_eq!(
-        cancelled.status,
-        emby_db::repo::tasks::TaskCompletionStatus::Cancelled
-    );
-
-    emby_db::repo::libraries::delete(&pool, library_id)
-        .await
-        .unwrap();
+    emby_db::repo::libraries::delete(&pool, library_id).await?;
+    Ok(())
 }
 
 #[tokio::test]

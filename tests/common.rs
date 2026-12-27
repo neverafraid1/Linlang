@@ -115,8 +115,9 @@ pub struct TestApp {
     pub base_url: String,
     /// HTTP client pre-configured for this test app
     pub client: reqwest::Client,
-    /// Keep the FS / scheduled-task channel receiver alive for in-process dispatch tests.
+    /// Keep both dispatch queues open without starting background consumers.
     _fs_event_rx: mpsc::Receiver<emby_core::state::FsEvent>,
+    _task_rx: mpsc::Receiver<emby_app::tasks::TaskCommand>,
     /// Signals the optional in-process webhook dispatcher to exit when `TestApp` drops.
     _webhook_shutdown_tx: Option<watch::Sender<bool>>,
     /// Signals the optional in-process scrobble dispatcher to exit when `TestApp` drops.
@@ -269,7 +270,9 @@ impl TestApp {
             config.ffmpeg_path.clone(),
             config.transcode_dir.clone(),
         ));
-        let mut api_state = ApiState::new(app_state.clone(), transcode_manager);
+        let task_wiring = linlang_server::wiring::build_task_wiring(&app_state);
+        let mut api_state =
+            ApiState::new(app_state.clone(), transcode_manager).with_tasks(task_wiring.service);
         if let Some(scrobble) = scrobble_state.as_ref() {
             scrobble
                 .reload(&app_state)
@@ -336,6 +339,7 @@ impl TestApp {
             state: api_state,
             client,
             _fs_event_rx: fs_event_rx,
+            _task_rx: task_wiring.commands,
             _webhook_shutdown_tx: webhook_shutdown_tx,
             _scrobble_shutdown_tx: scrobble_shutdown_tx,
             background_flush_tx,

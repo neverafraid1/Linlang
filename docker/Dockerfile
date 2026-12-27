@@ -134,6 +134,7 @@ RUN mkdir -p crates/emby-core/src crates/emby-dto/src crates/emby-db/src \
     echo "pub fn placeholder() {}" > crates/emby-clouddrive/src/lib.rs && \
     echo "pub fn placeholder() {}" > crates/emby-app/src/lib.rs && \
     echo "pub fn placeholder() {}" > crates/emby-api/src/lib.rs && \
+    echo "pub fn placeholder() {}" > crates/emby-server/src/lib.rs && \
     echo "fn main() {}" > crates/emby-server/src/main.rs && \
     echo "" > tests/integration.rs && \
     if [ "$BUILD_MODE" = "debug" ]; then cargo build --locked --package linlang-server --bin linlang-server --features native-probe; \

@@ -3,13 +3,17 @@ use std::time::Duration;
 use anyhow::Context;
 use emby_core::config::AppConfig;
 use emby_core::error::AppError;
+use emby_core::jobs::{CancelReason, JobCancellationRegistry};
 use emby_core::state::AppState;
-use emby_db::repo::tasks::ClaimedTaskRun;
+use emby_db::repo::tasks::{ClaimedTaskRun, REFRESH_LIBRARY_TASK_KEY};
 use futures_util::FutureExt;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::timeout;
 
 use super::scheduler::{bounded_schedule_delay, run_scheduler_loop};
+use super::supervisor::{
+    TASK_COMPLETION_RETRY_DELAYS, retry_task_completion_write, run_scheduled_worker,
+};
 use super::{TaskCommand, TaskScheduler, TaskService};
 
 pub(super) fn task_test_config(database_url: String) -> AppConfig {
@@ -246,5 +250,128 @@ async fn stopped_scheduler_spawn_exits_without_querying_closed_pool() -> anyhow:
         let scheduler = TaskScheduler::spawn(service, shutdown);
         timeout(Duration::from_secs(1), scheduler).await??;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduled_cleanup_has_a_deadline_only_after_shutdown() -> anyhow::Result<()> {
+    let key = REFRESH_LIBRARY_TASK_KEY;
+    for (reason, shutdown_at) in [
+        (CancelReason::UserRequested, None),
+        (CancelReason::ServerShutdown, Some(Duration::ZERO)),
+        (CancelReason::UserRequested, Some(Duration::from_secs(2))),
+    ] {
+        let jobs = JobCancellationRegistry::new();
+        let (mut cancel_rx, _guard) = jobs.register(key);
+        let first_reason = cancel_rx.clone();
+        let mut shutdown_rx = jobs.subscribe_shutdown();
+        // The worker and the injected grace timer share a virtual clock.
+        let (clock, mut now) = watch::channel(Duration::ZERO);
+        let mut worker_clock = now.clone();
+        let mut worker_cancel = cancel_rx.clone();
+        let (cleaning, started) = oneshot::channel();
+        let (cleaned, completed) = oneshot::channel();
+        let cleanup_time = Duration::from_secs(4);
+        let worker = async move {
+            let _ = worker_cancel.wait_for(Option::is_some).await;
+            let _ = cleaning.send(());
+            let _ = worker_clock.wait_for(|&time| time >= cleanup_time).await;
+            let _ = cleaned.send(());
+            Ok(())
+        };
+        let sleep = |delay: Duration| {
+            assert_eq!(shutdown_at, Some(*now.borrow()));
+            assert_eq!(delay, Duration::from_secs(1));
+            let deadline = *now.borrow() + delay;
+            async move {
+                let _ = now.wait_for(|&time| time >= deadline).await;
+            }
+        };
+        let supervisor = run_scheduled_worker(key, worker, &mut cancel_rx, &mut shutdown_rx, sleep);
+        tokio::pin!(supervisor);
+        assert!(futures_util::poll!(&mut supervisor).is_pending());
+        assert!(jobs.cancel(key, reason));
+        assert!(futures_util::poll!(&mut supervisor).is_pending());
+        timeout(Duration::from_secs(1), started).await??;
+
+        if let Some(at) = shutdown_at {
+            clock.send_replace(at);
+            jobs.cancel_all(CancelReason::ServerShutdown);
+            assert!(futures_util::poll!(&mut supervisor).is_pending());
+            clock.send_replace(at + Duration::from_millis(999));
+            assert!(futures_util::poll!(&mut supervisor).is_pending());
+            clock.send_replace(at + Duration::from_secs(1));
+        } else {
+            clock.send_replace(Duration::from_secs(2));
+            assert!(futures_util::poll!(&mut supervisor).is_pending());
+            clock.send_replace(cleanup_time);
+        }
+        let outcome = timeout(Duration::from_secs(1), supervisor).await?;
+        assert_eq!(outcome, Ok(()));
+        let cleaned = timeout(Duration::from_secs(1), completed).await?;
+        assert_eq!(cleaned.is_ok(), shutdown_at.is_none());
+        assert_eq!(*first_reason.borrow(), Some(reason));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduled_task_completion_retries_transient_db_failures_with_backoff() -> anyhow::Result<()>
+{
+    let backoff = [150, 400, 1000].map(Duration::from_millis);
+    assert_eq!(TASK_COMPLETION_RETRY_DELAYS, backoff);
+    for (failures, expected, attempts) in [(2, Ok("recorded"), 3usize), (4, Err(4), 4)] {
+        let mut writes = 0usize;
+        let mut delays = Vec::new();
+        let outcome = retry_task_completion_write(
+            REFRESH_LIBRARY_TASK_KEY,
+            &TASK_COMPLETION_RETRY_DELAYS,
+            || {
+                writes += 1;
+                std::future::ready(if writes <= failures {
+                    Err(writes)
+                } else {
+                    Ok("recorded")
+                })
+            },
+            |delay| {
+                delays.push(delay);
+                std::future::ready(())
+            },
+        );
+        assert_eq!(timeout(Duration::from_secs(1), outcome).await?, expected);
+        assert_eq!(writes, attempts);
+        assert_eq!(delays, backoff[..attempts - 1]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn claimed_task_stays_registered_and_active_across_queue_handoff() -> anyhow::Result<()> {
+    let (state, service, mut commands) = closed_lazy_task_service(1).await?;
+    let key = REFRESH_LIBRARY_TASK_KEY;
+    let run = ClaimedTaskRun {
+        key: key.into(),
+        started_at: chrono::Utc::now(),
+    };
+    let permit = service.sender().clone().try_reserve_owned()?;
+    service.enqueue_or_settle(run, permit).await?;
+    assert_eq!(service.claimed_keys(), [key]);
+    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(state.cancel_running_task(key));
+
+    let command = commands.try_recv()?;
+    assert_eq!(command.task_key, key);
+    let claim = service
+        .take_claimed(&command.task_key)
+        .context("missing queued claim")?;
+    assert!(service.take_claimed(key).is_none());
+    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+    assert_eq!(*claim.cancel_rx.borrow(), Some(CancelReason::UserRequested));
+    assert!(state.cancel_running_task(key));
+
+    drop(claim);
+    assert!(!state.cancel_running_task(key));
+    assert!(state.wait_for_active_jobs(Duration::ZERO).await);
     Ok(())
 }

@@ -4,7 +4,6 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Datelike, Duration, Utc};
 use emby_core::error::{AppError, AppResult};
-use emby_core::state::{AppState, FsEvent, FsEventKind};
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
@@ -13,7 +12,6 @@ use sea_orm::{
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use tokio::sync::{mpsc, watch};
 
 use crate::{
     DbTransaction,
@@ -349,12 +347,6 @@ pub async fn get_by_key(pool: &PgPool, key: &str) -> AppResult<Option<ScheduledT
     Ok(row.map(model_to_row))
 }
 
-pub enum StartTaskResult {
-    Started,
-    NotFound,
-    NotIdle,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartTaskKeyResult {
     Started(String),
@@ -445,49 +437,6 @@ pub async fn start_returning_run(pool: &PgPool, id: &str) -> AppResult<StartTask
     } else {
         StartTaskRunResult::NotFound
     })
-}
-
-async fn reserve_task_slot<'a>(
-    state: &'a AppState,
-    shutdown: &mut watch::Receiver<bool>,
-) -> AppResult<Option<mpsc::Permit<'a, FsEvent>>> {
-    tokio::select! {
-        biased;
-        _ = shutdown.wait_for(|&stopping| stopping) => Ok(None),
-        permit = state.fs_event_tx.reserve() => permit.map(Some).map_err(|_| {
-            AppError::InternalError("Scheduled task worker is unavailable".into())
-        }),
-    }
-}
-
-fn enqueue_claimed_task(state: &AppState, key: String, permit: mpsc::Permit<'_, FsEvent>) {
-    state.track_claimed_task(&key);
-    permit.send(FsEvent {
-        library_id: None,
-        path: std::path::PathBuf::from("/"),
-        kind: FsEventKind::RunScheduledTask { key },
-    });
-}
-
-/// Wait for queue capacity before a manual start can change the task state.
-pub async fn dispatch_by_id(state: &AppState, id: &str) -> AppResult<StartTaskResult> {
-    let mut shutdown = state.subscribe_job_shutdown();
-    let stopping = || AppError::ServiceUnavailable("Server is shutting down".into());
-    let permit = reserve_task_slot(state, &mut shutdown)
-        .await?
-        .ok_or_else(stopping)?;
-    ensure_builtin_tasks(&state.db).await?;
-    let _claiming = state.track_active_job();
-    if *shutdown.borrow() {
-        return Err(stopping());
-    }
-    let key = match start_returning_key(&state.db, id).await? {
-        StartTaskKeyResult::Started(key) => key,
-        StartTaskKeyResult::NotFound => return Ok(StartTaskResult::NotFound),
-        StartTaskKeyResult::NotIdle => return Ok(StartTaskResult::NotIdle),
-    };
-    enqueue_claimed_task(state, key, permit);
-    Ok(StartTaskResult::Started)
 }
 
 pub enum CancelTaskResult {
@@ -795,46 +744,6 @@ pub async fn recover_interrupted_tasks_with(pool: &PgPool, next: NextRun) -> App
     Ok(())
 }
 
-/// Claim at most one batch of due tasks, with a reserved slot for every row.
-pub async fn dispatch_due_tasks(
-    state: &AppState,
-    shutdown: &mut watch::Receiver<bool>,
-) -> AppResult<()> {
-    let Some(first) = reserve_task_slot(state, shutdown).await? else {
-        return Ok(());
-    };
-    let mut permits = vec![first];
-    while permits.len() < BUILTIN_TASKS.len()
-        && let Ok(permit) = state.fs_event_tx.try_reserve()
-    {
-        permits.push(permit);
-    }
-    let _claiming = state.track_active_job();
-    let keys = take_due_tasks(&state.db, shutdown, permits.len()).await?;
-    for (key, permit) in keys.into_iter().zip(permits) {
-        enqueue_claimed_task(state, key, permit);
-    }
-    Ok(())
-}
-
-async fn take_due_tasks(
-    pool: &PgPool,
-    shutdown: &mut watch::Receiver<bool>,
-    limit: usize,
-) -> AppResult<Vec<String>> {
-    let (tx, started) = tokio::select! {
-        biased;
-        _ = shutdown.wait_for(|&stopping| stopping) => return Ok(Vec::new()),
-        result = async {
-            let tx = crate::begin_tx(pool).await?;
-            let started = claim_due_tasks_tx(&tx, limit).await?;
-            Ok::<_, AppError>((tx, started))
-        } => result?,
-    };
-    tx.commit().await?;
-    Ok(started)
-}
-
 /// Claim in due order up to the reserved capacity. The caller's transaction holds the locks.
 pub async fn claim_due_tasks_tx(tx: &DbTransaction, limit: usize) -> AppResult<Vec<String>> {
     Ok(claim_due_task_runs_tx(tx, limit)
@@ -953,6 +862,24 @@ pub async fn finish_by_key(
     error: Option<&str>,
 ) -> AppResult<Option<TaskCompletion>> {
     finish_task(pool, key, error, false, next_run_after).await
+}
+
+/// Ignore late completion attempts from a previous run of the same task.
+pub async fn finish_by_key_for_run(
+    pool: &PgPool,
+    key: &str,
+    expected_started_at: DateTime<Utc>,
+    error: Option<&str>,
+) -> AppResult<Option<TaskCompletion>> {
+    finish_task_for_run(
+        pool,
+        key,
+        Some(expected_started_at),
+        error,
+        false,
+        next_run_after,
+    )
+    .await
 }
 
 pub async fn finish_cancelled_by_key(
@@ -1275,7 +1202,7 @@ mod tests {
         };
         assert_eq!(run1.key, key);
         assert_eq!(task_row(&pool, id).await?.started_at, Some(run1.started_at));
-        finish_by_key(&pool, key, None)
+        finish_by_key_for_run(&pool, key, run1.started_at, None)
             .await?
             .ok_or("missing run 1")?;
         let StartTaskRunResult::Started(run2) = start_returning_run(&pool, id).await? else {
@@ -1283,6 +1210,11 @@ mod tests {
         };
         assert_eq!(run2.key, key);
         assert!(run2.started_at > run1.started_at);
+        assert!(
+            finish_by_key_for_run(&pool, key, run1.started_at, None)
+                .await?
+                .is_none()
+        );
         assert!(
             finish_cancelled_by_key_for_run(&pool, key, run1.started_at, Some("stale"))
                 .await?
@@ -1531,15 +1463,6 @@ mod tests {
         assert_eq!(after.current_progress, before.current_progress);
         assert_eq!(after.last_execution_result, before.last_execution_result);
         delete_tasks(&pool, &[running, cancelling, idle]).await
-    }
-
-    #[tokio::test]
-    async fn stopped_scheduler_skips_the_claim_query() -> AppResult<()> {
-        let pool = PgPool::connect_lazy("postgres://localhost:1/unused")?;
-        pool.close().await;
-        let (_tx, mut shutdown) = tokio::sync::watch::channel(true);
-        assert!(take_due_tasks(&pool, &mut shutdown, 1).await?.is_empty());
-        Ok(())
     }
 
     #[test]

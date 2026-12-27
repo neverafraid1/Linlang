@@ -72,6 +72,7 @@ async fn update_enhancements(
 
     let payload = emby_app::enhancements::apply_enhancements_update(
         &state.inner,
+        state.task_service()?,
         body.global,
         resolved_patches,
     )
@@ -95,7 +96,7 @@ async fn trigger_catch_up_refresh(
 ) -> AppResult<Json<BackgroundTriggerResponse>> {
     require_admin(&auth)?;
     Ok(Json(
-        emby_app::enhancements::trigger_catch_up_refresh(&state.inner).await?,
+        emby_app::enhancements::trigger_catch_up_refresh(state.task_service()?).await?,
     ))
 }
 

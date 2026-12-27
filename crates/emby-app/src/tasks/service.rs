@@ -15,12 +15,13 @@ use emby_core::jobs::{ActiveJobGuard, ActiveJobTracker, CancelReason, JobCancelG
 use emby_core::state::AppState;
 use emby_db::repo::tasks::{self, ClaimedTaskRun, StartTaskRunResult};
 use futures_util::FutureExt;
+use serde_json::Value;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 pub const DEFAULT_TASK_QUEUE_CAPACITY: usize = 11;
 
-const SERVER_SHUTDOWN_SETTLEMENT: &str =
+pub(super) const SERVER_SHUTDOWN_SETTLEMENT: &str =
     "SERVER_SHUTDOWN: Server shut down before this task completed.";
 const WORKER_UNAVAILABLE_SETTLEMENT: &str = "Scheduled task worker is unavailable";
 const SETTLEMENT_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(50);
@@ -92,7 +93,7 @@ impl Drop for TaskServiceInner {
 }
 
 pub(crate) struct ClaimedTask {
-    started_at: DateTime<Utc>,
+    pub(crate) started_at: DateTime<Utc>,
     pub(crate) cancel_rx: watch::Receiver<Option<CancelReason>>,
     _registration: JobCancelGuard,
     _active: ActiveJobGuard,
@@ -173,6 +174,10 @@ impl TaskService {
             stopping,
         });
         (Self { inner }, commands)
+    }
+
+    pub(crate) fn app_state(&self) -> &AppState {
+        &self.inner.state
     }
 
     pub(crate) fn db(&self) -> &emby_db::PgPool {
@@ -380,7 +385,7 @@ impl TaskService {
         &self,
         key: &PendingRunKey,
         error_message: Option<&str>,
-    ) -> AppResult<bool> {
+    ) -> AppResult<Option<tasks::TaskCompletion>> {
         #[cfg(test)]
         if let Some(error) = self.take_injected_settlement_error() {
             return Err(error);
@@ -400,7 +405,7 @@ impl TaskService {
                 "lost cancellation acknowledgement".into(),
             ));
         }
-        Ok(completion.is_some())
+        Ok(completion)
     }
 
     fn guard_settlement(
@@ -415,27 +420,31 @@ impl TaskService {
         }
     }
 
-    fn effective_settlement_message(&self, entry: &PendingSettlement) -> Option<&'static str> {
-        match *entry.claim.cancel_rx.borrow() {
-            Some(CancelReason::ServerShutdown) => Some(SERVER_SHUTDOWN_SETTLEMENT),
-            Some(CancelReason::UserRequested) => None,
-            None if self.is_stopping() => Some(SERVER_SHUTDOWN_SETTLEMENT),
-            None => entry.error_message,
-        }
-    }
-
     async fn try_settle_guarded(&self, mut guard: PendingSettlementGuard<'_>) -> AppResult<bool> {
         let Some(entry) = guard.pending.as_ref() else {
             return Ok(false);
         };
-        let error_message = self.effective_settlement_message(entry);
+        let reason = *entry.claim.cancel_rx.borrow();
+        let error_message = match reason {
+            Some(CancelReason::ServerShutdown) => Some(SERVER_SHUTDOWN_SETTLEMENT),
+            Some(CancelReason::UserRequested) => None,
+            None if self.is_stopping() => Some(SERVER_SHUTDOWN_SETTLEMENT),
+            None => entry.error_message,
+        };
         match self.try_finish_cancelled(&guard.key, error_message).await {
-            Ok(updated) => {
-                // A stale run has no work left, even if another run is active.
-                drop(guard.pending.take());
-                if updated {
+            Ok(completion) => {
+                // A stale retry owns no notification, even after a lost acknowledgement.
+                let updated = completion.is_some();
+                if let Some(completion) = completion {
+                    if reason == Some(CancelReason::UserRequested) {
+                        super::supervisor::emit_task_completion_webhook(
+                            self.app_state(),
+                            completion,
+                        );
+                    }
                     self.notify();
                 }
+                drop(guard.pending.take());
                 Ok(updated)
             }
             Err(error) => {
@@ -540,7 +549,6 @@ impl TaskService {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(crate) fn claimed_keys(&self) -> Vec<String> {
         self.inner
             .claimed
@@ -625,6 +633,41 @@ impl TaskService {
             .get_mut(&id)?
             .pop_front()
             .map(AppError::InternalError)
+    }
+
+    pub async fn list(
+        &self,
+        hidden: Option<bool>,
+        enabled: Option<bool>,
+    ) -> AppResult<Vec<tasks::ScheduledTaskRow>> {
+        tasks::ensure_builtin_tasks(self.db()).await?;
+        tasks::list(self.db(), hidden, enabled).await
+    }
+
+    pub async fn get(&self, id: &str) -> AppResult<Option<tasks::ScheduledTaskRow>> {
+        tasks::ensure_builtin_tasks(self.db()).await?;
+        tasks::get_by_id(self.db(), id).await
+    }
+
+    pub async fn update_triggers(&self, id: &str, body: Value) -> AppResult<bool> {
+        if self.get(id).await?.is_none() {
+            return Ok(false);
+        }
+        tasks::validate_triggers(&body).map_err(AppError::ValidationError)?;
+        let updated = tasks::set_triggers(self.db(), id, body).await?;
+        if updated {
+            self.notify();
+        }
+        Ok(updated)
+    }
+
+    pub async fn request_cancel(&self, id: &str) -> AppResult<tasks::CancelTaskResult> {
+        tasks::ensure_builtin_tasks(self.db()).await?;
+        let result = tasks::request_cancel(self.db(), id).await?;
+        if let tasks::CancelTaskResult::CancelRequested(key) = &result {
+            self.inner.state.cancel_running_task(key);
+        }
+        Ok(result)
     }
 
     pub async fn dispatch_by_id(&self, id: &str) -> AppResult<StartTaskResult> {

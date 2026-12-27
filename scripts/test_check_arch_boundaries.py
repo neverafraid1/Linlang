@@ -46,7 +46,7 @@ W0_DEPENDENCIES = {
 }
 W0_TEST_DEPENDENCIES = (
     "emby-app", "emby-api", "emby-clouddrive", "emby-core", "emby-db", "emby-media",
-    "emby-metadata",
+    "emby-metadata", "linlang-server",
 )
 W0_PRODUCTION_EDGES = {
     (source, target) for source, targets in W0_DEPENDENCIES.items() for target in targets
@@ -1888,13 +1888,13 @@ path = "external.rs"
         self.assertCountEqual(ledger["w1_migration_origins"], W1_MIGRATION_ORIGINS)
         destinations = [dest for entry in tests for dest in entry["destinations"]]
         server_tests = {dest["test"] for dest in destinations if dest["package"] == "linlang-server"}
-        self.assertEqual(len(server_tests), 26)
+        self.assertEqual(len(server_tests), 24)
         self.assertEqual(server_tests, self.guard.collect_ignored_pg_tests(root, "linlang-server"))
 
         app_filter = ledger["ci_groups"]["app"]["filter"]
         self.assertEqual(app_filter, "tasks::pg18::")
         migrated = {dest["test"] for dest in destinations if dest["package"] == "emby-app"}
-        self.assertEqual(len(migrated), 3)
+        self.assertEqual(len(migrated), 5)
         self.assertTrue(all(test.startswith(app_filter) for test in migrated))
         app_pg_tests = self.guard.collect_ignored_pg_tests(root, "emby-app")
         self.assertLessEqual(migrated, app_pg_tests)
@@ -1916,7 +1916,7 @@ path = "external.rs"
         self.assertNotIn(str(root), raw)
         self.assertNotRegex(raw, r'"(?:/|[A-Za-z]:[\\/])')
 
-        for crate, name, count in (("emby-core", "AppState", 61), ("emby-api", "ApiState", 34)):
+        for crate, name, count in (("emby-core", "AppState", 59), ("emby-api", "ApiState", 35)):
             source = (root / "crates" / crate / "src/state/mod.rs").read_text(encoding="utf-8")
             body = source.split(f"pub struct {name} {{", 1)[1].split("\n}", 1)[0]
             fields = re.findall(r"^    (?:pub(?:\(crate\))? )?(\w+):", body, re.MULTILINE)

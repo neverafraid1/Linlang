@@ -16,7 +16,7 @@ mod metadata_queue;
 mod metadata_resume;
 mod mount_guard;
 mod scanner_service;
-mod scheduled_tasks;
+mod task_adapters;
 mod workers;
 
 #[cfg(test)]
@@ -30,6 +30,7 @@ use std::time::Duration;
 use emby_api::router::build_service;
 use emby_api::state::ApiState;
 use emby_app::direct_link::{DIRECT_LINK_SETTING_KEY, DirectLinkLoadFailure, DirectLinkService};
+use emby_app::tasks::{TaskScheduler, TaskSupervisor};
 use emby_app::types::ServerControl;
 use emby_core::{
     cache::RedisCache,
@@ -59,12 +60,12 @@ use tracing_subscriber::{
 };
 
 use crate::scanner_service::start_fs_watcher;
-use crate::scheduled_tasks::cancel_queued_scheduled_tasks;
+use crate::task_adapters::ServerTaskAdapters;
 use crate::workers::{
     prune_rolled_logs, resolve_log_retention_days, start_activity_updater,
     start_daily_maintenance_worker, start_log_retention_worker,
     start_orphaned_image_cache_retention_worker, start_playback_progress_updater,
-    start_rendered_image_cache_retention_worker, start_scheduled_task_runner, wait_for_shutdown,
+    start_rendered_image_cache_retention_worker, wait_for_shutdown,
 };
 
 #[cfg(not(target_env = "msvc"))]
@@ -466,7 +467,10 @@ async fn main() {
         emby_app::playback_reporting::PlaybackReportingState::new(playback_reporting_config),
     );
     let (server_control_tx, server_control_rx) = watch::channel(ServerControl::None);
+    let task_wiring = linlang_server::wiring::build_task_wiring(&app_state);
+    let task_service = task_wiring.service;
     let api_state = ApiState::new(app_state.clone(), Arc::clone(&transcode_manager))
+        .with_tasks(task_service.clone())
         .with_server_control(server_control_tx)
         .with_log_filter(log_filter)
         .with_clouddrive(Arc::clone(&clouddrive_service))
@@ -568,16 +572,23 @@ async fn main() {
     let mount_protection = Arc::new(std::sync::Mutex::new(
         mount_guard::MountProtectionState::with_settings_loaded(settings_loaded),
     ));
-    let (deleted_media_handle, scan_dispatcher_handle) = start_fs_watcher(
+    let (deleted_media_handle, scan_dispatcher_handle, scan_handle) = start_fs_watcher(
         fs_event_rx,
         app_state.clone(),
-        Arc::clone(&scrobble_state),
         Arc::clone(&mount_protection),
         worker_shutdown_rx.clone(),
     )
     .await;
-    let (scheduler_shutdown_tx, scheduler_shutdown_rx) = watch::channel(false);
-    let scheduler = start_scheduled_task_runner(app_state.clone(), scheduler_shutdown_rx);
+    let (task_shutdown_tx, task_shutdown_rx) = watch::channel(false);
+    let supervisor = TaskSupervisor::spawn(
+        task_service.clone(),
+        task_wiring.commands,
+        Arc::new(scan_handle),
+        Arc::new(ServerTaskAdapters::new(app_state.clone())),
+        Arc::clone(&scrobble_state),
+        task_shutdown_rx.clone(),
+    );
+    let scheduler = TaskScheduler::spawn(task_service.clone(), task_shutdown_rx);
     start_log_retention_worker(pool.clone(), log_dir.clone(), worker_shutdown_rx.clone());
     let _rendered_image_cache_handle = start_rendered_image_cache_retention_worker(
         config.cache_dir.clone(),
@@ -703,7 +714,8 @@ async fn main() {
     });
     let (result, ()) = tokio::join!(async { server.await }, async {
         let _ = shutdown_rx.await;
-        let _ = scheduler_shutdown_tx.send(true);
+        task_service.stop_accepting();
+        let _ = task_shutdown_tx.send(true);
         app_state.cancel_all_jobs(CancelReason::ServerShutdown);
         transcode_manager.shutdown_all().await;
     });
@@ -711,7 +723,15 @@ async fn main() {
         error!("Server error: {error}");
     }
 
-    drain_jobs_and_flush_workers(&app_state, scheduler, worker_shutdown_tx, flush_handles).await;
+    drain_jobs_and_flush_workers(
+        &app_state,
+        &task_service,
+        scheduler,
+        supervisor,
+        worker_shutdown_tx,
+        flush_handles,
+    )
+    .await;
 
     match *server_control_rx.borrow() {
         ServerControl::Restart => {
@@ -788,25 +808,43 @@ fn spawn_session_maintenance_worker(
 const ACTIVE_JOB_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const WORKER_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
+async fn stop_task_producer(
+    name: &'static str,
+    mut handle: tokio::task::JoinHandle<()>,
+    deadline: tokio::time::Instant,
+) {
+    match tokio::time::timeout_at(deadline, &mut handle).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => warn!(name, %error, "Scheduled task producer ended with an error"),
+        Err(_) => {
+            handle.abort();
+            warn!(name, "Timed out stopping scheduled task producer");
+        }
+    }
+}
+
 async fn drain_jobs_and_flush_workers(
     state: &AppState,
-    mut scheduler: tokio::task::JoinHandle<()>,
+    tasks: &emby_app::tasks::TaskService,
+    scheduler: tokio::task::JoinHandle<()>,
+    supervisor: tokio::task::JoinHandle<()>,
     worker_shutdown_tx: watch::Sender<bool>,
     flush_handles: impl IntoIterator<Item = (&'static str, tokio::task::JoinHandle<()>)>,
 ) {
     let started = tokio::time::Instant::now();
     let deadline = started + ACTIVE_JOB_SHUTDOWN_TIMEOUT;
-    // Settle existing claims immediately, then catch any batch already being claimed.
-    cancel_queued_scheduled_tasks(state);
-    match tokio::time::timeout_at(deadline, &mut scheduler).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => warn!(%error, "Scheduled task runner ended with an error"),
-        Err(_) => {
-            scheduler.abort();
-            warn!("Timed out stopping the scheduled task runner");
-        }
+    tasks.stop_accepting();
+    TaskSupervisor::settle_queued(tasks);
+    tokio::join!(
+        stop_task_producer("scheduler", scheduler, deadline),
+        stop_task_producer("supervisor", supervisor, deadline),
+    );
+    // A detached producer can still be committing after its caller exits.
+    let remaining = ACTIVE_JOB_SHUTDOWN_TIMEOUT.saturating_sub(started.elapsed());
+    if !tasks.wait_for_claims(remaining).await {
+        warn!("Timed out waiting for scheduled task claims during shutdown");
     }
-    cancel_queued_scheduled_tasks(state);
+    TaskSupervisor::settle_queued(tasks);
     let remaining = ACTIVE_JOB_SHUTDOWN_TIMEOUT.saturating_sub(started.elapsed());
     if !state.wait_for_active_jobs(remaining).await {
         warn!(

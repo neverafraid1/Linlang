@@ -1,4 +1,4 @@
-//! Background retention, batching, and scheduled-task workers.
+//! Background retention and batching workers.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -1319,82 +1319,6 @@ pub(crate) async fn flush_session_activity(
         }
         Err(error) => warn!("activity_updater: update failed, will retry: {error}"),
     }
-}
-
-/// Runs persisted ScheduledTaskService entries with interval, daily, weekly,
-/// or startup triggers. Actual work still goes through the same serialized
-/// scanner and marker paths used by the rest of the server, so a scheduled
-/// scan cannot race a watcher scan.
-pub(crate) fn start_scheduled_task_runner(
-    state: AppState,
-    mut shutdown_rx: watch::Receiver<bool>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        const MAX_SCHEDULE_SLEEP: Duration = Duration::from_secs(3_600);
-        const ERROR_RETRY_DELAY: Duration = Duration::from_secs(15);
-
-        loop {
-            if *shutdown_rx.borrow() {
-                break;
-            }
-            // Enable the schedule notification listener before querying
-            // PostgreSQL so a trigger update or task completion concurrent with
-            // this pass immediately triggers a re-check.
-            let notified = state.scheduled_tasks_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-
-            if let Err(error) =
-                emby_db::repo::tasks::dispatch_due_tasks(&state, &mut shutdown_rx).await
-            {
-                warn!("Cannot dispatch due scheduled tasks: {error}");
-                tokio::select! {
-                    _ = wait_for_shutdown(&mut shutdown_rx) => break,
-                    _ = notified => {}
-                    _ = tokio::time::sleep(ERROR_RETRY_DELAY) => {}
-                }
-                continue;
-            }
-            if *shutdown_rx.borrow() {
-                break;
-            }
-
-            let next_due = tokio::select! {
-                _ = wait_for_shutdown(&mut shutdown_rx) => break,
-                delay = emby_db::repo::tasks::next_due_delay_secs(&state.db) => delay,
-            };
-            match next_due {
-                Ok(Some(delay_secs)) => {
-                    let wait = if !delay_secs.is_finite() || delay_secs <= 0.0 {
-                        // Guard against a tight spin if a due row remained idle
-                        // for any transient reason.
-                        Duration::from_millis(100)
-                    } else {
-                        Duration::from_secs_f64(delay_secs).min(MAX_SCHEDULE_SLEEP)
-                    };
-                    tokio::select! {
-                        _ = wait_for_shutdown(&mut shutdown_rx) => break,
-                        _ = notified => {}
-                        _ = tokio::time::sleep(wait) => {}
-                    }
-                }
-                Ok(None) => {
-                    tokio::select! {
-                        _ = wait_for_shutdown(&mut shutdown_rx) => break,
-                        _ = notified => {}
-                    }
-                }
-                Err(error) => {
-                    warn!("Cannot determine next scheduled task due time: {error}");
-                    tokio::select! {
-                        _ = wait_for_shutdown(&mut shutdown_rx) => break,
-                        _ = notified => {}
-                        _ = tokio::time::sleep(ERROR_RETRY_DELAY) => {}
-                    }
-                }
-            }
-        }
-    })
 }
 
 #[cfg(test)]

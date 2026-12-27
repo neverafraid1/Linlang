@@ -1296,6 +1296,7 @@ dependencies = [
  "emby-db",
  "emby-media",
  "emby-metadata",
+ "linlang-server",
  "reqwest",
  "serde_json",
  "sqlx",

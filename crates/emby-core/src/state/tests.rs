@@ -65,25 +65,6 @@ fn local_session_cache_prunes_expired_entries_at_its_limit() {
 }
 
 #[tokio::test]
-async fn claimed_task_stays_registered_and_active_across_queue_handoff() {
-    let state = test_state();
-    let key = "RefreshLibrary";
-    state.track_claimed_task(key);
-    assert!(!state.wait_for_active_jobs(std::time::Duration::ZERO).await);
-    assert!(state.cancel_running_task(key));
-    let claim = state.take_claimed_task(key).unwrap();
-    assert!(state.take_claimed_task(key).is_none());
-    assert!(!state.wait_for_active_jobs(std::time::Duration::ZERO).await);
-    assert_eq!(
-        *claim.cancel_rx.borrow(),
-        Some(super::CancelReason::UserRequested)
-    );
-    drop(claim);
-    assert!(!state.cancel_running_task(key));
-    assert!(state.wait_for_active_jobs(std::time::Duration::ZERO).await);
-}
-
-#[tokio::test]
 async fn task_cancellation_guard_signals_and_cleans_up_channel() {
     let state = test_state();
     let (mut rx, guard) = state.register_task_cancellation("markers");

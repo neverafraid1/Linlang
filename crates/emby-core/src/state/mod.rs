@@ -437,17 +437,12 @@ pub struct AppState {
     /// libraries or their realtime/auto-refresh options change.
     pub library_watchers_notify: Arc<Notify>,
 
-    /// Wakes the scheduled-task runner immediately when triggers change or a
-    /// scheduled task finishes and computes a new `next_run_at`.
-    pub scheduled_tasks_notify: Arc<Notify>,
-
     /// Wakes the metadata scrape resume worker when new durable scrape rows
     /// are enqueued or deferred so an empty queue incurs zero idle wakeups.
     pub scrape_queue_notify: Arc<Notify>,
 
     job_cancellations: JobCancellationRegistry,
     active_jobs: ActiveJobTracker,
-    claimed_tasks: Arc<DashMap<String, ClaimedTask>>,
 
     /// 活跃会话上报通道：auth 中间件每次命中缓存时尝试发送 session id，
     /// 后台任务批量更新 last_activity_date，避免每次请求都写数据库。
@@ -565,11 +560,9 @@ impl AppState {
             pending_tv_orphan_prunes: Arc::new(DashMap::new()),
             fs_event_tx,
             library_watchers_notify: Arc::new(Notify::new()),
-            scheduled_tasks_notify: Arc::new(Notify::new()),
             scrape_queue_notify: Arc::new(Notify::new()),
             job_cancellations: JobCancellationRegistry::new(),
             active_jobs: ActiveJobTracker::new(),
-            claimed_tasks: Arc::new(DashMap::new()),
             activity_tx,
             playback_progress_tx,
             webhook_tx: None,

@@ -20,6 +20,7 @@ emby-core = { path = "../crates/emby-core" }
 emby-db = { path = "../crates/emby-db" }
 emby-media = { path = "../crates/emby-media", features = ["native-probe"] }
 emby-metadata = { path = "../crates/emby-metadata" }
+linlang-server = { path = "../crates/emby-server", features = ["native-probe"] }
 async-trait = { workspace = true }
 axum = { workspace = true }
 chrono = { workspace = true }

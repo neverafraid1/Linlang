@@ -257,7 +257,8 @@ pub async fn enqueue_scrape_queue_items(
                ORDER BY i.item_id
                ON CONFLICT (item_id) DO UPDATE SET
                    name = EXCLUDED.name, item_type = EXCLUDED.item_type,
-                   production_year = EXCLUDED.production_year, media_path = EXCLUDED.media_path,
+                   production_year = EXCLUDED.production_year,
+                   media_path = CASE WHEN q.item_id = ANY($2::bigint[]) THEN COALESCE(q.media_path, EXCLUDED.media_path) ELSE EXCLUDED.media_path END,
                    nfo_path = CASE WHEN q.item_id = ANY($2::bigint[]) THEN q.nfo_path ELSE EXCLUDED.nfo_path END,
                    image_paths = CASE WHEN q.item_id = ANY($2::bigint[]) THEN q.image_paths ELSE EXCLUDED.image_paths END,
                    force_title_search = EXCLUDED.force_title_search OR q.force_title_search,

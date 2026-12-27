@@ -740,6 +740,116 @@ async fn synthetic_series_enqueue_after_rename_preserves_only_rewritten_assets()
     scrape_tracking::complete_scrape_queue_item(&pool, item_id).await?;
     assert_eq!(enqueue().await?, 1);
     assert_eq!(queued_paths().await?, ("/new/Show".into(), None, json!([])));
+
+    // Distinct primary (/tv1 -> /tv3) vs secondary discovery (/tv2) folders for both
+    // synthetic Series and Season must keep media_path coherent with preserved /tv2 assets.
+    let mut split_series =
+        empty_media_insert(format!("{}-split", series.name), "Series", library_id);
+    split_series.is_folder = true;
+    split_series.is_synthetic = true;
+    split_series.path = Some("/tv1/Show".into());
+    let split_series_id = items::insert(&pool, &split_series).await?;
+
+    let mut split_season = empty_media_insert("Season 1".into(), "Season", library_id);
+    split_season.parent_id = Some(split_series_id);
+    split_season.series_id = Some(split_series_id);
+    split_season.index_number = Some(1);
+    split_season.is_folder = true;
+    split_season.is_synthetic = true;
+    split_season.path = Some("/tv1/Show/Season 1".into());
+    let split_season_id = items::insert(&pool, &split_season).await?;
+
+    let secondary_discovery = [
+        ScrapeQueueItem {
+            item_id: split_series_id,
+            library_id,
+            item_type: "Series".into(),
+            name: split_series.name.clone(),
+            observed_version_path: Some("/tv1/Show".into()),
+            media_path: Some("/tv2/Show".into()),
+            nfo_path: Some("/tv2/Show/tvshow.nfo".into()),
+            image_paths: vec!["/tv2/Show/poster.jpg".into()],
+            ..Default::default()
+        },
+        ScrapeQueueItem {
+            item_id: split_season_id,
+            library_id,
+            item_type: "Season".into(),
+            name: split_season.name.clone(),
+            observed_version_path: Some("/tv1/Show/Season 1".into()),
+            media_path: Some("/tv2/Show/Season 1".into()),
+            nfo_path: Some("/tv2/Show/Season 1/season.nfo".into()),
+            image_paths: vec!["/tv2/Show/Season 1/poster.jpg".into()],
+            ..Default::default()
+        },
+    ];
+    assert_eq!(
+        scrape_tracking::enqueue_scrape_queue_items(&pool, &secondary_discovery).await?,
+        2
+    );
+
+    let stale_primary_snapshot = [
+        ScrapeQueueItem {
+            item_id: split_series_id,
+            library_id,
+            item_type: "Series".into(),
+            name: split_series.name,
+            observed_version_path: Some("/tv1/Show".into()),
+            media_path: Some("/tv1/Show".into()),
+            nfo_path: Some("/tv1/Show/tvshow.nfo".into()),
+            image_paths: vec!["/tv1/Show/poster.jpg".into()],
+            ..Default::default()
+        },
+        ScrapeQueueItem {
+            item_id: split_season_id,
+            library_id,
+            item_type: "Season".into(),
+            name: split_season.name,
+            observed_version_path: Some("/tv1/Show/Season 1".into()),
+            media_path: Some("/tv1/Show/Season 1".into()),
+            nfo_path: Some("/tv1/Show/Season 1/season.nfo".into()),
+            image_paths: vec!["/tv1/Show/Season 1/poster.jpg".into()],
+            ..Default::default()
+        },
+    ];
+    let split_renamed =
+        items::migrate_renamed_directory_paths(&pool, library_id, "/tv1", "/tv3").await?;
+    assert_eq!(split_renamed.affected_ids.len(), 2);
+
+    // Late arrival of the pre-rename /tv1 scan snapshot must not overwrite /tv2 media_path
+    // with /tv3 while retaining /tv2 NFO and image companions.
+    assert_eq!(
+        scrape_tracking::enqueue_scrape_queue_items(&pool, &stale_primary_snapshot).await?,
+        2
+    );
+    let fetch_queued = |id: i64| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, Option<String>, serde_json::Value)>(
+                "SELECT media_path, nfo_path, image_paths FROM metadata_scrape_queue WHERE item_id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+        }
+    };
+    assert_eq!(
+        fetch_queued(split_series_id).await?,
+        (
+            "/tv2/Show".into(),
+            Some("/tv2/Show/tvshow.nfo".into()),
+            json!(["/tv2/Show/poster.jpg"]),
+        )
+    );
+    assert_eq!(
+        fetch_queued(split_season_id).await?,
+        (
+            "/tv2/Show/Season 1".into(),
+            Some("/tv2/Show/Season 1/season.nfo".into()),
+            json!(["/tv2/Show/Season 1/poster.jpg"]),
+        )
+    );
+
     libraries::delete(&pool, library_id).await?;
     Ok(())
 }

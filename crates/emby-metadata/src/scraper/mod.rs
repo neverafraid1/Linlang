@@ -902,7 +902,7 @@ impl<'a> SeriesLookup<'a> {
         }
     }
 
-    async fn get(&self) -> sqlx::Result<Option<&SeriesContext>> {
+    async fn get(&self) -> AppResult<Option<&SeriesContext>> {
         self.row
             .get_or_try_init(|| async {
                 emby_db::repo::items::series_hierarchy(self.pool, self.item_id)
@@ -913,7 +913,7 @@ impl<'a> SeriesLookup<'a> {
             .map(Option::as_ref)
     }
 
-    async fn key(&self, media_type: MediaType, provider: &str) -> sqlx::Result<Option<String>> {
+    async fn key(&self, media_type: MediaType, provider: &str) -> AppResult<Option<String>> {
         let Some(row) = self.get().await? else {
             return Ok(None);
         };

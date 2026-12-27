@@ -800,6 +800,7 @@ mod tests {
             ("Completed", "Completed", json!(summary)),
             ("Cancelled", "Cancelled", Value::Null),
         ] {
+            let created_at = Utc::now();
             let row = import_jobs::EmbyImportJobRow {
                 id,
                 scope: "Libraries".into(),
@@ -815,8 +816,8 @@ mod tests {
                 failed: 5,
                 message: "Import".into(),
                 error: None,
-                summary_json,
-                created_at: Utc::now(),
+                summary_json: summary_json.clone(),
+                created_at,
                 started_at: None,
                 completed_at: None,
             };
@@ -828,8 +829,34 @@ mod tests {
                 state: library_state.into(),
                 error: None,
             };
-            let mut expected = json!(row);
-            expected["Libraries"] = json!([library]);
+            let expected = json!({
+                "Id": id,
+                "Scope": "Libraries",
+                "SourceUrl": "http://localhost/",
+                "State": state,
+                "Phase": "library",
+                "CurrentName": null,
+                "CurrentType": null,
+                "Processed": 1,
+                "Total": 2,
+                "Imported": 3,
+                "Skipped": 4,
+                "Failed": 5,
+                "Message": "Import",
+                "Error": null,
+                "SummaryJson": summary_json,
+                "CreatedAt": created_at,
+                "StartedAt": null,
+                "CompletedAt": null,
+                "Libraries": [{
+                    "JobId": id,
+                    "SourceLibraryId": "42",
+                    "Name": "Movies",
+                    "CollectionType": "movies",
+                    "State": library_state,
+                    "Error": null,
+                }],
+            });
             let job = job_details(row, vec![job_library(library)?])?;
             assert_eq!(json!(job), expected);
         }

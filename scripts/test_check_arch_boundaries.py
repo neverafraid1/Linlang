@@ -473,6 +473,45 @@ const EXAMPLE: &str = r#"#[allow(clippy::cognitive_complexity)]"#;
             self.assert_violation(src_path, 1, rule)
             (self.root / src_path).unlink()
 
+        self.write("tests/Cargo.toml", "[dependencies]\nsea-orm = { workspace = true }")
+        self.assert_violation("tests/Cargo.toml", 2, "tests-manifest")
+        (self.root / "tests/Cargo.toml").unlink()
+
+        self.write("tests/leak_test.rs", "use sea_orm::EntityTrait;")
+        self.assert_violation("tests/leak_test.rs", 1, "tests-no-sea-orm")
+        (self.root / "tests/leak_test.rs").unlink()
+
+    def test_app_forbids_sqlx_api_forbids_db_tx_and_migrated_repos_enforce_guards(self) -> None:
+        self.write(f"{APP}/Cargo.toml", "[dependencies]\nsqlx = { workspace = true }")
+        self.assert_violation(f"{APP}/Cargo.toml", 2, "emby-app-manifest")
+        self.write(f"{APP}/Cargo.toml", '[dependencies]\nemby-db = { path = "../emby-db" }')
+
+        self.write(f"{APP}/src/leak.rs", "use sqlx::PgPool;")
+        self.assert_violation(f"{APP}/src/leak.rs", 1, "emby-app-no-http")
+        (self.root / f"{APP}/src/leak.rs").unlink()
+
+        self.write(f"{ROUTES}/tx_leak.rs", "async fn f() { let _ = emby_db::begin_tx(todo!()); }")
+        self.assert_violation(f"{ROUTES}/tx_leak.rs", 1, "emby-api-no-db-tx")
+        (self.root / f"{ROUTES}/tx_leak.rs").unlink()
+
+        repo_file = "crates/emby-db/src/repo/settings.rs"
+        self.write(repo_file, 'fn f() { let _ = sqlx::query("SELECT 1"); }')
+        self.assert_violation(repo_file, 1, "migrated-repo-no-sqlx")
+
+        self.write(
+            repo_file,
+            'fn f() { let _ = Statement::from_sql_and_values(DbBackend::Postgres, "SELECT 1", []); }',
+        )
+        self.assert_violation(repo_file, 1, "repo-raw-sql-guard")
+
+        self.write(
+            repo_file,
+            "// arch-guard: allow-raw-sql(unit test fixture)\n"
+            'fn f() { let _ = Statement::from_sql_and_values(DbBackend::Postgres, "SELECT 1", []); }',
+        )
+        self.assert_clean()
+        (self.root / repo_file).unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

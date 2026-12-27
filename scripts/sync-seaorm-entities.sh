@@ -87,8 +87,8 @@ sea-orm-cli generate entity \
 cargo fmt --package emby-db
 
 generated_files=("$GENERATED_DIR"/*.rs)
-if (( ${#generated_files[@]} < 40 )); then
-  echo "Expected at least 40 generated entity files in $GENERATED_DIR, got ${#generated_files[@]}" >&2
+if (( ${#generated_files[@]} < 42 )); then
+  echo "Expected at least 42 generated entity files in $GENERATED_DIR, got ${#generated_files[@]}" >&2
   exit 1
 fi
 

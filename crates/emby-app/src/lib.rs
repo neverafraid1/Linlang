@@ -7,6 +7,7 @@ pub mod bif;
 pub mod cover_generator;
 pub mod direct_link;
 pub mod emby_migration;
+pub mod enhancements;
 pub mod external_lists;
 pub mod http_client;
 pub mod image_store;

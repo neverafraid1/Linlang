@@ -4,8 +4,8 @@ use chrono::Utc;
 use emby_core::error::AppResult;
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    ColumnTrait, Condition, ConnectionTrait, DbBackend, EntityTrait, JoinType, QueryFilter,
-    QueryOrder, QuerySelect, RelationTrait, Statement, TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, DerivePartialModel, EntityTrait, JoinType,
+    QueryFilter, QueryOrder, QuerySelect, RelationTrait, TransactionTrait,
     sea_query::Expr,
 };
 use serde_json::Value as JsonValue;
@@ -71,12 +71,32 @@ pub async fn list_ids(pool: &PgPool) -> AppResult<Vec<i64>> {
         .map_err(orm_err)
 }
 
+#[derive(Debug, DerivePartialModel)]
+#[sea_orm(entity = "Libraries")]
+struct LibraryTypePartial {
+    id: i64,
+    r#type: String,
+    paths: JsonValue,
+    options: JsonValue,
+}
+
 pub async fn list_ids_and_types(pool: &PgPool) -> AppResult<Vec<(i64, bool)>> {
-    let rows = get_all(pool).await?;
+    let rows = Libraries::find()
+        .order_by_asc(Column::Name)
+        .into_partial_model::<LibraryTypePartial>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
     Ok(rows
         .into_iter()
         .map(|row| {
-            let is_sys = is_system_boxsets_library(&row);
+            let is_sys = row.r#type.eq_ignore_ascii_case("boxsets")
+                && row
+                    .options
+                    .get(SYSTEM_BOXSETS_OPTION_KEY)
+                    .and_then(JsonValue::as_bool)
+                    == Some(true)
+                && row.paths.as_array().is_some_and(Vec::is_empty);
             (row.id, is_sys)
         })
         .collect())
@@ -120,13 +140,7 @@ pub async fn ensure_system_boxsets_library(pool: &PgPool) -> AppResult<(Option<L
     }
 
     let tx = db.begin().await.map_err(orm_err)?;
-    // arch-guard: allow-raw-sql(PostgreSQL transaction-scoped advisory lock pg_advisory_xact_lock)
-    let lock_stmt = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        "SELECT pg_advisory_xact_lock($1)",
-        [SYSTEM_BOXSETS_ADVISORY_LOCK_KEY.into()],
-    );
-    tx.execute_raw(lock_stmt).await.map_err(orm_err)?;
+    super::lock_int_advisory_orm(&tx, SYSTEM_BOXSETS_ADVISORY_LOCK_KEY).await?;
 
     if let Some(row) = find_first_boxsets_library(&tx).await? {
         tx.commit().await.map_err(orm_err)?;

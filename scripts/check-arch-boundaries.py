@@ -26,10 +26,41 @@ LOWER_CRATES = (
 )
 NON_DB_LOWER_CRATES = tuple(crate for crate in LOWER_CRATES if crate != "emby-db")
 DEPENDENCY_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
+MIGRATED_SEAORM_REPOS = (
+    "activity.rs",
+    "api_keys.rs",
+    "devices.rs",
+    "episode_catalog.rs",
+    "import_jobs.rs",
+    "libraries.rs",
+    "notifications.rs",
+    "posterizarr.rs",
+    "scrape_tracking.rs",
+    "scrobble.rs",
+    "sessions.rs",
+    "settings.rs",
+    "tasks.rs",
+    "track_selections.rs",
+    "users.rs",
+)
+FORBIDDEN_MIGRATED_SQLX_ITEMS = frozenset({
+    "query",
+    "query_as",
+    "query_scalar",
+    "QueryBuilder",
+    "Transaction",
+    "Executor",
+    "FromRow",
+})
+SEAORM_RAW_SQL_CALLS = frozenset({
+    "from_sql_and_values",
+    "from_string",
+    "execute_unprepared",
+})
 MANIFEST_RULES = {
     "emby-app": (
         "emby-app-manifest",
-        {"axum", "tower", "tower-http", "emby-api", "linlang-server", "sea-orm"},
+        {"axum", "tower", "tower-http", "emby-api", "linlang-server", "sea-orm", "sqlx"},
     ),
     "emby-api": (
         "emby-api-manifest",
@@ -44,7 +75,7 @@ MANIFEST_RULES = {
 }
 SOURCE_RULES = {
     "emby-api": ("emby-api-no-sqlx", {"sqlx", "sea_orm"}),
-    "emby-app": ("emby-app-no-http", {"axum", "tower", "tower_http", "sea_orm"}),
+    "emby-app": ("emby-app-no-http", {"axum", "tower", "tower_http", "sea_orm", "sqlx"}),
     "emby-server": ("non-db-no-sea-orm", {"sea_orm"}),
     **{crate: ("non-db-no-sea-orm", {"sea_orm"}) for crate in NON_DB_LOWER_CRATES},
 }
@@ -177,6 +208,20 @@ def manifest_violations(root: Path):
                 line = dependency_line(source, keys)
                 alias = f" (as {name})" if name != package else ""
                 yield path, line, rule, f"{crate} must not depend on {package}{alias}"
+
+    tests_manifest = root / "tests" / "Cargo.toml"
+    if tests_manifest.is_file():
+        source = tests_manifest.read_text(encoding="utf-8")
+        try:
+            manifest = tomllib.loads(source)
+        except tomllib.TOMLDecodeError as error:
+            yield tests_manifest, 1, "tests-manifest", f"invalid Cargo manifest: {error}"
+        else:
+            for keys, package in dependencies(manifest, inherited):
+                name = keys[-1]
+                if name == "sea-orm" or package == "sea-orm":
+                    line = dependency_line(source, keys)
+                    yield tests_manifest, line, "tests-manifest", "tests must not depend on sea-orm"
 
 
 def lex(source: str) -> tuple[list[str], list[int]]:
@@ -340,6 +385,125 @@ def source_violations(root: Path, ceiling: int):
         path, line = exemptions[ceiling]
         message = f"found {len(exemptions)} cognitive_complexity exemptions, maximum {ceiling}"
         yield path, line, "emby-api-route-complexity-ceiling", message
+
+    yield from api_tx_violations(root)
+    yield from tests_source_violations(root)
+    yield from migrated_repo_violations(root)
+
+
+def api_tx_violations(root: Path):
+    """Forbid direct emby_db::begin_tx / DbTransaction orchestration inside emby-api."""
+    src = root / "crates" / "emby-api" / "src"
+    if not src.is_dir():
+        return
+    modules = {}
+    parsed = {}
+    for path in sorted(src.rglob("*.rs")):
+        words, lines = lex(path.read_text(encoding="utf-8"))
+        pairs = delimiter_pairs(words)
+        parsed[path] = (words, lines, pairs)
+        directory = path.parent
+        if path.name != "mod.rs" and path not in (src / "lib.rs", src / "main.rs"):
+            directory = path.with_suffix("")
+        modules[path] = list(module_declarations(words, pairs, directory, path.parent))
+    excluded = test_only_modules(src, modules)
+    tx_symbols = {"begin_tx", "DbTransaction"}
+    for path, (words, lines, pairs) in parsed.items():
+        if path in excluded:
+            continue
+        i = 0
+        while i < len(words):
+            word = words[i]
+            if word == "#":
+                attr_end, attrs = attributes(words, pairs, i)
+                if any(test_only(attr) or attr[:3] == ["tokio", "::", "test"] for _, _, attr in attrs):
+                    i = skip_test_item(words, pairs, attr_end, attrs[0][1])
+                    continue
+            if (
+                word == "emby_db"
+                and words[i + 1:i + 2] == ["::"]
+                and words[i + 2:i + 3]
+                and words[i + 2] in tx_symbols
+            ):
+                sym = words[i + 2]
+                yield path, lines[i], "emby-api-no-db-tx", f"emby-api must delegate {sym} transactions to emby-app"
+            elif word == "use" and "emby_db" in words[i:min(len(words), i + 16)]:
+                j = i + 1
+                while j < len(words) and words[j] != ";":
+                    if words[j] in tx_symbols:
+                        yield path, lines[j], "emby-api-no-db-tx", f"emby-api must delegate {words[j]} transactions to emby-app"
+                    j += 1
+            i += 1
+
+
+def tests_source_violations(root: Path):
+    """Forbid sea_orm imports/usages in workspace integration tests."""
+    tests_dir = root / "tests"
+    if not tests_dir.is_dir():
+        return
+    for path in sorted(tests_dir.rglob("*.rs")):
+        words, lines = lex(path.read_text(encoding="utf-8"))
+        pairs = delimiter_pairs(words)
+        imports = set()
+        for i, word in enumerate(words):
+            if word == "use":
+                imports.update(use_roots(words, pairs, i + 1))
+            elif word == "extern" and words[i + 1:i + 2] == ["crate"]:
+                imports.add(i + 2)
+            elif word == "sea_orm" and (i in imports or words[i + 1:i + 2] == ["::"]):
+                yield path, lines[i], "tests-no-sea-orm", "tests must not reference sea_orm"
+
+
+def migrated_repo_violations(root: Path):
+    """Protect migrated SeaORM repos from sqlx query regressions and enforce allow-raw-sql guards."""
+    repo_dir = root / "crates" / "emby-db" / "src" / "repo"
+    if not repo_dir.is_dir():
+        return
+
+    for filename in MIGRATED_SEAORM_REPOS:
+        path = repo_dir / filename
+        if not path.is_file():
+            continue
+        words, lines = lex(path.read_text(encoding="utf-8"))
+        for i, word in enumerate(words):
+            if word == "trusted_sql" and words[i + 1:i + 2] == ["!"]:
+                yield path, lines[i], "migrated-repo-no-sqlx", f"{filename} must not use trusted_sql!"
+            elif word == "sqlx" and words[i + 1:i + 2] == ["::"]:
+                nxt = words[i + 2] if i + 2 < len(words) else ""
+                if nxt in FORBIDDEN_MIGRATED_SQLX_ITEMS:
+                    yield path, lines[i], "migrated-repo-no-sqlx", f"{filename} must not use sqlx::{nxt}"
+            elif word == "use":
+                j = i + 1
+                saw_sqlx = False
+                while j < len(words) and words[j] != ";":
+                    if words[j] == "sqlx":
+                        saw_sqlx = True
+                    elif saw_sqlx and words[j] in FORBIDDEN_MIGRATED_SQLX_ITEMS:
+                        yield path, lines[j], "migrated-repo-no-sqlx", f"{filename} must not import sqlx::{words[j]}"
+                    j += 1
+
+    for path in sorted(repo_dir.rglob("*.rs")):
+        raw_lines = path.read_text(encoding="utf-8").splitlines()
+        words, lines = lex("\n".join(raw_lines))
+        for i, word in enumerate(words):
+            is_raw_call = (
+                word in SEAORM_RAW_SQL_CALLS
+                and i > 0
+                and words[i - 1] in ("::", ".")
+                and words[i + 1:i + 2] == ["("]
+            )
+            if not is_raw_call:
+                continue
+            line_no = lines[i]
+            window_start = max(0, line_no - 6)
+            window = "\n".join(raw_lines[window_start:line_no])
+            if "arch-guard: allow-raw-sql(" not in window:
+                yield (
+                    path,
+                    line_no,
+                    "repo-raw-sql-guard",
+                    f"{word}() requires adjacent '// arch-guard: allow-raw-sql(<reason>)' comment",
+                )
 
 
 def main(

@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     entities::{
-        collections, images, server_settings, user_images,
+        collections, images, user_images,
         users::{ActiveModel, Column, Entity as Users, Model},
     },
     models::UserRow,
@@ -373,13 +373,7 @@ const INITIAL_ADMIN_LOCK_ID: i64 = 5_274_103_641_991;
 
 async fn begin_admin_transaction(pool: &PgPool) -> AppResult<DatabaseTransaction> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    // arch-guard: allow-raw-sql(PostgreSQL transaction-scoped advisory lock pg_advisory_xact_lock)
-    let stmt = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        "SELECT pg_advisory_xact_lock($1)",
-        [INITIAL_ADMIN_LOCK_ID.into()],
-    );
-    tx.execute_raw(stmt).await.map_err(orm_err)?;
+    super::lock_int_advisory_orm(&tx, INITIAL_ADMIN_LOCK_ID).await?;
     Ok(tx)
 }
 
@@ -429,10 +423,10 @@ async fn apply_policy_and_revoke_sessions_in_tx(
     policy: &JsonValue,
     revoke_all_tokens: bool,
     enabled_devices: Option<&[String]>,
-) -> AppResult<UserRow> {
-    let row = persist_user_json(tx, id, UserJsonUpdate::Policy(policy))
-        .await?
-        .ok_or(sqlx::Error::RowNotFound)?;
+) -> AppResult<Option<UserRow>> {
+    let Some(row) = persist_user_json(tx, id, UserJsonUpdate::Policy(policy)).await? else {
+        return Ok(None);
+    };
 
     if revoke_all_tokens {
         // arch-guard: allow-raw-sql(atomic DELETE USING + UPDATE CTE revoking all user session tokens)
@@ -476,7 +470,7 @@ async fn apply_policy_and_revoke_sessions_in_tx(
         );
         tx.execute_raw(stmt).await.map_err(orm_err)?;
     }
-    Ok(row)
+    Ok(Some(row))
 }
 
 /// Atomically persist a policy update while guaranteeing the server never loses
@@ -501,9 +495,13 @@ pub async fn update_policy_and_revoke_sessions_guarded(
         return Ok(UpdateUserPolicyResult::LastActiveAdmin);
     }
 
-    let row =
+    let Some(row) =
         apply_policy_and_revoke_sessions_in_tx(&tx, id, policy, revoke_all_tokens, enabled_devices)
-            .await?;
+            .await?
+    else {
+        tx.rollback().await.map_err(orm_err)?;
+        return Ok(UpdateUserPolicyResult::NotFound);
+    };
     tx.commit().await.map_err(orm_err)?;
     Ok(UpdateUserPolicyResult::Updated(row))
 }
@@ -649,10 +647,7 @@ pub async fn get_name_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<String>
 
 async fn lock_forgot_password_pin_tx(pool: &PgPool) -> AppResult<DatabaseTransaction> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    // arch-guard: allow-raw-sql(PostgreSQL transaction-scoped advisory lock on forgot_password_pin key)
-    tx.execute_unprepared("SELECT pg_advisory_xact_lock(hashtext('forgot_password_pin'))")
-        .await
-        .map_err(orm_err)?;
+    super::lock_text_advisory_orm(&tx, "forgot_password_pin").await?;
     Ok(tx)
 }
 
@@ -663,14 +658,7 @@ where
     F: FnOnce(Option<String>) -> AppResult<String>,
 {
     let tx = lock_forgot_password_pin_tx(pool).await?;
-    let existing = server_settings::Entity::find_by_id("forgot_password_pin")
-        .select_only()
-        .column(server_settings::Column::Value)
-        .lock_exclusive()
-        .into_tuple::<String>()
-        .one(&tx)
-        .await
-        .map_err(orm_err)?;
+    let existing = super::settings::get_locked_on(&tx, "forgot_password_pin").await?;
     let encoded = updater(existing)?;
     super::settings::set_on(&tx, "forgot_password_pin", &encoded).await?;
     tx.commit().await.map_err(orm_err)?;
@@ -699,14 +687,7 @@ where
     F: FnOnce(String) -> AppResult<PasswordResetRedeemDecision>,
 {
     let tx = lock_forgot_password_pin_tx(pool).await?;
-    let raw = server_settings::Entity::find_by_id("forgot_password_pin")
-        .select_only()
-        .column(server_settings::Column::Value)
-        .lock_exclusive()
-        .into_tuple::<String>()
-        .one(&tx)
-        .await
-        .map_err(orm_err)?;
+    let raw = super::settings::get_locked_on(&tx, "forgot_password_pin").await?;
     let Some(raw) = raw else {
         tx.rollback().await.map_err(orm_err)?;
         return Ok(PasswordResetRedeemResult::NoActivePin);
@@ -714,11 +695,7 @@ where
 
     match evaluator(raw)? {
         PasswordResetRedeemDecision::InvalidDelete => {
-            server_settings::Entity::delete_many()
-                .filter(server_settings::Column::Key.eq("forgot_password_pin"))
-                .exec(&tx)
-                .await
-                .map_err(orm_err)?;
+            super::settings::delete_on(&tx, "forgot_password_pin").await?;
             tx.commit().await.map_err(orm_err)?;
             Ok(PasswordResetRedeemResult::DeletedInvalidOrExhausted)
         }
@@ -728,36 +705,36 @@ where
             Ok(PasswordResetRedeemResult::FailedAttemptRecorded)
         }
         PasswordResetRedeemDecision::ClearPasswords(user_ids) => {
-            let mut reset_targets = Vec::new();
-            for user_id in user_ids {
-                if let Some((uid, user_name)) = Users::find_by_id(user_id)
+            let mut reset_names = Vec::new();
+            if !user_ids.is_empty() {
+                let found: Vec<(Uuid, String)> = Users::find()
                     .select_only()
                     .columns([Column::Id, Column::Name])
+                    .filter(crate::orm::col_eq_any(Column::Id, user_ids.clone()))
                     .into_tuple::<(Uuid, String)>()
-                    .one(&tx)
-                    .await
-                    .map_err(orm_err)?
-                {
-                    reset_targets.push((uid, user_name));
-                }
-            }
-            for (uid, _) in &reset_targets {
-                Users::update_many()
-                    .col_expr(Column::PasswordHash, Expr::val(String::new()))
-                    .filter(Column::Id.eq(*uid))
-                    .exec(&tx)
+                    .all(&tx)
                     .await
                     .map_err(orm_err)?;
+                if !found.is_empty() {
+                    let target_ids: Vec<Uuid> = found.iter().map(|(uid, _)| *uid).collect();
+                    Users::update_many()
+                        .col_expr(Column::PasswordHash, Expr::val(String::new()))
+                        .filter(crate::orm::col_eq_any(Column::Id, target_ids))
+                        .exec(&tx)
+                        .await
+                        .map_err(orm_err)?;
+                    let by_id: std::collections::HashMap<Uuid, String> =
+                        found.into_iter().collect();
+                    for uid in user_ids {
+                        if let Some(name) = by_id.get(&uid) {
+                            reset_names.push(name.clone());
+                        }
+                    }
+                }
             }
-            server_settings::Entity::delete_many()
-                .filter(server_settings::Column::Key.eq("forgot_password_pin"))
-                .exec(&tx)
-                .await
-                .map_err(orm_err)?;
+            super::settings::delete_on(&tx, "forgot_password_pin").await?;
             tx.commit().await.map_err(orm_err)?;
-            Ok(PasswordResetRedeemResult::ResetUsers(
-                reset_targets.into_iter().map(|(_, name)| name).collect(),
-            ))
+            Ok(PasswordResetRedeemResult::ResetUsers(reset_names))
         }
     }
 }

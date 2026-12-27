@@ -255,7 +255,7 @@ pub enum LockFreeMaintenanceOp {
 }
 
 impl LockFreeMaintenanceOp {
-    pub const fn sql(self) -> &'static str {
+    pub(crate) const fn sql(self) -> &'static str {
         match self {
             Self::AnalyzeMediaEntities => "ANALYZE media_entities",
             Self::AnalyzeMediaVersions => "ANALYZE media_versions",
@@ -267,6 +267,10 @@ impl LockFreeMaintenanceOp {
             Self::VacuumAnalyzeSessions => "VACUUM (ANALYZE) sessions",
             Self::VacuumAnalyzePlaybackActivity => "VACUUM (ANALYZE) playback_activity",
         }
+    }
+
+    pub const fn label(self) -> &'static str {
+        self.sql()
     }
 
     /// Returns the `public` table name for pure `ANALYZE` operations so daily

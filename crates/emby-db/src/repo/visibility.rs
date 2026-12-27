@@ -1,0 +1,262 @@
+//! Leaf visibility & parental-rating filter builders shared across `emby-db`
+//! repositories without upward dependencies on `repo::items`.
+
+use sqlx::{Postgres, QueryBuilder};
+
+/// Per-user visibility policy (`MaxParentalRating` + `BlockedTags`) enforced
+/// consistently across items, people, taxonomy, TV folder counts, scrobble
+/// sync, and library root counts.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VisibilityPolicy<'a> {
+    pub parental_rating_limit: Option<i32>,
+    pub blocked_tags: Option<&'a [String]>,
+    pub tag_blocking_mode_inclusive: bool,
+}
+
+/// Normalizes user policy tags (`BlockedTags`) to match
+/// `linlang_normalized_text_array(tags)` in PostgreSQL (trimmed + lowercase,
+/// empty entries discarded). Returns `None` when no effective tags remain.
+pub(crate) fn normalize_policy_tags(policy_tags: Option<&[String]>) -> Option<Vec<String>> {
+    let tags: Vec<String> = policy_tags?
+        .iter()
+        .map(|tag| tag.trim().to_lowercase())
+        .filter(|tag| !tag.is_empty())
+        .collect();
+    (!tags.is_empty()).then_some(tags)
+}
+
+/// Numeric value Emby assigns to an item's `OfficialRating` when evaluating
+/// `UserPolicy.MaxParentalRating`. Empty ratings are unrated and therefore
+/// allowed by a non-negative policy limit; an unrecognized rating is kept out
+/// of restricted browse results rather than silently bypassing the policy.
+pub const PARENTAL_RATING_VALUE_SQL: &str = r#"
+CASE
+    WHEN media_items.official_rating IS NULL OR BTRIM(media_items.official_rating) = '' THEN 0
+    WHEN UPPER(BTRIM(media_items.official_rating)) IN ('TV-Y', 'APPROVED', 'G', 'E', 'EC', 'TV-G') THEN 1
+    WHEN UPPER(BTRIM(media_items.official_rating)) = 'TV-Y7' THEN 3
+    WHEN UPPER(BTRIM(media_items.official_rating)) = 'TV-Y7-FV' THEN 4
+    WHEN UPPER(BTRIM(media_items.official_rating)) IN ('PG', 'TV-PG') THEN 5
+    WHEN UPPER(BTRIM(media_items.official_rating)) IN ('PG-13', 'T') THEN 7
+    WHEN UPPER(BTRIM(media_items.official_rating)) IN ('TV-14', 'US:TV-14', 'BR-14', 'BR-16', 'DK-15', 'ES-16', 'GB-15') THEN 8
+    WHEN UPPER(BTRIM(media_items.official_rating)) IN ('R', 'M', 'TV-MA', 'BR-18', 'FR-16') THEN 9
+    WHEN UPPER(BTRIM(media_items.official_rating)) IN ('NC-17', 'RU-18+') THEN 10
+    WHEN UPPER(BTRIM(media_items.official_rating)) IN ('AO', 'RP', 'UR', 'X', 'XXX') THEN 15
+    WHEN BTRIM(media_items.official_rating) ~ '^[0-9]+$' THEN BTRIM(media_items.official_rating)::INTEGER
+    ELSE 1000
+END
+"#;
+
+/// Builds the SQL used for Emby's inherited official-rating check. Seasons and
+/// episodes commonly have no own rating, so Emby falls back to their series
+/// rating before applying the user's browse limit.
+pub fn inherited_parental_rating_value_sql(item_alias: &str) -> String {
+    let effective_rating = format!(
+        "COALESCE({item_alias}.official_rating, (SELECT series_entity.official_rating \
+         FROM media_versions series_version \
+         JOIN media_entities series_entity ON series_entity.id = series_version.entity_id \
+         WHERE series_version.id = {item_alias}.series_id AND series_entity.type = 'Series'))"
+    );
+    PARENTAL_RATING_VALUE_SQL.replace("media_items.official_rating", &effective_rating)
+}
+
+/// Return the item's own official rating, falling back to the containing
+/// series. Emby applies this inheritance to `HasParentalRating`, including
+/// seasons and episodes whose own metadata deliberately omits the rating.
+pub(crate) fn inherited_official_rating_sql(item_alias: &str) -> String {
+    format!(
+        "COALESCE(NULLIF(BTRIM({item_alias}.official_rating), ''), \
+         (SELECT NULLIF(BTRIM(series_entity.official_rating), '') \
+          FROM media_versions series_version \
+          JOIN media_entities series_entity ON series_entity.id = series_version.entity_id \
+          WHERE series_version.id = {item_alias}.series_id AND series_entity.type = 'Series'))"
+    )
+}
+
+/// In-memory counterpart of [`PARENTAL_RATING_VALUE_SQL`] for routes that
+/// assemble a user-specific list outside `query_items`.
+pub fn parental_rating_value(official_rating: Option<&str>) -> i32 {
+    let value = official_rating.map(str::trim).unwrap_or("");
+    if value.is_empty() {
+        return 0;
+    }
+
+    match value.to_ascii_uppercase().as_str() {
+        "TV-Y" | "APPROVED" | "G" | "E" | "EC" | "TV-G" => 1,
+        "TV-Y7" => 3,
+        "TV-Y7-FV" => 4,
+        "PG" | "TV-PG" => 5,
+        "PG-13" | "T" => 7,
+        "TV-14" | "US:TV-14" | "BR-14" | "BR-16" | "DK-15" | "ES-16" | "GB-15" => 8,
+        "R" | "M" | "TV-MA" | "BR-18" | "FR-16" => 9,
+        "NC-17" | "RU-18+" => 10,
+        "AO" | "RP" | "UR" | "X" | "XXX" => 15,
+        _ => value.parse::<i32>().unwrap_or(1000),
+    }
+}
+
+pub fn matches_parental_rating_limit(official_rating: Option<&str>, limit: Option<i32>) -> bool {
+    match limit {
+        None => true,
+        Some(value) if value < 0 => false,
+        Some(value) => parental_rating_value(official_rating) <= value,
+    }
+}
+
+pub fn matches_inherited_parental_rating_limit(
+    official_rating: Option<&str>,
+    inherited_rating: Option<&str>,
+    limit: Option<i32>,
+) -> bool {
+    matches_parental_rating_limit(official_rating.or(inherited_rating), limit)
+}
+
+/// Builds a parameterized SQL predicate enforcing `BlockedTags` (absent,
+/// inclusive, or exclusive) on a `media_entities` table alias.
+///
+/// Distinct SQL shapes are emitted for absent/inclusive/exclusive modes so
+/// PostgreSQL generic prepared plans can statically prove the partial GIN
+/// predicate (`jsonb_typeof(tags) = 'array' AND tags <> '[]'::jsonb`) for
+/// inclusive policies while keeping positional parameter bindings unchanged.
+pub(crate) fn tag_policy_filter_sql(
+    alias: &str,
+    tags_param: &str,
+    inclusive_param: &str,
+    has_tags: bool,
+    inclusive: bool,
+) -> String {
+    if !has_tags {
+        format!(
+            "({tags_param}::TEXT[] IS NULL AND ({inclusive_param}::BOOLEAN OR NOT {inclusive_param}::BOOLEAN))"
+        )
+    } else if inclusive {
+        format!(
+            "({inclusive_param}::BOOLEAN \
+              AND jsonb_typeof({alias}.tags) = 'array' \
+              AND {alias}.tags <> '[]'::jsonb \
+              AND linlang_normalized_text_array({alias}.tags) ?| {tags_param})"
+        )
+    } else {
+        format!(
+            "(NOT {inclusive_param}::BOOLEAN \
+              AND NOT (linlang_normalized_text_array({alias}.tags) ?| {tags_param}))"
+        )
+    }
+}
+
+/// Builds a parameterized SQL visibility predicate enforcing `MaxParentalRating`
+/// and `BlockedTags` (absent, inclusive, or exclusive) on a `media_entities`
+/// table alias.
+pub(crate) fn policy_filter_sql(
+    alias: &str,
+    rating_param: &str,
+    tags_param: &str,
+    inclusive_param: &str,
+    has_tags: bool,
+    inclusive: bool,
+) -> String {
+    let rating_expression = inherited_parental_rating_value_sql(alias);
+    let tag_filter = tag_policy_filter_sql(alias, tags_param, inclusive_param, has_tags, inclusive);
+    format!(
+        "({rating_param}::INTEGER IS NULL OR ({rating_param}::INTEGER >= 0 AND ({rating_expression}) <= {rating_param})) \
+         AND {tag_filter}"
+    )
+}
+
+/// Bind the rating, normalized tags and inclusive flag in consecutive slots.
+pub(crate) fn positional_policy_filter(
+    alias: &'static str,
+    first_param: usize,
+    tags: Option<&[String]>,
+    inclusive: bool,
+) -> (Option<Vec<String>>, String) {
+    let tags = normalize_policy_tags(tags);
+    let predicate = policy_filter_sql(
+        alias,
+        &format!("${first_param}"),
+        &format!("${}", first_param + 1),
+        &format!("${}", first_param + 2),
+        tags.is_some(),
+        inclusive,
+    );
+    (tags, predicate)
+}
+
+pub(crate) fn push_parental_rating_filter(
+    qb: &mut QueryBuilder<Postgres>,
+    alias: &'static str,
+    limit: Option<i32>,
+) {
+    if let Some(limit) = limit {
+        if limit < 0 {
+            qb.push(" AND FALSE");
+        } else {
+            qb.push(" AND (")
+                .push(inherited_parental_rating_value_sql(alias))
+                .push(") <= ")
+                .push_bind(limit);
+        }
+    }
+}
+
+pub(crate) fn push_normalized_tag_filter(
+    qb: &mut QueryBuilder<Postgres>,
+    alias: &'static str,
+    tags: Option<Vec<String>>,
+    inclusive: bool,
+) {
+    let Some(tags) = tags else { return };
+    // Keep both partial GIN predicates visible to generic plans.
+    if inclusive {
+        qb.push(format!(
+            " AND jsonb_typeof({alias}.tags) = 'array' AND {alias}.tags <> '[]'::jsonb \
+             AND linlang_normalized_text_array({alias}.tags) ?| "
+        ))
+        .push_bind(tags);
+    } else {
+        qb.push(format!(
+            " AND NOT (linlang_normalized_text_array({alias}.tags) ?| "
+        ))
+        .push_bind(tags)
+        .push(")");
+    }
+}
+
+/// Builds a composable SeaORM `Condition` enforcing `MaxParentalRating` and
+/// `BlockedTags` (inclusive or exclusive, preserving the partial GIN predicate
+/// on `media_entities.tags`) for the given static SQL table/alias name.
+pub(crate) fn seaorm_visibility_condition(
+    alias: &'static str,
+    policy: VisibilityPolicy<'_>,
+) -> sea_orm::Condition {
+    use sea_orm::{Condition, ExprTrait, sea_query::Expr};
+
+    let mut cond = Condition::all();
+    if let Some(limit) = policy.parental_rating_limit {
+        if limit < 0 {
+            cond = cond.add(Expr::val(false));
+        } else {
+            cond = cond.add(ExprTrait::lte(
+                Expr::cust(inherited_parental_rating_value_sql(alias)),
+                Expr::val(limit),
+            ));
+        }
+    }
+    if let Some(tags) = normalize_policy_tags(policy.blocked_tags) {
+        if policy.tag_blocking_mode_inclusive {
+            cond = cond
+                .add(Expr::cust(format!(
+                    "jsonb_typeof({alias}.tags) = 'array' AND {alias}.tags <> '[]'::jsonb"
+                )))
+                .add(Expr::cust_with_values(
+                    format!("linlang_normalized_text_array({alias}.tags) ?| $1"),
+                    [sea_orm::Value::from(tags)],
+                ));
+        } else {
+            cond = cond.add(Expr::cust_with_values(
+                format!("NOT (linlang_normalized_text_array({alias}.tags) ?| $1)"),
+                [sea_orm::Value::from(tags)],
+            ));
+        }
+    }
+    cond
+}

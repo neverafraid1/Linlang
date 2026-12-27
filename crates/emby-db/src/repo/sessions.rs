@@ -15,8 +15,7 @@ use uuid::Uuid;
 use crate::{
     entities::{
         session_access_tokens::{
-            self, ActiveModel as TokenActiveModel, Column as TokenColumn,
-            Entity as SessionAccessTokens,
+            ActiveModel as TokenActiveModel, Column as TokenColumn, Entity as SessionAccessTokens,
         },
         sessions::{ActiveModel, Column, Entity as Sessions, Model, Relation},
         users,
@@ -508,7 +507,6 @@ pub async fn touch_batch(pool: &PgPool, session_ids: &[String]) -> AppResult<()>
         .await
         .map_err(orm_err)?;
     tx.commit().await.map_err(orm_err)?;
-    let _ = session_access_tokens::Entity;
     Ok(())
 }
 

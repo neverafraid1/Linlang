@@ -47,8 +47,11 @@ pub enum AppError {
     #[error("数据库错误: {0}")]
     DatabaseError(#[from] sqlx::Error),
 
-    #[error("数据库错误: {0}")]
-    OrmDatabaseError(String),
+    #[error("数据库错误: {message}")]
+    OrmDatabaseError {
+        code: Option<String>,
+        message: String,
+    },
 
     #[error("媒体探测错误: {path} - {reason}")]
     MediaProbeError { path: String, reason: String },
@@ -66,6 +69,22 @@ impl AppError {
             status: StatusCode::from_u16(status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             message: message.into(),
         }
+    }
+
+    /// Returns the PostgreSQL SQLSTATE error code (e.g. `"23505"`, `"23503"`)
+    /// if this error originated from a database constraint or execution error,
+    /// without requiring callers outside `emby-db` to match on `sqlx::Error`.
+    pub fn sqlstate_code(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match self {
+            Self::DatabaseError(sqlx::Error::Database(db_err)) => db_err.code(),
+            Self::OrmDatabaseError { code, .. } => code.as_deref().map(std::borrow::Cow::Borrowed),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when a database query expected a row that was not found.
+    pub fn is_db_not_found(&self) -> bool {
+        matches!(self, Self::DatabaseError(sqlx::Error::RowNotFound))
     }
 }
 
@@ -115,7 +134,7 @@ impl IntoResponse for AppError {
                 (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
             }
             AppError::InternalError(_) => (StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
-            AppError::DatabaseError(_) | AppError::OrmDatabaseError(_) => {
+            AppError::DatabaseError(_) | AppError::OrmDatabaseError { .. } => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "DatabaseError")
             }
             AppError::MediaProbeError { .. } => {
@@ -130,7 +149,7 @@ impl IntoResponse for AppError {
             // belong in server logs, not in responses visible to clients.
             AppError::InternalError(_)
             | AppError::DatabaseError(_)
-            | AppError::OrmDatabaseError(_)
+            | AppError::OrmDatabaseError { .. }
             | AppError::MediaProbeError { .. }
             | AppError::TranscodeError(_)
             | AppError::IoError(_) => {
@@ -205,8 +224,11 @@ mod tests {
         assert!(!String::from_utf8_lossy(&body).contains("/private/media"));
         assert!(!String::from_utf8_lossy(&body).contains("secret"));
 
-        let orm_resp =
-            AppError::OrmDatabaseError("SELECT secret FROM users".into()).into_response();
+        let orm_resp = AppError::OrmDatabaseError {
+            code: Some("23505".into()),
+            message: "SELECT secret FROM users".into(),
+        }
+        .into_response();
         assert_eq!(orm_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let orm_body = to_bytes(orm_resp.into_body(), usize::MAX).await.unwrap();
         let orm_json: serde_json::Value = serde_json::from_slice(&orm_body).unwrap();

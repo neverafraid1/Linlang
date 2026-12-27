@@ -10,7 +10,6 @@ use sea_orm::{
     prelude::DateTimeWithTimeZone,
     sea_query::{Expr, OnConflict},
 };
-use serde::Serialize;
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -29,8 +28,7 @@ use crate::{
     orm::{col_eq_any, orm_db, orm_err},
 };
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[derive(Debug, Clone)]
 pub struct EmbyImportJobRow {
     pub id: Uuid,
     pub scope: String,
@@ -77,8 +75,7 @@ impl From<JobModel> for EmbyImportJobRow {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[derive(Debug, Clone)]
 pub struct EmbyImportJobLibraryRow {
     pub job_id: Uuid,
     pub source_library_id: String,

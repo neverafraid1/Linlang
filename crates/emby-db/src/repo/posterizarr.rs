@@ -50,15 +50,6 @@ async fn resolve_target_candidates(
     };
 
     if key.item_type == "Season" || key.item_type == "Episode" {
-        let mut child_query = media_entities::Entity::find()
-            .select_only()
-            .column(media_entities::Column::Id)
-            .join(
-                JoinType::InnerJoin,
-                media_entities::Relation::MediaVersions1.def(),
-            );
-        // Join series version via `child.series_id = sv.id` where `sv.entity_id = ANY(root_entity_ids)`.
-        let _ = &mut child_query;
         let child_cond = if key.item_type == "Season" {
             match key.season {
                 Some(s) => Condition::all().add(media_entities::Column::IndexNumber.eq(s)),

@@ -29,6 +29,31 @@ pub async fn get(pool: &PgPool, key: &str) -> AppResult<Option<String>> {
         .map_err(orm_err)
 }
 
+/// Read a single setting value under a `FOR UPDATE` row lock inside an active
+/// `emby-db` transaction.
+pub(crate) async fn get_locked_on<C: ConnectionTrait>(
+    conn: &C,
+    key: &str,
+) -> AppResult<Option<String>> {
+    ServerSettings::find_by_id(key)
+        .select_only()
+        .column(Column::Value)
+        .lock_exclusive()
+        .into_tuple::<String>()
+        .one(conn)
+        .await
+        .map_err(orm_err)
+}
+
+pub(crate) async fn delete_on<C: ConnectionTrait>(conn: &C, key: &str) -> AppResult<()> {
+    ServerSettings::delete_many()
+        .filter(Column::Key.eq(key))
+        .exec(conn)
+        .await
+        .map_err(orm_err)?;
+    Ok(())
+}
+
 /// Get all settings as a HashMap.
 pub async fn get_all(pool: &PgPool) -> AppResult<HashMap<String, String>> {
     let db = orm_db(pool);
@@ -70,11 +95,6 @@ pub async fn set_tx(tx: &DbTransaction, key: &str, value: &str) -> AppResult<()>
     set_on(tx.conn(), key, value).await
 }
 
-/// Alias for [`set_tx`].
-pub async fn set_in_tx(tx: &DbTransaction, key: &str, value: &str) -> AppResult<()> {
-    set_tx(tx, key, value).await
-}
-
 /// Atomically upsert (`Some(value)`) and/or delete (`None`) settings in a
 /// single database transaction.
 pub async fn apply_batch(pool: &PgPool, updates: &[(&str, Option<&str>)]) -> AppResult<()> {
@@ -86,11 +106,7 @@ pub async fn apply_batch(pool: &PgPool, updates: &[(&str, Option<&str>)]) -> App
         if let Some(value) = value {
             set_on(&tx, key, value).await?;
         } else {
-            ServerSettings::delete_many()
-                .filter(Column::Key.eq(key))
-                .exec(&tx)
-                .await
-                .map_err(orm_err)?;
+            delete_on(&tx, key).await?;
         }
     }
     tx.commit().await.map_err(orm_err)?;

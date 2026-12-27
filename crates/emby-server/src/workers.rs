@@ -355,20 +355,20 @@ pub(crate) async fn run_lock_free_pg_maintenance(pool: &emby_db::PgPool, activit
         match emby_db::repo::activity::run_lock_free_maintenance_op(pool, op).await {
             Ok(true) => {
                 tracing::debug!(
-                    statement = op.sql(),
+                    statement = op.label(),
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "Completed lock-free PostgreSQL maintenance statement"
                 );
             }
             Ok(false) => {
                 tracing::debug!(
-                    statement = op.sql(),
+                    statement = op.label(),
                     "Skipped PostgreSQL ANALYZE because planner statistics are fresh"
                 );
             }
             Err(error) => {
                 warn!(
-                    statement = op.sql(),
+                    statement = op.label(),
                     %error,
                     "Lock-free PostgreSQL maintenance statement failed"
                 );

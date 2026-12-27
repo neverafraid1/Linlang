@@ -39,7 +39,7 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
     let k2 = format!("seaorm_k2_{suffix}");
     settings::set(&pool, &k1, "v1").await.unwrap();
     let tx = emby_db::begin_tx(&pool).await.unwrap();
-    settings::set_in_tx(&tx, &k2, "v2_tx").await.unwrap();
+    settings::set_tx(&tx, &k2, "v2_tx").await.unwrap();
     tx.commit().await.unwrap();
     assert_eq!(
         settings::get(&pool, &k1).await.unwrap().as_deref(),
@@ -1123,6 +1123,7 @@ async fn seaorm_sqlstate_visibility_policy_and_udk_locked_orm_contracts() {
     let dup_err = api_keys::insert(&pool, &dup_key, "App", "1.0", "d1", 1, "Dev", "127.0.0.1")
         .await
         .unwrap_err();
+    assert_eq!(dup_err.sqlstate_code().as_deref(), Some("23505"));
     match &dup_err {
         AppError::DatabaseError(sqlx::Error::Database(pg_err)) => {
             assert_eq!(pg_err.code().as_deref(), Some("23505"));
@@ -1143,6 +1144,7 @@ async fn seaorm_sqlstate_visibility_policy_and_udk_locked_orm_contracts() {
     )
     .await
     .unwrap_err();
+    assert_eq!(fk_err.sqlstate_code().as_deref(), Some("23503"));
     match &fk_err {
         AppError::DatabaseError(sqlx::Error::Database(pg_err)) => {
             assert_eq!(pg_err.code().as_deref(), Some("23503"));

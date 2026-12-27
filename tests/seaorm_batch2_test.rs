@@ -1,7 +1,8 @@
-use crate::common::{empty_media_insert, insert_test_library, test_pool};
+use crate::common::{empty_media_insert, insert_test_library, test_pool, test_pool_with_size};
 use emby_core::error::AppError;
 use emby_db::repo::{collections, images, items, users};
 use serde_json::json;
+use sqlx::Row;
 use uuid::Uuid;
 
 #[tokio::test]
@@ -151,6 +152,54 @@ async fn media_item_projection_lite_vs_full_and_tx_backend_pid() {
             assert_eq!(actual, if lite { &empty } else { populated });
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn image_reference_generic_plans_use_people_image_path_idx() {
+    // pg_prepared_statements is session-local. Capture both repository queries on one connection.
+    let pool = test_pool_with_size(1).await;
+    images::unreferenced_paths(&pool, &["/tmp/candidate.jpg".into()])
+        .await
+        .unwrap();
+    images::list_all_referenced_paths(&pool).await.unwrap();
+    let statements: Vec<String> = sqlx::query_scalar(
+        "SELECT statement FROM pg_prepared_statements
+         WHERE statement ILIKE '%people%' AND statement ILIKE '%image_path%'
+           AND statement NOT LIKE '%pg_prepared_statements%'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        statements.len(),
+        2,
+        "expected both image queries: {statements:#?}"
+    );
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::raw_sql("SET LOCAL enable_seqscan = off; SET LOCAL plan_cache_mode = force_generic_plan")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for sql in statements {
+        // Use the simple protocol so EXPLAIN sees the original placeholders without bind values.
+        let plan = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (GENERIC_PLAN, COSTS OFF) {sql}"
+        )))
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get::<&str, _>(0))
+        .collect::<Vec<_>>()
+        .join("\n");
+        assert!(
+            plan.contains("people_image_path_idx"),
+            "expected people_image_path_idx for {sql}\n{plan}"
+        );
+    }
+    tx.rollback().await.unwrap();
 }
 
 async fn assert_movie_artwork(pool: &sqlx::PgPool, entity: i64, expected: &[&str]) {

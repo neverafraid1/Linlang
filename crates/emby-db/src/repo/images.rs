@@ -1079,7 +1079,8 @@ pub async fn list_all_referenced_paths(pool: &PgPool) -> AppResult<Vec<String>> 
                 .column(people::Column::ImagePath)
                 .from(people::Entity)
                 .and_where(people::Column::ImagePath.is_not_null())
-                .and_where(people::Column::ImagePath.ne(""))
+                // Generic plans need the literal predicate to use people_image_path_idx.
+                .and_where(Expr::cust("people.image_path <> ''"))
                 .to_owned(),
         )
         .to_owned();

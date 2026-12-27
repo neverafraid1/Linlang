@@ -37,4 +37,6 @@ urlencoding = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+emby-db = { path = "../emby-db", features = ["test-support"] }
+anyhow.workspace = true
 tempfile = { workspace = true }

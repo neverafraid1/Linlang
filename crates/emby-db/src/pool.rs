@@ -75,6 +75,68 @@ pub(crate) async fn migrated_test_pool(
     Ok(pool)
 }
 
+/// Open a single session with a private copy of the scheduled tasks table for application tests.
+#[cfg(feature = "test-support")]
+pub async fn scheduled_task_test_pool(url: &str) -> AppResult<PgPool> {
+    scheduled_task_test_pool_for_db(url, "linlang_ci_app_test").await
+}
+
+#[cfg(feature = "test-support")]
+async fn scheduled_task_test_pool_for_db(url: &str, allowed_db: &str) -> AppResult<PgPool> {
+    use emby_core::error::AppError;
+
+    let connect_options = PgConnectOptions::from_str(url)?;
+    if !allowed_db.ends_with("_test") || connect_options.get_database() != Some(allowed_db) {
+        return Err(AppError::ValidationError(format!(
+            "Scheduled task tests require an explicit connection to {allowed_db}"
+        )));
+    }
+
+    let prep_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .min_connections(0)
+        .acquire_timeout(Duration::from_secs(30))
+        .test_before_acquire(false)
+        .connect_with(connect_options.clone())
+        .await?;
+    let prepared = async {
+        let database: String = sqlx::query_scalar("SELECT current_database()")
+            .fetch_one(&prep_pool)
+            .await?;
+        if database != allowed_db {
+            return Err(AppError::ValidationError(format!(
+                "Refusing to migrate {database} for scheduled task tests on {allowed_db}"
+            )));
+        }
+        run_migrations(&prep_pool).await
+    }
+    .await;
+    prep_pool.close().await;
+    prepared?;
+
+    // The temporary table and its rows belong to this connection for the life of the test.
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .min_connections(1)
+        .idle_timeout(None)
+        .max_lifetime(None)
+        .acquire_timeout(Duration::from_secs(30))
+        .test_before_acquire(false)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query(
+                    "CREATE TEMP TABLE scheduled_tasks (LIKE public.scheduled_tasks INCLUDING ALL)",
+                )
+                .execute(conn)
+                .await?;
+                Ok(())
+            })
+        })
+        .connect_with(connect_options)
+        .await?;
+    Ok(pool)
+}
+
 /// Drops and recreates the `public` schema using a dedicated short-lived
 /// connection so a full backup restore can load dumps from older migrations
 /// without failing on newer tables' foreign keys to `users(id)` etc.
@@ -160,4 +222,94 @@ pub(crate) async fn execute_lock_free_maintenance(
     let _ = conn.close().await;
     res?;
     Ok(())
+}
+
+#[cfg(test)]
+#[cfg(feature = "test-support")]
+mod tests {
+    use super::*;
+    use crate::repo::tasks::{TaskDefinition, get_by_id, upsert_definitions_tx};
+    use emby_core::error::AppError;
+    use futures_util::FutureExt;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn scheduled_task_test_pool_rejects_shared_and_template_databases() {
+        async fn assert_rejected(url: &str) {
+            match scheduled_task_test_pool(url).await {
+                Err(AppError::ValidationError(_)) => {}
+                Err(AppError::DatabaseError(error)) => {
+                    let Err(parse_error) = PgConnectOptions::from_str(url) else {
+                        panic!("unexpected database error for {url}: {error}");
+                    };
+                    assert_eq!(error.to_string(), parse_error.to_string(), "{url}");
+                }
+                other => panic!("expected validation or parse error for {url}, got {other:?}"),
+            }
+        }
+
+        for url in [
+            "postgres://invalid.invalid:1/linlang",
+            "postgres://invalid.invalid:1/linger",
+            "postgres://invalid.invalid:1/postgres",
+            "postgres://invalid.invalid:1/linlang_ci_test",
+            "postgres://invalid.invalid:1/linlang_db_unit_test",
+            "postgres://invalid.invalid:1/linlang_ci_server_test",
+            "postgres://invalid.invalid:1/linlang_ci_integration_test",
+            "postgres://invalid.invalid:1/linlang_backup_test",
+            "postgres://invalid.invalid:1/linger_live_test",
+            "postgres://invalid.invalid:1/linlang_test",
+            "postgres://invalid.invalid:1",
+            "postgres://invalid.invalid:1/",
+            "postgres://linlang_ci_app_test:pass@invalid.invalid:1",
+            "postgres://invalid.invalid:1/LINLANG_CI_APP_TEST",
+            "not a PostgreSQL URL",
+        ] {
+            // Validation must finish on the first poll, before DNS or TCP can block.
+            assert!(assert_rejected(url).now_or_never().is_some(), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL 18"]
+    async fn scheduled_task_test_pool_creates_isolated_session_temp_table() -> TestResult {
+        let url = std::env::var("TEST_DATABASE_URL")?;
+        let options = PgConnectOptions::from_str(&url)?;
+        let db_name = options.get_database().ok_or("missing test database name")?;
+        assert!(db_name.ends_with("_test"), "refusing database {db_name}");
+        let open_pool = async || {
+            if db_name == "linlang_ci_app_test" {
+                scheduled_task_test_pool(&url).await
+            } else {
+                scheduled_task_test_pool_for_db(&url, db_name).await
+            }
+        };
+        let pool_a = open_pool().await?;
+        let pool_b = open_pool().await?;
+        let public = migrated_test_pool(2).await?;
+        let suffix = uuid::Uuid::new_v4();
+        let task = TaskDefinition {
+            id: Box::leak(format!("session-task-{suffix}").into_boxed_str()),
+            key: Box::leak(format!("session-key-{suffix}").into_boxed_str()),
+            name: "Session isolation",
+            description: "Visible only to the inserting session",
+            category: "Test",
+            triggers: serde_json::json!([]),
+        };
+        let tx = crate::begin_tx(&pool_a).await?;
+        upsert_definitions_tx(&tx, std::slice::from_ref(&task)).await?;
+        tx.commit().await?;
+        let row = get_by_id(&pool_a, task.id)
+            .await?
+            .ok_or("missing session task")?;
+        assert_eq!(row.key, task.key);
+        assert!(get_by_id(&pool_b, task.id).await?.is_none());
+        assert!(get_by_id(&public, task.id).await?.is_none());
+
+        pool_a.close().await;
+        pool_b.close().await;
+        public.close().await;
+        Ok(())
+    }
 }

@@ -48,7 +48,7 @@ struct TaskServiceInner {
     tx: mpsc::Sender<TaskCommand>,
     notify: Notify,
     claimed: DashMap<String, ClaimedTask>,
-    pending_settlement: DashMap<String, PendingSettlement>,
+    pending_settlement: DashMap<PendingRunKey, PendingSettlement>,
     pending_settlement_tracker: ActiveJobTracker,
     settlement_retry_running: AtomicBool,
     settlement_notify: Arc<Notify>,
@@ -61,7 +61,13 @@ struct TaskServiceInner {
 type TestGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 #[cfg(test)]
+static BEFORE_START_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(DashMap::new);
+
+#[cfg(test)]
 static AFTER_PERSIST_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(DashMap::new);
+
+#[cfg(test)]
+static LOST_ACK_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(DashMap::new);
 
 #[cfg(test)]
 static RETRY_WORKER_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(DashMap::new);
@@ -76,7 +82,9 @@ impl Drop for TaskServiceInner {
         #[cfg(test)]
         {
             let id = self as *const Self as usize;
+            BEFORE_START_GATES.remove(&id);
             AFTER_PERSIST_GATES.remove(&id);
+            LOST_ACK_GATES.remove(&id);
             FAIL_NEXT_SETTLEMENTS.remove(&id);
             RETRY_WORKER_GATES.remove(&id);
         }
@@ -90,8 +98,14 @@ pub(crate) struct ClaimedTask {
     _active: ActiveJobGuard,
 }
 
-struct PendingSettlement {
+// A cancellation can commit and let the next run start before its acknowledgement arrives.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct PendingRunKey {
+    task_key: String,
     started_at: DateTime<Utc>,
+}
+
+struct PendingSettlement {
     claim: ClaimedTask,
     error_message: Option<&'static str>,
     _pending_guard: ActiveJobGuard,
@@ -100,7 +114,7 @@ struct PendingSettlement {
 // Publish the entry before waking the worker, including on a dropped write.
 struct PendingSettlementGuard<'a> {
     service: &'a TaskService,
-    key: String,
+    key: PendingRunKey,
     pending: Option<PendingSettlement>,
 }
 
@@ -234,12 +248,13 @@ impl TaskService {
     /// pass and return the last error if any writes still need a retry.
     pub async fn settle_pending_undelivered(&self) -> AppResult<usize> {
         // Release all map references before removing entries or awaiting the database.
-        let keys: Vec<_> = self
+        let mut keys: Vec<_> = self
             .inner
             .pending_settlement
             .iter()
             .map(|entry| entry.key().clone())
             .collect();
+        keys.sort_unstable();
         let mut settled = 0;
         let mut last_error = None;
         for key in keys {
@@ -363,22 +378,34 @@ impl TaskService {
 
     async fn try_finish_cancelled(
         &self,
-        key: &str,
-        expected_started_at: DateTime<Utc>,
+        key: &PendingRunKey,
         error_message: Option<&str>,
     ) -> AppResult<bool> {
         #[cfg(test)]
         if let Some(error) = self.take_injected_settlement_error() {
             return Err(error);
         }
-        tasks::finish_cancelled_by_key_for_run(self.db(), key, expected_started_at, error_message)
-            .await
-            .map(|completion| completion.is_some())
+        let completion = tasks::finish_cancelled_by_key_for_run(
+            self.db(),
+            &key.task_key,
+            key.started_at,
+            error_message,
+        )
+        .await?;
+        #[cfg(test)]
+        if completion.is_some()
+            && Self::wait_at_gate(&LOST_ACK_GATES, Arc::as_ptr(&self.inner) as usize).await
+        {
+            return Err(AppError::InternalError(
+                "lost cancellation acknowledgement".into(),
+            ));
+        }
+        Ok(completion.is_some())
     }
 
     fn guard_settlement(
         &self,
-        key: String,
+        key: PendingRunKey,
         pending: PendingSettlement,
     ) -> PendingSettlementGuard<'_> {
         PendingSettlementGuard {
@@ -402,10 +429,7 @@ impl TaskService {
             return Ok(false);
         };
         let error_message = self.effective_settlement_message(entry);
-        match self
-            .try_finish_cancelled(&guard.key, entry.started_at, error_message)
-            .await
-        {
+        match self.try_finish_cancelled(&guard.key, error_message).await {
             Ok(updated) => {
                 // A stale run has no work left, even if another run is active.
                 drop(guard.pending.take());
@@ -416,7 +440,8 @@ impl TaskService {
             }
             Err(error) => {
                 tracing::error!(
-                    task_key = %guard.key,
+                    task_key = %guard.key.task_key,
+                    started_at = %guard.key.started_at,
                     %error,
                     "Cannot record cancellation of undelivered scheduled task; retaining ownership"
                 );
@@ -427,12 +452,15 @@ impl TaskService {
 
     async fn settle_or_retain_undelivered(
         &self,
-        key: String,
+        task_key: String,
         claim: ClaimedTask,
         default_message: Option<&'static str>,
     ) {
-        let pending = PendingSettlement {
+        let key = PendingRunKey {
+            task_key,
             started_at: claim.started_at,
+        };
+        let pending = PendingSettlement {
             claim,
             error_message: default_message,
             _pending_guard: self.inner.pending_settlement_tracker.track(),
@@ -527,6 +555,24 @@ impl TaskService {
     }
 
     #[cfg(test)]
+    pub(crate) fn has_pending_run(&self, task_key: &str, started_at: DateTime<Utc>) -> bool {
+        self.inner.pending_settlement.contains_key(&PendingRunKey {
+            task_key: task_key.to_owned(),
+            started_at,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_before_start_gate(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.arm_gate(&BEFORE_START_GATES)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_lost_ack_gate(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.arm_gate(&LOST_ACK_GATES)
+    }
+
+    #[cfg(test)]
     pub(crate) fn arm_after_persist_gate(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         self.arm_gate(&AFTER_PERSIST_GATES)
     }
@@ -554,11 +600,13 @@ impl TaskService {
     }
 
     #[cfg(test)]
-    async fn wait_at_gate(gates: &DashMap<usize, TestGate>, id: usize) {
-        if let Some((_, (ready_tx, resume_rx))) = gates.remove(&id) {
-            let _ = ready_tx.send(());
-            let _ = resume_rx.await;
-        }
+    async fn wait_at_gate(gates: &DashMap<usize, TestGate>, id: usize) -> bool {
+        let Some((_, (ready_tx, resume_rx))) = gates.remove(&id) else {
+            return false;
+        };
+        let _ = ready_tx.send(());
+        let _ = resume_rx.await;
+        true
     }
 
     #[cfg(test)]
@@ -610,6 +658,8 @@ impl TaskService {
         self.ensure_accepting_claims()?;
         tasks::ensure_builtin_tasks(self.db()).await?;
         self.ensure_accepting_claims()?;
+        #[cfg(test)]
+        Self::wait_at_gate(&BEFORE_START_GATES, Arc::as_ptr(&self.inner) as usize).await;
         match tasks::start_returning_run(self.db(), id).await? {
             StartTaskRunResult::Started(run) => {
                 #[cfg(test)]

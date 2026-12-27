@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context;
+use chrono::{DateTime, Utc};
 use emby_core::error::{AppError, AppResult};
 use emby_core::jobs::CancelReason;
 use emby_core::state::{AppState, FsEvent, FsEventKind};
@@ -65,13 +66,13 @@ async fn assert_no_claims(state: &AppState, service: &TaskService) {
     assert!(state.wait_for_active_jobs(Duration::ZERO).await);
 }
 
-async fn assert_running_task(service: &TaskService, id: &str) -> anyhow::Result<()> {
+async fn assert_running_task(service: &TaskService, id: &str) -> anyhow::Result<DateTime<Utc>> {
     let row = tasks::get_by_id(service.db(), id)
         .await?
         .with_context(|| format!("missing task {id}"))?;
     assert_eq!(row.state, "Running", "task {id}");
-    assert!(row.started_at.is_some(), "task {id}");
-    Ok(())
+    row.started_at
+        .with_context(|| format!("missing start time for task {id}"))
 }
 
 #[track_caller]
@@ -621,6 +622,84 @@ async fn stale_settlement_retry_does_not_cancel_newer_run() -> anyhow::Result<()
     drop(claim);
     assert!(state.wait_for_active_jobs(Duration::ZERO).await);
     assert!(!state.cancel_running_task(key));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn late_failed_settlement_does_not_overwrite_newer_pending_run() -> anyhow::Result<()> {
+    let (state, service, commands, _fs_events) = task_test_state(2).await?;
+    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    let limit = Duration::from_secs(3);
+    let (persisted, resume_first) = service.arm_after_persist_gate();
+    let first = service.clone();
+    let first = tokio::spawn(async move { first.dispatch_by_id(id).await });
+    timeout(limit, persisted).await??;
+    let t1 = assert_running_task(&service, id).await?;
+
+    // Both permits and final acceptance checks must precede receiver closure.
+    let (accepted, resume_second) = service.arm_before_start_gate();
+    let second = service.clone();
+    let second = tokio::spawn(async move { second.dispatch_by_id(id).await });
+    timeout(limit, accepted).await??;
+    assert_eq!(service.sender().capacity(), 0);
+    drop(commands);
+
+    let (committed, lose_ack) = service.arm_lost_ack_gate();
+    let (retry_ready, resume_retry) = service.arm_retry_worker_gate();
+    assert!(resume_first.send(()).is_ok());
+    timeout(limit, committed).await??;
+    let result = idle_task(&service, id)
+        .await?
+        .last_execution_result
+        .context("missing run 1 cancellation")?;
+    assert_eq!(result["Status"], "Cancelled");
+    assert_eq!(result["StartTimeUtc"], json!(t1));
+
+    service.fail_next_settlement("run 2 cancellation failed before commit");
+    assert!(resume_second.send(()).is_ok());
+    let second = timeout(limit, second).await??;
+    assert!(matches!(second, Err(AppError::InternalError(_))));
+    timeout(limit, retry_ready).await??;
+    let t2 = assert_running_task(&service, id).await?;
+    assert!(t2 > t1);
+    assert!(service.has_pending_run(key, t2));
+
+    assert!(lose_ack.send(()).is_ok());
+    let first = timeout(limit, first).await??;
+    assert!(matches!(first, Err(AppError::InternalError(_))));
+    assert_eq!(assert_running_task(&service, id).await?, t2);
+    assert!(service.has_pending_run(key, t1));
+    assert_eq!(
+        service.pending_undelivered_count(),
+        2,
+        "run 1's late error displaced run 2's pending settlement"
+    );
+    assert!(service.has_pending_run(key, t2));
+    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(state.cancel_running_task(key));
+
+    assert!(resume_retry.send(()).is_ok());
+    assert!(service.wait_for_pending_settlements(limit).await);
+    assert_eq!(service.pending_undelivered_count(), 0);
+    let result = idle_task(&service, id)
+        .await?
+        .last_execution_result
+        .context("missing run 2 cancellation")?;
+    assert_eq!(result["StartTimeUtc"], json!(t2));
+    assert_eq!(result["Status"], "Cancelled");
+    assert!(result.get("ErrorMessage").is_none());
+    assert!(!state.cancel_running_task(key));
+    assert_no_claims(&state, &service).await;
+
+    let (fresh_service, mut fresh_commands) = TaskService::channel(state, 1);
+    assert!(matches!(
+        fresh_service.dispatch_by_id(id).await?,
+        StartTaskResult::Started
+    ));
+    assert_eq!(fresh_commands.try_recv()?.task_key, key);
+    assert!(assert_running_task(&fresh_service, id).await? > t2);
     Ok(())
 }
 

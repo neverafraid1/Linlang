@@ -1,4 +1,643 @@
+//! Discovery, caching, upload and removal of cover fonts.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+
+use emby_cover_render::{
+    CoverFontBytes, LoadedCoverFonts, chain_missing_any_glyph, validate_font_bytes,
+    validate_font_metrics,
+};
+use serde::{Deserialize, Serialize};
+
 use super::*;
+
+/// Environment variable pointing to bundled open-source cover fonts.
+pub const LINLANG_FONTS_DIR_ENV: &str = "LINLANG_FONTS_DIR";
+
+/// Evict cached raw font file bytes after 60 seconds of inactivity so idle
+/// server processes retain zero font file buffers in RAM.
+pub(super) const FONT_CACHE_IDLE_TTL: Duration = Duration::from_secs(60);
+
+/// Minimum sleep granularity for the active background font cache sweeper.
+pub(super) const FONT_SWEEPER_MIN_SLEEP: Duration = Duration::from_millis(250);
+
+/// Cap concurrent raw font file buffers retained during rapid preview switching.
+pub(super) const MAX_CACHED_FONTS: usize = 4;
+
+#[derive(Debug, Clone, Copy)]
+struct BuiltinFontSpec {
+    id: &'static str,
+    name: &'static str,
+    file_name: &'static str,
+    supports_cjk: bool,
+}
+
+const BUNDLED_FONT_SPECS: &[BuiltinFontSpec] = &[
+    BuiltinFontSpec {
+        id: "smiley-sans",
+        name: "得意黑 · Smiley Sans",
+        file_name: "SmileySans-Oblique.ttf",
+        supports_cjk: true,
+    },
+    BuiltinFontSpec {
+        id: "noto-sans-black",
+        name: "思源黑体极粗 · Noto Sans SC Black",
+        file_name: "NotoSansCJKsc-Black.otf",
+        supports_cjk: true,
+    },
+    BuiltinFontSpec {
+        id: "wdxl-lubrifont",
+        name: "滑油海报体 · WD-XL Lubrifont",
+        file_name: "WD-XLLubrifontSC-Regular.otf",
+        supports_cjk: true,
+    },
+    BuiltinFontSpec {
+        id: "zcool-xiaowei",
+        name: "站酷小薇体 · ZCOOL XiaoWei",
+        file_name: "ZCOOLXiaoWei-Regular.ttf",
+        supports_cjk: true,
+    },
+    BuiltinFontSpec {
+        id: "zcool-kuaile",
+        name: "站酷快乐体 · ZCOOL KuaiLe",
+        file_name: "ZCOOLKuaiLe-Regular.ttf",
+        supports_cjk: true,
+    },
+    BuiltinFontSpec {
+        id: "lxgw-wenkai",
+        name: "霞鹜文楷粗体 · LXGW WenKai Bold",
+        file_name: "LXGWWenKai-Bold.ttf",
+        supports_cjk: true,
+    },
+    BuiltinFontSpec {
+        id: "noto-serif",
+        name: "思源宋体粗体 · Noto Serif SC Bold",
+        file_name: "NotoSerifCJKsc-Bold.otf",
+        supports_cjk: true,
+    },
+    BuiltinFontSpec {
+        id: "montserrat",
+        name: "Montserrat Bold（现代几何大写）",
+        file_name: "Montserrat-Bold.ttf",
+        supports_cjk: false,
+    },
+    BuiltinFontSpec {
+        id: "bebas-neue",
+        name: "Bebas Neue（高挑大片标题）",
+        file_name: "BebasNeue-Regular.ttf",
+        supports_cjk: false,
+    },
+    BuiltinFontSpec {
+        id: "montserrat-black-italic",
+        name: "Montserrat Black Italic（极粗动感斜体）",
+        file_name: "Montserrat-BlackItalic.ttf",
+        supports_cjk: false,
+    },
+    BuiltinFontSpec {
+        id: "cinzel-decorative",
+        name: "Cinzel Decorative Bold（古典史诗衬线）",
+        file_name: "CinzelDecorative-Bold.ttf",
+        supports_cjk: false,
+    },
+];
+
+const SYSTEM_CJK_FALLBACKS: &[&str] = &[
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    "/usr/share/fonts/truetype/ukai/ukai.ttc",
+    "/usr/share/fonts/truetype/uming/uming.ttc",
+];
+
+const SYSTEM_LATIN_FALLBACKS: &[&str] = &[
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+    "/usr/share/fonts/opentype/urw-base35/NimbusSans-Bold.otf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+];
+
+/// Public metadata for an available or built-in cover font.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct CoverFontInfo {
+    pub id: String,
+    pub name: String,
+    pub file_name: String,
+    pub builtin: bool,
+    pub supports_cjk: bool,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct FontCacheKey {
+    pub(super) path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+}
+
+pub(super) struct CachedFontEntry {
+    bytes: CoverFontBytes,
+    pub(super) last_used: Instant,
+}
+
+static FONT_CACHE: OnceLock<Mutex<HashMap<FontCacheKey, CachedFontEntry>>> = OnceLock::new();
+static FONT_SWEEPER_RUNNING: AtomicBool = AtomicBool::new(false);
+static SYSTEM_CJK_FALLBACK_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+static SYSTEM_LATIN_FALLBACK_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+fn font_cache() -> &'static Mutex<HashMap<FontCacheKey, CachedFontEntry>> {
+    FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn evict_expired_entries_with_ttl(
+    map: &mut HashMap<FontCacheKey, CachedFontEntry>,
+    now: Instant,
+    idle_ttl: Duration,
+) {
+    map.retain(|_, entry| now.saturating_duration_since(entry.last_used) < idle_ttl);
+}
+
+fn evict_expired_entries(map: &mut HashMap<FontCacheKey, CachedFontEntry>, now: Instant) {
+    evict_expired_entries_with_ttl(map, now, FONT_CACHE_IDLE_TTL);
+}
+
+fn ensure_font_cache_sweeper_for(
+    cache: &'static Mutex<HashMap<FontCacheKey, CachedFontEntry>>,
+    running: &'static AtomicBool,
+    idle_ttl: Duration,
+    min_sleep: Duration,
+) {
+    if running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    // runtime-guard: allow-blocking(spawn_blocking-cover-fonts)
+    let spawn_result = std::thread::Builder::new()
+        .name("linlang-font-cache-evict".into())
+        .spawn(move || run_font_cache_sweeper_loop(cache, running, idle_ttl, min_sleep));
+    if let Err(error) = spawn_result {
+        running.store(false, Ordering::Release);
+        warn!(%error, "Failed to spawn cover font cache eviction thread");
+    }
+}
+
+fn run_font_cache_sweeper_loop(
+    cache: &Mutex<HashMap<FontCacheKey, CachedFontEntry>>,
+    running: &AtomicBool,
+    idle_ttl: Duration,
+    min_sleep: Duration,
+) {
+    loop {
+        let next_wait = {
+            let now = Instant::now();
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            evict_expired_entries_with_ttl(&mut guard, now, idle_ttl);
+            if guard.is_empty() {
+                running.store(false, Ordering::Release);
+                break;
+            }
+            guard
+                .values()
+                .map(|entry| {
+                    idle_ttl.saturating_sub(now.saturating_duration_since(entry.last_used))
+                })
+                .min()
+                .unwrap_or(min_sleep)
+        };
+        // runtime-guard: allow-blocking(dedicated-font-cache-eviction-thread)
+        std::thread::sleep(next_wait.max(min_sleep));
+    }
+}
+
+/// Sweep any cached raw font buffers that have been idle for at least
+/// [`FONT_CACHE_IDLE_TTL`] (60 seconds) as of `now`.
+#[cfg(test)]
+pub(super) fn evict_expired_cached_fonts(
+    cache: &Mutex<HashMap<FontCacheKey, CachedFontEntry>>,
+    now: Instant,
+) {
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    evict_expired_entries(&mut guard, now);
+}
+
+/// Evict any cached font entries associated with `path` (e.g. after overwriting
+/// or deleting a custom font file).
+pub fn evict_cached_font(path: &Path) {
+    let mut guard = font_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    evict_expired_entries(&mut guard, Instant::now());
+    guard.retain(|key, _| key.path != path);
+}
+
+/// Ordered search paths checked for built-in open-source fonts.
+pub fn builtin_font_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(3);
+    if let Ok(env_dir) = std::env::var(LINLANG_FONTS_DIR_ENV) {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            dirs.push(PathBuf::from(trimmed));
+        }
+    }
+    dirs.push(PathBuf::from("/app/fonts"));
+    dirs.push(PathBuf::from("./assets/fonts"));
+    dirs
+}
+
+/// Locate a bundled font file across configured font directories.
+pub fn resolve_builtin_font_path(file_name: &str) -> Option<PathBuf> {
+    for dir in builtin_font_search_dirs() {
+        let candidate = dir.join(file_name);
+        // runtime-guard: allow-blocking(spawn_blocking-cover-fonts)
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Locate a validated custom uploaded font file under `{data_dir}/fonts/`.
+pub fn resolve_custom_font_path(data_dir: &Path, file_name: &str) -> Option<PathBuf> {
+    if data_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let clean = sanitize_custom_font_filename(file_name).ok()?;
+    let candidate = data_dir.join("fonts").join(clean);
+    // runtime-guard: allow-blocking(spawn_blocking-cover-fonts)
+    candidate.is_file().then_some(candidate)
+}
+
+/// List all built-in fonts (with live availability status) plus any valid custom
+/// fonts stored under `{data_dir}/fonts/`.
+pub fn list_available_fonts(data_dir: &Path) -> Vec<CoverFontInfo> {
+    let mut fonts: Vec<CoverFontInfo> = BUNDLED_FONT_SPECS
+        .iter()
+        .map(|spec| CoverFontInfo {
+            id: spec.id.to_string(),
+            name: spec.name.to_string(),
+            file_name: spec.file_name.to_string(),
+            builtin: true,
+            supports_cjk: spec.supports_cjk,
+            available: resolve_builtin_font_path(spec.file_name).is_some(),
+        })
+        .collect();
+
+    if data_dir.as_os_str().is_empty() {
+        return fonts;
+    }
+
+    let custom_dir = data_dir.join("fonts");
+    // runtime-guard: allow-blocking(spawn_blocking-cover-fonts)
+    let Ok(entries) = std::fs::read_dir(&custom_dir) else {
+        return fonts;
+    };
+
+    let mut custom_files: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            // runtime-guard: allow-blocking(spawn_blocking-cover-fonts)
+            if !path.is_file() {
+                return None;
+            }
+            let raw_name = entry.file_name().to_str()?.to_string();
+            sanitize_custom_font_filename(&raw_name).ok()
+        })
+        .collect();
+    custom_files.sort();
+
+    for file_name in custom_files {
+        let display_name = Path::new(&file_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&file_name)
+            .to_string();
+        fonts.push(CoverFontInfo {
+            id: format!("{CUSTOM_FONT_PREFIX}{file_name}"),
+            name: display_name,
+            file_name,
+            builtin: false,
+            supports_cjk: true,
+            available: true,
+        });
+    }
+
+    fonts
+}
+
+/// Load ordered title and subtitle font fallback chains. Never panics even if
+/// bundled fonts are absent; gracefully degrades to system fonts or an empty chain.
+#[cfg(test)]
+pub(super) fn load_cover_fonts(
+    title_font_id: &str,
+    subtitle_font_id: &str,
+    data_dir: &Path,
+) -> LoadedCoverFonts {
+    load_cover_fonts_for_text(title_font_id, subtitle_font_id, data_dir, "", "")
+}
+
+/// Load title and subtitle font chains, lazily resolving CJK/Latin backup fonts
+/// only when the primary fonts are missing or lack glyphs for `title_text`/`subtitle_text`.
+pub fn load_cover_fonts_for_text(
+    title_font_id: &str,
+    subtitle_font_id: &str,
+    data_dir: &Path,
+    title_text: &str,
+    subtitle_text: &str,
+) -> LoadedCoverFonts {
+    let primary = load_font_by_id(title_font_id, data_dir);
+    let english = load_font_by_id(subtitle_font_id, data_dir);
+
+    let mut title_chain = Vec::new();
+    push_unique_font(&mut title_chain, primary.clone());
+    push_unique_font(&mut title_chain, english.clone());
+
+    let mut subtitle_chain = Vec::new();
+    push_unique_font(&mut subtitle_chain, english);
+    push_unique_font(&mut subtitle_chain, primary);
+
+    let need_title_fallback =
+        title_chain.is_empty() || chain_missing_any_glyph(&title_chain, title_text);
+    let need_subtitle_fallback =
+        subtitle_chain.is_empty() || chain_missing_any_glyph(&subtitle_chain, subtitle_text);
+
+    if need_title_fallback || need_subtitle_fallback {
+        append_fallback_fonts(
+            &mut title_chain,
+            &mut subtitle_chain,
+            title_font_id,
+            subtitle_font_id,
+            title_text,
+            subtitle_text,
+            need_subtitle_fallback,
+        );
+    }
+
+    LoadedCoverFonts {
+        title_chain,
+        subtitle_chain,
+    }
+}
+
+fn append_fallback_fonts(
+    title_chain: &mut Vec<CoverFontBytes>,
+    subtitle_chain: &mut Vec<CoverFontBytes>,
+    title_font_id: &str,
+    subtitle_font_id: &str,
+    title_text: &str,
+    subtitle_text: &str,
+    need_subtitle_fallback: bool,
+) {
+    if need_subtitle_fallback {
+        let builtin_latin_backup = BUNDLED_FONT_SPECS
+            .iter()
+            .filter(|spec| !spec.supports_cjk && !spec.id.eq_ignore_ascii_case(subtitle_font_id))
+            .find_map(|spec| {
+                resolve_builtin_font_path(spec.file_name).and_then(|p| load_cached_font(&p))
+            });
+        push_unique_font(subtitle_chain, builtin_latin_backup);
+    }
+
+    let still_missing_title =
+        title_chain.is_empty() || chain_missing_any_glyph(title_chain, title_text);
+    let still_missing_subtitle =
+        subtitle_chain.is_empty() || chain_missing_any_glyph(subtitle_chain, subtitle_text);
+
+    if still_missing_title || still_missing_subtitle {
+        let builtin_cjk_backup = BUNDLED_FONT_SPECS
+            .iter()
+            .filter(|spec| spec.supports_cjk && !spec.id.eq_ignore_ascii_case(title_font_id))
+            .find_map(|spec| {
+                resolve_builtin_font_path(spec.file_name).and_then(|p| load_cached_font(&p))
+            });
+        if still_missing_title {
+            push_unique_font(title_chain, builtin_cjk_backup.clone());
+        }
+        if still_missing_subtitle {
+            push_unique_font(subtitle_chain, builtin_cjk_backup);
+        }
+    }
+
+    let still_missing_title =
+        title_chain.is_empty() || chain_missing_any_glyph(title_chain, title_text);
+    let still_missing_subtitle =
+        subtitle_chain.is_empty() || chain_missing_any_glyph(subtitle_chain, subtitle_text);
+
+    if still_missing_title || still_missing_subtitle {
+        let system_cjk = load_cached_system_cjk();
+        let system_latin = load_cached_system_latin();
+        if still_missing_title {
+            push_unique_font(title_chain, system_cjk.clone());
+            push_unique_font(title_chain, system_latin.clone());
+        }
+        if still_missing_subtitle {
+            push_unique_font(subtitle_chain, system_latin);
+            push_unique_font(subtitle_chain, system_cjk);
+        }
+    }
+}
+
+fn load_cached_system_cjk() -> Option<CoverFontBytes> {
+    let path = SYSTEM_CJK_FALLBACK_PATH
+        .get_or_init(|| find_first_existing_path(SYSTEM_CJK_FALLBACKS))
+        .as_deref()?;
+    load_cached_font(path)
+}
+
+fn load_cached_system_latin() -> Option<CoverFontBytes> {
+    let path = SYSTEM_LATIN_FALLBACK_PATH
+        .get_or_init(|| {
+            find_first_existing_path(SYSTEM_LATIN_FALLBACKS)
+                .or_else(|| find_any_system_font_path(Path::new("/usr/share/fonts"), 3))
+        })
+        .as_deref()?;
+    load_cached_font(path)
+}
+
+fn load_font_by_id(font_id: &str, data_dir: &Path) -> Option<CoverFontBytes> {
+    let trimmed = font_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(custom_res) = parse_custom_font_id(trimmed) {
+        let clean_name = custom_res.ok()?;
+        let path = resolve_custom_font_path(data_dir, &clean_name)?;
+        return load_cached_font(&path);
+    }
+    let spec = BUNDLED_FONT_SPECS
+        .iter()
+        .find(|spec| spec.id.eq_ignore_ascii_case(trimmed))?;
+    let path = resolve_builtin_font_path(spec.file_name)?;
+    load_cached_font(&path)
+}
+
+fn find_first_existing_path(candidates: &[&str]) -> Option<PathBuf> {
+    for raw in candidates {
+        let path = Path::new(raw);
+        // runtime-guard: allow-blocking(spawn_blocking-cover-fonts)
+        if path.is_file() {
+            return Some(path.to_path_buf());
+        }
+    }
+    None
+}
+
+fn find_any_system_font_path(root: &Path, max_depth: usize) -> Option<PathBuf> {
+    // runtime-guard: allow-blocking(spawn_blocking-cover-fonts)
+    if !root.is_dir() {
+        return None;
+    }
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        // runtime-guard: allow-blocking(spawn_blocking-cover-fonts)
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            visited += 1;
+            if visited > 256 {
+                return None;
+            }
+            let path = entry.path();
+            // runtime-guard: allow-blocking(spawn_blocking-cover-fonts)
+            if path.is_dir() {
+                if depth < max_depth {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            if is_supported_font_extension(&path) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn is_supported_font_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc"))
+}
+
+fn load_cached_font(path: &Path) -> Option<CoverFontBytes> {
+    load_cached_font_in(
+        path,
+        font_cache(),
+        &FONT_SWEEPER_RUNNING,
+        FONT_CACHE_IDLE_TTL,
+        FONT_SWEEPER_MIN_SLEEP,
+    )
+}
+
+pub(super) fn load_cached_font_in(
+    path: &Path,
+    cache: &'static Mutex<HashMap<FontCacheKey, CachedFontEntry>>,
+    sweeper_running: &'static AtomicBool,
+    idle_ttl: Duration,
+    min_sleep: Duration,
+) -> Option<CoverFontBytes> {
+    // runtime-guard: allow-blocking(spawn_blocking-cover-fonts)
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_FONT_FILE_BYTES as u64 {
+        return None;
+    }
+    let key = FontCacheKey {
+        path: path.to_path_buf(),
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        #[cfg(unix)]
+        dev_ino: (metadata.dev(), metadata.ino()),
+    };
+
+    {
+        let now = Instant::now();
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        evict_expired_entries_with_ttl(&mut guard, now, idle_ttl);
+        if let Some(cached) = guard.get_mut(&key) {
+            cached.last_used = now;
+            let bytes = Arc::clone(&cached.bytes);
+            drop(guard);
+            ensure_font_cache_sweeper_for(cache, sweeper_running, idle_ttl, min_sleep);
+            return Some(bytes);
+        }
+    }
+
+    // runtime-guard: allow-blocking(spawn_blocking-cover-fonts)
+    let raw_bytes = std::fs::read(path).ok()?;
+    if let Err(error) = validate_font_metrics(&raw_bytes) {
+        warn!(path = %path.display(), %error, "Failed to validate cover generator font");
+        return None;
+    }
+    let shared: CoverFontBytes = Arc::from(raw_bytes.into_boxed_slice());
+
+    let insert_now = Instant::now();
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    evict_expired_entries_with_ttl(&mut guard, insert_now, idle_ttl);
+    if let Some(existing) = guard.get_mut(&key) {
+        existing.last_used = insert_now;
+        let bytes = Arc::clone(&existing.bytes);
+        drop(guard);
+        ensure_font_cache_sweeper_for(cache, sweeper_running, idle_ttl, min_sleep);
+        return Some(bytes);
+    }
+    // Remove stale entries for the same path before inserting the updated file.
+    guard.retain(|existing_key, _| existing_key.path != path);
+    while guard.len() >= MAX_CACHED_FONTS {
+        let oldest_key = guard
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(k, _)| k.clone());
+        if let Some(oldest_key) = oldest_key {
+            guard.remove(&oldest_key);
+        } else {
+            break;
+        }
+    }
+    guard.insert(
+        key,
+        CachedFontEntry {
+            bytes: Arc::clone(&shared),
+            last_used: insert_now,
+        },
+    );
+    drop(guard);
+    ensure_font_cache_sweeper_for(cache, sweeper_running, idle_ttl, min_sleep);
+    Some(shared)
+}
+
+fn push_unique_font(chain: &mut Vec<CoverFontBytes>, candidate: Option<CoverFontBytes>) {
+    let Some(font) = candidate else {
+        return;
+    };
+    if !chain.iter().any(|existing| Arc::ptr_eq(existing, &font)) {
+        chain.push(font);
+    }
+}
 
 pub async fn list_fonts(data_dir: &Path) -> AppResult<Vec<CoverFontInfo>> {
     let dir = data_dir.to_path_buf();

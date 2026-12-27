@@ -71,6 +71,10 @@
     ],
     [
       "emby-app",
+      "emby-cover-render"
+    ],
+    [
+      "emby-app",
       "emby-db"
     ],
     [
@@ -163,6 +167,7 @@
     "emby-app",
     "emby-clouddrive",
     "emby-core",
+    "emby-cover-render",
     "emby-db",
     "emby-dto",
     "emby-media",

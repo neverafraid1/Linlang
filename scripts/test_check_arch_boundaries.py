@@ -28,10 +28,12 @@ W0_DEPENDENCIES = {
     "emby-db": ("emby-core",),
     "emby-scanner": ("emby-core",),
     "emby-media": ("emby-core", "emby-dto"),
+    "emby-cover-render": (),
     "emby-metadata": ("emby-core", "emby-db", "emby-scanner"),
     "emby-clouddrive": ("emby-dto",),
     "emby-app": (
         "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner", "emby-metadata",
+        "emby-cover-render",
     ),
     "emby-api": (
         "emby-app", "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner",
@@ -1908,9 +1910,9 @@ path = "external.rs"
             self.assertEqual(len(fields), count)
             self.assertCountEqual(snapshot["state_fields"][name], fields)
 
-        self.assertEqual(len(snapshot["production_packages"]), 10)
+        self.assertEqual(len(snapshot["production_packages"]), 11)
         self.assertCountEqual(snapshot["production_packages"], W0_DEPENDENCIES)
-        self.assertEqual(len(snapshot["production_edges"]), 31)
+        self.assertEqual(len(snapshot["production_edges"]), 32)
         self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
         audit = snapshot["manual_audit"]
         self.assertIsInstance(audit["limitations"], list)
@@ -2099,7 +2101,7 @@ db = { package = "sqlx", version = "0.9" }
     def test_all_lower_crates_reject_upward_dependencies(self) -> None:
         for crate in (
             "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner",
-            "emby-metadata", "emby-clouddrive",
+            "emby-metadata", "emby-clouddrive", "emby-cover-render",
         ):
             path = f"crates/{crate}/Cargo.toml"
             for package in ("emby-app", "emby-api", "linlang-server"):

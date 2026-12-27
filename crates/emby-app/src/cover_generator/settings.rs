@@ -1,7 +1,11 @@
-//! Library & collection cover generator configuration, enums, and validation helpers.
+//! Persisted cover settings, target overrides and font identifiers.
 
 use std::collections::{BTreeMap, HashSet};
 
+use emby_cover_render::{
+    CoverAspectRatio, CoverColorMode, CoverFontScale, CoverImageFormat, CoverTemplate,
+    DEFAULT_COVER_BG_COLOR, normalize_hex_color,
+};
 use serde::{Deserialize, Serialize};
 
 /// Settings key persisted in `server_settings` for cover generator configuration.
@@ -9,7 +13,6 @@ pub const COVER_GENERATOR_SETTING_KEY: &str = "linlang_cover_generator_v1";
 
 pub const DEFAULT_COVER_FONT: &str = "smiley-sans";
 pub const DEFAULT_COVER_ENGLISH_FONT: &str = "montserrat";
-pub const DEFAULT_COVER_BG_COLOR: &str = "#182235";
 pub const CUSTOM_FONT_PREFIX: &str = "custom:";
 pub const MAX_CUSTOM_FONT_FILENAME_LEN: usize = 128;
 
@@ -19,109 +22,11 @@ const MAX_SUBTITLE_LEN: usize = 80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CoverTemplate {
-    #[default]
-    DiagonalCollage,
-    LayeredFan,
-    HeroBackdrop,
-    GridCollage,
-}
-
-impl CoverTemplate {
-    pub const ALL: [Self; 4] = [
-        Self::DiagonalCollage,
-        Self::LayeredFan,
-        Self::HeroBackdrop,
-        Self::GridCollage,
-    ];
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum CoverAspectRatio {
-    #[default]
-    #[serde(rename = "landscape_16x9", alias = "landscape16x9", alias = "16:9")]
-    Landscape16x9,
-    #[serde(rename = "portrait_2x3", alias = "portrait2x3", alias = "2:3")]
-    Portrait2x3,
-}
-
-impl CoverAspectRatio {
-    pub const ALL: [Self; 2] = [Self::Landscape16x9, Self::Portrait2x3];
-
-    pub const fn dimensions(self) -> (u32, u32) {
-        match self {
-            Self::Landscape16x9 => (1920, 1080),
-            Self::Portrait2x3 => (1000, 1500),
-        }
-    }
-
-    pub const fn is_portrait(self) -> bool {
-        matches!(self, Self::Portrait2x3)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum CoverSelectionMode {
     #[default]
     TopRated,
     RecentlyAdded,
     Random,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CoverColorMode {
-    #[default]
-    AutoPalette,
-    Custom,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CoverFontScale {
-    Compact,
-    #[default]
-    Standard,
-    Large,
-}
-
-impl CoverFontScale {
-    pub const ALL: [Self; 3] = [Self::Compact, Self::Standard, Self::Large];
-
-    pub const fn multiplier(self) -> f32 {
-        match self {
-            Self::Compact => 0.84,
-            Self::Standard => 1.0,
-            Self::Large => 1.18,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CoverImageFormat {
-    #[default]
-    Jpeg,
-    Webp,
-}
-
-impl CoverImageFormat {
-    pub const ALL: [Self; 2] = [Self::Jpeg, Self::Webp];
-
-    pub const fn content_type(self) -> &'static str {
-        match self {
-            Self::Jpeg => "image/jpeg",
-            Self::Webp => "image/webp",
-        }
-    }
-
-    pub const fn extension(self) -> &'static str {
-        match self {
-            Self::Jpeg => "jpg",
-            Self::Webp => "webp",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -369,22 +274,6 @@ pub fn parse_cover_target_key(key: &str) -> Option<(CoverTargetKind, i64)> {
         _ => return None,
     };
     Some((kind, id))
-}
-
-/// Validate a 6-digit `#RRGGBB` hex color string.
-pub fn is_valid_hex_color(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit)
-}
-
-/// Trim and normalize a `#RRGGBB` hex color string to uppercase `#RRGGBB`.
-pub fn normalize_hex_color(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if is_valid_hex_color(trimmed) {
-        Some(trimmed.to_ascii_uppercase())
-    } else {
-        None
-    }
 }
 
 /// Validate and sanitize a custom uploaded font filename.
@@ -700,24 +589,6 @@ mod tests {
         // Partial JSON falls back cleanly to defaults.
         let sparse: CoverGeneratorConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(sparse, CoverGeneratorConfig::default());
-    }
-
-    #[test]
-    fn hex_color_validation_and_normalization() {
-        assert!(is_valid_hex_color("#182235"));
-        assert!(is_valid_hex_color("#abcdef"));
-        assert!(is_valid_hex_color("#ABCDEF"));
-        assert!(!is_valid_hex_color("182235"));
-        assert!(!is_valid_hex_color("#123"));
-        assert!(!is_valid_hex_color("#1234567"));
-        assert!(!is_valid_hex_color("#12345G"));
-        assert!(!is_valid_hex_color(""));
-
-        assert_eq!(
-            normalize_hex_color("  #a1b2c3 "),
-            Some("#A1B2C3".to_string())
-        );
-        assert_eq!(normalize_hex_color("not-a-color"), None);
     }
 
     #[test]

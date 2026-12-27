@@ -12,6 +12,7 @@ emby-core = { path = "../emby-core" }
 emby-dto = { path = "../emby-dto" }
 emby-db = { path = "../emby-db" }
 emby-media = { path = "../emby-media" }
+emby-cover-render = { path = "../emby-cover-render" }
 emby-scanner = { path = "../emby-scanner" }
 emby-metadata = { path = "../emby-metadata" }
 argon2 = { workspace = true }

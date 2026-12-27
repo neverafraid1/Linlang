@@ -12,6 +12,7 @@ mod config;
 mod dto;
 mod fonts;
 mod render;
+mod settings;
 mod targets;
 mod validation;
 
@@ -21,8 +22,12 @@ use boxsets::*;
 pub use candidates::*;
 pub use config::*;
 pub use dto::*;
-pub use fonts::*;
+pub use fonts::{
+    CoverFontInfo, cleanup_deleted_font_references, delete_custom_font, list_fonts,
+    save_custom_font,
+};
 pub use render::*;
+pub use settings::*;
 pub use targets::*;
 pub use validation::*;
 
@@ -35,16 +40,15 @@ use std::sync::{Arc, OnceLock};
 
 use chrono::Utc;
 use emby_core::concurrency::KeyedAsyncLocks;
-use emby_core::cover_generator::{
-    COVER_GENERATOR_SETTING_KEY, CUSTOM_FONT_PREFIX, CoverAspectRatio, CoverColorMode,
-    CoverFontScale, CoverGeneratorConfig, CoverImageFormat, CoverSelectionMode, CoverTargetConfig,
-    CoverTargetKind, CoverTemplate, DEFAULT_COVER_ENGLISH_FONT, DEFAULT_COVER_FONT,
-    default_english_subtitle_for_kind, format_cover_target_key, normalize_hex_color,
-    parse_cover_target_key, parse_custom_font_id, sanitize_custom_font_filename,
-};
 use emby_core::error::{AppError, AppResult};
 use emby_core::state::AppState;
 use emby_core::virtual_library::{VirtualLibraryConfig, VirtualLibraryMode};
+pub use emby_cover_render::MAX_FONT_FILE_BYTES;
+use emby_cover_render::{
+    CoverAspectRatio, CoverColorMode, CoverFontScale, CoverImageFormat, CoverPosterInput,
+    CoverRenderSpec, CoverTemplate, RenderedCover, artwork_requirements, normalize_hex_color,
+    render_cover,
+};
 use emby_db::models::{CollectionRow, LibraryRow, MediaItemRow};
 use emby_db::repo::VisibilityPolicy;
 use emby_db::repo::items::{CoverCandidate, ItemQuery};
@@ -54,10 +58,6 @@ use emby_dto::admin::cover_generator::{
     CoverGenerateRequest, CoverGenerateResponse, CoverGeneratorConfigResponse, CoverImageFormatDto,
     CoverPreviewRequest, CoverSelectionModeDto, CoverTargetConfigDto, CoverTargetConfigPatchDto,
     CoverTargetKindDto, CoverTargetSummaryDto, CoverTemplateDto, UpdateCoverGeneratorConfigRequest,
-};
-use emby_media::cover_generator::{
-    CoverFontInfo, CoverPosterInput, CoverRenderInput, RenderedCover, evict_cached_font,
-    list_available_fonts, render_cover, validate_font_bytes,
 };
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, watch};
@@ -189,6 +189,14 @@ pub struct BatchGenerateOutcome {
     pub skipped_excluded: u32,
     pub failed: u32,
     pub results: Vec<BatchItemOutcome>,
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/cover_font.rs"
+    ));
 }
 
 #[cfg(test)]

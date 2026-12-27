@@ -11,10 +11,11 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose};
 use emby_app::cover_generator::{
-    batch_outcome_to_dto, build_config_response, cleanup_deleted_font_references,
-    delete_custom_font, font_info_to_dto, generate_and_apply_cover, generate_batch_covers,
-    generate_request_to_params, generated_outcome_to_dto, list_fonts as list_available_cover_fonts,
-    list_targets, load_config, preview_request_to_params, preview_target_cover, save_custom_font,
+    MAX_FONT_FILE_BYTES, batch_outcome_to_dto, build_config_response,
+    cleanup_deleted_font_references, delete_custom_font, font_info_to_dto,
+    generate_and_apply_cover, generate_batch_covers, generate_request_to_params,
+    generated_outcome_to_dto, list_fonts as list_available_cover_fonts, list_targets, load_config,
+    preview_request_to_params, preview_target_cover, save_custom_font,
     update_config as save_updated_config,
 };
 use emby_core::error::{AppError, AppResult};
@@ -23,7 +24,6 @@ use emby_dto::admin::cover_generator::{
     CoverFontUploadResponse, CoverGenerateRequest, CoverGenerateResponse,
     CoverGeneratorConfigResponse, CoverPreviewRequest, UpdateCoverGeneratorConfigRequest,
 };
-use emby_media::cover_generator::fonts::MAX_FONT_FILE_BYTES;
 use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 

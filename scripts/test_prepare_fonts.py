@@ -27,7 +27,7 @@ class FontManifestTest(unittest.TestCase):
             self.assertNotRegex(spec, r"/(main|master|HEAD|latest)/")
             if "/google/fonts/" in spec:
                 self.assertRegex(spec, r"/google/fonts/[0-9a-f]{40}/")
-        source = ROOT / "crates/emby-media/src/cover_generator/fonts.rs"
+        source = ROOT / "crates/emby-app/src/cover_generator/fonts.rs"
         expected = set(re.findall(r'file_name: "([^"]+\.(?:otf|ttf))"', source.read_text()))
         self.assertSetEqual({name for name in names if "/" not in name}, expected)
         self.assertGreaterEqual(sum(name.startswith("licenses/") for name in names), 9)

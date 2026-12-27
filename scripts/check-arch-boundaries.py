@@ -76,6 +76,7 @@ B15_PRODUCTION_MEMBERS = {
     "emby-db": "crates/emby-db",
     "emby-scanner": "crates/emby-scanner",
     "emby-media": "crates/emby-media",
+    "emby-cover-render": "crates/emby-cover-render",
     "emby-metadata": "crates/emby-metadata",
     "emby-clouddrive": "crates/emby-clouddrive",
     "emby-app": "crates/emby-app",
@@ -88,10 +89,12 @@ B15_ALLOWED_INTERNAL = {
     "emby-db": {"emby-core"},
     "emby-scanner": {"emby-core"},
     "emby-media": {"emby-core", "emby-dto"},
+    "emby-cover-render": set(),
     "emby-metadata": {"emby-core", "emby-db", "emby-scanner"},
     "emby-clouddrive": {"emby-dto"},
     "emby-app": {
         "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner", "emby-metadata",
+        "emby-cover-render",
     },
     "emby-api": {
         "emby-app", "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner",
@@ -111,7 +114,7 @@ B15_ALLOWED_TEST_INTERNAL = {
 }
 LOWER_CRATES = (
     "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner",
-    "emby-metadata", "emby-clouddrive",
+    "emby-metadata", "emby-clouddrive", "emby-cover-render",
 )
 NON_DB_LOWER_CRATES = tuple(crate for crate in LOWER_CRATES if crate != "emby-db")
 DEPENDENCY_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")

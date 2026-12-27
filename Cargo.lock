@@ -1171,6 +1171,7 @@ dependencies = [
  "chrono",
  "dashmap",
  "emby-core",
+ "emby-cover-render",
  "emby-db",
  "emby-dto",
  "emby-media",
@@ -1238,6 +1239,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "emby-cover-render"
+version = "0.1.0"
+dependencies = [
+ "fast_image_resize",
+ "image",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tiny-skia",
+ "tracing",
+ "ttf-parser",
+]
+
+[[package]]
 name = "emby-db"
 version = "0.1.0"
 dependencies = [
@@ -1298,19 +1313,15 @@ dependencies = [
  "dashmap",
  "emby-core",
  "emby-dto",
- "fast_image_resize",
  "ffmpeg-sys-next",
  "futures-util",
- "image",
  "reqwest",
  "serde",
  "serde_json",
  "thiserror",
- "tiny-skia",
  "tokio",
  "tokio-util",
  "tracing",
- "ttf-parser",
  "uuid",
 ]
 

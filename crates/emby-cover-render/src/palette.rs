@@ -1,7 +1,8 @@
 //! Dominant color extraction and luminous jewel-tone palette derivation.
 
-use emby_core::cover_generator::is_valid_hex_color;
 use image::{DynamicImage, GenericImageView};
+
+use crate::spec::is_valid_hex_color;
 
 /// Default cinematic slate-navy background (`#182235`).
 pub const DEFAULT_BG_RGB: [u8; 3] = [24, 34, 53];

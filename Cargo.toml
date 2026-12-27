@@ -5,6 +5,7 @@ members = [
     "crates/emby-dto",
     "crates/emby-db",
     "crates/emby-media",
+    "crates/emby-cover-render",
     "crates/emby-scanner",
     "crates/emby-metadata",
     "crates/emby-clouddrive",

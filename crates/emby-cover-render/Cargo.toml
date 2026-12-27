@@ -1,0 +1,20 @@
+[package]
+name = "emby-cover-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+image.workspace = true
+fast_image_resize.workspace = true
+tiny-skia.workspace = true
+ttf-parser.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

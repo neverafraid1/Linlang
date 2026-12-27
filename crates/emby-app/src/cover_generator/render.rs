@@ -1,3 +1,4 @@
+use super::fonts::load_cover_fonts_for_text;
 use super::*;
 
 pub async fn preview_target_cover(
@@ -51,7 +52,7 @@ pub(super) async fn render_for_descriptor(
         .map_err(|_| AppError::InternalError("Cover render semaphore closed".into()))?;
 
     let (poster_limit, prefer_backdrop) =
-        emby_media::cover_generator::artwork_requirements(resolved.template, resolved.aspect_ratio);
+        artwork_requirements(resolved.template, resolved.aspect_ratio);
     let posters = collect_target_posters(
         state,
         descriptor,
@@ -64,24 +65,30 @@ pub(super) async fn render_for_descriptor(
     )
     .await?;
 
-    let render_input = CoverRenderInput {
+    let font = resolved.font;
+    let english_font = resolved.english_font;
+    let data_dir = state.config.data_dir.clone();
+    let spec = CoverRenderSpec {
         template: resolved.template,
         aspect_ratio: resolved.aspect_ratio,
         title: resolved.title,
         subtitle: resolved.subtitle,
-        font: resolved.font,
-        english_font: resolved.english_font,
         font_scale: resolved.font_scale,
         color_mode: resolved.color_mode,
         bg_color: resolved.bg_color,
         output_format: resolved.output_format,
-        posters,
-        data_dir: state.config.data_dir.clone(),
     };
 
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        render_cover(&render_input)
+        let fonts = load_cover_fonts_for_text(
+            &font,
+            &english_font,
+            &data_dir,
+            spec.title.trim(),
+            spec.subtitle.trim(),
+        );
+        render_cover(&spec, &posters, &fonts)
     })
     .await
     .map_err(|error| AppError::InternalError(format!("Cover render task failed: {error}")))?

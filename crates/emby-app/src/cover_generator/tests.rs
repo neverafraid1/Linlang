@@ -1,3 +1,12 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use super::fonts::{
+    CachedFontEntry, FONT_CACHE_IDLE_TTL, FONT_SWEEPER_MIN_SLEEP, FontCacheKey, MAX_CACHED_FONTS,
+    evict_expired_cached_fonts, list_available_fonts, load_cached_font_in, load_cover_fonts,
+};
+use super::test_support::build_test_ttf_bytes;
 use super::*;
 
 #[test]
@@ -318,4 +327,185 @@ fn universal_boxset_scope_intersects_active_non_admin_folders_ratings_and_tags()
         compute_universal_boxset_scope(&[10], &[user_neg_rating]),
         None
     );
+}
+
+// Keep each test's clock and cache independent of other font loads and sweeps.
+type TestFontCache = Mutex<HashMap<FontCacheKey, CachedFontEntry>>;
+
+#[test]
+fn evict_expired_cached_fonts_evicts_entries_older_than_60s() {
+    static CACHE: LazyLock<TestFontCache> = LazyLock::new(TestFontCache::default);
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+
+    assert_eq!(FONT_CACHE_IDLE_TTL, Duration::from_secs(60));
+    assert_eq!(FONT_SWEEPER_MIN_SLEEP, Duration::from_millis(250));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("TtlTest.ttf");
+    std::fs::write(&path, build_test_ttf_bytes(&[('A', 600)], &[])).unwrap();
+    let loaded = load_cached_font_in(
+        &path,
+        &CACHE,
+        &RUNNING,
+        FONT_CACHE_IDLE_TTL,
+        FONT_SWEEPER_MIN_SLEEP,
+    );
+    assert!(loaded.is_some());
+    let last_used = CACHE.lock().unwrap().values().next().unwrap().last_used;
+    evict_expired_cached_fonts(&CACHE, last_used + Duration::from_secs(59));
+    assert_eq!(CACHE.lock().unwrap().len(), 1);
+    evict_expired_cached_fonts(&CACHE, last_used + Duration::from_secs(60));
+    assert!(CACHE.lock().unwrap().is_empty());
+}
+
+#[test]
+fn fifth_cached_font_evicts_the_least_recently_used_entry() {
+    static CACHE: LazyLock<TestFontCache> = LazyLock::new(TestFontCache::default);
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+
+    assert_eq!(MAX_CACHED_FONTS, 4);
+    let dir = tempfile::tempdir().unwrap();
+    let font = build_test_ttf_bytes(&[('A', 600)], &[]);
+    let load = |index| {
+        let path = dir.path().join(format!("Font{index}.ttf"));
+        std::fs::write(&path, &font).unwrap();
+        load_cached_font_in(
+            &path,
+            &CACHE,
+            &RUNNING,
+            FONT_CACHE_IDLE_TTL,
+            FONT_SWEEPER_MIN_SLEEP,
+        )
+        .unwrap();
+        path
+    };
+    let paths: Vec<_> = (0..4).map(load).collect();
+    {
+        let mut entries = CACHE.lock().unwrap();
+        assert_eq!(entries.len(), 4);
+        // Make one entry unambiguously oldest even on a coarse clock.
+        for (key, entry) in entries.iter_mut() {
+            if key.path == paths[0] {
+                entry.last_used -= Duration::from_secs(1);
+            }
+        }
+    }
+    let fifth = load(4);
+    let entries = CACHE.lock().unwrap();
+    assert_eq!(entries.len(), 4);
+    assert!(!entries.keys().any(|key| key.path == paths[0]));
+    for path in paths[1..].iter().chain([&fifth]) {
+        assert!(entries.keys().any(|key| &key.path == path));
+    }
+}
+
+#[test]
+fn list_available_fonts_includes_builtins_and_custom_fonts() {
+    let dir = tempfile::tempdir().unwrap();
+    let temp_dir = dir.path();
+    let fonts_dir = temp_dir.join("fonts");
+    std::fs::create_dir_all(&fonts_dir).unwrap();
+    let font = build_test_ttf_bytes(&[('A', 600)], &[]);
+    std::fs::write(fonts_dir.join("CustomDisplay.ttf"), &font).unwrap();
+    std::fs::write(fonts_dir.join("ignored.txt"), &font).unwrap();
+    std::fs::write(fonts_dir.join(".hidden.ttf"), &font).unwrap();
+
+    let listed = list_available_fonts(temp_dir);
+    let builtins: Vec<&CoverFontInfo> = listed.iter().filter(|f| f.builtin).collect();
+    assert_eq!(builtins.len(), 11);
+    assert_eq!(builtins.iter().filter(|f| f.supports_cjk).count(), 7);
+    assert_eq!(builtins.iter().filter(|f| !f.supports_cjk).count(), 4);
+
+    let ids: Vec<&str> = listed.iter().map(|f| f.id.as_str()).collect();
+    for expected_id in [
+        "smiley-sans",
+        "noto-sans-black",
+        "wdxl-lubrifont",
+        "zcool-xiaowei",
+        "zcool-kuaile",
+        "lxgw-wenkai",
+        "noto-serif",
+        "montserrat",
+        "bebas-neue",
+        "montserrat-black-italic",
+        "cinzel-decorative",
+        "custom:CustomDisplay.ttf",
+    ] {
+        assert!(ids.contains(&expected_id), "missing font id: {expected_id}");
+    }
+    assert!(!ids.iter().any(|id| id.contains("ignored.txt")));
+    assert!(!ids.iter().any(|id| id.contains(".hidden.ttf")));
+
+    let custom = listed
+        .iter()
+        .find(|f| f.id == "custom:CustomDisplay.ttf")
+        .unwrap();
+    assert!(!custom.builtin);
+    assert!(custom.available);
+    assert_eq!(custom.name, "CustomDisplay");
+}
+
+#[test]
+fn load_cover_fonts_never_panics_when_missing() {
+    let missing = PathBuf::from("/nonexistent/linlang/cover/data");
+    let loaded = load_cover_fonts("smiley-sans", "montserrat", &missing);
+    for chain in [&loaded.title_chain, &loaded.subtitle_chain] {
+        assert!(
+            chain
+                .iter()
+                .all(|font| emby_cover_render::validate_font_metrics(font).is_ok())
+        );
+    }
+}
+
+#[test]
+fn active_background_sweeper_evicts_idle_fonts_and_stops_when_empty() {
+    static CACHE: LazyLock<TestFontCache> = LazyLock::new(TestFontCache::default);
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    let ttl = Duration::from_millis(80);
+    let min_sleep = Duration::from_millis(15);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ActiveEvict.ttf");
+    let bytes = build_test_ttf_bytes(&[('A', 600), ('B', 600)], &[]);
+    std::fs::write(&path, bytes).unwrap();
+    for _ in 0..2 {
+        let loaded = load_cached_font_in(&path, &CACHE, &RUNNING, ttl, min_sleep);
+        assert!(loaded.is_some());
+        assert_eq!(CACHE.lock().unwrap().len(), 1);
+        assert!(RUNNING.load(Ordering::Acquire));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while RUNNING.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(min_sleep);
+        }
+        assert!(CACHE.lock().unwrap().is_empty());
+        assert!(!RUNNING.load(Ordering::Acquire));
+    }
+}
+
+#[tokio::test]
+async fn cache_accepts_metrics_only_fonts_but_uploads_require_unicode() {
+    static CACHE: LazyLock<TestFontCache> = LazyLock::new(TestFontCache::default);
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("NoCmap.ttf");
+    let mut bytes = build_test_ttf_bytes(&[('A', 600)], &[]);
+    assert_eq!(&bytes[12..16], b"cmap");
+    bytes[12..16].copy_from_slice(b"CMAP");
+    tokio::fs::write(&path, &bytes).await.unwrap();
+    let loaded = tokio::task::spawn_blocking(move || {
+        load_cached_font_in(
+            &path,
+            &CACHE,
+            &RUNNING,
+            FONT_CACHE_IDLE_TTL,
+            FONT_SWEEPER_MIN_SLEEP,
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(loaded.as_deref(), Some(bytes.as_slice()));
+    assert!(matches!(
+        save_custom_font(dir.path(), "NoCmap.ttf", bytes).await,
+        Err(AppError::ValidationError(_))
+    ));
 }

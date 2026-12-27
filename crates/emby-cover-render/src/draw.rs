@@ -9,10 +9,10 @@ use tiny_skia::{
 };
 use ttf_parser::GlyphId;
 
-use super::fonts::{
+use crate::fonts::{
     CoverFontBytes, FontFaceStack, glyph_advance_width, glyph_pair_kerning, outline_glyph_path,
 };
-use super::palette::CoverPalette;
+use crate::palette::CoverPalette;
 
 const CUBIC_CIRCLE_K: f32 = 0.552_284_8;
 
@@ -39,9 +39,9 @@ pub struct TextStyle {
 
 #[derive(Debug, Clone, Copy)]
 pub struct TextBlockMetrics {
+    #[cfg(test)]
     pub width: f32,
     pub height: f32,
-    pub font_size: f32,
     pub line_count: usize,
 }
 
@@ -216,7 +216,8 @@ pub fn fill_cinematic_backdrop(
 /// Paint a jewel-tone aurora backdrop enriched with a soft heavily-blurred
 /// color aura sampled from the hero poster(s) so real poster colors bleed
 /// organically into the ambient light.
-pub fn fill_poster_aura_backdrop(
+#[cfg(test)]
+fn fill_poster_aura_backdrop(
     pixmap: &mut Pixmap,
     palette: &CoverPalette,
     posters: &[DynamicImage],
@@ -721,7 +722,6 @@ struct PreparedTextLayout {
     font_size: f32,
     ascent: f32,
     line_step: f32,
-    total_width: f32,
     total_height: f32,
 }
 
@@ -741,15 +741,15 @@ pub fn prepare_text_block<'a>(
     let layout = prepare_text_layout(text, &stack, style);
     let metrics = match &layout {
         Some(layout) => TextBlockMetrics {
-            width: layout.total_width,
+            #[cfg(test)]
+            width: layout.line_widths.iter().copied().fold(0.0_f32, f32::max),
             height: layout.total_height,
-            font_size: layout.font_size,
             line_count: layout.lines.len(),
         },
         None => TextBlockMetrics {
+            #[cfg(test)]
             width: 0.0,
             height: 0.0,
-            font_size: style.font_size,
             line_count: 0,
         },
     };
@@ -785,15 +785,13 @@ impl PreparedTextBlock<'_> {
     }
 }
 
-pub fn measure_text_block(
-    text: &str,
-    fonts: &[CoverFontBytes],
-    style: &TextStyle,
-) -> TextBlockMetrics {
+#[cfg(test)]
+fn measure_text_block(text: &str, fonts: &[CoverFontBytes], style: &TextStyle) -> TextBlockMetrics {
     prepare_text_block(text, fonts, style).metrics
 }
 
-pub fn draw_text_block(
+#[cfg(test)]
+fn draw_text_block(
     canvas: &mut Pixmap,
     text: &str,
     fonts: &[CoverFontBytes],
@@ -872,7 +870,6 @@ fn prepare_text_layout(
             .iter()
             .map(|line| measure_line_width(line, stack, font_size, style.tracking))
             .collect();
-        widest = line_widths.iter().copied().fold(0.0_f32, f32::max);
     }
 
     let (ascent, descent) = stack.primary_line_metrics(font_size);
@@ -890,7 +887,6 @@ fn prepare_text_layout(
         font_size,
         ascent,
         line_step,
-        total_width: widest,
         total_height,
     })
 }
@@ -1224,8 +1220,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::cover_generator::fonts::test_support::build_test_ttf_bytes;
-    use crate::cover_generator::palette::derive_palette;
+    use crate::palette::derive_palette;
+    use crate::test_support::build_test_ttf_bytes;
     use image::{Rgb, RgbImage};
 
     fn sample_text_style(max_width: f32, max_lines: usize) -> TextStyle {

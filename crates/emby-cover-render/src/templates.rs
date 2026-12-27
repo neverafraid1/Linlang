@@ -1,19 +1,19 @@
 //! High-craft commercial streaming cover layout templates for both
 //! Landscape 16:9 (1920x1080) and Portrait 2:3 (1000x1500).
 
-use emby_core::cover_generator::{CoverAspectRatio, CoverFontScale, CoverTemplate};
 use image::DynamicImage;
 use tiny_skia::{GradientStop, Pixmap, PixmapPaint, Transform};
 
-use super::draw::{
+use crate::draw::{
     CardPlacement, TextAlign, TextStyle, build_card_shadow, build_rounded_card,
     draw_blurred_cover_backdrop, draw_transformed_card, fill_cinematic_backdrop,
     fill_gradient_rounded_rect, fill_linear_gradient, fill_poster_aura_backdrop_refs,
     fill_radial_gradient, fill_rounded_rect, prepare_text_block, resize_cover_pixmap, rgba,
     stroke_rounded_rect_gradient,
 };
-use super::fonts::LoadedCoverFonts;
-use super::palette::CoverPalette;
+use crate::fonts::LoadedCoverFonts;
+use crate::palette::CoverPalette;
+use crate::spec::{CoverAspectRatio, CoverFontScale, CoverTemplate};
 
 pub struct DecodedPoster {
     pub image: DynamicImage,

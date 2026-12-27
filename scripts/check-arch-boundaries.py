@@ -596,11 +596,18 @@ def collect_active_bindings(
 
 def roots_for(target: str, resolved_aliases: dict[str, str]) -> set[str]:
     return {target} | {local for local, mapped in resolved_aliases.items() if mapped == target}
+
+
+def rust_path_literal(literal: str, base: Path) -> Path | None:
+    match = re.fullmatch(r'(?:r#*)?"([^"]+)"#*', literal)
+    if match:
+        return Path(os.path.normpath(base / match[1]))
+    return None
+
+
 def path_attribute(attr: list[str], base: Path) -> Path | None:
     if len(attr) == 3 and attr[:2] == ["path", "="]:
-        match = re.fullmatch(r'(?:r#*)?"([^"]+)"#*', attr[2])
-        if match:
-            return Path(os.path.normpath(base / match[1]))
+        return rust_path_literal(attr[2], base)
     return None
 
 
@@ -2255,66 +2262,114 @@ def excluded_ignored_test(reason: str, body: list[str]) -> bool:
     return any(marker in evidence for marker in markers)
 
 
-def ignored_test_items(file: RustFile, directory: Path, path_base: Path, module=(), i=0):
-    """Yield relative module declarations and ignored functions, skipping other bodies."""
-    words, _, pairs = file
-    while i < len(words) and words[i] != "}":
-        i, attrs = attributes(words, pairs, i)
-        if attrs and attrs[0][1]:
-            continue
-        if i >= len(words):
-            break
-        i = declaration_keyword(words, after_visibility(words, pairs, i))
-        if i + 2 < len(words) and words[i] == "mod":
-            name, delimiter = words[i + 1:i + 3]
-            child = (*module, name)
-            if delimiter == "{":
-                base = directory / name
-                yield from ignored_test_items(file, base, base, child, i + 3)
-            elif delimiter == ";":
-                for path, _ in module_paths(attrs, directory, path_base, name, False):
-                    yield child, path, False
-            i = pairs.get(i + 2, i + 2) + 1
-            continue
-        if words[i:i + 1] == ["fn"] and (signature := function_signature(words, pairs, i)):
-            _, body = signature
-            paths = [a[:a.index("(")] if "(" in a else a for _, _, a in attrs]
-            ignore = next((a for _, _, a in attrs if a[:1] == ["ignore"]), None)
-            if ignore and any(p == ["test"] or p[-2:] == ["::", "test"] for p in paths):
-                reason = ignore[2] if ignore[1:2] == ["="] and len(ignore) == 3 else ""
-                excluded = excluded_ignored_test(reason, words[body + 1:pairs[body]])
-                yield (*module, words[i + 1]), None, excluded
-            i = pairs[body] + 1
+def cargo_test_roots(member: Path) -> set[Path]:
+    """Explicit targets override auto-discovery, including targets with test = false."""
+    manifest = member / "Cargo.toml"
+    src = member / "src"
+    if not manifest.is_file():
+        return {path for path in (src / "lib.rs", src / "main.rs") if path.is_file()}
+
+    data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    package, lib = data.get("package", {}), data.get("lib", {})
+    roots = set()
+    if lib.get("test", True) and ("path" in lib or package.get("autolib", True)):
+        roots.add(member / lib.get("path", "src/lib.rs"))
+
+    for kind, base in (("bin", src / "bin"), ("test", member / "tests")):
+        defaults = {p.parent.name: p for p in base.glob("*/main.rs")}
+        defaults.update((p.stem, p) for p in base.glob("*.rs"))
+        if kind == "bin" and (src / "main.rs").is_file():
+            defaults[package.get("name")] = src / "main.rs"
+        explicit = set()
+        for target in data.get(kind, []):
+            default = defaults.pop(target.get("name"), None)
+            path = member / target["path"] if "path" in target else default
+            if path is not None:
+                explicit.add(path)
+                if target.get("test", True):
+                    roots.add(path)
+        if package.get(f"auto{kind}s", True):
+            roots.update(set(defaults.values()) - explicit)
+    return {path for path in roots if path.is_file()}
+
+
+def test_build_attributes(attrs):
+    """Expand cfg_attr(test, ...) before choosing a module path or test attributes."""
+    for _, _, attr in attrs:
+        if attr[:2] == ["cfg_attr", "("]:
+            args = arguments(attr)
+            if next(args, []) == ["test"]:
+                yield from args
         else:
-            i = pairs.get(i, i) + 1
+            yield attr
+
+
+def ignored_test_items(path: Path, module=(), directory=None, ancestors=frozenset()):
+    """Follow declarations from a test target. Only cycles on the current path are skipped."""
+    resolved = path.resolve()
+    if not path.is_file() or resolved in ancestors:
+        return
+    ancestors = ancestors | {resolved}
+    words, _ = lex(path.read_text(encoding="utf-8"))
+    pairs = delimiter_pairs(words)
+
+    def items(prefix, directory, path_base, i):
+        while i < len(words) and words[i] != "}":
+            i, raw = attributes(words, pairs, i)
+            attrs = list(test_build_attributes(raw)) if raw else []
+            if ["cfg", "(", "not", "(", "test", ")", ")"] in attrs:
+                i = skip_test_item(words, pairs, i, raw[0][1])
+                continue
+            if raw and raw[0][1]:
+                continue
+            if i >= len(words):
+                break
+            i = declaration_keyword(words, after_visibility(words, pairs, i))
+            if i + 2 < len(words) and words[i] == "mod":
+                name, delimiter = words[i + 1:i + 3]
+                child = (*prefix, name)
+                explicit = next((p for a in attrs if (p := path_attribute(a, path_base))), None)
+                if delimiter == "{":
+                    base = explicit or directory / name
+                    yield from items(child, base, base, i + 3)
+                elif delimiter == ";":
+                    # Only an implicit foo.rs owns foo/ for its child modules.
+                    target = explicit or directory / f"{name}.rs"
+                    if not explicit and not target.is_file():
+                        target = directory / name / "mod.rs"
+                    base = target.parent if explicit else directory / name
+                    yield from ignored_test_items(target, child, base, ancestors)
+                i = pairs.get(i + 2, i + 2) + 1
+                continue
+            if words[i:i + 2] == ["include", "!"] and i + 2 in pairs:
+                end = pairs[i + 2]
+                args = words[i + 3:end]
+                if args and args[1:] in ([], [","]):
+                    if target := rust_path_literal(args[0], path.parent):
+                        yield from ignored_test_items(target, prefix, target.parent, ancestors)
+                i = end + 1
+                continue
+            if words[i:i + 1] == ["fn"] and (signature := function_signature(words, pairs, i)):
+                _, body = signature
+                paths = [a[:a.index("(")] if "(" in a else a for a in attrs]
+                ignore = next((a for a in attrs if a[:1] == ["ignore"]), None)
+                if ignore and any(p == ["test"] or p[-2:] == ["::", "test"] for p in paths):
+                    reason = ignore[2] if ignore[1:2] == ["="] and len(ignore) == 3 else ""
+                    excluded = excluded_ignored_test(reason, words[body + 1:pairs[body]])
+                    yield "::".join((*prefix, words[i + 1])), excluded
+                i = pairs[body] + 1
+            else:
+                i = pairs.get(i, i) + 1
+
+    yield from items(module, directory or path.parent, path.parent, 0)
 
 
 def ignored_test_inventory(member: Path | None) -> tuple[set[str], set[str]]:
-    """Resolve external module names before assigning fallback paths to standalone files."""
     pg, excluded = set(), set()
-    if member is None or not (member / "src").is_dir():
-        return pg, excluded
-    src = member / "src"
-    roots = {src / "lib.rs", src / "main.rs"}
-    items, referenced = {}, set()
-    for path in sorted(src.rglob("*.rs")):
-        words, lines = lex(path.read_text(encoding="utf-8"))
-        file = RustFile(words, lines, delimiter_pairs(words))
-        directory = path.parent if path in roots or path.name == "mod.rs" else path.with_suffix("")
-        items[path] = list(ignored_test_items(file, directory, path.parent))
-        referenced.update(child for _, child, _ in items[path] if child is not None)
-
-    def visit(path, prefix, ancestors):
-        if path in ancestors or path not in items:
-            return
-        for suffix, child, skip in items[path]:
-            if child is None:
-                (excluded if skip else pg).add("::".join(prefix + suffix))
-            else:
-                visit(child, prefix + suffix, ancestors | {path})
-
-    for path in (items.keys() - referenced) | roots:
-        visit(path, () if path in roots else module_name(src, path), set())
+    if member is not None:
+        for root in sorted(cargo_test_roots(member)):
+            for name, skip in ignored_test_items(root):
+                (excluded if skip else pg).add(name)
     return pg - excluded, excluded
 
 
@@ -2337,11 +2392,56 @@ def workflow_fields(lines):
     return fields
 
 
-def pg18_steps(source):
-    """Read the pg18-integration steps, keeping each run paired with its own environment."""
-    lines = [s for s in source.splitlines() if s.strip() and not s.lstrip().startswith("#")]
-    for key in ("jobs", "pg18-integration", "steps"):
-        _, lines = workflow_fields(lines).get(key, ("", []))
+def workflow_scalar(field, *, script=False):
+    """Decode a scalar or block without treating a shell script as a YAML mapping."""
+    value, block = field
+    if value.startswith(("|", ">")):
+        separator = " " if value.startswith(">") else "\n"
+        value = separator.join(line.strip() for line in block)
+        if script:
+            return value
+    if quoted := re.fullmatch(r"'((?:[^']|'')*)'(?:\s+#.*)?", value):
+        return quoted[1].replace("''", "'")
+    if quoted := re.fullmatch(r'("(?:[^"\\]|\\.)*")(?:\s+#.*)?', value):
+        return json.loads(quoted[1])
+    return re.split(r"(?:^|\s+)#", value, maxsplit=1)[0].strip()
+
+
+def workflow_value(field, env):
+    value = workflow_scalar(field).strip()
+    if value.startswith("${{") and value.endswith("}}"):
+        expression = value[3:-2].strip()
+        if expression.startswith("env."):
+            return env.get(expression[4:], value)
+        return workflow_scalar((expression, []))
+    return value
+
+
+def workflow_condition(fields):
+    if "if" not in fields:
+        return "unconditional"
+    value = workflow_value(fields["if"], {}).strip().lower()
+    if value in ("true", "success()", "always()"):
+        return "unconditional"
+    if value in ("false", "0", "", "null", "!true"):
+        return "disabled"
+    return "conditional"
+
+
+def workflow_env(fields, inherited):
+    inline, block = fields.get("env", ("", []))
+    inline = workflow_scalar((inline, []))
+    if inline.startswith("{") and inline.endswith("}"):
+        block = [pair.strip() for pair in inline[1:-1].split(",")]
+    return inherited | {
+        key: workflow_value(field, inherited) for key, field in workflow_fields(block).items()
+    }
+
+
+def pg18_steps(job):
+    """Pair each runnable step with its conditions and effective environment."""
+    env = workflow_env(job, {})
+    _, lines = job.get("steps", ("", []))
     steps = []
     for line in lines:
         if line.lstrip().startswith("- ") and line.index("-") == lines[0].index("-"):
@@ -2351,22 +2451,9 @@ def pg18_steps(source):
 
     for step in steps:
         fields = workflow_fields(step)
-        if "run" not in fields or fields.get("if", ("",))[0] == "false":
-            continue
-        inline, block = fields.get("env", ("", []))
-        if inline.startswith("{") and inline.endswith("}"):
-            block = [pair.strip() for pair in inline[1:-1].split(",")]
-        env = {
-            key: value.partition(" #")[0].strip().strip("'\"")
-            for key, (value, _) in workflow_fields(block).items()
-        }
-        command, block = fields["run"]
-        if command.startswith(("|", ">")):
-            separator = " " if command.startswith(">") else "\n"
-            command = separator.join(line.strip() for line in block)
-        elif command.startswith(("'", '"')):
-            command = command.strip(command[0])
-        yield env, command
+        condition = workflow_condition(fields)
+        if "run" in fields and condition != "disabled":
+            yield condition, workflow_env(fields, env), workflow_scalar(fields["run"], script=True)
 
 
 def shell_commands(script):
@@ -2386,10 +2473,17 @@ def shell_commands(script):
 
 
 def postgres_database(url: str) -> str:
-    parsed = urlsplit(url)
-    if parsed.scheme not in ("postgres", "postgresql"):
+    if not re.match(r"^postgres(?:ql)?://", url, re.I) or re.search(r"\s", url):
+        return ""
+    try:
+        parsed = urlsplit(url)
+        if (parsed.netloc and not parsed.hostname) or parsed.port == 0:
+            return ""
+    except ValueError:
         return ""
     name = unquote(parsed.path.removeprefix("/"))
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,63}", name):
+        return ""
     for key, value in parse_qsl(parsed.query, keep_blank_values=True):
         if key in ("database", "dbname") and value != name:
             return ""
@@ -2398,10 +2492,13 @@ def postgres_database(url: str) -> str:
 
 class Pg18Command(NamedTuple):
     package: str
-    database: str
+    test_database: str | None
+    fallback_database: str | None
     filters: tuple[str, ...]
     exact: bool
     skips: tuple[str, ...]
+    unconditional: bool
+    workspace_wide: bool
 
     def matches(self, name: str, patterns: tuple[str, ...]) -> bool:
         return any(name == pattern if self.exact else pattern in name for pattern in patterns)
@@ -2410,7 +2507,7 @@ class Pg18Command(NamedTuple):
         return (not self.filters or self.matches(name, self.filters)) and not self.matches(name, self.skips)
 
 
-def cargo_ignored_tests(args, env):
+def cargo_ignored_tests(args, env, packages, *, unconditional=True):
     """Cargo's positional test name and libtest's filters are passed to the same harness."""
     if "--" not in args:
         return
@@ -2420,7 +2517,9 @@ def cargo_ignored_tests(args, env):
         return
     if not {"--ignored", "--include-ignored"}.intersection(harness):
         return
-    packages, filters, skips = [], [], []
+    selected, excluded = set(), set()
+    workspace_wide = False
+    filters, skips = [], []
     values = {"-j", "--jobs", "--features", "-F", "--manifest-path", "--target", "--target-dir",
               "--profile", "--color", "--bin", "--test", "--example", "--bench", "--config",
               "--test-threads", "--format", "--logfile", "-Z"}
@@ -2428,22 +2527,40 @@ def cargo_ignored_tests(args, env):
         words = iter(flags)
         for word in words:
             flag, eq, value = word.partition("=")
-            if is_cargo and flag in ("-p", "--package"):
-                packages.append(value if eq else next(words, ""))
+            if is_cargo and flag in ("--workspace", "--all"):
+                workspace_wide = True
+            elif is_cargo and flag in ("-p", "--package", "--exclude"):
+                target = excluded if flag == "--exclude" else selected
+                target.add(value if eq else next(words, ""))
+            elif is_cargo and word.startswith("-p"):
+                selected.add(word[2:])
             elif not is_cargo and flag == "--skip":
                 skips.append(value if eq else next(words, ""))
             elif flag in values and not eq:
                 next(words, None)
             elif not word.startswith("-"):
                 filters.append(word)
-    database = postgres_database(env.get("TEST_DATABASE_URL", ""))
-    for package in packages:
-        yield Pg18Command(package, database, tuple(filters), "--exact" in harness, tuple(skips))
+    if workspace_wide or not selected:
+        workspace_wide = True
+        selected = set(packages) - excluded
+        if not selected:
+            raise ValueError("workspace-wide ignored tests select no packages")
+    test_db = postgres_database(env["TEST_DATABASE_URL"]) if "TEST_DATABASE_URL" in env else None
+    fallback = postgres_database(env["DATABASE_URL"]) if "DATABASE_URL" in env else None
+    for package in sorted(selected):
+        yield Pg18Command(package, test_db, fallback, tuple(filters), "--exact" in harness,
+                          tuple(skips), unconditional, workspace_wide)
 
 
-def pg18_ci(source):
+def pg18_ci(source, packages):
+    lines = [s for s in source.splitlines() if s.strip() and not s.lstrip().startswith("#")]
+    for key in ("jobs", "pg18-integration"):
+        _, lines = workflow_fields(lines).get(key, ("", []))
+    job = workflow_fields(lines)
+    job_condition = workflow_condition(job)
     databases, commands = set(), []
-    for env, script in pg18_steps(source):
+    for condition, env, script in pg18_steps(job):
+        unconditional = job_condition == condition == "unconditional"
         loops = {}
         for args in shell_commands(script):
             if args[0] == "for" and args[2:3] == ["in"]:
@@ -2461,7 +2578,9 @@ def pg18_ci(source):
                 key, value = args.pop(0).split("=", 1)
                 local[key] = value
             if args[:2] == ["cargo", "test"]:
-                commands.extend(cargo_ignored_tests(args[2:], local))
+                commands.extend(cargo_ignored_tests(args[2:], local, packages, unconditional=unconditional))
+            elif not unconditional:
+                continue
             elif args[:1] == ["createdb"] or (args[:2] == ["docker", "exec"] and "createdb" in args):
                 opts = iter(args[args.index("createdb") + 1:])
                 for word in opts:
@@ -2474,7 +2593,7 @@ def pg18_ci(source):
                         else:
                             databases.add(word)
                         break
-    return databases, commands
+    return job_condition, databases, commands
 
 
 def nonempty(value):
@@ -2486,6 +2605,7 @@ def named_fields(entry, *keys):
 
 
 def pg18_group_errors(groups, destinations, inventory, databases, commands):
+    owners = defaultdict(set)
     for name, group in groups.items():
         if (not nonempty(name) or not named_fields(group, "package", "database")
                 or group.get("environment") != "TEST_DATABASE_URL" or "filter" not in group
@@ -2493,15 +2613,12 @@ def pg18_group_errors(groups, destinations, inventory, databases, commands):
             yield f"invalid ci_group {name!r}"
             continue
         package, database, selector = group["package"], group["database"], group["filter"]
-        if (not database.endswith("_test")
-                or database.lower() in ("linlang_ci_test", "linlang_backup_test", "linger_live_test")):
-            yield f"{name}: {database} is not a disposable PG18 test database"
-        if database not in databases:
-            yield f"{name}: pg18-integration does not create {database}"
-        runs = [c for c in commands if c.package == package and c.database == database
+        owners[database].add(package)
+        runs = [c for c in commands if c.unconditional and not c.workspace_wide
+                and c.package == package and c.test_database == database
                 and (selector is None or selector in c.filters)]
         if not runs:
-            yield f"{name}: no matching ignored CI tests for {package} on {database} (filter {selector!r})"
+            yield f"{name}: no unconditional ignored CI tests for {package} on {database} (filter {selector!r})"
         for owner, test in destinations[name]:
             if owner != package:
                 yield f"{name}: expected package {package}, found {owner} for {test}"
@@ -2510,12 +2627,32 @@ def pg18_group_errors(groups, destinations, inventory, databases, commands):
             if runs and not any(c.selects(test) for c in runs):
                 yield f"{name}: CI filters do not run {test}"
 
-    # A second, broader invocation is still unsafe even if one step covers the ledger correctly.
+    # Conditional and additional steps can still run, including suites outside the ledger.
+    if any(c.workspace_wide for c in commands):
+        yield "pg18-integration forbids workspace-wide ignored tests. Select packages with -p or --package."
     for command in commands:
+        targets = {command.test_database, command.fallback_database} - {None}
+        if not targets or "" in targets:
+            yield f"{command.package}: missing or invalid PostgreSQL URL in TEST_DATABASE_URL or DATABASE_URL"
+        elif len(targets) > 1:
+            yield f"{command.package}: TEST_DATABASE_URL and DATABASE_URL point to different databases"
+        for database in targets:
+            if database:
+                owners[database].add(command.package)
         _, excluded = inventory(command.package)
         if excluded and (not command.filters
                          or any(command.matches(t, command.filters) for t in excluded)):
             yield f"{command.package}: CI must filter out ignored backup/live-service tests"
+
+    for database, packages in sorted(owners.items()):
+        names = ", ".join(sorted(packages))
+        if (not database.endswith("_test")
+                or database.lower() in ("linlang_ci_test", "linlang_backup_test", "linger_live_test")):
+            yield f"{names}: {database} is not a disposable PG18 test database"
+        if database not in databases:
+            yield f"{names}: pg18-integration does not unconditionally create {database}"
+        if len(packages) > 1:
+            yield f"PG18 database {database} is shared by {names}"
 
 
 def pg18_registration_errors(data, inventory, destinations):
@@ -2607,7 +2744,9 @@ def pg18_ledger_violations(root: Path):
         for error in pg18_registration_errors(data, inventory, destinations):
             yield path, 1, PG18_RULE, error
         workflow = root / ".github/workflows/ci.yml"
-        databases, commands = pg18_ci(workflow.read_text(encoding="utf-8"))
+        condition, databases, commands = pg18_ci(workflow.read_text(encoding="utf-8"), packages)
+        if condition != "unconditional":
+            yield workflow, 1, PG18_RULE, f"pg18-integration job is {condition}, must be unconditional"
         for error in pg18_group_errors(data["ci_groups"], destinations, inventory, databases, commands):
             yield path, 1, PG18_RULE, error
     except (OSError, ValueError) as error:

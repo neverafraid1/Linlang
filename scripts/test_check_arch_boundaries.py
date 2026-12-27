@@ -347,6 +347,33 @@ mod tests;""")
             relative = path.relative_to(self.root).as_posix()
             self.assert_b15_diagnostic(output, relative, line, rule, message)
 
+    def write_excluded_ignored_tests(self) -> None:
+        self.append_fixture(f"{APP}/src/lib.rs", "mod backup;")
+        self.write(f"{APP}/src/backup/mod.rs", "#[cfg(test)]\nmod tests;")
+        self.write(f"{APP}/src/backup/tests.rs", """#[test]
+#[ignore = "Requires disposable PostgreSQL 18 + pg_dump/pg_restore 18"]
+fn postgres_dump_restore_and_automatic_rollback() {
+    let _ = std::env::var("LINLANG_BACKUP_TEST_DATABASE_URL");
+}""")
+        self.append_fixture("crates/emby-core/src/lib.rs", "mod cache;")
+        self.write("crates/emby-core/src/cache.rs", """#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    #[ignore = "requires REDIS_TEST_URL"]
+    async fn critical_prefix_flush_does_not_delete_neighboring_namespaces() {
+        let _ = std::env::var("REDIS_TEST_URL");
+    }
+}""")
+        self.append_fixture("crates/emby-clouddrive/src/lib.rs", "mod client;")
+        self.write("crates/emby-clouddrive/src/client.rs", """#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    #[ignore = "live local CloudDrive2 read-only wire probe; set CLOUDDRIVE_LIVE_URL"]
+    async fn live_clouddrive2_readonly_system_info_and_auth_probe() {
+        let _ = std::env::var("CLOUDDRIVE_LIVE_URL");
+    }
+}""")
+
     def test_b15_resolves_workspace_alias_target_and_optional_edges(self) -> None:
         self.write_b15_workspace()
         self.append_fixture("Cargo.toml", """database = { package = "emby-db", version = "0.1.0" }
@@ -1356,31 +1383,7 @@ fn read(state: &AppState) { let _ = state.db; }""")
 
     def test_b15_pg18_ledger_excludes_backup_and_live_services(self) -> None:
         ledger = self.write_pg18_workspace()
-        self.append_fixture(f"{APP}/src/lib.rs", "mod backup;")
-        self.write(f"{APP}/src/backup/mod.rs", "#[cfg(test)]\nmod tests;")
-        self.write(f"{APP}/src/backup/tests.rs", """#[test]
-#[ignore = "Requires disposable PostgreSQL 18 + pg_dump/pg_restore 18"]
-fn postgres_dump_restore_and_automatic_rollback() {
-    let _ = std::env::var("LINLANG_BACKUP_TEST_DATABASE_URL");
-}""")
-        self.append_fixture("crates/emby-core/src/lib.rs", "mod cache;")
-        self.write("crates/emby-core/src/cache.rs", """#[cfg(test)]
-mod tests {
-    #[tokio::test]
-    #[ignore = "requires REDIS_TEST_URL"]
-    async fn critical_prefix_flush_does_not_delete_neighboring_namespaces() {
-        let _ = std::env::var("REDIS_TEST_URL");
-    }
-}""")
-        self.append_fixture("crates/emby-clouddrive/src/lib.rs", "mod client;")
-        self.write("crates/emby-clouddrive/src/client.rs", """#[cfg(test)]
-mod tests {
-    #[tokio::test]
-    #[ignore = "live local CloudDrive2 read-only wire probe; set CLOUDDRIVE_LIVE_URL"]
-    async fn live_clouddrive2_readonly_system_info_and_auth_probe() {
-        let _ = std::env::var("CLOUDDRIVE_LIVE_URL");
-    }
-}""")
+        self.write_excluded_ignored_tests()
         self.assert_clean()
         excluded = {
             "emby-app": "backup::tests::postgres_dump_restore_and_automatic_rollback",
@@ -1421,6 +1424,151 @@ mod tests {
         self.assert_clean()
         self.write(APP_PG18_TESTS, pg18_test(first))
         self.assert_pg18_violation()
+
+    def test_b15_pg18_ledger_rejects_disconnected_modules(self) -> None:
+        ledger = self.write_pg18_workspace()
+        self.assert_clean()
+        main = "crates/emby-server/src/main.rs"
+        source = (self.root / main).read_text(encoding="utf-8")
+        self.write(main, source.replace("#[cfg(test)]\nmod tests;", ""))
+        self.assertTrue((self.root / SERVER_TESTS).is_file())
+        with self.subTest(module="tests", check="inventory"):
+            self.assert_ignored_pg_tests("linlang-server", {
+                f"scanner_service::tests::{name}" for name in W0_SCANNER_ORIGINS
+            })
+        with self.subTest(module="tests", check="ledger"):
+            self.assert_pg18_violation()
+
+        self.write(main, source)
+        self.move_startup_to_app(ledger, STARTUP_ORIGIN)
+        migrated = {f"tasks::pg18::{STARTUP_ORIGIN}"}
+        self.assert_ignored_pg_tests("emby-app", migrated)
+        self.assert_clean()
+        tasks = f"{APP}/src/tasks/mod.rs"
+        self.write(tasks, "")
+        self.assertTrue((self.root / APP_PG18_TESTS).is_file())
+        with self.subTest(module="tasks::pg18", check="inventory"):
+            self.assert_ignored_pg_tests("emby-app", set())
+        with self.subTest(module="tasks::pg18", check="ledger"):
+            self.assert_pg18_violation()
+
+        # The declaration determines the module name even when the file has another name.
+        (self.root / APP_PG18_TESTS).rename(self.root / APP / "src/tasks/startup.rs")
+        self.write(tasks, '#[cfg(test)]\n#[path = "startup.rs"]\nmod pg18;')
+        with self.subTest(target="lib.rs with #[path]"):
+            self.assert_ignored_pg_tests("emby-app", migrated)
+            self.assert_clean()
+
+        # Match the workspace's explicit integration test target outside src/.
+        self.append_fixture("tests/Cargo.toml", '[[test]]\nname = "integration"\npath = "integration.rs"')
+        self.write("tests/integration.rs", pg18_test("integration_smoke"))
+        with self.subTest(target="[[test]]"):
+            self.assert_clean()
+            self.assert_ignored_pg_tests("emby-integration-tests", {"integration_smoke"})
+
+    def test_b15_pg18_ledger_rejects_disabled_or_conditional_ci_steps(self) -> None:
+        ledger = self.write_pg18_workspace()
+        self.move_startup_to_app(ledger, STARTUP_ORIGIN)
+        self.assert_clean()
+        workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
+
+        def condition_step(name: str, condition: str) -> None:
+            step = f"      - name: {name}\n"
+            self.assertEqual(workflow.count(step), 1)
+            self.write(CI_WORKFLOW, workflow.replace(step, f"{step}        if: {condition}\n"))
+
+        for package in ("linlang-server", "emby-app"):
+            step = f"Test {package} against PostgreSQL 18"
+            for condition in ("true", "${{ true }}", "success()", "${{ success() }}"):
+                with self.subTest(step=step, condition=condition):
+                    condition_step(step, condition)
+                    self.assert_clean()
+            for condition in (
+                "false", "${{ false }}", "'false'", '"false"', "0", "${{ 0 }}",
+                "github.event_name == 'workflow_dispatch'", "|\n          ${{ false }}",
+            ):
+                with self.subTest(step=step, condition=condition):
+                    condition_step(step, condition)
+                    self.assert_pg18_violation()
+
+        main_only = "github.ref == 'refs/heads/main'"
+        for condition in ("${{ false }}", main_only):
+            with self.subTest(step="create databases", condition=condition):
+                condition_step("Create isolated test databases", condition)
+                self.assert_pg18_violation()
+        job = "  pg18-integration:\n"
+        self.assertEqual(workflow.count(job), 1)
+        for condition in ("false", "${{ false }}", main_only):
+            with self.subTest(job="pg18-integration", condition=condition):
+                self.write(CI_WORKFLOW, workflow.replace(job, f"{job}    if: {condition}\n"))
+                self.assert_pg18_violation()
+
+    def test_b15_pg18_ledger_requires_independent_databases_per_package(self) -> None:
+        ledger = self.write_pg18_workspace()
+        self.move_startup_to_app(ledger, STARTUP_ORIGIN)
+        # These suites share the job but have no historical server ledger entries.
+        workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
+        workflow = workflow.replace("for db in ", "for db in linlang_db_unit_test linlang_ci_integration_test ")
+        url = "postgres://linlang:password@127.0.0.1:5432/"
+        workflow += f"""
+      - name: Test database repositories against PostgreSQL 18
+        env:
+          TEST_DATABASE_URL: {url}linlang_db_unit_test
+          DATABASE_URL: {url}linlang_db_unit_test
+        run: cargo test --package emby-db --locked -- --ignored
+
+      - name: Test API integration against PostgreSQL 18
+        env:
+          TEST_DATABASE_URL: {url}linlang_ci_integration_test
+        run: cargo test --package emby-integration-tests --locked -- --include-ignored"""
+        self.write(CI_WORKFLOW, workflow)
+        self.assert_clean()
+
+        # Change only the URL paths, keeping the database creation loop intact.
+        server = "/linlang_ci_server_test"
+        for case, original, replacement in (
+            ("integration shares server", "/linlang_ci_integration_test", server),
+            ("db shares server", "/linlang_db_unit_test", server),
+            ("divergent URLs", f" DATABASE_URL: {url}linlang_db_unit_test",
+             f" DATABASE_URL: {url}linlang_ci_server_test"),
+            ("integration uses template", "/linlang_ci_integration_test", "/linlang_ci_test"),
+        ):
+            with self.subTest(case=case):
+                self.assertIn(original, workflow)
+                self.write(CI_WORKFLOW, workflow.replace(original, replacement))
+                self.assert_pg18_violation()
+
+        with self.subTest(case="app and server groups share a database"):
+            ledger["ci_groups"]["app"]["database"] = "linlang_ci_server_test"
+            self.write(PG18_LEDGER, json.dumps(ledger, indent=2))
+            self.write(CI_WORKFLOW, workflow.replace("/linlang_ci_app_test", server))
+            self.assert_pg18_violation()
+
+    def test_b15_pg18_ledger_rejects_workspace_wide_ignored_invocations(self) -> None:
+        ledger = self.write_pg18_workspace()
+        self.write_excluded_ignored_tests()
+        self.move_startup_to_app(ledger, STARTUP_ORIGIN)
+        workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
+        workflow = workflow.replace("for db in ", "for db in linlang_ci_extra_test ")
+        self.write(CI_WORKFLOW, workflow)
+        self.assert_clean()
+
+        workspace = "cargo test --workspace --locked -- --ignored"
+        for command, condition in (
+            (workspace, ""),
+            ("cargo test --all --locked -- --include-ignored", ""),
+            ("cargo test --locked -- --ignored", ""),
+            ("cargo test --workspace --exclude emby-integration-tests --locked -- --ignored", ""),
+            (workspace, "github.event_name == 'workflow_dispatch'"),
+        ):
+            with self.subTest(command=command, condition=condition):
+                gate = f"\n        if: {condition}" if condition else ""
+                self.write(CI_WORKFLOW, workflow + f"""
+      - name: Extra ignored tests{gate}
+        env:
+          TEST_DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/linlang_ci_extra_test
+        run: {command}""")
+                self.assert_pg18_violation()
 
     def test_repository_b15_pg18_ledger_is_complete_and_portable(self) -> None:
         root = self.guard.ROOT

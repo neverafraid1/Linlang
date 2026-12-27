@@ -575,7 +575,10 @@ const EXAMPLE: &str = r#"#[allow(clippy::cognitive_complexity)]"#;
 
     def test_raw_sql_requires_one_real_comment_per_call_across_db(self) -> None:
         src = "crates/emby-db/src"
-        for relative in ("orm.rs", "pool.rs", "projections/media_item.rs", "lib.rs", "models.rs"):
+        for relative in (
+            "orm.rs", "pool.rs", "projections/media_item.rs", "lib.rs", "models.rs",
+            "entities/generated.rs",
+        ):
             path = f"{src}/{relative}"
             with self.subTest(relative=relative):
                 call = 'Statement::from_string(DbBackend::Postgres, "SELECT 1");'
@@ -588,8 +591,6 @@ const EXAMPLE: &str = r#"#[allow(clippy::cognitive_complexity)]"#;
                 self.assert_violation(path, 3, "repo-raw-sql-guard")
                 self.write(path, "// arch-guard: allow-raw-sql(fixture)\n" + call)
                 self.assert_clean()
-        self.write(f"{src}/entities/generated.rs", call)
-        self.assert_clean()
 
     def test_public_seaorm_projections_are_forbidden(self) -> None:
         for relative in ("models.rs", "repo/images.rs", "repo/nested/rows.rs", "lib.rs", "pool.rs"):

@@ -324,7 +324,7 @@ async fn verify_post_lock_target(
                 item_type,
                 provider,
                 external_id,
-                Some(source.id),
+                Some(ProviderSource::Existing(source.id)),
             )
             .await?;
             if owner.is_some_and(|id| id != target.id) {
@@ -406,6 +406,13 @@ async fn detach_or_clear_source_entity(
     Ok((presentation_id, current_entity_id))
 }
 
+/// Imports have no source entity yet, but already know the parent version.
+#[derive(Clone, Copy)]
+pub(super) enum ProviderSource {
+    Existing(i64),
+    Incoming { series_id: Option<i64> },
+}
+
 /// Matching a season requires the same parent series. Binding a provider
 /// still checks the library-wide unique identity, even across series.
 async fn provider_owner_tx(
@@ -414,7 +421,7 @@ async fn provider_owner_tx(
     item_type: &str,
     provider: &str,
     external_id: &str,
-    match_source: Option<i64>,
+    match_source: Option<ProviderSource>,
 ) -> AppResult<Option<i64>> {
     let mut query = Query::select();
     query
@@ -425,24 +432,26 @@ async fn provider_owner_tx(
         .and_where(ProviderCol::Provider.eq(provider))
         .and_where(ProviderCol::ExternalId.eq(external_id));
     if let Some(source) = match_source.filter(|_| item_type == "Season") {
-        query
-            .inner_join(
-                MediaEntities,
-                Expr::col((MediaEntities, EntCol::Id)).equals((Providers, ProviderCol::EntityId)),
-            )
-            .join_as(
-                JoinType::InnerJoin,
-                MediaEntities,
-                "source",
-                Expr::col(("source", EntCol::Id)).eq(source),
-            )
-            .and_where(Expr::cust_with_exprs(
-                "$1 IS NOT DISTINCT FROM $2",
-                [
-                    Expr::col((MediaEntities, EntCol::SeriesId)),
-                    Expr::col(("source", EntCol::SeriesId)),
-                ],
-            ));
+        query.inner_join(
+            MediaEntities,
+            Expr::col((MediaEntities, EntCol::Id)).equals((Providers, ProviderCol::EntityId)),
+        );
+        let series_id = match source {
+            ProviderSource::Existing(id) => {
+                query.join_as(
+                    JoinType::InnerJoin,
+                    MediaEntities,
+                    "source",
+                    Expr::col(("source", EntCol::Id)).eq(id),
+                );
+                Expr::col(("source", EntCol::SeriesId))
+            }
+            ProviderSource::Incoming { series_id } => Expr::val(series_id),
+        };
+        query.and_where(Expr::cust_with_exprs(
+            "$1 IS NOT DISTINCT FROM $2",
+            [Expr::col((MediaEntities, EntCol::SeriesId)), series_id],
+        ));
     }
     tx.query_one(&query)
         .await
@@ -547,11 +556,13 @@ pub(super) async fn bind_canonical_provider_ids(
     Ok(canonical_provider_ids)
 }
 
-async fn matching_provider_owner(
+/// Identities are ordered strongest first. A weaker match cannot override
+/// a disagreement on a stronger provider.
+pub(super) async fn matching_provider_owner(
     transaction: &DatabaseTransaction,
     library_id: i64,
     item_type: &str,
-    source_id: i64,
+    source: ProviderSource,
     identities: &[(String, String)],
 ) -> AppResult<Option<i64>> {
     for (identity_index, (provider, external_id)) in identities.iter().enumerate() {
@@ -561,7 +572,7 @@ async fn matching_provider_owner(
             item_type,
             provider,
             external_id,
-            Some(source_id),
+            Some(source),
         )
         .await?;
         if let Some(candidate) = candidate {
@@ -1016,7 +1027,7 @@ pub(super) async fn canonical_entity_for_version_with_options(
         transaction,
         library_id,
         &item_type,
-        current_entity_id,
+        ProviderSource::Existing(current_entity_id),
         &identities,
     )
     .await?;

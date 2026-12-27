@@ -6557,11 +6557,89 @@ async fn migrated_child_pins_library_before_parent_version() -> anyhow::Result<(
     .await
 }
 
+async fn migrated_identity(
+    pool: &emby_db::PgPool,
+    entity_id: i64,
+) -> Result<(Value, String, Value), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.provider_ids, e.user_data_key, jsonb_object_agg(p.provider, p.external_id)
+         FROM media_entities e JOIN media_entity_provider_ids p ON p.entity_id = e.id
+         WHERE e.id = $1 GROUP BY e.id",
+    )
+    .bind(entity_id)
+    .fetch_one(pool)
+    .await
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL 18"]
-async fn migration_provider_conflicts_leave_no_provisional_identity() -> anyhow::Result<()> {
+async fn migration_shared_imdb_keeps_distinct_tmdb_movies_and_aliases_separate()
+-> anyhow::Result<()> {
     use crate::common::{empty_media_insert, insert_test_library};
-    use emby_core::error::AppError;
+    use emby_db::repo::{libraries, users};
+
+    let pool = test_pool().await;
+    let suffix = unique_tmdb();
+    let library = insert_test_library(&pool, &format!("shared-{suffix}"), "movies").await;
+    let tmdb_a = format!("111{suffix}");
+    let tmdb_b = format!("222{suffix}");
+    let imdb = format!("ttShared{suffix}");
+    let mut row = empty_media_insert("Original".into(), "Movie", library);
+    row.path = Some(format!("/{suffix}/one.mkv"));
+    row.provider_ids = json!({"Tmdb": tmdb_a, "Imdb": imdb});
+    let first = row.insert_migrated_with_status(&pool).await?;
+
+    // A noncanonical IMDb key has no live canonical reference to prevent an
+    // accidental alias merge. Seed it after the first import.
+    let user = users::insert(
+        &pool,
+        &format!("shared-{suffix}"),
+        "",
+        &json!({}),
+        &json!({}),
+    )
+    .await?;
+    let alias = format!("movie:imdb:{}", imdb.to_ascii_lowercase());
+    sqlx::query("INSERT INTO user_item_data (user_id, data_key, play_count) VALUES ($1,$2,3)")
+        .bind(user)
+        .bind(&alias)
+        .execute(&pool)
+        .await?;
+    row.path = Some(format!("/{suffix}/two.mkv"));
+    row.provider_ids = json!({"Tmdb": tmdb_b, "Imdb": imdb});
+    let second = row.insert_migrated_with_status(&pool).await?;
+    assert_ne!(first.entity_id, second.entity_id);
+    assert_eq!(
+        migrated_identity(&pool, first.entity_id).await?,
+        (
+            json!({"Tmdb": tmdb_a, "Imdb": imdb}),
+            format!("movie:tmdb:{tmdb_a}"),
+            json!({"tmdb": tmdb_a, "imdb": imdb.to_ascii_lowercase()}),
+        )
+    );
+    assert_eq!(
+        migrated_identity(&pool, second.entity_id).await?,
+        (
+            json!({"Tmdb": tmdb_b}),
+            format!("movie:tmdb:{tmdb_b}"),
+            json!({"tmdb": tmdb_b})
+        )
+    );
+    let state: Vec<(String, i32)> =
+        sqlx::query_as("SELECT data_key, play_count FROM user_item_data WHERE user_id=$1")
+            .bind(user)
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(state, [(alias, 3)]);
+    users::delete(&pool, user).await?;
+    libraries::delete(&pool, library).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn migration_prefers_tmdb_owner_without_stealing_imdb() -> anyhow::Result<()> {
+    use crate::common::{empty_media_insert, insert_test_library};
     use emby_db::repo::{libraries, users};
 
     let pool = test_pool().await;
@@ -6569,7 +6647,7 @@ async fn migration_provider_conflicts_leave_no_provisional_identity() -> anyhow:
         let suffix = Uuid::new_v4();
         let library = insert_test_library(
             &pool,
-            &format!("atomic-{suffix}"),
+            &format!("priority-{suffix}"),
             if synthetic { "tvshows" } else { "movies" },
         )
         .await;
@@ -6583,25 +6661,6 @@ async fn migration_provider_conflicts_leave_no_provisional_identity() -> anyhow:
         row.provider_ids = json!({"Imdb": format!("tt{suffix}")});
         let second = row.insert_migrated_with_status(&pool).await?;
         assert_ne!(first.entity_id, second.entity_id);
-        row.path = (!synthetic).then(|| format!("/{suffix}/incoming.mkv"));
-        row.provider_ids = json!({"Tmdb": suffix.to_string(), "Imdb": format!("tt{suffix}")});
-        assert!(matches!(
-            row.insert_migrated_with_status(&pool).await,
-            Err(AppError::Conflict(_))
-        ));
-        let counts: (i64, i64, i64, i64) = sqlx::query_as(
-            "SELECT (SELECT count(*) FROM media_versions WHERE library_id=$1),
-                    (SELECT count(*) FROM media_presentations WHERE library_id=$1),
-                    (SELECT count(*) FROM media_entities WHERE library_id=$1),
-                    (SELECT count(*) FROM media_entity_provider_ids WHERE library_id=$1)",
-        )
-        .bind(library)
-        .fetch_one(&pool)
-        .await?;
-        assert_eq!(counts, (2, 2, 2, 2));
-
-        // The failed import did not occupy the path. A compatible retry
-        // enriches the survivor and creates only a physical version.
         let user = users::insert(
             &pool,
             &format!("alias-{suffix}"),
@@ -6611,31 +6670,154 @@ async fn migration_provider_conflicts_leave_no_provisional_identity() -> anyhow:
         )
         .await?;
         let prefix = kind.to_ascii_lowercase();
-        sqlx::query("INSERT INTO user_item_data (user_id, data_key, play_count) VALUES ($1,$2,7)")
+        let imdb = format!("tt{suffix}");
+        let imdb_key = format!("{prefix}:imdb:{imdb}");
+        sqlx::query("INSERT INTO user_item_data (user_id, data_key, play_count) VALUES ($1,$2,7), ($1,$3,3)")
             .bind(user)
             .bind(format!("{prefix}:tvdb:{suffix}"))
+            .bind(&imdb_key)
             .execute(&pool)
             .await?;
+        row.path = (!synthetic).then(|| format!("/{suffix}/incoming.mkv"));
+        row.provider_ids = json!({"Tmdb": suffix.to_string(), "Imdb": imdb});
+        let attached = row.insert_migrated_with_status(&pool).await?;
+        assert_eq!(attached.entity_id, first.entity_id);
+        assert_eq!(attached.created, !synthetic);
+        assert_eq!(attached.version_id == first.version_id, synthetic);
+        let owner: i64 = sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id=$1")
+            .bind(attached.version_id)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(owner, first.entity_id);
+        assert_eq!(
+            migrated_identity(&pool, first.entity_id).await?,
+            (
+                json!({"Tmdb": suffix.to_string()}),
+                format!("{prefix}:tmdb:{suffix}"),
+                json!({"tmdb": suffix.to_string()}),
+            )
+        );
+        assert_eq!(
+            migrated_identity(&pool, second.entity_id).await?,
+            (
+                json!({"Imdb": imdb}),
+                imdb_key.clone(),
+                json!({"imdb": imdb})
+            )
+        );
+
+        // An unclaimed provider still enriches the survivor and promotes its alias.
+        row.path = (!synthetic).then(|| format!("/{suffix}/enriched.mkv"));
         row.provider_ids = json!({"Tmdb": suffix.to_string(), "Tvdb": suffix.to_string()});
-        let retry = row.insert_migrated_with_status(&pool).await?;
-        assert_eq!(retry.entity_id, first.entity_id);
-        assert_eq!(retry.created, !synthetic);
-        assert_eq!(retry.version_id == first.version_id, synthetic);
-        assert!(!retry.preserved_locked_target);
+        let enriched = row.insert_migrated_with_status(&pool).await?;
+        assert_eq!(enriched.entity_id, first.entity_id);
+        assert_eq!(enriched.created, !synthetic);
+        assert_eq!(enriched.version_id == first.version_id, synthetic);
+        assert!(!enriched.preserved_locked_target);
         let bindings: i64 =
             sqlx::query_scalar("SELECT count(*) FROM media_entity_provider_ids WHERE entity_id=$1")
                 .bind(first.entity_id)
                 .fetch_one(&pool)
                 .await?;
         assert_eq!(bindings, 2);
-        let state: Vec<(String, i32)> =
-            sqlx::query_as("SELECT data_key, play_count FROM user_item_data WHERE user_id=$1")
-                .bind(user)
-                .fetch_all(&pool)
-                .await?;
-        assert_eq!(state, [(format!("{prefix}:tmdb:{suffix}"), 7)]);
+        let state: Vec<(String, i32)> = sqlx::query_as(
+            "SELECT data_key, play_count FROM user_item_data WHERE user_id=$1 ORDER BY play_count",
+        )
+        .bind(user)
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            state,
+            [(imdb_key, 3), (format!("{prefix}:tmdb:{suffix}"), 7)]
+        );
         users::delete(&pool, user).await?;
         libraries::delete(&pool, library).await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn migration_season_ranks_only_matches_in_the_same_series() -> anyhow::Result<()> {
+    use crate::common::{empty_media_insert, insert_test_library};
+    use emby_db::repo::libraries;
+
+    let pool = test_pool().await;
+    let suffix = Uuid::new_v4().to_string();
+    let library = insert_test_library(&pool, &format!("seasons-{suffix}"), "tvshows").await;
+    let mut series = empty_media_insert("Show A".into(), "Series", library);
+    series.is_folder = true;
+    series.is_synthetic = true;
+    let a = series.insert_migrated_with_status(&pool).await?;
+    series.name = "Show B".into();
+    let b = series.insert_migrated_with_status(&pool).await?;
+
+    let mut season = empty_media_insert("Season 1".into(), "Season", library);
+    season.is_folder = true;
+    season.is_synthetic = true;
+    season.index_number = Some(1);
+    season.parent_id = Some(a.version_id);
+    season.series_id = Some(a.version_id);
+    season.provider_ids = json!({"Tmdb": suffix});
+    let first = season.insert_migrated_with_status(&pool).await?;
+    season.parent_id = Some(b.version_id);
+    season.series_id = Some(b.version_id);
+    season.provider_ids = json!({"Tvdb": suffix});
+    let second = season.insert_migrated_with_status(&pool).await?;
+    season.provider_ids = json!({"Tmdb": suffix, "Tvdb": suffix});
+    let attached = season.insert_migrated_with_status(&pool).await?;
+    assert_eq!(attached.version_id, second.version_id);
+    assert!(!attached.created);
+    assert_eq!(
+        migrated_identity(&pool, first.entity_id).await?.0,
+        json!({"Tmdb": suffix})
+    );
+    assert_eq!(
+        migrated_identity(&pool, second.entity_id).await?.0,
+        json!({"Tvdb": suffix})
+    );
+    libraries::delete(&pool, library).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn migration_duplicate_path_rolls_back_provider_attachment() -> anyhow::Result<()> {
+    use crate::common::{empty_media_insert, insert_test_library};
+    use emby_db::repo::libraries;
+
+    let pool = test_pool().await;
+    let suffix = Uuid::new_v4();
+    let library = insert_test_library(&pool, &format!("atomic-{suffix}"), "movies").await;
+    let mut row = empty_media_insert("Original".into(), "Movie", library);
+    row.path = Some(format!("/{suffix}/one.mkv"));
+    row.provider_ids = json!({"Tmdb": suffix.to_string()});
+    let first = row.insert_migrated_with_status(&pool).await?;
+    row.path = Some(format!("/{suffix}/two.mkv"));
+    row.provider_ids = json!({"Imdb": format!("tt{suffix}")});
+    let second = row.insert_migrated_with_status(&pool).await?;
+    assert_ne!(first.entity_id, second.entity_id);
+
+    // Attach to the first movie at the second movie's path. The version
+    // insert fails after the new presentation has already been inserted.
+    row.provider_ids = json!({"Tmdb": suffix.to_string(), "Tvdb": suffix.to_string()});
+    let err = row.insert_migrated_with_status(&pool).await.unwrap_err();
+    assert_eq!(err.sqlstate_code().as_deref(), Some("23505"));
+    assert!(
+        err.to_string()
+            .contains("media_versions_library_path_unique"),
+        "{err}"
+    );
+    let counts: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM media_versions WHERE library_id=$1),
+                (SELECT count(*) FROM media_presentations WHERE library_id=$1),
+                (SELECT count(*) FROM media_entities WHERE library_id=$1),
+                (SELECT count(*) FROM media_entity_provider_ids WHERE library_id=$1)",
+    )
+    .bind(library)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(counts, (2, 2, 2, 2));
+    libraries::delete(&pool, library).await?;
     Ok(())
 }

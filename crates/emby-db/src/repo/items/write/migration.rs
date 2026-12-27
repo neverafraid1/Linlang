@@ -1,14 +1,13 @@
 use std::collections::BTreeSet;
 
 use sea_orm::{
-    ColumnTrait, Condition, DatabaseTransaction, EntityTrait, ExprTrait, JoinType, QueryFilter,
-    QuerySelect, RelationTrait, Set, TransactionTrait,
+    ColumnTrait, Condition, DatabaseTransaction, EntityTrait, ExprTrait, FromQueryResult,
+    QueryFilter, QuerySelect, Set, TransactionTrait,
 };
 
 use super::*;
 use crate::entities::media_entity_provider_ids::{
     ActiveModel as ProviderBinding, Column as ProviderCol, Entity as Providers,
-    Relation as ProviderRel,
 };
 use crate::repo::items::{version_locks as locks, versions};
 use crate::repo::user_data_key::{
@@ -85,6 +84,7 @@ impl MediaItemInsert {
     }
 }
 
+#[derive(FromQueryResult)]
 struct ProviderOwner {
     id: i64,
     series_id: Option<i64>,
@@ -92,18 +92,18 @@ struct ProviderOwner {
     primary_version_id: Option<i64>,
     provider_ids: JsonValue,
     user_data_key: String,
-    matched: HashSet<String>,
 }
 
-/// Unlike a ranked metadata search, an import cannot choose between two
-/// existing owners. Resolve every trusted binding before creating any rows.
-async fn matching_provider_owner(
+/// Even an incompatible owner (including a season in another series) keeps
+/// its library-wide binding. Exclude those IDs before deriving any keys.
+async fn unclaimed_provider_ids(
     tx: &DatabaseTransaction,
     row: &MediaItemInsert,
     identities: &[(String, String)],
-) -> AppResult<Option<ProviderOwner>> {
+) -> AppResult<JsonValue> {
+    let mut providers = row.provider_ids.clone();
     if identities.is_empty() {
-        return Ok(None);
+        return Ok(providers);
     }
     let mut matches = Condition::any();
     for (provider, external_id) in identities {
@@ -113,55 +113,20 @@ async fn matching_provider_owner(
                 .and(ProviderCol::ExternalId.eq(external_id.as_str())),
         );
     }
-    let rows = Providers::find()
+    let claimed = Providers::find()
         .select_only()
         .column(ProviderCol::Provider)
-        .columns([
-            EntCol::Id,
-            EntCol::SeriesId,
-            EntCol::IsLocked,
-            EntCol::PrimaryVersionId,
-            EntCol::ProviderIds,
-            EntCol::UserDataKey,
-        ])
-        .join(JoinType::InnerJoin, ProviderRel::MediaEntities2.def())
         .filter(ProviderCol::LibraryId.eq(row.library_id))
         .filter(ProviderCol::MediaType.eq(row.item_type.as_str()))
         .filter(matches)
-        .into_tuple::<(
-            String,
-            i64,
-            Option<i64>,
-            bool,
-            Option<i64>,
-            JsonValue,
-            String,
-        )>()
+        .into_tuple::<String>()
         .all(tx)
         .await
         .map_err(orm_err)?;
-    let mut owner = None;
-    for (provider, id, series_id, is_locked, primary_version_id, provider_ids, user_data_key) in
-        rows
-    {
-        let target = owner.get_or_insert_with(|| ProviderOwner {
-            id,
-            series_id,
-            is_locked,
-            primary_version_id,
-            provider_ids,
-            user_data_key,
-            matched: HashSet::new(),
-        });
-        if target.id != id {
-            return Err(AppError::Conflict(format!(
-                "Imported {} provider IDs belong to different entities in library {}",
-                row.item_type, row.library_id
-            )));
-        }
-        target.matched.insert(provider);
+    if let Some(ids) = providers.as_object_mut() {
+        ids.retain(|name, _| !claimed.contains(&name.to_ascii_lowercase()));
     }
-    Ok(owner)
+    Ok(providers)
 }
 
 struct MigrationPlan {
@@ -190,7 +155,34 @@ impl MigrationPlan {
         identities: &[(String, String)],
         series: Option<JsonValue>,
     ) -> AppResult<Self> {
-        let owner = matching_provider_owner(tx, row, identities).await?;
+        let owner_id = versions::matching_provider_owner(
+            tx,
+            row.library_id,
+            &row.item_type,
+            versions::ProviderSource::Incoming {
+                series_id: row.series_id,
+            },
+            identities,
+        )
+        .await?;
+        let owner = if let Some(id) = owner_id {
+            MediaEntities::find_by_id(id)
+                .select_only()
+                .columns([
+                    EntCol::Id,
+                    EntCol::SeriesId,
+                    EntCol::IsLocked,
+                    EntCol::PrimaryVersionId,
+                    EntCol::ProviderIds,
+                    EntCol::UserDataKey,
+                ])
+                .into_model::<ProviderOwner>()
+                .one(tx)
+                .await
+                .map_err(orm_err)?
+        } else {
+            None
+        };
         let mut scopes = cross_library_scopes_for_provider_ids(&row.item_type, &row.provider_ids);
         if let Some(ids) = &series {
             scopes.extend(cross_library_scopes_for_provider_ids("Series", ids));
@@ -312,18 +304,10 @@ impl MigrationPlan {
         extracted: &ExtractedInsertFields,
         identities: &[(String, String)],
     ) -> AppResult<MigrationWrite> {
-        let mut providers = row.provider_ids.clone();
         if let Some(owner) = self.owner {
-            if row.item_type != "Season" || owner.series_id == row.series_id {
-                return attach_to_owner(tx, row, extracted, identities, owner, self.descendants)
-                    .await;
-            }
-            // A season identity from a different show must not pull children
-            // across series. Keep only providers still free for this season.
-            if let Some(ids) = providers.as_object_mut() {
-                ids.retain(|name, _| !owner.matched.contains(&name.to_ascii_lowercase()));
-            }
+            return attach_to_owner(tx, row, extracted, identities, owner, self.descendants).await;
         }
+        let providers = unclaimed_provider_ids(tx, row, identities).await?;
         let keys = insert_keys(row, &providers, self.series.as_ref());
         let (version_id, entity_id) = insert_new_entity(
             tx,

@@ -668,8 +668,7 @@ def emby_db_violations(root: Path):
         pairs = delimiter_pairs(words)
         aliases, bindings = collect_active_bindings(words, lines, pairs, skip_tests=False)
         files[path] = words, lines, pairs, aliases, bindings
-        if src / "entities" not in path.parents:
-            yield from raw_sql_violations(path, words, lines, guards)
+        yield from raw_sql_violations(path, words, lines, guards)
 
     sqlx = sqlx_aliases(src, files)
     for path, (words, lines, pairs, aliases, bindings) in files.items():

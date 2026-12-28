@@ -1026,6 +1026,7 @@ async fn test_p0_data_safety_refresh_chapters_strm_and_task_triggers() {
     .await
     .unwrap();
 
+    let mut refresh_events = app.state.inner.ws_admin_broadcast_tx.subscribe();
     let refresh_resp = app
         .post(&format!(
             "/Items/{item_id}/Refresh?MetadataRefreshMode=FullRefresh&ImageRefreshMode=FullRefresh&ReplaceAllMetadata=true&ReplaceAllImages=true"
@@ -1036,8 +1037,36 @@ async fn test_p0_data_safety_refresh_chapters_strm_and_task_triggers() {
         .unwrap();
     assert_eq!(refresh_resp.status(), 204);
 
-    // Give the spawned refresh task a moment to process and skip the locked row
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let wait_for_refresh = async move {
+        use tokio::sync::broadcast::error::RecvError;
+
+        let expected_id = item_id.to_string();
+        loop {
+            let message = match refresh_events.recv().await {
+                Ok(message) => message,
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => {
+                    panic!("admin broadcast closed while waiting for refresh of item {item_id}")
+                }
+            };
+            let Ok(event) = serde_json::from_str::<serde_json::Value>(&message) else {
+                panic!("invalid admin broadcast JSON while waiting for refresh of item {item_id}");
+            };
+            if event["MessageType"] == "MetadataRefreshCompleted"
+                && event["Data"]["ItemId"] == expected_id.as_str()
+            {
+                break event;
+            }
+        }
+    };
+    let Ok(event) = tokio::time::timeout(std::time::Duration::from_secs(5), wait_for_refresh).await
+    else {
+        panic!("timed out waiting for MetadataRefreshCompleted for item {item_id}");
+    };
+    let data = &event["Data"];
+    assert_eq!(data["Status"], "Completed", "refresh failed: {data}");
+    assert_eq!(data.get("Error"), Some(&serde_json::Value::Null));
+
     let after_refresh = emby_db::repo::items::get_by_id(&pool, item_id)
         .await
         .unwrap()

@@ -997,10 +997,14 @@ async fn supervisor_test_state() -> anyhow::Result<SupervisorTestState> {
 
 async fn supervisor_state_with_capacity(capacity: usize) -> anyhow::Result<SupervisorTestState> {
     let (state, _fs_events) = task_app_state().await?;
+    Ok(supervisor_channels(state, capacity))
+}
+
+fn supervisor_channels(state: AppState, capacity: usize) -> SupervisorTestState {
     let (webhooks, events) = mpsc::channel(8);
     let state = state.with_webhook_sender(webhooks);
     let (service, commands) = TaskService::channel(state.clone(), capacity);
-    Ok((state, service, commands, events))
+    (state, service, commands, events)
 }
 
 #[derive(Default)]
@@ -1386,6 +1390,395 @@ fn assert_user_cancelled(
     ));
     assert!(events.is_empty());
     Ok(())
+}
+
+async fn assert_lost_claim_recovered(
+    state: &AppState,
+    service: &TaskService,
+    events: &mpsc::Receiver<WebhookEvent>,
+    ids: &[&str],
+) -> anyhow::Result<()> {
+    for id in ids {
+        let result = idle_task(service, id)
+            .await?
+            .last_execution_result
+            .with_context(|| format!("missing claim recovery result for {id}"))?;
+        assert_eq!(result["Status"], "Cancelled");
+        assert_eq!(
+            result["ErrorMessage"],
+            super::service::CLAIM_COMMIT_ACK_LOST_SETTLEMENT
+        );
+    }
+    assert!(events.is_empty());
+    assert_eq!(service.pending_undelivered_count(), 0);
+    assert_no_claims(state, service).await;
+    assert_eq!(service.sender().capacity(), ids.len());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn manual_lost_claim_commit_ack_recovers_without_orphaning_running_task() -> anyhow::Result<()>
+{
+    let (state, service, _commands, events) = supervisor_test_state().await?;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+    service.fail_next_claim_commit_lost_ack();
+    assert!(matches!(
+        service.dispatch_by_id(id).await,
+        Err(AppError::InternalError(_))
+    ));
+    assert_lost_claim_recovered(&state, &service, &events, &[id]).await?;
+    dispatch_started(&service, id).await
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn scheduled_lost_claim_commit_ack_recovers_batch_without_orphaning_running_tasks()
+-> anyhow::Result<()> {
+    let (state, service, mut commands, events) = supervisor_state_with_capacity(2).await?;
+    let ids = ["a", "b"];
+    insert_startup_tasks(service.db(), &ids).await?;
+    tasks::initialize_next_runs_with(service.db(), super::triggers::initial_run).await?;
+    let (_stop, mut shutdown) = watch::channel(false);
+    service.fail_next_claim_commit_lost_ack();
+    assert!(matches!(
+        service.dispatch_due_tasks(&mut shutdown).await,
+        Err(AppError::InternalError(_))
+    ));
+    assert_lost_claim_recovered(&state, &service, &events, &ids).await?;
+
+    tasks::initialize_next_runs_with(service.db(), super::triggers::initial_run).await?;
+    timeout(
+        SUPERVISOR_TIMEOUT,
+        service.dispatch_due_tasks(&mut shutdown),
+    )
+    .await??;
+    for id in ids {
+        assert_running_task(&service, id).await?;
+    }
+    let mut started = [commands.try_recv()?.task_key, commands.try_recv()?.task_key];
+    started.sort_unstable();
+    assert_eq!(started, ids);
+    Ok(())
+}
+
+async fn defer_claim_recovery(
+    service: &TaskService,
+    id: &str,
+    failure: &str,
+) -> anyhow::Result<oneshot::Sender<()>> {
+    let (ready, resume) = service.arm_retry_worker_gate();
+    service.fail_next_settlement(failure);
+    assert!(matches!(
+        service.dispatch_by_id(id).await,
+        Err(AppError::InternalError(_))
+    ));
+    assert_eq!(service.pending_undelivered_count(), 1);
+    timeout(SUPERVISOR_TIMEOUT, ready).await??;
+    Ok(resume)
+}
+
+async fn resume_and_drain_settlements(service: &TaskService, resume: oneshot::Sender<()>) {
+    assert!(resume.send(()).is_ok());
+    assert!(
+        service
+            .wait_for_pending_settlements(SUPERVISOR_TIMEOUT)
+            .await
+    );
+    assert_eq!(service.pending_undelivered_count(), 0);
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn ambiguous_claim_commit_rollback_and_deferred_retry_never_affect_newer_run()
+-> anyhow::Result<()> {
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
+    let (state, service, _commands, events) = supervisor_test_state().await?;
+    service.fail_next_claim_commit_rollback();
+    assert!(matches!(
+        service.dispatch_by_id(id).await,
+        Err(AppError::InternalError(_))
+    ));
+    let row = idle_task(&service, id).await?;
+    assert!(row.last_execution_result.is_none());
+    assert!(events.is_empty());
+    assert_eq!(service.pending_undelivered_count(), 0);
+    assert_no_claims(&state, &service).await;
+
+    service.fail_next_claim_commit_rollback();
+    let resume = defer_claim_recovery(&service, id, "defer rollback recovery").await?;
+    dispatch_started(&service, id).await?;
+    let t2 = assert_running_task(&service, id).await?;
+    resume_and_drain_settlements(&service, resume).await;
+    assert_eq!(assert_running_task(&service, id).await?, t2);
+    assert!(events.is_empty());
+
+    // Start with a fresh queue and task so the newer run above stays untouched.
+    let (state, service, _commands, mut events) = supervisor_test_state().await?;
+    service.fail_next_claim_commit_lost_ack();
+    let resume = defer_claim_recovery(&service, id, "defer lost-ack recovery").await?;
+    let t3 = assert_running_task(&service, id).await?;
+    assert!(service.has_pending_run(key, t3));
+    assert!(matches!(
+        tasks::request_cancel(service.db(), id).await?,
+        tasks::CancelTaskResult::CancelRequested(cancelled) if cancelled == key
+    ));
+    assert!(tasks::is_cancelling(service.db(), key).await?);
+    resume_and_drain_settlements(&service, resume).await;
+    let result = terminal_result(&state, &service, id).await?;
+    assert_user_cancelled(&result, &mut events, id, key, t3)
+}
+
+async fn with_lock_test_tasks(
+    check: impl AsyncFnOnce(AppState, &str, &str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let url = std::env::var("TEST_DATABASE_URL")?;
+    let pool = emby_db::pool::scheduled_task_multi_conn_test_pool(&url, 6).await?;
+    let (fs_tx, _fs_events) = mpsc::channel(1);
+    let (state, _, _) = AppState::new(pool.clone(), task_test_config(url), fs_tx, None);
+    // TaskDefinition requires static IDs and keys. The prefix fixes the retry order.
+    let suffix = uuid::Uuid::new_v4();
+    let key_a: &'static str = format!("a-{suffix}").leak();
+    let key_b: &'static str = format!("b-{suffix}").leak();
+    let keys = [key_a, key_b];
+    // Unwind the test's transactions before deleting its public rows, even on assertion failure.
+    let outcome = std::panic::AssertUnwindSafe(async {
+        insert_startup_tasks(&pool, &keys).await?;
+        check(state, key_a, key_b).await
+    })
+    .catch_unwind()
+    .await;
+    tasks::delete_by_keys(&pool, &keys).await?;
+    match outcome {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+async fn wait_for_lock_waiter(pool: &emby_db::PgPool, blocker_pid: i32) -> anyhow::Result<()> {
+    timeout(Duration::from_secs(3), async {
+        while !tasks::has_blocked_lock_waiter(pool, blocker_pid).await? {
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, AppError>(())
+    })
+    .await
+    .context("no settlement waited on the locked task")??;
+    Ok(())
+}
+
+async fn wait_for_unblocked_run(
+    service: &TaskService,
+    key: &str,
+    started_at: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    let row = timeout(Duration::from_secs(3), async {
+        loop {
+            let row = tasks::get_by_key(service.db(), key)
+                .await?
+                .context("missing unblocked task")?;
+            if row.state == "Idle"
+                && !service.has_pending_run(key, started_at)
+                && service.pending_undelivered_count() == 1
+            {
+                return Ok::<_, anyhow::Error>(row);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .with_context(|| format!("settlement for {key} starved behind a locked task"))??;
+    assert!(row.started_at.is_none());
+    let result = row.last_execution_result.context("missing settlement")?;
+    assert_eq!(result["StartTimeUtc"], json!(started_at));
+    assert_eq!(result["Status"], "Cancelled");
+    Ok(())
+}
+
+async fn defer_queued_pair(service: &TaskService) -> anyhow::Result<oneshot::Sender<()>> {
+    let (ready, resume) = service.arm_retry_worker_gate();
+    // Each supervised completion exhausts its own initial attempt and local retries.
+    for _ in 0..2 {
+        for _ in 0..=super::supervisor::TASK_COMPLETION_RETRY_DELAYS.len() {
+            service.fail_next_settlement("defer queued completion");
+        }
+    }
+    TaskSupervisor::settle_queued(service);
+    timeout(SUPERVISOR_TIMEOUT, ready).await??;
+    timeout(SUPERVISOR_TIMEOUT, async {
+        while service.pending_undelivered_count() != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("both queued runs must reach the retry worker")?;
+    Ok(resume)
+}
+
+fn assert_cancelled_pair(
+    events: &mut mpsc::Receiver<WebhookEvent>,
+    key_a: &str,
+    key_b: &str,
+) -> anyhow::Result<()> {
+    let mut keys = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        let WebhookEvent::ScheduledTask {
+            kind: TaskWebhookKind::Cancelled,
+            task_key,
+            error_message: None,
+            ..
+        } = event
+        else {
+            anyhow::bail!("expected only user cancellation webhooks");
+        };
+        keys.push(task_key);
+    }
+    keys.sort_unstable();
+    assert_eq!(keys, [key_a, key_b]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn blocked_settlement_does_not_starve_unrelated_pending_run() -> anyhow::Result<()> {
+    with_lock_test_tasks(async |state, key_a, key_b| {
+        let (state, service, _commands, mut events) = supervisor_channels(state, 2);
+        service.set_settlement_attempt_timeout(Duration::from_millis(400));
+        dispatch_started(&service, key_a).await?;
+        dispatch_started(&service, key_b).await?;
+        let started_a = assert_running_task(&service, key_a).await?;
+        let started_b = assert_running_task(&service, key_b).await?;
+        let resume_retry_1 = defer_queued_pair(&service).await?;
+        assert!(service.has_pending_run(key_a, started_a));
+        assert!(service.has_pending_run(key_b, started_b));
+        for key in [key_a, key_b] {
+            assert!(matches!(
+                tasks::request_cancel(service.db(), key).await?,
+                tasks::CancelTaskResult::CancelRequested(cancelled) if cancelled == key
+            ));
+        }
+
+        let blocker = emby_db::begin_tx(service.db()).await?;
+        assert!(tasks::lock_task_by_key_tx(&blocker, key_a).await?);
+        let blocker_pid = blocker.backend_pid().await?;
+        let (retry_ready_2, resume_retry_2) = service.arm_retry_worker_gate();
+        assert!(resume_retry_1.send(()).is_ok());
+        wait_for_lock_waiter(service.db(), blocker_pid).await?;
+        wait_for_unblocked_run(&service, key_b, started_b).await?;
+
+        timeout(SUPERVISOR_TIMEOUT, retry_ready_2)
+            .await
+            .context("blocked settlement did not time out and requeue")??;
+        let row = tasks::get_by_key(service.db(), key_a)
+            .await?
+            .context("missing blocked task")?;
+        assert_eq!(row.state, "Cancelling");
+        assert_eq!(row.started_at, Some(started_a));
+        assert_eq!(service.pending_undelivered_count(), 1);
+        assert!(service.has_pending_run(key_a, started_a));
+        blocker.rollback().await?;
+        resume_and_drain_settlements(&service, resume_retry_2).await;
+        let result = terminal_result(&state, &service, key_a).await?;
+        assert_eq!(result["StartTimeUtc"], json!(started_a));
+        assert_eq!(result["Status"], "Cancelled");
+        assert!(result.get("ErrorMessage").is_none());
+        assert_cancelled_pair(&mut events, key_a, key_b)
+    })
+    .await
+}
+
+async fn claim_batch_run(
+    tx: &emby_db::DbTransaction,
+    key: &str,
+) -> anyhow::Result<tasks::ClaimedTaskRun> {
+    let claim = tasks::start_returning_run_tx(tx, key).await?;
+    let tasks::StartTaskRunResult::Started(run) = claim else {
+        anyhow::bail!("could not claim task {key}");
+    };
+    assert_eq!(run.key, key);
+    Ok(run)
+}
+
+// There is no await between the two receiver checks. Drop the waiting receiver
+// synchronously when the first permit sends its command.
+fn drop_receiver_on_first_send(mut commands: mpsc::Receiver<TaskCommand>) {
+    struct DropOnSend(Mutex<Option<mpsc::Receiver<TaskCommand>>>);
+
+    impl std::task::Wake for DropOnSend {
+        fn wake(self: Arc<Self>) {
+            drop(lock_unpoisoned(&self.0).take());
+        }
+    }
+
+    let receiver = Arc::new(DropOnSend(Mutex::new(None)));
+    let waker = std::task::Waker::from(receiver.clone());
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(commands.poll_recv(&mut cx).is_pending());
+    *lock_unpoisoned(&receiver.0) = Some(commands);
+}
+
+async fn check_closed_receiver_batch(
+    state: AppState,
+    key_a: &str,
+    key_b: &str,
+    close_on_send: bool,
+) -> anyhow::Result<()> {
+    let (state, service, commands, events) = supervisor_channels(state, 2);
+    let tx = emby_db::begin_tx(service.db()).await?;
+    let run_a = claim_batch_run(&tx, key_a).await?;
+    let run_b = claim_batch_run(&tx, key_b).await?;
+    tx.commit().await?;
+    let started_a = run_a.started_at;
+    let started_b = run_b.started_at;
+    let permits = vec![
+        service.sender().clone().try_reserve_owned()?,
+        service.sender().clone().try_reserve_owned()?,
+    ];
+    let blocker = emby_db::begin_tx(service.db()).await?;
+    assert!(tasks::lock_task_by_key_tx(&blocker, key_a).await?);
+    let blocker_pid = blocker.backend_pid().await?;
+    if close_on_send {
+        drop_receiver_on_first_send(commands);
+        assert!(!service.sender().is_closed());
+    } else {
+        drop(commands);
+    }
+
+    let mut batch = Box::pin(service.enqueue_or_settle_batch(vec![run_a, run_b], permits));
+    assert!(futures_util::poll!(&mut batch).is_pending());
+    assert!(service.sender().is_closed());
+    assert_eq!(service.pending_undelivered_count(), 2);
+    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+    drop(batch);
+    assert_eq!(service.pending_undelivered_count(), 2);
+    assert!(service.has_pending_run(key_a, started_a));
+    assert!(service.has_pending_run(key_b, started_b));
+
+    wait_for_lock_waiter(service.db(), blocker_pid).await?;
+    wait_for_unblocked_run(&service, key_b, started_b).await?;
+    blocker.rollback().await?;
+    assert!(
+        service
+            .wait_for_pending_settlements(SUPERVISOR_TIMEOUT)
+            .await
+    );
+    let result = terminal_result(&state, &service, key_a).await?;
+    assert_eq!(result["StartTimeUtc"], json!(started_a));
+    assert_eq!(result["Status"], "Cancelled");
+    assert!(events.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn closed_receiver_batch_registers_all_runs_before_first_settlement_await()
+-> anyhow::Result<()> {
+    with_lock_test_tasks(async |state, key_a, key_b| {
+        check_closed_receiver_batch(state.clone(), key_a, key_b, false).await?;
+        check_closed_receiver_batch(state, key_a, key_b, true).await
+    })
+    .await
 }
 
 #[tokio::test]

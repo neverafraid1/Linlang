@@ -17,7 +17,7 @@ use emby_core::jobs::{
 };
 use emby_core::state::AppState;
 use emby_db::repo::tasks::{self, CancelTaskRunResult, ClaimedTaskRun, StartTaskRunResult};
-use futures_util::FutureExt;
+use futures_util::{FutureExt, StreamExt};
 use serde_json::Value;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -26,7 +26,11 @@ pub const DEFAULT_TASK_QUEUE_CAPACITY: usize = 11;
 
 pub(super) const SERVER_SHUTDOWN_SETTLEMENT: &str =
     "SERVER_SHUTDOWN: Server shut down before this task completed.";
+pub(super) const CLAIM_COMMIT_ACK_LOST_SETTLEMENT: &str =
+    "Scheduled task claim commit acknowledgement was lost";
 const WORKER_UNAVAILABLE_SETTLEMENT: &str = "Scheduled task worker is unavailable";
+const SETTLEMENT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_CONCURRENT_SETTLEMENTS: usize = 16;
 const SETTLEMENT_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(50);
 const SETTLEMENT_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 
@@ -100,6 +104,20 @@ static RETRY_WORKER_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(Da
 static FAIL_NEXT_SETTLEMENTS: LazyLock<DashMap<usize, VecDeque<String>>> =
     LazyLock::new(DashMap::new);
 
+#[cfg(test)]
+enum ClaimCommitFault {
+    LostAck,
+    Rollback,
+}
+
+#[cfg(test)]
+static CLAIM_COMMIT_FAULTS: LazyLock<DashMap<usize, VecDeque<ClaimCommitFault>>> =
+    LazyLock::new(DashMap::new);
+
+#[cfg(test)]
+static SETTLEMENT_ATTEMPT_TIMEOUT_OVERRIDES: LazyLock<DashMap<usize, Duration>> =
+    LazyLock::new(DashMap::new);
+
 impl Drop for TaskServiceInner {
     fn drop(&mut self) {
         self.settlement_notify.notify_waiters();
@@ -113,6 +131,8 @@ impl Drop for TaskServiceInner {
             LOST_ACK_GATES.remove(&id);
             FAIL_NEXT_SETTLEMENTS.remove(&id);
             RETRY_WORKER_GATES.remove(&id);
+            CLAIM_COMMIT_FAULTS.remove(&id);
+            SETTLEMENT_ATTEMPT_TIMEOUT_OVERRIDES.remove(&id);
         }
     }
 }
@@ -447,18 +467,12 @@ impl TaskService {
             .map(|entry| entry.key().clone())
             .collect();
         keys.sort_unstable();
-        let mut settled = 0;
-        let mut last_error = None;
-        for key in keys {
-            let Some((key, pending)) = self.inner.pending_settlement.remove(&key) else {
-                continue;
-            };
-            let guard = self.guard_settlement(key, pending);
-            match self.try_settle_guarded(guard).await {
-                Ok(updated) => settled += usize::from(updated),
-                Err(error) => last_error = Some(error),
-            }
-        }
+        let guards = keys
+            .into_iter()
+            .filter_map(|key| self.inner.pending_settlement.remove(&key))
+            .map(|(key, pending)| self.guard_settlement(key, pending))
+            .collect();
+        let (settled, last_error) = self.settle_guarded_batch(guards).await;
         match last_error {
             Some(error) => Err(error),
             None => Ok(settled),
@@ -729,6 +743,17 @@ impl TaskService {
         }
     }
 
+    fn settlement_attempt_timeout(&self) -> Duration {
+        #[cfg(test)]
+        {
+            let id = Arc::as_ptr(&self.inner) as usize;
+            if let Some(timeout) = SETTLEMENT_ATTEMPT_TIMEOUT_OVERRIDES.get(&id) {
+                return *timeout;
+            }
+        }
+        SETTLEMENT_ATTEMPT_TIMEOUT
+    }
+
     async fn try_settle_guarded(&self, mut guard: PendingSettlementGuard<'_>) -> AppResult<bool> {
         let Some(entry) = guard.pending.as_ref() else {
             return Ok(false);
@@ -753,17 +778,27 @@ impl TaskService {
                 preserve_user_stop,
             } => TerminalWrite::supervised(outcome, *reason, *preserve_user_stop),
         };
-        let completion = self
-            .try_persist_terminal_write(&guard.key.task_key, guard.key.started_at, write)
-            .await
-            .inspect_err(|error| {
-                tracing::error!(
-                    task_key = %guard.key.task_key,
-                    started_at = %guard.key.started_at,
-                    %error,
-                    "Cannot record scheduled task completion; retaining ownership"
-                );
-            })?;
+        let timeout = self.settlement_attempt_timeout();
+        let completion = tokio::time::timeout(
+            timeout,
+            self.try_persist_terminal_write(&guard.key.task_key, guard.key.started_at, write),
+        )
+        .await
+        .map_err(|_| {
+            AppError::InternalError(format!(
+                "Scheduled task settlement timed out for {} after {:?}",
+                guard.key.task_key, timeout
+            ))
+        })
+        .flatten()
+        .inspect_err(|error| {
+            tracing::error!(
+                task_key = %guard.key.task_key,
+                started_at = %guard.key.started_at,
+                %error,
+                "Cannot record scheduled task completion; retaining ownership"
+            );
+        })?;
         let updated = completion.is_some();
         if let Some(completion) = completion
             && write.should_emit_webhook(&completion)
@@ -776,7 +811,12 @@ impl TaskService {
         Ok(updated)
     }
 
-    async fn settle_undelivered_claim(&self, task_key: String, claim: ClaimedTask) {
+    fn guard_pending_claim(
+        &self,
+        task_key: String,
+        claim: ClaimedTask,
+        default_error: &'static str,
+    ) -> PendingSettlementGuard<'_> {
         let key = PendingRunKey {
             task_key,
             started_at: claim.started_at,
@@ -784,18 +824,66 @@ impl TaskService {
         let pending = PendingSettlement {
             claim,
             kind: SettlementKind::Undelivered {
-                default_error: Some(WORKER_UNAVAILABLE_SETTLEMENT),
+                default_error: Some(default_error),
             },
             _pending_guard: self.inner.pending_settlement_tracker.track(),
         };
-        let guard = self.guard_settlement(key, pending);
-        // Dispatch reports the closed channel even when cancellation needs a retry.
-        let _ = self.try_settle_guarded(guard).await;
+        self.guard_settlement(key, pending)
     }
 
-    async fn settle_unregistered_run(&self, run: ClaimedTaskRun) {
-        let claim = self.new_claimed_task(&run);
-        self.settle_undelivered_claim(run.key, claim).await;
+    fn guard_unregistered_runs(
+        &self,
+        runs: Vec<ClaimedTaskRun>,
+        default_error: &'static str,
+    ) -> Vec<PendingSettlementGuard<'_>> {
+        runs.into_iter()
+            .map(|run| {
+                let claim = self.new_claimed_task(&run);
+                self.guard_pending_claim(run.key, claim, default_error)
+            })
+            .collect()
+    }
+
+    fn guard_claimed_batch(
+        &self,
+        claims: Vec<(String, ClaimedTask)>,
+        default_error: &'static str,
+    ) -> Vec<PendingSettlementGuard<'_>> {
+        claims
+            .into_iter()
+            .map(|(key, claim)| self.guard_pending_claim(key, claim, default_error))
+            .collect()
+    }
+
+    async fn settle_guarded_batch(
+        &self,
+        guards: Vec<PendingSettlementGuard<'_>>,
+    ) -> (usize, Option<AppError>) {
+        // Dropping the stream requeues both in-flight and not-yet-polled guards.
+        let mut attempts = futures_util::stream::iter(guards)
+            .map(|guard| self.try_settle_guarded(guard))
+            .buffer_unordered(MAX_CONCURRENT_SETTLEMENTS)
+            // Resolve Send here, while the guard lifetimes are known.
+            .boxed();
+        let mut settled = 0;
+        let mut last_error = None;
+        while let Some(result) = attempts.next().await {
+            match result {
+                Ok(updated) => settled += usize::from(updated),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        (settled, last_error)
+    }
+
+    async fn settle_unregistered_batch(
+        &self,
+        runs: Vec<ClaimedTaskRun>,
+        default_error: &'static str,
+    ) {
+        let guards = self.guard_unregistered_runs(runs, default_error);
+        // Dispatch reports the original error even when settlement needs a retry.
+        self.settle_guarded_batch(guards).await;
     }
 
     pub(super) async fn enqueue_or_settle(
@@ -803,33 +891,18 @@ impl TaskService {
         run: ClaimedTaskRun,
         permit: TaskPermit,
     ) -> AppResult<()> {
-        if self.inner.tx.is_closed() {
-            drop(permit);
-            self.settle_unregistered_run(run).await;
-            return Err(self.closed_channel_error());
-        }
-
-        // An owned permit can send even after the receiver has gone away.
-        self.enqueue_claimed(&run, permit);
-        if self.inner.tx.is_closed()
-            && let Some(claim) = self.take_claimed(&run.key)
-        {
-            self.settle_undelivered_claim(run.key, claim).await;
-            return Err(self.closed_channel_error());
-        }
-        Ok(())
+        self.enqueue_or_settle_batch(vec![run], vec![permit]).await
     }
 
-    async fn enqueue_or_settle_batch(
+    pub(super) async fn enqueue_or_settle_batch(
         &self,
         runs: Vec<ClaimedTaskRun>,
         permits: Vec<TaskPermit>,
     ) -> AppResult<()> {
         if self.inner.tx.is_closed() {
             drop(permits);
-            for run in runs {
-                self.settle_unregistered_run(run).await;
-            }
+            self.settle_unregistered_batch(runs, WORKER_UNAVAILABLE_SETTLEMENT)
+                .await;
             return Err(self.closed_channel_error());
         }
 
@@ -837,15 +910,15 @@ impl TaskService {
         for (run, permit) in runs.iter().zip(permits) {
             self.enqueue_claimed(run, permit);
         }
+        // An owned permit can send even after the receiver has gone away.
         if self.inner.tx.is_closed() {
-            let mut settled_any = false;
-            for run in runs {
-                if let Some(claim) = self.take_claimed(&run.key) {
-                    self.settle_undelivered_claim(run.key, claim).await;
-                    settled_any = true;
-                }
-            }
-            if settled_any {
+            let claims: Vec<_> = runs
+                .into_iter()
+                .filter_map(|run| self.take_claimed(&run.key).map(|claim| (run.key, claim)))
+                .collect();
+            if !claims.is_empty() {
+                let guards = self.guard_claimed_batch(claims, WORKER_UNAVAILABLE_SETTLEMENT);
+                self.settle_guarded_batch(guards).await;
                 return Err(self.closed_channel_error());
             }
         }
@@ -930,6 +1003,27 @@ impl TaskService {
         let _ = ready_tx.send(());
         let _ = resume_rx.await;
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_claim_commit_lost_ack(&self) {
+        CLAIM_COMMIT_FAULTS
+            .entry(Arc::as_ptr(&self.inner) as usize)
+            .or_default()
+            .push_back(ClaimCommitFault::LostAck);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_claim_commit_rollback(&self) {
+        CLAIM_COMMIT_FAULTS
+            .entry(Arc::as_ptr(&self.inner) as usize)
+            .or_default()
+            .push_back(ClaimCommitFault::Rollback);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_settlement_attempt_timeout(&self, timeout: Duration) {
+        SETTLEMENT_ATTEMPT_TIMEOUT_OVERRIDES.insert(Arc::as_ptr(&self.inner) as usize, timeout);
     }
 
     #[cfg(test)]
@@ -1071,21 +1165,60 @@ impl TaskService {
         result_rx.await.map_err(|_| worker_unavailable())?
     }
 
+    async fn commit_claim_tx(&self, tx: emby_db::DbTransaction) -> AppResult<()> {
+        #[cfg(test)]
+        {
+            let id = Arc::as_ptr(&self.inner) as usize;
+            let fault = CLAIM_COMMIT_FAULTS
+                .get_mut(&id)
+                .and_then(|mut faults| faults.pop_front());
+            match fault {
+                Some(ClaimCommitFault::LostAck) => {
+                    tx.commit().await?;
+                    return Err(AppError::InternalError(
+                        "lost claim commit acknowledgement".into(),
+                    ));
+                }
+                Some(ClaimCommitFault::Rollback) => {
+                    tx.rollback().await?;
+                    return Err(AppError::InternalError(
+                        "claim commit failed before commit".into(),
+                    ));
+                }
+                None => {}
+            }
+        }
+        tx.commit().await
+    }
+
     async fn claim_manual(&self, id: &str, permit: TaskPermit) -> AppResult<StartTaskResult> {
         self.ensure_accepting_claims()?;
         super::ensure_builtin_tasks(self.db()).await?;
         self.ensure_accepting_claims()?;
         #[cfg(test)]
         Self::wait_at_gate(&BEFORE_START_GATES, Arc::as_ptr(&self.inner) as usize).await;
-        match tasks::start_returning_run(self.db(), id).await? {
+        let tx = emby_db::begin_tx(self.db()).await?;
+        match tasks::start_returning_run_tx(&tx, id).await? {
             StartTaskRunResult::Started(run) => {
+                if let Err(error) = self.commit_claim_tx(tx).await {
+                    drop(permit);
+                    self.settle_unregistered_batch(vec![run], CLAIM_COMMIT_ACK_LOST_SETTLEMENT)
+                        .await;
+                    return Err(error);
+                }
                 #[cfg(test)]
                 self.wait_after_persist_gate().await;
                 self.enqueue_or_settle(run, permit).await?;
                 Ok(StartTaskResult::Started)
             }
-            StartTaskRunResult::NotFound => Ok(StartTaskResult::NotFound),
-            StartTaskRunResult::NotIdle => Ok(StartTaskResult::NotIdle),
+            StartTaskRunResult::NotFound => {
+                tx.rollback().await?;
+                Ok(StartTaskResult::NotFound)
+            }
+            StartTaskRunResult::NotIdle => {
+                tx.rollback().await?;
+                Ok(StartTaskResult::NotIdle)
+            }
         }
     }
 
@@ -1155,13 +1288,20 @@ impl TaskService {
         let service = self.clone();
         let (done_tx, done_rx) = oneshot::channel();
         tokio::spawn(async move {
-            let result: AppResult<()> = async {
-                tx.commit().await?;
-                #[cfg(test)]
-                service.wait_after_persist_gate().await;
-                service.enqueue_or_settle_batch(runs, permits).await
-            }
-            .await;
+            let result = match service.commit_claim_tx(tx).await {
+                Ok(()) => {
+                    #[cfg(test)]
+                    service.wait_after_persist_gate().await;
+                    service.enqueue_or_settle_batch(runs, permits).await
+                }
+                Err(error) => {
+                    drop(permits);
+                    service
+                        .settle_unregistered_batch(runs, CLAIM_COMMIT_ACK_LOST_SETTLEMENT)
+                        .await;
+                    Err(error)
+                }
+            };
             drop(claiming);
             let _ = done_tx.send(result);
         });

@@ -138,6 +138,45 @@ pub async fn get_by_key(pool: &PgPool, key: &str) -> AppResult<Option<ScheduledT
     Ok(row.map(model_to_row))
 }
 
+#[cfg(feature = "test-support")]
+pub async fn lock_task_by_key_tx(tx: &DbTransaction, key: &str) -> AppResult<bool> {
+    Ok(ScheduledTasks::find()
+        .filter(Column::Key.eq(key))
+        .lock_exclusive()
+        .one(tx.conn())
+        .await
+        .map_err(orm_err)?
+        .is_some())
+}
+
+#[cfg(feature = "test-support")]
+pub async fn delete_by_keys(pool: &PgPool, keys: &[&str]) -> AppResult<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let keys: Vec<String> = keys.iter().map(|&key| key.to_owned()).collect();
+    ScheduledTasks::delete_many()
+        .filter(col_eq_any(Column::Key, keys))
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
+pub async fn has_blocked_lock_waiter(pool: &PgPool, blocker_pid: i32) -> AppResult<bool> {
+    let select = Query::select()
+        .expr(Expr::cust_with_values(
+            "EXISTS (SELECT 1 FROM pg_stat_activity
+                     WHERE wait_event_type = 'Lock' AND $1 = ANY(pg_blocking_pids(pid)))",
+            [blocker_pid],
+        ))
+        .take();
+    fetch_optional_value(&orm_db(pool), &select)
+        .await?
+        .ok_or_else(|| AppError::InternalError("Missing lock waiter probe result".into()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartTaskKeyResult {
     Started(String),
@@ -209,13 +248,23 @@ pub async fn start_returning_key(pool: &PgPool, id: &str) -> AppResult<StartTask
 }
 
 pub async fn start_returning_run(pool: &PgPool, id: &str) -> AppResult<StartTaskRunResult> {
-    let db = orm_db(pool);
+    start_returning_run_conn(&orm_db(pool), id).await
+}
+
+pub async fn start_returning_run_tx(tx: &DbTransaction, id: &str) -> AppResult<StartTaskRunResult> {
+    start_returning_run_conn(tx.conn(), id).await
+}
+
+async fn start_returning_run_conn(
+    conn: &impl ConnectionTrait,
+    id: &str,
+) -> AppResult<StartTaskRunResult> {
     let update = start_task_update()
         .and_where(Column::Id.eq(id))
         .and_where(idle_task())
         .returning(Query::returning().columns([Column::Key, Column::StartedAt]))
         .take();
-    if let Some(row) = db.query_one(&update).await.map_err(orm_err)? {
+    if let Some(row) = conn.query_one(&update).await.map_err(orm_err)? {
         let (key, started_at): (String, DateTimeWithTimeZone) =
             row.try_get_many_by_index().map_err(orm_err)?;
         return Ok(StartTaskRunResult::Started(ClaimedTaskRun {
@@ -223,7 +272,7 @@ pub async fn start_returning_run(pool: &PgPool, id: &str) -> AppResult<StartTask
             started_at: started_at.with_timezone(&Utc),
         }));
     }
-    Ok(if task_exists(&db, id).await? {
+    Ok(if task_exists(conn, id).await? {
         StartTaskRunResult::NotIdle
     } else {
         StartTaskRunResult::NotFound
@@ -829,6 +878,44 @@ mod tests {
         assert_eq!(row.started_at, Some(started));
         assert_eq!(row.current_progress, Some(42.5));
         assert_eq!(row.next_run_at, Some(future));
+        delete_tasks(&pool, &[id]).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL 18"]
+    async fn start_returning_run_tx_respects_commit_rollback_and_task_state() -> TestResult {
+        let _guard = TASK_TESTS.read().await;
+        let pool = crate::pool::migrated_test_pool(4).await?;
+        let (id, key) = insert_task(&pool, empty_schedule(), None).await?;
+
+        let tx = crate::begin_tx(&pool).await?;
+        assert!(matches!(
+            start_returning_run_tx(&tx, id).await?,
+            StartTaskRunResult::Started(run) if run.key == key
+        ));
+        tx.rollback().await?;
+        assert_idle(&task_row(&pool, id).await?);
+
+        let tx = crate::begin_tx(&pool).await?;
+        let StartTaskRunResult::Started(run) = start_returning_run_tx(&tx, id).await? else {
+            return Err("expected to claim the rolled-back task".into());
+        };
+        tx.commit().await?;
+        let row = task_row(&pool, id).await?;
+        assert_eq!(run.key, key);
+        assert_eq!(row.state, "Running");
+        assert_eq!(row.started_at, Some(run.started_at));
+
+        let tx = crate::begin_tx(&pool).await?;
+        assert_eq!(
+            start_returning_run_tx(&tx, id).await?,
+            StartTaskRunResult::NotIdle
+        );
+        assert_eq!(
+            start_returning_run_tx(&tx, unique("missing")).await?,
+            StartTaskRunResult::NotFound
+        );
+        tx.rollback().await?;
         delete_tasks(&pool, &[id]).await
     }
 

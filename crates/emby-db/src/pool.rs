@@ -75,9 +75,8 @@ pub(crate) async fn migrated_test_pool(
     Ok(pool)
 }
 
-/// Open a single session with a private copy of the scheduled tasks table for application tests.
 #[cfg(feature = "test-support")]
-pub async fn scheduled_task_test_pool(url: &str) -> AppResult<PgPool> {
+async fn prepare_scheduled_task_test_db(url: &str) -> AppResult<PgConnectOptions> {
     use emby_core::error::AppError;
 
     const SCHEDULED_TASK_TEST_DB: &str = "linlang_ci_app_test";
@@ -110,6 +109,28 @@ pub async fn scheduled_task_test_pool(url: &str) -> AppResult<PgPool> {
     .await;
     prep_pool.close().await;
     prepared?;
+    Ok(connect_options)
+}
+
+/// Open independent sessions for row-lock tests on public.scheduled_tasks.
+#[cfg(feature = "test-support")]
+pub async fn scheduled_task_multi_conn_test_pool(
+    url: &str,
+    max_connections: u32,
+) -> AppResult<PgPool> {
+    let options = prepare_scheduled_task_test_db(url).await?;
+    let pool = PgPoolOptions::new()
+        .max_connections(max_connections)
+        .test_before_acquire(false)
+        .connect_with(options.options([("search_path", "public")]))
+        .await?;
+    Ok(pool)
+}
+
+/// Open a single session with a private copy of the scheduled tasks table for application tests.
+#[cfg(feature = "test-support")]
+pub async fn scheduled_task_test_pool(url: &str) -> AppResult<PgPool> {
+    let connect_options = prepare_scheduled_task_test_db(url).await?;
 
     // The temporary table and its rows belong to this connection for the life of the test.
     let pool = PgPoolOptions::new()

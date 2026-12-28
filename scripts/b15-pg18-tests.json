@@ -5,6 +5,20 @@
       "environment": "TEST_DATABASE_URL",
       "kind": "pg18",
       "package": "emby-app",
+      "test": "tasks::pg18::ambiguous_claim_commit_rollback_and_deferred_retry_never_affect_newer_run"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::blocked_settlement_does_not_starve_unrelated_pending_run"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
       "test": "tasks::pg18::builtin_reinitialization_never_overwrites_custom_schedule"
     },
     {
@@ -13,6 +27,13 @@
       "kind": "pg18",
       "package": "emby-app",
       "test": "tasks::pg18::claim_handoff_keeps_cancellation_and_active_registration_alive"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::closed_receiver_batch_registers_all_runs_before_first_settlement_await"
     },
     {
       "ci_group": "app",
@@ -124,6 +145,13 @@
       "environment": "TEST_DATABASE_URL",
       "kind": "pg18",
       "package": "emby-app",
+      "test": "tasks::pg18::manual_lost_claim_commit_ack_recovers_without_orphaning_running_task"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
       "test": "tasks::pg18::non_shutdown_undelivered_settlement_preserves_committed_user_cancel"
     },
     {
@@ -153,6 +181,13 @@
       "kind": "pg18",
       "package": "emby-app",
       "test": "tasks::pg18::receiver_dropped_during_persistence_settles_committed_run"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::scheduled_lost_claim_commit_ack_recovers_batch_without_orphaning_running_tasks"
     },
     {
       "ci_group": "app",

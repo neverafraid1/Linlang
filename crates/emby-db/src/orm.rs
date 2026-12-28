@@ -163,7 +163,10 @@ pub(crate) fn orm_err(err: DbErr) -> AppError {
         other => AppError::OrmDatabaseError {
             code: None,
             message: other.to_string(),
-            retryable: matches!(other, DbErr::Conn(_) | DbErr::ConnectionAcquire(_)),
+            retryable: matches!(
+                other,
+                DbErr::ConnectionAcquire(sea_orm::ConnAcquireErr::Timeout)
+            ),
         },
     }
 }
@@ -258,24 +261,35 @@ mod tests {
         )));
         assert!(shared_nf.is_db_not_found());
 
-        let arc = std::sync::Arc::new(sqlx::Error::PoolTimedOut);
-        let _clone = std::sync::Arc::clone(&arc);
-        let shared = orm_err(sea_orm::DbErr::Exec(sea_orm::RuntimeErr::SqlxError(arc)));
-        assert!(shared.is_retryable_db_error());
-        assert!(matches!(
-            shared,
-            emby_core::error::AppError::OrmDatabaseError { code: None, .. }
-        ));
-
-        let decode = Arc::new(sqlx::Error::Decode("invalid value".into()));
-        let shared = orm_err(DbErr::Conn(RuntimeErr::SqlxError(Arc::clone(&decode))));
-        assert!(!shared.is_retryable_db_error());
-
-        for acquire_err in [
-            sea_orm::ConnAcquireErr::Timeout,
-            sea_orm::ConnAcquireErr::ConnectionClosed,
+        for (driver, retryable) in [
+            (sqlx::Error::PoolTimedOut, true),
+            (
+                sqlx::Error::Io(std::io::ErrorKind::ConnectionReset.into()),
+                true,
+            ),
+            (sqlx::Error::PoolClosed, false),
+            (sqlx::Error::Protocol("protocol".into()), false),
+            (sqlx::Error::Tls("certificate".into()), false),
+            (sqlx::Error::Decode("invalid value".into()), false),
         ] {
-            assert!(orm_err(DbErr::ConnectionAcquire(acquire_err)).is_retryable_db_error());
+            let arc = Arc::new(driver);
+            let shared = orm_err(DbErr::Conn(RuntimeErr::SqlxError(Arc::clone(&arc))));
+            assert_eq!(shared.is_retryable_db_error(), retryable);
+            assert!(matches!(
+                shared,
+                AppError::OrmDatabaseError { code: None, .. }
+            ));
+            let owned = orm_err(DbErr::Exec(RuntimeErr::SqlxError(arc)));
+            assert_eq!(owned.is_retryable_db_error(), retryable);
+        }
+        for (acquire_err, retryable) in [
+            (sea_orm::ConnAcquireErr::Timeout, true),
+            (sea_orm::ConnAcquireErr::ConnectionClosed, false),
+        ] {
+            assert_eq!(
+                orm_err(DbErr::ConnectionAcquire(acquire_err)).is_retryable_db_error(),
+                retryable
+            );
         }
     }
 }

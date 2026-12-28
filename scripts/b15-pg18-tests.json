@@ -110,6 +110,13 @@
       "environment": "TEST_DATABASE_URL",
       "kind": "pg18",
       "package": "emby-app",
+      "test": "tasks::pg18::enhancement_save_rolls_back_when_catch_up_definition_is_missing"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
       "test": "tasks::pg18::exhausted_terminal_write_retries_retain_ownership_until_recovery"
     },
     {

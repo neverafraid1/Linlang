@@ -130,11 +130,18 @@ async fn prune_fails_on_corrupt_retention_and_skips_disabled_retention() -> anyh
     };
     let id = history::insert_activity(&state.db, &old_play).await?;
     let key = PLAYBACK_REPORTING_SETTING_KEY;
-    let raw = r#"{"RetentionDays":0,"Enabled":"#;
-    settings::set(&state.db, key, raw).await?;
-    let result = prune_playback_history(&state, CLEAN_PLAYBACK_REPORTING_TASK_KEY).await;
-    assert!(matches!(result, Err(error) if error.contains("Malformed persisted playback")));
-    assert_eq!(settings::get(&state.db, key).await?.as_deref(), Some(raw));
+    for raw in [
+        r#"{"RetentionDays":0,"Enabled":"#,
+        "{}",
+        r#"{"retention_days":0}"#,
+        r#"{"RetentionDay":0}"#,
+        r#"{"RetentionDays":90,"Unknown":0}"#,
+    ] {
+        settings::set(&state.db, key, raw).await?;
+        let result = prune_playback_history(&state, CLEAN_PLAYBACK_REPORTING_TASK_KEY).await;
+        assert!(matches!(result, Err(error) if error.contains("Malformed persisted playback")));
+        assert_eq!(settings::get(&state.db, key).await?.as_deref(), Some(raw));
+    }
     settings::set(&state.db, key, r#"{"RetentionDays":0}"#).await?;
     assert!(
         prune_playback_history(&state, CLEAN_PLAYBACK_REPORTING_TASK_KEY)
@@ -167,16 +174,10 @@ async fn corrupt_cover_settings_block_patches_and_rendered_tag_writeback() -> an
     let (state, _events) = task_app_state().await?;
     let key = COVER_GENERATOR_SETTING_KEY;
     assert_eq!(load_config(&state).await?, CoverGeneratorConfig::default());
-    let raw = r#"{"ExcludedTargetKeys":["library:7"],"Targets":"#;
-    settings::set(&state.db, key, raw).await?;
     let patch = UpdateCoverGeneratorConfigRequest {
         respect_manual_covers: Some(false),
         ..Default::default()
     };
-    assert!(matches!(
-        update_config(&state, patch).await,
-        Err(AppError::InternalError(_))
-    ));
     let descriptor = TargetDescriptor {
         target_key: "library:7".into(),
         kind: CoverTargetKind::Library,
@@ -194,17 +195,34 @@ async fn corrupt_cover_settings_block_patches_and_rendered_tag_writeback() -> an
             last_scan_at: None,
         }),
     };
-    // Image validation would reject these bytes. Persisted settings must fail first.
-    let rendered = RenderedCover {
-        bytes: vec![],
-        content_type: "image/jpeg",
-        width: 1,
-        height: 1,
-        palette_hex: String::new(),
-    };
-    let result = apply_rendered_cover(&state, &descriptor, rendered, None).await;
-    assert!(matches!(result, Err(AppError::InternalError(msg)) if msg.contains("cover generator")));
-    assert_eq!(settings::get(&state.db, key).await?.as_deref(), Some(raw));
+    for raw in [
+        r#"{"ExcludedTargetKeys":["library:7"],"Targets":"#,
+        r#"{"ExcludedTargetKeys":["library:7","library:broken"]}"#,
+        r#"{"Targets":{"library:broken":{"Title":"Keep"}}}"#,
+        r#"{"ExcludedTargetKey":["library:7"]}"#,
+        r#"{"Targets":{"library:7":{"Unknown":"Keep"}}}"#,
+        r#"{"Targets":{"library:7":{"PinnedItemIds":[-1]}}}"#,
+    ] {
+        settings::set(&state.db, key, raw).await?;
+        assert!(matches!(
+            update_config(&state, patch.clone()).await,
+            Err(AppError::InternalError(_))
+        ));
+        assert_eq!(settings::get(&state.db, key).await?.as_deref(), Some(raw));
+        // Image validation would reject these bytes. Persisted settings must fail first.
+        let rendered = RenderedCover {
+            bytes: vec![],
+            content_type: "image/jpeg",
+            width: 1,
+            height: 1,
+            palette_hex: String::new(),
+        };
+        let result = apply_rendered_cover(&state, &descriptor, rendered, None).await;
+        assert!(
+            matches!(result, Err(AppError::InternalError(msg)) if msg.contains("cover generator"))
+        );
+        assert_eq!(settings::get(&state.db, key).await?.as_deref(), Some(raw));
+    }
     Ok(())
 }
 
@@ -231,15 +249,52 @@ async fn corrupt_enhancements_preserve_managed_schedule_and_runtime() -> anyhow:
         super::triggers::managed_catch_up_triggers()
     );
 
-    let raw = r#"{"EnableEpisodeCatchUp":true,"#;
-    settings::set(&state.db, key, raw).await?;
+    for raw in [
+        r#"{"EnableEpisodeCatchUp":true,"#,
+        r#"{"enableEpisodeCatchUp":true}"#,
+        r#"{"EnableEpisodeCatchup":true}"#,
+        r#"{"EnableEpisodeCatchUp":true,"Unexpected":false}"#,
+        r#"{"MarkerDetectionConcurrency":5}"#,
+    ] {
+        settings::set(&state.db, key, raw).await?;
+        let result = apply_enhancements_update(&state, &service, Some(patch.clone()), vec![]).await;
+        assert!(matches!(result, Err(AppError::InternalError(_))));
+        assert_eq!(settings::get(&state.db, key).await?.as_deref(), Some(raw));
+        assert_eq!(state.runtime_config.read().await.enhancements, saved.global);
+        let after = idle_task(&service, id).await?;
+        assert_eq!(after.triggers, before.triggers);
+        assert_eq!(after.next_run_at, before.next_run_at);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn enhancement_save_rolls_back_when_catch_up_definition_is_missing() -> anyhow::Result<()> {
+    use crate::enhancements::apply_enhancements_update;
+    use emby_core::state::ENHANCEMENTS_SETTING_KEY;
+    use emby_db::repo::settings;
+
+    let (state, service, _commands, _events) = task_test_state(1).await?;
+    let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
+    tasks::delete_by_keys(&state.db, &[key]).await?;
+    let patch = json!({"EnableEpisodeCatchUp": true});
     let result = apply_enhancements_update(&state, &service, Some(patch), vec![]).await;
-    assert!(matches!(result, Err(AppError::InternalError(_))));
-    assert_eq!(settings::get(&state.db, key).await?.as_deref(), Some(raw));
-    assert_eq!(state.runtime_config.read().await.enhancements, saved.global);
-    let after = idle_task(&service, id).await?;
-    assert_eq!(after.triggers, before.triggers);
-    assert_eq!(after.next_run_at, before.next_run_at);
+    assert!(matches!(result, Err(AppError::InternalError(msg)) if msg.contains(key)));
+    assert!(tasks::get_by_key(&state.db, key).await?.is_none());
+    assert!(
+        settings::get(&state.db, ENHANCEMENTS_SETTING_KEY)
+            .await?
+            .is_none()
+    );
+    assert!(
+        !state
+            .runtime_config
+            .read()
+            .await
+            .enhancements
+            .enable_episode_catch_up
+    );
     Ok(())
 }
 
@@ -708,6 +763,9 @@ async fn failed_undelivered_settlement_retains_ownership_until_recovery() -> any
         assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
         assert_running_task(service, id).await?;
     }
+
+    let started_at = assert_running_task(&manual_service, id).await?;
+    assert_transient_sqlstates_retained(&manual_state, &manual_service, key, started_at).await?;
 
     // Hold the only connection so the retry owns the claim when it is dropped.
     let blocker = emby_db::begin_tx(manual_service.db()).await?;
@@ -1756,6 +1814,8 @@ async fn overlapping_future_claims_rollback_never_cancels_winner_or_pollutes_oth
         let future = (Utc::now() + chrono::Duration::hours(1)).trunc_subsecs(6);
         tasks::set_last_execution_result_for_test(pool, key_a, json!({"StartTimeUtc": future}))
             .await?;
+        let first_due = Utc::now() - chrono::Duration::hours(2);
+        assert!(tasks::set_schedule(pool, key_a, json!([]), Some(first_due)).await?);
         let blocker = emby_db::begin_tx(pool).await?;
         assert!(tasks::lock_task_by_key_tx(&blocker, key_a).await?);
         let blocker_pid = blocker.backend_pid().await?;
@@ -1763,36 +1823,62 @@ async fn overlapping_future_claims_rollback_never_cancels_winner_or_pollutes_oth
         service.fail_next_claim_commit_rollback();
         service.fail_next_settlement("defer recovery until the winner commits");
 
-        // Keep both UPDATEs inside PostgreSQL before either can return its timestamp.
-        // The first waiter holds the tuple lock while waiting for the blocker.
-        let mut first = Box::pin(service.dispatch_by_id(key_a));
-        let first_pid = wait_for_blocked_claim(pool, blocker_pid, &mut first).await?;
-        let mut second = Box::pin(service.dispatch_by_id(key_a));
-        wait_for_blocked_claim(pool, first_pid, &mut second).await?;
-        blocker.rollback().await?;
+        // C holds the process lock while PostgreSQL waits on the row. An
+        // unrelated due task must still be claimable before we let C proceed.
+        let mut claim_c = Box::pin(service.dispatch_by_id(key_a));
+        wait_for_blocked_claim(pool, blocker_pid, &mut claim_c).await?;
+        let due = Utc::now() - chrono::Duration::hours(1);
+        assert!(tasks::set_schedule(pool, key_b, json!([]), Some(due)).await?);
+        let batch = emby_db::begin_tx(pool).await?;
+        let unrelated =
+            timeout(SUPERVISOR_TIMEOUT, tasks::claim_due_task_runs_tx(&batch, 1)).await??;
+        assert_eq!(unrelated.len(), 1);
+        assert_eq!(unrelated[0].key, key_b);
+        assert!(unrelated[0].started_at < future - chrono::Duration::minutes(30));
+        let unrelated = service.track_run(unrelated[0].clone());
+        batch.commit().await?;
 
+        // Both transactions exist before C rolls back. Poll A and B into
+        // the FIFO mutex queue, then withhold B's next poll until A finishes.
+        let tx_a = emby_db::begin_tx(pool).await?;
+        let tx_b = emby_db::begin_tx(pool).await?;
+        let mut claim_a = Box::pin(claim_batch_run(&tx_a, key_a));
+        let mut claim_b = Box::pin(claim_batch_run(&tx_b, key_a));
+        assert!(futures_util::poll!(&mut claim_a).is_pending());
+        assert!(futures_util::poll!(&mut claim_b).is_pending());
+        blocker.rollback().await?;
         assert!(matches!(
-            timeout(SUPERVISOR_TIMEOUT, first).await?,
+            timeout(SUPERVISOR_TIMEOUT, claim_c).await?,
             Err(AppError::InternalError(message)) if message == "claim commit failed before commit"
         ));
-        assert_eq!(
-            timeout(SUPERVISOR_TIMEOUT, second).await??,
-            StartTaskResult::Started
-        );
         timeout(SUPERVISOR_TIMEOUT, retry_ready).await??;
         let stale = future + chrono::Duration::microseconds(1);
-        let winner = future + chrono::Duration::microseconds(2);
         assert!(service.has_pending_run(key_a, stale));
-        assert_eq!(assert_running_task(&service, key_a).await?, winner);
+
+        let a = timeout(SUPERVISOR_TIMEOUT, claim_a).await??;
+        tx_a.commit().await?;
+        assert_eq!(a.started_at, stale + chrono::Duration::microseconds(1));
+        tasks::finish_by_key_for_run(pool, key_a, a.started_at, None, super::next_run_after)
+            .await?
+            .context("A did not complete")?;
+        let b = timeout(SUPERVISOR_TIMEOUT, claim_b).await??;
+        assert_eq!(
+            b.started_at,
+            a.started_at + chrono::Duration::microseconds(1)
+        );
+        let winner = b.started_at;
+        let b = service.track_run(b);
+        tx_b.commit().await?;
+        let permit = service.sender().clone().try_reserve_owned()?;
+        service.enqueue_or_settle(b, permit).await?;
         assert_eq!(service.settle_pending_undelivered().await?, 0);
         assert!(!service.has_pending_run(key_a, stale));
         resume_and_drain_settlements(&service, resume_retry).await;
         assert_eq!(assert_running_task(&service, key_a).await?, winner);
         assert!(events.is_empty());
 
-        dispatch_started(&service, key_b).await?;
-        let unrelated = assert_running_task(&service, key_b).await?;
-        assert!(unrelated < future - chrono::Duration::minutes(30));
+        let permit = service.sender().clone().try_reserve_owned()?;
+        service.enqueue_or_settle(unrelated, permit).await?;
         TaskSupervisor::settle_queued(&service);
         assert!(state.wait_for_active_jobs(SUPERVISOR_TIMEOUT).await);
         idle_task(&service, key_a).await?;
@@ -2020,9 +2106,11 @@ async fn check_closed_receiver_batch(
     let tx = emby_db::begin_tx(service.db()).await?;
     let run_a = claim_batch_run(&tx, key_a).await?;
     let run_b = claim_batch_run(&tx, key_b).await?;
-    tx.commit().await?;
     let started_a = run_a.started_at;
     let started_b = run_b.started_at;
+    let run_a = service.track_run(run_a);
+    let run_b = service.track_run(run_b);
+    tx.commit().await?;
     let permits = vec![
         service.sender().clone().try_reserve_owned()?,
         service.sender().clone().try_reserve_owned()?,
@@ -2333,8 +2421,8 @@ async fn assert_transient_sqlstates_retained(
     key: &str,
     started_at: DateTime<Utc>,
 ) -> anyhow::Result<()> {
-    // The initial I/O fault and both retryable SQLSTATEs must retain the same run.
-    for transient in ["55P03", "40001"] {
+    // The initial I/O fault and all retryable SQLSTATEs must retain the same run.
+    for transient in ["55P03", "40001", "40003"] {
         assert!(service.has_pending_run(key, started_at));
         service.fail_next_settlement_error(settlement_sqlstate(transient));
         assert!(matches!(
@@ -2380,9 +2468,6 @@ async fn check_permanent_settlement(code: &str, deferred: bool) -> anyhow::Resul
         None
     };
     let started_at = assert_running_task(&service, id).await?;
-    if deferred {
-        assert_transient_sqlstates_retained(&state, &service, key, started_at).await?;
-    }
     assert_eq!(service.permanent_settlement_failure_count(), 0);
     let before = service.settlement_attempt_count();
     service.fail_next_settlement_error(settlement_sqlstate(code));
@@ -2403,7 +2488,7 @@ async fn check_permanent_settlement(code: &str, deferred: bool) -> anyhow::Resul
 #[tokio::test]
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn permanent_settlement_error_stops_retry_and_releases_ownership() -> anyhow::Result<()> {
-    for code in ["22P02", "42P01", "23514"] {
+    for code in ["22P02", "42P01", "23514", "08P01", "57P04"] {
         check_permanent_settlement(code, false).await?;
         check_permanent_settlement(code, true).await?;
     }

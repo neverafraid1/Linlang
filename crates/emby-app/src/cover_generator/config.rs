@@ -2,10 +2,10 @@ use super::*;
 
 pub async fn load_config(state: &AppState) -> AppResult<CoverGeneratorConfig> {
     let raw = emby_db::repo::settings::get(&state.db, COVER_GENERATOR_SETTING_KEY).await?;
-    parse_config(raw.as_deref())
+    parse_persisted_config(raw.as_deref())
 }
 
-pub(super) fn parse_config(raw: Option<&str>) -> AppResult<CoverGeneratorConfig> {
+pub(super) fn parse_persisted_config(raw: Option<&str>) -> AppResult<CoverGeneratorConfig> {
     let Some(raw) = raw else {
         return Ok(CoverGeneratorConfig::default());
     };
@@ -14,9 +14,13 @@ pub(super) fn parse_config(raw: Option<&str>) -> AppResult<CoverGeneratorConfig>
     if !raw.trim_start().starts_with('{') {
         return Err(invalid());
     }
-    serde_json::from_str::<CoverGeneratorConfig>(raw)
-        .map(CoverGeneratorConfig::normalized)
-        .map_err(|_| invalid())
+    let cfg: CoverGeneratorConfig = serde_json::from_str(raw).map_err(|_| invalid())?;
+    // Only API edits may normalize values. Reject a baseline if a later
+    // save would discard, merge, truncate or rewrite any stored override.
+    if cfg != cfg.clone().normalized() {
+        return Err(invalid());
+    }
+    Ok(cfg)
 }
 
 /// Re-read and validate under the row lock even if rendering started with a
@@ -27,7 +31,7 @@ pub(super) async fn save_config(
 ) -> AppResult<CoverGeneratorConfig> {
     let _guard = config_lock().lock().await;
     emby_db::repo::settings::update_locked(&state.db, COVER_GENERATOR_SETTING_KEY, |raw| {
-        let mut cfg = parse_config(raw)?;
+        let mut cfg = parse_persisted_config(raw)?;
         if !edit(&mut cfg)? {
             return Ok((None, cfg));
         }

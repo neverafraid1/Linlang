@@ -246,7 +246,6 @@ async fn finish_scheduled_task(
         Err(error) if error.is_retryable_db_error() => {
             error!(task_key = %key, %started_at, %error, "Deferring scheduled task completion");
             service.retain_failed_supervised_settlement(
-                key.to_owned(),
                 claim,
                 outcome,
                 reason,

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
 use chrono::{DateTime, Utc};
-use emby_core::concurrency::lock_unpoisoned;
+use emby_core::concurrency::{KeyedAsyncLocks, lock_unpoisoned};
 use emby_core::error::{AppError, AppResult};
 use sea_orm::{
     ActiveValue::Set,
@@ -141,7 +141,7 @@ pub async fn get_by_key(pool: &PgPool, key: &str) -> AppResult<Option<ScheduledT
     Ok(row.map(model_to_row))
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn set_last_execution_result_for_test(
     pool: &PgPool,
     id: &str,
@@ -210,7 +210,7 @@ pub enum StartTaskKeyResult {
     NotIdle,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClaimedTaskRun {
     pub key: String,
     pub started_at: DateTime<Utc>,
@@ -228,105 +228,54 @@ fn idle_task() -> Expr {
     Expr::cust("state = 'Idle'")
 }
 
-// A failed commit can leave a deferred settlement for a run that never became
-// visible in PostgreSQL. Keep its identity reserved across transaction rollbacks.
-static CLAIM_CLOCKS: LazyLock<Mutex<HashMap<String, TaskClaimClock>>> =
+// Serialize minting per ID until the database timestamp is recorded. A failed
+// commit can still have a deferred settlement, so retain the floor across
+// rollback. Unknown IDs never create a persistent floor.
+static CLAIM_LOCKS: LazyLock<KeyedAsyncLocks<String>> = LazyLock::new(KeyedAsyncLocks::default);
+static CLAIM_FLOORS: LazyLock<Mutex<HashMap<String, i64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-#[derive(Default)]
-struct TaskClaimClock {
-    in_flight: usize,
-    floor_us: i64,
-    offset_us: i64,
-    has_run: bool,
+fn min_started_at(id: &str) -> AppResult<DateTime<Utc>> {
+    let floor = lock_unpoisoned(&CLAIM_FLOORS)
+        .get(id)
+        .copied()
+        .unwrap_or_default();
+    let micros = floor.saturating_add(1).max(Utc::now().timestamp_micros());
+    DateTime::from_timestamp_micros(micros).ok_or_else(|| {
+        AppError::InternalError(format!("Claim timestamp out of range for task {id}"))
+    })
 }
 
-// An UPDATE waiting behind another claimant cannot see its returned timestamp
-// yet. Give overlapping statements distinct offsets from the same database time.
-struct TaskClaimTicket<'a> {
-    id: &'a str,
-    floor: DateTime<Utc>,
-    offset_us: i64,
+fn advance_claim_floor(id: String, started_at: DateTime<Utc>) {
+    let mut floors = lock_unpoisoned(&CLAIM_FLOORS);
+    let floor = floors.entry(id).or_default();
+    *floor = (*floor).max(started_at.timestamp_micros());
 }
 
-impl<'a> TaskClaimTicket<'a> {
-    fn reserve(id: &'a str) -> AppResult<Self> {
-        let mut clocks = lock_unpoisoned(&CLAIM_CLOCKS);
-        let clock = clocks.entry(id.to_owned()).or_default();
-        let now_us = Utc::now().timestamp_micros();
-        let floor_us = clock.floor_us.saturating_add(1).max(now_us);
-        let floor = DateTime::from_timestamp_micros(floor_us).ok_or_else(|| {
-            AppError::InternalError(format!("Claim timestamp out of range for task {id}"))
-        })?;
-        clock.in_flight += 1;
-        clock.offset_us = clock.offset_us.saturating_add(1);
-        clock.floor_us = floor_us;
-        Ok(Self {
-            id,
-            floor,
-            offset_us: clock.offset_us,
-        })
-    }
-
-    fn advance(&self, started_at: DateTime<Utc>) {
-        let mut clocks = lock_unpoisoned(&CLAIM_CLOCKS);
-        if let Some(clock) = clocks.get_mut(self.id) {
-            clock.floor_us = clock.floor_us.max(started_at.timestamp_micros());
-            clock.has_run = true;
-        }
-    }
-}
-
-impl Drop for TaskClaimTicket<'_> {
-    fn drop(&mut self) {
-        let mut clocks = lock_unpoisoned(&CLAIM_CLOCKS);
-        let Some(clock) = clocks.get_mut(self.id) else {
-            return;
-        };
-        clock.in_flight -= 1;
-        if clock.in_flight != 0 {
-            return;
-        }
-        clock.offset_us = 0;
-        // Requests for arbitrary unknown IDs must not grow the map forever.
-        if !clock.has_run {
-            clocks.remove(self.id);
-        }
-    }
-}
-
-// Both claim paths use the same expression. Only bind placeholders or fixed
-// UNNEST column references are interpolated here.
-fn monotonic_started_at_sql(floor: &'static str, offset: &'static str) -> String {
+// Both claim paths use the same expression. Only fixed SQL references are interpolated.
+fn monotonic_started_at_sql(floor: &'static str) -> String {
     format!(
         r"GREATEST(
-            clock_timestamp() + ({offset} * INTERVAL '1 microsecond'),
+            clock_timestamp(),
             {floor},
-            COALESCE(started_at + ({offset} * INTERVAL '1 microsecond'), '-infinity'::timestamptz),
+            COALESCE(started_at + INTERVAL '1 microsecond', '-infinity'::timestamptz),
             CASE
                 WHEN jsonb_typeof(last_execution_result->'StartTimeUtc') = 'string'
-                     AND (last_execution_result->>'StartTimeUtc') ~ '^\d{{4}}-\d{{2}}-\d{{2}}T'
-                THEN (last_execution_result->>'StartTimeUtc')::timestamptz
-                     + ({offset} * INTERVAL '1 microsecond')
+                     AND (last_execution_result->>'StartTimeUtc') ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}T'
+                THEN (last_execution_result->>'StartTimeUtc')::timestamptz + INTERVAL '1 microsecond'
                 ELSE '-infinity'::timestamptz
             END
         )"
     )
 }
 
-fn monotonic_started_at_expr(ticket: &TaskClaimTicket<'_>) -> Expr {
-    Expr::cust_with_values(
-        monotonic_started_at_sql("$1::timestamptz", "$2::bigint"),
-        [sea_orm::Value::from(ticket.floor), ticket.offset_us.into()],
-    )
-}
-
-fn start_task_update(ticket: &TaskClaimTicket<'_>) -> UpdateStatement {
+fn start_task_update(floor: DateTime<Utc>) -> UpdateStatement {
+    let started_at = Expr::cust_with_values(monotonic_started_at_sql("$1::timestamptz"), [floor]);
     Query::update()
         .table(ScheduledTasks)
         .value(Column::State, "Running")
         .value(Column::CurrentProgress, 0.0_f32)
-        .value(Column::StartedAt, monotonic_started_at_expr(ticket))
+        .value(Column::StartedAt, started_at)
         .value(Column::NextRunAt, Option::<DateTime<Utc>>::None)
         .take()
 }
@@ -360,8 +309,8 @@ async fn start_returning_run_conn(
     conn: &impl ConnectionTrait,
     id: &str,
 ) -> AppResult<StartTaskRunResult> {
-    let ticket = TaskClaimTicket::reserve(id)?;
-    let update = start_task_update(&ticket)
+    let _guard = CLAIM_LOCKS.lock_owned(id.to_owned()).await;
+    let update = start_task_update(min_started_at(id)?)
         .and_where(Column::Id.eq(id))
         .and_where(idle_task())
         .returning(Query::returning().columns([Column::Key, Column::StartedAt]))
@@ -370,7 +319,7 @@ async fn start_returning_run_conn(
         let (key, started_at): (String, DateTimeWithTimeZone) =
             row.try_get_many_by_index().map_err(orm_err)?;
         let started_at = started_at.with_timezone(&Utc);
-        ticket.advance(started_at);
+        advance_claim_floor(id.to_owned(), started_at);
         return Ok(StartTaskRunResult::Started(ClaimedTaskRun {
             key,
             started_at,
@@ -479,6 +428,20 @@ pub async fn set_schedule(
     Ok(updated.rows_affected == 1)
 }
 
+/// Lock the single definition that owns a managed schedule. Return false if missing.
+pub async fn lock_task_definition_tx(tx: &DbTransaction, id: &str, key: &str) -> AppResult<bool> {
+    Ok(ScheduledTasks::find_by_id(id)
+        .select_only()
+        .column(Column::Id)
+        .filter(Column::Key.eq(key))
+        .lock_exclusive()
+        .into_tuple::<String>()
+        .one(tx.conn())
+        .await
+        .map_err(orm_err)?
+        .is_some())
+}
+
 /// Replace a managed schedule only while its triggers still match the expected value.
 pub async fn replace_matching_schedule_tx(
     tx: &DbTransaction,
@@ -584,70 +547,76 @@ pub async fn claim_due_task_runs_tx(
         return Ok(Vec::new());
     }
     let conn = tx.conn();
-    let claimed = ScheduledTasks::find()
+    // Discover candidates without taking row locks. A manual claim can already
+    // hold the process lock while waiting on PostgreSQL. Skip it and fill the
+    // batch from other due rows, applying the limit only after both lock checks.
+    let candidates = ScheduledTasks::find()
         .select_only()
-        .columns([Column::Id, Column::Key])
+        .column(Column::Id)
         .filter(idle_task())
         .filter(Column::NextRunAt.is_not_null())
         .filter(Expr::cust("next_run_at <= NOW()"))
-        .order_by_asc(Column::NextRunAt)
         .order_by_asc(Column::Id)
-        .limit(Some(limit as u64))
-        .lock_with_behavior(LockType::Update, LockBehavior::SkipLocked)
-        .into_tuple::<(String, String)>()
+        .into_tuple::<String>()
         .all(conn)
         .await
         .map_err(orm_err)?;
 
-    if claimed.is_empty() {
+    let mut guards = Vec::new();
+    let mut ids = Vec::new();
+    let mut floors = Vec::new();
+    for id in candidates {
+        if let Some(guard) = CLAIM_LOCKS.try_lock_owned(id.clone()) {
+            guards.push(guard);
+            floors.push(min_started_at(&id)?);
+            ids.push(id);
+        }
+    }
+    if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let tickets = claimed
-        .iter()
-        .map(|(id, _)| TaskClaimTicket::reserve(id))
-        .collect::<AppResult<Vec<_>>>()?;
-    let update = start_locked_tasks_statement(&tickets);
-    // UPDATE RETURNING has no ordering guarantee. Match each timestamp back
-    // to the locked row before handing the batch to the queue.
-    let mut starts = HashMap::with_capacity(claimed.len());
+
+    let update = start_locked_tasks_statement(ids, floors, limit);
+    let mut runs = Vec::new();
     for row in conn.query_all_raw(update).await.map_err(orm_err)? {
-        let (id, started_at): (String, DateTimeWithTimeZone) =
+        let (id, key, started_at): (String, String, DateTimeWithTimeZone) =
             row.try_get_many_by_index().map_err(orm_err)?;
-        starts.insert(id, started_at.with_timezone(&Utc));
+        let started_at = started_at.with_timezone(&Utc);
+        advance_claim_floor(id, started_at);
+        runs.push(ClaimedTaskRun { key, started_at });
     }
-    claimed
-        .iter()
-        .zip(&tickets)
-        .map(|((id, key), ticket)| {
-            let started_at = starts.remove(id).ok_or_else(|| {
-                AppError::InternalError(format!("Missing start timestamp for locked task {id}"))
-            })?;
-            ticket.advance(started_at);
-            Ok(ClaimedTaskRun {
-                key: key.clone(),
-                started_at,
-            })
-        })
-        .collect()
+    drop(guards);
+    Ok(runs)
 }
 
-fn start_locked_tasks_statement(tickets: &[TaskClaimTicket<'_>]) -> Statement {
-    let ids: Vec<_> = tickets.iter().map(|ticket| ticket.id.to_owned()).collect();
-    let floors: Vec<_> = tickets.iter().map(|ticket| ticket.floor).collect();
-    let offsets: Vec<_> = tickets.iter().map(|ticket| ticket.offset_us).collect();
-    let started_at = monotonic_started_at_sql("v.floor_at", "v.offset_us");
-    // arch-guard: allow-raw-sql(PostgreSQL UNNEST binds one floor and offset per locked row)
+fn start_locked_tasks_statement(
+    ids: Vec<String>,
+    floors: Vec<DateTime<Utc>>,
+    limit: usize,
+) -> Statement {
+    let started_at = monotonic_started_at_sql("due.floor_at");
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    // arch-guard: allow-raw-sql(PostgreSQL UNNEST binds per-task floors to the SKIP LOCKED batch)
     Statement::from_sql_and_values(
         DbBackend::Postgres,
         format!(
-            "UPDATE scheduled_tasks
-             SET state = 'Running', current_progress = 0,
-                 started_at = {started_at}, next_run_at = NULL
-             FROM unnest($1::text[], $2::timestamptz[], $3::bigint[]) AS v(id, floor_at, offset_us)
-             WHERE scheduled_tasks.id = v.id
-             RETURNING scheduled_tasks.id, scheduled_tasks.started_at"
+            "WITH due AS (
+                SELECT t.id, t.next_run_at AS due_at, v.floor_at
+                FROM scheduled_tasks t
+                JOIN unnest($1::text[], $2::timestamptz[]) AS v(id, floor_at) ON v.id = t.id
+                WHERE t.state = 'Idle' AND t.next_run_at IS NOT NULL AND t.next_run_at <= NOW()
+                ORDER BY t.next_run_at, t.id
+                LIMIT $3 FOR UPDATE OF t SKIP LOCKED
+             ), claimed AS (
+                UPDATE scheduled_tasks t
+                SET state = 'Running', current_progress = 0,
+                    started_at = {started_at}, next_run_at = NULL
+                FROM due WHERE t.id = due.id
+                RETURNING t.id, t.key, t.started_at, due.due_at
+             )
+             SELECT id, key, started_at FROM claimed ORDER BY due_at, id"
         ),
-        [ids.into(), floors.into(), offsets.into()],
+        [ids.into(), floors.into(), limit.into()],
     )
 }
 
@@ -953,22 +922,20 @@ mod tests {
         Box::leak(format!("{prefix}-{}", uuid::Uuid::new_v4()).into_boxed_str())
     }
 
-    #[test]
-    fn claim_offsets_reset_only_after_the_last_overlapping_ticket_drops() -> TestResult {
+    #[tokio::test]
+    async fn claim_locks_isolate_floors_and_do_not_retain_unknown_ids() -> TestResult {
         let id = unique("clock");
-        let first = TaskClaimTicket::reserve(id)?;
-        let second = TaskClaimTicket::reserve(id)?;
-        assert_eq!((first.offset_us, second.offset_us), (1, 2));
+        let other = unique("unknown");
+        let guard = CLAIM_LOCKS.lock_owned(id.to_owned()).await;
+        assert!(CLAIM_LOCKS.try_lock_owned(id.to_owned()).is_none());
+        assert!(CLAIM_LOCKS.try_lock_owned(other.to_owned()).is_some());
         let future = truncate_to_micros(Utc::now() + Duration::hours(1));
-        first.advance(future);
-        drop(first);
-        let third = TaskClaimTicket::reserve(id)?;
-        assert_eq!(third.offset_us, 3);
-        assert_eq!(third.floor, future + Duration::microseconds(1));
-        drop((second, third));
-        let next = TaskClaimTicket::reserve(id)?;
-        assert_eq!(next.offset_us, 1);
-        assert_eq!(next.floor, future + Duration::microseconds(2));
+        advance_claim_floor(id.to_owned(), future);
+        drop(guard);
+        let _next = CLAIM_LOCKS.lock_owned(id.to_owned()).await;
+        assert_eq!(min_started_at(id)?, future + Duration::microseconds(1));
+        assert!(min_started_at(other)? < future);
+        assert!(!lock_unpoisoned(&CLAIM_FLOORS).contains_key(other));
         Ok(())
     }
 
@@ -1162,11 +1129,36 @@ mod tests {
         let (earlier_id, earlier_key) = insert_task(&pool, empty_schedule(), Some(earlier)).await?;
         let (future_id, future_key) = insert_task(&pool, empty_schedule(), Some(future)).await?;
 
+        // Force both scheduler claims to use the same future DB baseline.
+        set_last_execution_result_for_test(&pool, middle_id, json!({"StartTimeUtc": future}))
+            .await?;
+
+        // A busy process lock must not consume the only slot or wait on the manual claim.
+        let busy = CLAIM_LOCKS.lock_owned(earlier_id.to_owned()).await;
+        let probe = crate::begin_tx(&pool).await?;
+        let keys = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            claim_due_tasks_tx(&probe, 1),
+        )
+        .await??;
+        assert_eq!(keys, [middle_key]);
+        let rolled_back = task_in_tx(&probe, middle_id)
+            .await?
+            .started_at
+            .ok_or("missing scheduler start")?;
+        assert_eq!(rolled_back, future + Duration::microseconds(1));
+        probe.rollback().await?;
+        drop(busy);
+
         let tx1 = crate::begin_tx(&pool).await?;
         assert!(claim_due_tasks_tx(&tx1, 0).await?.is_empty());
         assert_eq!(
             claim_due_tasks_tx(&tx1, 2).await?,
             [earlier_key, middle_key]
+        );
+        assert_eq!(
+            task_in_tx(&tx1, middle_id).await?.started_at,
+            Some(rolled_back + Duration::microseconds(1))
         );
         for id in [earlier_id, middle_id] {
             let claimed = task_in_tx(&tx1, id).await?;
@@ -1255,14 +1247,7 @@ mod tests {
 
         // Simulate a clock step backwards between the previous run and this one.
         let future = truncate_to_micros(Utc::now() + Duration::hours(1));
-        ScheduledTasks::update_many()
-            .col_expr(
-                Column::LastExecutionResult,
-                Expr::val(json!({"StartTimeUtc": future})),
-            )
-            .filter(Column::Id.eq(id))
-            .exec(&orm_db(&pool))
-            .await?;
+        set_last_execution_result_for_test(&pool, id, json!({"StartTimeUtc": future})).await?;
         let StartTaskRunResult::Started(run3) = start_returning_run(&pool, id).await? else {
             return Err("third run did not start".into());
         };

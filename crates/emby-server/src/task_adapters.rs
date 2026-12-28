@@ -63,7 +63,7 @@ async fn marker_detection_propagates_cancellation_check_failure() -> anyhow::Res
     let Err(error) = check else {
         anyhow::bail!("closed pool returned a cancellation decision");
     };
-    assert!(error.is_retryable_db_error());
+    assert!(!error.is_retryable_db_error());
     let adapters = ServerTaskAdapters::new(state);
     assert_eq!(adapters.detect_markers().await, Err(error.to_string()));
     Ok(())

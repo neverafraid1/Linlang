@@ -74,14 +74,14 @@ pub fn merge_enhancement_global_patch(
             if patch_val.is_null() {
                 continue;
             }
+            // API patches are case-insensitive and ignore unknown fields.
+            // The persisted object itself was already strictly decoded.
             if let Some(existing_key) = base_obj
                 .keys()
                 .find(|key| key.eq_ignore_ascii_case(patch_key))
                 .cloned()
             {
                 base_obj.insert(existing_key, patch_val.clone());
-            } else {
-                base_obj.insert(patch_key.clone(), patch_val.clone());
             }
         }
     }

@@ -53,7 +53,7 @@ impl CoverTargetKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase", default)]
+#[serde(rename_all = "PascalCase", default, deny_unknown_fields)]
 pub struct CoverTargetConfig {
     pub template: Option<CoverTemplate>,
     pub aspect_ratio: Option<CoverAspectRatio>,
@@ -92,7 +92,7 @@ impl CoverTargetConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase", default)]
+#[serde(rename_all = "PascalCase", default, deny_unknown_fields)]
 pub struct CoverGeneratorConfig {
     pub default_template: CoverTemplate,
     pub default_font: String,
@@ -104,7 +104,57 @@ pub struct CoverGeneratorConfig {
     pub default_output_format: CoverImageFormat,
     pub respect_manual_covers: bool,
     pub excluded_target_keys: Vec<String>,
+    #[serde(deserialize_with = "deserialize_targets")]
     pub targets: BTreeMap<String, CoverTargetConfig>,
+}
+
+// A standard map silently replaces duplicate keys, and Serde structs
+// also accept positional arrays. Neither is a lossless target object.
+fn deserialize_targets<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, CoverTargetConfig>, D::Error> {
+    use serde::de::{DeserializeSeed, Error, MapAccess, Visitor, value::MapAccessDeserializer};
+
+    struct Target;
+    impl<'de> DeserializeSeed<'de> for Target {
+        type Value = CoverTargetConfig;
+
+        fn deserialize<S: serde::Deserializer<'de>>(self, de: S) -> Result<Self::Value, S::Error> {
+            de.deserialize_map(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Target {
+        type Value = CoverTargetConfig;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a cover target object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            CoverTargetConfig::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    struct Targets;
+    impl<'de> Visitor<'de> for Targets {
+        type Value = BTreeMap<String, CoverTargetConfig>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of unique cover targets")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut targets = BTreeMap::new();
+            while let Some(key) = map.next_key::<String>()? {
+                let target = map.next_value_seed(Target)?;
+                if targets.insert(key, target).is_some() {
+                    return Err(M::Error::custom("duplicate cover target"));
+                }
+            }
+            Ok(targets)
+        }
+    }
+    deserializer.deserialize_map(Targets)
 }
 
 impl Default for CoverGeneratorConfig {
@@ -474,7 +524,8 @@ fn normalize_optional_text(
     if trimmed.is_empty() && !allow_empty {
         return None;
     }
-    Some(truncate_chars(trimmed, max_len))
+    // Truncation may expose whitespace at the end. Keep saved text idempotent.
+    Some(truncate_chars(trimmed, max_len).trim_end().to_owned())
 }
 
 fn valid_non_empty_font_id(raw: &str) -> Option<String> {

@@ -133,10 +133,16 @@ pub(crate) fn merge_config_update(
     current: &CloudDriveConfig,
     patch: UpdateCloudDriveConfigPayload,
 ) -> Result<CloudDriveConfig, String> {
+    use emby_clouddrive::config::{MAX_PREFETCH_HEAD_MEGABYTES, MIN_PREFETCH_HEAD_MEGABYTES};
+
+    // Normalize only submitted fields. Omitted values come from the validated row.
     let mut next = current.clone();
     let mut origin_changed = false;
     if let Some(url) = patch.cloud_drive_url {
-        next.cloud_drive_url = url;
+        next.cloud_drive_url = url.trim().to_owned();
+        if next.is_configured() {
+            next.cloud_drive_url = next.normalized_url()?;
+        }
         if current.is_configured() && next.url_origin() != current.url_origin() {
             origin_changed = true;
         }
@@ -144,12 +150,12 @@ pub(crate) fn merge_config_update(
     if patch.clear_api_token == Some(true) {
         next.api_token.clear();
     } else if let Some(token) = patch.api_token {
-        next.api_token = token;
+        next.api_token = token.trim().to_owned();
     } else if origin_changed {
         next.api_token.clear();
     }
     if let Some(username) = patch.username {
-        next.username = username;
+        next.username = username.trim().to_owned();
     }
     if patch.clear_password == Some(true) {
         next.password.clear();
@@ -165,16 +171,13 @@ pub(crate) fn merge_config_update(
         next.enable_playback_prefetch = enable_prefetch;
     }
     if let Some(head_mb) = patch.prefetch_head_megabytes {
-        next.prefetch_head_megabytes = head_mb;
+        next.prefetch_head_megabytes =
+            head_mb.clamp(MIN_PREFETCH_HEAD_MEGABYTES, MAX_PREFETCH_HEAD_MEGABYTES);
     }
     if let Some(overrides) = patch.path_prefix_overrides {
-        next.path_prefix_overrides = overrides;
+        next.path_prefix_overrides = overrides.trim().to_owned();
     }
 
-    let next = next.sanitized();
-    if next.is_configured() {
-        let _ = next.normalized_url()?;
-    }
     Ok(next)
 }
 
@@ -405,15 +408,15 @@ mod tests {
     #[test]
     fn partial_save_requires_a_decodable_persisted_baseline() -> AppResult<()> {
         assert_eq!(persisted_config(None)?, CloudDriveConfig::default());
-        let raw = r#"{"CloudDriveUrl":"https://nas","Username":"user","ApiToken":"token","Password":"pw"}"#;
+        let raw = r#"{"CloudDriveUrl":"https://nas/","Username":"user","ApiToken":" token ","Password":"pw"}"#;
         let patch = UpdateCloudDriveConfigPayload {
             enable_library_refresh: Some(false),
             ..Default::default()
         };
         let saved = merge_config_update(&persisted_config(Some(raw))?, patch)
             .map_err(AppError::ValidationError)?;
-        assert_eq!(saved.cloud_drive_url, "https://nas");
-        assert_eq!(saved.api_token, "token");
+        assert_eq!(saved.cloud_drive_url, "https://nas/");
+        assert_eq!(saved.api_token, " token ");
         assert_eq!(saved.password, "pw");
         assert!(!saved.enable_library_refresh);
         let corrupt = r#"{"ApiToken":"token","EnableLibraryRefresh":"secret"}"#;

@@ -18,7 +18,7 @@ pub enum MediaInfoPersistMode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
-#[serde(rename_all = "PascalCase", default)]
+#[serde(rename_all = "PascalCase", default, deny_unknown_fields)]
 pub struct EnhancementGlobalConfig {
     // 全局后台媒体信息探测最大并发数 (1..=16)
     #[cfg_attr(feature = "ts-bindings", ts(type = "number"))]
@@ -86,7 +86,13 @@ impl EnhancementGlobalConfig {
         if !raw.trim_start().starts_with('{') {
             return Err(serde::de::Error::custom("Expected a configuration object"));
         }
-        serde_json::from_str::<Self>(raw).map(Self::sanitized)
+        let cfg: Self = serde_json::from_str(raw)?;
+        if cfg != cfg.clone().sanitized() {
+            return Err(serde::de::Error::custom(
+                "Persisted enhancement setting out of range",
+            ));
+        }
+        Ok(cfg)
     }
 }
 
@@ -174,6 +180,33 @@ mod tests {
     use super::*;
     use crate::admin::assert_wire;
     use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn persisted_global_requires_known_names_and_in_range_values() -> serde_json::Result<()> {
+        let saved =
+            EnhancementGlobalConfig::parse_persisted(Some(r#"{"EnableEpisodeCatchUp":true}"#))?;
+        assert!(saved.enable_episode_catch_up);
+        assert_eq!(
+            EnhancementGlobalConfig::parse_persisted(Some(&serde_json::to_string(&saved)?))?,
+            saved
+        );
+        for raw in [
+            r#"{"enableEpisodeCatchUp":true}"#,
+            r#"{"EnableEpisodeCatchup":false}"#,
+            r#"{"EnableEpisodeCatchUp":true,"Unknown":0}"#,
+            r#"{"MediaInfoConcurrency":0}"#,
+            r#"{"MetadataScrapeConcurrency":17}"#,
+            r#"{"MarkerDetectionConcurrency":5}"#,
+            r#"{"RemoteStrmProbeIntervalMs":60001}"#,
+            r#"{"EpisodeCatchUpLookbackDays":91}"#,
+        ] {
+            assert!(
+                EnhancementGlobalConfig::parse_persisted(Some(raw)).is_err(),
+                "{raw}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn global_defaults_and_library_flags_match_get() -> serde_json::Result<()> {

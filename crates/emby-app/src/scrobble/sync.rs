@@ -1490,31 +1490,34 @@ mod tests {
         let mut importer = RecordingImporter::default();
         let mut mixed = LibrarySyncBatch::from(vec![10]);
         mixed.add(Some(account(2)), [20]);
-        let retry = import_for_accounts(
-            &state,
-            mixed,
-            Err::<Vec<LibraryAccount>, _>(database_error("08006")),
-            &mut shutdown,
-            &mut importer,
-        )
-        .await?;
-        assert_eq!(retry.for_account(account(1)), [10]);
-        let mut second = retry.for_account(account(2));
-        second.sort_unstable();
-        assert_eq!(second, [10, 20]);
+        for code in ["08006", "40003", "55P03"] {
+            mixed = import_for_accounts(
+                &state,
+                mixed,
+                Err::<Vec<LibraryAccount>, _>(database_error(code)),
+                &mut shutdown,
+                &mut importer,
+            )
+            .await?;
+            assert_eq!(mixed.for_account(account(1)), [10]);
+            let mut second = mixed.for_account(account(2));
+            second.sort_unstable();
+            assert_eq!(second, [10, 20]);
+        }
 
-        let failed = import_for_accounts(
-            &state,
-            retry,
-            Err::<Vec<LibraryAccount>, _>(database_error("42P01")),
-            &mut shutdown,
-            &mut importer,
-        )
-        .await;
+        for code in ["42P01", "08P01", "57P04"] {
+            let failed = import_for_accounts(
+                &state,
+                vec![10].into(),
+                Err::<Vec<LibraryAccount>, _>(database_error(code)),
+                &mut shutdown,
+                &mut importer,
+            )
+            .await;
+            assert!(matches!(failed, Err(ScrobbleClientError::Database(error))
+                if error.sqlstate_code().as_deref() == Some(code)));
+        }
         assert!(importer.calls.is_empty());
-        assert!(
-            matches!(failed, Err(ScrobbleClientError::Database(error)) if error.sqlstate_code().as_deref() == Some("42P01"))
-        );
         Ok(())
     }
 

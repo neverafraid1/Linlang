@@ -30,6 +30,7 @@ async fn admin_settings_reject_corrupt_rows_and_merge_only_persisted_values() ->
         let (_, token, _) = app
             .create_and_login_user(&app.state.db, "settings-admin", true)
             .await;
+        check_enhancement_save_with_unrelated_task_locked(&app, &token).await?;
         check_cloud_merge(&app, &token).await?;
         check_corrupt_settings(&app, &token).await
     })
@@ -40,6 +41,38 @@ async fn admin_settings_reject_corrupt_rows_and_merge_only_persisted_values() ->
     .execute(&mut admin)
     .await?;
     result?
+}
+
+async fn check_enhancement_save_with_unrelated_task_locked(
+    app: &TestApp,
+    token: &str,
+) -> Result<()> {
+    use emby_app::tasks::{REFRESH_LIBRARY_TASK_KEY, REFRESH_RECENT_EPISODES_TASK_KEY};
+
+    // TestApp seeded both definitions in this private database. Keep the
+    // unrelated row locked until the HTTP transaction has actually committed.
+    let mut blocker = app.state.db.begin().await?;
+    sqlx::query("SELECT id FROM scheduled_tasks WHERE key = $1 FOR UPDATE")
+        .bind(REFRESH_LIBRARY_TASK_KEY)
+        .fetch_one(&mut *blocker)
+        .await?;
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        app.post_auth("/Linlang/Enhancements", token)
+            .json(&json!({"Global":{"EnableEpisodeCatchUp":true}}))
+            .send(),
+    )
+    .await??
+    .error_for_status()?;
+    let saved: Value = response.json().await?;
+    assert_eq!(saved["Global"]["EnableEpisodeCatchUp"], true);
+    let catch_up =
+        emby_db::repo::tasks::get_by_key(&app.state.db, REFRESH_RECENT_EPISODES_TASK_KEY)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing catch-up task"))?;
+    assert!(catch_up.next_run_at.is_some());
+    blocker.rollback().await?;
+    Ok(())
 }
 
 async fn check_cloud_merge(app: &TestApp, token: &str) -> Result<()> {
@@ -85,13 +118,27 @@ async fn check_corrupt_settings(app: &TestApp, token: &str) -> Result<()> {
     )
     .fetch_one(pool)
     .await?;
-    for (key, route, raw, patch) in [
-        (
+    for raw in [
+        r#"{"ApiToken":"secret","#,
+        r#"{"CloudDriveUrl":"https://nas","ApiToken":"kept","Passwrod":"keep"}"#,
+        r#"{"CloudDriveUrl":"ftp://nas","ApiToken":"kept","Password":"keep"}"#,
+        r#"{"CloudDriveUrl":"https://user@nas","ApiToken":"kept"}"#,
+        r#"{"CloudDriveUrl":"https://nas?token=x","ApiToken":"kept"}"#,
+        r#"{"CloudDriveUrl":"https://nas#frag","ApiToken":"kept"}"#,
+        r#"{"CloudDriveUrl":"https://nas","ApiToken":"kept","PrefetchHeadMegabytes":0}"#,
+    ] {
+        check_rejected_setting(
+            app,
+            token,
             CLOUDDRIVE_SETTING_KEY,
             CLOUD,
-            r#"{"ApiToken":"secret","#,
+            raw,
             json!({"EnablePlaybackPrefetch":true}),
-        ),
+        )
+        .await?;
+        assert_eq!(app.state.clouddrive.config(), live);
+    }
+    for (key, route, raw, patch) in [
         (
             COVER_GENERATOR_SETTING_KEY,
             "/Linlang/CoverGenerator/Config",
@@ -104,37 +151,66 @@ async fn check_corrupt_settings(app: &TestApp, token: &str) -> Result<()> {
             r#"{"EnableEpisodeCatchUp":true,"#,
             json!({"Global":{"MediaInfoConcurrency":4}}),
         ),
-        (
+    ] {
+        check_rejected_setting(app, token, key, route, raw, patch).await?;
+    }
+    for raw in [
+        r#"{"RetentionDays":0,"#,
+        "{}",
+        r#"{"retention_days":0}"#,
+        r#"{"RetentionDay":0}"#,
+        r#"{"RetentionDays":90,"Unknown":false}"#,
+    ] {
+        check_rejected_setting(
+            app,
+            token,
             PLAYBACK_REPORTING_SETTING_KEY,
             PLAYBACK,
-            r#"{"RetentionDays":0,"#,
+            raw,
             json!({"Enabled":true,"RetentionDays":90,"IgnoreShortPlays":true,"MinDurationSecs":15}),
-        ),
-    ] {
-        settings::set(pool, key, raw).await?;
-        for request in [
-            app.get_auth(route, token),
-            app.post_auth(route, token).json(&patch),
-        ] {
-            let response = request.send().await?;
-            assert_eq!(response.status(), 500, "{route}");
-            let body: Value = response.json().await?;
-            assert_eq!(body["error_code"], "InternalError");
-            assert_eq!(settings::get(pool, key).await?.as_deref(), Some(raw));
-        }
-    }
-    assert_eq!(app.state.clouddrive.config(), live);
-    let cleanup = app
-        .post_auth("/Linlang/PlaybackStats/Cleanup", token)
-        .json(&json!({"Mode":"expired"}))
-        .send()
+        )
         .await?;
-    assert_eq!(cleanup.status(), 500);
-    let retained: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM playback_activity WHERE id = $1)")
-            .bind(activity)
-            .fetch_one(pool)
+        let cleanup = app
+            .post_auth("/Linlang/PlaybackStats/Cleanup", token)
+            .json(&json!({"Mode":"expired"}))
+            .send()
             .await?;
-    assert!(retained);
+        assert_eq!(cleanup.status(), 500);
+        let retained: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM playback_activity WHERE id = $1)")
+                .bind(activity)
+                .fetch_one(pool)
+                .await?;
+        assert!(retained);
+        assert_eq!(
+            settings::get(pool, PLAYBACK_REPORTING_SETTING_KEY)
+                .await?
+                .as_deref(),
+            Some(raw)
+        );
+    }
+    Ok(())
+}
+
+async fn check_rejected_setting(
+    app: &TestApp,
+    token: &str,
+    key: &str,
+    route: &str,
+    raw: &str,
+    patch: Value,
+) -> Result<()> {
+    let pool = &app.state.db;
+    settings::set(pool, key, raw).await?;
+    for request in [
+        app.get_auth(route, token),
+        app.post_auth(route, token).json(&patch),
+    ] {
+        let response = request.send().await?;
+        assert_eq!(response.status(), 500, "{route}");
+        let body: Value = response.json().await?;
+        assert_eq!(body["error_code"], "InternalError");
+        assert_eq!(settings::get(pool, key).await?.as_deref(), Some(raw));
+    }
     Ok(())
 }

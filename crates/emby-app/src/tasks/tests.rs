@@ -50,7 +50,7 @@ pub(super) fn task_test_config(database_url: String) -> AppConfig {
     }
 }
 
-async fn closed_lazy_task_service(
+pub(super) async fn closed_lazy_task_service(
     capacity: usize,
 ) -> anyhow::Result<(AppState, TaskService, mpsc::Receiver<TaskCommand>)> {
     let url = "postgres://localhost:1/unused";
@@ -263,35 +263,41 @@ async fn manual_dispatch_cancelled_before_capacity_never_opens_claim() -> anyhow
 }
 
 #[tokio::test]
-async fn closed_pool_retains_undelivered_claim_after_failed_retry() -> anyhow::Result<()> {
-    let (state, service, commands) = closed_lazy_task_service(1).await?;
-    let key = "undelivered";
-    let run = ClaimedTaskRun {
-        key: key.into(),
-        started_at: chrono::Utc::now(),
-    };
-    let (retry_ready, resume_retry) = service.arm_retry_worker_gate();
-    let permit = service.sender().clone().try_reserve_owned()?;
-    drop(commands);
-
-    assert!(matches!(
-        service.enqueue_or_settle(run, permit).await,
-        Err(AppError::InternalError(_))
-    ));
-    assert_eq!(service.pending_undelivered_count(), 1);
-    assert!(service.claimed_keys().is_empty());
-    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
-
-    timeout(Duration::from_secs(1), retry_ready).await??;
-    assert!(service.settle_pending_undelivered().await.is_err());
-    assert_eq!(service.pending_undelivered_count(), 1);
-    assert!(!service.wait_for_pending_settlements(Duration::ZERO).await);
-    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
-    assert!(state.cancel_running_task(key));
-    assert!(resume_retry.send(()).is_ok());
-    drop(service);
-    assert!(state.wait_for_active_jobs(Duration::from_secs(1)).await);
-    assert!(!state.cancel_running_task(key));
+async fn closed_pool_stops_settlement_and_releases_undelivered_claim() -> anyhow::Result<()> {
+    for deferred in [false, true] {
+        let (state, service, commands) = closed_lazy_task_service(1).await?;
+        let key = "undelivered";
+        let run = ClaimedTaskRun {
+            key: key.into(),
+            started_at: chrono::Utc::now(),
+        };
+        if deferred {
+            service.fail_next_settlement("connection reset");
+        }
+        let permit = service.sender().clone().try_reserve_owned()?;
+        drop(commands);
+        assert!(matches!(
+            service
+                .enqueue_or_settle(service.track_run(run), permit)
+                .await,
+            Err(AppError::InternalError(_))
+        ));
+        assert!(
+            service
+                .wait_for_pending_settlements(Duration::from_secs(2))
+                .await
+        );
+        assert!(state.wait_for_active_jobs(Duration::ZERO).await);
+        assert_eq!(
+            service.settlement_attempt_count(),
+            if deferred { 2 } else { 1 }
+        );
+        assert_eq!(service.permanent_settlement_failure_count(), 1);
+        assert_eq!(service.pending_undelivered_count(), 0);
+        assert_eq!(service.settle_pending_undelivered().await?, 0);
+        assert!(service.claimed_keys().is_empty());
+        assert!(!state.cancel_running_task(key));
+    }
     Ok(())
 }
 
@@ -451,7 +457,9 @@ async fn claimed_task_stays_registered_and_active_across_queue_handoff() -> anyh
         started_at: chrono::Utc::now(),
     };
     let permit = service.sender().clone().try_reserve_owned()?;
-    service.enqueue_or_settle(run, permit).await?;
+    service
+        .enqueue_or_settle(service.track_run(run), permit)
+        .await?;
     assert_eq!(service.claimed_keys(), [key]);
     assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
     assert!(state.cancel_running_task(key));

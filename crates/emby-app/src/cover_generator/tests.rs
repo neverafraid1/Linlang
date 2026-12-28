@@ -11,8 +11,11 @@ use super::*;
 
 #[test]
 fn cover_patch_requires_a_valid_object_and_preserves_omitted_targets() -> AppResult<()> {
-    assert_eq!(parse_config(None)?, CoverGeneratorConfig::default());
-    let mut cfg = parse_config(Some(
+    assert_eq!(
+        parse_persisted_config(None)?,
+        CoverGeneratorConfig::default()
+    );
+    let mut cfg = parse_persisted_config(Some(
         r#"{"ExcludedTargetKeys":["library:7"],"Targets":{"library:7":{"Title":"Movies"}}}"#,
     ))?;
     apply_config_patch(
@@ -25,12 +28,48 @@ fn cover_patch_requires_a_valid_object_and_preserves_omitted_targets() -> AppRes
     assert!(!cfg.respect_manual_covers);
     assert_eq!(cfg.excluded_target_keys, ["library:7"]);
     assert_eq!(cfg.targets["library:7"].title.as_deref(), Some("Movies"));
-    for raw in ["", "  ", "[]", "{", r#"{"Targets":false}"#] {
+    for raw in [
+        "",
+        "  ",
+        "[]",
+        "{",
+        r#"{"Targets":false}"#,
+        r#"{"Unknown":true}"#,
+        r#"{"DefaultBgColor":"bad"}"#,
+        r#"{"ExcludedTargetKeys":["library:7","library:broken"]}"#,
+        r#"{"ExcludedTargetKeys":["library:7","library:7"]}"#,
+        r#"{"Targets":{"library:broken":{"Title":"Keep"}}}"#,
+        r#"{"Targets":{"library:7":{"Ttile":"Keep"}}}"#,
+        r#"{"Targets":{"library:7":{"Title":"Keep"},"library:7":{}}}"#,
+        r#"{"Targets":{"library:7":[]}}"#,
+        r#"{"Targets":{"library:7":{"PinnedItemIds":[1,-1]}}}"#,
+        r#"{"Targets":{"library:7":{"PinnedItemIds":[1],"ExcludedItemIds":[1]}}}"#,
+        r#"{"Targets":{"library:7":{"Font":"custom:../bad.ttf"}}}"#,
+    ] {
         assert!(matches!(
-            parse_config(Some(raw)),
+            parse_persisted_config(Some(raw)),
             Err(AppError::InternalError(_))
         ));
     }
+    Ok(())
+}
+
+#[test]
+fn persisted_cover_overrides_reject_truncation_but_normalized_edits_round_trip() -> AppResult<()> {
+    let mut cfg = CoverGeneratorConfig::default();
+    cfg.targets.insert(
+        "library:7".into(),
+        CoverTargetConfig {
+            title: Some(format!("{} end", "a".repeat(79))),
+            pinned_item_ids: (1..=65).collect(),
+            ..Default::default()
+        },
+    );
+    let raw = serde_json::to_string(&cfg).map_err(|e| AppError::InternalError(e.to_string()))?;
+    assert!(parse_persisted_config(Some(&raw)).is_err());
+    let saved = cfg.normalized();
+    let raw = serde_json::to_string(&saved).map_err(|e| AppError::InternalError(e.to_string()))?;
+    assert_eq!(parse_persisted_config(Some(&raw))?, saved);
     Ok(())
 }
 

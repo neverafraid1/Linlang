@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, SemaphorePermit, watch};
+use tokio::sync::{
+    Mutex as AsyncMutex, Notify, OwnedMutexGuard, Semaphore, SemaphorePermit, watch,
+};
 
 /// Recover the guarded state if a previous holder panicked.
 pub fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -261,6 +263,16 @@ where
         let lock = Arc::new(AsyncMutex::new(()));
         locks.entries.insert(key, Arc::downgrade(&lock));
         lock
+    }
+
+    /// Wait for this key without borrowing the table for the guard's lifetime.
+    pub async fn lock_owned(&self, key: K) -> OwnedMutexGuard<()> {
+        self.lock_for(key).lock_owned().await
+    }
+
+    /// Skip a busy key instead of queueing behind its owner.
+    pub fn try_lock_owned(&self, key: K) -> Option<OwnedMutexGuard<()>> {
+        self.lock_for(key).try_lock_owned().ok()
     }
 
     /// Number of currently live (upgradable) locks tracked in the table.

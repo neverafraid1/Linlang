@@ -11,7 +11,7 @@ pub const MAX_PREFETCH_HEAD_MEGABYTES: i32 = 256;
 
 /// CloudDrive2 connection, sync, and playback-prefetch settings.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase", default)]
+#[serde(rename_all = "PascalCase", default, deny_unknown_fields)]
 pub struct CloudDriveConfig {
     /// CloudDrive2 HTTP/HTTPS base URL, e.g. `http://127.0.0.1:19798`.
     /// Empty disables background monitoring and client calls gracefully.
@@ -91,7 +91,22 @@ impl CloudDriveConfig {
         if !raw.trim_start().starts_with('{') {
             return Err(serde::de::Error::custom("Expected a configuration object"));
         }
-        serde_json::from_str::<Self>(raw).map(Self::sanitized)
+        // Runtime clients sanitize their own copy. Keep the persisted baseline
+        // intact so editing a flag never changes credentials or the endpoint.
+        let cfg: Self = serde_json::from_str(raw)?;
+        if !(MIN_PREFETCH_HEAD_MEGABYTES..=MAX_PREFETCH_HEAD_MEGABYTES)
+            .contains(&cfg.prefetch_head_megabytes)
+        {
+            return Err(serde::de::Error::custom(
+                "CloudDrive prefetch size out of range",
+            ));
+        }
+        if !cfg.cloud_drive_url.is_empty() && cfg.normalized_url().is_err() {
+            return Err(serde::de::Error::custom(
+                "Invalid persisted CloudDrive endpoint",
+            ));
+        }
+        Ok(cfg)
     }
 
     pub fn is_configured(&self) -> bool {
@@ -106,6 +121,19 @@ impl CloudDriveConfig {
         let trimmed = url.trim().trim_end_matches('/');
         if trimmed.is_empty() {
             return Err("CloudDrive2 URL is not configured.".into());
+        }
+        // The URL parser repairs missing slashes and strips empty userinfo.
+        // Require an explicit authority before it can make those repairs.
+        let authority = trimmed
+            .split_once("://")
+            .and_then(|(_, rest)| rest.split('/').next())
+            .unwrap_or_default();
+        if authority.is_empty()
+            || authority.contains('@')
+            || trimmed.contains('\\')
+            || trimmed.chars().any(char::is_control)
+        {
+            return Err("CloudDrive2 URL must contain a host and no userinfo.".into());
         }
         let parsed = reqwest::Url::parse(trimmed)
             .map_err(|error| format!("Invalid CloudDrive2 URL: {error}"))?;
@@ -249,10 +277,34 @@ mod tests {
         let cfg = CloudDriveConfig::parse_persisted(Some(
             r#"{"CloudDriveUrl":"http://nas/","ApiToken":" token "}"#,
         ))?;
-        assert_eq!(cfg.cloud_drive_url, "http://nas");
-        assert_eq!(cfg.api_token, "token");
+        assert_eq!(cfg.cloud_drive_url, "http://nas/");
+        assert_eq!(cfg.api_token, " token ");
+        assert_eq!(cfg.normalized_url().as_deref(), Ok("http://nas"));
+        assert_eq!(cfg.clone().sanitized().api_token, "token");
         assert_eq!(cfg.prefetch_head_megabytes, 32);
-        for raw in ["", " ", "[]", "null", "{not json", r#"{"ApiToken":42}"#] {
+        assert_eq!(
+            CloudDriveConfig::parse_persisted(Some(&serde_json::to_string(&cfg)?))?,
+            cfg
+        );
+        for raw in [
+            "",
+            " ",
+            "[]",
+            "null",
+            "{not json",
+            r#"{"ApiToken":42}"#,
+            r#"{"ApiTokn":"secret"}"#,
+            r#"{"CloudDriveURL":"http://nas"}"#,
+            r#"{"CloudDriveUrl":"///"}"#,
+            r#"{"CloudDriveUrl":"https:host"}"#,
+            r#"{"CloudDriveUrl":"ftp://host"}"#,
+            r#"{"CloudDriveUrl":"https://user:pw@host"}"#,
+            r#"{"CloudDriveUrl":"https://@host"}"#,
+            r#"{"CloudDriveUrl":"https://host?token=x"}"#,
+            r#"{"CloudDriveUrl":"https://host#frag"}"#,
+            r#"{"PrefetchHeadMegabytes":0}"#,
+            r#"{"PrefetchHeadMegabytes":257}"#,
+        ] {
             assert!(CloudDriveConfig::parse_persisted(Some(raw)).is_err());
         }
         Ok(())

@@ -1,5 +1,5 @@
 use chrono::Utc;
-use emby_core::error::AppResult;
+use emby_core::error::{AppError, AppResult};
 use emby_db::repo::tasks::TaskDefinition;
 use serde_json::Value;
 
@@ -158,7 +158,17 @@ pub async fn sync_catch_up_default_trigger_tx(
     tx: &emby_db::DbTransaction,
     enabled: bool,
 ) -> AppResult<()> {
-    ensure_builtin_tasks_tx(tx).await?;
+    if !emby_db::repo::tasks::lock_task_definition_tx(
+        tx,
+        REFRESH_RECENT_EPISODES_TASK_ID,
+        REFRESH_RECENT_EPISODES_TASK_KEY,
+    )
+    .await?
+    {
+        return Err(AppError::InternalError(format!(
+            "Missing episode catch-up task definition: {REFRESH_RECENT_EPISODES_TASK_KEY}"
+        )));
+    }
     let managed = triggers::managed_catch_up_triggers();
     let (expected, replacement) = if enabled {
         (no_triggers(), managed)

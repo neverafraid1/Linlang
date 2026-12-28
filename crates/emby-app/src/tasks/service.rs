@@ -1,6 +1,5 @@
 //! Reserve queue capacity before claiming a persistent run.
 
-use std::collections::BTreeMap;
 #[cfg(test)]
 use std::collections::VecDeque;
 #[cfg(test)]
@@ -58,8 +57,8 @@ struct TaskServiceInner {
     tx: mpsc::Sender<TaskCommand>,
     notify: Notify,
     claimed: DashMap<String, ClaimedTask>,
-    run_cancellations: DashMap<String, TaskCancellationLedger>,
-    pending_settlement: DashMap<PendingRunKey, PendingSettlement>,
+    run_cancellations: DashMap<ClaimedTaskRun, RunCancellationState>,
+    pending_settlement: DashMap<ClaimedTaskRun, PendingSettlement>,
     pending_settlement_tracker: ActiveJobTracker,
     permanent_settlement_failures: AtomicUsize,
     settlement_retry_running: AtomicBool,
@@ -147,17 +146,12 @@ pub(crate) struct ClaimedTask {
     pub(crate) started_at: DateTime<Utc>,
     pub(crate) cancel_rx: watch::Receiver<Option<CancelReason>>,
     _registration: JobCancelGuard,
-    _run_cancel: RunCancellationGuard,
+    run_cancel: RunCancellationGuard,
     _active: ActiveJobGuard,
 }
 
-#[derive(Default)]
-struct TaskCancellationLedger {
-    retired_through: Option<DateTime<Utc>>,
-    runs: BTreeMap<DateTime<Utc>, RunCancellationState>,
-}
-
 enum RunCancellationState {
+    AwaitingRegistration,
     UserCancelledBeforeRegistration,
     Registered(JobCancelHandle),
 }
@@ -186,37 +180,21 @@ impl Drop for DbCancelGuard<'_> {
     }
 }
 
-struct RunCancellationGuard {
+// Track only live identities. Install the slot before commit can make a run
+// visible and keep it through registration, execution and deferred settlement.
+// A late acknowledgement can never create a slot or retire a different run.
+#[must_use = "keep the run tracked until terminal settlement"]
+pub(super) struct RunCancellationGuard {
     service: Weak<TaskServiceInner>,
-    task_key: String,
-    started_at: DateTime<Utc>,
+    run: ClaimedTaskRun,
 }
 
 impl Drop for RunCancellationGuard {
     fn drop(&mut self) {
-        let Some(service) = self.service.upgrade() else {
-            return;
-        };
-        let Some(mut ledger) = service.run_cancellations.get_mut(&self.task_key) else {
-            return;
-        };
-        ledger.runs.remove(&self.started_at);
-        let retired = ledger
-            .retired_through
-            .map_or(self.started_at, |previous| previous.max(self.started_at));
-        ledger.retired_through = Some(retired);
-        // Older registrations may still own a write whose acknowledgement was lost.
-        ledger.runs.retain(|started_at, state| {
-            *started_at > retired || matches!(state, RunCancellationState::Registered(_))
-        });
+        if let Some(service) = self.service.upgrade() {
+            service.run_cancellations.remove(&self.run);
+        }
     }
-}
-
-// A cancellation can commit and let the next run start before its acknowledgement arrives.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct PendingRunKey {
-    task_key: String,
-    started_at: DateTime<Utc>,
 }
 
 struct PendingSettlement {
@@ -288,14 +266,14 @@ pub(super) fn should_emit_supervised_webhook(
 // Publish the entry before waking the worker, including on a dropped write.
 struct PendingSettlementGuard<'a> {
     service: &'a TaskService,
-    key: PendingRunKey,
+    run: ClaimedTaskRun,
     pending: Option<PendingSettlement>,
 }
 
 impl Drop for PendingSettlementGuard<'_> {
     fn drop(&mut self) {
         if let Some(pending) = self.pending.take() {
-            self.service.defer_settlement(self.key.clone(), pending);
+            self.service.defer_settlement(pending);
         }
     }
 }
@@ -492,8 +470,8 @@ impl TaskService {
         keys.sort_unstable();
         let guards = keys
             .into_iter()
-            .filter_map(|key| self.inner.pending_settlement.remove(&key))
-            .map(|(key, pending)| self.guard_settlement(key, pending))
+            .filter_map(|run| self.inner.pending_settlement.remove(&run))
+            .map(|(run, pending)| self.guard_settlement(run, pending))
             .collect();
         let (settled, last_error) = self.settle_guarded_batch(guards).await;
         match last_error {
@@ -573,51 +551,47 @@ impl TaskService {
         }
     }
 
-    fn new_claimed_task(&self, run: &ClaimedTaskRun) -> ClaimedTask {
+    pub(super) fn track_run(&self, run: ClaimedTaskRun) -> RunCancellationGuard {
+        self.inner
+            .run_cancellations
+            .insert(run.clone(), RunCancellationState::AwaitingRegistration);
+        RunCancellationGuard {
+            service: Arc::downgrade(&self.inner),
+            run,
+        }
+    }
+
+    fn new_claimed_task(&self, run_cancel: RunCancellationGuard) -> ClaimedTask {
         let active = self.inner.state.track_active_job();
         // Serialize the handoff with delivery of a stop for this exact run.
-        let mut ledger = self
+        let run = &run_cancel.run;
+        let mut slot = self
             .inner
             .run_cancellations
-            .entry(run.key.clone())
-            .or_default();
-        let initial = matches!(
-            ledger.runs.get(&run.started_at),
-            Some(RunCancellationState::UserCancelledBeforeRegistration)
-        )
-        .then_some(CancelReason::UserRequested);
+            .entry(run.clone())
+            .or_insert(RunCancellationState::AwaitingRegistration);
+        let initial = matches!(*slot, RunCancellationState::UserCancelledBeforeRegistration)
+            .then_some(CancelReason::UserRequested);
         let (cancel_rx, registration) = self
             .inner
             .state
             .register_job_cancellation_with_reason(format!("task:{}", run.key), initial);
-        ledger.runs.insert(
-            run.started_at,
-            RunCancellationState::Registered(registration.handle()),
-        );
+        *slot = RunCancellationState::Registered(registration.handle());
         ClaimedTask {
             started_at: run.started_at,
             cancel_rx,
             _registration: registration,
-            _run_cancel: RunCancellationGuard {
-                service: Arc::downgrade(&self.inner),
-                task_key: run.key.clone(),
-                started_at: run.started_at,
-            },
+            run_cancel,
             _active: active,
         }
     }
 
     fn record_user_cancel(&self, run: &ClaimedTaskRun) -> CancelDelivery {
-        let mut ledger = self
-            .inner
-            .run_cancellations
-            .entry(run.key.clone())
-            .or_default();
-        if ledger.retired_through.is_some_and(|t| run.started_at <= t) {
+        let Some(mut slot) = self.inner.run_cancellations.get_mut(run) else {
             return CancelDelivery::Retired;
-        }
-        match ledger.runs.get(&run.started_at) {
-            Some(RunCancellationState::Registered(handle)) => {
+        };
+        match &*slot {
+            RunCancellationState::Registered(handle) => {
                 handle.cancel(CancelReason::UserRequested);
                 if handle.reason() == Some(CancelReason::UserRequested) {
                     CancelDelivery::UserWon
@@ -625,31 +599,23 @@ impl TaskService {
                     CancelDelivery::ShutdownWon
                 }
             }
-            Some(RunCancellationState::UserCancelledBeforeRegistration) => CancelDelivery::UserWon,
-            None => {
+            RunCancellationState::UserCancelledBeforeRegistration => CancelDelivery::UserWon,
+            RunCancellationState::AwaitingRegistration => {
                 // While accepted stops drain, only the actual broadcast wins this race.
                 if *self.inner.state.subscribe_job_shutdown().borrow() {
                     return CancelDelivery::ShutdownWon;
                 }
-                ledger.runs.insert(
-                    run.started_at,
-                    RunCancellationState::UserCancelledBeforeRegistration,
-                );
+                *slot = RunCancellationState::UserCancelledBeforeRegistration;
                 CancelDelivery::UserWon
             }
         }
     }
 
-    fn register_claimed_task(&self, run: &ClaimedTaskRun) {
-        let claim = self.new_claimed_task(run);
-        self.inner.claimed.insert(run.key.clone(), claim);
-    }
-
-    fn enqueue_claimed(&self, run: &ClaimedTaskRun, permit: TaskPermit) {
-        self.register_claimed_task(run);
-        permit.send(TaskCommand {
-            task_key: run.key.clone(),
-        });
+    fn enqueue_claimed(&self, guard: RunCancellationGuard, permit: TaskPermit) {
+        let key = guard.run.key.clone();
+        let claim = self.new_claimed_task(guard);
+        self.inner.claimed.insert(key.clone(), claim);
+        permit.send(TaskCommand { task_key: key });
     }
 
     // Removing the entry transfers ownership to the worker or the producer
@@ -730,23 +696,19 @@ impl TaskService {
             .await
     }
 
-    fn defer_settlement(&self, key: PendingRunKey, pending: PendingSettlement) {
-        self.inner.pending_settlement.insert(key, pending);
+    fn defer_settlement(&self, pending: PendingSettlement) {
+        let run = pending.claim.run_cancel.run.clone();
+        self.inner.pending_settlement.insert(run, pending);
         self.ensure_settlement_retry_worker();
     }
 
     pub(super) fn retain_failed_supervised_settlement(
         &self,
-        task_key: String,
         claim: ClaimedTask,
         outcome: Result<(), String>,
         reason: Option<CancelReason>,
         preserve_user_stop: bool,
     ) {
-        let key = PendingRunKey {
-            task_key,
-            started_at: claim.started_at,
-        };
         let pending = PendingSettlement {
             claim,
             kind: SettlementKind::Supervised {
@@ -756,17 +718,17 @@ impl TaskService {
             },
             _pending_guard: self.inner.pending_settlement_tracker.track(),
         };
-        self.defer_settlement(key, pending);
+        self.defer_settlement(pending);
     }
 
     fn guard_settlement(
         &self,
-        key: PendingRunKey,
+        run: ClaimedTaskRun,
         pending: PendingSettlement,
     ) -> PendingSettlementGuard<'_> {
         PendingSettlementGuard {
             service: self,
-            key,
+            run,
             pending: Some(pending),
         }
     }
@@ -797,8 +759,8 @@ impl TaskService {
         };
         let completion = match self
             .try_persist_terminal_write(
-                &guard.key.task_key,
-                guard.key.started_at,
+                &guard.run.key,
+                guard.run.started_at,
                 write,
                 tasks::RowLockMode::Nowait,
             )
@@ -823,8 +785,8 @@ impl TaskService {
     }
 
     fn handle_settlement_error(&self, guard: &mut PendingSettlementGuard<'_>, error: &AppError) {
-        let task_key = &guard.key.task_key;
-        let started_at = guard.key.started_at;
+        let task_key = &guard.run.key;
+        let started_at = guard.run.started_at;
         if !error.is_retryable_db_error() {
             tracing::error!(
                 %task_key,
@@ -854,14 +816,10 @@ impl TaskService {
 
     fn guard_pending_claim(
         &self,
-        task_key: String,
         claim: ClaimedTask,
         default_error: &'static str,
     ) -> PendingSettlementGuard<'_> {
-        let key = PendingRunKey {
-            task_key,
-            started_at: claim.started_at,
-        };
+        let run = claim.run_cancel.run.clone();
         let pending = PendingSettlement {
             claim,
             kind: SettlementKind::Undelivered {
@@ -869,31 +827,7 @@ impl TaskService {
             },
             _pending_guard: self.inner.pending_settlement_tracker.track(),
         };
-        self.guard_settlement(key, pending)
-    }
-
-    fn guard_unregistered_runs(
-        &self,
-        runs: Vec<ClaimedTaskRun>,
-        default_error: &'static str,
-    ) -> Vec<PendingSettlementGuard<'_>> {
-        runs.into_iter()
-            .map(|run| {
-                let claim = self.new_claimed_task(&run);
-                self.guard_pending_claim(run.key, claim, default_error)
-            })
-            .collect()
-    }
-
-    fn guard_claimed_batch(
-        &self,
-        claims: Vec<(String, ClaimedTask)>,
-        default_error: &'static str,
-    ) -> Vec<PendingSettlementGuard<'_>> {
-        claims
-            .into_iter()
-            .map(|(key, claim)| self.guard_pending_claim(key, claim, default_error))
-            .collect()
+        self.guard_settlement(run, pending)
     }
 
     async fn settle_guarded_batch(
@@ -913,17 +847,20 @@ impl TaskService {
 
     async fn settle_unregistered_batch(
         &self,
-        runs: Vec<ClaimedTaskRun>,
+        runs: Vec<RunCancellationGuard>,
         default_error: &'static str,
     ) {
-        let guards = self.guard_unregistered_runs(runs, default_error);
+        let guards = runs
+            .into_iter()
+            .map(|run| self.guard_pending_claim(self.new_claimed_task(run), default_error))
+            .collect();
         // Dispatch reports the original error even when settlement needs a retry.
         self.settle_guarded_batch(guards).await;
     }
 
     pub(super) async fn enqueue_or_settle(
         &self,
-        run: ClaimedTaskRun,
+        run: RunCancellationGuard,
         permit: TaskPermit,
     ) -> AppResult<()> {
         self.enqueue_or_settle_batch(vec![run], vec![permit]).await
@@ -931,7 +868,7 @@ impl TaskService {
 
     pub(super) async fn enqueue_or_settle_batch(
         &self,
-        runs: Vec<ClaimedTaskRun>,
+        runs: Vec<RunCancellationGuard>,
         permits: Vec<TaskPermit>,
     ) -> AppResult<()> {
         if self.inner.tx.is_closed() {
@@ -942,17 +879,23 @@ impl TaskService {
         }
 
         // Hand off the entire committed batch before awaiting any cancellation.
-        for (run, permit) in runs.iter().zip(permits) {
-            self.enqueue_claimed(run, permit);
+        let mut sent = Vec::with_capacity(runs.len());
+        for (guard, permit) in runs.into_iter().zip(permits) {
+            sent.push(guard.run.clone());
+            self.enqueue_claimed(guard, permit);
         }
         // An owned permit can send even after the receiver has gone away.
         if self.inner.tx.is_closed() {
-            let claims: Vec<_> = runs
+            let guards: Vec<_> = sent
                 .into_iter()
-                .filter_map(|run| self.take_claimed(&run.key).map(|claim| (run.key, claim)))
+                .filter_map(|run| {
+                    self.inner
+                        .claimed
+                        .remove_if(&run.key, |_, claim| claim.started_at == run.started_at)
+                })
+                .map(|(_, claim)| self.guard_pending_claim(claim, WORKER_UNAVAILABLE_SETTLEMENT))
                 .collect();
-            if !claims.is_empty() {
-                let guards = self.guard_claimed_batch(claims, WORKER_UNAVAILABLE_SETTLEMENT);
+            if !guards.is_empty() {
                 self.settle_guarded_batch(guards).await;
                 return Err(self.closed_channel_error());
             }
@@ -975,8 +918,8 @@ impl TaskService {
 
     #[cfg(test)]
     pub(crate) fn has_pending_run(&self, task_key: &str, started_at: DateTime<Utc>) -> bool {
-        self.inner.pending_settlement.contains_key(&PendingRunKey {
-            task_key: task_key.to_owned(),
+        self.inner.pending_settlement.contains_key(&ClaimedTaskRun {
+            key: task_key.to_owned(),
             started_at,
         })
     }
@@ -1237,6 +1180,7 @@ impl TaskService {
         let tx = emby_db::begin_tx(self.db()).await?;
         match tasks::start_returning_run_tx(&tx, id).await? {
             StartTaskRunResult::Started(run) => {
+                let run = self.track_run(run);
                 if let Err(error) = self.commit_claim_tx(tx).await {
                     drop(permit);
                     self.settle_unregistered_batch(vec![run], CLAIM_COMMIT_ACK_LOST_SETTLEMENT)
@@ -1325,6 +1269,7 @@ impl TaskService {
         let service = self.clone();
         let (done_tx, done_rx) = oneshot::channel();
         tokio::spawn(async move {
+            let runs = runs.into_iter().map(|run| service.track_run(run)).collect();
             let result = match service.commit_claim_tx(tx).await {
                 Ok(()) => {
                     #[cfg(test)]
@@ -1343,5 +1288,39 @@ impl TaskService {
             let _ = done_tx.send(result);
         });
         done_rx.await.map_err(|_| worker_unavailable())?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn retiring_a_later_rollback_preserves_an_earlier_runs_stop() -> anyhow::Result<()> {
+        let (_, service, _commands) = super::super::tests::closed_lazy_task_service(1).await?;
+        let start = Utc::now();
+        let run = |offset| ClaimedTaskRun {
+            key: "reverse-order".into(),
+            started_at: start + chrono::Duration::microseconds(offset),
+        };
+        let registered = service.new_claimed_task(service.track_run(run(1)));
+        let early = service.track_run(run(2));
+        assert_eq!(service.record_user_cancel(&run(2)), CancelDelivery::UserWon);
+        drop(service.new_claimed_task(service.track_run(run(3))));
+        assert_eq!(service.record_user_cancel(&run(3)), CancelDelivery::Retired);
+        assert_eq!(service.record_user_cancel(&run(1)), CancelDelivery::UserWon);
+        assert_eq!(
+            *registered.cancel_rx.borrow(),
+            Some(CancelReason::UserRequested)
+        );
+        let pending = service.new_claimed_task(early);
+        assert_eq!(
+            *pending.cancel_rx.borrow(),
+            Some(CancelReason::UserRequested)
+        );
+        drop((registered, pending));
+        assert_eq!(service.record_user_cancel(&run(1)), CancelDelivery::Retired);
+        assert!(service.inner.run_cancellations.is_empty());
+        Ok(())
     }
 }

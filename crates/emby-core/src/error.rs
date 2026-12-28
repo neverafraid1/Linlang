@@ -90,10 +90,17 @@ impl AppError {
     /// A server SQLSTATE takes precedence over connection-level error metadata.
     pub fn is_retryable_db_error(&self) -> bool {
         if let Some(code) = self.sqlstate_code() {
-            return matches!(code.as_ref(), "55P03" | "40001" | "40P01")
-                || code.starts_with("08")
-                || code.starts_with("53")
-                || code.starts_with("57P");
+            return matches!(
+                code.as_ref(),
+                // Lock contention, transaction conflicts and ambiguous completion.
+                "55P03" | "40001" | "40P01" | "40003"
+                // Connection exceptions other than protocol violations.
+                | "08000" | "08001" | "08003" | "08004" | "08006" | "08007"
+                // Resource pressure.
+                | "53000" | "53100" | "53200" | "53300" | "53400"
+                // Cancellation, shutdown and temporary unavailability.
+                | "57014" | "57P01" | "57P02" | "57P03" | "57P05"
+            );
         }
         match self {
             Self::DatabaseError(error) => Self::is_transient_sqlx_transport(error),
@@ -106,12 +113,7 @@ impl AppError {
     pub fn is_transient_sqlx_transport(error: &sqlx::Error) -> bool {
         matches!(
             error,
-            sqlx::Error::Io(_)
-                | sqlx::Error::PoolTimedOut
-                | sqlx::Error::PoolClosed
-                | sqlx::Error::WorkerCrashed
-                | sqlx::Error::Protocol(_)
-                | sqlx::Error::Tls(_)
+            sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::WorkerCrashed
         )
     }
 
@@ -222,10 +224,14 @@ mod tests {
 
     #[test]
     fn sqlstate_retry_allowlist_takes_precedence_over_connection_metadata() {
-        let transient = ["55P03", "40001", "40P01", "08006", "53300", "57P01"];
+        let transient = [
+            "55P03", "40001", "40P01", "40003", "08000", "08001", "08003", "08004", "08006",
+            "08007", "53000", "53100", "53200", "53300", "53400", "57014", "57P01", "57P02",
+            "57P03", "57P05",
+        ];
         let permanent = [
-            "22P02", "23514", "42P01", "0A000", "25P02", "26000", "44000", "57014", "40003",
-            "55000", "XX000",
+            "22P02", "23514", "42P01", "0A000", "25P02", "26000", "44000", "08P01", "57P04",
+            "08002", "53P01", "57P99", "55000", "XX000",
         ];
         for (expected, codes) in [(true, &transient[..]), (false, &permanent[..])] {
             for &code in codes {
@@ -246,14 +252,14 @@ mod tests {
         for error in [
             Driver::Io(std::io::ErrorKind::ConnectionReset.into()),
             Driver::PoolTimedOut,
-            Driver::PoolClosed,
             Driver::WorkerCrashed,
-            Driver::Protocol("connection".into()),
-            Driver::Tls("handshake".into()),
         ] {
             assert!(AppError::DatabaseError(error).is_retryable_db_error());
         }
         for error in [
+            Driver::PoolClosed,
+            Driver::Protocol("connection".into()),
+            Driver::Tls("handshake".into()),
             Driver::Configuration("url".into()),
             Driver::InvalidArgument("argument".into()),
             Driver::RowNotFound,

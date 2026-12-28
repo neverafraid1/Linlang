@@ -32,6 +32,28 @@ pub struct PlaybackReportingConfig {
     pub min_duration_secs: i32,
 }
 
+// Retention-only rows are supported. Never infer a deletion policy from
+// an existing object that omits or misspells RetentionDays.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct PersistedPlaybackReportingConfig {
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+    retention_days: i32,
+    #[serde(default = "default_enabled")]
+    ignore_short_plays: bool,
+    #[serde(default = "default_min_duration")]
+    min_duration_secs: i32,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+fn default_min_duration() -> i32 {
+    DEFAULT_MIN_PLAYBACK_DURATION_SECS
+}
+
 impl Default for PlaybackReportingConfig {
     fn default() -> Self {
         Self {
@@ -63,13 +85,19 @@ impl PlaybackReportingConfig {
         if !raw.trim_start().starts_with('{') {
             return Err(invalid());
         }
-        let cfg: Self = serde_json::from_str(raw).map_err(|_| invalid())?;
+        let cfg: PersistedPlaybackReportingConfig =
+            serde_json::from_str(raw).map_err(|_| invalid())?;
         if !(0..=MAX_PLAYBACK_RETENTION_DAYS).contains(&cfg.retention_days)
             || !(0..=MAX_MIN_PLAYBACK_DURATION_SECS).contains(&cfg.min_duration_secs)
         {
             return Err(invalid());
         }
-        Ok(cfg)
+        Ok(Self {
+            enabled: cfg.enabled,
+            retention_days: cfg.retention_days,
+            ignore_short_plays: cfg.ignore_short_plays,
+            min_duration_secs: cfg.min_duration_secs,
+        })
     }
 
     pub fn to_json_string(&self) -> Result<String, serde_json::Error> {
@@ -413,11 +441,30 @@ mod tests {
             90
         );
         let disabled = PlaybackReportingConfig::parse_persisted(Some(r#"{"RetentionDays":0}"#))?;
-        assert_eq!(disabled.retention_days, 0);
+        assert_eq!(
+            disabled,
+            PlaybackReportingConfig {
+                retention_days: 0,
+                ..Default::default()
+            }
+        );
+        let saved = disabled
+            .to_json_string()
+            .map_err(|e| AppError::InternalError(e.to_string()))?;
+        assert_eq!(
+            PlaybackReportingConfig::parse_persisted(Some(&saved))?,
+            disabled
+        );
         for raw in [
             "",
             "[]",
             "null",
+            "{}",
+            r#"{"retention_days":0}"#,
+            r#"{"RetentionDay":0}"#,
+            r#"{"RetentionDays":90,"Unknown":false}"#,
+            r#"{"RetentionDays":0,"RetentionDays":90}"#,
+            r#"{"RetentionDays":0,"MinDurationSecs":3601}"#,
             r#"{"RetentionDays":0,"#,
             r#"{"RetentionDays":"abc"}"#,
             r#"{"RetentionDays":-5}"#,

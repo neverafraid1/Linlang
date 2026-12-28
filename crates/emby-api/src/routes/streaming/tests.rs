@@ -1,6 +1,6 @@
 use super::*;
 use crate::range::OUT_OF_RANGE_MESSAGE;
-use emby_media::command::ffmpeg_container_name;
+
 use serde_json::json;
 
 #[tokio::test]
@@ -162,28 +162,16 @@ fn emby_bitrate_is_converted_from_bits_to_kilobits() {
 
 #[test]
 fn stream_extensions_select_http_mime_independently_of_muxer() {
-    for (file, mime, muxer) in [
-        ("stream.ts", "video/mp2t", "mpegts"),
-        ("stream.mkv", "video/x-matroska", "matroska"),
-        ("stream.AAC", "audio/aac", "adts"),
-        ("stream.M4A", "audio/mp4", "mp4"),
+    for (file, mime) in [
+        ("stream.ts", "video/mp2t"),
+        ("stream.mkv", "video/x-matroska"),
+        ("stream.AAC", "audio/aac"),
+        ("stream.M4A", "audio/mp4"),
     ] {
         let container = infer_stream_container(file, None);
         assert_eq!(container_to_mime(&container), mime);
-        assert_eq!(ffmpeg_container_name(&container), muxer);
     }
     assert_eq!(infer_stream_container("stream.bin", Some("ts")), "ts");
-}
-
-#[test]
-fn selected_hardware_backend_must_support_the_requested_video_codec() {
-    use emby_media::hardware::HardwareAcceleration;
-
-    assert_eq!(
-        HardwareAcceleration::VideoToolbox.encoder_for("h264"),
-        Some("h264_videotoolbox")
-    );
-    assert_eq!(HardwareAcceleration::VideoToolbox.encoder_for("av1"), None);
 }
 
 #[tokio::test]
@@ -423,11 +411,6 @@ fn hls_direct_stream_attributes_only_emit_complete_supported_codec_sets() {
 
 #[test]
 fn ffmpeg_container_and_codec_normalization_handles_extensions_lists_and_casing() {
-    assert_eq!(ffmpeg_container_name("mkv"), "matroska");
-    assert_eq!(ffmpeg_container_name(".MKV"), "matroska");
-    assert_eq!(ffmpeg_container_name("ts"), "mpegts");
-    assert_eq!(ffmpeg_container_name("m2ts"), "mpegts");
-    assert_eq!(ffmpeg_container_name("m4v"), "mp4");
     assert_eq!(
         normalize_requested_video_codec(Some("H264,HEVC"), "copy"),
         "h264"

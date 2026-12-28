@@ -5,6 +5,7 @@ use emby_media::transcode::{HlsSegmentOwnerMeta, TranscodeManager};
 use std::{path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
+#[derive(Clone)]
 pub struct HlsSegments {
     access: CatalogAccess,
     media_cache: emby_catalog::MediaReadCache,

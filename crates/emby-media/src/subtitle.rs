@@ -884,3 +884,83 @@ mod tests {
         assert_eq!(reparsed[0].text, "First para\nSecond para");
     }
 }
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    #[test]
+    fn srt_to_webvtt_rewrites_timestamp_separator() {
+        let vtt = convert(
+            "1\r\n00:00:01,250 --> 00:00:02,500\r\nhello\r\n",
+            SubtitleFormat::Srt,
+            SubtitleFormat::Vtt,
+        )
+        .unwrap();
+        assert!(vtt.starts_with("WEBVTT\n\n"));
+        assert!(vtt.contains("00:00:01.250 --> 00:00:02.500"));
+        assert!(vtt.contains("hello"));
+    }
+    #[test]
+    fn subtitle_window_filters_by_cue_start_and_rebases_timestamps() {
+        let input = b"WEBVTT\n\n00:59.000 --> 01:00.000\nbefore\n\n01:20.410 --> 01:21.620\nfirst\n\n01:29.630 --> 01:33.140\nlast\n";
+        let output = apply_subtitle_window(
+            input.to_vec(),
+            "vtt",
+            SubtitleWindow {
+                start_ticks: Some(800_000_000),
+                end_ticks: Some(100_000_000),
+                copy_timestamps: false,
+                ..Default::default()
+            },
+        );
+        let output = String::from_utf8(output).unwrap();
+
+        assert!(!output.contains("before"));
+        assert!(output.contains("00:00.410 --> 00:01.620"));
+        // Emby retains a cue that starts inside the end window, even if it
+        // finishes after the window boundary.
+        assert!(output.contains("00:09.630 --> 00:13.140"));
+    }
+    #[test]
+    fn subtitle_window_copy_timestamps_keeps_original_clock() {
+        let input = b"WEBVTT\n\n00:59.000 --> 01:00.000\nbefore\n\n01:20.410 --> 01:21.620\nkept\n";
+        let output = apply_subtitle_window(
+            input.to_vec(),
+            "vtt",
+            SubtitleWindow {
+                start_ticks: Some(800_000_000),
+                end_ticks: None,
+                copy_timestamps: true,
+                ..Default::default()
+            },
+        );
+        let output = String::from_utf8(output).unwrap();
+
+        assert!(!output.contains("before"));
+        assert!(output.contains("01:20.410 --> 01:21.620"));
+    }
+    #[test]
+    fn subtitle_window_handles_utf8_bom_and_cr_line_endings() {
+        let input = "\u{feff}00:59.000 --> 01:00.000\rbefore\r\r01:20.500 --> 01:21.500\rkept\r";
+        let output = apply_subtitle_window(
+            input.as_bytes().to_vec(),
+            "vtt",
+            SubtitleWindow {
+                start_ticks: Some(800_000_000),
+                end_ticks: None,
+                copy_timestamps: false,
+                ..Default::default()
+            },
+        );
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            !text.contains("before"),
+            "BOM/CR cue before window must be dropped: {text:?}"
+        );
+        assert!(
+            text.contains("00:00.500 --> 00:01.500"),
+            "CR-separated cue inside window must be rebased: {text:?}"
+        );
+        assert!(text.contains("kept"));
+    }
+}

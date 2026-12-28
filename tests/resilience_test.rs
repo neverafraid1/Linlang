@@ -2707,12 +2707,13 @@ async fn refactor_regressions_lock_data_cache_hot_reload_and_sql_dictionaries() 
     };
     let (fs_event_tx, _fs_event_rx) = tokio::sync::mpsc::channel(16);
     let (app_state, _activity_rx, _playback_rx) =
-        emby_app::runtime::AppState::new(pool.clone(), config.clone(), fs_event_tx, None);
+        emby_app::runtime::ServiceFactory::new(pool.clone(), config.clone(), fs_event_tx, None);
     let transcode_manager = std::sync::Arc::new(emby_media::transcode::TranscodeManager::new(
         config.ffmpeg_path.clone(),
         config.transcode_dir.clone(),
     ));
-    let api_state = emby_api::state::ApiState::new(app_state.clone(), transcode_manager.clone());
+    let api_state =
+        emby_app::assembly::ServiceWiring::new(&app_state, transcode_manager.clone()).finish();
     let service = emby_api::router::build_service(api_state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2837,7 +2838,7 @@ async fn refactor_regressions_lock_data_cache_hot_reload_and_sql_dictionaries() 
     .unwrap();
     let movie_pub = movie_id;
 
-    // 1. AppState local cache invalidation (eliminates AppState/ApiState split-brain)
+    // 1. ServiceFactory local cache invalidation (eliminates ServiceFactory/HTTP services split-brain)
     app_state.media_cache.cache_item_detail_locally(
         "split-brain-key".into(),
         json!({"stale": true}),

@@ -23,15 +23,18 @@ async fn hls_playlist_refresh_and_segment_fetch_with_media_source_id_avoid_db_qu
         server_id: "hls-zero-db".into(),
         web_dir: None,
     };
-    let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
-    pool.close().await;
-    let tm = std::sync::Arc::new(emby_media::transcode::TranscodeManager::new(
-        &config.ffmpeg_path,
-        &config.transcode_dir,
-    ));
-    let (tx, _rx) = tokio::sync::mpsc::channel(1);
-    let (app_state, _, _) = emby_app::runtime::AppState::new(pool, config, tx, None);
-    let state = ApiState::new(app_state, std::sync::Arc::clone(&tm));
+    let app_state = emby_app::runtime::ServiceFactory::isolated(config).unwrap();
+    app_state.db.close().await;
+    let wiring = app_state.isolated_wiring();
+    let tm = wiring.transcode_manager.clone();
+    let services = wiring.finish();
+    let routes_state = StreamingRoutes {
+        streams: services.streams,
+        segments: services.segments,
+        previews: services.previews,
+        subtitles: services.subtitles,
+    };
+    let state = app_state;
 
     let user_id = uuid::Uuid::new_v4();
     let auth = AuthenticatedUser {
@@ -56,59 +59,19 @@ async fn hls_playlist_refresh_and_segment_fetch_with_media_source_id_avoid_db_qu
             }),
         )
         .await;
-    let default_h264 = state
-        .encoders
-        .seed_defaults("V-E-libx264", state.authorization.global_cache_epoch())
-        .unwrap();
-    let mut params = TranscodeParams {
-        input: "/media/movie.mkv".into(),
-        video_codec: Some("h264".into()),
-        audio_codec: Some("aac".into()),
-        container: "hls".into(),
-        hls_segment_duration: Some(3),
-        play_session_id: Some("ps-hot".into()),
-        hls_timestamp_map: Some(0),
-        ..Default::default()
-    };
-    emby_app::encoder::apply_to(default_h264, &mut params);
-
-    let request_meta = emby_media::transcode::HlsRequestMetadata {
-        requested_item_id: "42".into(),
-        media_source_id: Some("mediasource_99".into()),
-        access_epoch: state.authorization.visible_library_ids_epoch(),
-        catalog_epoch: state.media_cache.media_read_cache_epoch(),
-    };
-    let mut handle = tm
-        .start_hls(
-            params,
-            "ps-hot".into(),
-            "phone".into(),
-            "99".into(),
-            user_id.to_string(),
-            request_meta,
+    let seg_name = state
+        .seed_hls(
+            &tm,
+            &services.encoders,
+            user_id,
+            "ps-hot",
+            99,
+            Some("mediasource_99".into()),
         )
         .await
         .unwrap();
-    let _ = handle.exit_rx.wait_for(|done| *done).await;
-
-    let output_dir = handle.playlist_path.parent().unwrap().to_path_buf();
-    let storage_id = output_dir
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
-    let seg_name = format!("{storage_id}_00000.ts");
-    tokio::fs::write(
-        &handle.playlist_path,
-        format!("#EXTM3U\n#EXTINF:3.0,\n{seg_name}\n#EXT-X-ENDLIST\n"),
-    )
-    .await
-    .unwrap();
-    tokio::fs::write(output_dir.join(&seg_name), b"ts-bytes")
-        .await
-        .unwrap();
-
-    let routes = router().with_state(state.clone()).layer(Extension(auth));
+    let storage_id = seg_name.strip_suffix("_00000.ts").unwrap();
+    let routes = router().with_state(routes_state).layer(Extension(auth));
 
     // 1) Repeated `main.m3u8` refresh reuses the session with 0 DB queries.
     let req = axum::http::Request::get(
@@ -218,29 +181,9 @@ esac
         .await
         .unwrap();
 
-    let tm = emby_media::transcode::TranscodeManager::new(&fake_ffmpeg, &root);
+    let fixture = emby_app::test_support::HardwareStreams::new(&fake_ffmpeg, &root);
     let auth = hls_auth();
-
-    // 1. Direct stream: disabled -> no fallback (empty body); enabled -> falls back once to software.
-    let direct_hw = TranscodeParams {
-        input: "/media/movie.mkv".into(),
-        video_codec: Some("h264".into()),
-        audio_codec: Some("aac".into()),
-        container: "mp4".into(),
-        hw_accel: Some(emby_media::hardware::HardwareAcceleration::Vaapi),
-        ..Default::default()
-    };
-    let body_disabled = tm
-        .start_progressive(
-            direct_hw.clone(),
-            "direct-off".into(),
-            "dev".into(),
-            "1".into(),
-            None,
-            false,
-        )
-        .await
-        .unwrap();
+    let body_disabled = fixture.progressive(false).await.unwrap();
     assert!(
         to_bytes(Body::from_stream(body_disabled), 4096)
             .await
@@ -248,17 +191,7 @@ esac
             .is_empty(),
         "disabled fallback must not retry software transcode"
     );
-    let body_enabled = tm
-        .start_progressive(
-            direct_hw,
-            "direct-on".into(),
-            "dev".into(),
-            "1".into(),
-            None,
-            true,
-        )
-        .await
-        .unwrap();
+    let body_enabled = fixture.progressive(true).await.unwrap();
     assert_eq!(
         &to_bytes(Body::from_stream(body_enabled), 4096)
             .await
@@ -267,53 +200,9 @@ esac
     );
 
     // 2. HLS: disabled -> 503; enabled -> retries once with software and returns 200 #EXTM3U.
-    let hls_hw = TranscodeParams {
-        input: "/media/movie.mkv".into(),
-        video_codec: Some("h264".into()),
-        audio_codec: Some("aac".into()),
-        container: "hls".into(),
-        hls_segment_duration: Some(3),
-        hw_accel: Some(emby_media::hardware::HardwareAcceleration::Vaapi),
-        ..Default::default()
-    };
-    let meta = emby_media::transcode::HlsRequestMetadata {
-        requested_item_id: "1".into(),
-        media_source_id: None,
-        access_epoch: 0,
-        catalog_epoch: 0,
-    };
-    let resp_disabled = playlist_response(
-        tm.start_hls_playlist(
-            hls_hw.clone(),
-            "hls-off".into(),
-            "dev".into(),
-            "1".into(),
-            auth.user_id.to_string(),
-            meta.clone(),
-            false,
-        )
-        .await
-        .map_err(Into::into),
-        &auth,
-        None,
-    );
+    let resp_disabled = playlist_response(fixture.playlist(auth.user_id, false).await, &auth, None);
     assert_eq!(resp_disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
-
-    let resp_enabled = playlist_response(
-        tm.start_hls_playlist(
-            hls_hw,
-            "hls-on".into(),
-            "dev".into(),
-            "1".into(),
-            auth.user_id.to_string(),
-            meta,
-            true,
-        )
-        .await
-        .map_err(Into::into),
-        &auth,
-        None,
-    );
+    let resp_enabled = playlist_response(fixture.playlist(auth.user_id, true).await, &auth, None);
     assert_eq!(resp_enabled.status(), StatusCode::OK);
     let playlist = String::from_utf8(
         to_bytes(resp_enabled.into_body(), 4096)
@@ -374,15 +263,18 @@ async fn copy_copy_remux_enforces_enable_playback_remuxing_and_head_hls_never_sp
         server_id: "remux-head-hls".into(),
         web_dir: None,
     };
-    let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
-    pool.close().await;
-    let tm = std::sync::Arc::new(emby_media::transcode::TranscodeManager::new(
-        &config.ffmpeg_path,
-        &config.transcode_dir,
-    ));
-    let (tx, _rx) = tokio::sync::mpsc::channel(1);
-    let (app_state, _, _) = emby_app::runtime::AppState::new(pool, config, tx, None);
-    let state = ApiState::new(app_state, std::sync::Arc::clone(&tm));
+    let app_state = emby_app::runtime::ServiceFactory::isolated(config).unwrap();
+    app_state.db.close().await;
+    let wiring = app_state.isolated_wiring();
+    let tm = wiring.transcode_manager.clone();
+    let services = wiring.finish();
+    let routes_state = StreamingRoutes {
+        streams: services.streams,
+        segments: services.segments,
+        previews: services.previews,
+        subtitles: services.subtitles,
+    };
+    let state = app_state;
 
     let user_id = uuid::Uuid::new_v4();
     let auth = AuthenticatedUser {
@@ -448,60 +340,13 @@ async fn copy_copy_remux_enforces_enable_playback_remuxing_and_head_hls_never_sp
             }),
         )
         .await;
-    let default_h264 = state
-        .encoders
-        .seed_defaults("V-E-libx264", state.authorization.global_cache_epoch())
-        .unwrap();
-    let mut params = TranscodeParams {
-        input: "/media/movie.mkv".into(),
-        video_codec: Some("h264".into()),
-        audio_codec: Some("aac".into()),
-        container: "hls".into(),
-        hls_segment_duration: Some(3),
-        play_session_id: Some("ps-head".into()),
-        hls_timestamp_map: Some(0),
-        ..Default::default()
-    };
-    emby_app::encoder::apply_to(default_h264, &mut params);
-    let request_meta = emby_media::transcode::HlsRequestMetadata {
-        requested_item_id: "42".into(),
-        media_source_id: None,
-        access_epoch: state.authorization.visible_library_ids_epoch(),
-        catalog_epoch: state.media_cache.media_read_cache_epoch(),
-    };
-    let mut seed_handle = tm
-        .start_hls(
-            params,
-            "ps-head".into(),
-            "phone".into(),
-            "42".into(),
-            user_id.to_string(),
-            request_meta,
-        )
+    let seg_name = state
+        .seed_hls(&tm, &services.encoders, user_id, "ps-head", 42, None)
         .await
         .unwrap();
-    let _ = seed_handle.exit_rx.wait_for(|done| *done).await;
     assert_eq!(tokio::fs::read(&spawn_log).await.unwrap().len(), 1);
-
-    let output_dir = seed_handle.playlist_path.parent().unwrap().to_path_buf();
-    let storage_id = output_dir
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
-    let seg_name = format!("{storage_id}_00000.ts");
-    tokio::fs::write(
-        &seed_handle.playlist_path,
-        format!("#EXTM3U\n#EXTINF:3.0,\n{seg_name}\n#EXT-X-ENDLIST\n"),
-    )
-    .await
-    .unwrap();
-    tokio::fs::write(output_dir.join(&seg_name), b"ts-bytes")
-        .await
-        .unwrap();
-
     let routes = router()
-        .with_state(state.clone())
+        .with_state(routes_state)
         .layer(Extension(auth.clone()));
 
     for endpoint in ["main.m3u8", "live.m3u8"] {

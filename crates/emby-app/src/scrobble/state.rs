@@ -68,7 +68,7 @@ struct CachedAccountsSnapshot {
     by_user: HashMap<Uuid, Vec<CachedAccountPolicy>>,
 }
 
-/// Process-wide singleton shared across HTTP routes (`ApiState`), the real-time
+/// Process-wide singleton shared across HTTP routes (`HTTP services`), the real-time
 /// `ScrobbleDispatcher`, and scheduled tasks (`scheduled_tasks.rs`).
 pub struct ScrobbleState {
     pub client: ScrobbleClient,

@@ -3,7 +3,7 @@ pub mod intro;
 mod jobs;
 pub use jobs::BackgroundJobs;
 pub mod previews;
-use crate::runtime::{AppState, JobRuntime, ResourceBudget, RuntimeConfigStore};
+use crate::runtime::{JobRuntime, ResourceBudget, RuntimeConfigStore, ServiceFactory};
 use std::sync::Arc;
 #[derive(Clone)]
 pub struct Analysis {
@@ -15,7 +15,7 @@ pub struct Analysis {
     media_cache: emby_catalog::MediaReadCache,
     ws: Arc<tokio::sync::broadcast::Sender<String>>,
 }
-impl AppState {
+impl ServiceFactory {
     pub fn analysis(&self) -> Analysis {
         Analysis {
             db: self.db.clone(),

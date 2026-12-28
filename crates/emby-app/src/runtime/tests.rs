@@ -126,7 +126,7 @@ fn recently_deleted_path_is_library_scoped_and_expires_after_ttl() {
     ));
 }
 
-pub(crate) fn test_state() -> super::AppState {
+pub(crate) fn test_state() -> super::ServiceFactory {
     let pool =
         emby_db::PgPool::connect_lazy("postgres://postgres:postgres@127.0.0.1:1/unused").unwrap();
     let config = emby_core::config::AppConfig {
@@ -146,7 +146,7 @@ pub(crate) fn test_state() -> super::AppState {
         web_dir: None,
     };
     let (fs_tx, _fs_rx) = tokio::sync::mpsc::channel(4);
-    super::AppState::new(pool, config, fs_tx, None).0
+    super::ServiceFactory::new(pool, config, fs_tx, None).0
 }
 
 #[tokio::test]
@@ -155,7 +155,10 @@ async fn visible_library_ids_reject_fills_started_before_invalidation() {
     let reader = state.clone();
     let user_id = Uuid::nil();
     let epoch = reader.authorization.visible_library_ids_epoch();
-    state.invalidate_all_visible_library_ids().await;
+    state
+        .library_admin()
+        .invalidate_all_visible_library_ids()
+        .await;
     reader
         .authorization
         .cache_visible_library_ids_if_current(user_id, vec![10], epoch)

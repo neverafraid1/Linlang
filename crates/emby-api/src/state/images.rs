@@ -606,7 +606,29 @@ impl InflightRenderJoin {
     }
 }
 
-impl ApiState {
+#[derive(Clone)]
+pub(crate) struct ArtworkRoutes {
+    pub(crate) assets: emby_app::artwork::assets::Artwork,
+    pub(crate) images: Arc<ImageState>,
+    pub(crate) browse: emby_app::browse::Browse,
+}
+impl axum::extract::FromRef<ArtworkRoutes> for emby_app::browse::Browse {
+    fn from_ref(state: &ArtworkRoutes) -> Self {
+        state.browse.clone()
+    }
+}
+impl ArtworkRoutes {
+    pub fn new(
+        assets: emby_app::artwork::assets::Artwork,
+        browse: emby_app::browse::Browse,
+    ) -> Self {
+        Self {
+            images: Arc::new(ImageState::new(assets.remote.clone())),
+            assets,
+            browse,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn with_rendered_image_memory_cache_budget(mut self, max_bytes: usize) -> Self {
         Arc::make_mut(&mut self.images).rendered_image_memory_cache = Arc::new(
@@ -715,6 +737,7 @@ impl ApiState {
             .ok()
     }
 
+    #[cfg(test)]
     pub fn set_image_render_concurrency(&self, limit: usize) {
         self.images.remote.set_image_render_concurrency(limit)
     }

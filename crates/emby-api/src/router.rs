@@ -18,7 +18,7 @@ use tracing::Span;
 
 use crate::middleware::path_normalizer::NormalizeEmbyPath;
 use crate::routes;
-use crate::state::ApiState;
+use emby_app::assembly::HttpServices;
 
 fn redact_query(query: &str) -> String {
     if query.is_empty() {
@@ -137,143 +137,102 @@ pub(crate) async fn normalize_json_content_type(mut response: Response) -> Respo
     response
 }
 
-fn build_api_routes(state: &ApiState) -> Router<ApiState> {
-    let libraries = state.library_admin();
+fn build_api_routes(state: HttpServices) -> Router {
+    let artwork = crate::state::ArtworkRoutes::new(state.artwork, state.browse.clone());
+    let streams = routes::streaming::StreamingRoutes {
+        streams: state.streams,
+        segments: state.segments,
+        subtitles: state.subtitles.clone(),
+        previews: state.previews.clone(),
+    };
     Router::new()
-        .merge(routes::users::router().with_state(state.users(
-            state.session_updates.clone(),
-            state.password_verification_gate.clone(),
-            state.login_rate_limiter.clone(),
-            state.scrobble.clone(),
-            state.webhooks.clone(),
-        )))
-        .merge(routes::setup::router().with_state(state.accounts()))
+        .merge(routes::users::router().with_state(state.users))
+        .merge(routes::setup::router().with_state(state.accounts.clone()))
         .merge(
             routes::sessions::router().with_state(routes::sessions::SessionRoutes {
-                sessions: state.sessions(state.session_updates.clone()),
-                accounts: state.accounts(),
-                resources: state.resources(),
-                playback: emby_app::playback::PlaybackService::new(
-                    &state.inner,
-                    state.playback.clone(),
-                    state.session_updates.clone(),
-                    state.transcode_manager.clone(),
-                    state.clouddrive.clone(),
-                ),
+                sessions: state.sessions.clone(),
+                accounts: state.accounts.clone(),
+                resources: state.resources,
+                playback: state.playback,
             }),
         )
         .merge(
             routes::items::router().with_state(routes::items::ItemRoutes {
                 browse: state.browse.clone(),
-                deletion: emby_app::media_cleanup::ContentDeletion::new(&state.inner),
+                deletion: state.deletion,
                 delivery: state.delivery.clone(),
-                libraries: state.library_admin(),
+                libraries: state.libraries.clone(),
             }),
         )
-        .merge(routes::library::router().with_state(libraries.clone()))
-        .merge(routes::virtual_libraries::router().with_state(libraries.clone()))
-        .merge(routes::external_lists::router().with_state(libraries.clone()))
-        .merge(routes::cover_generator::router().with_state(state.image_store()))
-        .merge(routes::browse::router(state.preview_assets()).with_state(state.browse.clone()))
-        .merge(routes::taxonomy::router())
-        .merge(routes::streaming::router())
-        .merge(routes::videos::router().with_state(state.library_admin()))
-        .merge(routes::images::router())
-        .merge(routes::subtitles::router())
-        .merge(routes::metadata::router().with_state(state.metadata(state.images.remote.clone())))
+        .merge(routes::library::router().with_state(state.libraries.clone()))
+        .merge(routes::virtual_libraries::router().with_state(state.libraries.clone()))
+        .merge(routes::external_lists::router().with_state(state.libraries.clone()))
+        .merge(routes::cover_generator::router().with_state(artwork.assets.store.clone()))
+        .merge(routes::browse::router(state.previews).with_state(state.browse.clone()))
+        .merge(routes::taxonomy::router().with_state(artwork.clone()))
+        .merge(routes::streaming::router().with_state(streams))
+        .merge(routes::videos::router().with_state(state.libraries))
+        .merge(routes::images::router().with_state(artwork))
+        .merge(routes::subtitles::router().with_state(state.subtitles))
+        .merge(routes::metadata::router().with_state(state.metadata))
         .merge(
             routes::system::router().with_state(routes::system::SystemRoutes {
-                config: state.config.clone(),
-                runtime_config: state.runtime_config.clone(),
-                accounts: state.accounts(),
+                config: state.config,
+                runtime_config: state.runtime_config,
+                accounts: state.accounts.clone(),
                 tasks: state.tasks.clone(),
-                configuration: state.configuration(
-                    state.branding.clone(),
-                    emby_app::configuration::LiveLimits {
-                        logging: state.logging.clone(),
-                        transcode_manager: state.transcode_manager.clone(),
-                        images: state.images.remote.clone(),
-                        item_dto: state.browse.item_dto_gate(),
-                        passwords: state.password_verification_gate.clone(),
-                    },
-                ),
-                server_control_tx: state.server_control_tx.clone(),
-                session_cache: state.session_cache.clone(),
-                log_broadcast_tx: state.log_broadcast_tx.clone(),
+                configuration: state.configuration,
+                server_control_tx: state.server_control_tx,
+                session_cache: state.session_cache,
+                log_broadcast_tx: state.log_broadcast_tx,
             }),
         )
-        .merge(routes::encoding::router().with_state(state.encoders.clone()))
+        .merge(routes::encoding::router().with_state(state.encoders))
         .merge(
             routes::enhancements::router().with_state(routes::enhancements::EnhancementRoutes {
-                service: state.enhancements(),
-                tasks: state.tasks.clone(),
+                service: state.enhancements,
+                tasks: state.tasks,
             }),
         )
-        .merge(routes::clouddrive::router().with_state(state.cloud_admin(state.clouddrive.clone())))
-        .merge(routes::direct_link::router().with_state(state.delivery.clone()))
-        .merge(
-            routes::posterizarr::router()
-                .with_state(state.posterizarr_admin(state.posterizarr.clone())),
-        )
-        .merge(
-            routes::emby_migration::router()
-                .with_state(state.migration_service(state.playback_reporting.clone())),
-        )
-        .merge(routes::backup::router().with_state(state.backups(
-            state.backup_operation.clone(),
-            state.server_control_tx.clone(),
-        )))
-        .merge(routes::playlists::router().with_state(state.lists()))
-        .merge(routes::collections::router().with_state(state.lists()))
-        .merge(routes::devices::router().with_state(state.devices(
-            state.session_updates.clone(),
-            state.transcode_manager.clone(),
-        )))
-        .merge(routes::display::router().with_state(state.accounts()))
+        .merge(routes::clouddrive::router().with_state(state.cloud))
+        .merge(routes::direct_link::router().with_state(state.delivery))
+        .merge(routes::posterizarr::router().with_state(state.posterizarr))
+        .merge(routes::emby_migration::router().with_state(state.migration))
+        .merge(routes::backup::router().with_state(state.backups))
+        .merge(routes::playlists::router().with_state(state.lists.clone()))
+        .merge(routes::collections::router().with_state(state.lists))
+        .merge(routes::devices::router().with_state(state.devices))
+        .merge(routes::display::router().with_state(state.accounts.clone()))
         .merge(routes::views::router().with_state(state.browse.clone()))
-        .merge(
-            routes::media_info::router().with_state(
-                state.playback_info(state.delivery.clone(), state.browse.probes.clone()),
-            ),
-        )
+        .merge(routes::media_info::router().with_state(state.playback_info))
         .merge(routes::environment::router())
-        .merge(routes::notifications::router().with_state(state.webhooks.clone()))
-        .merge(
-            routes::scrobble::router().with_state(emby_app::scrobble::ScrobbleAccounts {
-                context: state.scrobble_context(),
-                scrobble: state.scrobble.clone(),
-            }),
-        )
-        .merge(
-            routes::playback_reporting::router().with_state(state.reports(
-                state.playback_reporting.clone(),
-                state.session_updates.clone(),
-                state.transcode_manager.clone(),
-            )),
-        )
+        .merge(routes::notifications::router().with_state(state.webhooks))
+        .merge(routes::scrobble::router().with_state(state.scrobble))
+        .merge(routes::playback_reporting::router().with_state(state.reports))
         .merge(routes::misc::router().with_state(routes::misc::MiscRoutes {
-            branding: state.branding.clone(),
-            browse: state.browse.clone(),
+            branding: state.branding,
+            browse: state.browse,
         }))
         .merge(
             routes::websocket::router().with_state(routes::websocket::Sockets {
-                accounts: state.accounts(),
-                sessions: state.sessions(state.session_updates.clone()),
-                ws_broadcast_tx: state.ws_broadcast_tx.clone(),
-                ws_admin_broadcast_tx: state.ws_admin_broadcast_tx.clone(),
+                accounts: state.accounts,
+                sessions: state.sessions,
+                ws_broadcast_tx: state.ws_broadcast_tx,
+                ws_admin_broadcast_tx: state.ws_admin_broadcast_tx,
             }),
         )
 }
-
 /// Build the full Emby HTTP service including pre-routing case-insensitive and
 /// trailing-slash path canonicalization.
-pub fn build_service(state: ApiState) -> NormalizeEmbyPath<Router> {
+pub fn build_service(state: HttpServices) -> NormalizeEmbyPath<Router> {
     NormalizeEmbyPath::new(build_router(state))
 }
 
-pub fn build_router(state: ApiState) -> Router {
+pub fn build_router(state: HttpServices) -> Router {
     // ── API 路由（带认证中间件和 state）─────────────────────────────
-    let api_routes = build_api_routes(&state);
+    let config = state.config.clone();
+    let accounts = state.accounts.clone();
+    let api_routes = build_api_routes(state);
 
     let mut api_router: Router = Router::new()
         .merge(api_routes.clone())
@@ -291,7 +250,7 @@ pub fn build_router(state: ApiState) -> Router {
             crate::query::omit_empty_query_parameters,
         ))
         .layer(middleware::from_fn_with_state(
-            state.accounts(),
+            accounts,
             crate::middleware::auth::auth_middleware,
         ))
         .layer(
@@ -356,12 +315,11 @@ pub fn build_router(state: ApiState) -> Router {
         )
         .layer(tower::util::MapResponseLayer::new(
             crate::middleware::etag::finish_json_response,
-        ))
-        .with_state(state.clone());
+        ));
 
     // ── Web UI 静态文件（作为 fallback service）──────────────────────
     // 使用 fallback_service 而不是 nest_service，避免路由冲突
-    if let Some(web_dir) = &state.config.web_dir {
+    if let Some(web_dir) = &config.web_dir {
         // runtime-guard: allow-blocking(boot-web-directory-check)
         if web_dir.exists() {
             let index = web_dir.join("index.html");
@@ -425,7 +383,7 @@ mod tests {
     async fn api_routes_build_without_conflicts() {
         let root = tempfile::tempdir().unwrap();
         let state = crate::test_state(root.path());
-        let _routes = build_api_routes(&state);
+        let _routes = build_api_routes(state.isolated_wiring().finish());
     }
 
     #[tokio::test]

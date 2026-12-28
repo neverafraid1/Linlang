@@ -1,5 +1,5 @@
-use super::{AppState, IndexingState, RuntimeConfig, RuntimeConfigStore};
-use emby_core::scrobble::ScrobbleEvent;
+use super::{IndexingState, RuntimeConfig, RuntimeConfigStore, ServiceFactory};
+
 use emby_metadata::provider::ProviderResources;
 use emby_scraping::execution::{ScrapeHooks, ScrapeService};
 use emby_scraping::settings::{PosterizarrSettings, ScrapeSettings};
@@ -10,8 +10,7 @@ struct Hooks {
     providers: ProviderResources,
     cache: emby_catalog::MediaReadCache,
     indexing: IndexingState,
-    tx: Option<tokio::sync::mpsc::Sender<ScrobbleEvent>>,
-    users: Arc<dashmap::DashMap<uuid::Uuid, crate::scrobble::PlaybackObserver>>,
+    events: super::LibraryEvents,
 }
 impl RuntimeConfig {
     pub fn scrape_settings(&self, providers: &ProviderResources) -> ScrapeSettings {
@@ -43,18 +42,11 @@ impl ScrapeHooks for Hooks {
     }
     fn identified(&self, library_id: i64, ids: Vec<i64>, from_resume: bool) {
         if !from_resume || !self.indexing.is_library_import_active(library_id) {
-            super::events::send_scrobble(
-                self.tx.as_ref(),
-                &self.users,
-                ScrobbleEvent::LibraryItemsIdentified {
-                    library_id,
-                    item_ids: ids,
-                },
-            );
+            self.events.emit_scrobble_library_items(library_id, ids);
         }
     }
 }
-impl AppState {
+impl ServiceFactory {
     pub fn scraping(&self) -> ScrapeService {
         ScrapeService {
             db: self.db.clone(),
@@ -75,8 +67,7 @@ impl AppState {
                 providers: self.providers.clone(),
                 cache: self.media_cache.clone(),
                 indexing: self.indexing.clone(),
-                tx: self.scrobble_tx.clone(),
-                users: self.scrobble_active_users.clone(),
+                events: self.library_events(),
             }),
         }
     }

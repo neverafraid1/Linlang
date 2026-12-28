@@ -1,5 +1,5 @@
 //! Lightweight strongly-typed events published to the asynchronous Webhook
-//! dispatcher via `AppState::emit_webhook`.
+//! dispatcher via `ServiceFactory::emit_webhook`.
 
 use serde_json::Value;
 use uuid::Uuid;

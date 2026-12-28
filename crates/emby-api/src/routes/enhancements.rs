@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::access::require_admin;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::resource_ids::parse_media_id;
+use emby_app::resource_ids::parse_media_id;
 #[derive(Clone)]
 pub(crate) struct EnhancementRoutes {
     pub service: emby_app::enhancements::Enhancements,

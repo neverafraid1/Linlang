@@ -55,12 +55,12 @@ async fn get_thumbnail_set(
         Ok(width) => width,
         Err(error) => return error.into_response(),
     };
-    let item = match crate::bif::accessible_bif_item(&state, auth.user_id, &id).await {
+    let item = match emby_app::bif::accessible_bif_item(&state, auth.user_id, &id).await {
         Ok(Some(item)) => item,
         Ok(None) => return Json(json!({ "Thumbnails": [] })).into_response(),
         Err(error) => return crate::ApiError::from(error).into_response(),
     };
-    let thumbnails: Vec<_> = crate::bif::cached_bif_asset(&state, &item, width)
+    let thumbnails: Vec<_> = emby_app::bif::cached_bif_asset(&state, &item, width)
         .await
         .into_iter()
         .flat_map(|asset| asset.manifest.thumbnails)

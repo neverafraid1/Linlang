@@ -4,24 +4,34 @@
 
 ## 架构与目录
 
-Linlang 是 Rust 2024 工作区：`emby-core` 负责配置和共享状态，`emby-dto` 定义 API 类型，
-`emby-db` 封装 PostgreSQL，`emby-api` 提供 Axum 路由；扫描、元数据、媒体处理和服务入口
-分别位于 `crates/` 下的对应 crate。集成测试在 `tests/`，数据库迁移在 `migrations/pg19/`。
+Linlang 使用 Rust 2024。工作区包含 15 个生产 crate，另有一个集成测试包 `tests/`。
+数据库迁移位于 `migrations/pg19/`。
+
+| 职责 | crate |
+| --- | --- |
+| 进程启动、资源装配与关闭 | `linlang-server` |
+| HTTP、WebSocket 与协议类型 | `emby-api`、`emby-dto` |
+| 用例编排、任务调度与后台协调 | `emby-app` |
+| 目录授权与读取、播放决策、刮削、索引 | `emby-catalog`、`emby-playback`、`emby-scraping`、`emby-library` |
+| 扫描与伴随文件归属、元数据提供方、媒体处理 | `emby-scanner`、`emby-metadata`、`emby-media` |
+| 云盘访问与封面渲染 | `emby-clouddrive`、`emby-cover-render` |
+| 共享类型与配置、PostgreSQL 持久化 | `emby-core`、`emby-db` |
 
 管理端使用 React、TypeScript 和 Vite，源码位于 `admin-ui/src/`。Docker 定义在 `docker/`，
 使用与运维专题文档位于 `docs/`。
 
 [数据库设计评审](database/README.md)包含 42 张基线表的逐表分析、目标数据字典和独立空库验证脚本。应用只加载 [PG19 空库基线](../migrations/pg19/014_media_catalog.sql)及其后续迁移。旧库处理见[建库边界](guide/postgresql-19.md)。
 
-```text
-Emby 客户端或 Web 管理端
-            |
-            v
-       Axum API 层
-            |
-   +--------+---------+
-   |        |         |
-PostgreSQL Redis  扫描/元数据/FFmpeg
+启动时，`linlang-server` 创建共享资源，通过 `ServiceWiring` 装配服务。路由只持有各自需要的服务。
+新增跨域流程时，由 `emby-app` 协调，四个业务域之间不直接依赖。生产、测试和构建依赖都受架构守卫检查。
+
+全量扫描、增量扫描与手动刷新共用扫描器的伴随文件匹配规则。一个目录可包含同一影片的多个版本，
+按文件名区分各自的字幕和元数据。修改匹配或入库逻辑时，可以分别运行以下测试。
+
+```sh
+cargo test -p emby-scanner --locked
+cargo test -p emby-scraping --locked
+cargo test -p emby-library --locked
 ```
 
 ## 本地环境

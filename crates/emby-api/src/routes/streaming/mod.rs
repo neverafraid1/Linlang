@@ -37,8 +37,7 @@ use emby_app::streaming::{
     StreamQuery, StreamState, StreamTarget, StreamTiming, bitrate_kbps, build_transcode_params,
 };
 use emby_core::timing::HlsClock;
-#[cfg(test)]
-use emby_media::command::TranscodeParams;
+
 use emby_playback::direct_link::DirectLinkRequestType;
 use serde::Deserialize;
 use serde_json::Value;
@@ -49,15 +48,41 @@ use crate::delivery::{DirectLinkRequest, try_direct_link_redirect};
 use crate::media_io::container_to_mime;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::range::RangePlan;
-use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
-use crate::state::ApiState;
+use emby_app::resource_ids::{is_well_formed_media_id, parse_media_id};
+impl axum::extract::FromRef<StreamingRoutes> for StreamState {
+    fn from_ref(s: &StreamingRoutes) -> Self {
+        s.streams.clone()
+    }
+}
+impl axum::extract::FromRef<StreamingRoutes> for emby_app::streaming::HlsSegments {
+    fn from_ref(s: &StreamingRoutes) -> Self {
+        s.segments.clone()
+    }
+}
+impl axum::extract::FromRef<StreamingRoutes> for crate::state::SubtitleState {
+    fn from_ref(s: &StreamingRoutes) -> Self {
+        s.subtitles.clone()
+    }
+}
+impl axum::extract::FromRef<StreamingRoutes> for emby_app::bif::PreviewAssets {
+    fn from_ref(s: &StreamingRoutes) -> Self {
+        s.previews.clone()
+    }
+}
+#[derive(Clone)]
+pub(crate) struct StreamingRoutes {
+    pub streams: StreamState,
+    pub segments: emby_app::streaming::HlsSegments,
+    pub subtitles: crate::state::SubtitleState,
+    pub previews: emby_app::bif::PreviewAssets,
+}
 use crate::subtitles::{self, SubtitleRequest};
 
 fn query_token(auth: &AuthenticatedUser) -> String {
     urlencoding::encode(&auth.token).into_owned()
 }
 
-pub fn router() -> Router<ApiState> {
+pub(crate) fn router() -> Router<StreamingRoutes> {
     Router::new()
         // Video streams (pre-routing NormalizeEmbyPath canonicalizes casing)
         .route(

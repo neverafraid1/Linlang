@@ -2,15 +2,16 @@ use super::*;
 use crate::media_io::{LocalFileProbe, image_unavailable_response, probe_local_file};
 use bytes::Bytes;
 use emby_app::image_store::ImageStoreContext;
-use emby_db::repo::people::{self, ConditionalLocalImageUpdate};
 
 pub(super) async fn list_person_images(
-    state: &ApiState,
+    state: &ArtworkRoutes,
     user_id: Uuid,
     person_id: &str,
 ) -> ApiResult<Json<Vec<Value>>> {
     let Some(record) =
-        find_person_record_for_user(state.catalog_access(), user_id, person_id).await?
+        find_person_record_for_user(state.assets.catalog_access(), user_id, person_id)
+            .await
+            .map_err(emby_app::AppError::from)?
     else {
         return Err(ApiError::NotFound(format!("Item {person_id} not found")));
     };
@@ -19,7 +20,7 @@ pub(super) async fn list_person_images(
         match probe_local_file(FsPath::new(local)).await {
             LocalFileProbe::File(_) => path = None,
             LocalFileProbe::Missing if path.is_none() => {
-                clear_missing_portrait(state, record.person.id.as_deref(), local).await;
+                clear_missing_portrait(&state.assets, record.person.id.as_deref(), local).await;
             }
             LocalFileProbe::Missing => {}
             LocalFileProbe::Unavailable(error) => {
@@ -40,7 +41,7 @@ pub(super) async fn list_person_images(
 }
 
 pub(crate) async fn serve_person_image(
-    state: &ApiState,
+    state: &ArtworkRoutes,
     user_id: Uuid,
     person_id: &str,
     include_body: bool,
@@ -51,10 +52,14 @@ pub(crate) async fn serve_person_image(
     // Bound retries if another writer keeps changing the remote source.
     for _ in 0..2 {
         let record =
-            match find_person_record_for_user(state.catalog_access(), user_id, person_id).await {
+            match find_person_record_for_user(state.assets.catalog_access(), user_id, person_id)
+                .await
+            {
                 Ok(Some(record)) => record,
                 Ok(None) => return (StatusCode::NOT_FOUND, "Image not found").into_response(),
-                Err(error) => return crate::ApiError::from(error).into_response(),
+                Err(error) => {
+                    return crate::ApiError::from(emby_app::AppError::from(error)).into_response();
+                }
             };
         if let (Some(path), Some(tag)) = (
             record.image_path.as_deref(),
@@ -83,7 +88,7 @@ pub(crate) async fn serve_person_image(
                     return image_unavailable_response(path, "portrait_read", &error);
                 }
                 LocalImageOutcome::Missing if record.image_url.is_none() => {
-                    clear_missing_portrait(state, record.person.id.as_deref(), path).await;
+                    clear_missing_portrait(&state.assets, record.person.id.as_deref(), path).await;
                 }
                 LocalImageOutcome::Missing => {}
             }
@@ -128,92 +133,9 @@ pub(crate) async fn serve_person_image(
         .into_response()
 }
 
-async fn clear_missing_portrait(state: &ApiState, identity: Option<&str>, path: &str) {
-    if let Some(key) = identity
-        && let Err(error) = people::clear_missing_local_image(&state.db, key, path).await
-    {
-        tracing::warn!(person = key, %error, "Cannot clear missing person image reference");
-    }
-}
-
-/// Preserve the nullable database values separately from any derived cache tag.
-pub(super) struct RemotePortrait {
-    pub(super) identity_key: Option<String>,
-    pub(super) image_path: Option<String>,
-    pub(super) image_url: String,
-    pub(super) primary_image_tag: Option<String>,
-}
-
-impl RemotePortrait {
-    fn cache_tag(&self) -> String {
-        // A tag belonging to a missing local file cannot identify remote bytes.
-        self.primary_image_tag
-            .as_ref()
-            .filter(|_| self.image_path.is_none())
-            .cloned()
-            .unwrap_or_else(|| stable_tag(&self.image_url))
-    }
-
-    async fn is_current(&self, state: &ApiState) -> ApiResult<bool> {
-        let Some(key) = self.identity_key.as_deref() else {
-            return Ok(true);
-        };
-        let current = people::get_by_identity(&state.db, key).await?;
-        Ok(current.is_some_and(|row| {
-            row.image_path == self.image_path
-                && row.image_url.as_deref() == Some(self.image_url.as_str())
-                && row.primary_image_tag == self.primary_image_tag
-        }))
-    }
-
-    /// Return false if a newer portrait won and the caller must reload it.
-    async fn publish(
-        &self,
-        state: &ApiState,
-        image: emby_metadata::images::TaggedImage<'_>,
-        mime: &str,
-    ) -> ApiResult<bool> {
-        let Some(identity_key) = self.identity_key.as_deref() else {
-            return Ok(true);
-        };
-        let stored = image
-            .store(
-                &state.config.cache_dir,
-                Some(mime),
-                format_from_content_type(mime),
-            )
-            .await?;
-        let path = stored.path.to_string_lossy().into_owned();
-        let result = people::set_local_image_if_unchanged(
-            &state.db,
-            identity_key,
-            self.image_path.as_deref(),
-            Some(self.image_url.as_str()),
-            self.primary_image_tag.as_deref(),
-            &path,
-            &stored.tag,
-        )
-        .await?;
-        match result {
-            ConditionalLocalImageUpdate::Updated(previous) => {
-                if let Some(old_path) = previous.filter(|old| old != &path) {
-                    remove_unreferenced_image_paths(&state.image_store(), &[old_path]).await;
-                }
-                Ok(true)
-            }
-            ConditionalLocalImageUpdate::Stale => {
-                // Shared blobs are reclaimed by the pruner after its grace
-                // period. Never unlink a path another writer may be adopting.
-                remove_unreferenced_image_paths(&state.image_store(), &[path]).await;
-                Ok(false)
-            }
-        }
-    }
-}
-
 /// None asks the caller to resolve a newer source after dropping the download lock.
 async fn serve_remote_portrait(
-    state: &ApiState,
+    state: &ArtworkRoutes,
     user_id: Uuid,
     remote: &RemotePortrait,
     include_body: bool,
@@ -241,7 +163,7 @@ async fn serve_remote_portrait(
         let guard = download_lock.lock_owned().await;
         // Another request may have finished before we reached the lock, even
         // restoring a shared blob without changing any of the database fields.
-        if !remote.is_current(state).await? {
+        if !remote.is_current(&state.assets).await? {
             return Ok(None);
         }
         if let Some(path) = remote.image_path.as_deref()
@@ -281,16 +203,23 @@ async fn serve_remote_portrait(
     })?;
     drop(download_permit);
     let bytes = Bytes::from(bytes);
-    let (width, height) = state.validate_image(bytes.clone()).await.map_err(|error| {
-        tracing::warn!(%error, "Rejecting invalid or corrupt remote person portrait");
-        ApiError::plain_text_status(axum::http::StatusCode::BAD_GATEWAY, "Invalid remote image")
-    })?;
+    let (width, height) = state
+        .assets
+        .validate_image(bytes.clone())
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "Rejecting invalid or corrupt remote person portrait");
+            ApiError::plain_text_status(axum::http::StatusCode::BAD_GATEWAY, "Invalid remote image")
+        })?;
 
     // Fresh bytes retain their content identity even when publication fails.
-    let image = emby_metadata::images::TaggedImage::new(&bytes);
-    let content_tag = image.tag().to_owned();
     let mime = format_to_mime(infer_image_format(&bytes));
-    match remote.publish(state, image, mime).await {
+    let guard = download_guard
+        .ok_or_else(|| ApiError::InternalError("Missing portrait download guard".into()))?;
+    let (content_tag, published) = remote
+        .publish_bytes(&state.assets, bytes.clone(), mime, guard)
+        .await?;
+    match published {
         Ok(true) => {}
         Ok(false) => return Ok(None),
         Err(error) => {
@@ -301,7 +230,6 @@ async fn serve_remote_portrait(
     if let Some(dims) = dims {
         state.cache_image_dimensions(content_tag.clone(), dims);
     }
-    drop(download_guard);
 
     let PreparedImageVariant {
         plan,
@@ -358,7 +286,7 @@ fn portrait_head_response(
 }
 
 async fn request_portrait(
-    state: &ApiState,
+    state: &ArtworkRoutes,
     method: reqwest::Method,
     url: &str,
 ) -> ApiResult<reqwest::Response> {
@@ -388,7 +316,7 @@ pub(super) fn remote_person_download_key(remote: &RemotePortrait) -> String {
 }
 
 async fn person_placeholder_image_response(
-    state: &ApiState,
+    state: &ArtworkRoutes,
     user_id: Uuid,
     tag: &str,
     include_body: bool,

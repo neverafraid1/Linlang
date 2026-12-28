@@ -34,7 +34,7 @@ async fn feature_policy_denial(
                     .unwrap_or("user");
                 return Some(denied_response(name));
             }
-            Some(crate::ApiError::from(error).into_response())
+            Some(crate::ApiError::from(emby_app::AppError::from(error)).into_response())
         }
     }
 }

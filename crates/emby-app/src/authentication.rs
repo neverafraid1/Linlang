@@ -51,7 +51,7 @@ pub struct Accounts {
     pub(crate) media_cache: emby_catalog::MediaReadCache,
     authorization: emby_catalog::AuthorizationCache,
 }
-impl crate::runtime::AppState {
+impl crate::runtime::ServiceFactory {
     pub fn accounts(&self) -> Accounts {
         Accounts {
             server_id: self.config.server_id.clone(),

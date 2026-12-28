@@ -51,3 +51,8 @@ pub mod webhooks;
 pub mod workers;
 
 pub mod subtitles;
+
+pub mod assembly;
+
+#[cfg(feature = "test-support")]
+pub mod test_support;

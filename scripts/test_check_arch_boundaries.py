@@ -49,8 +49,7 @@ W0_DEPENDENCIES = {
         "emby-scraping",
         "emby-catalog",
         "emby-playback",
-        "emby-app", "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner",
-        "emby-metadata", "emby-clouddrive",
+        "emby-app", "emby-core", "emby-dto",
     ),
     "linlang-server": (
         "emby-library", "emby-scraping",
@@ -234,18 +233,9 @@ members = {json.dumps(list(members.values()))}
                 self.write(f"{member}/src/lib.rs", "")
 
         self.write(f"{APP}/src/lib.rs", "pub mod runtime;")
-        self.write("crates/emby-app/src/runtime/mod.rs", """pub struct AppState {
-    pub db: u32,
-    pub config: u32,
-    epoch: u32,
-}""")
+        self.write(f"{APP}/src/runtime/mod.rs", "")
         self.write(f"{API}/src/lib.rs", "pub mod state;\npub mod routes;")
-        self.write(f"{API}/src/state/mod.rs", """use emby_app::runtime::AppState;
-pub struct ApiState {
-    pub inner: AppState,
-    pub sessions: u32,
-    secret: u32,
-}""")
+        self.write(f"{API}/src/state/mod.rs", "")
         routers = ("items", "sessions", "images", "library", "taxonomy")
         self.write(f"{ROUTES}/mod.rs", "\n".join(f"mod {name};" for name in routers))
         for name in routers:
@@ -1109,7 +1099,7 @@ jobs:
 
     def check_w1_workspace_edges(self, snapshot: dict) -> None:
         self.assertEqual(len(snapshot["production_packages"]), 15)
-        self.assertEqual(len(snapshot["production_edges"]), 51)
+        self.assertEqual(len(snapshot["production_edges"]), 46)
         self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
         integration = "emby-integration-tests"
         self.assertCountEqual(snapshot["test_packages"][integration], W0_TEST_DEPENDENCIES)
@@ -1180,7 +1170,7 @@ jobs:
                 changed = deepcopy(snapshot)
                 changed[section][key] = {"count": 1, "wave": wave}
                 self.write(B15_BASELINE, json.dumps(changed))
-                self.assert_clean()
+                self.assert_w1_rejected(B15_BASELINE)
                 changed[section][key]["wave"] = "W1"
                 self.write(B15_BASELINE, json.dumps(changed))
                 self.assert_w1_rejected(B15_BASELINE)
@@ -1411,55 +1401,34 @@ server = { package = "linlang-server", path = "../emby-server" }""")
             r"(?m)^.*Cargo\.toml:\d+: b15-dependency-cycle: .*emby-core -> emby-db -> emby-core",
         )
 
-    def test_b15_state_access_baseline_rejects_new_field_use(self) -> None:
-        self.write_b15_workspace()
-        self.append_fixture(f"{API}/src/state/mod.rs", """impl std::ops::Deref for ApiState {
-    type Target = AppState;
-    fn deref(&self) -> &AppState { &self.inner }
-}""")
+    def write_legacy_state(self):
+        self.write(f"{APP}/src/runtime/mod.rs", "pub struct AppState { pub db: u32, pub config: u32, epoch:u32 }")
+        self.write(f"{API}/src/state/mod.rs", "use emby_app::runtime::AppState; pub struct ApiState { pub inner:AppState, pub sessions:u32, secret:u32 }")
+
+    def test_w5_rejects_global_state_and_deref_even_when_rewriting_snapshot(self):
+        self.write_b15_workspace(baseline=True)
+        self.write_legacy_state()
+        self.append_fixture(f"{API}/src/state/mod.rs", "impl std::ops::Deref for ApiState { type Target=AppState; fn deref(&self)->&AppState {&self.inner} }")
         path = f"{ROUTES}/items/mod.rs"
-        source = """use emby_app::runtime::AppState;
-use crate::state::ApiState;
-fn load(state: &AppState) { let _ = state.db; }"""
-        self.write(path, source)
-        old_key = "emby-api / routes::items / load / AppState / db"
-        self.assertEqual(self.guard.collect_state_uses(self.root)[old_key], 1)
-        self.write_b15_baseline()
-        baseline = self.root / B15_BASELINE
-        saved = baseline.read_bytes()
-        snapshot = json.loads(saved)
-        self.assertCountEqual(snapshot["state_fields"]["AppState"], ["db", "config", "epoch"])
-        self.assertCountEqual(snapshot["state_fields"]["ApiState"], ["inner", "sessions", "secret"])
-        self.assertEqual(snapshot["state_uses"][old_key]["count"], 1)
-
-        # Detect even a byte-for-byte rewrite by the default command.
-        os.utime(baseline, (0, 0))
-        modified = baseline.stat().st_mtime_ns
-        self.assert_clean()
-        self.assertEqual(baseline.stat().st_mtime_ns, modified)
-        self.write(path, "// Move the same access to a different line.\n\n" + source)
-        self.assert_clean()
-        self.assertEqual(self.guard.collect_state_uses(self.root)[old_key], 1)
-
-        first = self.append_fixture(path, """fn direct(state: &AppState) { let _ = state.config; }
+        self.write(path, """use crate::state::ApiState;
+fn direct(state: &AppState) { let _ = state.config; }
 fn via_deref(state: &ApiState) { let _ = state.db; }
 fn explicit(state: &ApiState) { let _ = state.inner.config; }
 fn sessions(state: &ApiState) { let _ = state.sessions; }""")
         uses = self.guard.collect_state_uses(self.root)
-        output = self.b15_failure()
-        for offset, access in enumerate((
-            "direct / AppState / config", "via_deref / AppState / db",
-            "explicit / AppState / config", "sessions / ApiState / sessions",
-        )):
-            with self.subTest(access=access):
-                key = f"emby-api / routes::items / {access}"
-                self.assertEqual(uses[key], 1)
-                self.assert_b15_diagnostic(output, path, first + offset, "b15-state-use", key)
-        self.assertEqual(baseline.read_bytes(), saved)
-        self.assertEqual(baseline.stat().st_mtime_ns, modified)
+        for access in ("direct / AppState / config", "via_deref / AppState / db",
+                       "explicit / AppState / config", "sessions / ApiState / sessions"):
+            self.assertEqual(uses[f"emby-api / routes::items / {access}"], 1)
+        baseline = self.root / B15_BASELINE
+        saved = baseline.read_bytes()
+        for write in (False, True):
+            issues = list(self.guard.b15_violations(self.root, write_baseline=write))
+            self.assertTrue(any(rule == "b15-composition" and "ApiState" in message for _, _, rule, message in issues))
+            self.assertEqual(baseline.read_bytes(), saved)
 
     def test_b15_state_uses_resolve_imported_and_local_type_aliases(self) -> None:
         self.write_b15_workspace(baseline=True)
+        self.write_legacy_state()
         path = f"{ROUTES}/items/mod.rs"
         self.write(path, """use emby_app::runtime::AppState as S;
 fn load(s: &S) { let _ = &s.db; }
@@ -1493,9 +1462,7 @@ fn scoped() {
         status, output = self.run_guard()
         self.assertEqual(uses, {prefix + key: 1 for key in expected.values()})
         self.assertEqual(status, 1, output)
-        for line, key in expected.items():
-            with self.subTest(access=key):
-                self.assert_b15_diagnostic(output, path, line, "b15-state-use", prefix + key)
+        self.assertIn("b15-composition", output)
 
     def test_b15_route_edges_resolve_super_grouped_imports_and_reexports(self) -> None:
         self.write_b15_workspace(baseline=True)
@@ -1548,7 +1515,7 @@ fn stop() { require_user_scope(); }"""
         self.assertEqual(self.guard.collect_route_edges(self.root), {})
 
     def test_b15_route_edges_count_unqualified_and_renamed_calls(self) -> None:
-        self.write_b15_workspace()
+        self.write_b15_workspace(baseline=True)
         path = f"{ROUTES}/sessions/mod.rs"
         self.write(path, """use crate::routes::library::{stable_tag, emby_date as format_date};
 fn show() {
@@ -1567,8 +1534,7 @@ mod child {
     format_date();
 }
 fn local_def(stable_tag: i32) {}""")
-        self.write_b15_baseline()
-        self.assert_clean()
+        self.assertIn("b15-route-edge", self.b15_failure())
         before = self.guard.collect_route_edges(self.root)
         self.assertEqual(before, positive)
 
@@ -1584,12 +1550,12 @@ fn local_def(stable_tag: i32) {}""")
         self.assertEqual(before, {tag: 3, date: 3})
         self.assertEqual(after, {tag: 4, date: 4})
         self.assertEqual(status, 1, output)
-        self.assertEqual(output.count(": b15-route-edge: "), 2, output)
+        self.assertEqual(output.count(": b15-route-edge: "), 8, output)
         self.assert_b15_diagnostic(output, path, first + 1, "b15-route-edge", tag)
         self.assert_b15_diagnostic(output, path, first + 2, "b15-route-edge", date)
 
     def test_b15_route_edges_count_glob_imported_direct_functions(self) -> None:
-        self.write_b15_workspace()
+        self.write_b15_workspace(baseline=True)
         self.append_fixture(f"{ROUTES}/mod.rs", "mod users;")
         self.write(f"{ROUTES}/users.rs", """pub fn require_user_scope() {}
 fn internal_only() {}
@@ -1607,8 +1573,7 @@ impl UsersHelper { pub fn method_only() {} }""")
     method_only();
 }""")
         before = self.guard.collect_route_edges(self.root)
-        self.write_b15_baseline()
-        self.assert_clean()
+        self.assertIn("b15-route-edge", self.b15_failure())
 
         line = self.append_fixture(path, "fn second() { require_user_scope(); }")
         after = self.guard.collect_route_edges(self.root)
@@ -1616,7 +1581,7 @@ impl UsersHelper { pub fn method_only() {} }""")
         self.assertEqual(before, {glob: 1, key: 1})
         self.assertEqual(after, {glob: 1, key: 2})
         self.assertEqual(status, 1, output)
-        self.assertEqual(output.count(": b15-route-edge: "), 1, output)
+        self.assertEqual(output.count(": b15-route-edge: "), 3, output)
         self.assert_b15_diagnostic(output, path, line, "b15-route-edge", key)
 
     def test_b15_route_edges_separate_value_shadowing_from_module_paths(self) -> None:
@@ -1659,7 +1624,7 @@ fn by_closure() {
                 self.assert_b15_diagnostic(output, path, line, "b15-route-edge", key)
 
     def test_b15_route_edges_respect_conditional_pattern_scopes(self) -> None:
-        self.write_b15_workspace()
+        self.write_b15_workspace(baseline=True)
         self.append_fixture(f"{ROUTES}/mod.rs", "mod users;")
         self.write(f"{ROUTES}/users.rs", "pub fn require_user_scope() {}")
         path = f"{ROUTES}/sessions/mod.rs"
@@ -1669,13 +1634,12 @@ fn by_closure() {
     if let Some(check) = cb { check(); }"""
         self.write(path, imported + "\n" + simple + "\n}")
         before = self.guard.collect_route_edges(self.root)
-        self.write_b15_baseline()
-        self.assert_clean()
+        self.assertIn("b15-route-edge", self.b15_failure())
 
         self.write(path, imported + "\n" + simple + "\n    check();\n}")
         after = self.guard.collect_route_edges(self.root)
         output = self.b15_failure()
-        self.assertEqual(output.count(": b15-route-edge: "), 1, output)
+        self.assertEqual(output.count(": b15-route-edge: "), 2, output)
         self.assert_b15_diagnostic(output, path, 4, "b15-route-edge", key)
 
         self.write(path, imported + """
@@ -1695,7 +1659,7 @@ fn guarded(cb: Option<fn()>, mut iter: std::vec::IntoIter<fn()>) {
 }""")
         self.assertEqual(self.guard.collect_route_edges(self.root), {key: 3})
         output = self.b15_failure()
-        self.assertEqual(output.count(": b15-route-edge: "), 2, output)
+        self.assertEqual(output.count(": b15-route-edge: "), 3, output)
         for line in (6, 14):
             self.assert_b15_diagnostic(output, path, line, "b15-route-edge", key)
         self.assertEqual(before, {key: 1})
@@ -1707,17 +1671,18 @@ fn by_for(callbacks: Vec<fn()>) {
     check();
 }""")
         self.assertEqual(self.guard.collect_route_edges(self.root), {key: 2})
-        self.assert_violation(path, 4, "b15-route-edge")
+        output = self.b15_failure()
+        for line in (1, 4):
+            self.assert_b15_diagnostic(output, path, line, "b15-route-edge", key)
 
     def test_b15_route_edges_handle_block_valued_conditional_initializers(self) -> None:
-        self.write_b15_workspace()
+        self.write_b15_workspace(baseline=True)
         self.append_fixture(f"{ROUTES}/mod.rs", "mod users;")
         self.write(f"{ROUTES}/users.rs", "pub fn require_user_scope() {}")
         path = f"{ROUTES}/sessions/mod.rs"
         key = "sessions / users / require_user_scope"
         imported = "use crate::routes::users::require_user_scope as check;"
         self.write(path, imported)
-        self.write_b15_baseline()
 
         with self.subTest(case="loop_block"):
             self.write(path, imported + """
@@ -1727,7 +1692,7 @@ fn loop_block(mut iter: std::vec::IntoIter<fn()>) {
     }
 }""")
             self.assertEqual(self.guard.collect_route_edges(self.root), {key: 1})
-            self.assert_clean()
+            self.assertIn("b15-route-edge", self.b15_failure())
 
         with self.subTest(case="init_call"):
             self.write(path, imported + """
@@ -1740,8 +1705,8 @@ fn init_call(cb: Option<fn()>) {
             status, output = self.run_guard()
             self.assertEqual(edges, {key: 2}, output)
             self.assertEqual(status, 1, output)
-            self.assertEqual(output.count(": b15-route-edge: "), 1, output)
-            self.assert_b15_diagnostic(output, path, 3, "b15-route-edge", f"{key} (found 2, allowed 1)")
+            self.assertEqual(output.count(": b15-route-edge: "), 2, output)
+            self.assert_b15_diagnostic(output, path, 3, "b15-route-edge", f"{key} (found 2, allowed 0)")
 
         with self.subTest(case="complex_headers"):
             # Start with no allowance so the guard reports the import's line too.
@@ -2072,9 +2037,8 @@ fn f() {{
                     self.assert_b15_diagnostic(output, path, line, "b15-route-edge", detail)
 
     def test_b15_mutual_router_references_cannot_be_baselined(self) -> None:
-        self.write_b15_workspace()
+        self.write_b15_workspace(baseline=True)
         self.write(f"{ROUTES}/items/mod.rs", "fn item() { super::images::image(); }")
-        self.write_b15_baseline()
         baseline = self.root / B15_BASELINE
         initial = baseline.read_bytes()
         self.write(f"{ROUTES}/images/mod.rs", "fn image() { super::items::item(); }")
@@ -2108,82 +2072,54 @@ pub(in crate::routes::items) fn baz() {
         self.assertEqual(self.guard.collect_route_edges(self.root), {})
         self.assert_clean()
 
-    def test_b15_baseline_allows_removal_but_not_replacement(self) -> None:
-        self.write_b15_workspace()
+    def test_w5_rejects_unidirectional_routes_even_during_rebaseline(self):
+        self.write_b15_workspace(baseline=True)
         path = f"{ROUTES}/items/mod.rs"
-        old = "let _ = state.db; crate::routes::images::load();"
-        new = "let _ = state.config; crate::routes::images::save();"
-
-        def write_handler(body: str) -> None:
-            self.write(path, f"""use emby_app::runtime::AppState;
-fn show(state: &AppState) {{ {body} }}""")
-
-        write_handler(old)
-        self.write_b15_baseline()
-        saved = (self.root / B15_BASELINE).read_bytes()
-        self.assert_clean()
-        state = "emby-api / routes::items / show / AppState / "
-        route = "items / images / "
-        self.assertEqual(self.guard.collect_state_uses(self.root), {state + "db": 1})
-        self.assertEqual(self.guard.collect_route_edges(self.root), {route + "load": 1})
-        write_handler("")
-        self.assertEqual(self.guard.collect_state_uses(self.root), {})
-        self.assertEqual(self.guard.collect_route_edges(self.root), {})
-        self.assert_clean()
-        self.assertEqual((self.root / B15_BASELINE).read_bytes(), saved)
-
-        for body, field, symbol, count in (
-            (new, "config", "save", 1),
-            (old + " " + old, "db", "load", 2),
-        ):
-            with self.subTest(body=body):
-                write_handler(body)
-                self.assertEqual(self.guard.collect_state_uses(self.root), {state + field: count})
-                self.assertEqual(self.guard.collect_route_edges(self.root), {route + symbol: count})
-                output = self.b15_failure()
-                self.assert_b15_diagnostic(output, path, 2, "b15-state-use", state + field)
-                self.assert_b15_diagnostic(output, path, 2, "b15-route-edge", route + symbol)
-
-    def test_b15_manual_audit_enforces_registered_candidates_and_rejects_new_ones(self) -> None:
-        self.write_b15_workspace()
-        path = f"{ROUTES}/items/mod.rs"
-        existing = "emby-api / routes::items / existing"
-        sneaky = "emby-api / routes::items / sneaky"
-        self.write(path, "fn existing(state: UnknownContext) { let _ = state.db; }")
-        self.write_b15_baseline()
         baseline = self.root / B15_BASELINE
         saved = baseline.read_bytes()
-        self.assert_clean()
-        self.write(path, "fn existing(state: UnknownContext) {}")
-        self.assert_clean()
-        self.assertEqual(baseline.read_bytes(), saved)
+        for symbol in ("load", "save"):
+            self.write(path, f"fn show() {{ crate::routes::images::{symbol}(); }}")
+            for write in (False, True):
+                issues = list(self.guard.b15_violations(self.root, write_baseline=write))
+                self.assertTrue(any(rule == "b15-route-edge" and symbol in message for _, _, rule, message in issues))
+                self.assertEqual(baseline.read_bytes(), saved)
+            self.write(path, "")
+            self.assert_clean()
 
-        # The new reason comes first so it cannot consume the allowance for state.db.
-        self.write(path, """fn existing(state: UnknownContext) {
-    let _ = state.config;
-    let _ = state.db;
-    let _ = state.db;
-}
-fn sneaky(state: UnknownContext) { let _ = state.config; }""")
-        output = self.b15_failure()
-        self.assertEqual(output.count(": b15-manual-audit: "), 3, output)
-        for line, site, reason in (
-            (2, existing, "unresolved state.config"),
-            (4, existing, "unresolved state.db"),
-            (6, sneaky, "unresolved state.config"),
+    def test_w5_service_factory_cannot_be_passed_to_workers(self):
+        self.write_b15_workspace(baseline=True)
+        path = f"{APP}/src/worker.rs"
+        self.write(path, "use crate::runtime::{ServiceFactory, JobRuntime}; impl crate::runtime::ServiceFactory {}")
+        self.assert_clean()
+        for source in (
+            "fn run(state: &crate::runtime::ServiceFactory) {}",
+            "struct Worker { state: Arc<ServiceFactory> }",
+            "type Worker = (Task, ServiceFactory);",
+            "use crate::runtime::ServiceFactory as Deps; struct Worker(Deps);",
         ):
-            with self.subTest(line=line):
-                self.assert_b15_diagnostic(output, path, line, "b15-manual-audit", site, reason)
-        self.assertEqual(json.loads(saved)["manual_audit"]["candidates"], {
-            existing: {"unresolved state.db": 1},
-        })
-        self.assertEqual(baseline.read_bytes(), saved)
+            with self.subTest(source=source):
+                self.write(path, source)
+                self.assertIn("b15-composition", self.b15_failure())
+
+    def test_w5_forbids_engine_dependencies_and_composition_types_in_handlers(self):
+        self.write_b15_workspace(baseline=True)
+        path = f"{ROUTES}/items/mod.rs"
+        for name in ("ServiceFactory", "HttpServices", "ServiceWiring", "emby_media", "emby_db", "emby_metadata"):
+            with self.subTest(name=name):
+                self.write(path, f"use host::{name} as Service;")
+                self.assertIn("b15-composition", self.b15_failure())
+        self.write(path, "")
+        manifest = f"{API}/Cargo.toml"
+        self.append_fixture(manifest, '[dev-dependencies]\nfixture = {package="emby-media", path="../emby-media"}')
+        self.assertIn("b15-dependency", self.b15_failure())
+        self.append_fixture(manifest, '[build-dependencies]\nengine = {package="emby-media", path="../emby-media"}')
+        self.assertIn("b15-dependency", self.b15_failure())
 
     def test_b15_ignores_comments_strings_and_test_only_modules(self) -> None:
         self.write_b15_workspace(baseline=True)
         path = f"{ROUTES}/items/mod.rs"
-        self.write(path, r'''use emby_app::runtime::AppState;
-fn live(state: &AppState) {
+        self.write(path, r'''struct LocalService;
+fn live(state: &LocalService) {
     // state.db; use crate::routes::images::line;
     /* outer /* nested */ state.db; use crate::routes::images::block; */
     let _ = "state.db; use crate::routes::images::quoted;";
@@ -2213,6 +2149,7 @@ fn read(state: &AppState) { let _ = state.db; }""")
         self.assert_clean()
 
         # The same external file is in scope when its declaration loses the gate.
+        self.write_legacy_state()
         self.write(path, "mod test_helpers;")
         self.assertEqual(self.guard.collect_state_uses(self.root), {
             "emby-api / routes::items::test_helpers / read / AppState / db": 1,
@@ -3061,17 +2998,11 @@ path = "external.rs"
         self.assertNotIn(str(root), raw)
         self.assertNotRegex(raw, r'"(?:/|[A-Za-z]:[\\/])')
 
-        for crate, name, count in (("emby-app", "AppState", 23), ("emby-api", "ApiState", 22)):
-            module = "runtime" if name == "AppState" else "state"
-            source = (root / "crates" / crate / "src" / module / "mod.rs").read_text(encoding="utf-8")
-            body = source.split(f"pub struct {name} {{", 1)[1].split("\n}", 1)[0]
-            fields = re.findall(r"^    (?:pub(?:\(crate\))? )?(\w+):", body, re.MULTILINE)
-            self.assertEqual(len(fields), count)
-            self.assertCountEqual(snapshot["state_fields"][name], fields)
-
+        self.assertEqual(snapshot["state_fields"], {"AppState": [], "ApiState": []})
+        self.assertEqual(snapshot["route_edges"], {})
         self.assertEqual(len(snapshot["production_packages"]), 15)
         self.assertCountEqual(snapshot["production_packages"], W0_DEPENDENCIES)
-        self.assertEqual(len(snapshot["production_edges"]), 51)
+        self.assertEqual(len(snapshot["production_edges"]), 46)
         self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
         audit = snapshot["manual_audit"]
         self.assertIsInstance(audit["limitations"], list)
@@ -3089,7 +3020,7 @@ path = "external.rs"
                     self.assertGreater(count, 0, site)
         for symbol in ("parse_user_uuid", "require_user_scope"):
             self.assertNotIn(f"sessions / users / {symbol}", snapshot["route_edges"])
-        self.assertTrue(snapshot["state_uses"])
+        self.assertEqual(snapshot["state_uses"], {})
         for section in ("state_uses", "route_edges"):
             self.assertIsInstance(snapshot[section], dict)
             for key, entry in snapshot[section].items():

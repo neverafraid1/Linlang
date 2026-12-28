@@ -17,7 +17,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::webhooks::{
+use emby_app::webhooks::{
     UserNotificationInfo, WebhookService, default_notification_info, notification_categories,
     notification_services,
 };

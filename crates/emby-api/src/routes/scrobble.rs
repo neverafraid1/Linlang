@@ -24,8 +24,8 @@ use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
 
-use crate::scrobble::{ScrobbleProvider, export_user, import_user};
 use emby_app::scrobble::ScrobbleAccounts;
+use emby_app::scrobble::{ScrobbleProvider, export_user, import_user};
 
 pub fn router() -> Router<ScrobbleAccounts> {
     Router::new()

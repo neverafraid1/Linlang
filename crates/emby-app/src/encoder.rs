@@ -22,7 +22,7 @@ pub struct EncoderService {
     loads: KeyedAsyncLocks<&'static str>,
 }
 
-impl crate::runtime::AppState {
+impl crate::runtime::ServiceFactory {
     pub fn encoder_service(&self) -> Arc<EncoderService> {
         Arc::new(EncoderService::new(
             self.db.clone(),

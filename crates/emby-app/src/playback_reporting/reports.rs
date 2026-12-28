@@ -31,7 +31,7 @@ pub struct Reports {
     updates: Arc<SessionUpdates>,
     transcode_manager: Arc<emby_media::transcode::TranscodeManager>,
 }
-impl crate::runtime::AppState {
+impl crate::runtime::ServiceFactory {
     pub fn reports(
         &self,
         reports: Arc<super::PlaybackReportingState>,

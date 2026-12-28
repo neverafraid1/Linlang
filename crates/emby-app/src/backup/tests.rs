@@ -818,7 +818,7 @@ fn postgres_dump_restore_and_automatic_rollback() {
             Some("archived")
         );
         settings::set(&pool, key, "before failure").await.unwrap();
-        let (app, _, _) = AppState::new(pool, config, tokio::sync::mpsc::channel(1).0, None);
+        let (app, _, _) = ServiceFactory::new(pool, config, tokio::sync::mpsc::channel(1).0, None);
         let state = app.backups(Arc::default(), None);
         assert_corrupt_dump_fails_before_maintenance(&state, dir.path()).await;
         assert_data_only_restore_rolls_back(&state, &params, dir.path()).await;

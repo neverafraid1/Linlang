@@ -197,7 +197,7 @@ async fn stream_item_head(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&auth.device_id);
             if let Err(error) = state.execution.check_owner(ps_id, auth.user_id, device_id) {
-                return ApiError::from(error).into_response();
+                return ApiError::from(emby_app::AppError::from(error)).into_response();
             }
         }
         return Response::builder()
@@ -406,7 +406,7 @@ async fn stream_item(
             .header(header::TRANSFER_ENCODING, "chunked")
             .body(Body::from_stream(stream))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        Err(error) => ApiError::from(error).into_response(),
+        Err(error) => ApiError::from(emby_app::AppError::from(error)).into_response(),
     }
 }
 

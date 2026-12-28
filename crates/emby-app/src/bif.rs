@@ -7,7 +7,7 @@ pub struct PreviewAssets {
     authorization: emby_catalog::AuthorizationCache,
     cache_dir: std::path::PathBuf,
 }
-impl crate::runtime::AppState {
+impl crate::runtime::ServiceFactory {
     pub fn preview_assets(&self) -> PreviewAssets {
         PreviewAssets {
             db: self.db.clone(),

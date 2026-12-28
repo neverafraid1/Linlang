@@ -19,7 +19,7 @@ use axum::{
 
 use emby_app::authentication::{Accounts, RequestDeviceInfo, TokenError};
 #[cfg(test)]
-use emby_app::runtime::AppState;
+use emby_app::runtime::ServiceFactory;
 use serde_json::json;
 use tracing::debug;
 
@@ -564,10 +564,8 @@ mod tests {
             web_dir: None,
         };
         // A closed pool gives a deterministic database error without a live server.
-        let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
-        pool.close().await;
-        let (fs_tx, _fs_rx) = tokio::sync::mpsc::channel(1);
-        let (state, _activity_rx, _progress_rx) = AppState::new(pool, config, fs_tx, None);
+        let state = ServiceFactory::isolated(config).unwrap();
+        state.db.close().await;
         let app = Router::new()
             .route("/Items", get(|| async { StatusCode::OK }))
             .layer(middleware::from_fn_with_state(

@@ -1,14 +1,5 @@
 use super::*;
 use emby_app::streaming::ReusedPlaylist;
-impl axum::extract::FromRef<ApiState> for StreamState {
-    fn from_ref(state: &ApiState) -> Self {
-        state.streams(
-            state.delivery.clone(),
-            state.encoders.clone(),
-            state.transcode_manager.clone(),
-        )
-    }
-}
 pub(super) fn infer_stream_container(
     stream_file_name: &str,
     query_container: Option<&str>,
@@ -95,7 +86,9 @@ pub(super) async fn try_prepare_reusable_hls(
     };
     let permissions = MediaPermissions::load(state.catalog_access(), auth.user_id)
         .await
-        .map_err(|err| Box::new(crate::ApiError::from(err).into_response()))?;
+        .map_err(|err| {
+            Box::new(crate::ApiError::from(emby_app::AppError::from(err)).into_response())
+        })?;
     if let Some(response) = media_playback_denial(state.catalog_access(), auth, &permissions).await
     {
         return Err(Box::new(response));

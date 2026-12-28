@@ -1363,7 +1363,7 @@ async fn mount_loss_during_full_scan_preserves_existing_library_items() {
     let config = server_test_config(&temp_dir.path().join("data"), database_url);
     let (fs_event_tx, _fs_event_rx) = mpsc::channel(64);
     let (state, _activity_rx, _progress_rx) =
-        AppState::new(pool.clone(), config, fs_event_tx, None);
+        ServiceFactory::new(pool.clone(), config, fs_event_tx, None);
 
     let library_id = emby_db::repo::libraries::insert(
         &pool,
@@ -1491,13 +1491,13 @@ async fn disposable_test_pool() -> anyhow::Result<(String, emby_db::PgPool)> {
     Ok((url, pool))
 }
 
-pub(super) async fn mount_test_state() -> anyhow::Result<(tempfile::TempDir, AppState)> {
+pub(super) async fn mount_test_state() -> anyhow::Result<(tempfile::TempDir, ServiceFactory)> {
     let (database_url, pool) = disposable_test_pool().await?;
 
     let temp = tempfile::tempdir()?;
     let config = server_test_config(&temp.path().join("data"), database_url);
     let (fs_event_tx, _fs_event_rx) = mpsc::channel(64);
-    let (state, _activity_rx, _progress_rx) = AppState::new(pool, config, fs_event_tx, None);
+    let (state, _activity_rx, _progress_rx) = ServiceFactory::new(pool, config, fs_event_tx, None);
     Ok((temp, state))
 }
 
@@ -1559,7 +1559,7 @@ struct SubtitleTestMovie {
 }
 
 impl SubtitleTestMovie {
-    async fn seed(state: &AppState, root: &Path) -> anyhow::Result<Self> {
+    async fn seed(state: &ServiceFactory, root: &Path) -> anyhow::Result<Self> {
         let path = root.join("Quiet Lake (2024).mkv");
         let library_id = seed_mount_test_library_and_movies(
             &state.db,
@@ -1607,7 +1607,7 @@ impl SubtitleTestMovie {
 
     async fn assert_preserved(
         &self,
-        state: &AppState,
+        state: &ServiceFactory,
         video: &Path,
         sibling: Option<&Path>,
     ) -> anyhow::Result<()> {
@@ -2373,18 +2373,18 @@ async fn full_scan_respects_tripped_realtime_delete_breaker_below_min_items() ->
     Ok(())
 }
 
-pub(super) fn shutdown_test_state() -> anyhow::Result<AppState> {
+pub(super) fn shutdown_test_state() -> anyhow::Result<ServiceFactory> {
     let url = "postgres://localhost:1/unused";
     let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy(url)?;
     let config = server_test_config(Path::new("."), url.into());
-    let (state, _, _) = AppState::new(pool, config, mpsc::channel(1).0, None);
+    let (state, _, _) = ServiceFactory::new(pool, config, mpsc::channel(1).0, None);
     Ok(state)
 }
 
 #[tokio::test]
 async fn shutdown_stops_task_admission_before_signalling_producers() -> anyhow::Result<()> {
     let state = shutdown_test_state()?;
-    let wiring = linlang_server::wiring::build_task_wiring(&state);
+    let wiring = linlang_server::wiring::build_task_wiring(state.task_context());
     let service = wiring.service.clone();
     let (task_shutdown_tx, mut task_shutdown_rx) = watch::channel(false);
     let (closed, receiver_closed) = tokio::sync::oneshot::channel();
@@ -2417,7 +2417,7 @@ async fn stalled_cancellation_drain_shares_producer_and_total_shutdown_budgets()
     assert!(WORKER_SHUTDOWN_FLUSH_TIMEOUT - ACTIVE_JOB_SHUTDOWN_TIMEOUT >= Duration::from_secs(2));
 
     let state = shutdown_test_state()?;
-    let wiring = linlang_server::wiring::build_task_wiring(&state);
+    let wiring = linlang_server::wiring::build_task_wiring(state.task_context());
     let (task_shutdown_tx, _task_shutdown_rx) = watch::channel(false);
     let (worker_shutdown_tx, mut worker_shutdown_rx) = watch::channel(false);
     let scheduler = tokio::spawn(std::future::pending());
@@ -2452,7 +2452,7 @@ async fn stalled_cancellation_drain_shares_producer_and_total_shutdown_budgets()
     let (done_tx, mut done_rx) = oneshot::channel();
     let drain = async {
         drain_jobs_and_flush_workers_with_budgets(
-            &state,
+            &state.jobs,
             &wiring.service,
             scheduler,
             supervisor,
@@ -2517,24 +2517,26 @@ async fn shutdown_waits_for_scheduler_and_final_webhook_before_flushing() -> any
         let guard = producer.jobs.track_active_job();
         tokio::spawn(async move {
             tokio::task::yield_now().await;
-            producer.emit_webhook(WebhookEvent::ScheduledTask {
-                kind: TaskWebhookKind::Cancelled,
-                task_id: "test".into(),
-                task_key: "test".into(),
-                task_name: "test".into(),
-                error_message: None,
-            });
+            producer
+                .library_events()
+                .emit_webhook(WebhookEvent::ScheduledTask {
+                    kind: TaskWebhookKind::Cancelled,
+                    task_id: "test".into(),
+                    task_key: "test".into(),
+                    task_name: "test".into(),
+                    error_message: None,
+                });
             drop(guard);
         });
     });
-    let wiring = linlang_server::wiring::build_task_wiring(&state);
+    let wiring = linlang_server::wiring::build_task_wiring(state.task_context());
     let (exited, mut observed_exit) = oneshot::channel();
     let supervisor = tokio::spawn(async move {
         drop(wiring.commands);
         let _ = exited.send(());
     });
     let shutdown = drain_jobs_and_flush_workers(
-        &state,
+        &state.jobs,
         &wiring.service,
         scheduler,
         supervisor,
@@ -2686,7 +2688,8 @@ async fn graceful_shutdown_flushes_buffered_playback_progress_and_activity() {
     let temp_dir = tempfile::tempdir().unwrap();
     let config = server_test_config(&temp_dir.path().join("data"), database_url);
     let (fs_event_tx, _fs_event_rx) = mpsc::channel(64);
-    let (state, activity_rx, progress_rx) = AppState::new(pool.clone(), config, fs_event_tx, None);
+    let (state, activity_rx, progress_rx) =
+        ServiceFactory::new(pool.clone(), config, fs_event_tx, None);
 
     let user_id = emby_db::repo::users::insert(
         &pool,
@@ -2905,7 +2908,7 @@ async fn realtime_directory_delete_enforces_ratio_protection_and_preserves_index
 
     let config = server_test_config(temp.path(), db_url);
     let (fs_tx, _fs_rx) = mpsc::channel(16);
-    let (state, _act_rx, _prog_rx) = AppState::new(pool.clone(), config, fs_tx, None);
+    let (state, _act_rx, _prog_rx) = ServiceFactory::new(pool.clone(), config, fs_tx, None);
     let (del_tx, mut del_rx) = mpsc::channel(256);
     let mut retries = std::collections::VecDeque::new();
 
@@ -2985,7 +2988,7 @@ async fn real_scanner_keeps_distinct_provider_same_name_series_separate_and_upda
 
     let config = server_test_config(&temp.path().join("data"), db_url.clone());
     let (fs_tx, _fs_rx) = mpsc::channel(16);
-    let (state, _act_rx, _prog_rx) = AppState::new(pool.clone(), config, fs_tx, None);
+    let (state, _act_rx, _prog_rx) = ServiceFactory::new(pool.clone(), config, fs_tx, None);
 
     // 1. Real scan with two same-name, no-year Series carrying distinct [tmdbid-...] tags
     run_library_scan(
@@ -3177,9 +3180,9 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
     let (fs_event_tx, _fs_event_rx) = mpsc::channel(64);
     let (webhook_tx, mut webhook_rx) = mpsc::channel(128);
     let (state, _activity_rx, _progress_rx) =
-        AppState::new(pool.clone(), config, fs_event_tx, None);
+        ServiceFactory::new(pool.clone(), config, fs_event_tx, None);
     let state = state.with_webhook_sender(webhook_tx);
-    state.set_deleted_webhook_subscribers(true);
+    state.library_events().set_deleted_webhook_subscribers(true);
 
     let library_id = emby_db::repo::libraries::insert(
         &pool,
@@ -3338,7 +3341,7 @@ async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only(
     let config = server_test_config(&temp_dir.path().join("data"), database_url);
     let (fs_event_tx, _fs_event_rx) = mpsc::channel(64);
     let (state, _activity_rx, _progress_rx) =
-        AppState::new(pool.clone(), config, fs_event_tx, None);
+        ServiceFactory::new(pool.clone(), config, fs_event_tx, None);
 
     let library_id = emby_db::repo::libraries::insert(
         &pool,

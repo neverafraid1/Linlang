@@ -1020,7 +1020,7 @@ async fn test_p0_data_safety_refresh_chapters_strm_and_task_triggers() {
     .unwrap();
     crate::common::set_artwork(&pool, item_id, &[("Primary", "locked-tag-1")]).await;
 
-    let mut refresh_events = app.state.inner.ws_admin_broadcast_tx.subscribe();
+    let mut refresh_events = app.state.ws_admin_broadcast_tx.subscribe();
     let refresh_resp = app
         .post(&format!(
             "/Items/{item_id}/Refresh?MetadataRefreshMode=FullRefresh&ImageRefreshMode=FullRefresh&ReplaceAllMetadata=true&ReplaceAllImages=true"

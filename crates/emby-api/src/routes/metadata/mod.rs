@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::access::{emby_guid_format_error, emby_object_ref_error, require_admin};
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
+use emby_app::resource_ids::{is_well_formed_media_id, parse_media_id};
 
 mod governance;
 mod refresh;

@@ -203,14 +203,14 @@ pub struct WebhookService {
     auth_fail_seen: Arc<StdMutex<HashMap<String, Instant>>>,
 }
 
-impl WebhookService {
-    pub fn new(state: &crate::runtime::AppState) -> Self {
-        Self {
-            db: state.db.clone(),
-            runtime_config: state.runtime_config.clone(),
-            media_cache: state.media_cache.clone(),
-            server_id: state.config.server_id.clone(),
-            events: state.library_events(),
+impl crate::runtime::ServiceFactory {
+    pub fn webhooks(&self) -> WebhookService {
+        WebhookService {
+            db: self.db.clone(),
+            runtime_config: self.runtime_config.clone(),
+            media_cache: self.media_cache.clone(),
+            server_id: self.config.server_id.clone(),
+            events: self.library_events(),
             configs: Arc::new(RwLock::new(ConfigSnapshot::default())),
             deliveries: Arc::new(StdMutex::new(VecDeque::with_capacity(
                 DELIVERY_LOG_CAPACITY,
@@ -219,7 +219,8 @@ impl WebhookService {
             auth_fail_seen: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
-
+}
+impl WebhookService {
     pub async fn reload(&self) -> AppResult<()> {
         // If a newer reload published while this read was in flight, its
         // snapshot may already include another edit. Read again before publishing.

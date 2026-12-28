@@ -309,7 +309,7 @@ pub struct Browse {
     pub probes: crate::media_probe::PlaybackProbes,
     item_dto_gate: Arc<DynamicGate>,
 }
-impl crate::runtime::AppState {
+impl crate::runtime::ServiceFactory {
     pub fn browse(&self) -> Browse {
         Browse {
             events: self.library_events(),
@@ -318,7 +318,7 @@ impl crate::runtime::AppState {
             resources: self.resources(),
             libraries: self.library_admin(),
             media_cache: self.media_cache.clone(),
-            probes: crate::media_probe::PlaybackProbes::new(self),
+            probes: self.playback_probes(),
             item_dto_gate: Arc::new(DynamicGate::new(
                 emby_core::config::default_item_dto_concurrency(),
             )),

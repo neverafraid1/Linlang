@@ -39,7 +39,7 @@ pub struct Users {
     reset_owner: Arc<tokio::sync::Semaphore>,
 }
 
-impl crate::runtime::AppState {
+impl crate::runtime::ServiceFactory {
     pub fn users(
         &self,
         updates: Arc<SessionUpdates>,

@@ -29,7 +29,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
-use crate::runtime::AppState;
+use crate::runtime::ServiceFactory;
 use emby_core::config::AppConfig;
 use emby_dto::admin::BackupFile;
 
@@ -87,7 +87,7 @@ pub struct BackupContext {
     pub server_control_tx: Option<watch::Sender<ServerControl>>,
 }
 
-impl AppState {
+impl ServiceFactory {
     pub fn backups(
         &self,
         status: Arc<StdMutex<BackupStatus>>,

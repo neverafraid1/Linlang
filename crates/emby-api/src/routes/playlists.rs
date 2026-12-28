@@ -15,8 +15,8 @@ use uuid::Uuid;
 use crate::access::{emby_guid_format_error, emby_object_ref_error};
 use crate::catalog::params::get_instant_mix;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 use emby_app::browse::lists::ListState;
+use emby_app::resource_ids::{is_well_formed_media_id, parse_media_id};
 use emby_catalog::playlists::PlaylistEdit;
 use emby_catalog::projection::{ItemProjection, project_item_dto_with_image_options};
 use emby_dto::misc::{AddToPlaylistResult, PlaylistCreationResult};
@@ -67,7 +67,7 @@ struct CreatePlaylistBody {
     name: Option<String>,
     #[serde(
         default,
-        deserialize_with = "crate::resource_ids::deserialize_opt_media_id_vec"
+        deserialize_with = "emby_app::resource_ids::deserialize_opt_media_id_vec"
     )]
     ids: Option<Vec<String>>,
     user_id: Option<String>,
@@ -199,7 +199,10 @@ async fn add_playlist_items(
     let uid = parse_playlist_id(&id)?;
     let playlist = state.actor(&auth).playlist(uid).await?;
     let ids = parse_playlist_item_ids(q.ids.as_deref())?;
-    let item_added_count = playlist.edit(PlaylistEdit::Add(&ids)).await?;
+    let item_added_count = playlist
+        .edit(PlaylistEdit::Add(&ids))
+        .await
+        .map_err(emby_app::AppError::from)?;
     Ok(Json(AddToPlaylistResult {
         id: uid.to_string(),
         item_added_count,
@@ -221,7 +224,10 @@ async fn remove_playlist_items(
     let uid = parse_playlist_id(&id)?;
     let playlist = state.actor(&auth).playlist(uid).await?;
     let ids = parse_entry_id_list(q.entry_ids.as_deref())?;
-    playlist.edit(PlaylistEdit::RemoveEntries(&ids)).await?;
+    playlist
+        .edit(PlaylistEdit::RemoveEntries(&ids))
+        .await
+        .map_err(emby_app::AppError::from)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -292,7 +298,8 @@ async fn move_playlist_item(
             entry_id,
             visible_index: new_index,
         })
-        .await?;
+        .await
+        .map_err(emby_app::AppError::from)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -338,7 +345,8 @@ async fn get_add_to_playlist_info(
     let playlist = state.actor(&auth).playlist(playlist_id).await?;
     let (expanded_keys, existing_keys) = playlist
         .addition_keys(&parse_playlist_item_ids(query.ids.as_deref())?)
-        .await?;
+        .await
+        .map_err(emby_app::AppError::from)?;
     Ok(Json(add_to_playlist_info(&expanded_keys, &existing_keys)))
 }
 

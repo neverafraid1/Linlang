@@ -66,13 +66,18 @@ pub enum AppError {
     )]
     LibraryPermissionDenied(String),
     #[error(transparent)]
-    Db(#[from] emby_db::DbError),
-    #[error(transparent)]
-    Media(#[from] emby_media::MediaError),
-    #[error(transparent)]
-    Metadata(#[from] emby_metadata::MetadataError),
-    #[error(transparent)]
-    Scanner(#[from] emby_scanner::ScannerError),
+    Db(emby_db::DbError),
+    #[error("媒体探测错误: {path} - {reason}")]
+    MediaProbeError { path: String, reason: String },
+
+    #[error("Native media probing is unavailable in this build")]
+    NativeProbeUnavailable,
+
+    #[error("转码错误: {0}")]
+    TranscodeError(String),
+
+    #[error("Transcode capacity reached. Please try again shortly.")]
+    TranscodeCapacity,
     #[error(transparent)]
     Domain(#[from] emby_core::DomainError),
 }
@@ -108,6 +113,69 @@ impl From<emby_scraping::execution::ScrapeError> for AppError {
             ScrapeError::Failed(msg) => Self::InternalError(msg),
             ScrapeError::Provider(err) => err.into(),
             ScrapeError::Cancelled => Self::ServiceUnavailable(e.to_string()),
+        }
+    }
+}
+
+impl From<emby_db::DbError> for AppError {
+    fn from(error: emby_db::DbError) -> Self {
+        use emby_db::DbError;
+        match error {
+            DbError::NotFound(inner) => Self::NotFound(inner),
+            DbError::Conflict(inner) => Self::Conflict(inner),
+            DbError::ValidationError(inner) => Self::ValidationError(inner),
+            DbError::InternalError(inner) => Self::InternalError(inner),
+            DbError::IoError(inner) => Self::IoError(inner),
+            DbError::Driver(_) => Self::Db(error),
+            DbError::Orm(_) => Self::Db(error),
+        }
+    }
+}
+
+impl From<emby_media::MediaError> for AppError {
+    fn from(error: emby_media::MediaError) -> Self {
+        use emby_media::MediaError;
+        match error {
+            MediaError::GatewayTimeout(inner) => Self::GatewayTimeout(inner),
+            MediaError::NotFound(inner) => Self::NotFound(inner),
+            MediaError::Forbidden(inner) => Self::Forbidden(inner),
+            MediaError::ValidationError(inner) => Self::ValidationError(inner),
+            MediaError::InternalError(inner) => Self::InternalError(inner),
+            MediaError::MediaProbeError { path, reason }
+            | MediaError::ProbeTimeout { path, reason } => Self::MediaProbeError { path, reason },
+            MediaError::NativeProbeUnavailable => Self::NativeProbeUnavailable,
+            MediaError::TranscodeError(inner) => Self::TranscodeError(inner),
+            MediaError::IoError(inner) => Self::IoError(inner),
+            MediaError::TranscodeCapacity => Self::TranscodeCapacity,
+        }
+    }
+}
+
+impl From<emby_scanner::ScannerError> for AppError {
+    fn from(error: emby_scanner::ScannerError) -> Self {
+        use emby_scanner::ScannerError;
+        match error {
+            ScannerError::ValidationError(inner) => Self::ValidationError(inner),
+            ScannerError::IoError(inner) => Self::IoError(inner),
+        }
+    }
+}
+
+impl From<emby_metadata::MetadataError> for AppError {
+    fn from(error: emby_metadata::MetadataError) -> Self {
+        use emby_metadata::MetadataError;
+        match error {
+            MetadataError::NotFound(inner) => Self::NotFound(inner),
+            MetadataError::ValidationError(inner) => Self::ValidationError(inner),
+            MetadataError::BadGateway(inner) | MetadataError::TransientGateway(inner) => {
+                Self::BadGateway(inner)
+            }
+            MetadataError::GatewayTimeout(inner) => Self::GatewayTimeout(inner),
+            MetadataError::ServiceUnavailable(inner)
+            | MetadataError::RateLimited(inner)
+            | MetadataError::Cancelled(inner) => Self::ServiceUnavailable(inner),
+            MetadataError::InternalError(inner) => Self::InternalError(inner),
+            MetadataError::IoError(inner) => Self::IoError(inner),
         }
     }
 }

@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::AppError;
-use crate::runtime::AppState;
+use crate::runtime::ServiceFactory;
 use anyhow::Context;
 use emby_core::config::AppConfig;
 use emby_core::jobs::{CancelReason, JobCancellationRegistry};
@@ -53,13 +53,13 @@ pub(super) fn task_test_config(database_url: String) -> AppConfig {
 
 pub(super) async fn closed_lazy_task_service(
     capacity: usize,
-) -> anyhow::Result<(AppState, TaskService, mpsc::Receiver<TaskCommand>)> {
+) -> anyhow::Result<(ServiceFactory, TaskService, mpsc::Receiver<TaskCommand>)> {
     let url = "postgres://localhost:1/unused";
     let pool = emby_db::PgPool::connect_lazy(url)?;
     pool.close().await;
     let config = task_test_config(url.into());
     let (fs_tx, _fs_events) = mpsc::channel(1);
-    let (state, _, _) = AppState::new(pool, config, fs_tx, None);
+    let (state, _, _) = ServiceFactory::new(pool, config, fs_tx, None);
     let (service, commands) = TaskService::channel(state.task_context(), capacity);
     Ok((state, service, commands))
 }

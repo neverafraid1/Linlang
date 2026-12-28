@@ -16,7 +16,7 @@ use serde::Deserialize;
 
 use crate::access::require_admin;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
+use emby_app::resource_ids::{is_well_formed_media_id, parse_media_id};
 
 pub fn router() -> Router<LibraryAdmin> {
     Router::new()
@@ -86,7 +86,7 @@ fn parse_media_item_id_list(ids: Option<&str>) -> ApiResult<Vec<i64>> {
 
 #[cfg(test)]
 mod tests {
-    use crate::resource_ids::is_well_formed_media_id;
+    use emby_app::resource_ids::is_well_formed_media_id;
 
     #[test]
     fn accepts_emby_numeric_media_id_syntax() {

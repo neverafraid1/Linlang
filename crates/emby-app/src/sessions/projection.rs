@@ -21,7 +21,7 @@ pub struct Sessions {
     ws_admin_broadcast_tx: Arc<tokio::sync::broadcast::Sender<String>>,
 }
 
-impl crate::runtime::AppState {
+impl crate::runtime::ServiceFactory {
     pub fn sessions(&self, session_updates: Arc<SessionUpdates>) -> Sessions {
         Sessions {
             db: self.db.clone(),

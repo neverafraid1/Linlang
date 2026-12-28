@@ -1,15 +1,5 @@
 use super::*;
 use emby_app::streaming::{HlsSegments, SegmentLookup};
-impl axum::extract::FromRef<ApiState> for HlsSegments {
-    fn from_ref(state: &ApiState) -> Self {
-        Self::new(
-            emby_catalog::access::CatalogAccess::new(state.db.clone(), state.authorization.clone()),
-            state.media_cache.clone(),
-            state.transcode_manager.clone(),
-        )
-    }
-}
-
 /// Preserve Emby's ID and policy errors for requests without a tracked output.
 #[allow(clippy::result_large_err)]
 async fn validate_untracked_hls_request(

@@ -10,7 +10,7 @@ pub struct ImageStore {
     data_dir: Arc<std::path::Path>,
     ws: Arc<tokio::sync::broadcast::Sender<String>>,
 }
-impl crate::runtime::AppState {
+impl crate::runtime::ServiceFactory {
     pub fn image_store(&self) -> ImageStore {
         ImageStore {
             db: self.db.clone(),
@@ -451,33 +451,6 @@ async fn image_storage_owner(
         .await?
         .ok_or_else(|| AppError::NotFound(format!("Item {owner_id} not found")))?;
     Ok(("Entity", entity_id))
-}
-
-pub async fn cleanup_missing_image_record(
-    state: &ImageStore,
-    owner_type: &'static str,
-    image: &emby_db::models::ImageRow,
-) {
-    match emby_db::repo::images::delete_missing_file_record(
-        &state.db,
-        image.id,
-        &image.path,
-        owner_type,
-        image.item_id,
-    )
-    .await
-    {
-        Ok(true) => state.media_cache.invalidate_media_read_cache().await,
-        Ok(false) => {}
-        Err(error) => {
-            tracing::warn!(
-                image_id = %image.id,
-                path = %image.path,
-                %error,
-                "Cannot remove stale image record"
-            );
-        }
-    }
 }
 
 pub fn format_from_content_type(content_type: &str) -> Option<&'static str> {

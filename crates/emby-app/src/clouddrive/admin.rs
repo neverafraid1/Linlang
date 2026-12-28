@@ -15,7 +15,7 @@ pub struct CloudDriveAdmin {
 }
 const EMBY_SERVER_KIND: &str = "Emby";
 
-impl crate::runtime::AppState {
+impl crate::runtime::ServiceFactory {
     pub fn cloud_admin(&self, service: std::sync::Arc<CloudDriveService>) -> CloudDriveAdmin {
         CloudDriveAdmin {
             pool: self.db.clone(),

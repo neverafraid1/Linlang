@@ -15,7 +15,7 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{Duration as ChronoDuration, Utc};
-use emby_api::scrobble::{ScrobbleEndpointOverride, ScrobbleProvider, ScrobbleRuntimeOverrides};
+use emby_app::scrobble::{ScrobbleEndpointOverride, ScrobbleProvider, ScrobbleRuntimeOverrides};
 use emby_db::repo::scrobble::{
     self, BindingWriteError, RemoteResumeUpdate, RemoteUnwatchedUpdate, RemoteWatchedUpdate,
 };
@@ -2762,11 +2762,9 @@ async fn test_scrobble_debounced_library_scan_pulls_old_remote_state_onto_new_it
 
     let calls_before = trakt_mock.calls_snapshot().len();
     app.state
-        .inner
         .library_events()
         .emit_scrobble_library_items(lib_id, vec![newly_added_watched]);
     app.state
-        .inner
         .library_events()
         .emit_scrobble_library_items(lib_id, vec![newly_added_paused]);
 

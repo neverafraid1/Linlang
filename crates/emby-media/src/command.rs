@@ -1081,3 +1081,25 @@ mod tests {
         }
     }
 }
+
+#[test]
+fn selected_hardware_backend_must_support_the_requested_video_codec() {
+    use crate::hardware::HardwareAcceleration;
+
+    assert_eq!(
+        HardwareAcceleration::VideoToolbox.encoder_for("h264"),
+        Some("h264_videotoolbox")
+    );
+    assert_eq!(HardwareAcceleration::VideoToolbox.encoder_for("av1"), None);
+}
+
+#[test]
+fn filename_extensions_resolve_to_muxer_names() {
+    assert_eq!(ffmpeg_container_name("mkv"), "matroska");
+    assert_eq!(ffmpeg_container_name(".MKV"), "matroska");
+    assert_eq!(ffmpeg_container_name("ts"), "mpegts");
+    assert_eq!(ffmpeg_container_name("m2ts"), "mpegts");
+    assert_eq!(ffmpeg_container_name("m4v"), "mp4");
+    assert_eq!(ffmpeg_container_name("aac"), "adts");
+    assert_eq!(ffmpeg_container_name("m4a"), "mp4");
+}

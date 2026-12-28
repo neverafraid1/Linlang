@@ -11,7 +11,7 @@ pub struct Devices {
     updates: Arc<SessionUpdates>,
     transcode_manager: Arc<TranscodeManager>,
 }
-impl crate::runtime::AppState {
+impl crate::runtime::ServiceFactory {
     pub fn devices(
         &self,
         updates: Arc<SessionUpdates>,

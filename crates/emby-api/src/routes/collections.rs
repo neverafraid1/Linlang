@@ -15,9 +15,9 @@ use crate::access::{
     emby_object_ref_error as collection_object_reference_error,
 };
 use crate::middleware::auth::AuthenticatedUser;
-use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 use emby_app::browse::lists::ListState;
 use emby_app::browse::params::{BulkMediaIdsQuery, csv_media_ids};
+use emby_app::resource_ids::{is_well_formed_media_id, parse_media_id};
 use emby_catalog::collections::CollectionEdit;
 use emby_dto::misc::CollectionCreationResult;
 
@@ -51,7 +51,8 @@ async fn create_collection(
     let id = state
         .actor(&auth)
         .create_collection(&request.name, &item_ids, request.is_locked)
-        .await?;
+        .await
+        .map_err(emby_app::AppError::from)?;
 
     Ok(Json(CollectionCreationResult {
         id: Some(id.to_string()),
@@ -141,7 +142,10 @@ async fn add_collection_items(
     let uid = parse_collection_id(&id)?;
     let collection = state.actor(&auth).collection(uid).await?;
     let ids = csv_media_ids(q.ids.as_deref())?;
-    collection.edit(CollectionEdit::Add(&ids)).await?;
+    collection
+        .edit(CollectionEdit::Add(&ids))
+        .await
+        .map_err(emby_app::AppError::from)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -154,7 +158,10 @@ async fn remove_collection_items(
     let uid = parse_collection_id(&id)?;
     let collection = state.actor(&auth).collection(uid).await?;
     let ids = csv_media_ids(q.ids.as_deref())?;
-    collection.edit(CollectionEdit::Remove(&ids)).await?;
+    collection
+        .edit(CollectionEdit::Remove(&ids))
+        .await
+        .map_err(emby_app::AppError::from)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

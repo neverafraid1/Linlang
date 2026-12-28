@@ -11,7 +11,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use emby_app::posterizarr::{dispatcher, ws_sync};
-use emby_app::runtime::AppState;
+use emby_app::runtime::ServiceFactory;
 use emby_db::repo::{images, items, libraries};
 use emby_metadata::error::ProviderResult;
 use emby_metadata::provider::{
@@ -233,19 +233,17 @@ async fn posterizarr_admin_config_reload_and_redaction() -> Result<()> {
         );
         assert!(
             f.app
-                .state
                 .posterizarr
                 .load_persisted(&f.app.state.runtime_config, true, Some("{"))
                 .await
                 .is_err()
         );
-        assert!(f.app.state.posterizarr.load_failure());
+        assert!(f.app.posterizarr.load_failure());
         assert!(!f.app.state.runtime_config.read().await.posterizarr.enabled);
         let saved = f.enable(false).await?;
         assert_eq!(saved["HasApiKey"], true);
         assert!(!saved.to_string().contains(KEY));
         f.app
-            .state
             .posterizarr
             .load(&f.app.state.db, &f.app.state.runtime_config)
             .await?;
@@ -464,7 +462,7 @@ impl MetadataProvider for FailingMetadataProvider {
     }
 }
 
-async fn scrape(f: &Fixture, state: &AppState, id: i64) -> Result<ScrapeOutcome> {
+async fn scrape(f: &Fixture, state: &ServiceFactory, id: i64) -> Result<ScrapeOutcome> {
     let runtime = state.runtime_config.read().await.clone();
     let bundle = runtime
         .scrape_settings(&state.providers)
@@ -519,11 +517,11 @@ async fn posterizarr_fast_hit_or_ordered_fallback_and_dispatch() -> Result<()> {
         let hit = f.movie(lib, "Title", 41, false).await?;
         let miss = f.movie(lib, "Second", 42, false).await?;
         let (tx, rx) = mpsc::channel(4);
-        let state = f.app.state.inner.clone().with_posterizarr_dispatch(tx);
+        let state = f.app.state.clone().with_posterizarr_dispatch(tx);
         let (stop, shutdown) = watch::channel(false);
         let worker = tokio::spawn(dispatcher::run(
             state.db.clone(),
-            Arc::clone(&f.app.state.posterizarr),
+            Arc::clone(&f.app.posterizarr),
             rx,
             shutdown,
         ));
@@ -646,9 +644,9 @@ async fn posterizarr_asset_updated_respects_scope_and_lock() -> Result<()> {
         let mut updates = f.app.state.ws_broadcast_tx.subscribe();
         let epoch = f.app.state.media_cache.media_read_cache_epoch();
         let (stop, shutdown) = watch::channel(false);
-        let service = Arc::clone(&f.app.state.posterizarr);
+        let service = Arc::clone(&f.app.posterizarr);
         let worker = tokio::spawn(ws_sync::run(
-            f.app.state.inner.image_store(),
+            f.app.state.image_store(),
             service.clone(),
             shutdown,
         ));

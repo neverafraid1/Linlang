@@ -1,4 +1,4 @@
-use crate::runtime::AppState;
+use crate::runtime::ServiceFactory;
 use crate::tasks::{self, BackgroundTaskHooks};
 use futures_util::future::BoxFuture;
 
@@ -9,7 +9,7 @@ pub struct BackgroundJobs {
     scraping: emby_scraping::execution::ScrapeService,
 }
 
-impl AppState {
+impl ServiceFactory {
     pub fn background_jobs(&self) -> BackgroundJobs {
         BackgroundJobs {
             analysis: self.analysis(),

@@ -77,7 +77,7 @@ pub struct Configuration {
     jobs: JobRuntime,
     limits: LiveLimits,
 }
-impl crate::runtime::AppState {
+impl crate::runtime::ServiceFactory {
     pub fn configuration(
         &self,
         branding: crate::branding::Branding,

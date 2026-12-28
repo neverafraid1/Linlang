@@ -1,0 +1,146 @@
+use super::*;
+fn test_api_state_for_subtitles(
+    cache_dir: std::path::PathBuf,
+) -> (
+    SubtitleState,
+    std::sync::Arc<emby_clouddrive::CloudDriveService>,
+) {
+    let config = emby_core::config::AppConfig {
+        database_url: "postgres://localhost/unused".into(),
+        database_max_connections: 1,
+        redis_url: None,
+        redis_key_prefix: "test".into(),
+        server_host: "127.0.0.1".into(),
+        server_port: 0,
+        ffmpeg_path: std::path::PathBuf::from("/nonexistent/ffmpeg"),
+        ffprobe_path: std::path::PathBuf::from("/nonexistent/ffprobe"),
+        transcode_dir: cache_dir.join("transcodes"),
+        cache_dir,
+        config_dir: std::env::temp_dir(),
+        data_dir: std::env::temp_dir(),
+        server_id: "subtitle-gate-test".into(),
+        web_dir: None,
+    };
+    let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
+    let transcode = emby_media::transcode::TranscodeManager::new(
+        config.ffmpeg_path.clone(),
+        config.transcode_dir.clone(),
+    );
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let (app, _, _) = crate::runtime::ServiceFactory::new(pool, config, tx, None);
+    let wiring = crate::assembly::ServiceWiring::new(&app, std::sync::Arc::new(transcode));
+    let cloud = wiring.clouddrive.clone();
+    (wiring.finish().subtitles, cloud)
+}
+
+fn test_media_row(path: &str, strm_target: Option<&str>) -> crate::delivery::DeliverySource {
+    crate::delivery::DeliverySource {
+        id: 42,
+        library_id: 1,
+        path: Some(path.to_owned()),
+        target: strm_target.map(str::to_owned),
+        ..Default::default()
+    }
+}
+#[tokio::test]
+async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remote_strm() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, cloud) = test_api_state_for_subtitles(dir.path().to_path_buf());
+    let local_row = test_media_row("/media/local.mkv", None);
+    let remote_row = test_media_row("/media/remote.strm", Some("https://cdn.example/movie.mkv"));
+
+    // 1. Default off blocks even local embedded extraction without touching cache/ffmpeg.
+    assert!(matches!(
+        extract_embedded_subtitle_to_cache(&state, &local_row, 2, "srt").await,
+        Err(crate::AppError::NotFound(msg)) if msg.contains("disabled")
+    ));
+    assert!(matches!(
+        extract_attachment_to_cache(&state, &local_row, 3, "font.ttf").await,
+        Err(crate::AppError::NotFound(msg)) if msg.contains("disabled")
+    ));
+    assert!(!dir.path().join("subtitles").exists());
+    assert!(!dir.path().join("attachments").exists());
+
+    // 2. Even when globally enabled for local disks, remote STRM URLs remain isolated.
+    {
+        let mut rt = state.runtime_config.write().await;
+        rt.enable_subtitle_extraction = true;
+        rt.enable_on_the_fly_attachment_extraction = true;
+    }
+    assert!(matches!(
+        extract_embedded_subtitle_to_cache(&state, &remote_row, 2, "srt").await,
+        Err(crate::AppError::NotFound(msg)) if msg.contains("remote")
+    ));
+    assert!(matches!(
+        extract_attachment_to_cache(&state, &remote_row, 3, "font.ttf").await,
+        Err(crate::AppError::NotFound(msg)) if msg.contains("remote")
+    ));
+    assert!(!dir.path().join("subtitles").exists());
+    assert!(!dir.path().join("attachments").exists());
+
+    // 3. CloudDrive2 mounts and scoped 302 direct-link paths are blocked on cache miss,
+    //    while pre-existing cached subtitles remain readable.
+    cloud.reconfigure(emby_clouddrive::CloudDriveConfig {
+        cloud_drive_url: "http://127.0.0.1:19798".into(),
+        api_token: "tok".into(),
+        path_prefix_overrides: "/CloudNAS=>/mnt/cd2".into(),
+        ..Default::default()
+    });
+    let cd_row = test_media_row("/mnt/cd2/115/Movie.mkv", None);
+    assert!(matches!(
+        extract_embedded_subtitle_to_cache(&state, &cd_row, 2, "vtt").await,
+        Err(crate::AppError::NotFound(msg)) if msg.contains("CloudDrive2")
+    ));
+    assert!(!dir.path().join("subtitles").exists());
+
+    let pre_cached = dir.path().join("subtitles/42/embedded-2.vtt");
+    tokio::fs::create_dir_all(pre_cached.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&pre_cached, b"WEBVTT\n\n").await.unwrap();
+    assert_eq!(
+        extract_embedded_subtitle_to_cache(&state, &cd_row, 2, "vtt")
+            .await
+            .unwrap(),
+        pre_cached
+    );
+}
+
+#[tokio::test]
+async fn cancelled_extraction_keeps_cache_lock_until_publish() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _cloud) = test_api_state_for_subtitles(dir.path().to_path_buf());
+    let row = test_media_row("/media/local.mkv", None);
+    let path = dir
+        .path()
+        .join("attachments")
+        .join(row.id.to_string())
+        .join("font.ttf");
+    let lock = state.media_extraction_lock("attachment-test".into());
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    let caller = tokio::spawn(async move {
+        cached_extraction(
+            &state,
+            &row,
+            "attachments",
+            "font.ttf".into(),
+            "attachment-test".into(),
+            move |_, temp| async move {
+                tokio::fs::write(&temp, b"font").await?;
+                started.send(()).unwrap();
+                resume.await.unwrap();
+                Ok(())
+            },
+        )
+        .await
+    });
+    ready.await.unwrap();
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    assert!(lock.try_lock().is_err());
+    assert!(!tokio::fs::try_exists(&path).await.unwrap());
+    release.send(()).unwrap();
+    let _done = lock.lock().await;
+    assert_eq!(tokio::fs::read(path).await.unwrap(), b"font");
+}

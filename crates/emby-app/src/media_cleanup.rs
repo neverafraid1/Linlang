@@ -2,7 +2,7 @@
 use crate::library_helpers::LibraryRoots;
 use crate::runtime::WsMessage;
 use crate::runtime::{IndexingState, JobRuntime};
-use crate::{AppError, AppResult, runtime::AppState};
+use crate::{AppError, AppResult, runtime::ServiceFactory};
 use emby_catalog::{
     access::{policy_allows, require_item_row_access},
     removal::MediaRemoval,
@@ -20,7 +20,7 @@ use std::{
     io::ErrorKind,
     path::{Path as FsPath, PathBuf},
 };
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::broadcast;
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
@@ -48,28 +48,26 @@ pub struct ContentDeletion {
     jobs: JobRuntime,
     cache_dir: PathBuf,
     data_dir: PathBuf,
-    webhook: Option<mpsc::Sender<WebhookEvent>>,
+    events: crate::runtime::LibraryEvents,
     websocket: Arc<broadcast::Sender<String>>,
 }
 
-impl ContentDeletion {
-    pub fn new(state: &AppState) -> Self {
-        Self {
-            db: state.db.clone(),
-            authorization: state.authorization.clone(),
-            media_cache: state.media_cache.clone(),
-            indexing: state.indexing.clone(),
-            jobs: state.jobs.clone(),
-            cache_dir: state.config.cache_dir.clone(),
-            data_dir: state.config.data_dir.clone(),
-            webhook: state
-                .webhook_tx
-                .clone()
-                .filter(|_| state.has_deleted_webhook_subscribers()),
-            websocket: state.ws_broadcast_tx.clone(),
+impl ServiceFactory {
+    pub fn content_deletion(&self) -> ContentDeletion {
+        ContentDeletion {
+            db: self.db.clone(),
+            authorization: self.authorization.clone(),
+            media_cache: self.media_cache.clone(),
+            indexing: self.indexing.clone(),
+            jobs: self.jobs.clone(),
+            cache_dir: self.config.cache_dir.clone(),
+            data_dir: self.config.data_dir.clone(),
+            events: self.library_events(),
+            websocket: self.ws_broadcast_tx.clone(),
         }
     }
-
+}
+impl ContentDeletion {
     pub async fn delete_items(&self, user_id: Uuid, is_admin: bool, ids: &[i64]) -> AppResult<()> {
         for &id in ids {
             self.execute(user_id, is_admin, DeletionAction::Item(id))
@@ -354,23 +352,24 @@ async fn commit_removal(state: &ContentDeletion, plan: MediaRemoval, epoch: u64)
     let paths = plan.paths();
     let files = prepare_removals(&library, &paths).await?;
     let _locks = lock_removals(&state.indexing, &files.wrappers, &files.targets).await;
-    let summaries =
-        if state.webhook.is_some() && !state.indexing.is_library_import_active(library_id) {
-            let ids: Vec<_> = plan.versions.iter().map(|v| v.0).collect();
-            items::get_by_ids(&state.db, &ids)
-                .await?
-                .iter()
-                .filter(|row| {
-                    matches!(
-                        row.r#type.as_str(),
-                        "Movie" | "Episode" | "Series" | "Season"
-                    )
-                })
-                .map(emby_db::models::MediaItemRow::to_deleted_webhook_summary)
-                .collect()
-        } else {
-            Vec::new()
-        };
+    let summaries = if state.events.has_deleted_webhook_subscribers()
+        && !state.indexing.is_library_import_active(library_id)
+    {
+        let ids: Vec<_> = plan.versions.iter().map(|v| v.0).collect();
+        items::get_by_ids(&state.db, &ids)
+            .await?
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.r#type.as_str(),
+                    "Movie" | "Episode" | "Series" | "Season"
+                )
+            })
+            .map(emby_db::models::MediaItemRow::to_deleted_webhook_summary)
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     // No additional pool checkout while the transaction holds the rows.
     let staged =
@@ -397,14 +396,11 @@ async fn commit_removal(state: &ContentDeletion, plan: MediaRemoval, epoch: u64)
     })?;
     pending.paths.clear();
     state.invalidate(&cleanup.version_ids).await;
-    if !summaries.is_empty()
-        && let Some(tx) = &state.webhook
-        && let Err(error) = tx.try_send(WebhookEvent::LibraryDeleted {
+    if !summaries.is_empty() {
+        state.events.emit_webhook(WebhookEvent::LibraryDeleted {
             library_id,
             items: summaries,
-        })
-    {
-        tracing::warn!(%error, "Cannot publish library.deleted");
+        });
     }
     let message = WsMessage {
         message_type: "LibraryChanged".into(),
@@ -550,10 +546,22 @@ fn deep_delete_setting(options: &Value) -> AppResult<bool> {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn deletion_observes_subscription_changes_after_construction() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        let app = crate::runtime::tests::test_state().with_webhook_sender(sender);
+        let service = app.content_deletion();
+        let events = app.library_events();
+        assert!(!service.events.has_deleted_webhook_subscribers());
+        events.set_deleted_webhook_subscribers(true);
+        assert!(service.events.has_deleted_webhook_subscribers());
+        events.set_deleted_webhook_subscribers(false);
+        assert!(!service.events.has_deleted_webhook_subscribers());
+    }
+    #[tokio::test]
     async fn deletion_owner_outlives_the_request_and_drains_during_shutdown() {
         use std::time::Duration;
         let state = crate::runtime::tests::test_state();
-        let service = ContentDeletion::new(&state);
+        let service = state.content_deletion();
         let worker = service.clone();
         let (entered, started) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();

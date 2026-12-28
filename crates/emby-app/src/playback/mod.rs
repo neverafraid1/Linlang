@@ -10,7 +10,7 @@ mod user_data;
 use crate::{
     AppError, AppResult,
     playback_reporting::PlaybackReportingEvent,
-    runtime::{AppState, JobRuntime, PlaybackEvents, RuntimeConfigStore},
+    runtime::{JobRuntime, PlaybackEvents, RuntimeConfigStore, ServiceFactory},
     sessions::SessionUpdates,
 };
 pub use capabilities::PlayerUpdate;
@@ -76,29 +76,30 @@ struct PendingCapabilities {
     _guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
-impl PlaybackService {
-    pub fn new(
-        state: &AppState,
+impl ServiceFactory {
+    pub fn playback_service(
+        &self,
         playback: Arc<PlaybackRuntime>,
         sessions: Arc<SessionUpdates>,
         transcode_manager: Arc<emby_media::transcode::TranscodeManager>,
         clouddrive: Arc<emby_clouddrive::CloudDriveService>,
-    ) -> Self {
-        Self {
-            db: state.db.clone(),
-            authorization: state.authorization.clone(),
-            media_cache: state.media_cache.clone(),
-            runtime_config: state.runtime_config.clone(),
-            jobs: state.jobs.clone(),
-            events: state.playback_events(),
-            playback_progress_tx: state.playback_progress_tx.clone(),
+    ) -> PlaybackService {
+        PlaybackService {
+            db: self.db.clone(),
+            authorization: self.authorization.clone(),
+            media_cache: self.media_cache.clone(),
+            runtime_config: self.runtime_config.clone(),
+            jobs: self.jobs.clone(),
+            events: self.playback_events(),
+            playback_progress_tx: self.playback_progress_tx.clone(),
             playback,
             sessions,
             transcode_manager,
             clouddrive,
         }
     }
-
+}
+impl PlaybackService {
     fn catalog_access(&self) -> AccessService<'_> {
         AccessService {
             db: &self.db,

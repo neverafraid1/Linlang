@@ -1,5 +1,6 @@
 //! Pixel operations for resolved image plans. Each render owns its resize buffers.
 
+pub mod assets;
 pub mod remote;
 mod scheduler;
 use crate::image_store::format_from_content_type;

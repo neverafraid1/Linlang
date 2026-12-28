@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::runtime::{AppState, IndexingState, JobRuntime, LibraryEvents, ResourceBudget};
+use crate::runtime::{IndexingState, JobRuntime, LibraryEvents, ResourceBudget, ServiceFactory};
 
 /// Resources shared by the watcher, a scan and its post-scan work.
 #[derive(Clone)]
@@ -32,7 +32,7 @@ pub struct IndexingService {
     scraping: emby_scraping::execution::ScrapeService,
     events: LibraryEvents,
 }
-impl AppState {
+impl ServiceFactory {
     pub fn indexer(&self) -> IndexingService {
         IndexingService {
             db: self.db.clone(),

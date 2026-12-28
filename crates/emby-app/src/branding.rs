@@ -43,7 +43,7 @@ pub struct Branding {
     media_cache: emby_catalog::MediaReadCache,
     cache: BrandingCache,
 }
-impl crate::runtime::AppState {
+impl crate::runtime::ServiceFactory {
     pub fn branding(&self) -> Branding {
         Branding {
             db: self.db.clone(),

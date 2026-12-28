@@ -110,7 +110,10 @@ mod tests {
         assert_scoped_reconciliation(&state, &temp.path().join("Scoped")).await
     }
 
-    async fn assert_scoped_reconciliation(state: &AppState, root: &Path) -> anyhow::Result<()> {
+    async fn assert_scoped_reconciliation(
+        state: &ServiceFactory,
+        root: &Path,
+    ) -> anyhow::Result<()> {
         let target = root.join("Action%_1");
         let sibling = root.join("ActionAA1");
         let paths = [
@@ -176,7 +179,7 @@ mod tests {
                 "999".to_owned(),
             ),
         ]);
-        crate::load_runtime_config(&state, &settings, true).await;
+        crate::load_runtime_config(&state.runtime_config, &state.budget, &settings, true).await;
         let runtime = &state.runtime_config;
         assert!(!runtime.read().await.delete_settings_ready);
         assert!(!recover_delete_settings(runtime, async { Ok(settings) }).await);

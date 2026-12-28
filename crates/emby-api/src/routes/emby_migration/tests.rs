@@ -8,7 +8,7 @@ use axum::{
     response::IntoResponse,
 };
 use emby_app::emby_migration::{SourceEmby, test_support::*};
-use emby_app::runtime::AppState;
+use emby_app::runtime::ServiceFactory;
 use emby_core::{config::AppConfig, jobs::CancelReason};
 
 use reqwest::Url;
@@ -38,11 +38,8 @@ async fn migration_router(
         web_dir: None,
     };
     // These paths must return before any database access.
-    let pool =
-        emby_db::PgPool::connect_lazy(&config.database_url).map_err(emby_db::DbError::from)?;
-    pool.close().await;
-    let (fs_tx, _fs_rx) = tokio::sync::mpsc::channel(1);
-    let (app, _, _) = AppState::new(pool, config, fs_tx, None);
+    let app = ServiceFactory::isolated(config).unwrap();
+    app.db.close().await;
     let state = app.migration_service(Arc::default());
     let auth = AuthenticatedUser {
         user_id: Uuid::new_v4(),

@@ -1,12 +1,10 @@
 use super::*;
-use axum::extract::FromRef;
+
 use emby_app::subtitles::{
-    attachment_cache_name, cached_extraction, external_subtitle_path,
-    extract_embedded_subtitle_to_cache, has_attachment_data, is_text_subtitle_stream,
+    attachment_cache_name, external_subtitle_path, has_attachment_data, is_text_subtitle_stream,
     read_subtitle_payload, subtitle_output_format, write_managed_subtitle,
 };
 use emby_app::temp_file::TempFileGuard;
-use emby_media::subtitle::{HlsSubtitleSegment as HlsSubtitleWindow, apply_subtitle_window};
 
 #[test]
 fn subtitle_aliases_are_visible_to_the_path_normalizer() {
@@ -60,7 +58,7 @@ async fn concurrent_subtitle_saves_isolate_same_title_and_failed_save_cleanup() 
 
 #[test]
 fn opensubtitles_errors_map_to_local_http_statuses() {
-    use crate::opensubtitles::classify_opensubtitles_http_status;
+    use emby_app::opensubtitles::classify_opensubtitles_http_status;
 
     let bad_proxy = OpenSubtitlesClient::new(OpenSubtitlesConfig {
         api_key: String::new(),
@@ -87,19 +85,6 @@ fn opensubtitles_errors_map_to_local_http_statuses() {
         let error = classify_opensubtitles_http_status("search", upstream);
         assert_eq!(ApiError::from(error).into_response().status(), expected);
     }
-}
-
-#[test]
-fn srt_to_webvtt_rewrites_timestamp_separator() {
-    let vtt = emby_media::subtitle::convert(
-        "1\r\n00:00:01,250 --> 00:00:02,500\r\nhello\r\n",
-        emby_media::subtitle::SubtitleFormat::Srt,
-        emby_media::subtitle::SubtitleFormat::Vtt,
-    )
-    .unwrap();
-    assert!(vtt.starts_with("WEBVTT\n\n"));
-    assert!(vtt.contains("00:00:01.250 --> 00:00:02.500"));
-    assert!(vtt.contains("hello"));
 }
 
 #[tokio::test]
@@ -168,28 +153,6 @@ fn embedded_subtitle_extraction_only_accepts_text_streams() {
     assert!(subtitle_output_format("pgs").is_err());
 }
 
-#[test]
-fn subtitle_window_filters_by_cue_start_and_rebases_timestamps() {
-    let input = b"WEBVTT\n\n00:59.000 --> 01:00.000\nbefore\n\n01:20.410 --> 01:21.620\nfirst\n\n01:29.630 --> 01:33.140\nlast\n";
-    let output = apply_subtitle_window(
-        input.to_vec(),
-        "vtt",
-        SubtitleWindow {
-            start_ticks: Some(800_000_000),
-            end_ticks: Some(100_000_000),
-            copy_timestamps: false,
-            ..Default::default()
-        },
-    );
-    let output = String::from_utf8(output).unwrap();
-
-    assert!(!output.contains("before"));
-    assert!(output.contains("00:00.410 --> 00:01.620"));
-    // Emby retains a cue that starts inside the end window, even if it
-    // finishes after the window boundary.
-    assert!(output.contains("00:09.630 --> 00:13.140"));
-}
-
 #[tokio::test]
 async fn subtitle_query_emits_vtt_time_map_and_parsed_cue_lru_cache_slices_in_memory() {
     let q: SubtitleStreamQuery = serde_urlencoded::from_str(
@@ -231,15 +194,13 @@ async fn subtitle_query_emits_vtt_time_map_and_parsed_cue_lru_cache_slices_in_me
 
     // 2. HLS segment request populates PARSED_SUBTITLE_CACHE and slices cues via binary search.
     let clock = HlsClock::new(Some(30.0), Some(2_700_000));
-    let hls_win = HlsSubtitleWindow::at_clock(0, 3, 600_000_000, clock).unwrap();
-    let (hls_bytes_1, _) =
-        read_subtitle_payload(srt_path.to_str().unwrap(), SubtitleRequest::Hls(hls_win))
-            .await
-            .unwrap();
-    let (hls_bytes_2, _) =
-        read_subtitle_payload(srt_path.to_str().unwrap(), SubtitleRequest::Hls(hls_win))
-            .await
-            .unwrap();
+    let segment = || SubtitleRequest::segment(0, 3, 600_000_000, clock).unwrap();
+    let (hls_bytes_1, _) = read_subtitle_payload(srt_path.to_str().unwrap(), segment())
+        .await
+        .unwrap();
+    let (hls_bytes_2, _) = read_subtitle_payload(srt_path.to_str().unwrap(), segment())
+        .await
+        .unwrap();
     assert_eq!(hls_bytes_1, hls_bytes_2);
     let hls_vtt = String::from_utf8(hls_bytes_1).unwrap();
     assert!(hls_vtt.starts_with("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:2700000,LOCAL:00:00:30.000\n\n"));
@@ -273,31 +234,11 @@ async fn subtitle_query_emits_vtt_time_map_and_parsed_cue_lru_cache_slices_in_me
     )
     .await
     .unwrap();
-    let (ass_hls_bytes, _) =
-        read_subtitle_payload(ass_path.to_str().unwrap(), SubtitleRequest::Hls(hls_win))
-            .await
-            .unwrap();
+    let (ass_hls_bytes, _) = read_subtitle_payload(ass_path.to_str().unwrap(), segment())
+        .await
+        .unwrap();
     let ass_hls_vtt = String::from_utf8(ass_hls_bytes).unwrap();
     assert!(ass_hls_vtt.contains("00:00:30.500 --> 00:00:32.500\nPara one\nPara two\n\n"));
-}
-
-#[test]
-fn subtitle_window_copy_timestamps_keeps_original_clock() {
-    let input = b"WEBVTT\n\n00:59.000 --> 01:00.000\nbefore\n\n01:20.410 --> 01:21.620\nkept\n";
-    let output = apply_subtitle_window(
-        input.to_vec(),
-        "vtt",
-        SubtitleWindow {
-            start_ticks: Some(800_000_000),
-            end_ticks: None,
-            copy_timestamps: true,
-            ..Default::default()
-        },
-    );
-    let output = String::from_utf8(output).unwrap();
-
-    assert!(!output.contains("before"));
-    assert!(output.contains("01:20.410 --> 01:21.620"));
 }
 
 #[test]
@@ -374,177 +315,4 @@ async fn read_subtitle_payload_converts_ass_to_webvtt() {
     );
     assert!(text.contains("00:00:01.000 --> 00:00:03.500"));
     assert!(text.contains("Hello\nWorld"));
-}
-
-#[test]
-fn subtitle_window_handles_utf8_bom_and_cr_line_endings() {
-    let input = "\u{feff}00:59.000 --> 01:00.000\rbefore\r\r01:20.500 --> 01:21.500\rkept\r";
-    let output = apply_subtitle_window(
-        input.as_bytes().to_vec(),
-        "vtt",
-        SubtitleWindow {
-            start_ticks: Some(800_000_000),
-            end_ticks: None,
-            copy_timestamps: false,
-            ..Default::default()
-        },
-    );
-    let text = String::from_utf8(output).unwrap();
-    assert!(
-        !text.contains("before"),
-        "BOM/CR cue before window must be dropped: {text:?}"
-    );
-    assert!(
-        text.contains("00:00.500 --> 00:01.500"),
-        "CR-separated cue inside window must be rebased: {text:?}"
-    );
-    assert!(text.contains("kept"));
-}
-
-fn test_api_state_for_subtitles(cache_dir: std::path::PathBuf) -> ApiState {
-    let config = emby_core::config::AppConfig {
-        database_url: "postgres://localhost/unused".into(),
-        database_max_connections: 1,
-        redis_url: None,
-        redis_key_prefix: "test".into(),
-        server_host: "127.0.0.1".into(),
-        server_port: 0,
-        ffmpeg_path: std::path::PathBuf::from("/nonexistent/ffmpeg"),
-        ffprobe_path: std::path::PathBuf::from("/nonexistent/ffprobe"),
-        transcode_dir: cache_dir.join("transcodes"),
-        cache_dir,
-        config_dir: std::env::temp_dir(),
-        data_dir: std::env::temp_dir(),
-        server_id: "subtitle-gate-test".into(),
-        web_dir: None,
-    };
-    let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
-    let transcode = emby_media::transcode::TranscodeManager::new(
-        config.ffmpeg_path.clone(),
-        config.transcode_dir.clone(),
-    );
-    let (tx, _rx) = tokio::sync::mpsc::channel(1);
-    let (app, _, _) = emby_app::runtime::AppState::new(pool, config, tx, None);
-    ApiState::new(app, std::sync::Arc::new(transcode))
-}
-
-fn test_media_row(path: &str, strm_target: Option<&str>) -> emby_app::delivery::DeliverySource {
-    emby_app::delivery::DeliverySource {
-        id: 42,
-        library_id: 1,
-        path: Some(path.to_owned()),
-        target: strm_target.map(str::to_owned),
-        ..Default::default()
-    }
-}
-#[tokio::test]
-async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remote_strm() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = test_api_state_for_subtitles(dir.path().to_path_buf());
-    let local_row = test_media_row("/media/local.mkv", None);
-    let remote_row = test_media_row("/media/remote.strm", Some("https://cdn.example/movie.mkv"));
-
-    // 1. Default off blocks even local embedded extraction without touching cache/ffmpeg.
-    assert!(matches!(
-        extract_embedded_subtitle_to_cache(&crate::state::SubtitleState::from_ref(&state), &local_row, 2, "srt").await,
-        Err(emby_app::AppError::NotFound(msg)) if msg.contains("disabled")
-    ));
-    assert!(matches!(
-        extract_attachment_to_cache(&crate::state::SubtitleState::from_ref(&state), &local_row, 3, "font.ttf").await,
-        Err(emby_app::AppError::NotFound(msg)) if msg.contains("disabled")
-    ));
-    assert!(!dir.path().join("subtitles").exists());
-    assert!(!dir.path().join("attachments").exists());
-
-    // 2. Even when globally enabled for local disks, remote STRM URLs remain isolated.
-    {
-        let mut rt = state.runtime_config.write().await;
-        rt.enable_subtitle_extraction = true;
-        rt.enable_on_the_fly_attachment_extraction = true;
-    }
-    assert!(matches!(
-        extract_embedded_subtitle_to_cache(&crate::state::SubtitleState::from_ref(&state), &remote_row, 2, "srt").await,
-        Err(emby_app::AppError::NotFound(msg)) if msg.contains("remote")
-    ));
-    assert!(matches!(
-        extract_attachment_to_cache(&crate::state::SubtitleState::from_ref(&state), &remote_row, 3, "font.ttf").await,
-        Err(emby_app::AppError::NotFound(msg)) if msg.contains("remote")
-    ));
-    assert!(!dir.path().join("subtitles").exists());
-    assert!(!dir.path().join("attachments").exists());
-
-    // 3. CloudDrive2 mounts and scoped 302 direct-link paths are blocked on cache miss,
-    //    while pre-existing cached subtitles remain readable.
-    state
-        .clouddrive
-        .reconfigure(emby_clouddrive::CloudDriveConfig {
-            cloud_drive_url: "http://127.0.0.1:19798".into(),
-            api_token: "tok".into(),
-            path_prefix_overrides: "/CloudNAS=>/mnt/cd2".into(),
-            ..Default::default()
-        });
-    let cd_row = test_media_row("/mnt/cd2/115/Movie.mkv", None);
-    assert!(matches!(
-        extract_embedded_subtitle_to_cache(&crate::state::SubtitleState::from_ref(&state), &cd_row, 2, "vtt").await,
-        Err(emby_app::AppError::NotFound(msg)) if msg.contains("CloudDrive2")
-    ));
-    assert!(!dir.path().join("subtitles").exists());
-
-    let pre_cached = dir.path().join("subtitles/42/embedded-2.vtt");
-    tokio::fs::create_dir_all(pre_cached.parent().unwrap())
-        .await
-        .unwrap();
-    tokio::fs::write(&pre_cached, b"WEBVTT\n\n").await.unwrap();
-    assert_eq!(
-        extract_embedded_subtitle_to_cache(
-            &crate::state::SubtitleState::from_ref(&state),
-            &cd_row,
-            2,
-            "vtt"
-        )
-        .await
-        .unwrap(),
-        pre_cached
-    );
-}
-
-#[tokio::test]
-async fn cancelled_extraction_keeps_cache_lock_until_publish() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = test_api_state_for_subtitles(dir.path().to_path_buf());
-    let row = test_media_row("/media/local.mkv", None);
-    let path = dir
-        .path()
-        .join("attachments")
-        .join(row.id.to_string())
-        .join("font.ttf");
-    let lock = state
-        .subtitles
-        .media_extraction_lock("attachment-test".into());
-    let (started, ready) = tokio::sync::oneshot::channel();
-    let (release, resume) = tokio::sync::oneshot::channel();
-    let caller = tokio::spawn(async move {
-        cached_extraction(
-            &crate::state::SubtitleState::from_ref(&state),
-            &row,
-            "attachments",
-            "font.ttf".into(),
-            "attachment-test".into(),
-            move |_, temp| async move {
-                tokio::fs::write(&temp, b"font").await?;
-                started.send(()).unwrap();
-                resume.await.unwrap();
-                Ok(())
-            },
-        )
-        .await
-    });
-    ready.await.unwrap();
-    caller.abort();
-    assert!(caller.await.unwrap_err().is_cancelled());
-    assert!(lock.try_lock().is_err());
-    assert!(!tokio::fs::try_exists(&path).await.unwrap());
-    release.send(()).unwrap();
-    let _done = lock.lock().await;
-    assert_eq!(tokio::fs::read(path).await.unwrap(), b"font");
 }

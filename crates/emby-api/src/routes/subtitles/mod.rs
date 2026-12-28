@@ -34,11 +34,10 @@ use uuid::Uuid;
 use crate::access::{require_admin, require_item_media_source_access};
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::opensubtitles::{OpenSubtitlesClient, OpenSubtitlesConfig, OpenSubtitlesSearch};
-use crate::resource_ids::parse_media_id;
-use crate::state::ApiState;
+use emby_app::opensubtitles::{OpenSubtitlesClient, OpenSubtitlesConfig, OpenSubtitlesSearch};
+use emby_app::resource_ids::parse_media_id;
 
-pub fn router() -> Router<ApiState> {
+pub fn router() -> Router<SubtitleState> {
     // build.rs scans literal .route(...) paths to canonicalize case before Axum
     // dispatch. Keep both full templates visible and bind their methods once.
     macro_rules! subtitle_aliases {
@@ -202,7 +201,7 @@ async fn serve_subtitle(
     .await
     {
         Ok(row) => emby_app::delivery::DeliverySource::from(row),
-        Err(e) => return crate::ApiError::from(e).into_response(),
+        Err(e) => return crate::ApiError::from(emby_app::AppError::from(e)).into_response(),
     };
     let Some(source) = match_media_source(&row.media_sources, row.id, media_source_id) else {
         return empty_subtitle_response(format);

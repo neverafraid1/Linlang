@@ -465,7 +465,7 @@ enum ProgressAction {
 }
 
 /// Spawns the dedicated single-writer Playback Reporting background worker.
-/// Deliberately does NOT hold an `AppState` clone so `queue.close()` on
+/// Deliberately does NOT hold an `ServiceFactory` clone so `queue.close()` on
 /// shutdown cleanly terminates the loop without self-retention deadlocks.
 pub fn start_playback_reporting_worker(
     pool: PgPool,

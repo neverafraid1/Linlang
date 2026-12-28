@@ -7,7 +7,7 @@ pub struct TaskContext {
     library: crate::library_admin::LibraryAdmin,
     scrobble: crate::scrobble::ScrobbleContext,
 }
-impl crate::runtime::AppState {
+impl crate::runtime::ServiceFactory {
     pub fn task_context(&self) -> TaskContext {
         TaskContext {
             db: self.db.clone(),

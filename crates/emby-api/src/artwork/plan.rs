@@ -182,7 +182,7 @@ mod tests {
     use RenderPlan::{EncodeOnly, Original, Resize};
     use ResizeGeometry::{Fill, Fit};
     use axum::{body::HttpBody, http::HeaderValue};
-    use emby_metadata::images::MAX_RENDER_DIMENSION;
+    use emby_app::artwork::assets::MAX_RENDER_DIMENSION;
 
     fn plan(dimensions: Option<(u32, u32)>, mime: &str, params: &str) -> Option<RenderPlan> {
         let query = serde_urlencoded::from_str(params).unwrap();

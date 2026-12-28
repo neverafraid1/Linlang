@@ -276,7 +276,7 @@ pub(super) async fn hls_media_playlist(
             .execution
             .check_owner(&session_id, auth.user_id, &device_id)
     {
-        return ApiError::from(error).into_response();
+        return ApiError::from(emby_app::AppError::from(error)).into_response();
     }
     let params = match build_transcode_params(
         &state,

@@ -76,7 +76,7 @@ pub struct StreamState {
     pub execution: StreamExecution,
     encoders: Arc<crate::encoder::EncoderService>,
 }
-impl crate::runtime::AppState {
+impl crate::runtime::ServiceFactory {
     pub fn streams(
         &self,
         delivery: crate::delivery::Delivery,

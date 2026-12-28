@@ -39,7 +39,7 @@ pub struct PlaybackInfo {
     delivery: Delivery,
     runtime_config: std::sync::Arc<crate::runtime::RuntimeConfigStore>,
 }
-impl crate::runtime::AppState {
+impl crate::runtime::ServiceFactory {
     pub fn playback_info(
         &self,
         delivery: Delivery,

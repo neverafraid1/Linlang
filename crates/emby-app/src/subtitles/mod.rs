@@ -97,7 +97,7 @@ impl SubtitleState {
     }
 }
 
-impl crate::runtime::AppState {
+impl crate::runtime::ServiceFactory {
     pub fn subtitles(&self, delivery: crate::delivery::Delivery) -> SubtitleState {
         SubtitleState {
             delivery,
@@ -119,3 +119,6 @@ impl crate::runtime::AppState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

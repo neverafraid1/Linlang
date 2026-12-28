@@ -17,7 +17,7 @@ use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::resource_ids::parse_media_id;
+use emby_app::resource_ids::parse_media_id;
 pub fn router() -> Router<PlaybackInfo> {
     Router::new()
         .route("/LiveStreams/Open", post(open_live_stream))

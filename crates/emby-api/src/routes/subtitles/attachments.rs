@@ -17,7 +17,7 @@ pub(super) async fn get_attachment_stream(
     .await
     {
         Ok(row) => emby_app::delivery::DeliverySource::from(row),
-        Err(e) => return crate::ApiError::from(e).into_response(),
+        Err(e) => return crate::ApiError::from(emby_app::AppError::from(e)).into_response(),
     };
 
     let filename = attachment_file_name(&row, index);

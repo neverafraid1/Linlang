@@ -39,7 +39,7 @@ pub struct Metadata {
     ws: Arc<broadcast::Sender<String>>,
     admin: Arc<broadcast::Sender<String>>,
 }
-impl crate::runtime::AppState {
+impl crate::runtime::ServiceFactory {
     pub fn metadata(&self, remote: RemoteImages) -> Metadata {
         Metadata {
             service: self.scraping(),

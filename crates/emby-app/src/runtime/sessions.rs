@@ -703,14 +703,7 @@ fn device_session_index_key(device_id: &str) -> String {
     )
 }
 
-impl AppState {
-    pub async fn invalidate_all_visible_library_ids(&self) {
-        self.authorization
-            .invalidate_all_visible_library_ids()
-            .await;
-        self.media_cache.invalidate_media_read_cache().await;
-    }
-
+impl ServiceFactory {
     pub fn caches(&self) -> CacheInvalidation {
         CacheInvalidation {
             session_cache: self.session_cache.clone(),

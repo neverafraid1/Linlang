@@ -45,7 +45,7 @@ const RECENTLY_DELETED_PATH_TTL: Duration = Duration::from_secs(60);
 const RECENTLY_DELETED_PATH_LIMIT: usize = 4096;
 const LOG_BROADCAST_CAPACITY: usize = 512;
 /// Live per-session WebSocket registration. Keeping the only broadcast `Sender`
-/// inside `AppState::ws_connections` (never cloned into the socket task) ensures
+/// inside `ServiceFactory::ws_connections` (never cloned into the socket task) ensures
 /// revoking a session, user, or device immediately closes the socket's receiver.
 #[derive(Clone)]
 pub struct WsSessionConnection {
@@ -227,9 +227,10 @@ pub struct JobRuntime {
     job_cancellations: JobCancellationRegistry,
     active_jobs: ActiveJobTracker,
 }
-/// Transitional aggregate for existing application and HTTP composition.
-#[derive(Clone)]
-pub struct AppState {
+/// Startup-only service factory. Handlers and workers own their scoped dependencies.
+/// Only test fixtures can duplicate the factory to simulate restarts.
+#[cfg_attr(any(test, feature = "test-support"), derive(Clone))]
+pub struct ServiceFactory {
     /// PostgreSQL 连接池
     pub db: PgPool,
 
@@ -248,9 +249,6 @@ pub struct AppState {
     pub(crate) import_permit: Arc<tokio::sync::Semaphore>,
     pub providers: emby_metadata::provider::ProviderResources,
 
-    /// Shared with runtime_config so scanner recovery and administrative saves
-    /// publish settings in the same order as their database operations.
-
     /// 防止手动/后台中文搜索索引重建并发重入
     pub search_index_rebuild_running: Arc<AtomicBool>,
 
@@ -258,27 +256,9 @@ pub struct AppState {
     /// 会话最新的位置，避免每个客户端心跳直接写 PostgreSQL。
     pub playback_progress_tx: mpsc::Sender<PlaybackProgressUpdate>,
 
-    /// Optional bounded channel feeding the asynchronous Emby-compatible
-    /// Webhook dispatcher. `None` when webhooks are not attached (e.g. unit
-    /// tests), making `emit_webhook` a zero-cost no-op.
-    pub webhook_tx: Option<mpsc::Sender<emby_core::webhook::WebhookEvent>>,
+    events: LibraryEvents,
     pub posterizarr_dispatch_tx:
         Option<mpsc::Sender<emby_core::posterizarr::PosterizarrDispatchEvent>>,
-
-    /// Fast-path atomic flag toggled by `WebhookService::reload` indicating
-    /// whether any enabled webhook currently subscribes to `library.deleted`.
-    /// Keeps delete hot paths completely DB-query-free when webhooks are unused.
-    webhook_has_deleted_subscribers: Arc<AtomicBool>,
-
-    /// Optional bounded channel feeding the asynchronous Trakt / DuckLog
-    /// scrobble dispatcher. `None` when scrobbling is not attached.
-    pub scrobble_tx: Option<mpsc::Sender<emby_core::scrobble::ScrobbleEvent>>,
-
-    /// Per-user playback observers maintained by `ScrobbleState::reload` containing users
-    /// that currently have at least one enabled Trakt or DuckLog account.
-    /// Keeps playback / favorite hot paths DB-free and allocation-free for
-    /// users who have not enabled any scrobble integration.
-    scrobble_active_users: Arc<DashMap<Uuid, crate::scrobble::PlaybackObserver>>,
 
     /// Optional non-blocking coalescing queue feeding the asynchronous
     /// Playback Reporting worker. `None` when playback reporting is not
@@ -299,7 +279,7 @@ pub struct AppState {
     pub runtime_config: Arc<RuntimeConfigStore>,
 }
 
-impl AppState {
+impl ServiceFactory {
     pub fn catalog_access(&self) -> emby_catalog::access::AccessService<'_> {
         emby_catalog::access::AccessService {
             db: &self.db,
@@ -388,11 +368,8 @@ impl AppState {
             config,
             redis,
             playback_progress_tx,
-            webhook_tx: None,
+            events: LibraryEvents::default(),
             posterizarr_dispatch_tx: None,
-            webhook_has_deleted_subscribers: Arc::new(AtomicBool::new(false)),
-            scrobble_tx: None,
-            scrobble_active_users: Arc::new(DashMap::new()),
             playback_reporting_queue: None,
             ws_broadcast_tx: Arc::new(ws_broadcast_tx),
             ws_admin_broadcast_tx: Arc::new(ws_admin_broadcast_tx),

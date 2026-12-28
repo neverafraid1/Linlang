@@ -3,7 +3,7 @@
 use crate::access::emby_object_ref_error;
 use crate::error::{ApiError, ApiResult};
 use crate::middleware::auth::AuthenticatedUser;
-use crate::resource_ids::parse_media_id;
+use emby_app::resource_ids::parse_media_id;
 
 use axum::{
     Json,

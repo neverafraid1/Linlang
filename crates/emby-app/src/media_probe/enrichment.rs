@@ -19,19 +19,21 @@ pub struct PlaybackProbes {
     probe_semaphore: Arc<tokio::sync::Semaphore>,
     jobs: JobRuntime,
 }
-impl PlaybackProbes {
-    pub(crate) fn new(app: &crate::runtime::AppState) -> Self {
-        Self {
-            db: app.db.clone(),
-            runtime_config: app.runtime_config.clone(),
-            data_dir: app.config.data_dir.clone(),
-            media_cache: app.media_cache.clone(),
+impl crate::runtime::ServiceFactory {
+    pub(crate) fn playback_probes(&self) -> PlaybackProbes {
+        PlaybackProbes {
+            db: self.db.clone(),
+            runtime_config: self.runtime_config.clone(),
+            data_dir: self.config.data_dir.clone(),
+            media_cache: self.media_cache.clone(),
             pending: Arc::new(InflightClaimSet::new()),
             locks: Arc::new(KeyedAsyncLocks::default()),
-            probe_semaphore: app.budget.probe_semaphore.clone(),
-            jobs: app.jobs.clone(),
+            probe_semaphore: self.budget.probe_semaphore.clone(),
+            jobs: self.jobs.clone(),
         }
     }
+}
+impl PlaybackProbes {
     pub async fn hydrate(&self, rows: &mut [emby_db::models::MediaItemRow]) {
         let checked = hydrate_strm_mediainfo_sidecars_inline(self, rows).await;
         queue_probes(self, rows, checked);

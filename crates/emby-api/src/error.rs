@@ -45,7 +45,7 @@ pub enum ApiError {
     InternalError(String),
 
     #[error(transparent)]
-    Db(emby_db::DbError),
+    Db(emby_app::AppError),
 
     #[error("媒体探测错误: {path} - {reason}")]
     MediaProbeError { path: String, reason: String },
@@ -160,76 +160,11 @@ impl IntoResponse for ApiError {
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
-impl From<emby_db::DbError> for ApiError {
-    fn from(error: emby_db::DbError) -> Self {
-        use emby_db::DbError;
-        match error {
-            DbError::NotFound(inner) => Self::NotFound(inner),
-            DbError::Conflict(inner) => Self::Conflict(inner),
-            DbError::ValidationError(inner) => Self::ValidationError(inner),
-            DbError::InternalError(inner) => Self::InternalError(inner),
-            DbError::IoError(inner) => Self::IoError(inner),
-            DbError::Driver(_) => Self::Db(error),
-            DbError::Orm(_) => Self::Db(error),
-        }
-    }
-}
-
-impl From<emby_media::MediaError> for ApiError {
-    fn from(error: emby_media::MediaError) -> Self {
-        use emby_media::MediaError;
-        match error {
-            MediaError::GatewayTimeout(inner) => Self::GatewayTimeout(inner),
-            MediaError::NotFound(inner) => Self::NotFound(inner),
-            MediaError::Forbidden(inner) => Self::Forbidden(inner),
-            MediaError::ValidationError(inner) => Self::ValidationError(inner),
-            MediaError::InternalError(inner) => Self::InternalError(inner),
-            MediaError::MediaProbeError { path, reason }
-            | MediaError::ProbeTimeout { path, reason } => Self::MediaProbeError { path, reason },
-            MediaError::NativeProbeUnavailable => Self::NativeProbeUnavailable,
-            MediaError::TranscodeError(inner) => Self::TranscodeError(inner),
-            MediaError::IoError(inner) => Self::IoError(inner),
-            MediaError::TranscodeCapacity => {
-                Self::plain_text_status(StatusCode::SERVICE_UNAVAILABLE, error.to_string())
-            }
-        }
-    }
-}
-
-impl From<emby_scanner::ScannerError> for ApiError {
-    fn from(error: emby_scanner::ScannerError) -> Self {
-        use emby_scanner::ScannerError;
-        match error {
-            ScannerError::ValidationError(inner) => Self::ValidationError(inner),
-            ScannerError::IoError(inner) => Self::IoError(inner),
-        }
-    }
-}
-
 impl From<emby_scraping::execution::ScrapeError> for ApiError {
     fn from(e: emby_scraping::execution::ScrapeError) -> Self {
         Self::from(emby_app::AppError::from(e))
     }
 }
-impl From<emby_metadata::MetadataError> for ApiError {
-    fn from(error: emby_metadata::MetadataError) -> Self {
-        use emby_metadata::MetadataError;
-        match error {
-            MetadataError::NotFound(inner) => Self::NotFound(inner),
-            MetadataError::ValidationError(inner) => Self::ValidationError(inner),
-            MetadataError::BadGateway(inner) | MetadataError::TransientGateway(inner) => {
-                Self::BadGateway(inner)
-            }
-            MetadataError::GatewayTimeout(inner) => Self::GatewayTimeout(inner),
-            MetadataError::ServiceUnavailable(inner)
-            | MetadataError::RateLimited(inner)
-            | MetadataError::Cancelled(inner) => Self::ServiceUnavailable(inner),
-            MetadataError::InternalError(inner) => Self::InternalError(inner),
-            MetadataError::IoError(inner) => Self::IoError(inner),
-        }
-    }
-}
-
 impl From<emby_core::DomainError> for ApiError {
     fn from(error: emby_core::DomainError) -> Self {
         use emby_core::DomainError;
@@ -249,7 +184,7 @@ impl From<emby_playback::PlaybackError> for ApiError {
             PlaybackError::DirectLinkUnavailable => {
                 Self::ServiceUnavailable(emby_playback::direct_link::CONFIG_UNAVAILABLE.into())
             }
-            PlaybackError::Db(inner) => inner.into(),
+            PlaybackError::Db(inner) => emby_app::AppError::from(inner).into(),
             PlaybackError::Domain(inner) => inner.into(),
         }
     }
@@ -320,10 +255,13 @@ impl From<emby_app::AppError> for ApiError {
             AppError::LibraryPermissionDenied(_) => {
                 Self::plain_text_status(StatusCode::FORBIDDEN, error.to_string())
             }
-            AppError::Db(inner) => inner.into(),
-            AppError::Media(inner) => inner.into(),
-            AppError::Metadata(inner) => inner.into(),
-            AppError::Scanner(inner) => inner.into(),
+            AppError::Db(_) => Self::Db(error),
+            AppError::TranscodeCapacity => {
+                Self::plain_text_status(StatusCode::SERVICE_UNAVAILABLE, error.to_string())
+            }
+            AppError::MediaProbeError { path, reason } => Self::MediaProbeError { path, reason },
+            AppError::NativeProbeUnavailable => Self::NativeProbeUnavailable,
+            AppError::TranscodeError(msg) => Self::TranscodeError(msg),
             AppError::Domain(inner) => inner.into(),
         }
     }
@@ -380,7 +318,7 @@ impl From<ScrobbleClientError> for ApiError {
                     None => format!("上游服务网络错误: {message}"),
                 },
             },
-            ScrobbleClientError::Database(err) => err.into(),
+            ScrobbleClientError::Database(err) => emby_app::AppError::from(err).into(),
         }
     }
 }
@@ -429,7 +367,7 @@ mod tests {
                 "Permission denied while accessing media path: a. Check the container MEDIA_GID/group_add setting.",
             ),
             (
-                emby_media::MediaError::TranscodeCapacity.into(),
+                AppError::TranscodeCapacity,
                 503,
                 "Transcode capacity reached. Please try again shortly.",
             ),
@@ -484,7 +422,7 @@ mod tests {
         assert!(!String::from_utf8_lossy(&body).contains("/private/media"));
         assert!(!String::from_utf8_lossy(&body).contains("secret"));
 
-        let orm_resp = ApiError::from(emby_db::DbError::test_sqlstate("23505")).into_response();
+        let orm_resp = ApiError::from(emby_app::test_support::unique_violation()).into_response();
         assert_eq!(orm_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let orm_body = to_bytes(orm_resp.into_body(), usize::MAX).await.unwrap();
         let orm_json: serde_json::Value = serde_json::from_slice(&orm_body).unwrap();

@@ -85,7 +85,7 @@ pub struct Delivery {
     clouddrive: Arc<emby_clouddrive::CloudDriveService>,
     relay: emby_media::strm::StrmRelayHandler,
 }
-impl crate::runtime::AppState {
+impl crate::runtime::ServiceFactory {
     pub fn delivery(
         &self,
         direct_link: Arc<DirectLinkService>,
@@ -100,9 +100,6 @@ impl crate::runtime::AppState {
     }
 }
 impl Delivery {
-    pub fn set_clouddrive(&mut self, service: Arc<emby_clouddrive::CloudDriveService>) {
-        self.clouddrive = service;
-    }
     pub async fn managed_subtitle(&self, library_id: i64, path: &str) -> bool {
         self.direct_link
             .config()

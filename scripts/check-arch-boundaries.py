@@ -113,8 +113,7 @@ B15_ALLOWED_INTERNAL = {
         "emby-scraping",
         "emby-catalog",
         "emby-playback",
-        "emby-app", "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner",
-        "emby-metadata", "emby-clouddrive",
+        "emby-app", "emby-core", "emby-dto",
     },
     "linlang-server": {
         "emby-library", "emby-scraping",
@@ -2226,7 +2225,37 @@ def scan_state_file(file, path, module, blocks, containers, fields, uses, candid
             candidates[f"{module} / {function}"]["app_state() return type"].append((path, lines[i]))
 
 
-def scan_sources(root, fields):
+def composition_violations(package, src, files):
+    for path, file in files.items():
+        relative = path.relative_to(src).as_posix()
+        forbidden = {"AppState", "ApiState"}
+        if package == "emby-api":
+            forbidden.update({"emby_db", "emby_media", "emby_metadata", "emby_scanner",
+                              "emby_library", "emby_clouddrive", "ServiceFactory", "ServiceWiring"})
+        if not ((package == "emby-app" and relative == "assembly.rs") or
+                (package == "emby-api" and relative == "router.rs")):
+            forbidden.add("HttpServices")
+        in_import = False
+        for i, name in enumerate(file.words):
+            if name == "use":
+                in_import = True
+            elif name == ";":
+                in_import = False
+            if name in forbidden:
+                yield path, file.lines[i], "b15-composition", f"{name} is forbidden in {package}/{relative}"
+            if name == "ServiceFactory" and package == "emby-app" and relative != "assembly.rs":
+                # Builder impls and imports are fine. A factory must never be a
+                # runtime field, parameter or a wrapped dependency of a worker.
+                if in_import and file.words[i + 1:i + 2] != ["as"]:
+                    continue
+                start = i
+                while start >= 2 and file.words[start - 1] == "::":
+                    start -= 2
+                if not start or file.words[start - 1] not in ("impl", "struct"):
+                    yield path, file.lines[i], "b15-composition", "inject scoped services instead of ServiceFactory"
+
+
+def scan_sources(root, fields, composition=None):
     uses, routes = defaultdict(list), {}
     candidates: dict[str, Occurrences] = defaultdict(lambda: defaultdict(list))
     for package, member in workspace_packages(root).items():
@@ -2234,6 +2263,8 @@ def scan_sources(root, fields):
             continue
         src = member / "src"
         files = production_sources(src)
+        if composition is not None:
+            composition.extend(composition_violations(package, src, files))
         scopes = crate_scopes(src, files)
         if package == "emby-api":
             routes = route_occurrences(root, files, scopes)
@@ -2586,19 +2617,10 @@ def valid_b15_snapshot(data) -> bool:
     fields = data.get("state_fields")
     if not isinstance(fields, dict) or fields.keys() != STATE_SOURCES.keys():
         return False
-    if not all(strings(value) for value in fields.values()):
+    if any(value != [] for value in fields.values()):
         return False
-    for section, size in (("state_uses", 5), ("route_edges", 3)):
-        if not isinstance(data.get(section), dict):
-            return False
-        for key, record in data[section].items():
-            parts = key.split(" / ")
-            if len(parts) != size or not all(parts) or not isinstance(record, dict):
-                return False
-            if type(record.get("count")) is not int or record["count"] < 1:
-                return False
-            if record.get("wave") not in ("W2", "W3", "W4", "W5"):
-                return False
+    if data.get("state_uses") != {} or data.get("route_edges") != {}:
+        return False
     audit = data.get("manual_audit")
     if not isinstance(audit, dict) or not strings(audit.get("limitations")) or not audit["limitations"]:
         return False
@@ -2623,9 +2645,7 @@ def b15_violations(root: Path, *, write_baseline: bool = False):
         return
     problems = list(workspace_violations(root, members, declarations))
     yield from problems
-    fields = state_declarations(root)
-    for name in sorted(STATE_SOURCES.keys() - fields.keys()):
-        yield root / STATE_SOURCES[name], 1, "b15-state-field", f"missing {name} declaration"
+    fields = {name: {} for name in STATE_SOURCES}
     if not write_baseline:
         try:
             saved = json.loads(baseline.read_text(encoding="utf-8"))
@@ -2635,10 +2655,12 @@ def b15_violations(root: Path, *, write_baseline: bool = False):
         if not valid_b15_snapshot(saved):
             yield baseline, 1, "b15-baseline", "invalid B-15 snapshot schema or workspace graph"
             return
-    if fields.keys() != STATE_SOURCES.keys() or (write_baseline and problems):
+    if write_baseline and problems:
         return
 
-    uses, routes, candidates = scan_sources(root, fields)
+    composition = []
+    uses, routes, candidates = scan_sources(root, fields, composition)
+    yield from composition
     # A refreshed reference budget must never legitimize mutual router imports.
     pairs = {}
     for key, sites in routes.items():
@@ -2649,12 +2671,15 @@ def b15_violations(root: Path, *, write_baseline: bool = False):
         path, line = pairs[a, b]
         yield path, line, "b15-mutual-routers", f"{a} <-> {b}"
     if write_baseline:
-        if mutual:
+        if composition or routes:
+            for key, sites in routes.items():
+                path, line = sites[0]
+                yield path, line, "b15-route-edge", f"cannot baseline cross-router call {key}"
             return
         edges = {edge for edge, _, _ in declarations}
         snapshot = b15_snapshot(edges, fields, uses, routes, candidates)
         if not valid_b15_snapshot(snapshot):
-            yield baseline, 1, "b15-baseline", "cannot register retired W1 debt in the W5 baseline"
+            yield baseline, 1, "b15-baseline", "cannot register retired state or router dependencies"
             return
         baseline.parent.mkdir(parents=True, exist_ok=True)
         baseline.write_text(

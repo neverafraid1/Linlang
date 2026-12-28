@@ -17,8 +17,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use emby_api::router::build_service;
-use emby_api::state::ApiState;
-use emby_app::runtime::AppState;
+use emby_app::assembly::ServiceWiring;
+use emby_app::runtime::ServiceFactory;
 use emby_core::config::AppConfig;
 use emby_db::error::DbResult;
 use emby_db::pool::{create_pool, run_migrations};
@@ -38,7 +38,7 @@ type FlushRequest = oneshot::Sender<DbResult<()>>;
 /// Coalesce the same session updates as the server workers, with an explicit
 /// flush instead of wall-clock timers. Dropping TestApp closes the control queue.
 fn start_background_workers(
-    state: AppState,
+    state: ServiceFactory,
     mut activity_rx: mpsc::Receiver<String>,
     mut playback_progress_rx: mpsc::Receiver<PlaybackProgressUpdate>,
 ) -> mpsc::Sender<FlushRequest> {
@@ -78,7 +78,7 @@ fn start_background_workers(
 }
 
 async fn persist_background_updates(
-    state: &AppState,
+    state: &ServiceFactory,
     activity: &HashSet<String>,
     progress: &HashMap<String, PlaybackProgressUpdate>,
 ) -> DbResult<()> {
@@ -123,7 +123,10 @@ async fn persist_background_updates(
 
 /// A running test application instance.
 pub struct TestApp {
-    pub(crate) state: ApiState,
+    pub(crate) state: ServiceFactory,
+    pub(crate) posterizarr: Arc<emby_app::posterizarr::PosterizarrService>,
+    pub(crate) transcode_manager: Arc<emby_media::transcode::TranscodeManager>,
+    pub(crate) clouddrive: Arc<emby_clouddrive::CloudDriveService>,
     /// Base URL of the test server (e.g. "http://127.0.0.1:54321")
     pub base_url: String,
     /// HTTP client pre-configured for this test app
@@ -171,7 +174,7 @@ impl TestApp {
     /// pointed at local mock Trakt/DuckLog endpoints.
     #[allow(dead_code)]
     pub async fn spawn_with_scrobble(
-        overrides: emby_api::scrobble::ScrobbleRuntimeOverrides,
+        overrides: emby_app::scrobble::ScrobbleRuntimeOverrides,
     ) -> Self {
         Self::spawn_inner(None, false, Some(overrides), PlaybackMode::Disabled).await
     }
@@ -233,7 +236,7 @@ impl TestApp {
     async fn spawn_inner(
         db_url_override: Option<String>,
         enable_webhooks: bool,
-        scrobble_overrides: Option<emby_api::scrobble::ScrobbleRuntimeOverrides>,
+        scrobble_overrides: Option<emby_app::scrobble::ScrobbleRuntimeOverrides>,
         playback: PlaybackMode,
     ) -> Self {
         let db_url = db_url_override.unwrap_or_else(test_database_url);
@@ -242,7 +245,7 @@ impl TestApp {
 
         let (fs_event_tx, fs_event_rx) = mpsc::channel(100);
         let (app_state, activity_rx, progress_rx) =
-            AppState::new(pool, config.clone(), fs_event_tx, None);
+            ServiceFactory::new(pool, config.clone(), fs_event_tx, None);
         emby_app::tasks::ensure_builtin_tasks(&app_state.db)
             .await
             .expect("Failed to seed built-in scheduled tasks");
@@ -258,7 +261,7 @@ impl TestApp {
             Some(overrides) => {
                 let (tx, rx) = mpsc::channel(256);
                 let scrobble_state = Arc::new(
-                    emby_api::scrobble::ScrobbleState::new_with_overrides(overrides),
+                    emby_app::scrobble::ScrobbleState::new_with_overrides(overrides),
                 );
                 (
                     app_state.with_scrobble_sender(tx),
@@ -271,7 +274,7 @@ impl TestApp {
         let (app_state, pr_queue, pr_state) = if matches!(playback, PlaybackMode::Reporting) {
             let queue = emby_app::playback_reporting::PlaybackReportingQueue::default();
             let pr_state =
-                Arc::new(emby_api::playback_reporting::PlaybackReportingState::default());
+                Arc::new(emby_app::playback_reporting::PlaybackReportingState::default());
             pr_state
                 .load_from_db(&app_state.db)
                 .await
@@ -288,28 +291,28 @@ impl TestApp {
             config.ffmpeg_path.clone(),
             config.transcode_dir.clone(),
         ));
-        let task_wiring = linlang_server::wiring::build_task_wiring(&app_state);
-        let mut api_state =
-            ApiState::new(app_state.clone(), transcode_manager).with_tasks(task_wiring.service);
+        let task_wiring = linlang_server::wiring::build_task_wiring(app_state.task_context());
+        let mut wiring = ServiceWiring::new(&app_state, transcode_manager.clone())
+            .with_tasks(task_wiring.service);
         if let Some(scrobble) = scrobble_state.as_ref() {
             scrobble
                 .reload(&app_state.scrobble_context())
                 .await
                 .expect("Failed to load scrobble state");
-            api_state = api_state.with_scrobble(Arc::clone(scrobble));
+            wiring = wiring.with_scrobble(Arc::clone(scrobble));
         }
         if let Some(pr) = pr_state.as_ref() {
-            api_state = api_state.with_playback_reporting(Arc::clone(pr));
+            wiring = wiring.with_playback_reporting(Arc::clone(pr));
         }
         let webhook_shutdown_tx = webhook_rx.map(|rx| {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            let _handle = Arc::clone(&api_state.webhooks).spawn_dispatcher(rx, shutdown_rx);
+            let _handle = Arc::clone(&wiring.webhooks).spawn_dispatcher(rx, shutdown_rx);
             shutdown_tx
         });
         let (pr_shutdown_tx, pr_handle) = match (pr_queue.clone(), pr_state) {
             (Some(queue), Some(pr)) => {
                 let (shutdown_tx, shutdown_rx) = watch::channel(false);
-                let handle = emby_api::playback_reporting::start_playback_reporting_worker(
+                let handle = emby_app::playback_reporting::start_playback_reporting_worker(
                     app_state.db.clone(),
                     pr,
                     queue,
@@ -321,7 +324,7 @@ impl TestApp {
         };
         let scrobble_shutdown_tx = scrobble_rx.zip(scrobble_state).map(|(rx, scrobble)| {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            let _handle = emby_api::scrobble::start_scrobble_dispatcher(
+            let _handle = emby_app::scrobble::start_scrobble_dispatcher(
                 app_state.scrobble_context(),
                 scrobble,
                 rx,
@@ -329,7 +332,9 @@ impl TestApp {
             );
             shutdown_tx
         });
-        let service = build_service(api_state.clone());
+        let posterizarr = wiring.posterizarr.clone();
+        let clouddrive = wiring.clouddrive.clone();
+        let service = build_service(wiring.finish());
 
         // Bind to a random OS-assigned port
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -351,7 +356,10 @@ impl TestApp {
 
         Self {
             base_url,
-            state: api_state,
+            state: app_state,
+            transcode_manager,
+            posterizarr,
+            clouddrive,
             client,
             _fs_event_rx: fs_event_rx,
             _task_rx: task_wiring.commands,

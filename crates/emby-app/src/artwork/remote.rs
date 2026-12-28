@@ -33,7 +33,7 @@ pub struct RemoteImages {
     remote_image_download_semaphore: Arc<tokio::sync::Semaphore>,
     image_http_client: Arc<ProxyHttpClientCache>,
 }
-impl crate::runtime::AppState {
+impl crate::runtime::ServiceFactory {
     pub fn remote_images(&self) -> RemoteImages {
         RemoteImages {
             store: self.image_store(),

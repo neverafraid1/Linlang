@@ -20,6 +20,8 @@ transcodes
 test-media
 media/
 **/media/
+# Rust media modules are source files, including catalog read projections.
+!crates/*/src/**/media/**/*.rs
 # .ts is also TypeScript source for the admin UI.
 **/*.mkv
 **/*.mp4

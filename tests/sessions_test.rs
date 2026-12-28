@@ -1284,7 +1284,7 @@ async fn delegated_playback_keeps_its_user_on_omitted_progress_and_stop() {
     // closed input makes FFmpeg exit immediately, retaining its output for
     // explicit cleanup without any dependence on codec availability.
     let device = f.session().await.device_id;
-    let manager = &f.app.state.transcode_manager;
+    let manager = &f.app.transcode_manager;
     let play_session = "delegated-stream";
     let mut handle = manager
         .start_hls(

@@ -114,7 +114,7 @@ async fn check_cloud_merge(app: &TestApp, token: &str) -> Result<()> {
     assert_eq!(cfg.api_token, "kept");
     assert_eq!(cfg.password, "also-kept");
     assert!(!cfg.enable_library_refresh);
-    assert_eq!(app.state.clouddrive.config(), cfg);
+    assert_eq!(app.clouddrive.config(), cfg);
     Ok(())
 }
 
@@ -237,7 +237,7 @@ async fn check_corrupt_settings(app: &TestApp, token: &str) -> Result<()> {
     check_direct_link_merge(app, token).await?;
     check_track_preferences(app, token).await?;
     let pool = &app.state.db;
-    let live = app.state.clouddrive.config();
+    let live = app.clouddrive.config();
     let activity: i64 = sqlx::query_scalar(
         "INSERT INTO playback_activity (started_at, user_id_raw, item_type, item_name)
          VALUES (now() - interval '120 days', 'user', 'Movie', 'Keep') RETURNING id",
@@ -262,7 +262,7 @@ async fn check_corrupt_settings(app: &TestApp, token: &str) -> Result<()> {
             json!({"EnablePlaybackPrefetch":true}),
         )
         .await?;
-        assert_eq!(app.state.clouddrive.config(), live);
+        assert_eq!(app.clouddrive.config(), live);
     }
     for (key, route, raw, patch) in [
         (

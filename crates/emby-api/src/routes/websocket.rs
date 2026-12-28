@@ -326,7 +326,7 @@ async fn recv_optional(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use emby_app::runtime::AppState;
+    use emby_app::runtime::ServiceFactory;
     use emby_app::runtime::SessionCache;
     use emby_core::config::AppConfig;
 
@@ -350,11 +350,8 @@ mod tests {
             server_id: "ws-auth-reverify".into(),
             web_dir: None,
         };
-        let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
-        pool.close().await;
-
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let (app, _, _) = AppState::new(pool, config, tx, None);
+        let app = ServiceFactory::isolated(config).unwrap();
+        app.db.close().await;
         let state = Sockets {
             accounts: app.accounts(),
             sessions: app.sessions(Arc::default()),

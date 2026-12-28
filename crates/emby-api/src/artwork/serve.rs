@@ -3,27 +3,28 @@ use crate::media_io::{
     LocalFileProbe, image_unavailable_response, is_image_data_error, probe_local_file,
 };
 use crate::state::SharedRenderError;
+use emby_app::artwork::assets::StoredImage as ImageRow;
 use emby_core::state::MediaResourceKind;
-use emby_db::models::ImageRow;
-use emby_db::repo::images;
+
 use futures_util::StreamExt;
 use std::io::{self, ErrorKind};
 use std::sync::Arc;
 
 pub(crate) async fn list_item_images(
-    State(state): State<ApiState>,
+    State(state): State<ArtworkRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     let Some(request_id) = parse_media_id(&id) else {
         return list_person_images(&state, auth.user_id, &id).await;
     };
-    if resolve_media_resource_kind_cached(&state.resources(), request_id).await?
+    if resolve_media_resource_kind_cached(&state.assets.resources, request_id).await?
         == Some(MediaResourceKind::Person)
     {
         return list_person_images(&state, auth.user_id, &id).await;
     }
-    let owner = require_image_owner_access(&state, auth.user_id, auth.is_admin, request_id).await?;
+    let owner =
+        require_image_owner_access(&state.assets, auth.user_id, auth.is_admin, request_id).await?;
     let rows = listed_owner_images(&state, owner).await?;
     let mut items = Vec::with_capacity(rows.len());
     for image in rows {
@@ -72,15 +73,10 @@ impl ListedImage {
 }
 
 async fn inspect_owner_images(
-    state: &ApiState,
+    state: &ArtworkRoutes,
     owner: ImageOwner,
 ) -> ApiResult<(Vec<ListedImage>, Vec<ImageRow>)> {
-    let rows = emby_db::repo::images::list_owner_images_ordered(
-        &state.db,
-        owner.storage_type,
-        owner.storage_id,
-    )
-    .await?;
+    let rows = state.assets.list(owner).await?;
     let mut listed = Vec::with_capacity(rows.len());
     let mut missing = Vec::new();
     for row in rows {
@@ -100,32 +96,16 @@ async fn inspect_owner_images(
     Ok((listed, missing))
 }
 
-async fn listed_owner_images(state: &ApiState, owner: ImageOwner) -> ApiResult<Vec<ListedImage>> {
+async fn listed_owner_images(
+    state: &ArtworkRoutes,
+    owner: ImageOwner,
+) -> ApiResult<Vec<ListedImage>> {
     let (listed, missing) = inspect_owner_images(state, owner).await?;
     if missing.is_empty() {
         return Ok(listed);
     }
 
-    let mut removed = false;
-    for row in missing {
-        match emby_db::repo::images::delete_missing_file_record(
-            &state.db,
-            row.id,
-            &row.path,
-            owner.storage_type,
-            owner.storage_id,
-        )
-        .await
-        {
-            Ok(deleted) => removed |= deleted,
-            Err(error) => {
-                tracing::warn!(image_id = row.id, %error, "Cannot remove stale image record");
-            }
-        }
-    }
-    if removed {
-        state.media_cache.invalidate_media_read_cache().await;
-    }
+    state.assets.prune_missing(owner, &missing).await;
     // Deletion compacts indexes. Even a failed comparison can mean another
     // request already deleted or replaced the row, so read one final snapshot.
     let (current, _) = inspect_owner_images(state, owner).await?;
@@ -176,7 +156,7 @@ pub(crate) struct ItemImagePath {
 
 pub(crate) async fn serve_item_image(
     method: Method,
-    State(state): State<ApiState>,
+    State(state): State<ArtworkRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     headers: HeaderMap,
     Path(path): Path<ItemImagePath>,
@@ -203,7 +183,7 @@ pub(crate) async fn serve_item_image(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_image(
-    state: &ApiState,
+    state: &ArtworkRoutes,
     user_id: Uuid,
     is_admin: bool,
     id: &str,
@@ -218,7 +198,7 @@ pub(super) async fn serve_image(
         return serve_unresolved_item_image(state, user_id, id, include_body, &q, request_headers)
             .await;
     };
-    let kind = match resolve_media_resource_kind_cached(&state.resources(), item_id).await {
+    let kind = match resolve_media_resource_kind_cached(&state.assets.resources, item_id).await {
         Ok(Some(MediaResourceKind::Person)) => {
             return serve_unresolved_item_image(
                 state,
@@ -283,7 +263,7 @@ pub(super) async fn serve_image(
 }
 
 struct ItemImageRequest<'a> {
-    state: &'a ApiState,
+    state: &'a ArtworkRoutes,
     user_id: Uuid,
     is_admin: bool,
     q: &'a ImageQuery,
@@ -300,7 +280,7 @@ impl ItemImageRequest<'_> {
         index: i32,
     ) -> ApiResult<Response> {
         let not_found = || ApiError::NotFound(format!("Item or library {item_id} not found"));
-        let cache_epoch = self.state.media_cache.catalog_media_cache_epoch();
+        let cache_epoch = self.state.assets.media_cache.catalog_media_cache_epoch();
         let target = if let Some(cached) =
             self.state
                 .cached_media_version_image_target(item_id, image_type, index, cache_epoch)
@@ -308,11 +288,13 @@ impl ItemImageRequest<'_> {
             cached
         } else {
             let target = Arc::new(
-                images::get_media_version_image_target(&self.state.db, item_id, image_type, index)
+                self.state
+                    .assets
+                    .version(item_id, image_type, index)
                     .await?
                     .ok_or_else(not_found)?,
             );
-            if self.state.media_cache.catalog_media_cache_epoch() == cache_epoch {
+            if self.state.assets.media_cache.catalog_media_cache_epoch() == cache_epoch {
                 self.state.cache_media_version_image_target(
                     item_id,
                     image_type,
@@ -324,15 +306,23 @@ impl ItemImageRequest<'_> {
             target
         };
         if self.user_id.is_nil() {
-            if !can_access_library(self.state.catalog_access(), self.user_id, target.library_id)
-                .await?
+            if !can_access_library(
+                self.state.assets.catalog_access(),
+                self.user_id,
+                target.library_id,
+            )
+            .await
+            .map_err(emby_app::AppError::from)?
             {
                 return Err(not_found());
             }
         } else {
-            let access =
-                crate::access::UserAccessContext::load(self.state.catalog_access(), self.user_id)
-                    .await?;
+            let access = crate::access::UserAccessContext::load(
+                self.state.assets.catalog_access(),
+                self.user_id,
+            )
+            .await
+            .map_err(emby_app::AppError::from)?;
             if !access.can_view_item_fields(
                 target.library_id,
                 target.official_rating.as_deref(),
@@ -380,21 +370,18 @@ impl ItemImageRequest<'_> {
         index: i32,
     ) -> ApiResult<Response> {
         let owner = require_image_owner_access_for_kind(
-            self.state,
+            &self.state.assets,
             self.user_id,
             self.is_admin,
             item_id,
             Some(kind),
         )
         .await?;
-        let row = images::get_owner_image(
-            &self.state.db,
-            owner.storage_type,
-            owner.storage_id,
-            image_type,
-            index,
-        )
-        .await?;
+        let row = self
+            .state
+            .assets
+            .owner_image(owner, image_type, index)
+            .await?;
         if let Some(img) = row
             && let Some(response) = self.serve_row(owner.storage_type, &img).await
         {
@@ -436,49 +423,25 @@ impl ItemImageRequest<'_> {
         {
             StoredImageOutcome::Served(response) => Some(response),
             StoredImageOutcome::Missing => {
-                cleanup_missing_image_record(&self.state.image_store(), owner_type, img).await;
+                self.state
+                    .assets
+                    .prune_missing(
+                        ImageOwner {
+                            storage_type: owner_type,
+                            storage_id: img.item_id,
+                        },
+                        std::slice::from_ref(img),
+                    )
+                    .await;
                 None
             }
         }
     }
 }
 
-fn resolve_external_list_image_target<'a>(
-    item: &'a emby_db::models::ExternalListItemRow,
-    image_type: &str,
-    index: i32,
-) -> Option<(&'a str, String)> {
-    if index != 0 {
-        return None;
-    }
-    if image_type.eq_ignore_ascii_case("Primary") {
-        let url = item
-            .poster_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|url| !url.is_empty())?;
-        return Some((
-            url,
-            emby_catalog::charts::external_item_primary_image_tag(item.id, url),
-        ));
-    }
-    if image_type.eq_ignore_ascii_case("Backdrop") {
-        let url = item
-            .backdrop_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|url| !url.is_empty())?;
-        return Some((
-            url,
-            emby_catalog::charts::external_item_backdrop_image_tag(item.id, url),
-        ));
-    }
-    None
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn serve_external_list_item_image(
-    state: &ApiState,
+    state: &ArtworkRoutes,
     user_id: Uuid,
     is_admin: bool,
     item_id: i64,
@@ -488,40 +451,22 @@ async fn serve_external_list_item_image(
     request_headers: &HeaderMap,
     include_body: bool,
 ) -> Option<Response> {
-    let (item, list) = match emby_db::repo::external_lists::get_item_by_id(&state.db, item_id).await
+    let (remote_url, tag) = match state
+        .assets
+        .external(user_id, is_admin, item_id, image_type, index)
+        .await
     {
-        Ok(Some(pair)) => pair,
-        Ok(None) => return None,
-        Err(error) => return Some(crate::ApiError::from(error).into_response()),
-    };
-    match emby_catalog::charts::can_access_external_list_virtual_item(
-        state.catalog_access(),
-        user_id,
-        is_admin,
-        &list,
-    )
-    .await
-    {
-        Ok(true) => {}
-        Ok(false) => {
+        Ok(ExternalArtwork::Unknown) => return None,
+        Ok(ExternalArtwork::Missing) => {
             return Some(missing_image_response(
                 &item_id.to_string(),
                 image_type,
                 include_body,
             ));
         }
-        Err(error) => return Some(crate::ApiError::from(error).into_response()),
-    }
-
-    let Some((remote_url, tag)) = resolve_external_list_image_target(&item, image_type, index)
-    else {
-        return Some(missing_image_response(
-            &item_id.to_string(),
-            image_type,
-            include_body,
-        ));
+        Ok(ExternalArtwork::Remote(url, tag)) => (url, tag),
+        Err(e) => return Some(ApiError::from(e).into_response()),
     };
-
     let cache_control = if q.matches_current_tag(&tag) {
         IMAGE_CACHE_CONTROL_IMMUTABLE
     } else {
@@ -533,7 +478,7 @@ async fn serve_external_list_item_image(
         return Some(not_modified);
     }
 
-    let mut response = proxy_remote_image_response(&state.images.remote, remote_url).await;
+    let mut response = proxy_remote_image_response(&state.images.remote, &remote_url).await;
     if response.status() == StatusCode::OK {
         if let Ok(etag_val) = axum::http::HeaderValue::from_str(&quoted_etag(&tag)) {
             response.headers_mut().insert(header::ETAG, etag_val);
@@ -551,7 +496,7 @@ async fn serve_external_list_item_image(
 }
 
 pub(super) async fn serve_unresolved_item_image(
-    state: &ApiState,
+    state: &ArtworkRoutes,
     user_id: Uuid,
     id: &str,
     include_body: bool,
@@ -577,7 +522,7 @@ pub(super) enum LocalImageOutcome {
 }
 
 pub(crate) async fn serve_stored_image_row(
-    state: &ApiState,
+    state: &ArtworkRoutes,
     user_id: Uuid,
     img: &ImageRow,
     q: &ImageQuery,
@@ -608,7 +553,7 @@ pub(crate) async fn serve_stored_image_row(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_local_image_file(
-    state: &ApiState,
+    state: &ArtworkRoutes,
     user_id: Uuid,
     path: &FsPath,
     tag: &str,
@@ -644,7 +589,7 @@ pub(super) fn positive_dimensions(width: Option<i32>, height: Option<i32>) -> Op
 impl ImageFile<'_> {
     async fn dimensions(
         &self,
-        state: &ApiState,
+        state: &ArtworkRoutes,
         q: &ImageQuery,
     ) -> Result<Option<(u32, u32)>, image::ImageError> {
         let stored = self
@@ -658,14 +603,10 @@ impl ImageFile<'_> {
         }
 
         let path = self.path.to_path_buf();
-        let dims = tokio::task::spawn_blocking(move || {
-            emby_metadata::images::read_image_dimensions_from_file_with_limits(&path)
-        })
-        .await
-        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))??;
+        let dims = read_dimensions(path).await?;
         state.cache_image_dimensions(self.tag.to_owned(), dims);
         if let Some(row) = self.row {
-            backfill_dimensions(state, row, dims);
+            backfill_dimensions(&state.assets, row, dims);
         }
         Ok(Some(dims))
     }
@@ -694,7 +635,7 @@ impl ImageFile<'_> {
 
     async fn serve(
         &self,
-        state: &ApiState,
+        state: &ArtworkRoutes,
         user_id: Uuid,
         q: &ImageQuery,
         request_headers: &HeaderMap,
@@ -764,7 +705,7 @@ impl ImageFile<'_> {
 
     async fn render_variant(
         &self,
-        state: &ApiState,
+        state: &ArtworkRoutes,
         user_id: Uuid,
         key: &str,
         plan: RenderPlan,
@@ -854,30 +795,8 @@ async fn stream_original(path: &FsPath, size: Option<u64>) -> io::Result<(Body, 
     Ok((body, length))
 }
 
-fn backfill_dimensions(state: &ApiState, row: &ImageRow, (w, h): (u32, u32)) {
-    let (Ok(width), Ok(height)) = (i32::try_from(w), i32::try_from(h)) else {
-        return;
-    };
-    let db = state.db.clone();
-    let id = row.id;
-    let tag = row.tag.clone();
-    let path = row.path.clone();
-    tokio::spawn(async move {
-        if let Err(error) =
-            images::backfill_dimensions_if_missing(&db, id, &tag, &path, width, height).await
-        {
-            tracing::debug!(image_id = id, %error, "Cannot backfill image dimensions");
-        }
-    });
-}
-
-pub(super) struct ChapterImageAsset {
-    pub(super) path: PathBuf,
-    pub(super) tag: String,
-}
-
 pub(super) async fn serve_chapter_image(
-    state: &ApiState,
+    state: &ArtworkRoutes,
     user_id: Uuid,
     item_id: i64,
     index: i32,
@@ -885,7 +804,7 @@ pub(super) async fn serve_chapter_image(
     request_headers: &HeaderMap,
     include_body: bool,
 ) -> ApiResult<Option<Response>> {
-    let Some(asset) = chapter_image_asset(state, item_id, index).await? else {
+    let Some(asset) = chapter_image_asset(&state.assets, item_id, index).await? else {
         return Ok(None);
     };
     let outcome = serve_local_image_file(
@@ -908,50 +827,6 @@ pub(super) async fn serve_chapter_image(
             &error,
         )),
     })
-}
-
-pub(super) async fn chapter_image_asset(
-    state: &ApiState,
-    item_id: i64,
-    index: i32,
-) -> ApiResult<Option<ChapterImageAsset>> {
-    let Some(index) = usize::try_from(index).ok() else {
-        return Ok(None);
-    };
-    let Some(item) = emby_db::repo::items::get_by_id(&state.db, item_id).await? else {
-        return Ok(None);
-    };
-    let Some(chapter) = item
-        .chapters
-        .as_array()
-        .and_then(|chapters| chapters.get(index))
-    else {
-        return Ok(None);
-    };
-    let Some(path) = chapter
-        .get("ImagePath")
-        .and_then(Value::as_str)
-        .filter(|path| !path.is_empty())
-    else {
-        return Ok(None);
-    };
-    let path = PathBuf::from(path);
-    let chapter_cache_dir = state
-        .config
-        .cache_dir
-        .join("chapters")
-        .join(item_id.to_string());
-    if !path.starts_with(&chapter_cache_dir) {
-        tracing::warn!(item_id = %item_id, path = %path.display(), "Ignoring chapter image outside its cache directory");
-        return Ok(None);
-    }
-    let tag = chapter
-        .get("ImageTag")
-        .and_then(Value::as_str)
-        .filter(|tag| !tag.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| stable_tag(&path.to_string_lossy()));
-    Ok(Some(ChapterImageAsset { path, tag }))
 }
 
 pub(super) fn missing_image_response(

@@ -1,0 +1,636 @@
+//! Artwork ownership, access checks and storage projections.
+use super::remote::RemoteImages;
+use crate::{
+    AppError, AppResult,
+    image_store::{
+        ImageDimensions, ImageStore, ImageStoreContext, format_from_content_type,
+        remove_unreferenced_image_paths,
+    },
+    resource_ids::{ResourceLookup, parse_media_id, resolve_media_resource_kind_cached},
+};
+use emby_catalog::{access::can_access_library, presentation::stable_tag};
+use emby_db::repo::{
+    images,
+    people::{self, ConditionalLocalImageUpdate},
+};
+use serde_json::Value;
+use std::path::PathBuf;
+use uuid::Uuid;
+
+pub const MAX_RENDER_DIMENSION: u32 = emby_metadata::images::MAX_RENDER_DIMENSION;
+pub const MAX_STORED_IMAGE_BYTES: u64 = emby_metadata::images::MAX_STORED_IMAGE_BYTES;
+#[derive(Clone)]
+pub struct Artwork {
+    db: emby_db::PgPool,
+    access: emby_catalog::access::CatalogAccess,
+    pub resources: ResourceLookup,
+    pub store: ImageStore,
+    pub remote: RemoteImages,
+    pub media_cache: emby_catalog::MediaReadCache,
+    pub cache_dir: PathBuf,
+    jobs: crate::runtime::JobRuntime,
+}
+impl crate::runtime::ServiceFactory {
+    pub fn artwork(&self, remote: RemoteImages) -> Artwork {
+        Artwork {
+            db: self.db.clone(),
+            access: emby_catalog::access::CatalogAccess::new(
+                self.db.clone(),
+                self.authorization.clone(),
+            ),
+            resources: self.resources(),
+            store: remote.store.clone(),
+            remote,
+            media_cache: self.media_cache.clone(),
+            cache_dir: self.config.cache_dir.clone(),
+            jobs: self.jobs.clone(),
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub struct StoredImage {
+    pub id: i64,
+    pub item_id: i64,
+    pub owner_type: Option<String>,
+    pub image_type: String,
+    pub image_index: i32,
+    pub path: String,
+    pub tag: String,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub size: Option<i64>,
+    pub format: Option<String>,
+}
+impl From<emby_db::models::ImageRow> for StoredImage {
+    fn from(row: emby_db::models::ImageRow) -> Self {
+        Self {
+            id: row.id,
+            item_id: row.item_id,
+            owner_type: row.owner_type,
+            image_type: row.image_type,
+            image_index: row.image_index,
+            path: row.path,
+            tag: row.tag,
+            width: row.width,
+            height: row.height,
+            size: row.size,
+            format: row.format,
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub struct VersionArtwork {
+    pub entity_id: i64,
+    pub library_id: i64,
+    pub item_type: String,
+    pub official_rating: Option<String>,
+    pub tags: Value,
+    pub image: Option<StoredImage>,
+}
+impl From<images::MediaVersionImageTarget> for VersionArtwork {
+    fn from(row: images::MediaVersionImageTarget) -> Self {
+        Self {
+            entity_id: row.entity_id,
+            library_id: row.library_id,
+            item_type: row.item_type,
+            official_rating: row.official_rating,
+            tags: row.tags,
+            image: row.image.map(Into::into),
+        }
+    }
+}
+/// The API addresses media through a version Item ID, while artwork belongs to
+/// its canonical entity. Non-media owners keep their own storage identity.
+#[derive(Clone, Copy)]
+pub struct ImageOwner {
+    pub storage_type: &'static str,
+    pub storage_id: i64,
+}
+
+impl ImageStoreContext for Artwork {
+    fn store(&self) -> ImageStore {
+        self.store.clone()
+    }
+
+    async fn validate_image(&self, body: bytes::Bytes) -> crate::AppResult<ImageDimensions> {
+        let permit = self.remote.acquire_image_render_permit().await?;
+        crate::image_store::validate_and_measure_image(body, permit).await
+    }
+}
+
+pub async fn resolve_image_owner_result(state: &Artwork, id: i64) -> AppResult<ImageOwner> {
+    let not_found = || AppError::NotFound(format!("Item or library {id} not found"));
+    match resolve_media_resource_kind_cached(&state.resources, id).await? {
+        Some(emby_core::state::MediaResourceKind::MediaVersion) => {
+            let entity_id = emby_db::repo::items::entity_id_for_version(&state.db, id)
+                .await?
+                .ok_or_else(not_found)?;
+            Ok(ImageOwner {
+                storage_type: "Entity",
+                storage_id: entity_id,
+            })
+        }
+        Some(emby_core::state::MediaResourceKind::Library) => Ok(ImageOwner {
+            storage_type: "Library",
+            storage_id: id,
+        }),
+        Some(emby_core::state::MediaResourceKind::Collection) => Ok(ImageOwner {
+            storage_type: "Collection",
+            storage_id: id,
+        }),
+        Some(emby_core::state::MediaResourceKind::Genre) => Ok(ImageOwner {
+            storage_type: "Genre",
+            storage_id: id,
+        }),
+        Some(emby_core::state::MediaResourceKind::Person) => Ok(ImageOwner {
+            storage_type: "Person",
+            storage_id: id,
+        }),
+        Some(emby_core::state::MediaResourceKind::Playlist) | None => Err(not_found()),
+    }
+}
+
+pub async fn resolve_image_owner_from_str(state: &Artwork, id: &str) -> AppResult<ImageOwner> {
+    if let Some(parsed) = parse_media_id(id) {
+        return resolve_image_owner_result(state, parsed).await;
+    }
+    if let Some(person) = emby_db::repo::people::get_by_identity(&state.db, id).await? {
+        return Ok(ImageOwner {
+            storage_type: "Person",
+            storage_id: person.id,
+        });
+    }
+    Err(AppError::ValidationError("Invalid item ID".into()))
+}
+
+pub fn parse_image_owner_id(id: &str) -> AppResult<i64> {
+    parse_media_id(id).ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))
+}
+
+pub async fn require_image_owner_access(
+    state: &Artwork,
+    user_id: Uuid,
+    is_admin: bool,
+    id: i64,
+) -> AppResult<ImageOwner> {
+    let kind = resolve_media_resource_kind_cached(&state.resources, id).await?;
+    require_image_owner_access_for_kind(state, user_id, is_admin, id, kind).await
+}
+
+pub async fn require_image_owner_access_for_kind(
+    state: &Artwork,
+    user_id: Uuid,
+    is_admin: bool,
+    id: i64,
+    kind: Option<emby_core::state::MediaResourceKind>,
+) -> AppResult<ImageOwner> {
+    let pool = &state.db;
+    let not_found = || AppError::NotFound(format!("Item or library {id} not found"));
+    match kind {
+        Some(emby_core::state::MediaResourceKind::MediaVersion) => {
+            let item = emby_db::repo::items::get_by_id(pool, id)
+                .await?
+                .ok_or_else(not_found)?;
+            let allowed = if user_id.is_nil() {
+                can_access_library(state.catalog_access(), user_id, item.library_id).await?
+            } else {
+                match emby_catalog::access::require_item_row_access(
+                    state.catalog_access(),
+                    user_id,
+                    &item,
+                )
+                .await
+                {
+                    Ok(()) => true,
+                    Err(emby_db::DbError::NotFound(_)) => false,
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            if allowed {
+                Ok(ImageOwner {
+                    storage_type: "Entity",
+                    storage_id: item.entity_id,
+                })
+            } else {
+                Err(not_found())
+            }
+        }
+        Some(emby_core::state::MediaResourceKind::Library) => {
+            if can_access_library(state.catalog_access(), user_id, id).await? {
+                Ok(ImageOwner {
+                    storage_type: "Library",
+                    storage_id: id,
+                })
+            } else {
+                Err(not_found())
+            }
+        }
+        Some(emby_core::state::MediaResourceKind::Collection) => {
+            let collection = emby_db::repo::collections::get_by_id(pool, id)
+                .await?
+                .ok_or_else(not_found)?;
+            if is_admin || user_id.is_nil() || collection.user_id == Some(user_id) {
+                return Ok(ImageOwner {
+                    storage_type: "Collection",
+                    storage_id: id,
+                });
+            }
+            if collection.user_id.is_none() {
+                let access =
+                    emby_catalog::access::UserAccessContext::load(state.catalog_access(), user_id)
+                        .await?;
+                if access.is_admin {
+                    return Ok(ImageOwner {
+                        storage_type: "Collection",
+                        storage_id: id,
+                    });
+                }
+                if access.visible_library_ids.is_empty() {
+                    return Err(not_found());
+                }
+                if let Some(ext_list) =
+                    emby_db::repo::external_lists::get_by_target_collection_id(pool, id).await?
+                {
+                    if emby_catalog::charts::external_collection_scope(
+                        pool,
+                        user_id,
+                        is_admin,
+                        &collection,
+                        ext_list.source_library_ids.as_deref(),
+                        &access,
+                    )
+                    .await?
+                    .is_some()
+                    {
+                        return Ok(ImageOwner {
+                            storage_type: "Collection",
+                            storage_id: id,
+                        });
+                    }
+                    return Err(not_found());
+                }
+                let browse = emby_db::repo::collections::browse_page(
+                    pool,
+                    &emby_db::repo::collections::CollectionBrowseQuery {
+                        viewer_user_id: user_id,
+                        is_admin: false,
+                        visible_library_ids: &access.visible_library_ids,
+                        policy: access.visibility_policy(),
+                        collection_ids: &[id],
+                        requested_item_ids: &[],
+                        exclude_tokens: &[],
+                        include_user_data: false,
+                        is_favorite: None,
+                        search_term: None,
+                        enable_chinese_search: false,
+                        enable_pinyin_sort: false,
+                        name_starts_with: None,
+                        name_starts_with_or_greater: None,
+                        name_less_than: None,
+                        sort_by: None,
+                        sort_order: None,
+                        start_index: 0,
+                        limit: Some(0),
+                    },
+                )
+                .await?;
+                if browse.total_count > 0 {
+                    return Ok(ImageOwner {
+                        storage_type: "Collection",
+                        storage_id: id,
+                    });
+                }
+            }
+            Err(not_found())
+        }
+        Some(emby_core::state::MediaResourceKind::Genre) => Ok(ImageOwner {
+            storage_type: "Genre",
+            storage_id: id,
+        }),
+        Some(
+            emby_core::state::MediaResourceKind::Playlist
+            | emby_core::state::MediaResourceKind::Person,
+        )
+        | None => Err(not_found()),
+    }
+}
+pub struct ChapterImageAsset {
+    pub path: PathBuf,
+    pub tag: String,
+}
+
+pub async fn chapter_image_asset(
+    state: &Artwork,
+    item_id: i64,
+    index: i32,
+) -> AppResult<Option<ChapterImageAsset>> {
+    let Some(index) = usize::try_from(index).ok() else {
+        return Ok(None);
+    };
+    let Some(item) = emby_db::repo::items::get_by_id(&state.db, item_id).await? else {
+        return Ok(None);
+    };
+    let Some(chapter) = item
+        .chapters
+        .as_array()
+        .and_then(|chapters| chapters.get(index))
+    else {
+        return Ok(None);
+    };
+    let Some(path) = chapter
+        .get("ImagePath")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+    else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(path);
+    let chapter_cache_dir = state.cache_dir.join("chapters").join(item_id.to_string());
+    if !path.starts_with(&chapter_cache_dir) {
+        tracing::warn!(item_id = %item_id, path = %path.display(), "Ignoring chapter image outside its cache directory");
+        return Ok(None);
+    }
+    let tag = chapter
+        .get("ImageTag")
+        .and_then(Value::as_str)
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| stable_tag(&path.to_string_lossy()));
+    Ok(Some(ChapterImageAsset { path, tag }))
+}
+
+fn resolve_external_list_image_target<'a>(
+    item: &'a emby_db::models::ExternalListItemRow,
+    image_type: &str,
+    index: i32,
+) -> Option<(&'a str, String)> {
+    if index != 0 {
+        return None;
+    }
+    if image_type.eq_ignore_ascii_case("Primary") {
+        let url = item
+            .poster_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())?;
+        return Some((
+            url,
+            emby_catalog::charts::external_item_primary_image_tag(item.id, url),
+        ));
+    }
+    if image_type.eq_ignore_ascii_case("Backdrop") {
+        let url = item
+            .backdrop_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())?;
+        return Some((
+            url,
+            emby_catalog::charts::external_item_backdrop_image_tag(item.id, url),
+        ));
+    }
+    None
+}
+
+pub fn backfill_dimensions(state: &Artwork, row: &StoredImage, (w, h): (u32, u32)) {
+    let (Ok(width), Ok(height)) = (i32::try_from(w), i32::try_from(h)) else {
+        return;
+    };
+    let db = state.db.clone();
+    let id = row.id;
+    let tag = row.tag.clone();
+    let path = row.path.clone();
+    if let Err(error) = state.jobs.spawn_owned(async move {
+        if let Err(error) =
+            images::backfill_dimensions_if_missing(&db, id, &tag, &path, width, height).await
+        {
+            tracing::debug!(image_id = id, %error, "Cannot backfill image dimensions");
+        }
+    }) {
+        tracing::debug!(%error,"Dimension backfill skipped during shutdown");
+    }
+}
+
+pub async fn clear_missing_portrait(state: &Artwork, identity: Option<&str>, path: &str) {
+    if let Some(key) = identity
+        && let Err(error) = people::clear_missing_local_image(&state.db, key, path).await
+    {
+        tracing::warn!(person = key, %error, "Cannot clear missing person image reference");
+    }
+}
+
+/// Preserve the nullable database values separately from any derived cache tag.
+#[derive(Clone)]
+pub struct RemotePortrait {
+    pub identity_key: Option<String>,
+    pub image_path: Option<String>,
+    pub image_url: String,
+    pub primary_image_tag: Option<String>,
+}
+
+impl RemotePortrait {
+    pub fn cache_tag(&self) -> String {
+        // A tag belonging to a missing local file cannot identify remote bytes.
+        self.primary_image_tag
+            .as_ref()
+            .filter(|_| self.image_path.is_none())
+            .cloned()
+            .unwrap_or_else(|| stable_tag(&self.image_url))
+    }
+
+    pub async fn is_current(&self, state: &Artwork) -> AppResult<bool> {
+        let Some(key) = self.identity_key.as_deref() else {
+            return Ok(true);
+        };
+        let current = people::get_by_identity(&state.db, key).await?;
+        Ok(current.is_some_and(|row| {
+            row.image_path == self.image_path
+                && row.image_url.as_deref() == Some(self.image_url.as_str())
+                && row.primary_image_tag == self.primary_image_tag
+        }))
+    }
+
+    /// Return false if a newer portrait won and the caller must reload it.
+    pub async fn publish_bytes(
+        &self,
+        state: &Artwork,
+        bytes: bytes::Bytes,
+        mime: &'static str,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> AppResult<(String, AppResult<bool>)> {
+        let owner = state.clone();
+        let portrait = self.clone();
+        state
+            .jobs
+            .run_owned(async move {
+                let _guard = guard;
+                let image = emby_metadata::images::TaggedImage::new(&bytes);
+                let tag = image.tag().to_owned();
+                Ok((tag, portrait.publish(&owner, image, mime).await))
+            })
+            .await
+    }
+    async fn publish(
+        &self,
+        state: &Artwork,
+        image: emby_metadata::images::TaggedImage<'_>,
+        mime: &str,
+    ) -> AppResult<bool> {
+        let Some(identity_key) = self.identity_key.as_deref() else {
+            return Ok(true);
+        };
+        let stored = image
+            .store(&state.cache_dir, Some(mime), format_from_content_type(mime))
+            .await?;
+        let path = stored.path.to_string_lossy().into_owned();
+        let result = people::set_local_image_if_unchanged(
+            &state.db,
+            identity_key,
+            self.image_path.as_deref(),
+            Some(self.image_url.as_str()),
+            self.primary_image_tag.as_deref(),
+            &path,
+            &stored.tag,
+        )
+        .await?;
+        match result {
+            ConditionalLocalImageUpdate::Updated(previous) => {
+                if let Some(old_path) = previous.filter(|old| old != &path) {
+                    remove_unreferenced_image_paths(&state.store, &[old_path]).await;
+                }
+                Ok(true)
+            }
+            ConditionalLocalImageUpdate::Stale => {
+                // Shared blobs are reclaimed by the pruner after its grace
+                // period. Never unlink a path another writer may be adopting.
+                remove_unreferenced_image_paths(&state.store, &[path]).await;
+                Ok(false)
+            }
+        }
+    }
+}
+
+pub enum ExternalArtwork {
+    Unknown,
+    Missing,
+    Remote(String, String),
+}
+impl Artwork {
+    pub fn catalog_access(&self) -> emby_catalog::access::AccessService<'_> {
+        self.access.service()
+    }
+    pub async fn external(
+        &self,
+        user: Uuid,
+        admin: bool,
+        id: i64,
+        kind: &str,
+        index: i32,
+    ) -> AppResult<ExternalArtwork> {
+        let Some((item, list)) =
+            emby_db::repo::external_lists::get_item_by_id(&self.db, id).await?
+        else {
+            return Ok(ExternalArtwork::Unknown);
+        };
+        if emby_catalog::charts::can_access_external_list_virtual_item(
+            self.catalog_access(),
+            user,
+            admin,
+            &list,
+        )
+        .await?
+            && let Some((url, tag)) = resolve_external_list_image_target(&item, kind, index)
+        {
+            return Ok(ExternalArtwork::Remote(url.to_owned(), tag));
+        }
+        Ok(ExternalArtwork::Missing)
+    }
+    pub async fn owner_image(
+        &self,
+        owner: ImageOwner,
+        kind: &str,
+        index: i32,
+    ) -> AppResult<Option<StoredImage>> {
+        Ok(
+            images::get_owner_image(&self.db, owner.storage_type, owner.storage_id, kind, index)
+                .await?
+                .map(Into::into),
+        )
+    }
+    pub async fn version(
+        &self,
+        id: i64,
+        kind: &str,
+        index: i32,
+    ) -> AppResult<Option<VersionArtwork>> {
+        Ok(
+            images::get_media_version_image_target(&self.db, id, kind, index)
+                .await?
+                .map(Into::into),
+        )
+    }
+    pub async fn list(&self, owner: ImageOwner) -> AppResult<Vec<StoredImage>> {
+        Ok(
+            images::list_owner_images_ordered(&self.db, owner.storage_type, owner.storage_id)
+                .await?
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        )
+    }
+    pub async fn prune_missing(&self, owner: ImageOwner, missing: &[StoredImage]) {
+        let mut removed = false;
+        for row in missing {
+            match images::delete_missing_file_record(
+                &self.db,
+                row.id,
+                &row.path,
+                owner.storage_type,
+                owner.storage_id,
+            )
+            .await
+            {
+                Ok(deleted) => removed |= deleted,
+                Err(error) => {
+                    tracing::warn!(image_id=row.id,%error,"Cannot remove stale image record")
+                }
+            }
+        }
+        if removed {
+            self.media_cache.invalidate_media_read_cache().await;
+        }
+    }
+    pub async fn reorder(
+        &self,
+        owner: ImageOwner,
+        kind: &str,
+        index: i32,
+        new_index: i32,
+    ) -> AppResult<()> {
+        if !images::swap_owner_image_index(
+            &self.db,
+            owner.storage_type,
+            owner.storage_id,
+            kind,
+            index,
+            new_index,
+        )
+        .await?
+        {
+            return Err(AppError::NotFound("Image not found".into()));
+        }
+        self.media_cache.invalidate_media_read_cache().await;
+        Ok(())
+    }
+    pub async fn clear_auto_primary(&self, id: i64) -> AppResult<()> {
+        emby_catalog::taxonomy::clear_genre_auto_primary(&self.db, id).await?;
+        Ok(())
+    }
+}
+pub async fn read_dimensions(path: PathBuf) -> Result<(u32, u32), image::ImageError> {
+    tokio::task::spawn_blocking(move || {
+        emby_metadata::images::read_image_dimensions_from_file_with_limits(&path)
+    })
+    .await
+    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
+}

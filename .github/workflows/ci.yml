@@ -178,6 +178,8 @@ jobs:
           cargo clippy -p emby-media --all-targets --no-default-features --locked -- -D warnings
           cargo test -p emby-playback --locked
           cargo test -p emby-catalog --locked
+          cargo test -p emby-scraping --locked
+          cargo test -p emby-library --locked
           cargo check -p emby-app --locked
           cargo check -p emby-api --locked
           cargo check -p linlang-server --no-default-features --locked

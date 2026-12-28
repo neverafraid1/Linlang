@@ -205,12 +205,10 @@ async fn keyed_locks_serialize_same_cache_miss() {
 
 #[tokio::test]
 async fn has_active_playback_expires_stale_uncaught_disconnects() {
-    use super::ApiState;
-    use emby_app::runtime::AppState;
+    use emby_app::runtime::ServiceFactory;
     use emby_core::config::AppConfig;
-    use emby_media::transcode::TranscodeManager;
+
     use emby_playback::{PLAYBACK_ACTIVE_RUNTIME_TTL, PlaybackRuntimeSnapshot};
-    use std::sync::Arc;
 
     let config = AppConfig {
         database_url: "postgres://localhost/unused".into(),
@@ -228,14 +226,11 @@ async fn has_active_playback_expires_stale_uncaught_disconnects() {
         server_id: "active-playback-ttl-test".into(),
         web_dir: None,
     };
-    let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
-    let transcode = TranscodeManager::new(config.ffmpeg_path.clone(), config.transcode_dir.clone());
-    let (tx, _rx) = tokio::sync::mpsc::channel(1);
-    let (app, _, _) = AppState::new(pool, config, tx, None);
-    let state = ApiState::new(app, Arc::new(transcode));
+    let app = ServiceFactory::isolated(config).unwrap();
+    let state = app.isolated_wiring();
 
     let now = std::time::Instant::now();
-    assert!(!state.has_active_playback_at(now));
+    assert!(!state.playback.has_active_playback_at(now));
 
     state.playback.activate(
         "sess-1",
@@ -248,9 +243,9 @@ async fn has_active_playback_expires_stale_uncaught_disconnects() {
             ..Default::default()
         },
     );
-    assert!(state.has_active_playback_at(now));
+    assert!(state.playback.has_active_playback_at(now));
     assert!(
-        !state.has_active_playback_at(
+        !state.playback.has_active_playback_at(
             now + PLAYBACK_ACTIVE_RUNTIME_TTL + std::time::Duration::from_secs(1)
         ),
         "uncleanly disconnected playback must expire so background DB polling can go idle"
@@ -260,7 +255,7 @@ async fn has_active_playback_expires_stale_uncaught_disconnects() {
 #[test]
 fn image_target_cache_enforces_epoch_ttl_capacity_and_eviction() {
     use super::ImageTargetCache;
-    use emby_db::repo::images::MediaVersionImageTarget;
+    use emby_app::artwork::assets::VersionArtwork as MediaVersionImageTarget;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 

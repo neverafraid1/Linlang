@@ -2,7 +2,7 @@ use crate::{
     ApiError, ApiResult,
     artwork::{ImageQuery, StoredImageOutcome, serve_person_image, serve_stored_image_row},
     middleware::auth::AuthenticatedUser,
-    state::ApiState,
+    state::ArtworkRoutes,
 };
 use axum::{
     Json, Router,
@@ -16,7 +16,7 @@ use emby_app::browse::{
     Browse,
     taxonomy::{self, TaxonomyQuery},
 };
-pub fn router() -> Router<ApiState> {
+pub(crate) fn router() -> Router<ArtworkRoutes> {
     Router::new()
         .route("/Genres", get(list_genres))
         .route("/Genres/{name}", get(get_genre))
@@ -53,7 +53,7 @@ pub fn router() -> Router<ApiState> {
 
 async fn get_genre_image(
     method: Method,
-    State(state): State<ApiState>,
+    State(state): State<ArtworkRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((name, image_type)): Path<(String, String)>,
     Query(q): Query<ImageQuery>,
@@ -74,7 +74,7 @@ async fn get_genre_image(
 
 async fn get_genre_image_by_index(
     method: Method,
-    State(state): State<ApiState>,
+    State(state): State<ArtworkRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((name, image_type, index)): Path<(String, String, i32)>,
     Query(q): Query<ImageQuery>,
@@ -95,7 +95,7 @@ async fn get_genre_image_by_index(
 
 async fn get_person_image(
     method: Method,
-    State(state): State<ApiState>,
+    State(state): State<ArtworkRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((name, image_type)): Path<(String, String)>,
     Query(q): Query<ImageQuery>,
@@ -117,7 +117,7 @@ async fn get_person_image(
 
 async fn get_person_image_by_index(
     method: Method,
-    State(state): State<ApiState>,
+    State(state): State<ArtworkRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((name, image_type, index)): Path<(String, String, i32)>,
     Query(q): Query<ImageQuery>,
@@ -143,7 +143,7 @@ async fn studio_image_not_found(Extension(_auth): Extension<AuthenticatedUser>) 
 
 #[allow(clippy::too_many_arguments)]
 async fn serve_genre_image(
-    state: &ApiState,
+    state: &ArtworkRoutes,
     auth: &AuthenticatedUser,
     name: &str,
     image_type: &str,
@@ -166,15 +166,11 @@ async fn serve_genre_image(
         Ok(genre) => genre,
         Err(error) => return ApiError::from(error).into_response(),
     };
-    let row = match emby_db::repo::images::get_owner_image(
-        &state.db,
-        "Genre",
-        genre_id,
-        &image_type,
-        index,
-    )
-    .await
-    {
+    let owner = emby_app::artwork::assets::ImageOwner {
+        storage_type: "Genre",
+        storage_id: genre_id,
+    };
+    let row = match state.assets.owner_image(owner, &image_type, index).await {
         Ok(row) => row,
         Err(error) => return crate::ApiError::from(error).into_response(),
     };
@@ -189,22 +185,7 @@ async fn serve_genre_image(
 
     // An upload can reuse both the slot and the row ID. Only prune the exact
     // path observed missing, and leave any replacement's metadata untouched.
-    match emby_db::repo::images::delete_missing_file_record(
-        &state.db, img.id, &img.path, "Genre", genre_id,
-    )
-    .await
-    {
-        Ok(true) => state.media_cache.invalidate_media_read_cache().await,
-        Ok(false) => {}
-        Err(error) => {
-            tracing::warn!(
-                genre_id = genre_id,
-                image_id = img.id,
-                %error,
-                "Cannot remove stale genre image row"
-            );
-        }
-    }
+    state.assets.prune_missing(owner, &[img]).await;
     missing_genre_image_response(name, &image_type, include_body)
 }
 

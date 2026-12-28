@@ -37,7 +37,7 @@ pub struct MigrationService {
     playback_reporting: Arc<PlaybackReportingState>,
     permit: Arc<Semaphore>,
 }
-impl crate::runtime::AppState {
+impl crate::runtime::ServiceFactory {
     pub fn migration_service(
         &self,
         playback_reporting: Arc<PlaybackReportingState>,

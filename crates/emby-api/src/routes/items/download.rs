@@ -53,7 +53,9 @@ pub(super) async fn serve_item_file(
 ) -> ApiResult<Response> {
     let uid = parse_item_resource_id(&id)?;
     let (row, permissions) =
-        require_item_with_permissions(state.browse.catalog_access(), auth.user_id, uid).await?;
+        require_item_with_permissions(state.browse.catalog_access(), auth.user_id, uid)
+            .await
+            .map_err(emby_app::AppError::from)?;
     if (enforce_download_policy || !permissions.allows("EnableMediaPlayback"))
         && let Some(user_name) = permissions
             .denied_user_name(
@@ -61,7 +63,8 @@ pub(super) async fn serve_item_file(
                 auth.user_id,
                 "EnableContentDownloading",
             )
-            .await?
+            .await
+            .map_err(emby_app::AppError::from)?
     {
         let feature = if enforce_download_policy {
             "DownloadContent"

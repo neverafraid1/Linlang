@@ -5,7 +5,7 @@ use crate::{
         serve_item_image, update_image_from_url, update_image_index, upload_image,
         upload_image_by_index,
     },
-    state::ApiState,
+    state::ArtworkRoutes,
 };
 use axum::{
     Router,
@@ -17,7 +17,7 @@ use axum::{
 /// 64 MiB decoded storage limit.
 const MAX_UPLOAD_IMAGE_BODY_BYTES: usize = 90 * 1024 * 1024;
 
-pub fn router() -> Router<ApiState> {
+pub(crate) fn router() -> Router<ArtworkRoutes> {
     let upload_routes = Router::new()
         .route("/Items/{id}/Images/{image_type}", post(upload_image))
         .route(

@@ -18,7 +18,7 @@ pub struct Enhancements {
     jobs: crate::runtime::JobRuntime,
     search_index_rebuild_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
-impl crate::runtime::AppState {
+impl crate::runtime::ServiceFactory {
     pub fn enhancements(&self) -> Enhancements {
         Enhancements {
             db: self.db.clone(),

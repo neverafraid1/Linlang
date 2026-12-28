@@ -20,7 +20,7 @@ pub(crate) struct PlaybackEvents {
     playback_reporting_queue: Option<crate::playback_reporting::PlaybackReportingQueue>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct LibraryEvents {
     pub(crate) webhook_tx: Option<mpsc::Sender<emby_core::webhook::WebhookEvent>>,
     webhook_has_deleted_subscribers: Arc<std::sync::atomic::AtomicBool>,
@@ -28,7 +28,7 @@ pub struct LibraryEvents {
     scrobble_active_users: Arc<DashMap<Uuid, crate::scrobble::PlaybackObserver>>,
 }
 impl LibraryEvents {
-    pub(crate) fn set_deleted_webhook_subscribers(&self, enabled: bool) {
+    pub fn set_deleted_webhook_subscribers(&self, enabled: bool) {
         self.webhook_has_deleted_subscribers
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
@@ -68,21 +68,15 @@ impl LibraryEvents {
         send_webhook(self.webhook_tx.as_ref(), event);
     }
 }
-impl AppState {
+impl ServiceFactory {
     pub fn library_events(&self) -> LibraryEvents {
-        LibraryEvents {
-            webhook_tx: self.webhook_tx.clone(),
-            webhook_has_deleted_subscribers: self.webhook_has_deleted_subscribers.clone(),
-            scrobble_tx: self.scrobble_tx.clone(),
-            scrobble_active_users: self.scrobble_active_users.clone(),
-        }
+        self.events.clone()
     }
-
     pub(crate) fn playback_events(&self) -> PlaybackEvents {
         PlaybackEvents {
-            webhook_tx: self.webhook_tx.clone(),
-            scrobble_tx: self.scrobble_tx.clone(),
-            scrobble_active_users: Arc::clone(&self.scrobble_active_users),
+            webhook_tx: self.events.webhook_tx.clone(),
+            scrobble_tx: self.events.scrobble_tx.clone(),
+            scrobble_active_users: Arc::clone(&self.events.scrobble_active_users),
             playback_reporting_queue: self.playback_reporting_queue.clone(),
         }
     }
@@ -104,7 +98,7 @@ impl AppState {
         mut self,
         webhook_tx: mpsc::Sender<emby_core::webhook::WebhookEvent>,
     ) -> Self {
-        self.webhook_tx = Some(webhook_tx);
+        self.events.webhook_tx = Some(webhook_tx);
         self
     }
 
@@ -112,7 +106,7 @@ impl AppState {
         mut self,
         scrobble_tx: mpsc::Sender<emby_core::scrobble::ScrobbleEvent>,
     ) -> Self {
-        self.scrobble_tx = Some(scrobble_tx);
+        self.events.scrobble_tx = Some(scrobble_tx);
         self
     }
 
@@ -130,52 +124,10 @@ impl AppState {
             media_cache: self.media_cache.clone(),
             authorization: self.authorization.clone(),
             runtime_config: self.runtime_config.clone(),
-            scrobble_active_users: self.scrobble_active_users.clone(),
-        }
-    }
-    pub fn has_active_scrobble_user(&self, user_id: Uuid) -> bool {
-        self.scrobble_tx.is_some() && self.scrobble_active_users.contains_key(&user_id)
-    }
-
-    pub fn emit_scrobble(&self, event: emby_core::scrobble::ScrobbleEvent) {
-        send_scrobble(
-            self.scrobble_tx.as_ref(),
-            &self.scrobble_active_users,
-            event,
-        );
-    }
-
-    pub fn has_deleted_webhook_subscribers(&self) -> bool {
-        self.webhook_tx.is_some()
-            && self
-                .webhook_has_deleted_subscribers
-                .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub fn set_deleted_webhook_subscribers(&self, enabled: bool) {
-        self.library_events()
-            .set_deleted_webhook_subscribers(enabled);
-    }
-
-    pub fn emit_webhook(&self, event: emby_core::webhook::WebhookEvent) {
-        send_webhook(self.webhook_tx.as_ref(), event);
-    }
-
-    /// 向所有 WebSocket 客户端广播消息
-    pub fn broadcast_ws(&self, msg: WsMessage) {
-        if let Ok(json) = serde_json::to_string(&msg) {
-            let _ = self.ws_broadcast_tx.send(json);
-        }
-    }
-
-    /// Broadcast operational events only to administrator WebSockets.
-    pub fn broadcast_admin_ws(&self, msg: WsMessage) {
-        if let Ok(json) = serde_json::to_string(&msg) {
-            let _ = self.ws_admin_broadcast_tx.send(json);
+            scrobble_active_users: self.events.scrobble_active_users.clone(),
         }
     }
 }
-
 impl PlaybackEvents {
     pub(crate) fn emit_playback_reporting(
         &self,
@@ -213,7 +165,7 @@ impl PlaybackEvents {
     }
 }
 
-pub(super) fn send_scrobble(
+fn send_scrobble(
     tx: Option<&mpsc::Sender<emby_core::scrobble::ScrobbleEvent>>,
     observers: &DashMap<Uuid, crate::scrobble::PlaybackObserver>,
     event: emby_core::scrobble::ScrobbleEvent,

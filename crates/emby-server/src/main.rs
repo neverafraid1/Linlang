@@ -5,7 +5,7 @@
 //! 2. Initialize tracing/logging
 //! 3. Connect to PostgreSQL and run migrations
 //! 4. Verify external dependencies (FFmpeg)
-//! 5. Build AppState and ApiState
+//! 5. Build ServiceFactory and HTTP services
 //! 6. Start FS watcher background task
 //! 7. Start axum HTTP server with graceful shutdown
 
@@ -25,8 +25,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use emby_api::router::build_service;
-use emby_api::state::ApiState;
-use emby_app::runtime::AppState;
+use emby_app::assembly::ServiceWiring;
+use emby_app::runtime::ServiceFactory;
 use emby_app::runtime::cache::RedisCache;
 use emby_app::tasks::{TaskScheduler, TaskSupervisor};
 use emby_app::types::ServerControl;
@@ -251,10 +251,14 @@ async fn initialize_storage(
     (pool, settings)
 }
 
-async fn initialize_posterizarr(state: &ApiState, settings_loaded: bool, raw: Option<&str>) {
-    if state
-        .posterizarr
-        .load_persisted(&state.runtime_config, settings_loaded, raw)
+async fn initialize_posterizarr(
+    service: &emby_app::posterizarr::PosterizarrService,
+    config: &emby_app::runtime::RuntimeConfigStore,
+    settings_loaded: bool,
+    raw: Option<&str>,
+) {
+    if service
+        .load_persisted(config, settings_loaded, raw)
         .await
         .is_err()
     {
@@ -310,17 +314,18 @@ fn initial_playback_config(
 }
 
 async fn load_runtime_config(
-    app_state: &AppState,
+    config: &emby_app::runtime::RuntimeConfigStore,
+    budget: &emby_app::runtime::ResourceBudget,
     settings: &std::collections::HashMap<String, String>,
     settings_loaded: bool,
 ) {
-    let mut rt = app_state.runtime_config.write().await;
+    let mut rt = config.write().await;
     if !settings_loaded {
         rt.delete_settings_ready = false;
     } else if let Err(error) = rt.load_settings(settings) {
         error!(%error, deletion_ready=rt.delete_settings_ready, "Invalid persisted runtime settings");
     }
-    app_state.budget.sync_enhancement_gates(&rt.enhancements);
+    budget.sync_enhancement_gates(&rt.enhancements);
     info!(
         "Runtime config loaded: tmdb_key={}, tvdb_key={}, fanart_key={}, bangumi_token={}, opensubtitles_key={}, proxy={}, hw_accel={}, lan_discovery={}",
         if rt.tmdb_api_key.is_some() {
@@ -396,7 +401,7 @@ async fn main() {
     let settings_loaded = persisted_settings.is_some();
     let settings = persisted_settings.unwrap_or_default();
 
-    // 8. Build AppState
+    // 8. Build ServiceFactory
     let redis_cache = match config.redis_url.as_deref().map(str::trim) {
         Some(url) if !url.is_empty() => {
             match RedisCache::connect(url, &config.redis_key_prefix).await {
@@ -417,7 +422,7 @@ async fn main() {
     let (poster_tx, poster_rx) = mpsc::channel(2048);
     let (scrobble_tx, scrobble_rx) = mpsc::channel::<emby_core::scrobble::ScrobbleEvent>(512);
     let playback_reporting_queue = emby_app::playback_reporting::PlaybackReportingQueue::default();
-    let (app_state, activity_rx, playback_progress_rx) = AppState::new(
+    let (app_state, activity_rx, playback_progress_rx) = ServiceFactory::new(
         pool.clone(),
         config.clone(),
         fs_event_tx.clone(),
@@ -480,7 +485,7 @@ async fn main() {
     let clouddrive_service =
         emby_clouddrive::CloudDriveService::from_initial_config(clouddrive_config);
 
-    // 9. Build ApiState & single shared ScrobbleState (shared across API,
+    // 9. Build HTTP services & single shared ScrobbleState (shared across API,
     // real-time dispatcher, and scheduled sync tasks).
     let mut app_state = app_state;
     app_state.indexing.cloud = Some(clouddrive_service.clone());
@@ -498,22 +503,22 @@ async fn main() {
         emby_app::playback_reporting::PlaybackReportingState::new(playback_reporting_config),
     );
     let (server_control_tx, server_control_rx) = watch::channel(ServerControl::None);
-    let task_wiring = linlang_server::wiring::build_task_wiring(&app_state);
+    let task_wiring = linlang_server::wiring::build_task_wiring(app_state.task_context());
     let task_service = task_wiring.service;
-    let api_state = ApiState::new(app_state.clone(), Arc::clone(&transcode_manager))
+    let wiring = ServiceWiring::new(&app_state, Arc::clone(&transcode_manager))
         .with_tasks(task_service.clone())
         .with_server_control(server_control_tx)
         .with_log_filter(log_filter)
-        .with_clouddrive(Arc::clone(&clouddrive_service))
         .with_scrobble(Arc::clone(&scrobble_state))
         .with_playback_reporting(Arc::clone(&playback_reporting_state));
     initialize_direct_link(
-        &api_state.direct_link,
+        &wiring.direct_link,
         settings_loaded,
         settings.get(DIRECT_LINK_SETTING_KEY).map(String::as_str),
     );
     initialize_posterizarr(
-        &api_state,
+        &wiring.posterizarr,
+        &app_state.runtime_config,
         settings_loaded,
         settings
             .get(emby_app::posterizarr::POSTERIZARR_SETTING_KEY)
@@ -535,9 +540,9 @@ async fn main() {
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| (1..=MAX_PASSWORD_VERIFICATION_CONCURRENCY).contains(value))
         .unwrap_or_else(default_password_verification_concurrency);
-    api_state.set_image_render_concurrency(image_render_concurrency);
-    api_state.set_item_dto_concurrency(item_dto_concurrency);
-    api_state.set_password_verification_concurrency(password_verification_concurrency);
+    wiring.set_image_render_concurrency(image_render_concurrency);
+    wiring.set_item_dto_concurrency(item_dto_concurrency);
+    wiring.set_password_verification_concurrency(password_verification_concurrency);
     info!(
         item_detail_cache_limit,
         image_render_concurrency,
@@ -552,9 +557,15 @@ async fn main() {
 
     // 10. Hydrate RuntimeConfig from persisted database settings
     {
-        load_runtime_config(&app_state, &settings, settings_loaded).await;
+        load_runtime_config(
+            &app_state.runtime_config,
+            &app_state.budget,
+            &settings,
+            settings_loaded,
+        )
+        .await;
         if let Some(level) = configured_log_level
-            && let Err(error) = api_state.logging.set_log_level(&level)
+            && let Err(error) = wiring.logging.set_log_level(&level)
         {
             warn!(%error, "Ignoring invalid persisted log level");
         }
@@ -636,7 +647,7 @@ async fn main() {
         worker_shutdown_rx.clone(),
     );
     let webhook_handle =
-        Arc::clone(&api_state.webhooks).spawn_dispatcher(webhook_rx, worker_shutdown_rx.clone());
+        Arc::clone(&wiring.webhooks).spawn_dispatcher(webhook_rx, worker_shutdown_rx.clone());
     let scrobble_handle = emby_app::scrobble::start_scrobble_dispatcher(
         app_state.scrobble_context(),
         Arc::clone(&scrobble_state),
@@ -651,13 +662,13 @@ async fn main() {
     );
     let poster_dispatch = tokio::spawn(emby_app::posterizarr::dispatcher::run(
         pool.clone(),
-        api_state.posterizarr.clone(),
+        wiring.posterizarr.clone(),
         poster_rx,
         worker_shutdown_rx.clone(),
     ));
     let poster_sync = tokio::spawn(emby_app::posterizarr::ws_sync::run(
         app_state.image_store(),
-        api_state.posterizarr.clone(),
+        wiring.posterizarr.clone(),
         worker_shutdown_rx.clone(),
     ));
     let scrape_resume = tokio::spawn(emby_scraping::resume::metadata_scrape_resume_worker(
@@ -692,13 +703,13 @@ async fn main() {
     let sessions = spawn_session_maintenance_worker(
         pool.clone(),
         app_state.session_cache.clone(),
-        api_state.playback_activity(),
+        wiring.playback_activity(),
         worker_shutdown_rx.clone(),
     );
 
     flush_handles.push(("session_maintenance", sessions));
     // 11. Build HTTP service (with pre-routing Emby path canonicalization)
-    let service = build_service(api_state.clone());
+    let service = build_service(wiring.finish());
 
     // 12. Start HTTP servers
     let configured_addr = format!("{}:{}", config.server_host, config.server_port);
@@ -719,7 +730,9 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    app_state.emit_webhook(emby_core::webhook::WebhookEvent::SystemStartup);
+    app_state
+        .library_events()
+        .emit_webhook(emby_core::webhook::WebhookEvent::SystemStartup);
 
     // Drain HTTP, signal persistent jobs and cancel FFmpeg concurrently. A streaming
     // response may hold an Axum connection open until its child exits.
@@ -749,7 +762,7 @@ async fn main() {
     }
 
     drain_jobs_and_flush_workers(
-        &app_state,
+        &app_state.jobs,
         &task_service,
         scheduler,
         supervisor,
@@ -825,7 +838,7 @@ async fn drain_task_requests(tasks: &emby_app::tasks::TaskService, remaining: Du
 }
 
 async fn drain_jobs_and_flush_workers(
-    state: &AppState,
+    jobs: &emby_app::runtime::JobRuntime,
     tasks: &emby_app::tasks::TaskService,
     scheduler: tokio::task::JoinHandle<()>,
     supervisor: tokio::task::JoinHandle<()>,
@@ -834,7 +847,7 @@ async fn drain_jobs_and_flush_workers(
     started: tokio::time::Instant,
 ) {
     drain_jobs_and_flush_workers_with_budgets(
-        state,
+        jobs,
         tasks,
         scheduler,
         supervisor,
@@ -863,7 +876,7 @@ impl ShutdownBudgets {
 }
 
 async fn drain_jobs_and_flush_workers_with_budgets(
-    state: &AppState,
+    jobs: &emby_app::runtime::JobRuntime,
     tasks: &emby_app::tasks::TaskService,
     scheduler: tokio::task::JoinHandle<()>,
     supervisor: tokio::task::JoinHandle<()>,
@@ -879,7 +892,7 @@ async fn drain_jobs_and_flush_workers_with_budgets(
     let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
     drain_task_requests(tasks, remaining()).await;
     TaskSupervisor::settle_queued(tasks);
-    if !state.jobs.wait_for_active_jobs(remaining()).await {
+    if !jobs.wait_for_active_jobs(remaining()).await {
         warn!(
             timeout_secs = budgets.producer_timeout.as_secs(),
             "Timed out waiting for active jobs to persist terminal state during shutdown"

@@ -103,9 +103,9 @@ pub(super) fn read_image_source_for_render_blocking(path: &FsPath) -> io::Result
     Ok(data)
 }
 
-pub(super) fn rendered_image_cache_path(state: &ApiState, canonical_key: &str) -> PathBuf {
+pub(super) fn rendered_image_cache_path(state: &ArtworkRoutes, canonical_key: &str) -> PathBuf {
     state
-        .config
+        .assets
         .cache_dir
         .join("images")
         .join("rendered")
@@ -199,7 +199,7 @@ async fn read_disk_cache_for_get(
 type RenderResult<E = image::ImageError> = Result<(Vec<u8>, &'static str), E>;
 
 pub(super) async fn render_or_fetch_cached_variant(
-    state: &ApiState,
+    state: &ArtworkRoutes,
     user_id: Uuid,
     canonical_key: String,
     expected_mime: &'static str,
@@ -255,7 +255,7 @@ pub(super) async fn render_or_fetch_cached_variant(
 }
 
 async fn run_inflight_render(
-    state: &ApiState,
+    state: &ArtworkRoutes,
     user_id: Uuid,
     job: &InflightRenderJob,
     canonical_key: String,
@@ -383,7 +383,7 @@ impl PreparedImageVariant {
 }
 
 pub(super) async fn render_cached_placeholder_image(
-    state: &ApiState,
+    state: &ArtworkRoutes,
     user_id: Uuid,
     placeholder: PlaceholderImage,
     tag: &str,
@@ -456,7 +456,7 @@ pub(super) fn decode_uploaded_image_body(body: bytes::Bytes) -> ApiResult<bytes:
 }
 
 pub(super) async fn fallback_library_image_response(
-    state: &ApiState,
+    state: &ArtworkRoutes,
     user_id: Uuid,
     library_id: i64,
     include_body: bool,

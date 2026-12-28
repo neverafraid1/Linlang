@@ -9,10 +9,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose};
+use emby_app::artwork::assets::*;
 use emby_app::artwork::remote::{
     RemoteImages, read_remote_image_bytes, save_remote_image, send_remote_image_request,
 };
-use emby_metadata::images::{MAX_RENDER_DIMENSION, MAX_STORED_IMAGE_BYTES};
 use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::{Value, json};
 #[cfg(target_os = "linux")]
@@ -26,10 +26,10 @@ use uuid::Uuid;
 
 use crate::access::can_access_library;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::resource_ids::{
+use crate::state::ArtworkRoutes;
+use emby_app::resource_ids::{
     is_well_formed_media_id, parse_media_id, resolve_media_resource_kind_cached,
 };
-use crate::state::ApiState;
 use emby_catalog::access::find_person_record_for_user;
 
 mod person;
@@ -37,24 +37,21 @@ mod plan;
 mod remote;
 mod render;
 mod serve;
-mod store;
 
 #[cfg(test)]
 mod tests;
 
 use emby_app::artwork::*;
+use emby_catalog::presentation::stable_tag;
 use person::*;
 use plan::*;
 #[cfg(test)]
 use remote::build_proxied_image_response;
 use render::*;
 use serve::*;
-use store::*;
 
-pub(crate) use emby_app::image_store::remove_unreferenced_image_paths;
 use emby_app::image_store::{
-    canonical_image_type, cleanup_missing_image_record, delete_image_rows,
-    format_from_content_type, infer_image_format, save_uploaded_image_bytes,
+    canonical_image_type, delete_image_rows, infer_image_format, save_uploaded_image_bytes,
 };
 use emby_catalog::libraries::library_fallback_primary_image_tag;
 pub(crate) use person::serve_person_image;
@@ -190,12 +187,4 @@ pub(crate) struct ImageIndexQuery {
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct ImageUrlQuery {
     pub(super) url: String,
-}
-
-/// The API addresses media through a version Item ID, while artwork belongs to
-/// its canonical entity. Non-media owners keep their own storage identity.
-#[derive(Clone, Copy)]
-pub(super) struct ImageOwner {
-    pub(super) storage_type: &'static str,
-    pub(super) storage_id: i64,
 }

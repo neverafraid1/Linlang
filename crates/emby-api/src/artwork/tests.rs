@@ -1,6 +1,6 @@
 use super::*;
 use crate::state::{CachedRenderedImage, SharedRenderError};
-use emby_db::models::ImageRow;
+use emby_app::artwork::assets::StoredImage as ImageRow;
 use image::GenericImageView;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -74,7 +74,11 @@ fn test_jpeg(width: u32, height: u32) -> Vec<u8> {
     output
 }
 
-use crate::test_state as render_test_state;
+fn render_test_state(path: &FsPath) -> ArtworkRoutes {
+    let app = crate::test_state(path);
+    ArtworkRoutes::new(app.artwork(app.remote_images()), app.browse())
+        .with_rendered_image_memory_cache_budget(64 * 1024 * 1024)
+}
 
 fn jpeg_plan(width: u32, height: u32, max_width: u32) -> RenderPlan {
     let query = ImageQuery {
@@ -100,7 +104,7 @@ async fn published_bytes(path: &FsPath) -> Vec<u8> {
     .unwrap()
 }
 
-async fn cached_jpeg(state: &ApiState, key: &str) -> CachedRenderedImage {
+async fn cached_jpeg(state: &ArtworkRoutes, key: &str) -> CachedRenderedImage {
     let hit = render_or_fetch_cached_variant(
         state,
         Uuid::nil(),
@@ -528,7 +532,7 @@ async fn missing_render_leader_allows_another_owner_to_retry_its_valid_source() 
     let valid_path = root.path().join("valid.jpg");
     tokio::fs::write(&valid_path, &bytes).await.unwrap();
     let missing = ImageRow {
-        tag: emby_metadata::images::image_content_tag(&bytes),
+        tag: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes)),
         width: Some(32),
         height: Some(48),
         ..stored_poster(&root.path().join("missing.jpg"))
@@ -817,7 +821,7 @@ fn cancelled_validation_keeps_permit_until_blocking_decode_finishes() {
             paused.blocking_recv().unwrap();
         });
         entered.await.unwrap();
-        let mut validation = Box::pin(state.validate_image(body.into()));
+        let mut validation = Box::pin(state.assets.validate_image(body.into()));
         assert!(futures_util::poll!(validation.as_mut()).is_pending());
         drop(validation);
 

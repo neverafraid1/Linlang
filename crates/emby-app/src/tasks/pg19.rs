@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::error::{AppError, AppResult};
-use crate::runtime::AppState;
+use crate::runtime::ServiceFactory;
 use anyhow::Context;
 use chrono::{DateTime, SubsecRound, Utc};
 use emby_core::concurrency::lock_unpoisoned;
@@ -25,20 +25,20 @@ use super::{
 };
 use crate::scrobble::ScrobbleState;
 
-async fn task_app_state() -> anyhow::Result<(AppState, mpsc::Receiver<FsEvent>)> {
+async fn task_app_state() -> anyhow::Result<(ServiceFactory, mpsc::Receiver<FsEvent>)> {
     let url = std::env::var("TEST_DATABASE_URL")?;
     let pool = emby_db::pool::scheduled_task_test_pool(&url).await?;
     super::ensure_builtin_tasks(&pool).await?;
     let config = task_test_config(url);
     let (fs_tx, fs_events) = mpsc::channel(1);
-    let (state, _, _) = AppState::new(pool, config, fs_tx, None);
+    let (state, _, _) = ServiceFactory::new(pool, config, fs_tx, None);
     Ok((state, fs_events))
 }
 
 async fn task_test_state(
     task_capacity: usize,
 ) -> anyhow::Result<(
-    AppState,
+    ServiceFactory,
     TaskService,
     mpsc::Receiver<TaskCommand>,
     mpsc::Receiver<FsEvent>,
@@ -461,7 +461,7 @@ async fn builtin_reinitialization_never_overwrites_custom_schedule() -> anyhow::
     Ok(())
 }
 
-async fn assert_no_claims(state: &AppState, service: &TaskService) {
+async fn assert_no_claims(state: &ServiceFactory, service: &TaskService) {
     assert!(service.claimed_keys().is_empty());
     assert!(service.wait_for_claims(Duration::ZERO).await);
     assert!(state.jobs.wait_for_active_jobs(Duration::ZERO).await);
@@ -486,7 +486,7 @@ fn assert_worker_unavailable(manual: AppResult<StartTaskResult>, scheduled: AppR
 }
 
 async fn assert_cancelled_run(
-    state: &AppState,
+    state: &ServiceFactory,
     service: &TaskService,
     id: &str,
 ) -> anyhow::Result<()> {
@@ -922,7 +922,7 @@ async fn dispatch_with_failed_settlement(
 }
 
 async fn assert_automatic_recovery(
-    state: &AppState,
+    state: &ServiceFactory,
     service: &TaskService,
     id: &str,
 ) -> anyhow::Result<()> {
@@ -1227,7 +1227,7 @@ async fn claim_handoff_keeps_cancellation_and_active_registration_alive() -> any
 const SUPERVISOR_TIMEOUT: Duration = Duration::from_secs(5);
 
 type SupervisorTestState = (
-    AppState,
+    ServiceFactory,
     TaskService,
     mpsc::Receiver<TaskCommand>,
     mpsc::Receiver<WebhookEvent>,
@@ -1242,7 +1242,7 @@ async fn supervisor_state_with_capacity(capacity: usize) -> anyhow::Result<Super
     Ok(supervisor_channels(state, capacity))
 }
 
-fn supervisor_channels(state: AppState, capacity: usize) -> SupervisorTestState {
+fn supervisor_channels(state: ServiceFactory, capacity: usize) -> SupervisorTestState {
     let (webhooks, events) = mpsc::channel(8);
     let state = state.with_webhook_sender(webhooks);
     let (service, commands) = TaskService::channel(state.task_context(), capacity);
@@ -1328,7 +1328,7 @@ async fn dispatch_started(service: &TaskService, id: &str) -> anyhow::Result<()>
 }
 
 async fn terminal_result(
-    state: &AppState,
+    state: &ServiceFactory,
     service: &TaskService,
     id: &str,
 ) -> anyhow::Result<Value> {
@@ -1640,7 +1640,7 @@ fn assert_user_cancelled(
 }
 
 async fn assert_lost_claim_recovered(
-    state: &AppState,
+    state: &ServiceFactory,
     service: &TaskService,
     events: &mpsc::Receiver<WebhookEvent>,
     ids: &[&str],
@@ -1857,12 +1857,12 @@ async fn rolled_back_future_claim_never_cancels_subsequent_claim() -> anyhow::Re
 
 async fn with_lock_test_tasks(
     max_connections: u32,
-    check: impl AsyncFnOnce(AppState, &str, &str) -> anyhow::Result<()>,
+    check: impl AsyncFnOnce(ServiceFactory, &str, &str) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let url = std::env::var("TEST_DATABASE_URL")?;
     let pool = emby_db::pool::scheduled_task_multi_conn_test_pool(&url, max_connections).await?;
     let (fs_tx, _fs_events) = mpsc::channel(1);
-    let (state, _, _) = AppState::new(pool.clone(), task_test_config(url), fs_tx, None);
+    let (state, _, _) = ServiceFactory::new(pool.clone(), task_test_config(url), fs_tx, None);
     // TaskDefinition requires static IDs and keys. The prefix fixes the retry order.
     let suffix = uuid::Uuid::new_v4();
     let key_a: &'static str = format!("a-{suffix}").leak();
@@ -2231,7 +2231,7 @@ async fn pause_before_locked_retry(
 }
 
 async fn check_closed_receiver_batch(
-    state: AppState,
+    state: ServiceFactory,
     key_a: &str,
     key_b: &str,
     close_on_send: bool,
@@ -2503,23 +2503,28 @@ async fn dropped_http_stop_request_still_signals_and_repeated_stop_resignals() -
 }
 
 fn restart_after_shutdown(
-    state: &AppState,
-) -> anyhow::Result<(AppState, TaskService, mpsc::Receiver<TaskCommand>)> {
+    state: &ServiceFactory,
+) -> anyhow::Result<(ServiceFactory, TaskService, mpsc::Receiver<TaskCommand>)> {
     // Shutdown is sticky. Reuse the same session's temporary table with fresh job tracking.
-    let (restarted, _, _) = AppState::new(
+    let (restarted, _, _) = ServiceFactory::new(
         state.db.clone(),
         (*state.config).clone(),
         state.indexing.fs_event_tx.clone(),
         None,
     );
-    let restarted =
-        restarted.with_webhook_sender(state.webhook_tx.clone().context("missing webhook sender")?);
+    let restarted = restarted.with_webhook_sender(
+        state
+            .library_events()
+            .webhook_tx
+            .clone()
+            .context("missing webhook sender")?,
+    );
     let (service, commands) = TaskService::channel(restarted.task_context(), 1);
     Ok((restarted, service, commands))
 }
 
 async fn assert_retained_terminal_write(
-    state: &AppState,
+    state: &ServiceFactory,
     service: &TaskService,
     events: &mpsc::Receiver<WebhookEvent>,
     started_at: DateTime<Utc>,
@@ -2543,7 +2548,7 @@ async fn assert_retained_terminal_write(
 }
 
 async fn assert_transient_sqlstates_retained(
-    state: &AppState,
+    state: &ServiceFactory,
     service: &TaskService,
     key: &str,
     started_at: DateTime<Utc>,
@@ -2564,7 +2569,7 @@ async fn assert_transient_sqlstates_retained(
 }
 
 async fn assert_permanent_settlement_released(
-    state: &AppState,
+    state: &ServiceFactory,
     service: &TaskService,
     id: &str,
     key: &str,

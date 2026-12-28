@@ -155,16 +155,20 @@ mod tests {
     use super::*;
     use crate::middleware::path_normalizer::canonicalize_emby_path;
     use crate::routes::direct_link::{parse_request_type, router};
-    use crate::state::ApiState;
+    struct TestDelivery {
+        delivery: emby_app::delivery::Delivery,
+        direct_link: Arc<emby_playback::direct_link::DirectLinkService>,
+        runtime_config: Arc<emby_app::runtime::RuntimeConfigStore>,
+    }
     use axum::{Json, Router, routing::post};
     use axum::{
         body::to_bytes,
         http::{Method, Request},
     };
-    use emby_app::runtime::AppState;
+    use emby_app::runtime::ServiceFactory;
     use emby_core::config::AppConfig;
     use emby_dto::admin::DirectLinkTestRequest;
-    use emby_media::transcode::TranscodeManager;
+
     use emby_playback::direct_link::{DirectLinkConfig, DirectLinkLoadFailure};
     use serde_json::{Value, json};
     use std::{collections::HashMap, sync::Arc};
@@ -196,7 +200,7 @@ mod tests {
         Ok(())
     }
 
-    async fn test_router(is_admin: bool) -> ApiResult<(Router, ApiState)> {
+    async fn test_router(is_admin: bool) -> ApiResult<(Router, TestDelivery)> {
         let config = AppConfig {
             database_url: "postgres://localhost/unused".into(),
             database_max_connections: 1,
@@ -214,14 +218,16 @@ mod tests {
             web_dir: None,
         };
         // A closed pool makes unexpected database access fail immediately.
-        let pool =
-            emby_db::PgPool::connect_lazy(&config.database_url).map_err(emby_db::DbError::from)?;
-        pool.close().await;
-        let transcode =
-            TranscodeManager::new(config.ffmpeg_path.clone(), config.transcode_dir.clone());
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let (app, _, _) = AppState::new(pool, config, tx, None);
-        let state = ApiState::new(app, Arc::new(transcode));
+        let app = ServiceFactory::isolated(config).unwrap();
+        app.db.close().await;
+        let state = {
+            let wiring = app.isolated_wiring();
+            TestDelivery {
+                direct_link: wiring.direct_link.clone(),
+                delivery: wiring.finish().delivery,
+                runtime_config: app.runtime_config.clone(),
+            }
+        };
         let routes = router()
             .with_state(state.delivery.clone())
             .layer(Extension(test_user(is_admin)));
@@ -272,7 +278,7 @@ mod tests {
     }
 
     async fn assert_policy_error(
-        state: &ApiState,
+        state: &TestDelivery,
         response: Option<Response>,
         allow_fallback: bool,
         message: &str,
@@ -548,7 +554,7 @@ mod tests {
         headers.insert("x-forwarded-for", "203.0.113.9".parse()?);
         let peer = Some("::ffff:192.168.1.50".parse()?);
         assert_eq!(
-            resolve_client_network(&state.accounts(), &headers, peer).await,
+            resolve_client_network(&state.delivery.accounts, &headers, peer).await,
             (Some(IpAddr::from([192, 168, 1, 50])), true)
         );
         Ok(())

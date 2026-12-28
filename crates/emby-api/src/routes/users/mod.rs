@@ -22,8 +22,8 @@ use crate::access::{parse_user_uuid, require_user_scope};
 use crate::middleware::auth::{
     AuthenticatedUser, DEVICE_ACCESS_DENIED_MESSAGE, parse_emby_auth_headers,
 };
-use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 use emby_app::authentication::users::{self, CreateLinlangUserBody, CreateUserBody, Users};
+use emby_app::resource_ids::{is_well_formed_media_id, parse_media_id};
 
 use emby_dto::user::AuthenticateUserByName;
 
@@ -37,9 +37,7 @@ mod tests;
 use auth::*;
 use crud::*;
 #[cfg(test)]
-pub(crate) use emby_app::user_helpers::{
-    default_user_configuration, default_user_policy, password_hash_for,
-};
+pub(crate) use emby_app::user_helpers::{default_user_policy, password_hash_for};
 use images::*;
 pub fn router() -> Router<Users> {
     Router::new()

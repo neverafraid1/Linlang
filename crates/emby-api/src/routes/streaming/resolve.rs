@@ -21,7 +21,9 @@ pub(super) async fn resolve_streaming_item(
     let (row, permissions) =
         require_media_source_with_permissions(access, auth.user_id, item_id, media_source_id)
             .await
-            .map_err(|error| crate::ApiError::from(error).into_response())?;
+            .map_err(|error| {
+                crate::ApiError::from(emby_app::AppError::from(error)).into_response()
+            })?;
     if !row.is_playable() {
         return Err(plain_streaming_error(NON_MEDIA_SOURCE_CAST));
     }

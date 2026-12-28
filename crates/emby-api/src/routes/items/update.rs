@@ -3,7 +3,6 @@
 use crate::access::{emby_guid_format_error, emby_object_ref_error, require_admin};
 use crate::error::{ApiError, ApiResult};
 use crate::middleware::auth::AuthenticatedUser;
-use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 use axum::{
     Json,
     extract::{Extension, Path, State},
@@ -11,6 +10,7 @@ use axum::{
     response::IntoResponse,
 };
 use emby_app::library_admin::LibraryAdmin;
+use emby_app::resource_ids::{is_well_formed_media_id, parse_media_id};
 use serde_json::Value;
 
 // ── POST /Items/{id} — update item metadata ──────────────────

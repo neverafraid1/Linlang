@@ -42,7 +42,7 @@ pub struct PosterizarrAdmin {
     service: Arc<PosterizarrService>,
     jobs: crate::runtime::JobRuntime,
 }
-impl crate::runtime::AppState {
+impl crate::runtime::ServiceFactory {
     pub fn posterizarr_admin(&self, service: Arc<PosterizarrService>) -> PosterizarrAdmin {
         PosterizarrAdmin {
             pool: self.db.clone(),

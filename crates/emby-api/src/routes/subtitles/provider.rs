@@ -15,7 +15,8 @@ async fn require_subtitle_downloading(state: &SubtitleState, user_id: Uuid) -> A
         user_id,
         "EnableSubtitleDownloading",
     )
-    .await?
+    .await
+    .map_err(emby_app::AppError::from)?
     {
         return Err(ApiError::Forbidden(format!(
             "User {user_name} does not have access to SubtitleDownloading feature."
@@ -48,7 +49,8 @@ pub(super) async fn download_remote_subtitle(
         item_id,
         q.media_source_id.as_deref(),
     )
-    .await?;
+    .await
+    .map_err(emby_app::AppError::from)?;
     let client = build_opensubtitles_client(&state).await?;
     let downloaded = client.download(&subtitle_id).await?;
     let (path, next_index) = save_managed_subtitle(
@@ -113,7 +115,8 @@ pub(super) async fn search_remote_subtitles(
         item_id,
         q.media_source_id.as_deref(),
     )
-    .await?;
+    .await
+    .map_err(emby_app::AppError::from)?;
     if !opensubtitles_is_configured(&state).await {
         return Ok(Json(Vec::<Value>::new()));
     }

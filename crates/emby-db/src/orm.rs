@@ -243,6 +243,8 @@ mod tests {
 
     #[test]
     fn orm_err_preserves_row_not_found_and_sqlx_database_error() {
+        use std::io::ErrorKind;
+
         let not_found = orm_err(sea_orm::DbErr::RecordNotFound("missing".into()));
         assert!(not_found.is_db_not_found());
 
@@ -263,10 +265,10 @@ mod tests {
 
         for (driver, retryable) in [
             (sqlx::Error::PoolTimedOut, true),
-            (
-                sqlx::Error::Io(std::io::ErrorKind::ConnectionReset.into()),
-                true,
-            ),
+            (sqlx::Error::Io(ErrorKind::ConnectionReset.into()), true),
+            (sqlx::Error::Io(ErrorKind::TimedOut.into()), true),
+            (sqlx::Error::Io(ErrorKind::PermissionDenied.into()), false),
+            (sqlx::Error::Io(ErrorKind::NotFound.into()), false),
             (sqlx::Error::PoolClosed, false),
             (sqlx::Error::Protocol("protocol".into()), false),
             (sqlx::Error::Tls("certificate".into()), false),

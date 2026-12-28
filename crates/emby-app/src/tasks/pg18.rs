@@ -1056,7 +1056,11 @@ async fn late_failed_settlement_does_not_overwrite_newer_pending_run() -> anyhow
     );
     assert!(service.has_pending_run(key, t2));
     assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
-    assert!(state.cancel_running_task(key));
+    assert!(!state.cancel_running_task(key));
+    assert!(matches!(
+        service.request_cancel(id).await?,
+        tasks::CancelTaskResult::CancelRequested(cancelled) if cancelled == key
+    ));
 
     assert!(resume_retry.send(()).is_ok());
     assert!(service.wait_for_pending_settlements(limit).await);
@@ -1727,6 +1731,57 @@ async fn ambiguous_claim_commit_rollback_and_deferred_retry_never_affect_newer_r
     resume_and_drain_settlements(&service, resume).await;
     let result = terminal_result(&state, &service, id).await?;
     assert_user_cancelled(&result, &mut events, id, key, t3)
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn delayed_rollback_ack_preserves_newer_worker_cancellation() -> anyhow::Result<()> {
+    let (state, service, mut commands, events) = supervisor_state_with_capacity(2).await?;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
+
+    // A has released the row but still owns its queue permit and run guard.
+    service.fail_next_claim_commit_rollback();
+    let (rolled_back, resume) = service.arm_after_rollback_gate();
+    let producer = service.clone();
+    let claim_a = tokio::spawn(async move { producer.dispatch_by_id(id).await });
+    timeout(SUPERVISOR_TIMEOUT, rolled_back).await??;
+    idle_task(&service, id).await?;
+
+    // B commits and registers before A can attempt its stale terminal write.
+    dispatch_started(&service, id).await?;
+    let started_b = assert_running_task(&service, id).await?;
+    assert!(resume.send(()).is_ok());
+    assert!(matches!(
+        timeout(SUPERVISOR_TIMEOUT, claim_a).await??,
+        Err(AppError::InternalError(message)) if message == "claim commit failed before commit"
+    ));
+    assert_eq!(service.settlement_attempt_count(), 1);
+    assert_eq!(service.pending_undelivered_count(), 0);
+    assert_eq!(assert_running_task(&service, id).await?, started_b);
+    assert!(events.is_empty());
+
+    // Start the cooperative worker only after A's settlement guard has dropped.
+    assert_eq!(commands.try_recv()?.task_key, key);
+    let claim_b = service.take_claimed(key).context("missing newer claim")?;
+    assert_eq!(claim_b.started_at, started_b);
+    let (mut worker, worker_guard) = state.register_task_cancellation(key);
+    assert!(!tasks::is_cancelling(service.db(), key).await?);
+    assert_eq!(worker_guard.reason(), None);
+    assert!(!*worker.borrow());
+
+    assert!(matches!(
+        service.request_cancel(id).await?,
+        tasks::CancelTaskResult::CancelRequested(cancelled) if cancelled == key
+    ));
+    assert_eq!(
+        *claim_b.cancel_rx.borrow(),
+        Some(CancelReason::UserRequested)
+    );
+    assert_eq!(worker_guard.reason(), Some(CancelReason::UserRequested));
+    timeout(SUPERVISOR_TIMEOUT, worker.changed()).await??;
+    assert!(*worker.borrow());
+    Ok(())
 }
 
 #[tokio::test]
@@ -2488,7 +2543,9 @@ async fn check_permanent_settlement(code: &str, deferred: bool) -> anyhow::Resul
 #[tokio::test]
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn permanent_settlement_error_stops_retry_and_releases_ownership() -> anyhow::Result<()> {
-    for code in ["22P02", "42P01", "23514", "08P01", "57P04"] {
+    for code in [
+        "22P02", "42P01", "23514", "08P01", "53400", "57014", "57P04",
+    ] {
         check_permanent_settlement(code, false).await?;
         check_permanent_settlement(code, true).await?;
     }

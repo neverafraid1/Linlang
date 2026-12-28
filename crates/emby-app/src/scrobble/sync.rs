@@ -1505,7 +1505,7 @@ mod tests {
             assert_eq!(second, [10, 20]);
         }
 
-        for code in ["42P01", "08P01", "57P04"] {
+        for code in ["42P01", "08P01", "53400", "57014", "57P04"] {
             let failed = import_for_accounts(
                 &state,
                 vec![10].into(),

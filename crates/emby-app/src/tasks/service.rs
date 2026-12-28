@@ -87,6 +87,9 @@ static BEFORE_START_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(Da
 static AFTER_PERSIST_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(DashMap::new);
 
 #[cfg(test)]
+static AFTER_ROLLBACK_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(DashMap::new);
+
+#[cfg(test)]
 static BEFORE_CANCEL_DB_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(DashMap::new);
 
 #[cfg(test)]
@@ -132,6 +135,7 @@ impl Drop for TaskServiceInner {
             let id = self as *const Self as usize;
             BEFORE_START_GATES.remove(&id);
             AFTER_PERSIST_GATES.remove(&id);
+            AFTER_ROLLBACK_GATES.remove(&id);
             BEFORE_CANCEL_DB_GATES.remove(&id);
             AFTER_CANCEL_PERSIST_GATES.remove(&id);
             LOST_ACK_GATES.remove(&id);
@@ -562,6 +566,23 @@ impl TaskService {
     }
 
     fn new_claimed_task(&self, run_cancel: RunCancellationGuard) -> ClaimedTask {
+        let key = format!("task:{}", run_cancel.run.key);
+        self.register_run(run_cancel, key)
+    }
+
+    fn new_settlement_only_task(&self, run_cancel: RunCancellationGuard) -> ClaimedTask {
+        // A rollback can release the row long before its acknowledgement arrives.
+        // Keep shutdown delivery without replacing a newer worker's registration.
+        let run = &run_cancel.run;
+        let key = format!(
+            "task-settlement:{}:{}",
+            run.key,
+            run.started_at.timestamp_micros()
+        );
+        self.register_run(run_cancel, key)
+    }
+
+    fn register_run(&self, run_cancel: RunCancellationGuard, key: String) -> ClaimedTask {
         let active = self.inner.state.track_active_job();
         // Serialize the handoff with delivery of a stop for this exact run.
         let run = &run_cancel.run;
@@ -575,7 +596,7 @@ impl TaskService {
         let (cancel_rx, registration) = self
             .inner
             .state
-            .register_job_cancellation_with_reason(format!("task:{}", run.key), initial);
+            .register_job_cancellation_with_reason(key, initial);
         *slot = RunCancellationState::Registered(registration.handle());
         ClaimedTask {
             started_at: run.started_at,
@@ -852,7 +873,7 @@ impl TaskService {
     ) {
         let guards = runs
             .into_iter()
-            .map(|run| self.guard_pending_claim(self.new_claimed_task(run), default_error))
+            .map(|run| self.guard_pending_claim(self.new_settlement_only_task(run), default_error))
             .collect();
         // Dispatch reports the original error even when settlement needs a retry.
         self.settle_guarded_batch(guards).await;
@@ -937,6 +958,11 @@ impl TaskService {
     #[cfg(test)]
     pub(crate) fn arm_after_persist_gate(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         self.arm_gate(&AFTER_PERSIST_GATES)
+    }
+
+    #[cfg(test)]
+    pub(super) fn arm_after_rollback_gate(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.arm_gate(&AFTER_ROLLBACK_GATES)
     }
 
     #[cfg(test)]
@@ -1163,6 +1189,7 @@ impl TaskService {
                 }
                 Some(ClaimCommitFault::Rollback) => {
                     tx.rollback().await?;
+                    Self::wait_at_gate(&AFTER_ROLLBACK_GATES, id).await;
                     return Err(AppError::InternalError(
                         "claim commit failed before commit".into(),
                     ));
@@ -1296,6 +1323,29 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn settlement_only_runs_receive_exact_stops_and_shutdown() -> anyhow::Result<()> {
+        let (state, service, _commands) = super::super::tests::closed_lazy_task_service(1).await?;
+        let first = ClaimedTaskRun {
+            key: "pending".into(),
+            started_at: Utc::now(),
+        };
+        let second = ClaimedTaskRun {
+            started_at: first.started_at + chrono::Duration::microseconds(1),
+            ..first.clone()
+        };
+        let a = service.new_settlement_only_task(service.track_run(first));
+        let b = service.new_settlement_only_task(service.track_run(second.clone()));
+        assert!(!state.cancel_running_task(&second.key));
+        assert_eq!(service.record_user_cancel(&second), CancelDelivery::UserWon);
+        assert_eq!(*a.cancel_rx.borrow(), None);
+        assert_eq!(*b.cancel_rx.borrow(), Some(CancelReason::UserRequested));
+        assert_eq!(state.cancel_all_jobs(CancelReason::ServerShutdown), 1);
+        assert_eq!(*a.cancel_rx.borrow(), Some(CancelReason::ServerShutdown));
+        assert_eq!(*b.cancel_rx.borrow(), Some(CancelReason::UserRequested));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn retiring_a_later_rollback_preserves_an_earlier_runs_stop() -> anyhow::Result<()> {
         let (_, service, _commands) = super::super::tests::closed_lazy_task_service(1).await?;
         let start = Utc::now();
@@ -1306,14 +1356,14 @@ mod tests {
         let registered = service.new_claimed_task(service.track_run(run(1)));
         let early = service.track_run(run(2));
         assert_eq!(service.record_user_cancel(&run(2)), CancelDelivery::UserWon);
-        drop(service.new_claimed_task(service.track_run(run(3))));
+        drop(service.new_settlement_only_task(service.track_run(run(3))));
         assert_eq!(service.record_user_cancel(&run(3)), CancelDelivery::Retired);
         assert_eq!(service.record_user_cancel(&run(1)), CancelDelivery::UserWon);
         assert_eq!(
             *registered.cancel_rx.borrow(),
             Some(CancelReason::UserRequested)
         );
-        let pending = service.new_claimed_task(early);
+        let pending = service.new_settlement_only_task(early);
         assert_eq!(
             *pending.cancel_rx.borrow(),
             Some(CancelReason::UserRequested)

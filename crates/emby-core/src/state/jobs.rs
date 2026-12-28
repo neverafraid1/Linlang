@@ -17,7 +17,15 @@ impl Drop for LibraryImportGuard {
 /// Keeps the boolean cancellation adapter alive for existing media workers.
 pub struct TaskCancellationGuard {
     _registration: Option<JobCancelGuard>,
+    reason: watch::Receiver<Option<CancelReason>>,
     forwarder: tokio::task::JoinHandle<()>,
+}
+
+impl TaskCancellationGuard {
+    /// The reason on this worker's channel, even if its task key is reused.
+    pub fn reason(&self) -> Option<CancelReason> {
+        *self.reason.borrow()
+    }
 }
 
 impl Drop for TaskCancellationGuard {
@@ -155,7 +163,7 @@ impl AppState {
     ) -> (watch::Receiver<bool>, TaskCancellationGuard) {
         let key = key.into();
         let key = format!("task:{key}");
-        let (mut reason, registration) = match self.job_cancellations.subscribe(&key) {
+        let (reason, registration) = match self.job_cancellations.subscribe(&key) {
             Some(rx) => (rx, None),
             None => {
                 let (rx, guard) = self.register_job_cancellation(key);
@@ -163,8 +171,9 @@ impl AppState {
             }
         };
         let (tx, rx) = watch::channel(reason.borrow().is_some());
+        let mut updates = reason.clone();
         let forwarder = tokio::spawn(async move {
-            if reason.wait_for(Option::is_some).await.is_ok() {
+            if updates.wait_for(Option::is_some).await.is_ok() {
                 tx.send_replace(true);
             }
         });
@@ -172,6 +181,7 @@ impl AppState {
             rx,
             TaskCancellationGuard {
                 _registration: registration,
+                reason,
                 forwarder,
             },
         )

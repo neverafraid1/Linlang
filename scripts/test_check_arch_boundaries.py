@@ -2825,7 +2825,7 @@ path = "external.rs"
         self.assertEqual(len(migrated), 5)
         entries = ledger["additional_tests"]
         additional = {entry["test"] for entry in entries}
-        self.assertEqual(len(entries), 42)
+        self.assertEqual(len(entries), 43)
         self.assertEqual([entry["test"] for entry in entries], sorted(additional))
         self.assertTrue(migrated.isdisjoint(additional))
         for entry in entries:
@@ -2834,7 +2834,7 @@ path = "external.rs"
                 "environment": "TEST_DATABASE_URL", "kind": "pg18",
             })
         app_pg_tests = self.guard.collect_ignored_pg_tests(root, "emby-app")
-        self.assertEqual(len(app_pg_tests), 47)
+        self.assertEqual(len(app_pg_tests), 48)
         self.assertEqual(migrated | additional, app_pg_tests)
         self.assertTrue(all(test.startswith(app_filter) for test in app_pg_tests))
 

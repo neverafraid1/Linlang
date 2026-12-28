@@ -127,12 +127,12 @@ pub async fn scheduled_task_multi_conn_test_pool(
     Ok(pool)
 }
 
-/// Open a single session with a private copy of the scheduled tasks table for application tests.
+/// Give task tests private schedules, persisted settings and playback history.
 #[cfg(feature = "test-support")]
 pub async fn scheduled_task_test_pool(url: &str) -> AppResult<PgPool> {
     let connect_options = prepare_scheduled_task_test_db(url).await?;
 
-    // The temporary table and its rows belong to this connection for the life of the test.
+    // Temporary tables belong to this connection for the life of the test.
     let pool = PgPoolOptions::new()
         .max_connections(1)
         .min_connections(1)
@@ -145,8 +145,14 @@ pub async fn scheduled_task_test_pool(url: &str) -> AppResult<PgPool> {
                 sqlx::query(
                     "CREATE TEMP TABLE scheduled_tasks (LIKE public.scheduled_tasks INCLUDING ALL)",
                 )
-                .execute(conn)
+                .execute(&mut *conn)
                 .await?;
+                sqlx::query("CREATE TEMP TABLE server_settings (LIKE public.server_settings INCLUDING ALL)")
+                    .execute(&mut *conn)
+                    .await?;
+                sqlx::query("CREATE TEMP TABLE playback_activity (LIKE public.playback_activity INCLUDING ALL)")
+                    .execute(conn)
+                    .await?;
                 Ok(())
             })
         })

@@ -2,38 +2,62 @@ use super::*;
 
 pub async fn load_config(state: &AppState) -> AppResult<CoverGeneratorConfig> {
     let raw = emby_db::repo::settings::get(&state.db, COVER_GENERATOR_SETTING_KEY).await?;
-    let Some(raw) = raw.filter(|value| !value.trim().is_empty()) else {
-        return Ok(CoverGeneratorConfig::default());
-    };
-    match serde_json::from_str::<CoverGeneratorConfig>(&raw) {
-        Ok(cfg) => Ok(cfg.normalized()),
-        Err(error) => {
-            warn!(
-                %error,
-                "Malformed cover generator configuration in server_settings; falling back to defaults"
-            );
-            Ok(CoverGeneratorConfig::default())
-        }
-    }
+    parse_config(raw.as_deref())
 }
 
-pub(super) async fn save_config(state: &AppState, cfg: &CoverGeneratorConfig) -> AppResult<()> {
-    let normalized = cfg.clone().normalized();
-    let serialized = serde_json::to_string(&normalized).map_err(|error| {
-        AppError::InternalError(format!(
-            "Failed to serialize cover generator config: {error}"
-        ))
-    })?;
-    emby_db::repo::settings::set(&state.db, COVER_GENERATOR_SETTING_KEY, &serialized).await
+pub(super) fn parse_config(raw: Option<&str>) -> AppResult<CoverGeneratorConfig> {
+    let Some(raw) = raw else {
+        return Ok(CoverGeneratorConfig::default());
+    };
+    let invalid =
+        || AppError::InternalError("Malformed persisted cover generator configuration".into());
+    if !raw.trim_start().starts_with('{') {
+        return Err(invalid());
+    }
+    serde_json::from_str::<CoverGeneratorConfig>(raw)
+        .map(CoverGeneratorConfig::normalized)
+        .map_err(|_| invalid())
+}
+
+/// Re-read and validate under the row lock even if rendering started with a
+/// valid snapshot. A failed edit cannot replace the original settings.
+pub(super) async fn save_config(
+    state: &AppState,
+    edit: impl FnOnce(&mut CoverGeneratorConfig) -> AppResult<bool>,
+) -> AppResult<CoverGeneratorConfig> {
+    let _guard = config_lock().lock().await;
+    emby_db::repo::settings::update_locked(&state.db, COVER_GENERATOR_SETTING_KEY, |raw| {
+        let mut cfg = parse_config(raw)?;
+        if !edit(&mut cfg)? {
+            return Ok((None, cfg));
+        }
+        let normalized = cfg.normalized();
+        let serialized = serde_json::to_string(&normalized).map_err(|error| {
+            AppError::InternalError(format!(
+                "Failed to serialize cover generator config: {error}"
+            ))
+        })?;
+        Ok((Some(serialized), normalized))
+    })
+    .await
 }
 
 pub async fn update_config(
     state: &AppState,
     req: UpdateCoverGeneratorConfigRequest,
 ) -> AppResult<CoverGeneratorConfig> {
-    let _guard = config_lock().lock().await;
-    let mut cfg = load_config(state).await?;
-    apply_global_config_patch(&mut cfg, &req)?;
+    save_config(state, |cfg| {
+        apply_config_patch(cfg, req)?;
+        Ok(true)
+    })
+    .await
+}
+
+pub(super) fn apply_config_patch(
+    cfg: &mut CoverGeneratorConfig,
+    req: UpdateCoverGeneratorConfigRequest,
+) -> AppResult<()> {
+    apply_global_config_patch(cfg, &req)?;
 
     let mut explicitly_patched_excluded: HashMap<String, bool> = HashMap::new();
     if let Some(excluded_keys) = req.excluded_target_keys {
@@ -61,9 +85,7 @@ pub async fn update_config(
         sync_excluded_target_key(&mut cfg.excluded_target_keys, &key, excluded);
     }
 
-    let normalized = cfg.normalized();
-    save_config(state, &normalized).await?;
-    Ok(normalized)
+    Ok(())
 }
 
 pub(super) fn apply_global_config_patch(

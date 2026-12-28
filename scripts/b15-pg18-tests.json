@@ -68,6 +68,20 @@
       "environment": "TEST_DATABASE_URL",
       "kind": "pg18",
       "package": "emby-app",
+      "test": "tasks::pg18::corrupt_cover_settings_block_patches_and_rendered_tag_writeback"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::corrupt_enhancements_preserve_managed_schedule_and_runtime"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
       "test": "tasks::pg18::delayed_cancel_ack_does_not_cancel_restarted_run"
     },
     {
@@ -188,6 +202,13 @@
       "kind": "pg18",
       "package": "emby-app",
       "test": "tasks::pg18::pre_db_stop_pending_past_shutdown_timeout_cannot_override_shutdown"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::prune_fails_on_corrupt_retention_and_skips_disabled_retention"
     },
     {
       "ci_group": "app",

@@ -292,14 +292,50 @@ fn initialize_direct_link(service: &DirectLinkService, settings_loaded: bool, ra
     }
 }
 
+fn initial_clouddrive_config(
+    settings_loaded: bool,
+    raw: Option<&str>,
+) -> Result<emby_clouddrive::CloudDriveConfig, &'static str> {
+    if !settings_loaded {
+        return Err("Could not read persisted CloudDrive configuration");
+    }
+    // Never pass deserialization messages containing credentials into diagnostics.
+    emby_clouddrive::CloudDriveConfig::parse_persisted(raw)
+        .map_err(|_| "Malformed persisted CloudDrive configuration")
+}
+
+fn initial_playback_config(
+    settings_loaded: bool,
+    raw: Option<&str>,
+) -> emby_core::playback_reporting::PlaybackReportingConfig {
+    use emby_core::playback_reporting::PlaybackReportingConfig;
+    if settings_loaded {
+        match PlaybackReportingConfig::parse_persisted(raw) {
+            Ok(cfg) => return cfg,
+            Err(error) => error!(%error, "Playback reporting disabled"),
+        }
+    } else {
+        error!("Cannot read playback reporting settings, reporting disabled");
+    }
+    // No recording or short-play deletion until a valid policy is available.
+    PlaybackReportingConfig {
+        enabled: false,
+        retention_days: 0,
+        ignore_short_plays: false,
+        min_duration_secs: 0,
+    }
+}
+
 async fn load_runtime_config(
     app_state: &AppState,
     settings: &std::collections::HashMap<String, String>,
     settings_loaded: bool,
 ) {
     let mut rt = app_state.runtime_config.write().await;
-    if settings_loaded {
-        rt.load_settings(settings);
+    if !settings_loaded {
+        rt.delete_settings_ready = false;
+    } else if let Err(error) = rt.load_settings(settings) {
+        error!(%error, "Invalid scanner deletion protection, deletions suspended");
     }
     app_state.sync_enhancement_gates(&rt.enhancements);
     info!(
@@ -436,11 +472,17 @@ async fn main() {
         Err(error) => warn!("Cannot clean orphaned HLS outputs: {error}"),
     }
 
-    let clouddrive_config = settings
-        .get(emby_clouddrive::CLOUDDRIVE_SETTING_KEY)
-        .map(|raw| emby_clouddrive::CloudDriveConfig::from_json_str(raw))
-        .unwrap_or_default();
-    let clouddrive_service = emby_clouddrive::CloudDriveService::new(clouddrive_config);
+    let clouddrive_config = initial_clouddrive_config(
+        settings_loaded,
+        settings
+            .get(emby_clouddrive::CLOUDDRIVE_SETTING_KEY)
+            .map(String::as_str),
+    );
+    if let Err(reason) = &clouddrive_config {
+        error!(%reason, "CloudDrive disabled until a valid configuration is saved");
+    }
+    let clouddrive_service =
+        emby_clouddrive::CloudDriveService::from_initial_config(clouddrive_config);
 
     // 9. Build ApiState & single shared ScrobbleState (shared across API,
     // real-time dispatcher, and scheduled sync tasks).
@@ -448,10 +490,12 @@ async fn main() {
     if let Err(error) = scrobble_state.reload(&app_state).await {
         warn!(%error, "Failed to load initial scrobble account cache");
     }
-    let playback_reporting_config = settings
-        .get(emby_core::playback_reporting::PLAYBACK_REPORTING_SETTING_KEY)
-        .map(|raw| emby_core::playback_reporting::PlaybackReportingConfig::from_json_str(raw))
-        .unwrap_or_default();
+    let playback_reporting_config = initial_playback_config(
+        settings_loaded,
+        settings
+            .get(emby_core::playback_reporting::PLAYBACK_REPORTING_SETTING_KEY)
+            .map(String::as_str),
+    );
     let playback_reporting_state = Arc::new(
         emby_app::playback_reporting::PlaybackReportingState::new(playback_reporting_config),
     );
@@ -559,7 +603,7 @@ async fn main() {
     // batching workers can flush pending writes cleanly before process exit.
     let (worker_shutdown_tx, worker_shutdown_rx) = watch::channel(false);
     let mount_protection = Arc::new(std::sync::Mutex::new(
-        mount_guard::MountProtectionState::with_settings_loaded(settings_loaded),
+        mount_guard::MountProtectionState::new(),
     ));
     let (deleted_media_handle, scan_dispatcher_handle, scan_handle) = start_fs_watcher(
         fs_event_rx,

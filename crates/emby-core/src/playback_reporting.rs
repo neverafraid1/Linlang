@@ -11,7 +11,7 @@ use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
 
 use crate::concurrency::lock_unpoisoned;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 
 pub const PLAYBACK_REPORTING_SETTING_KEY: &str = "playback_reporting_config";
 pub const DEFAULT_PLAYBACK_RETENTION_DAYS: i32 = 90;
@@ -52,10 +52,24 @@ impl PlaybackReportingConfig {
         self
     }
 
-    pub fn from_json_str(raw: &str) -> Self {
-        serde_json::from_str::<Self>(raw)
-            .unwrap_or_default()
-            .sanitized()
+    pub fn parse_persisted(raw: Option<&str>) -> AppResult<Self> {
+        let Some(raw) = raw else {
+            return Ok(Self::default());
+        };
+        let invalid = || {
+            AppError::InternalError("Malformed persisted playback reporting configuration".into())
+        };
+        // Serde also accepts positional arrays for structs, including [] with defaults.
+        if !raw.trim_start().starts_with('{') {
+            return Err(invalid());
+        }
+        let cfg: Self = serde_json::from_str(raw).map_err(|_| invalid())?;
+        if !(0..=MAX_PLAYBACK_RETENTION_DAYS).contains(&cfg.retention_days)
+            || !(0..=MAX_MIN_PLAYBACK_DURATION_SECS).contains(&cfg.min_duration_secs)
+        {
+            return Err(invalid());
+        }
+        Ok(cfg)
     }
 
     pub fn to_json_string(&self) -> Result<String, serde_json::Error> {
@@ -390,6 +404,28 @@ mod tests {
             first_occurred_at: occurred_at,
             occurred_at,
         }
+    }
+
+    #[test]
+    fn persisted_retention_defaults_only_on_absence_and_preserves_zero() -> AppResult<()> {
+        assert_eq!(
+            PlaybackReportingConfig::parse_persisted(None)?.retention_days,
+            90
+        );
+        let disabled = PlaybackReportingConfig::parse_persisted(Some(r#"{"RetentionDays":0}"#))?;
+        assert_eq!(disabled.retention_days, 0);
+        for raw in [
+            "",
+            "[]",
+            "null",
+            r#"{"RetentionDays":0,"#,
+            r#"{"RetentionDays":"abc"}"#,
+            r#"{"RetentionDays":-5}"#,
+            r#"{"RetentionDays":3651}"#,
+        ] {
+            assert!(PlaybackReportingConfig::parse_persisted(Some(raw)).is_err());
+        }
+        Ok(())
     }
 
     #[test]

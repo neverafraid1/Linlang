@@ -1116,8 +1116,9 @@ async fn admin_get_settings(
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> AppResult<Json<PlaybackStatsSettings>> {
     require_admin(&auth)?;
-    let cfg = state.playback_reporting.get_config().await;
-    let ignored_user_ids = emby_db::repo::playback_reporting::list_ignored_users(&state.db).await?;
+    let pool = &state.db;
+    let cfg = emby_app::playback_reporting::load_config(pool).await?;
+    let ignored_user_ids = emby_db::repo::playback_reporting::list_ignored_users(pool).await?;
     let users = available_users(&state).await?;
     Ok(Json(settings_view(cfg, ignored_user_ids, Some(users))))
 }
@@ -1153,22 +1154,21 @@ async fn admin_cleanup(
     Json(body): Json<PlaybackStatsCleanupRequest>,
 ) -> AppResult<Json<PlaybackStatsCleanupResult>> {
     require_admin(&auth)?;
+    let pool = &state.db;
     let deleted = match body.mode.trim().to_ascii_lowercase().as_str() {
         "expired" => {
-            let cfg = state.playback_reporting.get_config().await;
+            let cfg = emby_app::playback_reporting::load_config(pool).await?;
             if cfg.retention_days <= 0 {
                 0
             } else {
                 let cutoff = Utc::now() - ChronoDuration::days(i64::from(cfg.retention_days));
                 emby_db::repo::playback_reporting::delete_older_than_batched(
-                    &state.db, cutoff, 1_000, None,
+                    pool, cutoff, 1_000, None,
                 )
                 .await?
             }
         }
-        "unknown_users" => {
-            emby_db::repo::playback_reporting::delete_unknown_users(&state.db).await?
-        }
+        "unknown_users" => emby_db::repo::playback_reporting::delete_unknown_users(pool).await?,
         other => {
             return Err(AppError::ValidationError(format!(
                 "Unsupported cleanup mode '{other}'. Expected 'expired' or 'unknown_users'"

@@ -57,8 +57,20 @@ fn build_client(config: &CloudDriveConfig) -> Result<Arc<CloudDriveClient>, Stri
 
 impl CloudDriveService {
     pub fn new(config: CloudDriveConfig) -> Arc<Self> {
-        let sanitized = config.sanitized();
-        let initial_client = build_client(&sanitized);
+        Self::from_initial_config(Ok(config))
+    }
+
+    /// A failed initial read disables the client and retains a non-secret
+    /// diagnostic until a successful reconfiguration.
+    pub fn from_initial_config(config: Result<CloudDriveConfig, &'static str>) -> Arc<Self> {
+        let (sanitized, initial_client) = match config {
+            Ok(config) => {
+                let config = config.sanitized();
+                let client = build_client(&config);
+                (config, client)
+            }
+            Err(reason) => (CloudDriveConfig::default(), Err(reason.to_owned())),
+        };
         let initial_snapshot = Arc::new(RuntimeSnapshot {
             config: sanitized,
             client: initial_client,

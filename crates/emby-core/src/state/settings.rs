@@ -1,5 +1,86 @@
 //! Decode persisted settings identically at startup and after a committed patch.
 use super::*;
+use crate::error::{AppError, AppResult};
+
+/// Serialize read/modify/publish operations separately from access to the live snapshot.
+#[derive(Default)]
+pub struct RuntimeConfigStore {
+    pub(super) system_config_update_lock: Arc<tokio::sync::Mutex<()>>,
+    snapshot: RwLock<RuntimeConfig>,
+}
+
+impl RuntimeConfigStore {
+    pub async fn lock_updates(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.system_config_update_lock.lock().await
+    }
+}
+
+impl std::ops::Deref for RuntimeConfigStore {
+    type Target = RwLock<RuntimeConfig>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.snapshot
+    }
+}
+
+const MIN_ITEMS: &str = "scan_delete_protect_min_items";
+const MAX_RATIO: &str = "scan_delete_protect_max_ratio_percent";
+
+/// Both thresholds must validate before either one can authorize deletions.
+#[derive(Debug, Clone, Copy)]
+pub struct ScanDeleteSettings {
+    min_items: usize,
+    max_ratio_percent: u8,
+}
+
+impl ScanDeleteSettings {
+    pub const KEYS: [&'static str; 2] = [MIN_ITEMS, MAX_RATIO];
+    pub const MIN_ITEMS_LIMIT: usize = 1_000_000;
+
+    pub fn from_settings(settings: &HashMap<String, String>) -> AppResult<Self> {
+        Ok(Self {
+            min_items: Self::parse_min_items(settings.get(MIN_ITEMS).map(String::as_str))?,
+            max_ratio_percent: Self::parse_ratio(settings.get(MAX_RATIO).map(String::as_str))?,
+        })
+    }
+
+    fn parse_min_items(raw: Option<&str>) -> AppResult<usize> {
+        let Some(raw) = raw else {
+            return Ok(DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS);
+        };
+        raw.parse::<usize>()
+            .ok()
+            .filter(|&v| v <= Self::MIN_ITEMS_LIMIT)
+            .ok_or_else(|| {
+                AppError::InternalError(format!(
+                    "Invalid persisted {MIN_ITEMS}, expected 0..=1000000"
+                ))
+            })
+    }
+
+    fn parse_ratio(raw: Option<&str>) -> AppResult<u8> {
+        let Some(raw) = raw else {
+            return Ok(DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT);
+        };
+        raw.parse::<u8>().ok().filter(|&v| v <= 100).ok_or_else(|| {
+            AppError::InternalError(format!("Invalid persisted {MAX_RATIO}, expected 0..=100"))
+        })
+    }
+
+    pub fn min_items(self) -> usize {
+        self.min_items
+    }
+
+    pub fn max_ratio_percent(self) -> u8 {
+        self.max_ratio_percent
+    }
+
+    pub fn publish(self, rt: &mut RuntimeConfig) {
+        rt.scan_delete_protect_min_items = self.min_items;
+        rt.scan_delete_protect_max_ratio_percent = self.max_ratio_percent;
+        rt.delete_settings_ready = true;
+    }
+}
 
 impl ClientNetworkConfig {
     pub fn from_settings(settings: &HashMap<String, String>) -> Self {
@@ -18,28 +99,26 @@ impl ClientNetworkConfig {
 }
 
 impl RuntimeConfig {
-    pub fn load_settings(&mut self, settings: &HashMap<String, String>) {
+    pub fn load_settings(&mut self, settings: &HashMap<String, String>) -> AppResult<()> {
+        self.delete_settings_ready = false;
         for (key, value) in settings {
-            self.apply_setting(key, Some(value));
+            if !ScanDeleteSettings::KEYS.contains(&key.as_str())
+                && let Err(error) = self.apply_setting(key, Some(value))
+            {
+                tracing::error!(%error, "Cannot load persisted runtime setting");
+            }
         }
         // A complete snapshot also resolves the legacy hardware toggle and
         // combines all three network keys. A patch may contain only one.
         self.hardware_acceleration =
             crate::config::resolved_hardware_acceleration_setting(settings).to_owned();
         self.client_network = Some(ClientNetworkConfig::from_settings(settings));
-    }
-
-    pub fn load_delete_settings(&mut self, settings: &HashMap<String, String>) {
-        for key in [
-            "scan_delete_protect_min_items",
-            "scan_delete_protect_max_ratio_percent",
-        ] {
-            self.apply_setting(key, settings.get(key).map(String::as_str));
-        }
+        ScanDeleteSettings::from_settings(settings)?.publish(self);
+        Ok(())
     }
 
     /// Apply one committed key. None removes a setting, omitted keys stay intact.
-    pub fn apply_setting(&mut self, key: &str, value: Option<&str>) {
+    pub fn apply_setting(&mut self, key: &str, value: Option<&str>) -> AppResult<()> {
         let text = || {
             value
                 .map(str::trim)
@@ -88,19 +167,18 @@ impl RuntimeConfig {
                     .filter(|v| !v.is_empty())
                     .map(str::to_owned)
             }
-            "scan_delete_protect_min_items" => {
-                self.scan_delete_protect_min_items = value
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS)
+            MIN_ITEMS => {
+                self.scan_delete_protect_min_items = ScanDeleteSettings::parse_min_items(value)
+                    .inspect_err(|_| self.delete_settings_ready = false)?;
             }
-            "scan_delete_protect_max_ratio_percent" => {
-                self.scan_delete_protect_max_ratio_percent = value
-                    .and_then(|v| v.parse::<u8>().ok())
-                    .unwrap_or(DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT)
-                    .min(100)
+            MAX_RATIO => {
+                self.scan_delete_protect_max_ratio_percent = ScanDeleteSettings::parse_ratio(value)
+                    .inspect_err(|_| self.delete_settings_ready = false)?;
             }
             ENHANCEMENTS_SETTING_KEY => {
-                self.enhancements = EnhancementConfig::from_json_str(value.unwrap_or_default())
+                self.enhancements = EnhancementConfig::parse_persisted(value).map_err(|_| {
+                    AppError::InternalError("Malformed persisted enhancements configuration".into())
+                })?;
             }
             PLAYBACK_TRACK_PREFERENCES_SETTING_KEY => {
                 self.playback_track_preferences =
@@ -108,6 +186,7 @@ impl RuntimeConfig {
             }
             _ => {}
         }
+        Ok(())
     }
 }
 
@@ -116,7 +195,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn committed_patch_and_restart_agree_on_runtime_values() {
+    fn committed_patch_and_restart_agree_on_runtime_values() -> AppResult<()> {
         let mut live = RuntimeConfig::default();
         let mut stored = HashMap::new();
         for (key, value) in [
@@ -128,10 +207,10 @@ mod tests {
                 "configuration_section_Encoding_EnableSubtitleExtraction",
                 Some("true"),
             ),
-            ("scan_delete_protect_max_ratio_percent", Some("135")),
+            ("scan_delete_protect_max_ratio_percent", Some("100")),
             ("hardware_acceleration", Some("qsv")),
         ] {
-            live.apply_setting(key, value);
+            live.apply_setting(key, value)?;
             if let Some(value) = value {
                 stored.insert(key.to_owned(), value.to_owned());
             } else {
@@ -139,7 +218,7 @@ mod tests {
             }
         }
         let mut restarted = RuntimeConfig::default();
-        restarted.load_settings(&stored);
+        restarted.load_settings(&stored)?;
         for config in [live, restarted] {
             assert_eq!(config.tmdb_api_key, None);
             assert_eq!(config.opensubtitles_password.as_deref(), Some(" spaced "));
@@ -152,7 +231,35 @@ mod tests {
             assert_eq!(config.hardware_acceleration, "qsv");
         }
         let mut cleared = RuntimeConfig::default();
-        cleared.apply_setting("opensubtitles_password", Some("   "));
+        cleared.apply_setting("opensubtitles_password", Some("   "))?;
         assert_eq!(cleared.opensubtitles_password, None);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_deletion_thresholds_suspend_the_whole_policy() -> AppResult<()> {
+        for (key, raw) in [
+            (MIN_ITEMS, "abc"),
+            (MIN_ITEMS, "-5"),
+            (MIN_ITEMS, "1000001"),
+            (MAX_RATIO, "101"),
+            (MAX_RATIO, "999"),
+            (MAX_RATIO, ""),
+            (MAX_RATIO, "-5"),
+        ] {
+            let mut rt = RuntimeConfig::default();
+            rt.load_settings(&HashMap::new())?;
+            assert!(rt.delete_settings_ready);
+            assert!(rt.apply_setting(key, Some(raw)).is_err());
+            assert!(!rt.delete_settings_ready);
+            let stored = HashMap::from([
+                (key.to_owned(), raw.to_owned()),
+                ("server_name".into(), "NAS".into()),
+            ]);
+            assert!(rt.load_settings(&stored).is_err());
+            assert!(!rt.delete_settings_ready);
+            assert_eq!(rt.server_name.as_deref(), Some("NAS"));
+        }
+        Ok(())
     }
 }

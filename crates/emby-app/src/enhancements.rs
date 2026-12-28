@@ -40,9 +40,17 @@ fn build_library_entry(lib: &emby_db::models::LibraryRow) -> LibraryEnhancementE
     }
 }
 
+fn parse_global(raw: Option<&str>) -> AppResult<EnhancementConfig> {
+    EnhancementConfig::parse_persisted(raw).map_err(|_| {
+        AppError::InternalError("Malformed persisted enhancements configuration".into())
+    })
+}
+
 pub async fn load_enhancements_payload(state: &AppState) -> AppResult<EnhancementsPayload> {
-    let global = state.runtime_config.read().await.enhancements.clone();
-    let libs = emby_db::repo::libraries::get_all(&state.db).await?;
+    let pool = &state.db;
+    let raw = emby_db::repo::settings::get(pool, ENHANCEMENTS_SETTING_KEY).await?;
+    let global = parse_global(raw.as_deref())?;
+    let libs = emby_db::repo::libraries::get_all(pool).await?;
     let libraries = libs
         .iter()
         .filter(|lib| !lib.is_virtual())
@@ -96,14 +104,11 @@ pub async fn apply_enhancements_update(
     resolved_patches: Vec<(i64, LibraryEnhancementPatch)>,
 ) -> AppResult<EnhancementsPayload> {
     let _config_guard = state.system_config_update_lock.lock().await;
-
+    let tx = emby_db::begin_tx(&state.db).await?;
+    let raw = emby_db::repo::settings::get_locked_tx(&tx, ENHANCEMENTS_SETTING_KEY).await?;
+    let current_global = parse_global(raw.as_deref())?;
     let global_update = match global_patch {
         Some(patch) => {
-            let current_global =
-                match emby_db::repo::settings::get(&state.db, ENHANCEMENTS_SETTING_KEY).await? {
-                    Some(raw) => EnhancementConfig::from_json_str(&raw),
-                    None => state.runtime_config.read().await.enhancements.clone(),
-                };
             let sanitized = merge_enhancement_global_patch(&current_global, patch)?;
             let serialized = serde_json::to_string(&sanitized).map_err(|e| {
                 AppError::InternalError(format!("Failed to serialize enhancements: {e}"))
@@ -113,7 +118,6 @@ pub async fn apply_enhancements_update(
         None => None,
     };
 
-    let tx = emby_db::begin_tx(&state.db).await?;
     if let Some((ref sanitized, ref serialized)) = global_update {
         emby_db::repo::settings::set_tx(&tx, ENHANCEMENTS_SETTING_KEY, serialized).await?;
         crate::tasks::sync_catch_up_default_trigger_tx(&tx, sanitized.enable_episode_catch_up)

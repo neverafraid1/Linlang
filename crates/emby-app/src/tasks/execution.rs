@@ -180,25 +180,19 @@ async fn run_refresh_library_covers_task(state: &AppState, task_key: &str) -> Re
     Ok(())
 }
 
-async fn prune_playback_history(task_state: &AppState, task_key: &str) -> Result<(), String> {
+pub(super) async fn prune_playback_history(
+    task_state: &AppState,
+    task_key: &str,
+) -> Result<(), String> {
     let Some((cancel_rx, _cancel_guard)) = register_task_unless_cancelling(task_state, task_key)
         .await
         .map_err(cancellation_check_error)?
     else {
         return Ok(());
     };
-    let cfg = match emby_db::repo::settings::get(
-        &task_state.db,
-        emby_core::playback_reporting::PLAYBACK_REPORTING_SETTING_KEY,
-    )
-    .await
-    {
-        Ok(Some(raw)) => {
-            emby_core::playback_reporting::PlaybackReportingConfig::from_json_str(&raw)
-        }
-        Ok(None) => emby_core::playback_reporting::PlaybackReportingConfig::default(),
-        Err(err) => return Err(format!("Cannot load playback reporting config: {err}")),
-    };
+    let cfg = crate::playback_reporting::load_config(&task_state.db)
+        .await
+        .map_err(|err| format!("Cannot load playback reporting config: {err}"))?;
     if cfg.retention_days <= 0 {
         info!("Playback reporting retention_days is 0; skipping history prune");
         return Ok(());

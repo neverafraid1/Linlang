@@ -29,6 +29,11 @@ pub async fn get(pool: &PgPool, key: &str) -> AppResult<Option<String>> {
         .map_err(orm_err)
 }
 
+/// Lock an existing setting for a read/modify/write transaction.
+pub async fn get_locked_tx(tx: &DbTransaction, key: &str) -> AppResult<Option<String>> {
+    get_locked_on(tx.conn(), key).await
+}
+
 /// Read a single setting value under a `FOR UPDATE` row lock inside an active
 /// `emby-db` transaction.
 pub(crate) async fn get_locked_on(
@@ -56,8 +61,21 @@ pub(crate) async fn delete_on<C: ConnectionTrait>(conn: &C, key: &str) -> AppRes
 
 /// Get all settings as a HashMap.
 pub async fn get_all(pool: &PgPool) -> AppResult<HashMap<String, String>> {
+    read_values(pool, ServerSettings::find()).await
+}
+
+/// Fetch just the requested settings in one consistent database snapshot.
+pub async fn get_values(pool: &PgPool, keys: &[&str]) -> AppResult<HashMap<String, String>> {
+    let query = ServerSettings::find().filter(Column::Key.is_in(keys.iter().copied()));
+    read_values(pool, query).await
+}
+
+async fn read_values(
+    pool: &PgPool,
+    query: sea_orm::Select<ServerSettings>,
+) -> AppResult<HashMap<String, String>> {
     let db = orm_db(pool);
-    let rows = ServerSettings::find()
+    let rows = query
         .select_only()
         .columns([Column::Key, Column::Value])
         .into_tuple::<(String, String)>()
@@ -84,6 +102,23 @@ pub(crate) async fn set_on<C: ConnectionTrait>(conn: &C, key: &str, value: &str)
         .await
         .map_err(orm_err)?;
     Ok(())
+}
+
+/// Lock the current row through validation and write-back. Returning no
+/// replacement leaves the row untouched. Callers serialize first-time inserts.
+pub async fn update_locked<T>(
+    pool: &PgPool,
+    key: &str,
+    edit: impl FnOnce(Option<&str>) -> AppResult<(Option<String>, T)>,
+) -> AppResult<T> {
+    let tx = crate::begin_tx(pool).await?;
+    let current = get_locked_tx(&tx, key).await?;
+    let (replacement, result) = edit(current.as_deref())?;
+    if let Some(raw) = replacement {
+        set_tx(&tx, key, &raw).await?;
+    }
+    tx.commit().await?;
+    Ok(result)
 }
 
 /// Upsert a single setting.

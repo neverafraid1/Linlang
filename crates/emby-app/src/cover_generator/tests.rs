@@ -10,6 +10,31 @@ use super::test_support::build_test_ttf_bytes;
 use super::*;
 
 #[test]
+fn cover_patch_requires_a_valid_object_and_preserves_omitted_targets() -> AppResult<()> {
+    assert_eq!(parse_config(None)?, CoverGeneratorConfig::default());
+    let mut cfg = parse_config(Some(
+        r#"{"ExcludedTargetKeys":["library:7"],"Targets":{"library:7":{"Title":"Movies"}}}"#,
+    ))?;
+    apply_config_patch(
+        &mut cfg,
+        UpdateCoverGeneratorConfigRequest {
+            respect_manual_covers: Some(false),
+            ..Default::default()
+        },
+    )?;
+    assert!(!cfg.respect_manual_covers);
+    assert_eq!(cfg.excluded_target_keys, ["library:7"]);
+    assert_eq!(cfg.targets["library:7"].title.as_deref(), Some("Movies"));
+    for raw in ["", "  ", "[]", "{", r#"{"Targets":false}"#] {
+        assert!(matches!(
+            parse_config(Some(raw)),
+            Err(AppError::InternalError(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn hex_color_normalizer_accepts_short_and_long_hex_and_rejects_invalid() {
     assert_eq!(
         normalize_hex_color_flexible("#182235"),

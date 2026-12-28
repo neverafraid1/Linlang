@@ -1,5 +1,6 @@
 use super::*;
 use emby_core::config::HARDWARE_TOGGLE;
+use emby_core::state::ScanDeleteSettings;
 
 pub(super) async fn get_configuration(
     State(state): State<ApiState>,
@@ -31,6 +32,7 @@ pub(super) async fn get_configuration(
 
     // 从数据库读取其他持久化配置
     let db_settings = emby_db::repo::settings::get_all(&state.db).await?;
+    let deletion = ScanDeleteSettings::from_settings(&db_settings)?;
     let hardware = resolved_hardware_acceleration_setting(&db_settings);
     let playback_track_preferences = db_settings
         .get(PLAYBACK_TRACK_PREFERENCES_SETTING_KEY)
@@ -149,14 +151,8 @@ pub(super) async fn get_configuration(
         ),
         "EnableLanDiscovery": bool_setting("discovery_enabled", true),
         "LanDiscoveryAdvertiseUrl": str_setting("discovery_advertise_url", ""),
-        "ScanDeleteProtectMinItems": num_setting(
-            "scan_delete_protect_min_items",
-            DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS as i64,
-        ),
-        "ScanDeleteProtectMaxRatioPercent": num_setting(
-            "scan_delete_protect_max_ratio_percent",
-            DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT as i64,
-        ),
+        "ScanDeleteProtectMinItems": deletion.min_items(),
+        "ScanDeleteProtectMaxRatioPercent": deletion.max_ratio_percent(),
         "DatabaseCacheSizeMB": num_setting("database_cache_size_mb", 128),
         "EnableSqLiteMmio": bool_setting("enable_sqlite_mmio", false),
         "PlaylistsUpgradedToM3U": bool_setting("playlists_upgraded_to_m3u", true),
@@ -319,7 +315,7 @@ async fn commit_configuration(
     {
         let mut rt = state.runtime_config.write().await;
         for (key, value) in updates {
-            rt.apply_setting(key, value);
+            rt.apply_setting(key, value)?;
         }
     }
     if let Some(preference) = hardware {
@@ -613,7 +609,7 @@ fn stage_configuration_updates(
         "scan_delete_protect_min_items",
         "ScanDeleteProtectMinItems",
         0,
-        1_000_000,
+        ScanDeleteSettings::MIN_ITEMS_LIMIT as i64,
     )?;
     stage_bounded_i64(
         body,

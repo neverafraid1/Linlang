@@ -100,6 +100,151 @@ async fn commit_catch_up_toggle(
 
 #[tokio::test]
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn prune_fails_on_corrupt_retention_and_skips_disabled_retention() -> anyhow::Result<()> {
+    use super::{CLEAN_PLAYBACK_REPORTING_TASK_KEY, execution::prune_playback_history};
+    use emby_core::playback_reporting::PLAYBACK_REPORTING_SETTING_KEY;
+    use emby_db::repo::{playback_reporting as history, settings};
+
+    let (state, _events) = task_app_state().await?;
+    let started_at = Utc::now() - chrono::Duration::days(120);
+    let old_play = history::NewPlaybackActivity {
+        started_at,
+        updated_at: started_at,
+        user_id: None,
+        user_id_raw: "user".into(),
+        user_name_snapshot: "User".into(),
+        item_id: None,
+        entity_id: None,
+        series_id: None,
+        series_name: None,
+        item_type: "Movie".into(),
+        item_name: "Keep".into(),
+        playback_method: "DirectPlay".into(),
+        transcode_reasons: String::new(),
+        client_name: String::new(),
+        device_id: String::new(),
+        device_name: String::new(),
+        remote_address: String::new(),
+        play_duration_secs: 120,
+        pause_duration_secs: 0,
+    };
+    let id = history::insert_activity(&state.db, &old_play).await?;
+    let key = PLAYBACK_REPORTING_SETTING_KEY;
+    let raw = r#"{"RetentionDays":0,"Enabled":"#;
+    settings::set(&state.db, key, raw).await?;
+    let result = prune_playback_history(&state, CLEAN_PLAYBACK_REPORTING_TASK_KEY).await;
+    assert!(matches!(result, Err(error) if error.contains("Malformed persisted playback")));
+    assert_eq!(settings::get(&state.db, key).await?.as_deref(), Some(raw));
+    settings::set(&state.db, key, r#"{"RetentionDays":0}"#).await?;
+    assert!(
+        prune_playback_history(&state, CLEAN_PLAYBACK_REPORTING_TASK_KEY)
+            .await
+            .is_ok()
+    );
+    // The same old play survived both failed and disabled pruning.
+    assert!(history::delete_activity(&state.db, id).await?);
+
+    settings::apply_batch(&state.db, &[(key, None)]).await?;
+    let expired = history::insert_activity(&state.db, &old_play).await?;
+    prune_playback_history(&state, CLEAN_PLAYBACK_REPORTING_TASK_KEY)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert!(!history::delete_activity(&state.db, expired).await?);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn corrupt_cover_settings_block_patches_and_rendered_tag_writeback() -> anyhow::Result<()> {
+    use crate::cover_generator::{
+        COVER_GENERATOR_SETTING_KEY, CoverGeneratorConfig, CoverTargetKind, TargetDescriptor,
+        TargetSource, apply_rendered_cover, load_config, update_config,
+    };
+    use emby_cover_render::RenderedCover;
+    use emby_db::{models::LibraryRow, repo::settings};
+    use emby_dto::admin::UpdateCoverGeneratorConfigRequest;
+
+    let (state, _events) = task_app_state().await?;
+    let key = COVER_GENERATOR_SETTING_KEY;
+    assert_eq!(load_config(&state).await?, CoverGeneratorConfig::default());
+    let raw = r#"{"ExcludedTargetKeys":["library:7"],"Targets":"#;
+    settings::set(&state.db, key, raw).await?;
+    let patch = UpdateCoverGeneratorConfigRequest {
+        respect_manual_covers: Some(false),
+        ..Default::default()
+    };
+    assert!(matches!(
+        update_config(&state, patch).await,
+        Err(AppError::InternalError(_))
+    ));
+    let descriptor = TargetDescriptor {
+        target_key: "library:7".into(),
+        kind: CoverTargetKind::Library,
+        target_id: 7,
+        name: "Movies".into(),
+        collection_type: Some("movies".into()),
+        is_virtual: false,
+        source: TargetSource::PhysicalLibrary(LibraryRow {
+            id: 7,
+            name: "Movies".into(),
+            r#type: "movies".into(),
+            paths: serde_json::json!([]),
+            options: serde_json::json!({}),
+            created_at: Utc::now(),
+            last_scan_at: None,
+        }),
+    };
+    // Image validation would reject these bytes. Persisted settings must fail first.
+    let rendered = RenderedCover {
+        bytes: vec![],
+        content_type: "image/jpeg",
+        width: 1,
+        height: 1,
+        palette_hex: String::new(),
+    };
+    let result = apply_rendered_cover(&state, &descriptor, rendered, None).await;
+    assert!(matches!(result, Err(AppError::InternalError(msg)) if msg.contains("cover generator")));
+    assert_eq!(settings::get(&state.db, key).await?.as_deref(), Some(raw));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn corrupt_enhancements_preserve_managed_schedule_and_runtime() -> anyhow::Result<()> {
+    use crate::enhancements::apply_enhancements_update;
+    use emby_core::state::ENHANCEMENTS_SETTING_KEY;
+    use emby_db::repo::settings;
+
+    let (state, service, _commands, _events) = task_test_state(1).await?;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = ENHANCEMENTS_SETTING_KEY;
+    assert!(settings::get(&state.db, key).await?.is_none());
+    let enable = json!({"EnableEpisodeCatchUp": true});
+    apply_enhancements_update(&state, &service, Some(enable), vec![]).await?;
+    let patch = json!({"MediaInfoConcurrency": 8});
+    let saved = apply_enhancements_update(&state, &service, Some(patch.clone()), vec![]).await?;
+    assert!(saved.global.enable_episode_catch_up);
+    assert_eq!(saved.global.media_info_concurrency, 8);
+    let before = idle_task(&service, id).await?;
+    assert_eq!(
+        before.triggers,
+        super::triggers::managed_catch_up_triggers()
+    );
+
+    let raw = r#"{"EnableEpisodeCatchUp":true,"#;
+    settings::set(&state.db, key, raw).await?;
+    let result = apply_enhancements_update(&state, &service, Some(patch), vec![]).await;
+    assert!(matches!(result, Err(AppError::InternalError(_))));
+    assert_eq!(settings::get(&state.db, key).await?.as_deref(), Some(raw));
+    assert_eq!(state.runtime_config.read().await.enhancements, saved.global);
+    let after = idle_task(&service, id).await?;
+    assert_eq!(after.triggers, before.triggers);
+    assert_eq!(after.next_run_at, before.next_run_at);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn managed_catch_up_toggle_preserves_custom_daily_and_interval_triggers() -> anyhow::Result<()>
 {
     let (_state, service, _commands, _fs_events) = task_test_state(1).await?;

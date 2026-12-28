@@ -400,7 +400,8 @@ async fn restore_clouddrive_setting(pool: &sqlx::PgPool, previous: Option<String
 
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
-async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end() {
+async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
+-> anyhow::Result<()> {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
     let previous_setting = emby_db::repo::settings::get(&pool, CLOUDDRIVE_SETTING_KEY)
@@ -828,7 +829,7 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
         .await
         .unwrap()
         .expect("saved CD2 config must exist in server_settings");
-    let reloaded_cfg = emby_clouddrive::CloudDriveConfig::from_json_str(&stored_raw);
+    let reloaded_cfg = emby_clouddrive::CloudDriveConfig::parse_persisted(Some(&stored_raw))?;
     let reloaded_service = emby_clouddrive::CloudDriveService::new(reloaded_cfg);
     let reloaded_info = reloaded_service.get_info("0.1.0", "Emby").await;
     assert!(reloaded_info.connected && reloaded_info.authenticated);
@@ -840,6 +841,7 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
     cleanup_user(&pool, user_b_id, &user_b_token).await;
     cleanup_user(&pool, admin_id, &admin_token).await;
     mock_handle.abort();
+    Ok(())
 }
 
 #[tokio::test]

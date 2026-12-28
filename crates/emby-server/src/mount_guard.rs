@@ -40,7 +40,6 @@ impl std::fmt::Display for ScanReadError {
 impl std::error::Error for ScanReadError {}
 
 pub(crate) struct MountProtectionState {
-    pub(crate) delete_settings_ready: bool,
     pub(crate) probe_backoff: MountProbeBackoff,
     pub(crate) delete_breaker: RealtimeDeleteCircuitBreaker,
     pub(crate) pending_renames: HashMap<i64, Vec<Arc<RenamePaths>>>,
@@ -61,12 +60,7 @@ impl RenamePaths {
 
 impl MountProtectionState {
     pub(crate) fn new() -> Self {
-        Self::with_settings_loaded(true)
-    }
-
-    pub(crate) fn with_settings_loaded(delete_settings_ready: bool) -> Self {
         Self {
-            delete_settings_ready,
             probe_backoff: MountProbeBackoff::new(),
             delete_breaker: RealtimeDeleteCircuitBreaker::new(),
             pending_renames: HashMap::new(),
@@ -637,6 +631,10 @@ pub(crate) fn evaluate_reconcile_delete_protection(
     max_ratio_percent: u8,
     allow_mass_delete: bool,
 ) -> Result<(), String> {
+    if max_ratio_percent > 100 || min_items > emby_core::state::ScanDeleteSettings::MIN_ITEMS_LIMIT
+    {
+        return Err("Invalid scanner deletion protection thresholds".into());
+    }
     if allow_mass_delete || missing_count == 0 {
         return Ok(());
     }
@@ -648,7 +646,7 @@ pub(crate) fn evaluate_reconcile_delete_protection(
     if existing_db_count < min_items {
         return Ok(());
     }
-    let max_ratio = usize::from(max_ratio_percent.min(100));
+    let max_ratio = usize::from(max_ratio_percent);
     if max_ratio < 100
         && missing_count.saturating_mul(100) > existing_db_count.saturating_mul(max_ratio)
     {

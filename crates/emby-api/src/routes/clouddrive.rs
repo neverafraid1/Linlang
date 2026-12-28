@@ -43,7 +43,7 @@ pub fn router() -> Router<ApiState> {
         // Linlang administrator configuration & connection test endpoints
         .route(
             "/Linlang/CloudDrive/Config",
-            get(get_config).post(update_config),
+            get(get_config).post(post_config),
         )
         .route("/Linlang/CloudDrive/Test", post(test_connection))
 }
@@ -319,25 +319,49 @@ async fn get_config(
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> AppResult<Json<CloudDriveConfigView>> {
     require_admin(&auth)?;
-    let cfg = state.clouddrive.config();
+    let cfg = update_config(&state, None).await?;
     Ok(Json(config_view(&cfg)))
 }
 
-async fn update_config(
+async fn post_config(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(patch): Json<UpdateCloudDriveConfigPayload>,
 ) -> AppResult<Json<CloudDriveConfigView>> {
     require_admin(&auth)?;
-    let _update_guard = state.clouddrive.config_update_lock().lock().await;
-    let current = state.clouddrive.config();
-    let next = merge_config_update(&current, patch).map_err(AppError::ValidationError)?;
-    let serialized = serde_json::to_string(&next).map_err(|error| {
-        AppError::InternalError(format!("Failed to serialize CloudDrive config: {error}"))
-    })?;
-    emby_db::repo::settings::set(&state.db, CLOUDDRIVE_SETTING_KEY, &serialized).await?;
-    state.clouddrive.reconfigure(next.clone());
+    let next = update_config(&state, Some(patch)).await?;
     Ok(Json(config_view(&next)))
+}
+
+fn persisted_config(raw: Option<&str>) -> AppResult<CloudDriveConfig> {
+    CloudDriveConfig::parse_persisted(raw)
+        .map_err(|_| AppError::InternalError("Malformed persisted CloudDrive configuration".into()))
+}
+
+/// All admin reads and drafts use the same persisted baseline as a save.
+/// A missing patch is read-only, even when the runtime client is disabled.
+async fn update_config(
+    state: &ApiState,
+    patch: Option<UpdateCloudDriveConfigPayload>,
+) -> AppResult<CloudDriveConfig> {
+    let pool = &state.db;
+    let Some(patch) = patch else {
+        let raw = emby_db::repo::settings::get(pool, CLOUDDRIVE_SETTING_KEY).await?;
+        return persisted_config(raw.as_deref());
+    };
+    let service = &state.clouddrive;
+    let _update_guard = service.config_update_lock().lock().await;
+    let next = emby_db::repo::settings::update_locked(pool, CLOUDDRIVE_SETTING_KEY, |raw| {
+        let current = persisted_config(raw)?;
+        let next = merge_config_update(&current, patch).map_err(AppError::ValidationError)?;
+        let serialized = serde_json::to_string(&next).map_err(|error| {
+            AppError::InternalError(format!("Failed to serialize CloudDrive config: {error}"))
+        })?;
+        Ok((Some(serialized), next))
+    })
+    .await?;
+    service.reconfigure(next.clone());
+    Ok(next)
 }
 
 fn test_config_draft(current: CloudDriveConfig, body: &[u8]) -> AppResult<CloudDriveConfig> {
@@ -366,7 +390,7 @@ async fn test_connection(
     body: Bytes,
 ) -> AppResult<Json<CloudDriveTestResult>> {
     require_admin(&auth)?;
-    let draft = test_config_draft(state.clouddrive.config(), &body)?;
+    let draft = test_config_draft(update_config(&state, None).await?, &body)?;
     Ok(Json(test_result_dto(
         CloudDriveService::test_connection(draft).await,
     )))
@@ -377,6 +401,27 @@ mod tests {
     use super::*;
     use crate::middleware::path_normalizer::canonicalize_emby_path;
     use serde_json::json;
+
+    #[test]
+    fn partial_save_requires_a_decodable_persisted_baseline() -> AppResult<()> {
+        assert_eq!(persisted_config(None)?, CloudDriveConfig::default());
+        let raw = r#"{"CloudDriveUrl":"https://nas","Username":"user","ApiToken":"token","Password":"pw"}"#;
+        let patch = UpdateCloudDriveConfigPayload {
+            enable_library_refresh: Some(false),
+            ..Default::default()
+        };
+        let saved = merge_config_update(&persisted_config(Some(raw))?, patch)
+            .map_err(AppError::ValidationError)?;
+        assert_eq!(saved.cloud_drive_url, "https://nas");
+        assert_eq!(saved.api_token, "token");
+        assert_eq!(saved.password, "pw");
+        assert!(!saved.enable_library_refresh);
+        let corrupt = r#"{"ApiToken":"token","EnableLibraryRefresh":"secret"}"#;
+        assert!(
+            matches!(persisted_config(Some(corrupt)), Err(AppError::InternalError(msg)) if !msg.contains("secret"))
+        );
+        Ok(())
+    }
 
     #[test]
     fn driver_path_mapping_preserves_all_admin_wire_fields() -> serde_json::Result<()> {

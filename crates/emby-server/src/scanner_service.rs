@@ -5,14 +5,17 @@ mod ingestion;
 mod post_scan;
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use emby_core::library_options::effective_library_options;
-use emby_core::state::{AppState, EnhancementConfig, FsEvent, FsEventKind, RuntimeConfig};
+use emby_core::state::{
+    AppState, EnhancementConfig, FsEvent, FsEventKind, RuntimeConfig, RuntimeConfigStore,
+    ScanDeleteSettings,
+};
 use emby_db::models::LibraryRow;
 use emby_db::repo::{items, libraries};
 use emby_media::artifacts::{remove_deleted_media_artifacts, remove_version_caches};
@@ -46,31 +49,40 @@ fn with_mount_protection<T>(
     update(&mut protection)
 }
 
-/// Retry only after a failed startup read. Serializing the retry with runtime
-/// configuration updates prevents overwriting a newer administrative save.
-async fn ensure_delete_settings(state: &AppState, protection: &SharedMountProtection) -> bool {
-    let ready = || with_mount_protection(protection, |guard| guard.delete_settings_ready);
-    if ready() {
+async fn ensure_delete_settings(state: &AppState) -> bool {
+    recover_delete_settings(
+        &state.runtime_config,
+        emby_db::repo::settings::get_values(&state.db, &ScanDeleteSettings::KEYS),
+    )
+    .await
+}
+
+/// The read future is only polled after taking the same lock as administrative
+/// updates. Readers of unrelated settings remain free during database I/O.
+async fn recover_delete_settings(
+    runtime: &RuntimeConfigStore,
+    read: impl Future<Output = emby_core::error::AppResult<HashMap<String, String>>>,
+) -> bool {
+    if runtime.read().await.delete_settings_ready {
         return true;
     }
-    let mut rt = state.runtime_config.write().await;
-    if ready() {
+    let _update = runtime.lock_updates().await;
+    if runtime.read().await.delete_settings_ready {
         return true;
     }
-    let read = emby_db::repo::settings::get_all(&state.db);
-    match tokio::time::timeout(Duration::from_secs(2), read).await {
-        Ok(Ok(settings)) => {
-            rt.load_delete_settings(&settings);
-            with_mount_protection(protection, |guard| guard.delete_settings_ready = true);
-            info!("Loaded persisted scanner deletion protection after startup failure");
+    match read
+        .await
+        .and_then(|settings| ScanDeleteSettings::from_settings(&settings))
+    {
+        Ok(policy) => {
+            let mut rt = runtime.write().await;
+            policy.publish(&mut rt);
+            drop(rt);
+            info!("Loaded persisted scanner deletion protection");
             true
         }
-        Ok(Err(error)) => {
-            warn!(%error, "Scanner deletion protection unavailable, preserving catalog");
-            false
-        }
-        Err(_) => {
-            warn!("Scanner deletion settings retry timed out, preserving catalog");
+        Err(error) => {
+            error!(%error, "Cannot load scanner deletion protection, deletions remain suspended");
             false
         }
     }
@@ -1570,7 +1582,7 @@ impl DeleteBudgetGuard {
         roots: &[RootInventory],
     ) -> Result<Self, String> {
         let remaining = with_mount_protection(protection, |guard| {
-            if !guard.delete_settings_ready {
+            if !rt.delete_settings_ready {
                 return Err("Persisted deletion protection settings unavailable".into());
             }
             let now = Instant::now();
@@ -1794,7 +1806,7 @@ impl<'a> RealtimeDeleteProtection<'a> {
         path: &Path,
         requested: usize,
     ) -> anyhow::Result<Option<DeleteBudgetGuard>> {
-        if !ensure_delete_settings(state, self.mount_protection).await {
+        if !ensure_delete_settings(state).await {
             return Ok(None);
         }
         let existing = count_library_physical_versions(&state.db, self.library_id).await?;
@@ -2898,7 +2910,7 @@ impl LibraryScan {
                 .read_local_metadata;
         Self {
             protection: Arc::clone(protection),
-            delete_settings_ready: ensure_delete_settings(state, protection).await,
+            delete_settings_ready: ensure_delete_settings(state).await,
             scan_start_generation,
             state: state.clone(),
             lib,
@@ -3648,19 +3660,83 @@ mod tests {
     }
 
     #[test]
-    fn failed_settings_read_blocks_even_an_override_but_absent_rows_use_defaults() {
-        let protection = Arc::new(std::sync::Mutex::new(
-            MountProtectionState::with_settings_loaded(false),
-        ));
+    fn failed_settings_read_blocks_even_an_override_but_absent_rows_use_defaults()
+    -> anyhow::Result<()> {
+        let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
         let mut rt = RuntimeConfig::default();
         for allow in [false, true] {
             assert!(DeleteBudgetGuard::reserve(&protection, 1, 100, 1, &rt, allow, &[]).is_err());
         }
         rt.scan_delete_protect_min_items = 1;
         rt.scan_delete_protect_max_ratio_percent = 0;
-        rt.load_delete_settings(&Default::default());
+        rt.load_settings(&Default::default())?;
+        assert!(rt.delete_settings_ready);
         assert_eq!(rt.scan_delete_protect_min_items, 50);
         assert_eq!(rt.scan_delete_protect_max_ratio_percent, 20);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_policy_blocks_startup_and_retry_without_partial_publication()
+    -> anyhow::Result<()> {
+        let state = crate::tests::shutdown_test_state()?;
+        let settings = HashMap::from([
+            ("scan_delete_protect_min_items".to_owned(), "1".to_owned()),
+            (
+                "scan_delete_protect_max_ratio_percent".to_owned(),
+                "999".to_owned(),
+            ),
+        ]);
+        crate::load_runtime_config(&state, &settings, true).await;
+        let runtime = &state.runtime_config;
+        assert!(!runtime.read().await.delete_settings_ready);
+        assert!(!recover_delete_settings(runtime, async { Ok(settings) }).await);
+        let rt = runtime.read().await;
+        assert!(!rt.delete_settings_ready);
+        assert_eq!(rt.scan_delete_protect_min_items, 50);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_allows_readers_and_waiting_retries_recheck_readiness() -> anyhow::Result<()> {
+        let state = crate::tests::shutdown_test_state()?;
+        let runtime = &state.runtime_config;
+        let (release, pending) = oneshot::channel();
+        let recovery = recover_delete_settings(runtime, async {
+            pending
+                .await
+                .map_err(|_| emby_core::error::AppError::InternalError("read cancelled".into()))?;
+            Ok(HashMap::from([
+                ("scan_delete_protect_min_items".to_owned(), "7".to_owned()),
+                (
+                    "scan_delete_protect_max_ratio_percent".to_owned(),
+                    "0".to_owned(),
+                ),
+            ]))
+        });
+        tokio::pin!(recovery);
+        assert!(futures_util::poll!(&mut recovery).is_pending());
+        assert!(state.system_config_update_lock.try_lock().is_err());
+        assert!(!runtime.try_read()?.delete_settings_ready);
+        let retry = recover_delete_settings(runtime, async { panic!("duplicate settings read") });
+        tokio::pin!(retry);
+        assert!(futures_util::poll!(&mut retry).is_pending());
+        assert!(release.send(()).is_ok());
+        assert!(recovery.await);
+        assert!(retry.await);
+        // A ready policy must not need the update mutex or a database connection.
+        let _admin = state.system_config_update_lock.lock().await;
+        let fast_path = ensure_delete_settings(&state);
+        tokio::pin!(fast_path);
+        assert!(matches!(
+            futures_util::poll!(&mut fast_path),
+            std::task::Poll::Ready(true)
+        ));
+        let rt = runtime.read().await;
+        assert!(rt.delete_settings_ready);
+        assert_eq!(rt.scan_delete_protect_min_items, 7);
+        assert_eq!(rt.scan_delete_protect_max_ratio_percent, 0);
+        Ok(())
     }
 
     #[tokio::test]
@@ -3676,22 +3752,27 @@ mod tests {
         sqlx::query("CREATE TEMP TABLE server_settings (key text)")
             .execute(&state.db)
             .await?;
-        let protection = Arc::new(std::sync::Mutex::new(
-            MountProtectionState::with_settings_loaded(false),
-        ));
-        assert!(!ensure_delete_settings(&state, &protection).await);
-        assert!(!with_mount_protection(&protection, |g| g.delete_settings_ready));
+        let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+        assert!(!ensure_delete_settings(&state).await);
+        assert!(!state.runtime_config.read().await.delete_settings_ready);
         sqlx::query("ALTER TABLE pg_temp.server_settings ADD COLUMN value text")
             .execute(&state.db)
             .await?;
         sqlx::query(
             "INSERT INTO pg_temp.server_settings VALUES
+             ('unrelated', NULL),
              ('scan_delete_protect_min_items', '1'),
-             ('scan_delete_protect_max_ratio_percent', '5')",
+             ('scan_delete_protect_max_ratio_percent', 'abc')",
         )
         .execute(&state.db)
         .await?;
-        assert!(ensure_delete_settings(&state, &protection).await);
+        assert!(!ensure_delete_settings(&state).await);
+        assert!(!state.runtime_config.read().await.delete_settings_ready);
+        sqlx::query("UPDATE pg_temp.server_settings SET value = '5' WHERE key = 'scan_delete_protect_max_ratio_percent'")
+            .execute(&state.db)
+            .await?;
+        // An unfiltered read would try to decode the unrelated NULL.
+        assert!(ensure_delete_settings(&state).await);
         let rt = state.runtime_config.read().await;
         assert!(DeleteBudgetGuard::reserve(&protection, 1, 20, 1, &rt, false, &[]).is_ok());
         assert!(DeleteBudgetGuard::reserve(&protection, 1, 20, 2, &rt, false, &[]).is_err());
@@ -3701,7 +3782,10 @@ mod tests {
     #[test]
     fn root_budget_survives_a_partial_commit_below_the_size_threshold() {
         let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
-        let rt = RuntimeConfig::default();
+        let rt = RuntimeConfig {
+            delete_settings_ready: true,
+            ..RuntimeConfig::default()
+        };
         let root = PathBuf::from("/cloud");
         let inventory = |existing, missing| RootInventory {
             root: root.clone(),
@@ -3735,6 +3819,7 @@ mod tests {
     fn dropped_budget_releases_unwritten_slots_and_keeps_actual_deletions() {
         let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
         let rt = RuntimeConfig {
+            delete_settings_ready: true,
             scan_delete_protect_min_items: 50,
             scan_delete_protect_max_ratio_percent: 20,
             ..RuntimeConfig::default()

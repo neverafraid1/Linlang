@@ -15,6 +15,7 @@
 mod common;
 
 // 系统端点
+mod persisted_settings_test;
 mod system_test;
 // 认证流程与访问策略契约
 mod access_policy_test;

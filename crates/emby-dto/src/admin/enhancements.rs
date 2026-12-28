@@ -79,10 +79,14 @@ impl EnhancementGlobalConfig {
         self
     }
 
-    pub fn from_json_str(raw: &str) -> Self {
-        serde_json::from_str::<Self>(raw)
-            .unwrap_or_default()
-            .sanitized()
+    pub fn parse_persisted(raw: Option<&str>) -> serde_json::Result<Self> {
+        let Some(raw) = raw else {
+            return Ok(Self::default());
+        };
+        if !raw.trim_start().starts_with('{') {
+            return Err(serde::de::Error::custom("Expected a configuration object"));
+        }
+        serde_json::from_str::<Self>(raw).map(Self::sanitized)
     }
 }
 

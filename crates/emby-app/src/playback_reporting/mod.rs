@@ -3,4 +3,6 @@
 
 pub mod tracker;
 
-pub use tracker::{ActivePlaybackTracker, PlaybackReportingState, start_playback_reporting_worker};
+pub use tracker::{
+    ActivePlaybackTracker, PlaybackReportingState, load_config, start_playback_reporting_worker,
+};

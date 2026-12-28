@@ -84,10 +84,14 @@ impl CloudDriveConfig {
         self
     }
 
-    pub fn from_json_str(raw: &str) -> Self {
-        serde_json::from_str::<Self>(raw)
-            .unwrap_or_default()
-            .sanitized()
+    pub fn parse_persisted(raw: Option<&str>) -> serde_json::Result<Self> {
+        let Some(raw) = raw else {
+            return Ok(Self::default());
+        };
+        if !raw.trim_start().starts_with('{') {
+            return Err(serde::de::Error::custom("Expected a configuration object"));
+        }
+        serde_json::from_str::<Self>(raw).map(Self::sanitized)
     }
 
     pub fn is_configured(&self) -> bool {
@@ -236,10 +240,22 @@ mod tests {
     }
 
     #[test]
-    fn from_json_str_falls_back_to_default_on_malformed_input() {
-        let cfg = CloudDriveConfig::from_json_str("{not json");
-        assert_eq!(cfg, CloudDriveConfig::default());
+    fn persisted_config_distinguishes_missing_valid_and_malformed_input() -> serde_json::Result<()>
+    {
+        assert_eq!(
+            CloudDriveConfig::parse_persisted(None)?,
+            CloudDriveConfig::default()
+        );
+        let cfg = CloudDriveConfig::parse_persisted(Some(
+            r#"{"CloudDriveUrl":"http://nas/","ApiToken":" token "}"#,
+        ))?;
+        assert_eq!(cfg.cloud_drive_url, "http://nas");
+        assert_eq!(cfg.api_token, "token");
         assert_eq!(cfg.prefetch_head_megabytes, 32);
+        for raw in ["", " ", "[]", "null", "{not json", r#"{"ApiToken":42}"#] {
+            assert!(CloudDriveConfig::parse_persisted(Some(raw)).is_err());
+        }
+        Ok(())
     }
 
     #[test]

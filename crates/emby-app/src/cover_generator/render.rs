@@ -139,7 +139,7 @@ pub async fn generate_and_apply_cover(
     .await
 }
 
-pub(super) async fn apply_rendered_cover(
+pub(crate) async fn apply_rendered_cover(
     state: &AppState,
     descriptor: &TargetDescriptor,
     rendered: RenderedCover,
@@ -150,6 +150,8 @@ pub(super) async fn apply_rendered_cover(
         CoverTargetKind::Collection => "Collection",
     };
 
+    // Do not replace the image if settings became unreadable during rendering.
+    load_config(state).await?;
     let image_tag = crate::image_store::save_imported_image_with_tag(
         state,
         owner_type,
@@ -162,9 +164,7 @@ pub(super) async fn apply_rendered_cover(
     .await?;
 
     let generated_at = Utc::now().to_rfc3339();
-    {
-        let _guard = config_lock().lock().await;
-        let mut latest_cfg = load_config(state).await?;
+    save_config(state, |latest_cfg| {
         let entry = latest_cfg
             .targets
             .entry(descriptor.target_key.clone())
@@ -174,8 +174,9 @@ pub(super) async fn apply_rendered_cover(
         }
         entry.last_generated_tag = Some(image_tag.clone());
         entry.last_generated_at = Some(generated_at);
-        save_config(state, &latest_cfg).await?;
-    }
+        Ok(true)
+    })
+    .await?;
 
     state.invalidate_media_read_cache().await;
     state.broadcast_image_change(descriptor.target_id);

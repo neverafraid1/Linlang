@@ -25,6 +25,7 @@ use uuid::Uuid;
 mod media_cache;
 mod settings;
 use media_cache::*;
+pub use settings::{RuntimeConfigStore, ScanDeleteSettings};
 mod auth_cache;
 pub use auth_cache::*;
 mod access_cache;
@@ -247,6 +248,8 @@ pub struct RuntimeConfig {
     pub discovery_enabled: bool,
     /// 局域网自动发现通告地址（留空时按路由表自动推导本机局域网 IP + 端口）
     pub discovery_advertise_url: Option<String>,
+    /// True only after a complete, validated snapshot of the deletion policy.
+    pub delete_settings_ready: bool,
     /// 挂载异常/大批量误删保护的最小基线条目数
     pub scan_delete_protect_min_items: usize,
     /// 单次全量扫描允许自动删除的最大占比（0-100，设为 100 关闭比例保护）
@@ -292,6 +295,7 @@ impl Default for RuntimeConfig {
             client_network: None,
             discovery_enabled: true,
             discovery_advertise_url: None,
+            delete_settings_ready: false,
             scan_delete_protect_min_items: DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS,
             scan_delete_protect_max_ratio_percent: DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT,
             enhancements: EnhancementConfig::default(),
@@ -376,8 +380,8 @@ pub struct AppState {
     /// echo is ignored only for the library that already removed the catalog row.
     recently_deleted_paths: Arc<DashMap<(i64, String), Instant>>,
 
-    /// Serializes `/System/Configuration` and `/Linlang/Enhancements` updates
-    /// so concurrent admin writes apply in the same order in DB and memory.
+    /// Shared with runtime_config so scanner recovery and administrative saves
+    /// publish settings in the same order as their database operations.
     pub system_config_update_lock: Arc<tokio::sync::Mutex<()>>,
 
     /// Per-library mutex serializing library scans with realtime TV orphan
@@ -496,7 +500,7 @@ pub struct AppState {
     pub log_broadcast_tx: Arc<broadcast::Sender<String>>,
 
     /// 运行时可修改配置（通过 API 写入，热更新无需重启）
-    pub runtime_config: Arc<RwLock<RuntimeConfig>>,
+    pub runtime_config: Arc<RuntimeConfigStore>,
 }
 
 impl AppState {
@@ -517,6 +521,7 @@ impl AppState {
         let (ws_admin_broadcast_tx, _) = broadcast::channel(256);
         let (log_broadcast_tx, _) = broadcast::channel(LOG_BROADCAST_CAPACITY);
         let defaults = EnhancementConfig::default();
+        let runtime_config = Arc::new(RuntimeConfigStore::default());
         let state = Self {
             db,
             io_semaphore: Arc::new(Semaphore::new(DEFAULT_IO_SEMAPHORE_LIMIT)),
@@ -555,7 +560,7 @@ impl AppState {
             item_detail_cache_limit: Arc::new(AtomicUsize::new(DEFAULT_ITEM_DETAIL_CACHE_LIMIT)),
             active_library_imports: Arc::new(DashMap::new()),
             recently_deleted_paths: Arc::new(DashMap::new()),
-            system_config_update_lock: Arc::new(tokio::sync::Mutex::new(())),
+            system_config_update_lock: Arc::clone(&runtime_config.system_config_update_lock),
             library_scan_locks: Arc::new(DashMap::new()),
             pending_tv_orphan_prunes: Arc::new(DashMap::new()),
             fs_event_tx,
@@ -576,7 +581,7 @@ impl AppState {
             ws_broadcast_tx: Arc::new(ws_broadcast_tx),
             ws_admin_broadcast_tx: Arc::new(ws_admin_broadcast_tx),
             log_broadcast_tx: Arc::new(log_broadcast_tx),
-            runtime_config: Arc::new(RwLock::new(RuntimeConfig::default())),
+            runtime_config,
         };
         (state, activity_rx, playback_progress_rx)
     }

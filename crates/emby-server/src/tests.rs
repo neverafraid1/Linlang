@@ -1314,6 +1314,8 @@ fn library_scan_probe_guard_honors_per_library_option_and_skip_enrichment() {
 #[test]
 fn reconcile_delete_protection_blocks_detached_empty_mounts_and_mass_deletes() {
     // A small populated root may shrink but must not disappear.
+    assert!(evaluate_reconcile_delete_protection(100, 99, 1, 50, 101, false).is_err());
+    assert!(evaluate_reconcile_delete_protection(100, 99, 1, 1_000_001, 20, false).is_err());
     assert!(evaluate_reconcile_delete_protection(0, 0, 0, 50, 20, false).is_ok());
     assert!(evaluate_reconcile_delete_protection(1, 0, 1, 50, 20, false).is_err());
     assert!(evaluate_reconcile_delete_protection(10, 0, 10, 50, 20, false).is_err());
@@ -4047,4 +4049,24 @@ async fn jemalloc_process_probes_real_media_clip_via_libavformat_without_crash()
     assert_eq!(audio.channel_layout.as_deref(), Some("stereo"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn startup_distinguishes_missing_config_from_a_failed_read_or_corruption() {
+    assert_eq!(
+        crate::initial_clouddrive_config(true, None),
+        Ok(emby_clouddrive::CloudDriveConfig::default())
+    );
+    assert!(crate::initial_clouddrive_config(false, None).is_err());
+    assert!(crate::initial_clouddrive_config(true, Some("{")).is_err());
+    assert_eq!(
+        crate::initial_playback_config(true, None).retention_days,
+        90
+    );
+    for (loaded, raw) in [(false, None), (true, Some("{"))] {
+        let cfg = crate::initial_playback_config(loaded, raw);
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.retention_days, 0);
+        assert_eq!(cfg.effective_min_duration_secs(), 0);
+    }
 }

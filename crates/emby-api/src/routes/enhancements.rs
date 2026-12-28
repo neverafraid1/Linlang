@@ -162,12 +162,15 @@ mod tests {
             assert!(!saved.enable_pinyin_sort);
             assert_eq!(serde_json::to_value(&saved)?["PersistMediaInfoMode"], mode);
             let raw = serde_json::to_string(&saved)?;
-            assert_eq!(EnhancementConfig::from_json_str(&raw), saved);
+            assert_eq!(EnhancementConfig::parse_persisted(Some(&raw))?, saved);
         }
         assert_eq!(
-            EnhancementConfig::from_json_str("invalid"),
+            EnhancementConfig::parse_persisted(None)?,
             EnhancementConfig::default()
         );
+        for raw in ["invalid", "[]", "", r#"{"EnableEpisodeCatchUp":"yes"}"#] {
+            assert!(EnhancementConfig::parse_persisted(Some(raw)).is_err());
+        }
         Ok(())
     }
 }

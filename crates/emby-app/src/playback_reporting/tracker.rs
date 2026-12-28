@@ -27,6 +27,12 @@ pub const PERIODIC_FLUSH_INTERVAL_SECS: i64 = 30;
 const STALE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 const LIBRARY_ASSETS_CACHE_TTL: Duration = Duration::from_secs(60);
 
+/// Read the persisted policy independently of the live event tracker.
+pub async fn load_config(pool: &PgPool) -> AppResult<PlaybackReportingConfig> {
+    let raw = emby_db::repo::settings::get(pool, PLAYBACK_REPORTING_SETTING_KEY).await?;
+    PlaybackReportingConfig::parse_persisted(raw.as_deref())
+}
+
 /// Shared runtime configuration and serialized settings persistence handle.
 pub struct PlaybackReportingState {
     config: RwLock<PlaybackReportingConfig>,
@@ -50,10 +56,8 @@ impl PlaybackReportingState {
     }
 
     pub async fn load_from_db(&self, pool: &PgPool) -> AppResult<PlaybackReportingConfig> {
-        let cfg = match emby_db::repo::settings::get(pool, PLAYBACK_REPORTING_SETTING_KEY).await? {
-            Some(raw) => PlaybackReportingConfig::from_json_str(&raw),
-            None => PlaybackReportingConfig::default(),
-        };
+        let _guard = self.settings_lock.lock().await;
+        let cfg = load_config(pool).await?;
         *self.config.write().await = cfg.clone();
         Ok(cfg)
     }
@@ -98,6 +102,9 @@ impl PlaybackReportingState {
         })?;
 
         let tx = emby_db::begin_tx(pool).await?;
+        let raw =
+            emby_db::repo::settings::get_locked_tx(&tx, PLAYBACK_REPORTING_SETTING_KEY).await?;
+        PlaybackReportingConfig::parse_persisted(raw.as_deref())?;
         emby_db::repo::settings::set_tx(&tx, PLAYBACK_REPORTING_SETTING_KEY, &json).await?;
         if let Some(ignored) = ignored_user_ids {
             emby_db::repo::playback_reporting::replace_ignored_users_tx(&tx, ignored).await?;

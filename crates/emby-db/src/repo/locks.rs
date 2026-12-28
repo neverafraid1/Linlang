@@ -1,6 +1,6 @@
 //! Row locks shared by repositories. Keep multi-row locks in primary key order.
 
-use emby_core::error::{AppError, AppResult};
+use crate::error::{DbError, DbResult};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityName, Order, TryGetableMany, Value,
     sea_query::{Expr, LockType, Query},
@@ -19,7 +19,7 @@ pub(crate) async fn lock_id_exists<E, C, V>(
     id_col: C,
     id_val: V,
     mode: LockType,
-) -> AppResult<bool>
+) -> DbResult<bool>
 where
     E: EntityName,
     C: ColumnTrait<EntityName = E>,
@@ -38,7 +38,7 @@ where
 pub(crate) async fn pin_library_key_share(
     tx: &DatabaseTransaction,
     library_id: i64,
-) -> AppResult<()> {
+) -> DbResult<()> {
     if !lock_id_exists(
         tx,
         libraries::Entity,
@@ -48,14 +48,12 @@ pub(crate) async fn pin_library_key_share(
     )
     .await?
     {
-        return Err(AppError::NotFound(format!(
-            "Library {library_id} not found"
-        )));
+        return Err(DbError::NotFound(format!("Library {library_id} not found")));
     }
     Ok(())
 }
 
-async fn pin_ids_ordered<C, T>(tx: &DatabaseTransaction, id_col: C, ids: &[T]) -> AppResult<Vec<T>>
+async fn pin_ids_ordered<C, T>(tx: &DatabaseTransaction, id_col: C, ids: &[T]) -> DbResult<Vec<T>>
 where
     C: ColumnTrait,
     T: Ord + Clone + Into<Value> + TryGetableMany,
@@ -80,13 +78,13 @@ where
 pub(crate) async fn pin_libraries_ordered(
     tx: &DatabaseTransaction,
     library_ids: &[i64],
-) -> AppResult<Vec<i64>> {
+) -> DbResult<Vec<i64>> {
     pin_ids_ordered(tx, libraries::Column::Id, library_ids).await
 }
 
 pub(crate) async fn pin_users_ordered(
     tx: &DatabaseTransaction,
     user_ids: &[Uuid],
-) -> AppResult<Vec<Uuid>> {
+) -> DbResult<Vec<Uuid>> {
     pin_ids_ordered(tx, users::Column::Id, user_ids).await
 }

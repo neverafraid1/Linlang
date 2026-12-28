@@ -3,8 +3,8 @@
 //! 2. Personal video playlists (`playlists` + `playlist_items`)
 //! 3. Optional Playback Reporting history (`playback_activity`)
 
+use crate::error::AppResult;
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, NaiveTime, Utc};
-use emby_core::error::AppResult;
 use emby_db::repo::{
     collections, items,
     playback_reporting::{ImportPlaybackHistoryResult, ImportedPlaybackActivity, uuid_to_raw},

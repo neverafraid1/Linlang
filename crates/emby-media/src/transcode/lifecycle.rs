@@ -236,12 +236,12 @@ impl TranscodeManager {
     }
 
     /// Remove HLS directories left by a previous server process.
-    pub async fn cleanup_orphaned_hls(&self) -> AppResult<usize> {
+    pub async fn cleanup_orphaned_hls(&self) -> MediaResult<usize> {
         let mut entries = match tokio::fs::read_dir(&self.transcode_dir).await {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(error) => {
-                return Err(AppError::IoError(std::io::Error::new(
+                return Err(MediaError::IoError(std::io::Error::new(
                     error.kind(),
                     format!(
                         "Cannot read transcode directory {}: {error}",
@@ -253,7 +253,7 @@ impl TranscodeManager {
 
         let mut removed = 0usize;
         while let Some(entry) = entries.next_entry().await.map_err(|error| {
-            AppError::IoError(std::io::Error::new(
+            MediaError::IoError(std::io::Error::new(
                 error.kind(),
                 format!(
                     "Cannot enumerate transcode directory {}: {error}",
@@ -267,7 +267,7 @@ impl TranscodeManager {
                 continue;
             }
             let file_type = entry.file_type().await.map_err(|error| {
-                AppError::IoError(std::io::Error::new(
+                MediaError::IoError(std::io::Error::new(
                     error.kind(),
                     format!(
                         "Cannot inspect transcode output {}: {error}",

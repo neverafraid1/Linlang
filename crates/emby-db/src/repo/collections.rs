@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use emby_core::error::{AppError, AppResult};
+use crate::error::{DbError, DbResult};
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, DbErr, EntityTrait,
@@ -83,7 +83,7 @@ fn collection_rows() -> Select<Collections> {
         .columns(COLLECTION_COLUMNS)
 }
 
-pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<CollectionRow>> {
+pub async fn get_by_id(pool: &PgPool, id: i64) -> DbResult<Option<CollectionRow>> {
     collection_rows()
         .filter(Col::Id.eq(id))
         .into_model::<CollectionQueryRow>()
@@ -93,11 +93,11 @@ pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<CollectionRow
         .map_err(orm_err)
 }
 
-pub async fn get_all(pool: &PgPool) -> AppResult<Vec<CollectionRow>> {
+pub async fn get_all(pool: &PgPool) -> DbResult<Vec<CollectionRow>> {
     list_filtered(pool, None, false).await
 }
 
-pub async fn exists_any(pool: &PgPool) -> AppResult<bool> {
+pub async fn exists_any(pool: &PgPool) -> DbResult<bool> {
     Collections::find()
         .exists(&orm_db(pool))
         .await
@@ -124,7 +124,7 @@ pub async fn has_any_visible_collection(
     is_admin: bool,
     visible_library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     if is_admin {
         return exists_any(pool).await;
     }
@@ -156,7 +156,7 @@ pub async fn list_filtered(
     pool: &PgPool,
     search_term: Option<&str>,
     enable_chinese_search: bool,
-) -> AppResult<Vec<CollectionRow>> {
+) -> DbResult<Vec<CollectionRow>> {
     let mut query = collection_rows();
     if let Some(term) = search_term.map(str::trim).filter(|term| !term.is_empty()) {
         query = query.filter(search_predicate(term, enable_chinese_search));
@@ -203,7 +203,7 @@ pub async fn favorite_ids(
     pool: &PgPool,
     user_id: Uuid,
     collection_ids: &[i64],
-) -> AppResult<HashSet<i64>> {
+) -> DbResult<HashSet<i64>> {
     if collection_ids.is_empty() {
         return Ok(HashSet::new());
     }
@@ -225,7 +225,7 @@ pub async fn set_favorite(
     user_id: Uuid,
     collection_id: i64,
     is_favorite: bool,
-) -> AppResult<()> {
+) -> DbResult<()> {
     UserCollectionData::insert(user_collection_data::ActiveModel {
         user_id: Set(user_id),
         collection_id: Set(collection_id),
@@ -245,7 +245,7 @@ pub async fn set_favorite(
 /// Fetch only the requested collections.  Callers that merge BoxSets with an
 /// explicit media-ID list preserve client order themselves, so the database
 /// need not scan and return every collection first.
-pub async fn get_by_ids(pool: &PgPool, ids: &[i64]) -> AppResult<Vec<CollectionRow>> {
+pub async fn get_by_ids(pool: &PgPool, ids: &[i64]) -> DbResult<Vec<CollectionRow>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -275,7 +275,7 @@ pub async fn insert(
     name: &str,
     user_id: Option<Uuid>,
     is_locked: bool,
-) -> AppResult<i64> {
+) -> DbResult<i64> {
     insert_on_orm(&orm_db(pool), name, user_id, is_locked).await
 }
 
@@ -284,7 +284,7 @@ pub(crate) async fn insert_on_orm<C: ConnectionTrait>(
     name: &str,
     user_id: Option<Uuid>,
     is_locked: bool,
-) -> AppResult<i64> {
+) -> DbResult<i64> {
     let result = Collections::insert(new_collection(name, user_id, is_locked))
         .exec(conn)
         .await
@@ -295,7 +295,7 @@ pub(crate) async fn insert_on_orm<C: ConnectionTrait>(
 pub(crate) async fn resolve_ordered_unique_keys_orm(
     tx: &DatabaseTransaction,
     item_ids: &[i64],
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     let key_map = resolve_version_data_keys_locked_orm(tx, item_ids).await?;
     let mut keys = Vec::with_capacity(item_ids.len());
     let mut seen = HashSet::with_capacity(item_ids.len());
@@ -315,7 +315,7 @@ pub async fn insert_with_items(
     user_id: Option<Uuid>,
     item_ids: &[i64],
     is_locked: bool,
-) -> AppResult<i64> {
+) -> DbResult<i64> {
     if item_ids.is_empty() {
         return insert(pool, name, user_id, is_locked).await;
     }
@@ -340,7 +340,7 @@ pub async fn id_by_source_identity(
     pool: &PgPool,
     source_server_id: &str,
     source_item_id: &str,
-) -> AppResult<Option<i64>> {
+) -> DbResult<Option<i64>> {
     source_collection_id(source_server_id, source_item_id)
         .into_tuple::<i64>()
         .one(&orm_db(pool))
@@ -396,7 +396,7 @@ pub async fn upsert_imported_with_refs(
     is_locked: bool,
     member_refs: &[ResolvedMediaRef],
     replace_existing_members: bool,
-) -> AppResult<CollectionUpsertOutcome> {
+) -> DbResult<CollectionUpsertOutcome> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     let resolved_keys = resolve_media_refs_locked_orm(&tx, member_refs).await?;
     let any_missing_post_lock = resolved_keys.iter().any(Option::is_none);
@@ -486,7 +486,7 @@ pub async fn refresh_tmdb_metadata(
     tmdb_id: &str,
     name: Option<&str>,
     overview: Option<&str>,
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     let name = name.map(str::trim).filter(|v| !v.is_empty());
     let overview = overview.map(str::trim).filter(|v| !v.is_empty());
     let result = metadata_update(id, name, overview, overview.is_some(), None, None)
@@ -505,7 +505,7 @@ pub async fn refresh_tmdb_metadata(
 pub(crate) async fn is_collection_managed_orm(
     tx: &DatabaseTransaction,
     collection_id: i64,
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     let smart = Query::select()
         .column(smart_collections::Column::CollectionId)
         .from(smart_collections::Entity)
@@ -528,14 +528,14 @@ pub(crate) async fn is_collection_managed_orm(
 pub async fn lock_adoptable_global_collection_tx(
     tx: &DbTransaction,
     collection_id: i64,
-) -> AppResult<CollectionRow> {
+) -> DbResult<CollectionRow> {
     lock_adoptable_global_collection_orm(tx.conn(), collection_id).await
 }
 
 pub(crate) async fn lock_adoptable_global_collection_orm(
     tx: &DatabaseTransaction,
     collection_id: i64,
-) -> AppResult<CollectionRow> {
+) -> DbResult<CollectionRow> {
     let existing_col = collection_rows()
         .filter(Col::Id.eq(collection_id))
         .lock_exclusive()
@@ -544,14 +544,14 @@ pub(crate) async fn lock_adoptable_global_collection_orm(
         .await
         .map(|row| row.map(|row| row.0))
         .map_err(orm_err)?
-        .ok_or_else(|| AppError::NotFound(format!("Collection {collection_id} not found")))?;
+        .ok_or_else(|| DbError::NotFound(format!("Collection {collection_id} not found")))?;
     if existing_col.user_id.is_some() {
-        return Err(AppError::ValidationError(
+        return Err(DbError::ValidationError(
             "仅支持接管全局共享合集，不支持接管个人私有合集".into(),
         ));
     }
     if is_collection_managed_orm(tx, collection_id).await? {
-        return Err(AppError::ValidationError(
+        return Err(DbError::ValidationError(
             "该合集已绑定智能编排规则或外部榜单".into(),
         ));
     }
@@ -596,7 +596,7 @@ pub(crate) async fn update_manual_metadata_orm(
     update_overview: bool,
     provider_ids: Option<&Value>,
     is_locked: Option<bool>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     metadata_update(id, name, overview, update_overview, provider_ids, is_locked)
         .exec(tx)
         .await
@@ -612,7 +612,7 @@ pub async fn update_manual_metadata(
     update_overview: bool,
     provider_ids: Option<&serde_json::Value>,
     is_locked: Option<bool>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     metadata_update(id, name, overview, update_overview, provider_ids, is_locked)
         .exec(&orm_db(pool))
         .await
@@ -623,7 +623,7 @@ pub async fn update_manual_metadata(
 pub(crate) async fn lock_collection_orm(
     tx: &DatabaseTransaction,
     id: i64,
-) -> AppResult<Option<i64>> {
+) -> DbResult<Option<i64>> {
     Ok(
         lock_id_exists(tx, Collections, Col::Id, id, LockType::Update)
             .await?
@@ -640,7 +640,7 @@ pub enum DeleteCollectionOutcome {
 
 /// Serialize ordinary deletion with both kinds of adoption. The separate
 /// statement after FOR UPDATE sees any binding committed while we waited.
-pub async fn delete_if_unmanaged(pool: &PgPool, id: i64) -> AppResult<DeleteCollectionOutcome> {
+pub async fn delete_if_unmanaged(pool: &PgPool, id: i64) -> DbResult<DeleteCollectionOutcome> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     let outcome = if lock_collection_orm(&tx, id).await?.is_none() {
         DeleteCollectionOutcome::NotFound
@@ -654,7 +654,7 @@ pub async fn delete_if_unmanaged(pool: &PgPool, id: i64) -> AppResult<DeleteColl
 }
 
 /// Unconditional removal for curation-owned targets and rollback.
-pub async fn delete(pool: &PgPool, id: i64) -> AppResult<Vec<String>> {
+pub async fn delete(pool: &PgPool, id: i64) -> DbResult<Vec<String>> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     lock_collection_orm(&tx, id).await?;
     let removed_images = delete_locked_orm(&tx, id).await?;
@@ -663,7 +663,7 @@ pub async fn delete(pool: &PgPool, id: i64) -> AppResult<Vec<String>> {
 }
 
 /// Always lock the collection before removing its images, as image writers do.
-pub(crate) async fn delete_locked_orm(tx: &DatabaseTransaction, id: i64) -> AppResult<Vec<String>> {
+pub(crate) async fn delete_locked_orm(tx: &DatabaseTransaction, id: i64) -> DbResult<Vec<String>> {
     let paths = delete_owner_image_paths_on(tx, "Collection", &[id]).await?;
     Collections::delete_by_id(id)
         .exec(tx)
@@ -721,7 +721,7 @@ async fn member_versions(
     pool: &PgPool,
     mut query: SelectStatement,
     mut entity: SelectStatement,
-) -> AppResult<Vec<MemberVersion>> {
+) -> DbResult<Vec<MemberVersion>> {
     entity
         .order_by(EntCol::DateCreated, Order::Asc)
         .order_by(EntCol::Id, Order::Asc)
@@ -743,7 +743,7 @@ pub async fn list_non_empty_public_collection_item_ids(
     pool: &PgPool,
     scope: &PublicCollectionSampleScope<'_>,
     max_collections: usize,
-) -> AppResult<Vec<(i64, Vec<i64>)>> {
+) -> DbResult<Vec<(i64, Vec<i64>)>> {
     if max_collections == 0
         || scope.allowed_library_ids.is_some_and(|ids| ids.is_empty())
         || scope.max_parental_rating.is_some_and(|limit| limit < 0)
@@ -798,7 +798,7 @@ pub async fn list_non_empty_public_collection_item_ids(
     Ok(grouped)
 }
 
-pub async fn get_item_ids(pool: &PgPool, collection_id: i64) -> AppResult<Vec<i64>> {
+pub async fn get_item_ids(pool: &PgPool, collection_id: i64) -> DbResult<Vec<i64>> {
     let query = Query::select()
         .from(CollectionItems)
         .and_where(ItemCol::CollectionId.eq(collection_id))
@@ -813,7 +813,7 @@ async fn append_locked_items(
     tx: &DatabaseTransaction,
     collection_id: i64,
     data_keys: &[String],
-) -> AppResult<()> {
+) -> DbResult<()> {
     if data_keys.is_empty() {
         return Ok(());
     }
@@ -838,7 +838,7 @@ async fn append_locked_items(
     Ok(())
 }
 
-pub async fn add_items(pool: &PgPool, collection_id: i64, item_ids: &[i64]) -> AppResult<()> {
+pub async fn add_items(pool: &PgPool, collection_id: i64, item_ids: &[i64]) -> DbResult<()> {
     if item_ids.is_empty() {
         return Ok(());
     }
@@ -852,7 +852,7 @@ pub async fn add_items(pool: &PgPool, collection_id: i64, item_ids: &[i64]) -> A
     tx.commit().await.map_err(orm_err)
 }
 
-pub async fn remove_items(pool: &PgPool, collection_id: i64, item_ids: &[i64]) -> AppResult<()> {
+pub async fn remove_items(pool: &PgPool, collection_id: i64, item_ids: &[i64]) -> DbResult<()> {
     if item_ids.is_empty() {
         return Ok(());
     }
@@ -873,7 +873,7 @@ pub async fn remove_items(pool: &PgPool, collection_id: i64, item_ids: &[i64]) -
     tx.commit().await.map_err(orm_err)
 }
 
-async fn touch_locked_collection(tx: &DatabaseTransaction, id: i64) -> AppResult<()> {
+async fn touch_locked_collection(tx: &DatabaseTransaction, id: i64) -> DbResult<()> {
     Collections::update_many()
         .filter(Col::Id.eq(id))
         .col_expr(Col::DateModified, Expr::current_timestamp())
@@ -883,7 +883,7 @@ async fn touch_locked_collection(tx: &DatabaseTransaction, id: i64) -> AppResult
     Ok(())
 }
 
-async fn clear_locked_items(tx: &DatabaseTransaction, collection_id: i64) -> AppResult<()> {
+async fn clear_locked_items(tx: &DatabaseTransaction, collection_id: i64) -> DbResult<()> {
     CollectionItems::delete_many()
         .filter(ItemCol::CollectionId.eq(collection_id))
         .exec(tx)
@@ -896,7 +896,7 @@ pub(crate) async fn replace_locked_collection_items_orm(
     tx: &DatabaseTransaction,
     collection_id: i64,
     data_keys: &[String],
-) -> AppResult<()> {
+) -> DbResult<()> {
     clear_locked_items(tx, collection_id).await?;
     if data_keys.is_empty() {
         touch_locked_collection(tx, collection_id).await
@@ -913,7 +913,7 @@ pub async fn replace_items_ordered(
     pool: &PgPool,
     collection_id: i64,
     item_ids: &[i64],
-) -> AppResult<usize> {
+) -> DbResult<usize> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     let Some(count) = replace_items_ordered_orm(&tx, collection_id, item_ids).await? else {
         tx.rollback().await.map_err(orm_err)?;
@@ -927,7 +927,7 @@ pub(crate) async fn replace_items_ordered_orm(
     tx: &DatabaseTransaction,
     collection_id: i64,
     item_ids: &[i64],
-) -> AppResult<Option<usize>> {
+) -> DbResult<Option<usize>> {
     // Acquire Tier 2a -> Tier 2c shared locks BEFORE Tier 3b collection lock.
     let data_keys = resolve_ordered_unique_keys_orm(tx, item_ids).await?;
     if lock_collection_orm(tx, collection_id).await?.is_none() {
@@ -1161,7 +1161,7 @@ fn browse_matches(
 pub async fn browse_page(
     pool: &PgPool,
     q: &CollectionBrowseQuery<'_>,
-) -> AppResult<PagedResult<CollectionBrowseRow>> {
+) -> DbResult<PagedResult<CollectionBrowseRow>> {
     browse_page_in_scope(pool, q, None, None).await
 }
 
@@ -1175,7 +1175,7 @@ pub async fn browse_page_in_scope(
     q: &CollectionBrowseQuery<'_>,
     scope_library_ids: Option<&[i64]>,
     scoped_entity_ids: Option<&[i64]>,
-) -> AppResult<PagedResult<CollectionBrowseRow>> {
+) -> DbResult<PagedResult<CollectionBrowseRow>> {
     if scoped_entity_ids.is_some_and(|ids| ids.is_empty()) {
         return Ok(PagedResult {
             items: Vec::new(),
@@ -1257,7 +1257,7 @@ fn tmdb_collection(tmdb_id: &str) -> Select<Collections> {
 pub async fn find_by_tmdb_collection_id(
     pool: &PgPool,
     tmdb_collection_id: &str,
-) -> AppResult<Option<CollectionRow>> {
+) -> DbResult<Option<CollectionRow>> {
     tmdb_collection(tmdb_collection_id)
         .into_model::<CollectionQueryRow>()
         .one(&orm_db(pool))
@@ -1272,7 +1272,7 @@ pub async fn list_library_movie_version_ids_by_tmdb_collection(
     pool: &PgPool,
     library_id: i64,
     tmdb_collection_id: &str,
-) -> AppResult<Vec<i64>> {
+) -> DbResult<Vec<i64>> {
     // Keep the literal movie predicate for media_entities_tmdb_collection_idx.
     MediaEntities::find()
         .select_only()
@@ -1301,7 +1301,7 @@ pub async fn upsert_tmdb_collection(
     name: &str,
     overview: Option<&str>,
     item_ids: &[i64],
-) -> AppResult<(i64, bool)> {
+) -> DbResult<(i64, bool)> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     // Tier 1 advisory lock -> Tier 2a/2c version/entity locks -> Tier 3 collection writes.
     // arch-guard: allow-raw-sql(PostgreSQL transaction advisory lock on the shared TMDB collection namespace)

@@ -3,6 +3,7 @@
 //! These values are not part of `UserConfiguration`.  They live in private
 //! configuration keys so a normal `/Users/{id}` response never exposes them.
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -11,7 +12,6 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use emby_core::error::{AppError, AppResult};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -178,28 +178,28 @@ fn display_preferences_response(
     Value::Object(result)
 }
 
-fn request_user_id(auth: &AuthenticatedUser, requested_user_id: Option<&str>) -> AppResult<Uuid> {
+fn request_user_id(auth: &AuthenticatedUser, requested_user_id: Option<&str>) -> ApiResult<Uuid> {
     // DisplayPreferencesService uses the authenticated user. Its UserId
     // parameter is ignored for regular client tokens by Emby.
     if auth.user_id != Uuid::nil() {
         return Ok(auth.user_id);
     }
     requested_user_id
-        .ok_or_else(|| AppError::ValidationError("Invalid user ID".into()))
+        .ok_or_else(|| ApiError::ValidationError("Invalid user ID".into()))
         .and_then(parse_emby_path_user_id)
 }
 
 fn user_settings_target_user_id(
     auth: &AuthenticatedUser,
     requested_user_id: &str,
-) -> AppResult<Uuid> {
+) -> ApiResult<Uuid> {
     authorized_item_path_user_id(auth, requested_user_id)
 }
 
 fn display_preferences_user_id(
     auth: &AuthenticatedUser,
     requested_user_id: Option<&str>,
-) -> AppResult<Option<Uuid>> {
+) -> ApiResult<Option<Uuid>> {
     // An unbound API key may read the server-wide defaults without a UserId.
     // A supplied nonempty value is still parsed by Emby's Guid path parser.
     if auth.user_id != Uuid::nil() {
@@ -216,12 +216,12 @@ async fn get_display_preferences(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(query): Query<DisplayPrefsQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let configuration = match display_preferences_user_id(&auth, query.user_id.as_deref())? {
         Some(user_id) => {
             emby_db::repo::users::get_by_id(&state.db, user_id)
                 .await?
-                .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?
+                .ok_or_else(|| ApiError::NotFound(format!("User {user_id} not found")))?
                 .configuration
         }
         None => json!({}),
@@ -246,10 +246,10 @@ async fn update_display_preferences(
     Path(id): Path<String>,
     Query(query): Query<DisplayPrefsQuery>,
     Json(body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let user_id = request_user_id(&auth, query.user_id.as_deref())?;
     if !body.is_object() {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "Display preferences must be a JSON object".into(),
         ));
     }
@@ -275,7 +275,7 @@ async fn update_display_preferences(
         })
         .await?;
     if !updated {
-        return Err(AppError::NotFound(format!("User {user_id} not found")));
+        return Err(ApiError::NotFound(format!("User {user_id} not found")));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -284,11 +284,11 @@ async fn get_user_settings(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let user_id = user_settings_target_user_id(&auth, &user_id)?;
     let row = emby_db::repo::users::get_by_id(&state.db, user_id)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?;
+        .ok_or_else(|| ApiError::NotFound(format!("User {user_id} not found")))?;
     // Emby's legacy UserSettings dictionary is the Emby Web display
     // preference record's CustomPrefs map, not a separate configuration blob.
     Ok(Json(Value::Object(string_map(
@@ -301,11 +301,11 @@ async fn update_user_settings(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id): Path<String>,
     _body: Bytes,
-) -> AppResult<StatusCode> {
+) -> ApiResult<StatusCode> {
     let _ = user_settings_target_user_id(&auth, &user_id)?;
     // The reference only accepts its internal serialized UserSettings type.
     // JSON and arbitrary binary streams receive this plain-text 400 response.
-    Err(AppError::PlainText {
+    Err(ApiError::PlainText {
         status: StatusCode::BAD_REQUEST,
         message: "Expected configuration type is UserSettings".into(),
     })
@@ -323,9 +323,9 @@ async fn partial_update_user_settings(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id): Path<String>,
     Json(body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let user_id = user_settings_target_user_id(&auth, &user_id)?;
-    let patch = body.as_object().ok_or_else(|| AppError::PlainText {
+    let patch = body.as_object().ok_or_else(|| ApiError::PlainText {
         status: StatusCode::BAD_REQUEST,
         message: "Expected configuration type is UserSettings".into(),
     })?;
@@ -341,7 +341,7 @@ async fn partial_update_user_settings(
         })
         .await?;
     if !updated {
-        return Err(AppError::NotFound(format!("User {user_id} not found")));
+        return Err(ApiError::NotFound(format!("User {user_id} not found")));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -392,7 +392,7 @@ mod tests {
         assert_eq!(display_preferences_user_id(&auth, Some("")).unwrap(), None);
         assert!(matches!(
             display_preferences_user_id(&auth, Some("not-an-id")),
-            Err(AppError::PlainText { .. })
+            Err(ApiError::PlainText { .. })
         ));
     }
 
@@ -440,11 +440,11 @@ mod tests {
         );
         assert!(matches!(
             user_settings_target_user_id(&auth, &other_id.to_string()),
-            Err(AppError::Forbidden(_))
+            Err(ApiError::Forbidden(_))
         ));
         assert!(matches!(
             user_settings_target_user_id(&auth, "not-a-valid-guid"),
-            Err(AppError::PlainText {
+            Err(ApiError::PlainText {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 ..
             })

@@ -1,7 +1,8 @@
 //! Account generations, per-user policy snapshots, logging and progress backoff.
+use crate::error::AppResult;
 use chrono::Utc;
 use dashmap::DashMap;
-use emby_core::{concurrency::InflightClaimSet, error::AppResult, state::AppState};
+use emby_core::{concurrency::InflightClaimSet, state::AppState};
 use emby_db::models::UserScrobbleAccountRow;
 pub use emby_dto::admin::ScrobbleLogEntry;
 use std::collections::{HashMap, HashSet, VecDeque};

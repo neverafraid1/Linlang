@@ -132,7 +132,7 @@ pub(super) async fn create_login_session(
     state: &ApiState,
     user: &emby_db::models::UserRow,
     device: LoginDeviceInfo,
-) -> AppResult<(String, String, LoginDeviceInfo, i64)> {
+) -> ApiResult<(String, String, LoginDeviceInfo, i64)> {
     if device.device_id != "unknown" {
         let device_options = match device.remote_end_point.as_deref() {
             Some(ip) => json!({ "IpAddress": ip }),
@@ -245,7 +245,7 @@ pub(super) async fn authentication_result_json(
     session_id: &str,
     internal_device_id: i64,
     device: &LoginDeviceInfo,
-) -> AppResult<Value> {
+) -> ApiResult<Value> {
     Ok(json!({
         "User": user_row_to_emby_json_with_state(state, row, true).await?,
         "SessionInfo": login_session_info_json(state, row, session_id, internal_device_id, device),
@@ -258,7 +258,7 @@ pub(super) async fn ensure_default_authentication_provider(
     state: &ApiState,
     user: &mut emby_db::models::UserRow,
     expected_auth_epoch: u64,
-) -> AppResult<bool> {
+) -> ApiResult<bool> {
     if !user.policy.is_object() {
         return Ok(false);
     }
@@ -318,9 +318,9 @@ fn emit_authentication_failed(
     emit_authentication_failed_for_device(state, user_id, user_name, &device);
 }
 
-fn login_rate_limit_error(retry_after: std::time::Duration) -> AppError {
+fn login_rate_limit_error(retry_after: std::time::Duration) -> ApiError {
     let retry_after_secs = retry_after.as_secs().max(1);
-    AppError::TooManyRequests {
+    ApiError::TooManyRequests {
         message: format!(
             "Too many failed login attempts. Please try again in {retry_after_secs} seconds."
         ),
@@ -348,27 +348,27 @@ async fn verify_post_password_login_access(
     device: &LoginDeviceInfo,
     rate_limit_ip: Option<IpAddr>,
     account_key: &str,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     if user_disabled(row) {
         if let Some(ip) = rate_limit_ip {
             state.login_rate_limiter.record_failure(ip, account_key);
         }
         emit_authentication_failed_for_device(state, Some(row.id), &row.name, device);
-        return Err(AppError::Forbidden("User account is disabled".into()));
+        return Err(ApiError::Forbidden("User account is disabled".into()));
     }
     if crate::middleware::auth::device_is_disabled(state, &device.device_id).await? {
         if let Some(ip) = rate_limit_ip {
             state.login_rate_limiter.record_failure(ip, account_key);
         }
         emit_authentication_failed_for_device(state, Some(row.id), &row.name, device);
-        return Err(AppError::Forbidden("This device has been disabled".into()));
+        return Err(ApiError::Forbidden("This device has been disabled".into()));
     }
     if !user_policy_allows_device(&row.policy, &device.device_id) {
         if let Some(ip) = rate_limit_ip {
             state.login_rate_limiter.record_failure(ip, account_key);
         }
         emit_authentication_failed_for_device(state, Some(row.id), &row.name, device);
-        return Err(AppError::PlainText {
+        return Err(ApiError::PlainText {
             status: StatusCode::FORBIDDEN,
             message: DEVICE_ACCESS_DENIED_MESSAGE.into(),
         });
@@ -387,14 +387,14 @@ async fn complete_user_authentication(
     account_key: &str,
     provided_pw: &str,
     invalid_password_message: &str,
-) -> AppResult<Value> {
+) -> ApiResult<Value> {
     let device = login_device_info(headers, query, remote_end_point);
     if user_disabled(&row) {
         if let Some(ip) = rate_limit_ip {
             state.login_rate_limiter.record_failure(ip, account_key);
         }
         emit_authentication_failed_for_device(state, Some(row.id), &row.name, &device);
-        return Err(AppError::Forbidden("User account is disabled".into()));
+        return Err(ApiError::Forbidden("User account is disabled".into()));
     }
 
     let verified_password_hash = row.password_hash.clone();
@@ -403,7 +403,7 @@ async fn complete_user_authentication(
             state.login_rate_limiter.record_failure(ip, account_key);
         }
         emit_authentication_failed_for_device(state, Some(row.id), &row.name, &device);
-        return Err(AppError::Unauthorized(invalid_password_message.into()));
+        return Err(ApiError::Unauthorized(invalid_password_message.into()));
     }
 
     // Capture the authorization cache epoch BEFORE reloading the post-Argon2
@@ -417,14 +417,14 @@ async fn complete_user_authentication(
             state.login_rate_limiter.record_failure(ip, account_key);
         }
         emit_authentication_failed_for_device(state, Some(user_id), &previous_name, &device);
-        return Err(AppError::Unauthorized(invalid_password_message.into()));
+        return Err(ApiError::Unauthorized(invalid_password_message.into()));
     };
     if row.password_hash != verified_password_hash {
         if let Some(ip) = rate_limit_ip {
             state.login_rate_limiter.record_failure(ip, account_key);
         }
         emit_authentication_failed_for_device(state, Some(row.id), &row.name, &device);
-        return Err(AppError::Unauthorized(invalid_password_message.into()));
+        return Err(ApiError::Unauthorized(invalid_password_message.into()));
     }
 
     // Re-validate user & device access strictly against the fresh post-Argon2 row.
@@ -450,12 +450,12 @@ async fn complete_user_authentication(
         let Some(fresh_row) = emby_db::repo::users::get_by_id(&state.db, row.id).await? else {
             let _ = emby_db::repo::sessions::logout_by_access_token(&state.db, &token).await;
             state.remove_cached_session(&token).await;
-            return Err(AppError::Unauthorized(invalid_password_message.into()));
+            return Err(ApiError::Unauthorized(invalid_password_message.into()));
         };
         if fresh_row.password_hash != verified_password_hash {
             let _ = emby_db::repo::sessions::logout_by_access_token(&state.db, &token).await;
             state.remove_cached_session(&token).await;
-            return Err(AppError::Unauthorized(invalid_password_message.into()));
+            return Err(ApiError::Unauthorized(invalid_password_message.into()));
         }
         if let Err(err) =
             verify_post_password_login_access(state, &fresh_row, &device, None, account_key).await
@@ -539,10 +539,10 @@ pub(super) async fn authenticate_by_name(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(query): Query<HashMap<String, String>>,
     Json(body): Json<AuthenticateUserByName>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let username = body.username.as_deref().unwrap_or("").trim().to_string();
     if username.is_empty() {
-        return Err(AppError::ValidationError("Username is required".into()));
+        return Err(ApiError::ValidationError("Username is required".into()));
     }
 
     let (remote_end_point, rate_limit_ip) =
@@ -567,7 +567,7 @@ pub(super) async fn authenticate_by_name(
             state.login_rate_limiter.record_failure(ip, &account_key);
         }
         emit_authentication_failed(&state, None, &username, &headers, &query, remote_end_point);
-        return Err(AppError::Unauthorized(
+        return Err(ApiError::Unauthorized(
             "Invalid username or password".into(),
         ));
     };
@@ -590,7 +590,7 @@ pub(super) async fn authenticate_by_name(
 pub(super) async fn logout(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     emby_db::repo::sessions::logout_by_access_token(&state.db, &auth.token).await?;
     state.remove_cached_session(&auth.token).await;
     Ok(StatusCode::NO_CONTENT)
@@ -604,7 +604,7 @@ pub(super) async fn authenticate_user_by_id(
     Query(query): Query<HashMap<String, String>>,
     Path(user_id): Path<String>,
     Json(body): Json<AuthenticateUserByName>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let uid = parse_user_uuid(&user_id)?;
     let (remote_end_point, rate_limit_ip) =
         resolve_login_client(&state, &headers, connect_info).await;
@@ -622,7 +622,7 @@ pub(super) async fn authenticate_user_by_id(
                 .record_failure(ip, &fallback_account_key);
         }
         emit_authentication_failed(&state, None, &user_id, &headers, &query, remote_end_point);
-        return Err(AppError::NotFound(format!("User {user_id} not found")));
+        return Err(ApiError::NotFound(format!("User {user_id} not found")));
     };
 
     // Share the exact same per-account limiter bucket with `/Users/AuthenticateByName`

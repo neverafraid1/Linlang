@@ -1,7 +1,7 @@
 //! Repository for activity_log table.
 
+use crate::error::DbResult;
 use chrono::{DateTime, Utc};
-use emby_core::error::AppResult;
 use sea_orm::{
     ActiveValue::{NotSet, Set},
     ColumnTrait, DbBackend, EntityTrait, FromQueryResult, Order, PaginatorTrait, QueryFilter,
@@ -45,7 +45,7 @@ fn model_to_row(m: ActivityModel) -> ActivityLogRow {
     }
 }
 
-async fn resolve_activity_user_id(pool: &PgPool, uid: Uuid) -> AppResult<Option<i64>> {
+async fn resolve_activity_user_id(pool: &PgPool, uid: Uuid) -> DbResult<Option<i64>> {
     let db = orm_db(pool);
     if let Some(existing) = ActivityLogUserIds::find_by_id(uid)
         .one(&db)
@@ -84,7 +84,7 @@ pub async fn insert(
     severity: &str,
     short_overview: Option<&str>,
     overview: Option<&str>,
-) -> AppResult<i64> {
+) -> DbResult<i64> {
     let activity_user_id = match user_id {
         Some(uid) => resolve_activity_user_id(pool, uid).await?,
         None => None,
@@ -114,7 +114,7 @@ pub async fn insert_for_deleted_user(
     severity: &str,
     short_overview: Option<&str>,
     overview: Option<&str>,
-) -> AppResult<i64> {
+) -> DbResult<i64> {
     let activity_user_id = resolve_activity_user_id(pool, deleted_user_id).await?;
     insert_row(
         pool,
@@ -141,7 +141,7 @@ async fn insert_row(
     severity: &str,
     short_overview: Option<&str>,
     overview: Option<&str>,
-) -> AppResult<i64> {
+) -> DbResult<i64> {
     let db = orm_db(pool);
     let inserted = ActivityLog::insert(ActivityActiveModel {
         id: NotSet,
@@ -167,7 +167,7 @@ pub async fn get_entries(
     limit: Option<i64>,
     min_date: Option<DateTime<Utc>>,
     include_total: bool,
-) -> AppResult<(Vec<ActivityLogRow>, i64)> {
+) -> DbResult<(Vec<ActivityLogRow>, i64)> {
     let db = orm_db(pool);
     let start = start_index.max(0);
     let limit = limit.map(|n| n.max(0));
@@ -202,7 +202,7 @@ pub async fn delete_older_than_batched(
     cutoff: DateTime<Utc>,
     batch_size: i64,
     cancel_rx: Option<&watch::Receiver<bool>>,
-) -> AppResult<u64> {
+) -> DbResult<u64> {
     let clamped = batch_size.clamp(100, 10_000);
     let batch_limit = u64::try_from(clamped).unwrap_or(100);
     let cutoff_tz = DateTimeWithTimeZone::from(cutoff);
@@ -249,7 +249,7 @@ struct MaintenanceNeededRow {
 pub async fn should_run_lock_free_maintenance_op(
     pool: &PgPool,
     op: LockFreeMaintenanceOp,
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     let Some(table_name) = op.analyze_only_table() else {
         return Ok(true);
     };
@@ -285,7 +285,7 @@ pub async fn should_run_lock_free_maintenance_op(
 pub async fn run_lock_free_maintenance_op(
     pool: &PgPool,
     op: LockFreeMaintenanceOp,
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     if !should_run_lock_free_maintenance_op(pool, op).await? {
         return Ok(false);
     }

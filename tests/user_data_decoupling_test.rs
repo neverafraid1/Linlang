@@ -6,7 +6,7 @@
 use crate::common::{empty_media_insert, test_pool, test_pool_with_size};
 use async_trait::async_trait;
 use chrono::Utc;
-use emby_core::error::AppResult;
+use emby_db::error::DbResult;
 use emby_metadata::provider::{
     MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
     RemoteImageResult,
@@ -748,7 +748,7 @@ async fn user_data_key_lifecycle_promotion_alias_recovery_reidentify_isolation_a
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn seaorm_manual_reidentify_isolates_history_while_version_merge_absorbs_state()
--> AppResult<()> {
+-> DbResult<()> {
     use emby_db::repo::{
         collections,
         items::{self, AttachCanonicalOutcome, MediaItemUpdate, MergeVersionsResult},
@@ -1005,7 +1005,10 @@ impl MetadataProvider for CountingMockTmdb {
         )
     }
 
-    async fn search(&self, query: &MetadataSearchQuery) -> AppResult<Vec<MetadataSearchResult>> {
+    async fn search(
+        &self,
+        query: &MetadataSearchQuery,
+    ) -> emby_metadata::ProviderResult<Vec<MetadataSearchResult>> {
         self.search_calls.fetch_add(1, Ordering::SeqCst);
         let key = query.name.trim().to_ascii_lowercase();
         let Some(ext_id) = self.search_map.get(&key).cloned() else {
@@ -1030,7 +1033,7 @@ impl MetadataProvider for CountingMockTmdb {
         external_id: &str,
         media_type: MediaType,
         _language: Option<&str>,
-    ) -> AppResult<MetadataResult> {
+    ) -> emby_metadata::ProviderResult<MetadataResult> {
         self.metadata_calls.fetch_add(1, Ordering::SeqCst);
         if !self.metadata_delay.is_zero() {
             tokio::time::sleep(self.metadata_delay).await;
@@ -1066,7 +1069,7 @@ impl MetadataProvider for CountingMockTmdb {
         &self,
         _external_id: &str,
         _media_type: MediaType,
-    ) -> AppResult<Vec<RemoteImageResult>> {
+    ) -> emby_metadata::ProviderResult<Vec<RemoteImageResult>> {
         self.image_calls.fetch_add(1, Ordering::SeqCst);
         Ok(vec![RemoteImageResult {
             url: self.poster_url.clone(),
@@ -5566,7 +5569,7 @@ async fn wait_for_blocked_peer(writer: &mut sqlx::PgConnection) {
     panic!("Peer did not block on the expected PostgreSQL row lock");
 }
 
-async fn probe_runtime(pool: &sqlx::PgPool, id: i64) -> AppResult<()> {
+async fn probe_runtime(pool: &sqlx::PgPool, id: i64) -> DbResult<()> {
     emby_db::repo::items::update_media_info(
         pool,
         id,
@@ -5653,7 +5656,7 @@ async fn sibling_metadata_updates_lock_the_primary_before_the_entity() {
 #[tokio::test]
 #[ignore = "requires PostgreSQL 18"]
 async fn version_replacement_locks_library_before_concurrent_delete() {
-    use emby_core::error::AppError;
+    use emby_db::error::DbError;
     use emby_db::repo::{items, libraries};
 
     let pool = test_pool_with_size(2).await;
@@ -5699,7 +5702,7 @@ async fn version_replacement_locks_library_before_concurrent_delete() {
     );
     assert!(matches!(
         items::replace_version_with_insert(&pool, replacement, &row).await,
-        Err(AppError::NotFound(_))
+        Err(DbError::NotFound(_))
     ));
 }
 

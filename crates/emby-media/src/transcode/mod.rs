@@ -23,10 +23,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use crate::error::{MediaError, MediaResult};
 use bytes::Bytes;
 use dashmap::DashMap;
 use emby_core::concurrency::{DynamicGate, DynamicGatePermit, KeyedAsyncLocks};
-use emby_core::error::{AppError, AppResult};
 use futures_util::Stream;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStderr};
@@ -368,7 +368,7 @@ impl TranscodeManager {
         }
     }
 
-    fn acquire_transcode_slot(&self) -> AppResult<DynamicGatePermit> {
+    fn acquire_transcode_slot(&self) -> MediaResult<DynamicGatePermit> {
         self.transcode_slots
             .try_acquire()
             .ok_or_else(transcode_capacity_error)
@@ -380,7 +380,7 @@ impl TranscodeManager {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    async fn acquire_replacement_transcode_slot(&self) -> AppResult<DynamicGatePermit> {
+    async fn acquire_replacement_transcode_slot(&self) -> MediaResult<DynamicGatePermit> {
         self.transcode_slots
             .acquire_with_timeout(Duration::from_secs(2))
             .await
@@ -393,7 +393,7 @@ impl TranscodeManager {
         &self,
         session_id: &str,
         device_id: &str,
-    ) -> AppResult<DynamicGatePermit> {
+    ) -> MediaResult<DynamicGatePermit> {
         let mut snapshot = self.stop_snapshot(Some(session_id), None, Some(device_id));
         let Some(targets) = snapshot.remove(session_id) else {
             return self.acquire_transcode_slot();
@@ -501,8 +501,8 @@ impl TranscodeManager {
     }
 }
 
-fn transcode_capacity_error() -> AppError {
-    AppError::plain_text_status(503, "Transcode capacity reached. Please try again shortly.")
+fn transcode_capacity_error() -> MediaError {
+    MediaError::TranscodeCapacity
 }
 
 #[cfg(test)]

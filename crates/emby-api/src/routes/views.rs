@@ -1,5 +1,6 @@
 //! UserViewsService route handlers.
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     extract::{Extension, Path, Query, State},
@@ -7,7 +8,6 @@ use axum::{
     response::IntoResponse,
     routing::get,
 };
-use emby_core::error::{AppError, AppResult};
 use emby_db::repo::items::ItemQuery;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -58,7 +58,7 @@ async fn get_user_views(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id_str): Path<String>,
     Query(q): Query<ViewsQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     require_user_view_scope(&auth, user_id)?;
 
@@ -110,20 +110,20 @@ struct LibraryDisplayPreferencesBody {
     display_order: Vec<String>,
 }
 
-fn require_user_view_scope(auth: &AuthenticatedUser, user_id: Uuid) -> AppResult<()> {
+fn require_user_view_scope(auth: &AuthenticatedUser, user_id: Uuid) -> ApiResult<()> {
     if auth.is_admin || auth.user_id == user_id {
         Ok(())
     } else {
-        Err(AppError::Forbidden(
+        Err(ApiError::Forbidden(
             "Cannot access another user's views".into(),
         ))
     }
 }
 
-async fn user_configuration(state: &ApiState, user_id: Uuid) -> AppResult<Value> {
+async fn user_configuration(state: &ApiState, user_id: Uuid) -> ApiResult<Value> {
     Ok(emby_db::repo::users::get_by_id(&state.db, user_id)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?
+        .ok_or_else(|| ApiError::NotFound(format!("User {user_id} not found")))?
         .configuration)
 }
 
@@ -265,7 +265,7 @@ async fn user_has_visible_collections(
     state: &ApiState,
     user_id: Uuid,
     access: &UserAccessContext,
-) -> AppResult<bool> {
+) -> ApiResult<bool> {
     emby_db::repo::collections::has_any_visible_collection(
         &state.db,
         user_id,
@@ -274,13 +274,14 @@ async fn user_has_visible_collections(
         access.visibility_policy(),
     )
     .await
+    .map_err(Into::into)
 }
 
 async fn get_library_display_preferences(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id_str): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     require_user_view_scope(&auth, user_id)?;
     let _ = ensure_system_boxsets_library_for_state(&state).await?;
@@ -329,20 +330,20 @@ fn parse_library_display_ids(
     values: Vec<String>,
     field: &str,
     allowed: &HashSet<i64>,
-) -> AppResult<Vec<i64>> {
+) -> ApiResult<Vec<i64>> {
     let mut seen = HashSet::new();
     let mut ids = Vec::with_capacity(values.len());
     for value in values {
         let id = parse_media_id(&value).ok_or_else(|| {
-            AppError::ValidationError(format!("{field} must contain library IDs"))
+            ApiError::ValidationError(format!("{field} must contain library IDs"))
         })?;
         if !allowed.contains(&id) {
-            return Err(AppError::Forbidden(
+            return Err(ApiError::Forbidden(
                 "Cannot configure a library the user cannot access".into(),
             ));
         }
         if !seen.insert(id) {
-            return Err(AppError::ValidationError(format!(
+            return Err(ApiError::ValidationError(format!(
                 "{field} must not contain duplicate libraries"
             )));
         }
@@ -356,7 +357,7 @@ async fn update_library_display_preferences(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id_str): Path<String>,
     Json(body): Json<LibraryDisplayPreferencesBody>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     require_user_view_scope(&auth, user_id)?;
     let _ = ensure_system_boxsets_library_for_state(&state).await?;
@@ -414,7 +415,7 @@ async fn update_library_display_preferences(
         })
         .await?;
     if !updated {
-        return Err(AppError::NotFound(format!("User {user_id} not found")));
+        return Err(ApiError::NotFound(format!("User {user_id} not found")));
     }
     state.invalidate_user_media_read_cache(user_id).await;
     Ok(StatusCode::NO_CONTENT)
@@ -424,7 +425,7 @@ async fn ordered_user_view_libraries(
     state: &ApiState,
     user_id: Uuid,
     include_hidden: bool,
-) -> AppResult<(
+) -> ApiResult<(
     Vec<emby_db::models::LibraryRow>,
     Vec<i64>,
     UserAccessContext,
@@ -481,7 +482,7 @@ async fn get_home_sections(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id_str): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     require_user_view_scope(&auth, user_id)?;
 
@@ -574,7 +575,7 @@ async fn get_section_items(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, section_id)): Path<(String, String)>,
     Query(q): Query<SectionItemsQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     require_user_view_scope(&auth, user_id)?;
 
@@ -725,10 +726,10 @@ async fn get_user_suggestions(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id_str): Path<String>,
     Query(q): Query<SuggestionsQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     if !auth.is_admin && auth.user_id != user_id {
-        return Err(AppError::Forbidden(
+        return Err(ApiError::Forbidden(
             "Cannot access another user's suggestions".into(),
         ));
     }
@@ -867,8 +868,8 @@ mod tests {
         complete_library_display_order, complete_library_order, configured_view_order,
         order_user_view_libraries, require_user_view_scope,
     };
+    use crate::error::ApiError;
     use crate::middleware::auth::AuthenticatedUser;
-    use emby_core::error::AppError;
     use emby_db::models::LibraryRow;
     use serde_json::json;
     use std::collections::HashSet;
@@ -961,7 +962,7 @@ mod tests {
         assert!(require_user_view_scope(&auth, own_id).is_ok());
         assert!(matches!(
             require_user_view_scope(&auth, Uuid::new_v4()),
-            Err(AppError::Forbidden(_))
+            Err(ApiError::Forbidden(_))
         ));
     }
 

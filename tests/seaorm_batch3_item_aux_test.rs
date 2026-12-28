@@ -6,7 +6,7 @@ use crate::common::{
 };
 use anyhow::Result;
 use chrono::{Duration, Utc};
-use emby_core::error::AppResult;
+use emby_db::error::DbResult;
 use emby_db::repo::{items, playstate, users};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -58,7 +58,7 @@ async fn series_and_season_name_propagation_normalizes_non_object_extra_data_and
     .execute(&pool)
     .await?;
 
-    let hierarchy: AppResult<_> = items::series_hierarchy(&pool, episodes[0]).await;
+    let hierarchy: DbResult<_> = items::series_hierarchy(&pool, episodes[0]).await;
     let hierarchy = hierarchy?.expect("episode has a series");
     assert_eq!(hierarchy.provider_ids, json!({"Tmdb": tmdb.to_string()}));
     assert_eq!(
@@ -67,7 +67,7 @@ async fn series_and_season_name_propagation_normalizes_non_object_extra_data_and
     );
     assert!(items::series_hierarchy(&pool, series_id).await?.is_none());
 
-    let renamed: AppResult<()> =
+    let renamed: DbResult<()> =
         items::propagate_series_name(&pool, series_id, "三体：重制版").await;
     renamed?;
     let rows = || {
@@ -87,7 +87,7 @@ async fn series_and_season_name_propagation_normalizes_non_object_extra_data_and
     assert_eq!(after_series[0].2, "kai duan");
     assert_eq!(after_series[1].2, "zhong dian");
 
-    let renamed: AppResult<()> =
+    let renamed: DbResult<()> =
         items::propagate_season_name(&pool, season_id, "第一季·特别篇").await;
     renamed?;
     let after_season = rows().await?;

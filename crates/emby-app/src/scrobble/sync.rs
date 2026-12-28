@@ -13,7 +13,8 @@
 //!   on Push Diff reads.
 
 use chrono::{DateTime, Utc};
-use emby_core::{concurrency::InflightGuard, error::AppResult, state::AppState};
+use emby_core::{concurrency::InflightGuard, state::AppState};
+use emby_db::DbResult;
 use emby_db::models::UserScrobbleAccountRow;
 use emby_db::repo::scrobble::{
     BindingWriteError, RemoteResumeUpdate, RemoteUnwatchedUpdate, SyncableEpisodeRow,
@@ -859,7 +860,7 @@ impl LibraryImporter for PostScrapeImporter<'_> {
 async fn import_for_accounts(
     state: &ScrobbleState,
     batch: LibrarySyncBatch,
-    accounts: AppResult<impl IntoIterator<Item = LibraryAccount>>,
+    accounts: DbResult<impl IntoIterator<Item = LibraryAccount>>,
     shutdown_rx: &mut watch::Receiver<bool>,
     importer: &mut impl LibraryImporter,
 ) -> Result<LibrarySyncBatch, ScrobbleClientError> {
@@ -1379,12 +1380,8 @@ mod tests {
         }
     }
 
-    fn database_error(code: &str) -> emby_core::error::AppError {
-        emby_core::error::AppError::OrmDatabaseError {
-            code: Some(code.into()),
-            message: "test database failure".into(),
-            retryable: false,
-        }
+    fn database_error(code: &str) -> emby_db::DbError {
+        emby_db::DbError::test_sqlstate(code)
     }
 
     #[derive(Default)]

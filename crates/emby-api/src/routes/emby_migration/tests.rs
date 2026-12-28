@@ -1,5 +1,6 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
+use crate::error::ApiError;
 use axum::{
     Extension, Json, Router,
     body::{Body, to_bytes},
@@ -7,7 +8,7 @@ use axum::{
     response::IntoResponse,
 };
 use emby_app::emby_migration::{SourceEmby, test_support::*};
-use emby_core::{config::AppConfig, error::AppError, jobs::CancelReason, state::AppState};
+use emby_core::{config::AppConfig, jobs::CancelReason, state::AppState};
 use emby_media::transcode::TranscodeManager;
 use reqwest::Url;
 use serde_json::{Value, json};
@@ -16,7 +17,7 @@ use uuid::Uuid;
 
 use super::{ApiState, AuthenticatedUser, router};
 
-async fn migration_router(is_admin: bool) -> Result<(Router, ApiState), AppError> {
+async fn migration_router(is_admin: bool) -> Result<(Router, ApiState), ApiError> {
     let config = AppConfig {
         database_url: "postgres://localhost/unused".into(),
         database_max_connections: 2,
@@ -34,7 +35,8 @@ async fn migration_router(is_admin: bool) -> Result<(Router, ApiState), AppError
         web_dir: None,
     };
     // These paths must return before any database access.
-    let pool = emby_db::PgPool::connect_lazy(&config.database_url)?;
+    let pool =
+        emby_db::PgPool::connect_lazy(&config.database_url).map_err(emby_db::DbError::from)?;
     pool.close().await;
     let transcode = TranscodeManager::new(config.ffmpeg_path.clone(), config.transcode_dir.clone());
     let (fs_tx, _fs_rx) = tokio::sync::mpsc::channel(1);
@@ -226,7 +228,7 @@ async fn paginator_rejects_non_adjacent_cycle() {
         .await
         .expect_err("non-adjacent repeated page must fail");
     assert!(
-        matches!(err, AppError::BadGateway(_)) && err.to_string().contains("重复分页"),
+        matches!(err, emby_app::AppError::BadGateway(_)) && err.to_string().contains("重复分页"),
         "unexpected error: {err}"
     );
 }
@@ -323,7 +325,7 @@ async fn preview_maps_source_auth_redirect_and_upstream_http_errors_without_500(
     ))
     .await;
     let err = unauth_source.preview().await.unwrap_err();
-    let resp = err.into_response();
+    let resp = ApiError::from(err).into_response();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
@@ -341,7 +343,7 @@ async fn preview_maps_source_auth_redirect_and_upstream_http_errors_without_500(
     let remote_url = Url::parse("http://192.168.50.10:8096/").unwrap();
     let remote_401 =
         classify_source_http_status("system info", StatusCode::UNAUTHORIZED, &remote_url);
-    assert!(matches!(remote_401, AppError::ValidationError(_)));
+    assert!(matches!(remote_401, emby_app::AppError::ValidationError(_)));
     assert!(!remote_401.to_string().contains("host.docker.internal"));
 
     let forbidden_source = spawn_mock_source(axum::Router::new().route(
@@ -351,7 +353,7 @@ async fn preview_maps_source_auth_redirect_and_upstream_http_errors_without_500(
     .await;
     assert!(matches!(
         forbidden_source.preview().await.unwrap_err(),
-        AppError::ValidationError(_)
+        emby_app::AppError::ValidationError(_)
     ));
 
     let redirect_source = spawn_mock_source(axum::Router::new().route(
@@ -365,7 +367,10 @@ async fn preview_maps_source_auth_redirect_and_upstream_http_errors_without_500(
     ))
     .await;
     let redirect_err = redirect_source.preview().await.unwrap_err();
-    assert!(matches!(redirect_err, AppError::ValidationError(_)));
+    assert!(matches!(
+        redirect_err,
+        emby_app::AppError::ValidationError(_)
+    ));
     assert!(redirect_err.to_string().contains("重定向"));
 
     let not_found_source = spawn_mock_source(axum::Router::new().route(
@@ -375,7 +380,7 @@ async fn preview_maps_source_auth_redirect_and_upstream_http_errors_without_500(
     .await;
     assert!(matches!(
         not_found_source.preview().await.unwrap_err(),
-        AppError::ValidationError(_)
+        emby_app::AppError::ValidationError(_)
     ));
 
     let rate_limited_source = spawn_mock_source(axum::Router::new().route(
@@ -385,7 +390,7 @@ async fn preview_maps_source_auth_redirect_and_upstream_http_errors_without_500(
     .await;
     assert!(matches!(
         rate_limited_source.preview().await.unwrap_err(),
-        AppError::ServiceUnavailable(_)
+        emby_app::AppError::ServiceUnavailable(_)
     ));
 
     let upstream_500_source = spawn_mock_source(axum::Router::new().route(
@@ -393,11 +398,7 @@ async fn preview_maps_source_auth_redirect_and_upstream_http_errors_without_500(
         axum::routing::get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
     ))
     .await;
-    let resp_502 = upstream_500_source
-        .preview()
-        .await
-        .unwrap_err()
-        .into_response();
+    let resp_502 = ApiError::from(upstream_500_source.preview().await.unwrap_err()).into_response();
     assert_eq!(resp_502.status(), StatusCode::BAD_GATEWAY);
 
     let html_source = spawn_mock_source(axum::Router::new().route(
@@ -405,7 +406,7 @@ async fn preview_maps_source_auth_redirect_and_upstream_http_errors_without_500(
         axum::routing::get(|| async { (StatusCode::OK, "<html><body>Login</body></html>") }),
     ))
     .await;
-    let resp_html = html_source.preview().await.unwrap_err().into_response();
+    let resp_html = ApiError::from(html_source.preview().await.unwrap_err()).into_response();
     assert_eq!(resp_html.status(), StatusCode::BAD_GATEWAY);
 }
 
@@ -417,7 +418,7 @@ async fn source_transport_connection_refused_and_timeout_never_return_500() {
 
     let refused_source = SourceEmby::new(&format!("http://{closed_addr}"), "test-key").unwrap();
     let refused_err = refused_source.preview().await.unwrap_err();
-    assert!(matches!(refused_err, AppError::BadGateway(_)));
+    assert!(matches!(refused_err, emby_app::AppError::BadGateway(_)));
     assert!(
         refused_err.to_string().contains("host.docker.internal"),
         "loopback connection refused should remind about Docker networking: {refused_err}"
@@ -432,14 +433,14 @@ async fn source_transport_connection_refused_and_timeout_never_return_500() {
     ))
     .await;
     let url = slow_source.endpoint(&["System", "Info"]).unwrap();
-    let timeout_err: AppError = slow_source
+    let timeout_err: emby_app::AppError = slow_source
         .get_json_bounded(url, "system info", Some(Duration::from_millis(30)))
         .await
         .unwrap_err()
         .into();
-    assert!(matches!(timeout_err, AppError::GatewayTimeout(_)));
+    assert!(matches!(timeout_err, emby_app::AppError::GatewayTimeout(_)));
     assert_eq!(
-        timeout_err.into_response().status(),
+        ApiError::from(timeout_err).into_response().status(),
         StatusCode::GATEWAY_TIMEOUT
     );
 }

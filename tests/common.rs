@@ -19,8 +19,8 @@ use std::time::Duration;
 use emby_api::router::build_service;
 use emby_api::state::ApiState;
 use emby_core::config::AppConfig;
-use emby_core::error::AppResult;
 use emby_core::state::{AppState, PlaybackProgressUpdate};
+use emby_db::error::DbResult;
 use emby_db::pool::{create_pool, run_migrations};
 use emby_db::repo::{playstate, sessions};
 use emby_media::transcode::TranscodeManager;
@@ -32,7 +32,7 @@ enum PlaybackMode {
     ProgressAndActivity,
 }
 
-type FlushRequest = oneshot::Sender<AppResult<()>>;
+type FlushRequest = oneshot::Sender<DbResult<()>>;
 
 /// Coalesce the same session updates as the server workers, with an explicit
 /// flush instead of wall-clock timers. Dropping TestApp closes the control queue.
@@ -80,7 +80,7 @@ async fn persist_background_updates(
     state: &AppState,
     activity: &HashSet<String>,
     progress: &HashMap<String, PlaybackProgressUpdate>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let session_ids: Vec<_> = activity.iter().cloned().collect();
     sessions::touch_batch(&state.db, &session_ids).await?;
 
@@ -848,7 +848,7 @@ pub async fn assert_metadata_serializes_with_delete(
     pool: &sqlx::PgPool,
     version: i64,
     libraries: &[i64],
-    write: impl Future<Output = AppResult<()>>,
+    write: impl Future<Output = DbResult<()>>,
 ) -> anyhow::Result<()> {
     use emby_db::repo::libraries;
 

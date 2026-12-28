@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use emby_core::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult};
 use emby_core::state::{AppState, TaskCancellationGuard};
 use emby_db::repo::tasks;
 use futures_util::future::BoxFuture;

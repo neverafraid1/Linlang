@@ -285,7 +285,7 @@ impl ApiState {
         self.session_updates.invalidate();
     }
 
-    pub async fn active_sessions_snapshot(&self) -> AppResult<Vec<emby_db::models::SessionRow>> {
+    pub async fn active_sessions_snapshot(&self) -> ApiResult<Vec<emby_db::models::SessionRow>> {
         let mut snapshot = self.active_session_snapshot.lock().await;
         let generation = *self.session_updates.changes.borrow();
         if snapshot.is_current(generation) {

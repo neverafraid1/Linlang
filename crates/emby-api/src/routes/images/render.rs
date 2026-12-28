@@ -449,15 +449,15 @@ pub(super) fn has_image_signature(body: &[u8]) -> bool {
         || body.starts_with(b"BM")
 }
 
-pub(super) fn decode_uploaded_image_body(body: bytes::Bytes) -> AppResult<bytes::Bytes> {
+pub(super) fn decode_uploaded_image_body(body: bytes::Bytes) -> ApiResult<bytes::Bytes> {
     if body.is_empty() {
-        return Err(AppError::ValidationError("Image payload is empty".into()));
+        return Err(ApiError::ValidationError("Image payload is empty".into()));
     }
     if has_image_signature(&body) {
         return Ok(body);
     }
     let text = std::str::from_utf8(&body)
-        .map_err(|_| AppError::ValidationError("Invalid or unsupported image payload".into()))?;
+        .map_err(|_| ApiError::ValidationError("Invalid or unsupported image payload".into()))?;
     let mut encoded = text.trim();
     if let Some((_, payload)) = encoded.split_once(',')
         && encoded
@@ -469,7 +469,7 @@ pub(super) fn decode_uploaded_image_body(body: bytes::Bytes) -> AppResult<bytes:
     let normalized: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
     match general_purpose::STANDARD.decode(normalized.as_bytes()) {
         Ok(decoded) if has_image_signature(&decoded) => Ok(decoded.into()),
-        _ => Err(AppError::ValidationError(
+        _ => Err(ApiError::ValidationError(
             "Invalid or unsupported image payload".into(),
         )),
     }
@@ -483,7 +483,7 @@ pub(super) fn decode_uploaded_image_body(body: bytes::Bytes) -> AppResult<bytes:
 pub async fn library_primary_image_tags(
     state: &ApiState,
     library_ids: &[i64],
-) -> AppResult<std::collections::HashMap<i64, String>> {
+) -> ApiResult<std::collections::HashMap<i64, String>> {
     if library_ids.is_empty() {
         return Ok(std::collections::HashMap::new());
     }

@@ -7,6 +7,7 @@ use shows::*;
 mod ancestors;
 use ancestors::*;
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     extract::{Extension, Path, Query, RawQuery, State},
@@ -14,7 +15,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use emby_core::error::{AppError, AppResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::Digest;
@@ -163,7 +163,7 @@ async fn get_video_additional_parts(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<BrowseQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let uid = parse_browse_resource_id(&id, "Invalid item ID")?;
     let item = require_item_access(&state, auth.user_id, uid).await?;
     let Some(item_path) = item.path.as_deref() else {
@@ -329,7 +329,7 @@ async fn get_thumbnail_set(
     let item = match crate::bif::accessible_bif_item(&state, auth.user_id, &id).await {
         Ok(Some(item)) => item,
         Ok(None) => return Json(json!({ "Thumbnails": [] })).into_response(),
-        Err(error) => return error.into_response(),
+        Err(error) => return crate::ApiError::from(error).into_response(),
     };
     let thumbnails: Vec<_> = crate::bif::cached_bif_asset(&state.inner, &item, width)
         .await
@@ -345,18 +345,18 @@ async fn get_thumbnail_set(
     Json(json!({ "Thumbnails": thumbnails })).into_response()
 }
 
-fn user_id_from_query(auth: &AuthenticatedUser, requested: Option<&str>) -> AppResult<Uuid> {
+fn user_id_from_query(auth: &AuthenticatedUser, requested: Option<&str>) -> ApiResult<Uuid> {
     let user_id = parse_emby_query_user_id(requested)?.unwrap_or(auth.user_id);
     if !auth.is_admin && auth.user_id != user_id {
-        return Err(emby_core::error::AppError::Forbidden(
+        return Err(crate::error::ApiError::Forbidden(
             "Cannot access another user's items".into(),
         ));
     }
     Ok(user_id)
 }
 
-fn parse_browse_resource_id(id: &str, message: &str) -> AppResult<i64> {
-    parse_media_id(id).ok_or_else(|| AppError::ValidationError(message.into()))
+fn parse_browse_resource_id(id: &str, message: &str) -> ApiResult<i64> {
+    parse_media_id(id).ok_or_else(|| ApiError::ValidationError(message.into()))
 }
 
 /// GET /Items/{id}/Similar — 相似内容推荐
@@ -365,7 +365,7 @@ async fn get_similar_items(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<BrowseQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let user_id = user_id_from_query(&auth, q.user_id.as_deref())?;
     let uid = match parse_media_id(&id) {
         Some(uid) => {
@@ -389,7 +389,7 @@ async fn get_similar_items(
             return Ok(Json(empty_items_value()));
         }
         None => {
-            return Err(emby_core::error::AppError::ValidationError(
+            return Err(crate::error::ApiError::ValidationError(
                 "Invalid item ID".into(),
             ));
         }
@@ -399,7 +399,7 @@ async fn get_similar_items(
     let lite_source = access.tag_visibility_policy.is_none();
     let item = emby_db::repo::items::get_by_id_projected(&state.db, uid, lite_source)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("Item {uid} not found")))?;
+        .ok_or_else(|| ApiError::NotFound(format!("Item {uid} not found")))?;
     require_item_row_access_with_context(&state, &access, &item).await?;
 
     let limit = q.limit.unwrap_or(i64::MAX).max(0);
@@ -414,7 +414,7 @@ async fn get_similar_items(
             "CanDownload": access.can_download,
         }))
         .map_err(|error| {
-            AppError::InternalError(format!("Cannot encode similar-items cache key: {error}"))
+            ApiError::InternalError(format!("Cannot encode similar-items cache key: {error}"))
         })?;
         format!(
             "similar-items:{user_id}:{}",
@@ -483,7 +483,7 @@ async fn add_item_tags(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Json(body): Json<serde_json::Value>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let uid = parse_browse_resource_id(&id, "Invalid item ID")?;
 
@@ -501,7 +501,7 @@ async fn delete_item_tags(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Json(body): Json<serde_json::Value>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let uid = parse_browse_resource_id(&id, "Invalid item ID")?;
 
@@ -518,7 +518,7 @@ async fn get_theme_media(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<BrowseQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let _user_id = user_id_from_query(&auth, q.user_id.as_deref())?;
     let owner_id = theme_owner_id(&state, &id, q.inherit_from_parent.unwrap_or(false)).await?;
     Ok(Json(empty_theme_media_result(owner_id)))
@@ -530,7 +530,7 @@ async fn get_theme_items(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<BrowseQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let _user_id = user_id_from_query(&auth, q.user_id.as_deref())?;
     let owner_id = theme_owner_id(&state, &id, q.inherit_from_parent.unwrap_or(false)).await?;
     Ok(Json(json!({
@@ -560,7 +560,7 @@ fn empty_theme_media_result(owner_id: i64) -> Value {
     })
 }
 
-async fn theme_owner_id(state: &ApiState, id: &str, inherit_from_parent: bool) -> AppResult<i64> {
+async fn theme_owner_id(state: &ApiState, id: &str, inherit_from_parent: bool) -> ApiResult<i64> {
     if !is_well_formed_media_id(id) {
         return Err(emby_guid_format_error());
     }

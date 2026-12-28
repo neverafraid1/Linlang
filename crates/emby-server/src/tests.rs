@@ -2074,7 +2074,7 @@ impl SubtitleTestMovie {
             }
             originals.push(stream);
         }
-        items::edit_media_streams(&state.db, version_id, |streams| {
+        items::edit_media_streams(&state.db, version_id, |streams| -> emby_db::DbResult<_> {
             streams.clone_from(&originals);
             Ok(())
         })

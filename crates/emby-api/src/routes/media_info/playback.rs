@@ -6,10 +6,10 @@ pub(super) async fn build_playback_info_inner(
     id: &str,
     item_id: i64,
     q: PlaybackInfoQuery,
-) -> AppResult<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let user_id = parse_emby_query_user_id(q.user_id.as_deref())?.unwrap_or(auth.user_id);
     if !auth.is_admin && user_id != auth.user_id {
-        return Err(AppError::Forbidden(
+        return Err(ApiError::Forbidden(
             "Cannot request playback info for another user".into(),
         ));
     }
@@ -158,7 +158,7 @@ async fn load_track_selection_context(
     user_id: uuid::Uuid,
     row: &emby_db::models::MediaItemRow,
     global_track_prefs: &emby_core::state::PlaybackTrackPreferences,
-) -> AppResult<(
+) -> ApiResult<(
     emby_app::track_selection::EffectiveTrackPreferences,
     emby_app::track_selection::RememberedTracks,
 )> {

@@ -26,7 +26,7 @@ pub(in crate::routes::items) fn csv_tag_values(value: Option<&str>) -> Vec<Strin
 
 pub(in crate::routes::items) fn parse_item_years(
     value: Option<&str>,
-) -> AppResult<Option<Vec<i32>>> {
+) -> ApiResult<Option<Vec<i32>>> {
     let Some(value) = value else {
         return Ok(None);
     };
@@ -43,7 +43,7 @@ pub(in crate::routes::items) fn parse_item_years(
                 }
                 _ => format!("The input string '{raw}' was not in a correct format."),
             };
-            AppError::PlainText {
+            ApiError::PlainText {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 message,
             }
@@ -88,7 +88,7 @@ pub(in crate::routes::items) fn provider_id_presence_filters(
 pub(in crate::routes::items) fn parse_emby_date_bound(
     value: Option<&str>,
     end_of_day: bool,
-) -> AppResult<Option<chrono::DateTime<chrono::Utc>>> {
+) -> ApiResult<Option<chrono::DateTime<chrono::Utc>>> {
     let Some(raw) = value.map(str::trim).filter(|raw| !raw.is_empty()) else {
         return Ok(None);
     };
@@ -114,7 +114,7 @@ pub(in crate::routes::items) fn parse_emby_date_bound(
             }
         }
     }
-    Err(AppError::PlainText {
+    Err(ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: format!("String '{raw}' was not recognized as a valid DateTime."),
     })
@@ -123,7 +123,7 @@ pub(in crate::routes::items) fn parse_emby_date_bound(
 pub(in crate::routes::items) fn apply_metadata_item_filters(
     query: &ItemsQuery,
     item_query: &mut ItemQuery,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     item_query.production_years = parse_item_years(query.years.as_deref())?;
     item_query.any_provider_id_equals =
         parse_any_provider_id_equals(query.any_provider_id_equals.as_deref());
@@ -324,7 +324,7 @@ pub(super) async fn apply_shared_items_query_filters(
     q: &ItemsQuery,
     query: &mut ItemQuery,
     visible_libraries: &[i64],
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let (include_types, exclude_types, force_empty) = item_type_filters(
         q.include_item_types.as_deref(),
         q.exclude_item_types.as_deref(),
@@ -465,11 +465,11 @@ pub(crate) struct BulkMediaIdsQuery {
     pub ids: Option<String>,
 }
 
-pub(crate) fn csv_media_ids(value: Option<&str>) -> AppResult<Vec<i64>> {
+pub(crate) fn csv_media_ids(value: Option<&str>) -> ApiResult<Vec<i64>> {
     csv_tokens(value)
         .map(|id| {
             parse_media_id(id)
-                .ok_or_else(|| AppError::ValidationError(format!("Invalid item ID: {id}")))
+                .ok_or_else(|| ApiError::ValidationError(format!("Invalid item ID: {id}")))
         })
         .collect()
 }
@@ -536,7 +536,7 @@ impl RequestedItemIds {
 
 pub(in crate::routes::items) fn parse_requested_item_ids(
     value: Option<&str>,
-) -> AppResult<RequestedItemIds> {
+) -> ApiResult<RequestedItemIds> {
     let mut requested = RequestedItemIds::default();
     for id in csv_values(value) {
         if let Some(root) = SystemRootItem::from_id(&id) {
@@ -556,7 +556,7 @@ pub(in crate::routes::items) fn parse_requested_item_ids(
 pub(in crate::routes::items) fn external_list_filters_from_items_query<'a>(
     q: &'a ItemsQuery,
     resolved_query: &ItemQuery,
-) -> AppResult<(
+) -> ApiResult<(
     crate::routes::external_lists::ExternalListEvalFilters<'a>,
     bool,
 )> {

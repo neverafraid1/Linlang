@@ -5,6 +5,7 @@ use super::{
     query::{effective_item_query_limit, hierarchy_scope, library_scope, visibility},
     sort::{SortKey, SortSpec, SqlSortTerm, apply_projected_sort_orders},
 };
+use crate::error::DbResult;
 use crate::{
     entities::{
         media_entities::{Column as EntCol, Entity as MediaEntities},
@@ -15,7 +16,6 @@ use crate::{
     projections::media_item::{apply_media_item_projection, fetch_media_items_from_select},
     repo::visibility::seaorm_visibility_condition,
 };
-use emby_core::error::AppResult;
 use sea_orm::{
     DatabaseConnection, DbErr, ExprTrait, JoinType,
     sea_query::{
@@ -165,7 +165,7 @@ fn episode_page(q: &ItemQuery, start: i64, limit: Option<i64>) -> SelectStatemen
 pub async fn query_episodes_lite(
     pool: &PgPool,
     q: &ItemQuery,
-) -> AppResult<PagedResult<MediaItemRow>> {
+) -> DbResult<PagedResult<MediaItemRow>> {
     if !can_use_episode_browse_fast_path(q) {
         return super::query_items(pool, q).await;
     }
@@ -195,7 +195,7 @@ pub async fn query_episodes_lite(
     Ok(PagedResult { items, total_count })
 }
 
-async fn count_episodes(db: &DatabaseConnection, q: &ItemQuery) -> AppResult<i64> {
+async fn count_episodes(db: &DatabaseConnection, q: &ItemQuery) -> DbResult<i64> {
     let mut query = episode_scope(q);
     query.expr(Func::count(Expr::col(Asterisk)));
     fetch_optional_value(db, &query)

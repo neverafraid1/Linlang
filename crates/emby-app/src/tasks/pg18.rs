@@ -2,10 +2,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::error::{AppError, AppResult};
 use anyhow::Context;
 use chrono::{DateTime, SubsecRound, Utc};
 use emby_core::concurrency::lock_unpoisoned;
-use emby_core::error::{AppError, AppResult};
 use emby_core::jobs::CancelReason;
 use emby_core::state::{AppState, FsEvent, FsEventKind};
 use emby_core::webhook::{TaskWebhookKind, WebhookEvent};
@@ -761,7 +761,7 @@ async fn failed_undelivered_settlement_retains_ownership_until_recovery() -> any
         service.fail_next_settlement("transient settlement failure 2");
         assert!(matches!(
             service.settle_pending_undelivered().await,
-            Err(AppError::DatabaseError(_))
+            Err(AppError::Db(emby_db::DbError::Driver(_)))
         ));
         assert_eq!(service.pending_undelivered_count(), 1);
         assert!(!state.wait_for_active_jobs(Duration::ZERO).await);

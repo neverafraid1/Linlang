@@ -3,8 +3,8 @@
 use emby_core::state::ClientNetworkConfig;
 use std::net::IpAddr;
 
+use crate::error::{ApiError, ApiResult};
 use axum::http::{HeaderMap, StatusCode};
-use emby_core::error::{AppError, AppResult};
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
@@ -12,9 +12,9 @@ use crate::state::ApiState;
 
 pub use emby_app::access::*;
 
-pub fn require_admin(auth: &AuthenticatedUser) -> AppResult<()> {
+pub fn require_admin(auth: &AuthenticatedUser) -> ApiResult<()> {
     if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
+        return Err(ApiError::Forbidden("Admin access required".into()));
     }
     Ok(())
 }
@@ -119,7 +119,7 @@ pub(crate) fn resolve_client_ip_with_networks(
 
 pub(crate) async fn client_network_settings_for_app_state(
     state: &emby_core::state::AppState,
-) -> AppResult<(bool, Vec<String>)> {
+) -> ApiResult<(bool, Vec<String>)> {
     if let Some(cached) = state.runtime_config.read().await.client_network.clone() {
         return Ok((cached.is_behind_proxy, cached.local_networks));
     }
@@ -129,7 +129,7 @@ pub(crate) async fn client_network_settings_for_app_state(
     Ok((config.is_behind_proxy, config.local_networks))
 }
 
-pub(super) async fn client_network_settings(state: &ApiState) -> AppResult<(bool, Vec<String>)> {
+pub(super) async fn client_network_settings(state: &ApiState) -> ApiResult<(bool, Vec<String>)> {
     client_network_settings_for_app_state(state).await
 }
 
@@ -163,7 +163,7 @@ pub(crate) async fn resolve_client_network_checked(
     state: &ApiState,
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
-) -> AppResult<(Option<IpAddr>, bool)> {
+) -> ApiResult<(Option<IpAddr>, bool)> {
     let (is_behind_proxy, local_networks) = client_network_settings(state).await?;
     let client_ip =
         resolve_client_ip_with_networks(headers, peer_ip, is_behind_proxy, &local_networks)
@@ -249,15 +249,15 @@ fn ip_matches_network(ip: IpAddr, configured: &str, mode: NetworkMatch) -> bool 
     prefix <= common_bits
 }
 
-pub fn emby_guid_format_error() -> AppError {
-    AppError::PlainText {
+pub fn emby_guid_format_error() -> ApiError {
+    ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "Unrecognized Guid format.".into(),
     }
 }
 
-pub fn emby_object_ref_error() -> AppError {
-    AppError::PlainText {
+pub fn emby_object_ref_error() -> ApiError {
+    ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "Object reference not set to an instance of an object.".into(),
     }
@@ -268,7 +268,7 @@ pub fn emby_object_ref_error() -> AppError {
 /// An explicit empty value is treated exactly like an omitted one. A nonempty
 /// value that is not a GUID reaches Emby's GUID parser and produces its plain
 /// text 500 rather than the API validation envelope.
-pub fn parse_emby_query_user_id(requested: Option<&str>) -> AppResult<Option<Uuid>> {
+pub fn parse_emby_query_user_id(requested: Option<&str>) -> ApiResult<Option<Uuid>> {
     requested
         .filter(|value| !value.is_empty())
         .map(parse_emby_path_user_id)
@@ -276,17 +276,17 @@ pub fn parse_emby_query_user_id(requested: Option<&str>) -> AppResult<Option<Uui
 }
 
 /// Parses a required user identifier from an Emby URL path.
-pub fn parse_emby_path_user_id(value: &str) -> AppResult<Uuid> {
+pub fn parse_emby_path_user_id(value: &str) -> ApiResult<Uuid> {
     Uuid::parse_str(value).map_err(|_| emby_guid_format_error())
 }
 
 pub fn authorized_item_path_user_id(
     auth: &AuthenticatedUser,
     raw_user_id: &str,
-) -> AppResult<Uuid> {
+) -> ApiResult<Uuid> {
     let user_id = parse_emby_path_user_id(raw_user_id)?;
     if !auth.is_admin && auth.user_id != user_id {
-        return Err(AppError::Forbidden(
+        return Err(ApiError::Forbidden(
             "Cannot access another user's items".into(),
         ));
     }
@@ -494,7 +494,7 @@ mod tests {
         );
 
         match parse_emby_query_user_id(Some("not-an-id")).unwrap_err() {
-            AppError::PlainText { status, message } => {
+            ApiError::PlainText { status, message } => {
                 assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
                 assert_eq!(message, "Unrecognized Guid format.");
             }
@@ -505,7 +505,7 @@ mod tests {
     #[test]
     fn path_user_id_matches_emby_invalid_value_rule() {
         match parse_emby_path_user_id("not-an-id").unwrap_err() {
-            AppError::PlainText { status, message } => {
+            ApiError::PlainText { status, message } => {
                 assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
                 assert_eq!(message, "Unrecognized Guid format.");
             }
@@ -514,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn item_paths_allow_the_owner_or_an_admin_after_parsing() -> AppResult<()> {
+    fn item_paths_allow_the_owner_or_an_admin_after_parsing() -> ApiResult<()> {
         let mut auth = AuthenticatedUser {
             user_id: Uuid::new_v4(),
             user_name: None,
@@ -531,15 +531,15 @@ mod tests {
         assert_eq!(authorized_item_path_user_id(&auth, &own)?, auth.user_id);
         assert!(matches!(
             authorized_item_path_user_id(&auth, "invalid"),
-            Err(AppError::PlainText { .. })
+            Err(ApiError::PlainText { .. })
         ));
         assert!(matches!(
             authorized_item_path_user_id(&auth, &path),
-            Err(AppError::Forbidden(message)) if message == "Cannot access another user's items"
+            Err(ApiError::Forbidden(message)) if message == "Cannot access another user's items"
         ));
         assert!(matches!(
             require_admin(&auth),
-            Err(AppError::Forbidden(message)) if message == "Admin access required"
+            Err(ApiError::Forbidden(message)) if message == "Admin access required"
         ));
         auth.is_admin = true;
         require_admin(&auth)?;

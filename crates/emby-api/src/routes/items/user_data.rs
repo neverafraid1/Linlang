@@ -1,12 +1,12 @@
 //! UserData attachment, favorites, ratings, HideFromResume, and download capability policy.
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json,
     extract::{Extension, Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use emby_core::error::{AppError, AppResult};
 use emby_dto::base_item::BaseItemDto;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -70,7 +70,7 @@ pub async fn attach_user_data(
     state: &ApiState,
     dto: &mut BaseItemDto,
     user_id: Uuid,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let downloads_allowed =
         crate::routes::access::policy_allows(state, user_id, "EnableContentDownloading").await?;
     attach_user_data_with_capabilities(state, dto, user_id, downloads_allowed).await
@@ -81,7 +81,7 @@ pub(super) async fn attach_user_data_with_capabilities(
     dto: &mut BaseItemDto,
     user_id: Uuid,
     downloads_allowed: bool,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let Some(id_str) = dto.id.as_deref() else {
         return Ok(());
     };
@@ -103,7 +103,7 @@ pub(super) async fn attach_user_data_for_item_id(
     user_id: Uuid,
     item_id: i64,
     downloads_allowed: bool,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     dto.user_data = Some(
         emby_db::repo::playstate::get(&state.db, user_id, item_id)
             .await?
@@ -118,7 +118,7 @@ pub async fn attach_user_data_to_items(
     state: &ApiState,
     items: &mut [BaseItemDto],
     user_id: Uuid,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let downloads_allowed =
         crate::routes::access::policy_allows(state, user_id, "EnableContentDownloading").await?;
 
@@ -131,7 +131,7 @@ pub(crate) async fn attach_user_data_with_access(
     user_id: Uuid,
     downloads_allowed: bool,
     preloaded: Option<&super::hierarchy::ListUserData>,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let mut ids: Vec<i64> = items
         .iter()
         .filter_map(|item| item.id.as_deref().and_then(parse_media_id))
@@ -186,7 +186,7 @@ pub async fn apply_user_download_policy_to_items(
     state: &ApiState,
     items: &mut [BaseItemDto],
     user_id: Uuid,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let downloads_allowed =
         crate::routes::access::policy_allows(state, user_id, "EnableContentDownloading").await?;
     for item in items {
@@ -204,7 +204,7 @@ pub(crate) fn apply_download_capability(dto: &mut BaseItemDto, downloads_allowed
 pub(super) async fn favorite_get_not_found(
     Path((user_id, item_id)): Path<(String, String)>,
 ) -> Response {
-    AppError::PlainText {
+    ApiError::PlainText {
         status: StatusCode::NOT_FOUND,
         message: format!("找不到文件 “/Users/{user_id}/FavoriteItems/{item_id}” 。"),
     }
@@ -222,7 +222,7 @@ pub(super) async fn resolve_favorite_resource(
     user_id: Uuid,
     is_admin: bool,
     id: &str,
-) -> AppResult<FavoriteResource> {
+) -> ApiResult<FavoriteResource> {
     let item_id = parse_item_resource_id(id)?;
     match resolve_media_resource_kind_cached(&state.inner, item_id).await? {
         Some(MediaResourceKind::Person) => {
@@ -234,13 +234,13 @@ pub(super) async fn resolve_favorite_resource(
                 access.visibility_policy(),
             )
             .await?
-            .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
+            .ok_or_else(|| ApiError::NotFound(format!("Item {id} not found")))?;
             Ok(FavoriteResource::Person(person))
         }
         Some(MediaResourceKind::Collection) => {
             let collection = emby_db::repo::collections::get_by_id(&state.db, item_id)
                 .await?
-                .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
+                .ok_or_else(|| ApiError::NotFound(format!("Item {id} not found")))?;
             // Reuse the normal BoxSet visibility rules so a direct favourite
             // request cannot disclose or pin a collection the user cannot browse,
             // while still allowing administrators to favourite empty BoxSets they
@@ -248,7 +248,7 @@ pub(super) async fn resolve_favorite_resource(
             let count =
                 visible_collection_count(state, user_id, is_admin, None, &[collection.id]).await?;
             if count == 0 {
-                return Err(AppError::NotFound(format!("Item {id} not found")));
+                return Err(ApiError::NotFound(format!("Item {id} not found")));
             }
             Ok(FavoriteResource::Collection(collection))
         }
@@ -256,7 +256,7 @@ pub(super) async fn resolve_favorite_resource(
             require_item_access(state, user_id, item_id).await?;
             Ok(FavoriteResource::Media(item_id))
         }
-        _ => Err(AppError::NotFound(format!("Item {id} not found"))),
+        _ => Err(ApiError::NotFound(format!("Item {id} not found"))),
     }
 }
 
@@ -266,11 +266,11 @@ async fn set_favorite_item(
     user_id_str: &str,
     id_str: &str,
     is_favorite: bool,
-) -> AppResult<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let user_id = Uuid::parse_str(user_id_str)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
+        .map_err(|_| ApiError::ValidationError("Invalid user ID".into()))?;
     if !auth.is_admin && auth.user_id != user_id {
-        return Err(AppError::Forbidden(
+        return Err(ApiError::Forbidden(
             "Cannot update another user's data".into(),
         ));
     }
@@ -329,7 +329,7 @@ pub(super) async fn mark_favorite(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, id_str)): Path<(String, String)>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     set_favorite_item(&state, &auth, &user_id_str, &id_str, true).await
 }
 
@@ -337,7 +337,7 @@ pub(super) async fn unmark_favorite(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, id_str)): Path<(String, String)>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     set_favorite_item(&state, &auth, &user_id_str, &id_str, false).await
 }
 
@@ -349,12 +349,12 @@ pub(super) struct HideFromResumeQuery {
     pub(super) hide: Option<String>,
 }
 
-pub(super) fn parse_hide_from_resume(value: Option<&str>) -> AppResult<bool> {
+pub(super) fn parse_hide_from_resume(value: Option<&str>) -> ApiResult<bool> {
     match value {
         None => Ok(false),
         Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
         Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
-        Some(value) => Err(AppError::PlainText {
+        Some(value) => Err(ApiError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("String '{value}' was not recognized as a valid Boolean."),
         }),
@@ -366,7 +366,7 @@ pub(super) async fn hide_from_resume(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, id_str)): Path<(String, String)>,
     Query(query): Query<HideFromResumeQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let hide = parse_hide_from_resume(query.hide.as_deref())?;
     // A user token always updates the authenticated user. The reference
     // endpoint ignores the URI UserId in that case, even when it is malformed.
@@ -386,10 +386,10 @@ pub(super) async fn hide_from_resume(
         return Err(emby_guid_format_error());
     }
     let item_id = parse_media_id(&id_str)
-        .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
+        .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
     let item = emby_db::repo::items::get_by_id(&state.db, item_id)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("Item {item_id} not found")))?;
+        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
     require_item_row_access(&state, user_id, &item).await?;
     emby_db::repo::playstate::set_hide_from_resume(&state.db, user_id, item_id, hide).await?;
     state.invalidate_user_media_read_cache(user_id).await;
@@ -404,12 +404,12 @@ pub(super) async fn item_rating(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, id_str)): Path<(String, String)>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let user_id = Uuid::parse_str(&user_id_str)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
+        .map_err(|_| ApiError::ValidationError("Invalid user ID".into()))?;
     let item_id = parse_item_resource_id(&id_str)?;
     if !auth.is_admin && auth.user_id != user_id {
-        return Err(AppError::Forbidden(
+        return Err(ApiError::Forbidden(
             "Cannot update another user's data".into(),
         ));
     }

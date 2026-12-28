@@ -1,7 +1,7 @@
 //! Repository for `playlists` and content-addressed `playlist_items` tables.
 
+use crate::error::DbResult;
 use chrono::Utc;
-use emby_core::error::AppResult;
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, ExprTrait,
@@ -52,7 +52,7 @@ fn playlist_row(model: playlists::Model) -> PlaylistRow {
     }
 }
 
-pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<PlaylistRow>> {
+pub async fn get_by_id(pool: &PgPool, id: i64) -> DbResult<Option<PlaylistRow>> {
     let row = Playlists::find_by_id(id)
         .one(&orm_db(pool))
         .await
@@ -60,7 +60,7 @@ pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<PlaylistRow>>
     Ok(row.map(playlist_row))
 }
 
-pub async fn get_by_user(pool: &PgPool, user_id: Uuid) -> AppResult<Vec<PlaylistRow>> {
+pub async fn get_by_user(pool: &PgPool, user_id: Uuid) -> DbResult<Vec<PlaylistRow>> {
     let rows = Playlists::find()
         .filter(Col::UserId.eq(user_id))
         .order_by_asc(Col::Name)
@@ -84,7 +84,7 @@ pub async fn insert(
     name: &str,
     user_id: Uuid,
     media_type: Option<&str>,
-) -> AppResult<i64> {
+) -> DbResult<i64> {
     let result = Playlists::insert(new_playlist(name, user_id, media_type))
         .exec(&orm_db(pool))
         .await
@@ -92,7 +92,7 @@ pub async fn insert(
     Ok(result.last_insert_id)
 }
 
-async fn lock_playlist_orm(tx: &DatabaseTransaction, playlist_id: i64) -> AppResult<()> {
+async fn lock_playlist_orm(tx: &DatabaseTransaction, playlist_id: i64) -> DbResult<()> {
     lock_id_exists(tx, Playlists, Col::Id, playlist_id, LockType::Update).await?;
     Ok(())
 }
@@ -102,7 +102,7 @@ async fn lock_playlist_orm(tx: &DatabaseTransaction, playlist_id: i64) -> AppRes
 async fn ordered_version_keys_orm(
     tx: &DatabaseTransaction,
     item_ids: &[i64],
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     let key_map = resolve_version_data_keys_locked_orm(tx, item_ids).await?;
     Ok(item_ids
         .iter()
@@ -116,7 +116,7 @@ async fn insert_playlist_entries_orm(
     keys: Vec<String>,
     first_entry_id: i64,
     first_sort_order: i32,
-) -> AppResult<()> {
+) -> DbResult<()> {
     if keys.is_empty() {
         return Ok(());
     }
@@ -151,7 +151,7 @@ pub async fn insert_with_items(
     user_id: Uuid,
     media_type: Option<&str>,
     item_ids: &[i64],
-) -> AppResult<(i64, i32)> {
+) -> DbResult<(i64, i32)> {
     if item_ids.is_empty() {
         let id = insert(pool, name, user_id, media_type).await?;
         return Ok((id, 0));
@@ -188,7 +188,7 @@ pub async fn find_by_source_identity(
     user_id: Uuid,
     source_server_id: &str,
     source_item_id: &str,
-) -> AppResult<Option<i64>> {
+) -> DbResult<Option<i64>> {
     source_playlist_id(user_id, source_server_id, source_item_id)
         .into_tuple::<i64>()
         .one(&orm_db(pool))
@@ -236,7 +236,7 @@ pub async fn upsert_imported_with_refs(
     member_refs: &[ResolvedMediaRef],
     replace_existing: bool,
     had_unresolved_before_lock: bool,
-) -> AppResult<PlaylistUpsertOutcome> {
+) -> DbResult<PlaylistUpsertOutcome> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     let resolved_keys = resolve_media_refs_locked_orm(&tx, member_refs).await?;
     let any_missing_post_lock = resolved_keys.iter().any(Option::is_none);
@@ -314,7 +314,7 @@ pub async fn upsert_imported_with_refs(
     }
 }
 
-pub async fn delete(pool: &PgPool, id: i64) -> AppResult<()> {
+pub async fn delete(pool: &PgPool, id: i64) -> DbResult<()> {
     Playlists::delete_by_id(id)
         .exec(&orm_db(pool))
         .await
@@ -336,7 +336,7 @@ impl FromQueryResult for PlaylistItemQueryRow {
     }
 }
 
-pub async fn get_items(pool: &PgPool, playlist_id: i64) -> AppResult<Vec<PlaylistItemRow>> {
+pub async fn get_items(pool: &PgPool, playlist_id: i64) -> DbResult<Vec<PlaylistItemRow>> {
     // arch-guard: allow-raw-sql(LEFT JOIN LATERAL selects the earliest live version per entry and retains offline slots)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
@@ -376,7 +376,7 @@ pub async fn get_visible_items_page(
     policy_inclusive: bool,
     start_index: i64,
     limit: i64,
-) -> AppResult<Vec<VisiblePlaylistItemPageRow>> {
+) -> DbResult<Vec<VisiblePlaylistItemPageRow>> {
     if visible_library_ids.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
@@ -427,7 +427,7 @@ pub async fn get_visible_item_count(
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
-) -> AppResult<i64> {
+) -> DbResult<i64> {
     if visible_library_ids.is_empty() {
         return Ok(0);
     }
@@ -463,7 +463,7 @@ pub async fn get_visible_item_count(
     Ok(saturating_count(count))
 }
 
-pub async fn add_items(pool: &PgPool, playlist_id: i64, item_ids: &[i64]) -> AppResult<i32> {
+pub async fn add_items(pool: &PgPool, playlist_id: i64, item_ids: &[i64]) -> DbResult<i32> {
     if item_ids.is_empty() {
         return Ok(0);
     }
@@ -500,7 +500,7 @@ pub async fn add_items(pool: &PgPool, playlist_id: i64, item_ids: &[i64]) -> App
     Ok(item_count)
 }
 
-pub async fn remove_entries(pool: &PgPool, playlist_id: i64, entry_ids: &[i64]) -> AppResult<()> {
+pub async fn remove_entries(pool: &PgPool, playlist_id: i64, entry_ids: &[i64]) -> DbResult<()> {
     if entry_ids.is_empty() {
         return Ok(());
     }
@@ -520,7 +520,7 @@ pub async fn reorder_entries(
     pool: &PgPool,
     playlist_id: i64,
     ordered_entry_ids: &[i64],
-) -> AppResult<()> {
+) -> DbResult<()> {
     if ordered_entry_ids.is_empty() {
         return Ok(());
     }

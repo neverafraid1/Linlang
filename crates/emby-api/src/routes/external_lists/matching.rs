@@ -68,7 +68,7 @@ async fn collect_pinned_entries(
     access: &UserAccessContext,
     seen_local_ids: &mut HashSet<i64>,
     seen_entity_ids: &mut HashSet<i64>,
-) -> AppResult<Vec<ChartEntry>> {
+) -> ApiResult<Vec<ChartEntry>> {
     if list.pinned_item_ids.is_empty() || visible_physical_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -98,7 +98,7 @@ pub(super) async fn assemble_chart_entries(
     list: &ExternalListRow,
     access: &UserAccessContext,
     visible_physical_ids: &[i64],
-) -> AppResult<Vec<ChartEntry>> {
+) -> ApiResult<Vec<ChartEntry>> {
     let visible_physical_set: HashSet<i64> = visible_physical_ids.iter().copied().collect();
 
     let mut seen_local_ids = HashSet::new();
@@ -170,13 +170,15 @@ pub(crate) async fn resolve_external_list_for_library(
     state: &ApiState,
     library_id: i64,
     external_list_id: Option<i64>,
-) -> AppResult<Option<ExternalListRow>> {
+) -> ApiResult<Option<ExternalListRow>> {
     if let Some(list_id) = external_list_id
         && let Some(row) = emby_db::repo::external_lists::get_by_id(&state.db, list_id).await?
     {
         return Ok(Some(row));
     }
-    emby_db::repo::external_lists::get_by_target_library_id(&state.db, library_id).await
+    emby_db::repo::external_lists::get_by_target_library_id(&state.db, library_id)
+        .await
+        .map_err(Into::into)
 }
 
 struct ExternalListVisibleSummary {
@@ -193,7 +195,7 @@ async fn summarize_external_list_visible_targets(
     list: &ExternalListRow,
     access: &UserAccessContext,
     check_target_library_acl: bool,
-) -> AppResult<ExternalListVisibleSummary> {
+) -> ApiResult<ExternalListVisibleSummary> {
     if check_target_library_acl
         && let Some(target_lib_id) = list.target_library_id
         && !access.visible_library_ids.contains(&target_lib_id)
@@ -284,7 +286,7 @@ pub(crate) async fn external_list_visible_count(
     list: &ExternalListRow,
     access: &UserAccessContext,
     check_target_library_acl: bool,
-) -> AppResult<i64> {
+) -> ApiResult<i64> {
     let summary =
         summarize_external_list_visible_targets(state, list, access, check_target_library_acl)
             .await?;
@@ -296,7 +298,7 @@ pub(crate) async fn external_list_visible_count_for_library(
     library_id: i64,
     external_list_id: Option<i64>,
     access: &UserAccessContext,
-) -> AppResult<i64> {
+) -> ApiResult<i64> {
     let Some(list) = resolve_external_list_for_library(state, library_id, external_list_id).await?
     else {
         return Ok(0);
@@ -314,7 +316,7 @@ pub(crate) async fn matched_local_targets_for_library(
     external_list_id: Option<i64>,
     access: &UserAccessContext,
     allowed_lowercase_types: Option<&[String]>,
-) -> AppResult<(Vec<i64>, Vec<(i64, i64)>)> {
+) -> ApiResult<(Vec<i64>, Vec<(i64, i64)>)> {
     let Some(list) = resolve_external_list_for_library(state, library_id, external_list_id).await?
     else {
         return Ok((Vec::new(), Vec::new()));
@@ -344,7 +346,7 @@ pub(crate) async fn evaluate_external_list_for_library(
     user_id: Uuid,
     filters: &ExternalListEvalFilters<'_>,
     options: ItemListOptions<'_>,
-) -> AppResult<(Vec<Value>, i32)> {
+) -> ApiResult<(Vec<Value>, i32)> {
     let Some(list) = resolve_external_list_for_library(state, library_id, external_list_id).await?
     else {
         return Ok((Vec::new(), 0));

@@ -395,7 +395,7 @@ fn best_search_hit(
 pub(super) async fn search_candidates(
     provider: &dyn MetadataProvider,
     mut query: MetadataSearchQuery,
-) -> AppResult<Option<MetadataSearchResult>> {
+) -> ProviderResult<Option<MetadataSearchResult>> {
     let year = query.year;
     let mut names = title_search_candidates(&query.name);
     if names.is_empty() && !query.provider_ids.is_empty() {
@@ -407,7 +407,7 @@ pub(super) async fn search_candidates(
             query.year = filter;
             let results = match provider.search(&query).await {
                 Ok(results) => results,
-                Err(AppError::NotFound(_)) => continue,
+                Err(MetadataError::NotFound(_)) => continue,
                 Err(error) => return Err(error),
             };
             // Dropping the upstream filter must not drop local year evidence.
@@ -655,7 +655,7 @@ impl ScrapeSession<'_> {
             .await
         {
             Ok(detail) => Some(detail),
-            Err(AppError::NotFound(message)) => {
+            Err(MetadataError::NotFound(message)) => {
                 debug!("{} has no metadata for {id}: {message}", source.name);
                 None
             }

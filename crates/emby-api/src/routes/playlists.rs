@@ -1,5 +1,6 @@
 //! PlaylistService route handlers.
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     extract::{Extension, Path, Query, State},
@@ -7,7 +8,6 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use emby_core::error::{AppError, AppResult};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -48,7 +48,7 @@ pub fn router() -> Router<ApiState> {
         )
 }
 
-fn parse_playlist_id(id: &str) -> AppResult<i64> {
+fn parse_playlist_id(id: &str) -> ApiResult<i64> {
     if !is_well_formed_media_id(id) {
         return Err(emby_guid_format_error());
     }
@@ -59,12 +59,12 @@ async fn require_playlist_access(
     state: &ApiState,
     auth: &AuthenticatedUser,
     id: i64,
-) -> AppResult<emby_db::models::PlaylistRow> {
+) -> ApiResult<emby_db::models::PlaylistRow> {
     let row = emby_db::repo::playlists::get_by_id(&state.db, id)
         .await?
         .ok_or_else(emby_object_ref_error)?;
     if !auth.is_admin && auth.user_id != row.user_id {
-        return Err(AppError::Forbidden(
+        return Err(ApiError::Forbidden(
             "Cannot access another user's playlist".into(),
         ));
     }
@@ -98,20 +98,20 @@ async fn create_playlist(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<CreatePlaylistQuery>,
     body: Option<Json<CreatePlaylistBody>>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let body = body.map(|Json(value)| value).unwrap_or_default();
     let name = query
         .name
         .or(body.name)
-        .ok_or_else(|| AppError::ValidationError("Name is required".into()))?;
+        .ok_or_else(|| ApiError::ValidationError("Name is required".into()))?;
     let user_id_value = query.user_id.or(body.user_id);
     let user_id = match user_id_value.as_deref() {
         Some(value) => Uuid::parse_str(value)
-            .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?,
+            .map_err(|_| ApiError::ValidationError("Invalid user ID".into()))?,
         None => auth.user_id,
     };
     if !auth.is_admin && user_id != auth.user_id {
-        return Err(AppError::Forbidden(
+        return Err(ApiError::Forbidden(
             "Cannot create another user's playlist".into(),
         ));
     }
@@ -162,14 +162,14 @@ async fn get_playlist_items(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<PlaylistItemsQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let uid = parse_playlist_id(&id)?;
     require_playlist_access(&state, &auth, uid).await?;
     let requested_user_id = if let Some(user_id) = q.user_id.as_deref() {
         let user_id = Uuid::parse_str(user_id)
-            .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
+            .map_err(|_| ApiError::ValidationError("Invalid user ID".into()))?;
         if !auth.is_admin && user_id != auth.user_id {
-            return Err(AppError::Forbidden(
+            return Err(ApiError::Forbidden(
                 "Cannot request another user's item data".into(),
             ));
         }
@@ -287,7 +287,7 @@ async fn add_playlist_items(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<AddItemsQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let uid = parse_playlist_id(&id)?;
     let playlist = require_playlist_access(&state, &auth, uid).await?;
     let item_added_count = if let Some(ids_str) = q.ids.as_deref() {
@@ -316,7 +316,7 @@ async fn expand_playlist_item_ids(
     state: &ApiState,
     user_id: Uuid,
     item_ids: &[i64],
-) -> AppResult<Vec<i64>> {
+) -> ApiResult<Vec<i64>> {
     if item_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -339,7 +339,7 @@ async fn expand_playlist_item_ids(
             continue;
         };
         if !visible_libraries.contains(&item.library_id) {
-            return Err(AppError::NotFound(format!("Item {item_id} not found")));
+            return Err(ApiError::NotFound(format!("Item {item_id} not found")));
         }
         expanded.extend_from_slice(&item.item_ids);
     }
@@ -357,7 +357,7 @@ async fn remove_playlist_items(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<RemoveItemsQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let uid = parse_playlist_id(&id)?;
     require_playlist_access(&state, &auth, uid).await?;
     if let Some(ids_str) = q.entry_ids.as_deref() {
@@ -374,12 +374,12 @@ async fn remove_playlist_items_post(
     Path(id): Path<String>,
     Query(q): Query<RemoveItemsQuery>,
     body: axum::body::Bytes,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let body_json: Option<Value> = if body.is_empty() {
         None
     } else {
         Some(serde_json::from_slice(&body).map_err(|error| {
-            AppError::ValidationError(format!("Invalid playlist delete payload: {error}"))
+            ApiError::ValidationError(format!("Invalid playlist delete payload: {error}"))
         })?)
     };
     let extract_id_csv = |val: &Value| -> Option<String> {
@@ -466,11 +466,11 @@ async fn move_playlist_item(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, item_id, new_index)): Path<(String, String, i32)>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let playlist_id = parse_playlist_id(&id)?;
     let entry_id = item_id
         .parse::<i64>()
-        .map_err(|_| AppError::ValidationError("Invalid playlist item ID".into()))?;
+        .map_err(|_| ApiError::ValidationError("Invalid playlist item ID".into()))?;
     require_playlist_access(&state, &auth, playlist_id).await?;
 
     // Map the client's visible index onto the full persisted playlist order,
@@ -501,7 +501,7 @@ async fn move_playlist_item(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn parse_playlist_item_ids(value: Option<&str>) -> AppResult<Vec<i64>> {
+fn parse_playlist_item_ids(value: Option<&str>) -> ApiResult<Vec<i64>> {
     let mut requested = Vec::new();
     for raw in value
         .unwrap_or_default()
@@ -519,7 +519,7 @@ fn parse_playlist_item_ids(value: Option<&str>) -> AppResult<Vec<i64>> {
     Ok(requested)
 }
 
-fn parse_entry_id_list(value: Option<&str>) -> AppResult<Vec<i64>> {
+fn parse_entry_id_list(value: Option<&str>) -> ApiResult<Vec<i64>> {
     value
         .unwrap_or_default()
         .split(',')
@@ -527,7 +527,7 @@ fn parse_entry_id_list(value: Option<&str>) -> AppResult<Vec<i64>> {
         .filter(|value| !value.is_empty())
         .map(|value| {
             value.parse::<i64>().map_err(|_| {
-                AppError::ValidationError(format!("Invalid playlist item ID: {value}"))
+                ApiError::ValidationError(format!("Invalid playlist item ID: {value}"))
             })
         })
         .collect()
@@ -538,7 +538,7 @@ async fn get_add_to_playlist_info(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(query): Query<AddToPlaylistInfoQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let playlist_id = parse_playlist_id(&id)?;
     require_playlist_access(&state, &auth, playlist_id).await?;
 

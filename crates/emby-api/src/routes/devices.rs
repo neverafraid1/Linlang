@@ -1,5 +1,6 @@
 //! DeviceService route handlers.
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     extract::{Extension, OriginalUri, Query, State},
@@ -7,7 +8,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use emby_core::error::{AppError, AppResult};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::num::IntErrorKind;
@@ -99,7 +99,7 @@ fn device_row_json(r: &emby_db::models::DeviceRow) -> Value {
     item
 }
 
-async fn session_device_info(state: &ApiState, device_id: &str) -> AppResult<Option<Value>> {
+async fn session_device_info(state: &ApiState, device_id: &str) -> ApiResult<Option<Value>> {
     let row = emby_db::repo::sessions::get_latest_active_by_device(&state.db, device_id).await?;
 
     let Some(row) = row else {
@@ -156,7 +156,7 @@ struct DevicesQuery {
     _sort_order: Option<String>,
 }
 
-fn validate_legacy_user_id(value: Option<&str>) -> AppResult<()> {
+fn validate_legacy_user_id(value: Option<&str>) -> ApiResult<()> {
     let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(());
     };
@@ -168,19 +168,19 @@ fn validate_legacy_user_id(value: Option<&str>) -> AppResult<()> {
                 IntErrorKind::PosOverflow | IntErrorKind::NegOverflow
             ) =>
         {
-            Err(AppError::PlainText {
+            Err(ApiError::PlainText {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 message: "Value was either too large or too small for an Int64.".into(),
             })
         }
-        Err(_) => Err(AppError::PlainText {
+        Err(_) => Err(ApiError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("The input string '{value}' was not in a correct format."),
         }),
     }
 }
 
-fn parse_device_page_value(value: Option<&str>) -> AppResult<Option<i32>> {
+fn parse_device_page_value(value: Option<&str>) -> ApiResult<Option<i32>> {
     value
         .map(|value| {
             value.parse::<i32>().map_err(|error| {
@@ -192,7 +192,7 @@ fn parse_device_page_value(value: Option<&str>) -> AppResult<Option<i32>> {
                 } else {
                     format!("The input string '{value}' was not in a correct format.")
                 };
-                AppError::PlainText {
+                ApiError::PlainText {
                     status: StatusCode::INTERNAL_SERVER_ERROR,
                     message,
                 }
@@ -242,7 +242,7 @@ async fn list_devices(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<DevicesQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     validate_legacy_user_id(q.user_id.as_deref())?;
     let start_index = parse_device_page_value(q.start_index.as_deref())?;
@@ -277,7 +277,7 @@ async fn delete_device(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<DeviceIdQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     if let Some(id) = q.id.as_deref() {
         let Some(device) = emby_db::repo::devices::find_by_identifier(&state.db, id).await? else {
@@ -304,7 +304,7 @@ async fn get_device_options(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<DeviceIdQuery>,
-) -> AppResult<Response> {
+) -> ApiResult<Response> {
     require_admin(&auth)?;
     let Some(id) = q.id.as_deref().filter(|id| !id.trim().is_empty()) else {
         return Ok(device_not_found_response());
@@ -323,7 +323,7 @@ async fn update_device_options(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<DeviceIdQuery>,
     Json(body): Json<DeviceOptions>,
-) -> AppResult<Response> {
+) -> ApiResult<Response> {
     require_admin(&auth)?;
     let Some(id) = q.id.as_deref().filter(|id| !id.trim().is_empty()) else {
         return Ok(device_not_found_response());
@@ -345,7 +345,7 @@ async fn get_device_info(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<DeviceIdQuery>,
-) -> AppResult<Response> {
+) -> ApiResult<Response> {
     require_admin(&auth)?;
     let Some(id) = q.id.as_deref() else {
         return Ok(device_not_found_response());
@@ -370,7 +370,7 @@ async fn get_camera_uploads(Extension(auth): Extension<AuthenticatedUser>) -> im
 
 async fn upload_camera_image(
     Extension(_auth): Extension<AuthenticatedUser>,
-) -> AppResult<Response> {
+) -> ApiResult<Response> {
     // A successful camera upload must persist the binary, update the device
     // history, and schedule any configured ingest work.  Until that full
     // lifecycle exists, do not report a successful upload that discarded data.
@@ -378,8 +378,8 @@ async fn upload_camera_image(
     Err(camera_upload_unavailable_error())
 }
 
-fn camera_upload_unavailable_error() -> AppError {
-    AppError::PlainText {
+fn camera_upload_unavailable_error() -> ApiError {
+    ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "Object reference not set to an instance of an object.".into(),
     }
@@ -402,8 +402,8 @@ mod tests {
         is_unknown_internal_device_id, page_devices, parse_device_page_value,
         validate_legacy_user_id,
     };
+    use crate::error::ApiError;
     use axum::http::StatusCode;
-    use emby_core::error::AppError;
     use serde_json::json;
 
     #[test]
@@ -418,7 +418,7 @@ mod tests {
     #[test]
     fn camera_upload_without_a_persisted_lifecycle_is_not_a_false_success() {
         match camera_upload_unavailable_error() {
-            AppError::PlainText { status, message } => {
+            ApiError::PlainText { status, message } => {
                 assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
                 assert_eq!(
                     message,

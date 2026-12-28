@@ -31,7 +31,7 @@ pub(in crate::routes::items) async fn visible_collection_count(
     is_admin: bool,
     is_favorite: Option<bool>,
     collection_ids: &[i64],
-) -> AppResult<i32> {
+) -> ApiResult<i32> {
     let (_, total) = collection_box_sets_with_projection(
         state,
         viewer_user_id,
@@ -61,7 +61,7 @@ pub(in crate::routes::items) async fn collection_detail_item(
     viewer_user_id: Uuid,
     is_admin: bool,
     collection_id: i64,
-) -> AppResult<Option<Value>> {
+) -> ApiResult<Option<Value>> {
     let (collections, _) = collection_box_sets_with_projection(
         state,
         viewer_user_id,
@@ -91,7 +91,7 @@ pub(in crate::routes::items) async fn playlist_detail_item(
     viewer_user_id: Uuid,
     is_admin: bool,
     playlist_id: i64,
-) -> AppResult<Option<Value>> {
+) -> ApiResult<Option<Value>> {
     let Some(playlist) = emby_db::repo::playlists::get_by_id(&state.db, playlist_id).await? else {
         return Ok(None);
     };
@@ -146,7 +146,7 @@ pub(in crate::routes::items) async fn library_detail_item(
     state: &ApiState,
     viewer_user_id: Uuid,
     library_id: i64,
-) -> AppResult<Option<Value>> {
+) -> ApiResult<Option<Value>> {
     let visible = visible_library_ids(state, viewer_user_id).await?;
     if !visible.contains(&library_id) {
         return Ok(None);
@@ -194,7 +194,7 @@ pub(in crate::routes::items) async fn collection_box_sets_with_projection(
     enable_images: Option<bool>,
     enable_image_types: Option<&str>,
     image_type_limit: Option<i32>,
-) -> AppResult<(Vec<Value>, i32)> {
+) -> ApiResult<(Vec<Value>, i32)> {
     use emby_db::repo::collections::{CollectionBrowseQuery, browse_page_in_scope};
 
     if extra.is_folder == Some(false) {
@@ -322,7 +322,7 @@ pub(in crate::routes::items) async fn collection_box_sets_with_projection(
 pub(in crate::routes::items) async fn collection_image_tags_for_ids(
     state: &ApiState,
     collection_ids: &[i64],
-) -> AppResult<HashMap<i64, (Value, Value)>> {
+) -> ApiResult<HashMap<i64, (Value, Value)>> {
     let rows =
         emby_db::repo::images::list_owner_image_tags(&state.db, "Collection", collection_ids)
             .await?;
@@ -411,7 +411,7 @@ pub(in crate::routes::items) async fn collection_child_items(
     is_admin: bool,
     q: &ItemsQuery,
     mut query: ItemQuery,
-) -> AppResult<(Vec<Value>, i32)> {
+) -> ApiResult<(Vec<Value>, i32)> {
     let options = ItemListOptions {
         projection: ItemProjection::Browse,
         fields: q.fields.as_deref(),
@@ -423,7 +423,7 @@ pub(in crate::routes::items) async fn collection_child_items(
     };
     let collection_id = collection.id;
     if !is_admin && collection.user_id.is_some() && collection.user_id != Some(viewer_user_id) {
-        return Err(AppError::NotFound(format!(
+        return Err(ApiError::NotFound(format!(
             "Item {collection_id} not found"
         )));
     }
@@ -440,7 +440,7 @@ pub(in crate::routes::items) async fn collection_child_items(
         )
         .await?
         else {
-            return Err(AppError::NotFound(format!(
+            return Err(ApiError::NotFound(format!(
                 "Item {collection_id} not found"
             )));
         };

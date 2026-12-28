@@ -1,5 +1,8 @@
 #![recursion_limit = "256"]
 
+pub mod error;
+pub use error::{ApiError, ApiResult};
+
 pub mod localization_data;
 pub(crate) mod media_io;
 pub mod middleware;
@@ -48,7 +51,7 @@ mod tests {
 
     #[test]
     fn scrobble_reauthentication_preserves_the_local_login() {
-        let error = ScrobbleClientError::ReauthRequired("expired".into()).into_api_error();
+        let error = super::ApiError::from(ScrobbleClientError::ReauthRequired("expired".into()));
         assert_eq!(error.into_response().status(), StatusCode::CONFLICT);
     }
 }

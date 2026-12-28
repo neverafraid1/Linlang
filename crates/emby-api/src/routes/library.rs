@@ -1,5 +1,6 @@
 //! LibraryService + LibraryStructureService route handlers.
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     extract::{Extension, Query, State},
@@ -7,10 +8,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use emby_core::{
-    error::{AppError, AppResult},
-    state::{FsEvent, FsEventKind},
-};
+use emby_core::state::{FsEvent, FsEventKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -91,7 +89,7 @@ async fn refresh_library(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<RefreshLibraryQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let directory = query
         .directory
@@ -125,7 +123,7 @@ async fn enqueue_library_refresh(
     state: &ApiState,
     library_id: Option<i64>,
     path: impl Into<std::path::PathBuf>,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     state
         .fs_event_tx
         .send(FsEvent {
@@ -134,7 +132,7 @@ async fn enqueue_library_refresh(
             kind: FsEventKind::ManualRefresh,
         })
         .await
-        .map_err(|_| AppError::ServiceUnavailable("媒体库扫描队列暂不可用".into()))
+        .map_err(|_| ApiError::ServiceUnavailable("媒体库扫描队列暂不可用".into()))
 }
 
 fn refresh_requested(query_value: Option<bool>, body: &Value) -> bool {
@@ -149,7 +147,7 @@ async fn media_updated(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let libraries = load_visible_libraries(&state, auth.user_id).await?;
 
@@ -173,7 +171,7 @@ async fn media_updated(
                         kind: kind.clone(),
                     })
                     .await
-                    .map_err(|_| AppError::ServiceUnavailable("媒体库扫描队列暂不可用".into()))?;
+                    .map_err(|_| ApiError::ServiceUnavailable("媒体库扫描队列暂不可用".into()))?;
             }
         }
     }
@@ -217,7 +215,7 @@ fn libraries_for_media_path(
 async fn get_media_folders(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let libs = load_visible_libraries(&state, auth.user_id).await?;
     let items = collection_folder_items(&state, &libs, false).await?;
     let total = items.len();
@@ -226,7 +224,7 @@ async fn get_media_folders(
 
 pub(crate) async fn ensure_system_boxsets_library_for_state(
     state: &ApiState,
-) -> AppResult<Option<emby_db::models::LibraryRow>> {
+) -> ApiResult<Option<emby_db::models::LibraryRow>> {
     let (row, created) = emby_db::repo::libraries::ensure_system_boxsets_library(&state.db).await?;
     if let Some(ref lib) = row
         && created
@@ -243,7 +241,7 @@ pub(crate) async fn ensure_system_boxsets_library_for_state(
 pub(crate) async fn load_visible_libraries(
     state: &ApiState,
     user_id: uuid::Uuid,
-) -> AppResult<Vec<emby_db::models::LibraryRow>> {
+) -> ApiResult<Vec<emby_db::models::LibraryRow>> {
     let _ = ensure_system_boxsets_library_for_state(state).await?;
     let access = UserAccessContext::load(state, user_id).await?;
     let visible: std::collections::HashSet<i64> =
@@ -274,7 +272,7 @@ pub(crate) async fn collection_folder_items(
     state: &ApiState,
     libraries: &[emby_db::models::LibraryRow],
     include_user_data: bool,
-) -> AppResult<Vec<Value>> {
+) -> ApiResult<Vec<Value>> {
     let ids = libraries
         .iter()
         .map(|library| library.id)
@@ -350,7 +348,7 @@ pub(crate) fn collection_folder_base_item(
 async fn get_physical_paths(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let libs = emby_db::repo::libraries::get_all(&state.db).await?;
     let mut paths: Vec<String> = Vec::new();
@@ -369,7 +367,7 @@ async fn get_physical_paths(
 async fn get_selectable_folders(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let libs = emby_db::repo::libraries::get_all(&state.db).await?;
     let items: Vec<Value> = libs
@@ -409,7 +407,7 @@ async fn get_selectable_folders(
     Ok(Json(items))
 }
 
-async fn build_virtual_folder_items(state: &ApiState) -> AppResult<Vec<Value>> {
+async fn build_virtual_folder_items(state: &ApiState) -> ApiResult<Vec<Value>> {
     let _ = ensure_system_boxsets_library_for_state(state).await?;
     let mut libs = emby_db::repo::libraries::get_all(&state.db).await?;
     if libs
@@ -469,7 +467,7 @@ async fn build_virtual_folder_items(state: &ApiState) -> AppResult<Vec<Value>> {
 async fn get_virtual_folders(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     Ok(Json(build_virtual_folder_items(&state).await?))
 }
@@ -477,15 +475,15 @@ async fn get_virtual_folders(
 async fn query_virtual_folders(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let items = build_virtual_folder_items(&state).await?;
     let total = items.len() as i64;
     Ok(Json(json!({ "Items": items, "TotalRecordCount": total })))
 }
 
-fn required_path_error(parameter: &str) -> AppError {
-    AppError::PlainText {
+fn required_path_error(parameter: &str) -> ApiError {
+    ApiError::PlainText {
         status: StatusCode::BAD_REQUEST,
         message: format!("Value cannot be null. (Parameter '{parameter}')"),
     }
@@ -494,7 +492,7 @@ fn required_path_error(parameter: &str) -> AppError {
 async fn virtual_folder_by_id(
     state: &ApiState,
     id_str: &str,
-) -> AppResult<emby_db::models::LibraryRow> {
+) -> ApiResult<emby_db::models::LibraryRow> {
     let trimmed = id_str.trim();
     let id = trimmed
         .parse::<i64>()
@@ -528,12 +526,12 @@ async fn create_virtual_folder(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<CreateVirtualFolderQuery>,
     Json(body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let name = q
         .name
         .or_else(|| body.get("Name").and_then(|v| v.as_str()).map(String::from))
-        .ok_or_else(|| AppError::ValidationError("Name is required".into()))?;
+        .ok_or_else(|| ApiError::ValidationError("Name is required".into()))?;
     let collection_type = q
         .collection_type
         .or_else(|| {
@@ -544,7 +542,7 @@ async fn create_virtual_folder(
         .unwrap_or_else(|| "movies".into());
     let paths = body.get("Paths").map(library_paths).unwrap_or_default();
     if collection_type.eq_ignore_ascii_case("boxsets") && !paths.is_empty() {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "合集媒体库不支持管理物理目录".into(),
         ));
     }
@@ -585,12 +583,12 @@ async fn delete_virtual_folder(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<DeleteVirtualFolderQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let id_str = q.id.as_deref().ok_or_else(emby_object_ref_error)?;
     let library = virtual_folder_by_id(&state, id_str).await?;
     if emby_db::repo::libraries::is_system_boxsets_library(&library) {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "系统合集媒体库不支持手动删除".into(),
         ));
     }
@@ -607,7 +605,7 @@ async fn rename_virtual_folder(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let id_str = body_id_string(&body).ok_or_else(emby_guid_format_error)?;
     let library = virtual_folder_by_id(&state, &id_str).await?;
@@ -632,17 +630,17 @@ async fn add_virtual_folder_path(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let id_str = body_id_string(&body).ok_or_else(emby_guid_format_error)?;
     let library = virtual_folder_by_id(&state, &id_str).await?;
     if library.is_virtual() {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "虚拟媒体库不支持管理物理目录".into(),
         ));
     }
     if emby_db::repo::libraries::is_boxsets_library(&library) {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "合集媒体库不支持管理物理目录".into(),
         ));
     }
@@ -687,7 +685,7 @@ async fn remove_virtual_folder_path(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<RemovePathQuery>,
     body: Option<Json<Value>>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     // openapi.json: DELETE /Library/VirtualFolders/Paths — params in query or body
     let refresh_library = body
@@ -706,12 +704,12 @@ async fn remove_virtual_folder_path(
     let path = path_str.ok_or_else(|| required_path_error("mediaPath"))?;
     let library = virtual_folder_by_id(&state, &id_str).await?;
     if library.is_virtual() {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "虚拟媒体库不支持管理物理目录".into(),
         ));
     }
     if emby_db::repo::libraries::is_boxsets_library(&library) {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "合集媒体库不支持管理物理目录".into(),
         ));
     }
@@ -752,7 +750,7 @@ async fn remove_virtual_folder_path_post(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     remove_virtual_folder_path(
         State(state),
         Extension(auth),
@@ -770,17 +768,17 @@ async fn update_virtual_folder_path(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let id_str = body_id_string(&body).ok_or_else(emby_object_ref_error)?;
     let library = virtual_folder_by_id(&state, &id_str).await?;
     if library.is_virtual() {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "虚拟媒体库不支持管理物理目录".into(),
         ));
     }
     if emby_db::repo::libraries::is_boxsets_library(&library) {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "合集媒体库不支持管理物理目录".into(),
         ));
     }
@@ -811,7 +809,7 @@ async fn update_library_options(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let id_str = body_id_string(&body).ok_or_else(emby_guid_format_error)?;
     let library = virtual_folder_by_id(&state, &id_str).await?;

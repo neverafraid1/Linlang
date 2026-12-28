@@ -1,5 +1,6 @@
 //! UserService route handlers.
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     body::Body,
@@ -8,10 +9,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use emby_core::{
-    error::{AppError, AppResult},
-    webhook::{UserWebhookKind, WebhookEvent},
-};
+use emby_core::webhook::{UserWebhookKind, WebhookEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -44,8 +42,8 @@ use policy::*;
 pub(crate) use crud::require_user_scope;
 pub(crate) use policy::{default_user_configuration, default_user_policy, password_hash_for};
 
-pub(crate) fn parse_user_uuid(value: &str) -> AppResult<Uuid> {
-    Uuid::parse_str(value).map_err(|_| AppError::ValidationError("Invalid user ID".into()))
+pub(crate) fn parse_user_uuid(value: &str) -> ApiResult<Uuid> {
+    Uuid::parse_str(value).map_err(|_| ApiError::ValidationError("Invalid user ID".into()))
 }
 
 pub(crate) fn emit_user_change(

@@ -125,7 +125,7 @@ pub(super) async fn update_playback_runtime_state(
     session_id: &str,
     report: &PlaybackProgressInfo,
     include_current_item_in_queue: bool,
-) -> AppResult<PlaybackRuntimeUpdate> {
+) -> ApiResult<PlaybackRuntimeUpdate> {
     // Queue IDs are kept as received (clients already send public IDs and
     // `GET /Sessions/PlayQueue` resolves both public IDs and legacy UUIDs at
     // read time), keeping steady-state progress heartbeats completely DB-free.
@@ -255,10 +255,10 @@ pub(super) async fn require_session_control(
     state: &ApiState,
     auth: &AuthenticatedUser,
     session_id: &str,
-) -> AppResult<emby_db::models::SessionRow> {
+) -> ApiResult<emby_db::models::SessionRow> {
     let row = emby_db::repo::sessions::get_by_id(&state.db, session_id)
         .await?
-        .ok_or_else(|| AppError::NotFound("Session not found".into()))?;
+        .ok_or_else(|| ApiError::NotFound("Session not found".into()))?;
     if can_access_session(auth, &row) {
         return Ok(row);
     }
@@ -273,7 +273,7 @@ pub(super) async fn require_session_control(
     {
         return Ok(row);
     }
-    Err(AppError::Forbidden(
+    Err(ApiError::Forbidden(
         "Remote control of this session is not permitted".into(),
     ))
 }
@@ -428,7 +428,7 @@ pub(super) async fn update_session_runtime_state<F>(
     state: &ApiState,
     session_id: &str,
     update: F,
-) -> AppResult<Option<bool>>
+) -> ApiResult<Option<bool>>
 where
     F: FnOnce(&mut Map<String, Value>),
 {
@@ -459,7 +459,7 @@ pub(super) async fn update_session_capabilities_value(
     state: &ApiState,
     session_id: &str,
     mut capabilities: Value,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let runtime_lock = state.session_runtime_lock(session_id);
     let _runtime_guard = runtime_lock.lock().await;
     let current_capabilities = match state.cached_session_capabilities(session_id) {
@@ -631,7 +631,7 @@ async fn publish_sessions(state: ApiState, mut changes: tokio::sync::watch::Rece
     }
 }
 
-async fn send_sessions_snapshot(state: &ApiState) -> AppResult<()> {
+async fn send_sessions_snapshot(state: &ApiState) -> ApiResult<()> {
     let messages = &state.session_updates.messages;
     let rows = state.active_sessions_snapshot().await?;
     if messages.receiver_count() == 0 {
@@ -647,7 +647,7 @@ async fn send_sessions_snapshot(state: &ApiState) -> AppResult<()> {
         message_id: Uuid::new_v4().simple().to_string(),
     };
     let json = serde_json::to_string(&message)
-        .map_err(|error| AppError::InternalError(format!("Cannot serialize sessions: {error}")))?;
+        .map_err(|error| ApiError::InternalError(format!("Cannot serialize sessions: {error}")))?;
     let _ = messages.send(json);
     Ok(())
 }
@@ -733,7 +733,7 @@ pub(super) fn session_row_to_emby_json(
 pub(crate) async fn load_now_playing_items(
     state: &ApiState,
     rows: &[emby_db::models::SessionRow],
-) -> AppResult<HashMap<i64, emby_db::models::MediaItemRow>> {
+) -> ApiResult<HashMap<i64, emby_db::models::MediaItemRow>> {
     let item_ids: Vec<i64> = rows
         .iter()
         .filter_map(|row| row.now_playing_item_id)
@@ -753,7 +753,7 @@ pub(crate) async fn load_now_playing_items(
 pub(super) async fn session_rows_to_emby_json(
     state: &ApiState,
     rows: &[emby_db::models::SessionRow],
-) -> AppResult<Vec<Value>> {
+) -> ApiResult<Vec<Value>> {
     let user_ids: Vec<Uuid> = rows.iter().filter_map(|row| row.user_id).collect();
     let user_names = emby_db::repo::users::get_names_by_ids(&state.db, &user_ids)
         .await?

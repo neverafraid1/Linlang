@@ -140,7 +140,7 @@ pub(crate) fn image_render_error_response(path: &str, error: image::ImageError) 
 
 pub(crate) async fn media_source_for_probe(
     row: &emby_db::models::MediaItemRow,
-) -> emby_core::error::AppResult<Option<emby_media::strm::MediaSource>> {
+) -> crate::error::ApiResult<Option<emby_media::strm::MediaSource>> {
     if let Some(target) = row.strm_target() {
         return Ok(Some(MediaSource::from_resolved_strm_target(target)));
     }
@@ -157,15 +157,13 @@ pub(crate) async fn media_source_for_probe(
         let content = emby_media::strm::read_strm_file(Path::new(path))
             .await
             .map_err(|error| {
-                emby_core::error::AppError::InternalError(format!(
+                crate::error::ApiError::InternalError(format!(
                     "Failed to read STRM file '{path}': {error}"
                 ))
             })?;
         return resolve_strm_target(Path::new(path), &content)
             .map(Some)
-            .ok_or_else(|| {
-                emby_core::error::AppError::ValidationError("STRM file is empty".into())
-            });
+            .ok_or_else(|| crate::error::ApiError::ValidationError("STRM file is empty".into()));
     }
     Ok(Some(MediaSource::from_resolved_strm_target(path)))
 }

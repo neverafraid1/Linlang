@@ -1,5 +1,5 @@
+use crate::error::{AppError, AppResult};
 use base64::Engine;
-use emby_core::error::{AppError, AppResult};
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
 use quick_xml::Reader;
@@ -879,7 +879,7 @@ mod tests {
 
     #[test]
     fn opensubtitles_upstream_errors_never_return_500_or_401() {
-        use emby_core::error::AppError;
+        use crate::error::AppError;
 
         let bad_proxy = super::OpenSubtitlesClient::new(super::OpenSubtitlesConfig {
             api_key: String::new(),

@@ -24,6 +24,7 @@ use resolve::*;
 
 use std::net::SocketAddr;
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Router,
     body::Body,
@@ -33,7 +34,6 @@ use axum::{
     routing::get,
 };
 use emby_app::direct_link::DirectLinkRequestType;
-use emby_core::error::{AppError, AppResult};
 use emby_media::{
     command::{HlsClock, TranscodeParams},
     strm::is_remote_target as is_remote_play_path,

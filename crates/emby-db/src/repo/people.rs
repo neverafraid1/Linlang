@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::error::DbResult;
 use chrono::{DateTime, Utc};
-use emby_core::error::AppResult;
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend,
@@ -307,7 +307,7 @@ fn identity_count(library_ids: &[i64]) -> SelectStatement {
         .take()
 }
 
-async fn count_people(db: &DatabaseConnection, count: &SelectStatement) -> AppResult<i64> {
+async fn count_people(db: &DatabaseConnection, count: &SelectStatement) -> DbResult<i64> {
     fetch_optional_value(db, count)
         .await?
         .ok_or_else(|| orm_err(DbErr::RecordNotFound("missing person count".into())))
@@ -316,7 +316,7 @@ async fn count_people(db: &DatabaseConnection, count: &SelectStatement) -> AppRe
 async fn person_rows(
     db: &DatabaseConnection,
     mut select: SelectStatement,
-) -> AppResult<Vec<PersonRow>> {
+) -> DbResult<Vec<PersonRow>> {
     apply_person_projection(&mut select, Alias::new("person"));
     Ok(fetch_rows::<PersonQueryRow>(db, &select)
         .await?
@@ -328,7 +328,7 @@ async fn person_rows(
 pub(super) async fn fetch_person_rows_from_statement(
     db: &DatabaseConnection,
     stmt: Statement,
-) -> AppResult<Vec<PersonRow>> {
+) -> DbResult<Vec<PersonRow>> {
     Ok(fetch_all::<PersonQueryRow>(db, stmt)
         .await?
         .into_iter()
@@ -336,7 +336,7 @@ pub(super) async fn fetch_person_rows_from_statement(
         .collect())
 }
 
-async fn person_by(pool: &PgPool, predicate: Expr) -> AppResult<Option<PersonRow>> {
+async fn person_by(pool: &PgPool, predicate: Expr) -> DbResult<Option<PersonRow>> {
     let mut select = Query::select();
     select.from_as(People, "person").and_where(predicate);
     apply_person_projection(&mut select, Alias::new("person"));
@@ -360,7 +360,7 @@ pub async fn people_page(
     start: i64,
     limit: i64,
     include_total_count: bool,
-) -> AppResult<(Vec<PersonRow>, i64)> {
+) -> DbResult<(Vec<PersonRow>, i64)> {
     if library_ids.is_empty()
         || favorite
             .and_then(|f| f.entity_ids)
@@ -413,7 +413,7 @@ pub async fn set_favorite(
     user_id: Uuid,
     person_id: i64,
     is_favorite: bool,
-) -> AppResult<()> {
+) -> DbResult<()> {
     UserData::insert(user_person_data::ActiveModel {
         user_id: Set(user_id),
         person_id: Set(person_id),
@@ -430,7 +430,7 @@ pub async fn set_favorite(
     Ok(())
 }
 
-pub async fn is_favorite(pool: &PgPool, user_id: Uuid, person_id: i64) -> AppResult<bool> {
+pub async fn is_favorite(pool: &PgPool, user_id: Uuid, person_id: i64) -> DbResult<bool> {
     UserData::find()
         .filter(favorite_condition(user_id))
         .filter(UserCol::PersonId.eq(person_id))
@@ -445,7 +445,7 @@ pub async fn favorite_ids(
     pool: &PgPool,
     user_id: Uuid,
     person_ids: &[i64],
-) -> AppResult<HashSet<i64>> {
+) -> DbResult<HashSet<i64>> {
     if person_ids.is_empty() {
         return Ok(HashSet::new());
     }
@@ -462,7 +462,7 @@ pub async fn favorite_ids(
 }
 
 /// Upsert credit stubs and load the canonical profiles for import callers.
-pub async fn upsert_stubs(pool: &PgPool, stubs: &[PersonStub]) -> AppResult<Vec<PersonRow>> {
+pub async fn upsert_stubs(pool: &PgPool, stubs: &[PersonStub]) -> DbResult<Vec<PersonRow>> {
     let keys = upsert_person_stubs_keys(pool, stubs).await?;
     if keys.is_empty() {
         return Ok(Vec::new());
@@ -483,7 +483,7 @@ pub async fn upsert_stubs(pool: &PgPool, stubs: &[PersonStub]) -> AppResult<Vec<
 pub async fn upsert_person_stubs_keys(
     pool: &PgPool,
     stubs: &[PersonStub],
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     if stubs.is_empty() {
         return Ok(Vec::new());
     }
@@ -563,7 +563,7 @@ pub async fn upsert_person_stubs_keys(
     Ok(ordered.into_iter().map(|stub| stub.identity_key).collect())
 }
 
-pub async fn get_by_identity(pool: &PgPool, identity_key: &str) -> AppResult<Option<PersonRow>> {
+pub async fn get_by_identity(pool: &PgPool, identity_key: &str) -> DbResult<Option<PersonRow>> {
     person_by(pool, person_col(Col::IdentityKey).eq(identity_key)).await
 }
 
@@ -572,7 +572,7 @@ async fn visible_person(
     library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
     predicate: Expr,
-) -> AppResult<Option<PersonRow>> {
+) -> DbResult<Option<PersonRow>> {
     let mut select = scoped_people(Some(library_ids), policy, None, None, false);
     select
         .and_where(predicate)
@@ -586,7 +586,7 @@ pub async fn get_by_identity_in_libraries(
     identity_key: &str,
     library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
-) -> AppResult<Option<PersonRow>> {
+) -> DbResult<Option<PersonRow>> {
     visible_person(
         &orm_db(pool),
         library_ids,
@@ -601,7 +601,7 @@ pub async fn get_by_name_in_libraries(
     name: &str,
     library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
-) -> AppResult<Option<PersonRow>> {
+) -> DbResult<Option<PersonRow>> {
     visible_person(
         &orm_db(pool),
         library_ids,
@@ -634,7 +634,7 @@ pub async fn get_by_names_in_libraries(
     names: &[String],
     library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
-) -> AppResult<Vec<PersonRow>> {
+) -> DbResult<Vec<PersonRow>> {
     if names.is_empty() || library_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -718,7 +718,7 @@ pub async fn filtered_people_page(
     policy: VisibilityPolicy<'_>,
     query: &ItemQuery,
     filter_and_sort: impl FnOnce(&mut Vec<PersonPageCandidate>),
-) -> AppResult<PagedResult<PersonRow>> {
+) -> DbResult<PagedResult<PersonRow>> {
     if library_ids.is_empty() || query.force_empty {
         return Ok(PagedResult {
             items: Vec::new(),
@@ -810,7 +810,7 @@ pub async fn list_in_libraries(
     pool: &PgPool,
     library_ids: Option<&[i64]>,
     policy: VisibilityPolicy<'_>,
-) -> AppResult<Vec<PersonRow>> {
+) -> DbResult<Vec<PersonRow>> {
     let mut select = scoped_people(library_ids, policy, None, None, false);
     order_people(&mut select, false, false, false);
     person_rows(&orm_db(pool), select).await
@@ -829,7 +829,7 @@ pub async fn list_page_in_libraries(
     descending: bool,
     start: i64,
     limit: i64,
-) -> AppResult<Vec<PersonRow>> {
+) -> DbResult<Vec<PersonRow>> {
     let (rows, _) = people_page(
         pool,
         library_ids,
@@ -855,7 +855,7 @@ pub async fn get_by_id_in_libraries(
     id: i64,
     library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
-) -> AppResult<Option<PersonRow>> {
+) -> DbResult<Option<PersonRow>> {
     visible_person(
         &orm_db(pool),
         library_ids,
@@ -873,7 +873,7 @@ pub async fn get_by_ids_in_libraries(
     ids: &[i64],
     library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
-) -> AppResult<Vec<PersonRow>> {
+) -> DbResult<Vec<PersonRow>> {
     if ids.is_empty() || library_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -889,7 +889,7 @@ pub async fn get_by_ids_in_libraries(
 }
 
 /// Resolve the public IDs in an administrator's item edit in one round trip.
-pub async fn identity_keys_by_ids(pool: &PgPool, ids: &[i64]) -> AppResult<HashMap<i64, String>> {
+pub async fn identity_keys_by_ids(pool: &PgPool, ids: &[i64]) -> DbResult<HashMap<i64, String>> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -941,7 +941,7 @@ const PERSON_CREDIT_PROJECTION_AGG_SQL: &str = r#"COALESCE(
 /// remains the canonical identity key used by `person_credits`; `PublicId`
 /// and `PrimaryImageTag` are read caches that can be regenerated from
 /// `people`.
-pub async fn cache_item_person_projection(pool: &PgPool, item_id: i64) -> AppResult<()> {
+pub async fn cache_item_person_projection(pool: &PgPool, item_id: i64) -> DbResult<()> {
     let (tx, entities) = MetadataTargets::Credits.lock(pool, item_id).await?;
     if let Some(&entity_id) = entities.first() {
         cache_projection(&tx, entity_id).await?;
@@ -951,7 +951,7 @@ pub async fn cache_item_person_projection(pool: &PgPool, item_id: i64) -> AppRes
 
 // MetadataTargets::Credits holds FOR NO KEY UPDATE until commit, so the
 // projection cannot race an edit of the underlying cast.
-async fn cache_projection(tx: &DatabaseTransaction, entity_id: i64) -> AppResult<()> {
+async fn cache_projection(tx: &DatabaseTransaction, entity_id: i64) -> DbResult<()> {
     let sql = format!(
         r#"WITH target AS MATERIALIZED (
                SELECT entity.id,
@@ -984,7 +984,7 @@ async fn cache_projection(tx: &DatabaseTransaction, entity_id: i64) -> AppResult
 /// Materializes any missing canonical person rows for one item's credits and
 /// refreshes its projection cache. This is used by the administrator metadata
 /// editor, whose People payload may introduce identities outside a scrape.
-pub async fn materialize_item_credits(pool: &PgPool, item_id: i64) -> AppResult<()> {
+pub async fn materialize_item_credits(pool: &PgPool, item_id: i64) -> DbResult<()> {
     let (tx, entities) = MetadataTargets::Credits.lock(pool, item_id).await?;
     if let Some(&entity_id) = entities.first() {
         insert_missing_credits(&tx, entity_id).await?;
@@ -993,7 +993,7 @@ pub async fn materialize_item_credits(pool: &PgPool, item_id: i64) -> AppResult<
     tx.commit().await.map_err(orm_err)
 }
 
-async fn insert_missing_credits(tx: &DatabaseTransaction, entity_id: i64) -> AppResult<()> {
+async fn insert_missing_credits(tx: &DatabaseTransaction, entity_id: i64) -> DbResult<()> {
     // arch-guard: allow-raw-sql(PG18 DISTINCT ON expands JSONB credits for the locked entity)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
@@ -1047,7 +1047,7 @@ async fn insert_missing_credits(tx: &DatabaseTransaction, entity_id: i64) -> App
 /// was materialized and repairs any entity credit arrays missing `PublicId`.
 /// The completion marker keeps normal server starts from repeatedly scanning a
 /// catalogue that may contain hundreds of thousands of titles.
-pub async fn backfill_people_from_entity_credits(pool: &PgPool) -> AppResult<u64> {
+pub async fn backfill_people_from_entity_credits(pool: &PgPool) -> DbResult<u64> {
     const COMPLETION_SETTING: &str = "people_credit_backfill_v3";
 
     if super::settings::get(pool, COMPLETION_SETTING)
@@ -1102,7 +1102,7 @@ pub async fn backfill_people_from_entity_credits(pool: &PgPool) -> AppResult<u64
     Ok(inserted)
 }
 
-async fn repair_projections(tx: &DatabaseTransaction) -> AppResult<()> {
+async fn repair_projections(tx: &DatabaseTransaction) -> DbResult<()> {
     let sql = format!(
         r#"WITH targets AS (
                SELECT entity.id, entity.people FROM media_entities AS entity
@@ -1154,7 +1154,7 @@ query_result! {
 pub async fn claim_metadata_refreshes(
     pool: &PgPool,
     identity_keys: &[String],
-) -> AppResult<Vec<PortraitSnapshot>> {
+) -> DbResult<Vec<PortraitSnapshot>> {
     if identity_keys.is_empty() {
         return Ok(Vec::new());
     }
@@ -1197,7 +1197,7 @@ pub async fn complete_metadata_refresh(
     image_url: Option<&str>,
     image_path: Option<&str>,
     primary_image_tag: Option<&str>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let empty = PortraitSnapshot {
         identity_key: identity_key.to_owned(),
         ..Default::default()
@@ -1234,7 +1234,7 @@ pub async fn complete_claimed_metadata_refresh(
     pool: &PgPool,
     observed: &PortraitSnapshot,
     refresh: PersonMetadataRefresh<'_>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let trimmed_name = refresh.name.trim();
     // A deleted and recreated identity must not inherit an old claim.
     let target = Condition::all()
@@ -1298,7 +1298,7 @@ pub async fn clear_missing_local_image(
     pool: &PgPool,
     identity_key: &str,
     missing_path: &str,
-) -> AppResult<()> {
+) -> DbResult<()> {
     People::update_many()
         .filter(Col::IdentityKey.eq(identity_key))
         .filter(Col::ImagePath.eq(missing_path))
@@ -1311,7 +1311,7 @@ pub async fn clear_missing_local_image(
     Ok(())
 }
 
-pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<PersonRow>> {
+pub async fn get_by_id(pool: &PgPool, id: i64) -> DbResult<Option<PersonRow>> {
     person_by(pool, person_col(Col::Id).eq(id)).await
 }
 
@@ -1331,7 +1331,7 @@ pub async fn set_local_image_if_unchanged(
     expected_primary_image_tag: Option<&str>,
     image_path: &str,
     primary_image_tag: &str,
-) -> AppResult<ConditionalLocalImageUpdate> {
+) -> DbResult<ConditionalLocalImageUpdate> {
     let mut filter = Condition::all().add(Col::IdentityKey.eq(identity_key));
     for (column, expected) in [
         (Col::ImagePath, expected_image_path),
@@ -1352,7 +1352,7 @@ async fn update_local_image(
     db: &DatabaseConnection,
     filter: Condition,
     image: Option<(&str, &str)>,
-) -> AppResult<ConditionalLocalImageUpdate> {
+) -> DbResult<ConditionalLocalImageUpdate> {
     let mut update = Query::update();
     update
         .table(People)
@@ -1376,7 +1376,7 @@ async fn set_local_image_by_column(
     db: &DatabaseConnection,
     key: Expr,
     image: Option<(&str, &str)>,
-) -> AppResult<Option<String>> {
+) -> DbResult<Option<String>> {
     match update_local_image(db, Condition::all().add(key), image).await? {
         ConditionalLocalImageUpdate::Updated(previous) => Ok(previous),
         ConditionalLocalImageUpdate::Stale => Ok(None),
@@ -1391,7 +1391,7 @@ pub async fn set_local_image(
     identity_key: &str,
     image_path: &str,
     primary_image_tag: &str,
-) -> AppResult<Option<String>> {
+) -> DbResult<Option<String>> {
     set_local_image_by_column(
         &orm_db(pool),
         Col::IdentityKey.eq(identity_key),
@@ -1407,7 +1407,7 @@ pub async fn set_local_image_by_id(
     person_id: i64,
     image_path: &str,
     primary_image_tag: &str,
-) -> AppResult<Option<String>> {
+) -> DbResult<Option<String>> {
     set_local_image_by_column(
         &orm_db(pool),
         Col::Id.eq(person_id),
@@ -1418,7 +1418,7 @@ pub async fn set_local_image_by_id(
 
 /// Clear a canonical person's local and remote primary image by primary ID,
 /// returning any previously stored local file path for post-commit cleanup.
-pub async fn clear_local_image_by_id(pool: &PgPool, person_id: i64) -> AppResult<Option<String>> {
+pub async fn clear_local_image_by_id(pool: &PgPool, person_id: i64) -> DbResult<Option<String>> {
     set_local_image_by_column(&orm_db(pool), Col::Id.eq(person_id), None).await
 }
 

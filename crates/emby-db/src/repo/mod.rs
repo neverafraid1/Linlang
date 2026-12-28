@@ -138,7 +138,7 @@ fn patterns_from_terms(
 pub(crate) async fn lock_text_advisory_orm(
     tx: &sea_orm::DatabaseTransaction,
     key: &str,
-) -> emby_core::error::AppResult<()> {
+) -> crate::error::DbResult<()> {
     use sea_orm::ConnectionTrait;
     // arch-guard: allow-raw-sql(PostgreSQL transaction-scoped pg_advisory_xact_lock with hashtextextended)
     tx.execute_raw(sea_orm::Statement::from_sql_and_values(
@@ -154,7 +154,7 @@ pub(crate) async fn lock_text_advisory_orm(
 pub(crate) async fn lock_int_advisory_orm(
     tx: &sea_orm::DatabaseTransaction,
     lock_id: i64,
-) -> emby_core::error::AppResult<()> {
+) -> crate::error::DbResult<()> {
     use sea_orm::ConnectionTrait;
     // arch-guard: allow-raw-sql(PostgreSQL transaction-scoped integer pg_advisory_xact_lock)
     tx.execute_raw(sea_orm::Statement::from_sql_and_values(

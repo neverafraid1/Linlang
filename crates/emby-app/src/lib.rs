@@ -1,6 +1,9 @@
 //! Application services shared by the server and protocol adapters.
 #![recursion_limit = "256"]
 
+pub mod error;
+pub use error::{AppError, AppResult};
+
 pub mod access;
 pub mod backup;
 pub mod bif;

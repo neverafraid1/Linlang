@@ -1,11 +1,11 @@
 //! Search window totals, compact library rollups and exact live aggregates.
 use super::{ItemQuery, QueryPlan, has_extra_filters};
+use crate::error::DbResult;
 use crate::{
     entities::library_item_counts::Column as CountCol,
     orm::{fetch_optional_value, orm_err},
     repo::items::{counts::compact_library_counts, derived_total_from_page},
 };
-use emby_core::error::AppResult;
 use sea_orm::{
     ColumnTrait, DatabaseConnection, DbErr,
     sea_query::{Asterisk, Expr, Func},
@@ -56,7 +56,7 @@ async fn count_compact_library_items(
     q: &ItemQuery,
     item_type: &str,
     min_expected: i64,
-) -> AppResult<Option<i64>> {
+) -> DbResult<Option<i64>> {
     let mut query = compact_library_counts(q.library_id, q.library_ids.as_deref());
     query.and_where(CountCol::ItemType.eq(item_type));
     Ok(fetch_optional_value::<(String, i64)>(db, &query)
@@ -65,7 +65,7 @@ async fn count_compact_library_items(
         .filter(|&n| n >= min_expected))
 }
 
-async fn live_count(db: &DatabaseConnection, plan: &QueryPlan<'_>) -> AppResult<i64> {
+async fn live_count(db: &DatabaseConnection, plan: &QueryPlan<'_>) -> DbResult<i64> {
     let mut select = plan.filtered_select(false);
     if plan.collapse && !plan.entity {
         select.expr(Func::count_distinct(Expr::cust(plan.version_group())));
@@ -82,7 +82,7 @@ pub(super) async fn total_count(
     plan: &QueryPlan<'_>,
     rows: usize,
     window: Option<i64>,
-) -> AppResult<i64> {
+) -> DbResult<i64> {
     let q = plan.q;
     if q.force_empty || q.skip_total_count {
         return Ok(0);

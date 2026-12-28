@@ -7,10 +7,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 use std::time::Duration;
 
+use crate::error::{MetadataError, ProviderResult};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use emby_core::concurrency::{ProviderRateLimiter, until_cancelled};
-use emby_core::error::{AppError, AppResult};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, header::RETRY_AFTER};
 use serde::de::DeserializeOwned;
 use tokio::sync::{SemaphorePermit, watch};
@@ -30,10 +30,10 @@ static RESPONSE_CACHE: LazyLock<Arc<ProviderResponseCache>> = LazyLock::new(Arc:
 pub(crate) fn validate_numeric_external_id<'a>(
     external_id: &'a str,
     provider_name: &str,
-) -> AppResult<&'a str> {
+) -> ProviderResult<&'a str> {
     let trimmed = external_id.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(AppError::ValidationError(format!(
+        return Err(MetadataError::ValidationError(format!(
             "Invalid {provider_name} external id"
         )));
     }
@@ -88,22 +88,22 @@ pub(crate) fn shared_http_client(
 pub(crate) fn classify_upstream_http_status(
     provider_name: &str,
     status: reqwest::StatusCode,
-) -> AppError {
+) -> MetadataError {
     if matches!(
         status,
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
     ) {
-        return AppError::ValidationError(format!(
+        return MetadataError::ValidationError(format!(
             "{provider_name} 认证失败（HTTP {}），请检查 API Key 配置",
             status.as_u16()
         ));
     }
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return AppError::ServiceUnavailable(format!(
+        return MetadataError::ServiceUnavailable(format!(
             "{provider_name} 请求触发限流（HTTP 429），请稍后重试"
         ));
     }
-    AppError::BadGateway(format!("{provider_name} 返回异常状态（HTTP {status}）"))
+    MetadataError::BadGateway(format!("{provider_name} 返回异常状态（HTTP {status}）"))
 }
 
 /// Map an upstream metadata provider transport error without exposing URL query
@@ -111,7 +111,7 @@ pub(crate) fn classify_upstream_http_status(
 pub(crate) fn classify_upstream_request_error(
     provider_name: &str,
     error: reqwest::Error,
-) -> AppError {
+) -> MetadataError {
     let is_timeout = error.is_timeout();
     tracing::warn!(
         provider = provider_name,
@@ -119,22 +119,22 @@ pub(crate) fn classify_upstream_request_error(
         "Metadata provider request failed"
     );
     if is_timeout {
-        AppError::GatewayTimeout(format!("请求 {provider_name} 超时，请检查网络或代理设置"))
+        MetadataError::GatewayTimeout(format!("请求 {provider_name} 超时，请检查网络或代理设置"))
     } else {
-        AppError::BadGateway(format!("无法连接 {provider_name}，请检查网络或代理设置"))
+        MetadataError::BadGateway(format!("无法连接 {provider_name}，请检查网络或代理设置"))
     }
 }
 
 pub(crate) fn classify_upstream_parse_error(
     provider_name: &str,
     error: reqwest::Error,
-) -> AppError {
+) -> MetadataError {
     tracing::warn!(
         provider = provider_name,
         error = %error.without_url(),
         "Metadata provider returned invalid JSON"
     );
-    AppError::BadGateway(format!("{provider_name} 返回了无效的响应数据"))
+    MetadataError::BadGateway(format!("{provider_name} 返回了无效的响应数据"))
 }
 
 const MAX_RETRIES: u32 = 3;
@@ -190,11 +190,11 @@ impl ProviderHttp {
         }
     }
 
-    fn cancelled(&self) -> AppError {
-        AppError::ServiceUnavailable(format!("{} 请求已取消", self.name))
+    fn cancelled(&self) -> MetadataError {
+        MetadataError::ServiceUnavailable(format!("{} 请求已取消", self.name))
     }
 
-    pub(crate) async fn cancellable<T>(&self, work: impl Future<Output = T>) -> AppResult<T> {
+    pub(crate) async fn cancellable<T>(&self, work: impl Future<Output = T>) -> ProviderResult<T> {
         until_cancelled(self.cancel_rx.as_ref(), work)
             .await
             .ok_or_else(|| self.cancelled())
@@ -207,7 +207,7 @@ impl ProviderHttp {
         method: Method,
         path: &str,
         mut configure: impl FnMut(RequestBuilder) -> RequestBuilder,
-    ) -> AppResult<ProviderResponse<'_>> {
+    ) -> ProviderResult<ProviderResponse<'_>> {
         let url = format!("{}{path}", self.base_url);
         let mut attempt = 0;
         loop {
@@ -270,7 +270,7 @@ impl ProviderResponse<'_> {
         self.response.status()
     }
 
-    pub(crate) async fn decode_json<T: DeserializeOwned>(self) -> AppResult<T> {
+    pub(crate) async fn decode_json<T: DeserializeOwned>(self) -> ProviderResult<T> {
         if !self.status().is_success() {
             return Err(classify_upstream_http_status(self.http.name, self.status()));
         }
@@ -281,10 +281,10 @@ impl ProviderResponse<'_> {
     }
 }
 
-pub(crate) fn metadata_http_client(proxy_url: Option<&str>) -> AppResult<Client> {
+pub(crate) fn metadata_http_client(proxy_url: Option<&str>) -> ProviderResult<Client> {
     shared_http_client(proxy_url, Duration::from_secs(30)).map_err(|_| {
         // The underlying error can contain proxy credentials.
-        AppError::InternalError(
+        MetadataError::InternalError(
             "Cannot initialize metadata HTTP client. Check the proxy configuration.".into(),
         )
     })
@@ -589,7 +589,10 @@ pub trait MetadataProvider: Send + Sync {
     }
 
     /// Search for matching items by name/year.
-    async fn search(&self, query: &MetadataSearchQuery) -> AppResult<Vec<MetadataSearchResult>>;
+    async fn search(
+        &self,
+        query: &MetadataSearchQuery,
+    ) -> ProviderResult<Vec<MetadataSearchResult>>;
 
     /// Fetch full metadata for a specific external ID.
     async fn get_metadata(
@@ -597,14 +600,14 @@ pub trait MetadataProvider: Send + Sync {
         external_id: &str,
         media_type: MediaType,
         language: Option<&str>,
-    ) -> AppResult<MetadataResult>;
+    ) -> ProviderResult<MetadataResult>;
 
     /// Fetch available images for a specific external ID.
     async fn get_images(
         &self,
         external_id: &str,
         media_type: MediaType,
-    ) -> AppResult<Vec<RemoteImageResult>>;
+    ) -> ProviderResult<Vec<RemoteImageResult>>;
 
     /// Load a full remote episode catalogue for a series.
     ///
@@ -616,7 +619,7 @@ pub trait MetadataProvider: Send + Sync {
         &self,
         _external_id: &str,
         _language: Option<&str>,
-    ) -> AppResult<Vec<EpisodeCatalogEntry>> {
+    ) -> ProviderResult<Vec<EpisodeCatalogEntry>> {
         Ok(Vec::new())
     }
 }
@@ -770,19 +773,19 @@ mod tests {
     #[test]
     fn upstream_http_status_classification_avoids_500_and_401_logout() {
         let unauth = classify_upstream_http_status("TMDB", StatusCode::UNAUTHORIZED);
-        assert!(matches!(unauth, AppError::ValidationError(_)));
+        assert!(matches!(unauth, MetadataError::ValidationError(_)));
         assert!(unauth.to_string().contains("401"));
 
         let forbidden = classify_upstream_http_status("TVDB", StatusCode::FORBIDDEN);
-        assert!(matches!(forbidden, AppError::ValidationError(_)));
+        assert!(matches!(forbidden, MetadataError::ValidationError(_)));
 
         let rate_limited = classify_upstream_http_status("TMDB", StatusCode::TOO_MANY_REQUESTS);
-        assert!(matches!(rate_limited, AppError::ServiceUnavailable(_)));
+        assert!(matches!(rate_limited, MetadataError::ServiceUnavailable(_)));
 
         let bad_gw = classify_upstream_http_status("FanArt", StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(matches!(bad_gw, AppError::BadGateway(_)));
+        assert!(matches!(bad_gw, MetadataError::BadGateway(_)));
 
         let not_found = classify_upstream_http_status("TMDB", StatusCode::NOT_FOUND);
-        assert!(matches!(not_found, AppError::BadGateway(_)));
+        assert!(matches!(not_found, MetadataError::BadGateway(_)));
     }
 }

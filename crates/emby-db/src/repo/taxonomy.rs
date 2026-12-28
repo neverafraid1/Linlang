@@ -1,7 +1,7 @@
 //! Repository for taxonomy items (genres, studios, people, official ratings).
 
+use crate::error::DbResult;
 use chrono::{DateTime, Utc};
-use emby_core::error::AppResult;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbBackend, DbErr, EntityTrait, ExprTrait, JoinType, QueryFilter,
     QuerySelect, Statement, TryGetableMany, Value,
@@ -153,7 +153,7 @@ fn json_facet_source(column: &'static str, scope: &str) -> String {
     )
 }
 
-async fn fetch_values<T: TryGetableMany>(pool: &PgPool, stmt: Statement) -> AppResult<Vec<T>> {
+async fn fetch_values<T: TryGetableMany>(pool: &PgPool, stmt: Statement) -> DbResult<Vec<T>> {
     orm_db(pool)
         .query_all_raw(stmt)
         .await
@@ -175,7 +175,7 @@ pub async fn list_values(
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     list_values_scoped(
         pool,
         kind,
@@ -205,7 +205,7 @@ pub async fn list_values_scoped(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
     scoped_entity_ids: Option<&[i64]>,
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     let facets = FacetScope {
         visible_library_ids,
         include_item_types,
@@ -259,7 +259,7 @@ pub async fn find_visible_value_scoped(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
     scoped_entity_ids: Option<&[i64]>,
-) -> AppResult<Option<(String, DateTime<Utc>)>> {
+) -> DbResult<Option<(String, DateTime<Utc>)>> {
     let facets = FacetScope {
         visible_library_ids,
         include_item_types,
@@ -335,7 +335,7 @@ pub async fn find_visible_value_scoped(
         .map_err(orm_err)
 }
 
-pub async fn ensure_genre_rows(pool: &PgPool, names: &[String]) -> AppResult<Vec<GenreRow>> {
+pub async fn ensure_genre_rows(pool: &PgPool, names: &[String]) -> DbResult<Vec<GenreRow>> {
     let names: Vec<_> = names.iter().map(|name| name.trim().to_owned()).collect();
     if names.is_empty() {
         return Ok(Vec::new());
@@ -376,7 +376,7 @@ pub async fn ensure_genre_rows(pool: &PgPool, names: &[String]) -> AppResult<Vec
     Ok(rows.into_iter().map(Into::into).collect())
 }
 
-pub async fn get_genre_by_id(pool: &PgPool, id: i64) -> AppResult<Option<GenreRow>> {
+pub async fn get_genre_by_id(pool: &PgPool, id: i64) -> DbResult<Option<GenreRow>> {
     let row = TaxonomyItems::find_by_id(id)
         .filter(GenreCol::ItemType.eq("Genre"))
         .one(&orm_db(pool))
@@ -385,7 +385,7 @@ pub async fn get_genre_by_id(pool: &PgPool, id: i64) -> AppResult<Option<GenreRo
     Ok(row.map(Into::into))
 }
 
-pub async fn get_genre_names_by_ids(pool: &PgPool, ids: &[i64]) -> AppResult<Vec<String>> {
+pub async fn get_genre_names_by_ids(pool: &PgPool, ids: &[i64]) -> DbResult<Vec<String>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -400,7 +400,7 @@ pub async fn get_genre_names_by_ids(pool: &PgPool, ids: &[i64]) -> AppResult<Vec
         .map_err(orm_err)
 }
 
-pub async fn clear_genre_auto_primary(pool: &PgPool, id: i64) -> AppResult<()> {
+pub async fn clear_genre_auto_primary(pool: &PgPool, id: i64) -> DbResult<()> {
     TaxonomyItems::update_many()
         .col_expr(GenreCol::DateModified, Expr::current_timestamp())
         .filter(GenreCol::ItemType.eq("Genre"))
@@ -542,7 +542,7 @@ pub async fn list_person_rows_page_fast(
     descending: bool,
     start: i64,
     limit: i64,
-) -> AppResult<Vec<crate::repo::people::PersonRow>> {
+) -> DbResult<Vec<crate::repo::people::PersonRow>> {
     if visible_library_ids.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
@@ -557,7 +557,7 @@ pub async fn list_person_page_fast(
     descending: bool,
     start: i64,
     limit: i64,
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     if visible_library_ids.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
@@ -575,7 +575,7 @@ pub async fn list_person_page_fast(
 pub async fn count_person_taxonomy_fast(
     pool: &PgPool,
     visible_library_ids: &[i64],
-) -> AppResult<i64> {
+) -> DbResult<i64> {
     if visible_library_ids.is_empty() {
         return Ok(0);
     }
@@ -630,7 +630,7 @@ pub async fn list_person_page(
     descending: bool,
     start: i64,
     limit: i64,
-) -> AppResult<Vec<(Option<String>, i64)>> {
+) -> DbResult<Vec<(Option<String>, i64)>> {
     list_person_page_scoped(
         pool,
         video_item_types,
@@ -668,7 +668,7 @@ pub async fn list_person_page_scoped(
     descending: bool,
     start: i64,
     limit: i64,
-) -> AppResult<Vec<(Option<String>, i64)>> {
+) -> DbResult<Vec<(Option<String>, i64)>> {
     let facets = FacetScope {
         visible_library_ids,
         include_item_types,
@@ -784,7 +784,7 @@ pub async fn list_official_ratings_scoped(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
     scoped_entity_ids: Option<&[i64]>,
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     let facets = FacetScope {
         visible_library_ids,
         include_item_types,
@@ -818,7 +818,7 @@ pub async fn list_name_prefixes(
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     list_name_prefixes_scoped(
         pool,
         visible_library_ids,
@@ -846,7 +846,7 @@ pub async fn list_name_prefixes_scoped(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
     scoped_entity_ids: Option<&[i64]>,
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     let facets = FacetScope {
         visible_library_ids,
         include_item_types,
@@ -906,7 +906,7 @@ pub async fn list_dictionary_values(
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     list_dictionary_values_scoped(
         pool,
         kind,
@@ -936,7 +936,7 @@ pub async fn list_dictionary_values_scoped(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
     scoped_entity_ids: Option<&[i64]>,
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     let facets = FacetScope {
         visible_library_ids,
         include_item_types,

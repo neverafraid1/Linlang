@@ -5,7 +5,7 @@ pub(super) async fn list_api_keys(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<ListApiKeysQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let start_index = parse_api_key_page_value(query.start_index.as_deref())?;
     let limit = parse_api_key_page_value(query.limit.as_deref())?;
@@ -37,10 +37,10 @@ pub(super) struct ListApiKeysQuery {
     pub(super) limit: Option<String>,
 }
 
-pub(super) fn parse_api_key_page_value(value: Option<&str>) -> AppResult<Option<i32>> {
+pub(super) fn parse_api_key_page_value(value: Option<&str>) -> ApiResult<Option<i32>> {
     value
         .map(|value| {
-            value.parse::<i32>().map_err(|_| AppError::PlainText {
+            value.parse::<i32>().map_err(|_| ApiError::PlainText {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 message: format!("The input string '{value}' was not in a correct format."),
             })
@@ -61,7 +61,7 @@ pub(super) async fn create_api_key(
     Query(q): Query<CreateApiKeyQuery>,
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let key = uuid::Uuid::new_v4().to_string().replace('-', "");
     let name = q.app.unwrap_or_else(|| "API Key".into());
@@ -94,7 +94,7 @@ pub(super) async fn delete_api_key(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(key): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let deleted = emby_db::repo::api_keys::delete_by_key(&state.db, &key).await?;
     if deleted == 0 {
@@ -129,7 +129,7 @@ pub(super) fn api_key_to_json(
     value
 }
 
-pub(super) async fn delete_api_key_by_numeric_id(state: &ApiState, id: &str) -> AppResult<()> {
+pub(super) async fn delete_api_key_by_numeric_id(state: &ApiState, id: &str) -> ApiResult<()> {
     let Ok(id) = id.parse::<i64>() else {
         return Ok(());
     };

@@ -6,9 +6,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::error::{MetadataError, ProviderResult};
 use async_trait::async_trait;
 use emby_core::concurrency::ProviderRateLimiter;
-use emby_core::error::{AppError, AppResult};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 
@@ -97,9 +97,10 @@ struct TvdbDetail<T> {
 }
 
 impl<T> TvdbDetail<T> {
-    fn require(self, kind: &str) -> AppResult<T> {
-        self.data
-            .ok_or_else(|| AppError::BadGateway(format!("TVDB returned no {kind} detail data")))
+    fn require(self, kind: &str) -> ProviderResult<T> {
+        self.data.ok_or_else(|| {
+            MetadataError::BadGateway(format!("TVDB returned no {kind} detail data"))
+        })
     }
 }
 
@@ -186,7 +187,7 @@ impl TvdbProvider {
     }
 
     /// Authenticate and get a JWT token.
-    async fn authenticate(&self) -> AppResult<String> {
+    async fn authenticate(&self) -> ProviderResult<String> {
         #[derive(Deserialize)]
         struct AuthData {
             token: String,
@@ -205,7 +206,7 @@ impl TvdbProvider {
 
     /// Only selection of the current login slot needs the cache lock. A cancelled
     /// initializer releases the cell so another job can authenticate independently.
-    async fn get_token(&self) -> AppResult<Arc<str>> {
+    async fn get_token(&self) -> ProviderResult<Arc<str>> {
         let slot = {
             let mut current = self.http.cancellable(self.token.write()).await?;
             match current.as_ref() {
@@ -226,7 +227,7 @@ impl TvdbProvider {
         Ok(token.clone())
     }
 
-    async fn invalidate_token(&self, rejected: &Arc<str>) -> AppResult<()> {
+    async fn invalidate_token(&self, rejected: &Arc<str>) -> ProviderResult<()> {
         let mut current = self.http.cancellable(self.token.write()).await?;
         // A late 401 must not evict a replacement, even if the issuer returned
         // the same JWT text to two distinct login attempts.
@@ -239,19 +240,23 @@ impl TvdbProvider {
         Ok(())
     }
 
-    async fn authorized_get(&self, path: &str, token: &str) -> AppResult<ProviderResponse<'_>> {
+    async fn authorized_get(
+        &self,
+        path: &str,
+        token: &str,
+    ) -> ProviderResult<ProviderResponse<'_>> {
         self.http
             .send_with_rate_limit_retry(Method::GET, path, |request| request.bearer_auth(token))
             .await
     }
 
-    async fn get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> AppResult<T> {
+    async fn get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> ProviderResult<T> {
         self.http
             .cached_get(path, &[], self.get_with_token_refresh(path))
             .await
     }
 
-    async fn get_with_token_refresh(&self, path: &str) -> AppResult<ProviderResponse<'_>> {
+    async fn get_with_token_refresh(&self, path: &str) -> ProviderResult<ProviderResponse<'_>> {
         let token = self.get_token().await?;
         let mut resp = self.authorized_get(path, &token).await?;
         if resp.status() == StatusCode::UNAUTHORIZED {
@@ -264,27 +269,29 @@ impl TvdbProvider {
         Ok(resp)
     }
 
-    fn hierarchy_parts(external_id: &str, expected: usize) -> AppResult<Vec<i64>> {
+    fn hierarchy_parts(external_id: &str, expected: usize) -> ProviderResult<Vec<i64>> {
         let parts: Vec<i64> = external_id
             .split(':')
             .map(|part| {
                 part.parse::<i64>().map_err(|_| {
-                    AppError::ValidationError(format!("Invalid TVDB hierarchy id: {external_id}"))
+                    MetadataError::ValidationError(format!(
+                        "Invalid TVDB hierarchy id: {external_id}"
+                    ))
                 })
             })
-            .collect::<AppResult<_>>()?;
+            .collect::<ProviderResult<_>>()?;
         if parts.len() != expected {
-            return Err(AppError::ValidationError(format!(
+            return Err(MetadataError::ValidationError(format!(
                 "Invalid TVDB hierarchy id: {external_id}"
             )));
         }
         Ok(parts)
     }
 
-    async fn resolve_season_id(&self, external_id: &str) -> AppResult<i64> {
+    async fn resolve_season_id(&self, external_id: &str) -> ProviderResult<i64> {
         if !external_id.contains(':') {
             return external_id.parse().map_err(|_| {
-                AppError::ValidationError(format!("Invalid TVDB season id: {external_id}"))
+                MetadataError::ValidationError(format!("Invalid TVDB season id: {external_id}"))
             });
         }
         let parts = Self::hierarchy_parts(external_id, 2)?;
@@ -331,16 +338,16 @@ impl TvdbProvider {
             })
             .map(|season| season.id)
             .ok_or_else(|| {
-                AppError::NotFound(format!(
+                MetadataError::NotFound(format!(
                     "TVDB season {season_number} not found for series {series_id}"
                 ))
             })
     }
 
-    async fn resolve_episode_id(&self, external_id: &str) -> AppResult<i64> {
+    async fn resolve_episode_id(&self, external_id: &str) -> ProviderResult<i64> {
         if !external_id.contains(':') {
             return external_id.parse().map_err(|_| {
-                AppError::ValidationError(format!("Invalid TVDB episode id: {external_id}"))
+                MetadataError::ValidationError(format!("Invalid TVDB episode id: {external_id}"))
             });
         }
         let parts = Self::hierarchy_parts(external_id, 3)?;
@@ -372,7 +379,7 @@ impl TvdbProvider {
             })
             .map(|episode| episode.id)
             .ok_or_else(|| {
-                AppError::NotFound(format!(
+                MetadataError::NotFound(format!(
                     "TVDB episode S{season_number:02}E{episode_number:02} not found for series {series_id}"
                 ))
             })
@@ -382,7 +389,7 @@ impl TvdbProvider {
         &self,
         external_id: &str,
         language: &str,
-    ) -> AppResult<MetadataResult> {
+    ) -> ProviderResult<MetadataResult> {
         let season_id = self.resolve_season_id(external_id).await?;
 
         #[derive(Deserialize)]
@@ -426,7 +433,7 @@ impl TvdbProvider {
         &self,
         external_id: &str,
         language: &str,
-    ) -> AppResult<MetadataResult> {
+    ) -> ProviderResult<MetadataResult> {
         let episode_id = self.resolve_episode_id(external_id).await?;
 
         #[derive(Deserialize)]
@@ -492,7 +499,7 @@ impl TvdbProvider {
         path
     }
 
-    async fn movie_metadata(&self, external_id: &str) -> AppResult<MetadataResult> {
+    async fn movie_metadata(&self, external_id: &str) -> ProviderResult<MetadataResult> {
         #[derive(Deserialize)]
         struct Movie {
             name: Option<String>,
@@ -581,7 +588,7 @@ mod tests {
                 let detail: TvdbDetail<serde_json::Value> = serde_json::from_str(payload).unwrap();
                 assert!(matches!(
                     detail.require(kind),
-                    Err(emby_core::error::AppError::BadGateway(_))
+                    Err(crate::error::MetadataError::BadGateway(_))
                 ));
             }
         }
@@ -697,7 +704,10 @@ impl MetadataProvider for TvdbProvider {
         )
     }
 
-    async fn search(&self, query: &MetadataSearchQuery) -> AppResult<Vec<MetadataSearchResult>> {
+    async fn search(
+        &self,
+        query: &MetadataSearchQuery,
+    ) -> ProviderResult<Vec<MetadataSearchResult>> {
         let path = Self::search_path(query);
         let used_imdb_remote_id = matches!(query.media_type, Some(MediaType::Movie))
             .then(|| query.provider_ids.get("Imdb").map(String::as_str))
@@ -774,7 +784,7 @@ impl MetadataProvider for TvdbProvider {
         external_id: &str,
         media_type: MediaType,
         language: Option<&str>,
-    ) -> AppResult<MetadataResult> {
+    ) -> ProviderResult<MetadataResult> {
         let translation_language = Self::translation_language(language);
         match media_type {
             MediaType::Movie => return self.movie_metadata(external_id).await,
@@ -790,7 +800,7 @@ impl MetadataProvider for TvdbProvider {
             }
             MediaType::Series => {}
             _ => {
-                return Err(AppError::ValidationError(
+                return Err(MetadataError::ValidationError(
                     "TVDB only supports movies, series, seasons, and episodes".into(),
                 ));
             }
@@ -871,7 +881,7 @@ impl MetadataProvider for TvdbProvider {
         &self,
         external_id: &str,
         media_type: MediaType,
-    ) -> AppResult<Vec<RemoteImageResult>> {
+    ) -> ProviderResult<Vec<RemoteImageResult>> {
         if matches!(media_type, MediaType::Season | MediaType::Episode) {
             #[derive(Deserialize)]
             struct ImageData {
@@ -967,7 +977,7 @@ impl MetadataProvider for TvdbProvider {
         &self,
         external_id: &str,
         _language: Option<&str>,
-    ) -> AppResult<Vec<EpisodeCatalogEntry>> {
+    ) -> ProviderResult<Vec<EpisodeCatalogEntry>> {
         let external_id = validate_numeric_external_id(external_id, "TVDB series")?;
         let mut page = 0usize;
         let mut entries = Vec::new();
@@ -981,12 +991,14 @@ impl MetadataProvider for TvdbProvider {
             let next = response.links.next;
             let episodes = response.data.episodes;
             if episodes.is_empty() && (page > 0 || next.is_some()) {
-                return Err(AppError::BadGateway("Empty TVDB catalogue page".into()));
+                return Err(MetadataError::BadGateway(
+                    "Empty TVDB catalogue page".into(),
+                ));
             }
             if let (Some(expected), Some(actual)) = (expected_total, response.links.total_items)
                 && expected != actual
             {
-                return Err(AppError::BadGateway(
+                return Err(MetadataError::BadGateway(
                     "TVDB catalogue changed during paging".into(),
                 ));
             }
@@ -997,13 +1009,15 @@ impl MetadataProvider for TvdbProvider {
             }
             page += 1;
             if page >= 100 {
-                return Err(AppError::BadGateway(format!(
+                return Err(MetadataError::BadGateway(format!(
                     "TVDB 剧集列表分页超过上限（series {external_id}，100 页）"
                 )));
             }
         }
         if expected_total.is_some_and(|total| total != entries.len()) {
-            return Err(AppError::BadGateway("Incomplete TVDB catalogue".into()));
+            return Err(MetadataError::BadGateway(
+                "Incomplete TVDB catalogue".into(),
+            ));
         }
         entries.sort_by_key(|entry| (entry.season_number, entry.episode_number));
         Ok(entries)

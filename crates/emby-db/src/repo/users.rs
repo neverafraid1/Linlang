@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
+use crate::error::DbResult;
 use chrono::Utc;
-use emby_core::error::AppResult;
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, DerivePartialModel, EntityTrait,
@@ -45,7 +45,7 @@ fn policy_is_disabled_flag(policy: &JsonValue) -> bool {
         .unwrap_or(false)
 }
 
-pub async fn get_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<UserRow>> {
+pub async fn get_by_id(pool: &PgPool, id: Uuid) -> DbResult<Option<UserRow>> {
     let row = Users::find_by_id(id)
         .one(&orm_db(pool))
         .await
@@ -55,7 +55,7 @@ pub async fn get_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<UserRow>> {
 
 /// Returns only the fields needed when rendering a batch of related records.
 /// Avoid loading password hashes and policy JSON for session-list display.
-pub async fn get_names_by_ids(pool: &PgPool, ids: &[Uuid]) -> AppResult<Vec<(Uuid, String)>> {
+pub async fn get_names_by_ids(pool: &PgPool, ids: &[Uuid]) -> DbResult<Vec<(Uuid, String)>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -69,7 +69,7 @@ pub async fn get_names_by_ids(pool: &PgPool, ids: &[Uuid]) -> AppResult<Vec<(Uui
         .map_err(orm_err)
 }
 
-pub async fn get_by_name(pool: &PgPool, name: &str) -> AppResult<Option<UserRow>> {
+pub async fn get_by_name(pool: &PgPool, name: &str) -> DbResult<Option<UserRow>> {
     let row = Users::find()
         .filter(Expr::cust_with_values(
             "LOWER(name) = LOWER($1)",
@@ -81,7 +81,7 @@ pub async fn get_by_name(pool: &PgPool, name: &str) -> AppResult<Option<UserRow>
     Ok(row.map(model_to_row))
 }
 
-pub async fn get_all(pool: &PgPool) -> AppResult<Vec<UserRow>> {
+pub async fn get_all(pool: &PgPool) -> DbResult<Vec<UserRow>> {
     let rows = Users::find()
         .order_by_asc(Column::Name)
         .all(&orm_db(pool))
@@ -90,7 +90,7 @@ pub async fn get_all(pool: &PgPool) -> AppResult<Vec<UserRow>> {
     Ok(rows.into_iter().map(model_to_row).collect())
 }
 
-pub async fn get_public(pool: &PgPool) -> AppResult<Vec<UserRow>> {
+pub async fn get_public(pool: &PgPool) -> DbResult<Vec<UserRow>> {
     let rows = Users::find()
         .filter(Column::IsDisabled.eq(false))
         .filter(Expr::cust(
@@ -103,7 +103,7 @@ pub async fn get_public(pool: &PgPool) -> AppResult<Vec<UserRow>> {
     Ok(rows.into_iter().map(model_to_row).collect())
 }
 
-pub async fn name_exists(pool: &PgPool, name: &str) -> AppResult<bool> {
+pub async fn name_exists(pool: &PgPool, name: &str) -> DbResult<bool> {
     let count = Users::find()
         .filter(Expr::cust_with_values(
             "LOWER(name) = LOWER($1)",
@@ -131,7 +131,7 @@ query_result! {
     struct MigrationTargetUserQueryRow;
 }
 
-pub async fn list_migration_targets(pool: &PgPool) -> AppResult<Vec<MigrationTargetUserRow>> {
+pub async fn list_migration_targets(pool: &PgPool) -> DbResult<Vec<MigrationTargetUserRow>> {
     Users::find()
         .order_by_asc(Column::Name)
         .into_partial_model::<MigrationTargetUserQueryRow>()
@@ -145,7 +145,7 @@ pub async fn find_by_source_identity(
     pool: &PgPool,
     source_server_id: &str,
     source_user_id: &str,
-) -> AppResult<Option<UserRow>> {
+) -> DbResult<Option<UserRow>> {
     let row = Users::find()
         .filter(Column::SourceServerId.eq(source_server_id))
         .filter(Column::SourceUserId.eq(source_user_id))
@@ -159,7 +159,7 @@ pub async fn find_ids_by_source_identities(
     pool: &PgPool,
     source_server_id: &str,
     source_user_ids: &[String],
-) -> AppResult<HashMap<String, Uuid>> {
+) -> DbResult<HashMap<String, Uuid>> {
     if source_user_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -195,7 +195,7 @@ fn new_user(
     }
 }
 
-async fn insert_user_id(conn: &impl ConnectionTrait, model: ActiveModel) -> AppResult<Uuid> {
+async fn insert_user_id(conn: &impl ConnectionTrait, model: ActiveModel) -> DbResult<Uuid> {
     let inserted = Users::insert(model).exec(conn).await.map_err(orm_err)?;
     Ok(inserted.last_insert_id)
 }
@@ -208,7 +208,7 @@ pub async fn insert_imported(
     configuration: &JsonValue,
     source_server_id: &str,
     source_user_id: &str,
-) -> AppResult<Uuid> {
+) -> DbResult<Uuid> {
     let model = ActiveModel {
         source_server_id: Set(Some(source_server_id.to_owned())),
         source_user_id: Set(Some(source_user_id.to_owned())),
@@ -223,7 +223,7 @@ pub async fn insert(
     password_hash: &str,
     policy: &JsonValue,
     configuration: &JsonValue,
-) -> AppResult<Uuid> {
+) -> DbResult<Uuid> {
     let model = new_user(name, password_hash, policy, configuration);
     insert_user_id(&orm_db(pool), model).await
 }
@@ -237,7 +237,7 @@ pub async fn create_with_optional_playstate_copy(
     policy: &JsonValue,
     configuration: &JsonValue,
     copy_playstate_from: Option<Uuid>,
-) -> AppResult<UserRow> {
+) -> DbResult<UserRow> {
     let db = orm_db(pool);
     let insert = Users::insert(new_user(name, password_hash, policy, configuration));
     let Some(source_user_id) = copy_playstate_from else {
@@ -254,7 +254,7 @@ pub async fn create_with_optional_playstate_copy(
     Ok(model_to_row(row))
 }
 
-pub async fn update_password(pool: &PgPool, id: Uuid, password_hash: &str) -> AppResult<()> {
+pub async fn update_password(pool: &PgPool, id: Uuid, password_hash: &str) -> DbResult<()> {
     Users::update_many()
         .col_expr(Column::PasswordHash, Expr::val(password_hash.to_owned()))
         .filter(Column::Id.eq(id))
@@ -264,7 +264,7 @@ pub async fn update_password(pool: &PgPool, id: Uuid, password_hash: &str) -> Ap
     Ok(())
 }
 
-pub async fn update_policy(pool: &PgPool, id: Uuid, policy: &JsonValue) -> AppResult<()> {
+pub async fn update_policy(pool: &PgPool, id: Uuid, policy: &JsonValue) -> DbResult<()> {
     persist_user_json(&orm_db(pool), id, UserJsonUpdate::Policy(policy))
         .await
         .map(|_| ())
@@ -276,7 +276,7 @@ pub async fn ensure_authentication_provider_id(
     pool: &PgPool,
     id: Uuid,
     provider_id: &str,
-) -> AppResult<Option<UserRow>> {
+) -> DbResult<Option<UserRow>> {
     let updated = Users::update_many()
         .col_expr(
             Column::Policy,
@@ -311,7 +311,7 @@ async fn persist_user_json<C: ConnectionTrait>(
     conn: &C,
     id: Uuid,
     update: UserJsonUpdate<'_>,
-) -> AppResult<Option<UserRow>> {
+) -> DbResult<Option<UserRow>> {
     let mut upd = Users::update_many().filter(Column::Id.eq(id));
     match update {
         UserJsonUpdate::Policy(policy) => {
@@ -347,7 +347,7 @@ pub enum DeleteUserResult {
 
 const INITIAL_ADMIN_LOCK_ID: i64 = 5_274_103_641_991;
 
-async fn begin_admin_transaction(pool: &PgPool) -> AppResult<DatabaseTransaction> {
+async fn begin_admin_transaction(pool: &PgPool) -> DbResult<DatabaseTransaction> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     super::lock_int_advisory_orm(&tx, INITIAL_ADMIN_LOCK_ID).await?;
     Ok(tx)
@@ -356,7 +356,7 @@ async fn begin_admin_transaction(pool: &PgPool) -> AppResult<DatabaseTransaction
 async fn locked_user_policy(
     tx: &DatabaseTransaction,
     id: Uuid,
-) -> AppResult<Option<(bool, JsonValue)>> {
+) -> DbResult<Option<(bool, JsonValue)>> {
     Users::find_by_id(id)
         .select_only()
         .columns([Column::IsDisabled, Column::Policy])
@@ -379,7 +379,7 @@ fn user_is_active_admin(is_disabled: bool, policy: &JsonValue) -> bool {
 async fn has_other_active_admin(
     tx: &DatabaseTransaction,
     excluded_user_id: Uuid,
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     let count = Users::find()
         .filter(Column::Id.ne(excluded_user_id))
         .filter(Column::IsDisabled.eq(false))
@@ -399,7 +399,7 @@ async fn apply_policy_and_revoke_sessions_in_tx(
     policy: &JsonValue,
     revoke_all_tokens: bool,
     enabled_devices: Option<&[String]>,
-) -> AppResult<Option<UserRow>> {
+) -> DbResult<Option<UserRow>> {
     let Some(row) = persist_user_json(tx, id, UserJsonUpdate::Policy(policy)).await? else {
         return Ok(None);
     };
@@ -457,7 +457,7 @@ pub async fn update_policy_and_revoke_sessions_guarded(
     policy: &JsonValue,
     revoke_all_tokens: bool,
     enabled_devices: Option<&[String]>,
-) -> AppResult<UpdateUserPolicyResult> {
+) -> DbResult<UpdateUserPolicyResult> {
     let tx = begin_admin_transaction(pool).await?;
     let Some((current_disabled, current_policy)) = locked_user_policy(&tx, id).await? else {
         tx.rollback().await.map_err(orm_err)?;
@@ -484,7 +484,7 @@ pub async fn update_policy_and_revoke_sessions_guarded(
 
 /// Atomically read, mutate, and persist a user's `configuration` JSONB under a
 /// `FOR UPDATE` row lock.
-pub async fn update_configuration_with<F>(pool: &PgPool, id: Uuid, mutate: F) -> AppResult<bool>
+pub async fn update_configuration_with<F>(pool: &PgPool, id: Uuid, mutate: F) -> DbResult<bool>
 where
     F: FnOnce(&mut JsonValue),
 {
@@ -498,7 +498,7 @@ pub async fn update_name_and_configuration_with<F>(
     id: Uuid,
     name: Option<&str>,
     mutate: F,
-) -> AppResult<bool>
+) -> DbResult<bool>
 where
     F: FnOnce(&mut JsonValue),
 {
@@ -522,7 +522,7 @@ where
     Ok(updated.is_some())
 }
 
-pub async fn touch_login(pool: &PgPool, id: Uuid) -> AppResult<()> {
+pub async fn touch_login(pool: &PgPool, id: Uuid) -> DbResult<()> {
     Users::update_many()
         .col_expr(Column::LastLoginAt, Expr::current_timestamp())
         .col_expr(Column::LastActivityAt, Expr::current_timestamp())
@@ -537,7 +537,7 @@ async fn delete_user_and_images_in_tx(
     tx: &DatabaseTransaction,
     id: Uuid,
     user_already_locked: bool,
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     // Take FOR UPDATE before collections to serialize with the user KEY SHARE
     // locks in merge_content_keys_in_tx and new collection FK checks.
     // delete_guarded already holds this lock from locked_user_policy.
@@ -571,7 +571,7 @@ async fn delete_user_and_images_in_tx(
 
 /// Atomically delete a user and its polymorphic `images` rows, returning the
 /// removed image paths for post-commit unreferenced file cleanup.
-pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<Vec<String>> {
+pub async fn delete(pool: &PgPool, id: Uuid) -> DbResult<Vec<String>> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     let removed_images = delete_user_and_images_in_tx(&tx, id, false).await?;
     tx.commit().await.map_err(orm_err)?;
@@ -580,7 +580,7 @@ pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<Vec<String>> {
 
 /// Atomically delete a user and its polymorphic `images` rows while refusing to
 /// remove the server's last remaining active administrator.
-pub async fn delete_guarded(pool: &PgPool, id: Uuid) -> AppResult<DeleteUserResult> {
+pub async fn delete_guarded(pool: &PgPool, id: Uuid) -> DbResult<DeleteUserResult> {
     let tx = begin_admin_transaction(pool).await?;
     let Some((is_disabled, policy)) = locked_user_policy(&tx, id).await? else {
         tx.rollback().await.map_err(orm_err)?;
@@ -601,7 +601,7 @@ pub enum InitialAdminCreateResult {
     DuplicateUsername,
 }
 
-pub async fn get_policy(pool: &PgPool, id: Uuid) -> AppResult<Option<JsonValue>> {
+pub async fn get_policy(pool: &PgPool, id: Uuid) -> DbResult<Option<JsonValue>> {
     Users::find_by_id(id)
         .select_only()
         .column(Column::Policy)
@@ -611,7 +611,7 @@ pub async fn get_policy(pool: &PgPool, id: Uuid) -> AppResult<Option<JsonValue>>
         .map_err(orm_err)
 }
 
-pub async fn get_name_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<String>> {
+pub async fn get_name_by_id(pool: &PgPool, id: Uuid) -> DbResult<Option<String>> {
     Users::find_by_id(id)
         .select_only()
         .column(Column::Name)
@@ -621,7 +621,7 @@ pub async fn get_name_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<String>
         .map_err(orm_err)
 }
 
-async fn lock_forgot_password_pin_tx(pool: &PgPool) -> AppResult<DatabaseTransaction> {
+async fn lock_forgot_password_pin_tx(pool: &PgPool) -> DbResult<DatabaseTransaction> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     super::lock_text_advisory_orm(&tx, "forgot_password_pin").await?;
     Ok(tx)
@@ -629,9 +629,12 @@ async fn lock_forgot_password_pin_tx(pool: &PgPool) -> AppResult<DatabaseTransac
 
 /// Read, evaluate, and update the persisted `forgot_password_pin` JSON payload
 /// under a transaction-scoped advisory lock so concurrent requests cannot race.
-pub async fn update_password_reset_pin_state<F>(pool: &PgPool, updater: F) -> AppResult<String>
+pub async fn update_password_reset_pin_state<F, E: From<crate::DbError>>(
+    pool: &PgPool,
+    updater: F,
+) -> Result<String, E>
 where
-    F: FnOnce(Option<String>) -> AppResult<String>,
+    F: FnOnce(Option<String>) -> Result<String, E>,
 {
     let tx = lock_forgot_password_pin_tx(pool).await?;
     let existing = super::settings::get_locked_on(&tx, "forgot_password_pin").await?;
@@ -655,12 +658,12 @@ pub enum PasswordResetRedeemResult {
 }
 
 /// Atomically evaluate a password-reset PIN submission under the advisory lock.
-pub async fn redeem_password_reset_pin_state<F>(
+pub async fn redeem_password_reset_pin_state<F, E: From<crate::DbError>>(
     pool: &PgPool,
     evaluator: F,
-) -> AppResult<PasswordResetRedeemResult>
+) -> Result<PasswordResetRedeemResult, E>
 where
-    F: FnOnce(String) -> AppResult<PasswordResetRedeemDecision>,
+    F: FnOnce(String) -> Result<PasswordResetRedeemDecision, E>,
 {
     let tx = lock_forgot_password_pin_tx(pool).await?;
     let raw = super::settings::get_locked_on(&tx, "forgot_password_pin").await?;
@@ -715,7 +718,7 @@ where
     }
 }
 
-pub async fn exists_any(pool: &PgPool) -> AppResult<bool> {
+pub async fn exists_any(pool: &PgPool) -> DbResult<bool> {
     let first = Users::find()
         .select_only()
         .column(Column::Id)
@@ -734,7 +737,7 @@ pub async fn create_initial_admin(
     password_hash: &str,
     policy: &JsonValue,
     configuration: &JsonValue,
-) -> AppResult<InitialAdminCreateResult> {
+) -> DbResult<InitialAdminCreateResult> {
     let tx = begin_admin_transaction(pool).await?;
     let existing = Users::find()
         .select_only()

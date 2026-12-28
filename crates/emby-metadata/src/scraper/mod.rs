@@ -13,8 +13,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use crate::error::{MetadataError, ProviderResult};
 use emby_core::concurrency::KeyedAsyncLocks;
-use emby_core::error::{AppError, AppResult};
 
 use futures_util::{StreamExt, stream};
 use sqlx::PgPool;
@@ -697,12 +697,12 @@ async fn persist_series_episode_catalog(
 // Reject the entire batch if any coordinate is invalid or ambiguous.
 fn catalog_for_replacement(
     entries: Vec<EpisodeCatalogEntry>,
-) -> AppResult<Vec<RemoteEpisodeCatalogEntry>> {
+) -> ProviderResult<Vec<RemoteEpisodeCatalogEntry>> {
     let mut coordinates = HashSet::with_capacity(entries.len());
     for entry in &entries {
         let key = (entry.season_number, entry.episode_number);
         if key.0 < 0 || key.1 < 0 || !coordinates.insert(key) {
-            return Err(AppError::BadGateway(format!(
+            return Err(MetadataError::BadGateway(format!(
                 "Invalid or duplicate episode coordinate {key:?}"
             )));
         }
@@ -901,7 +901,7 @@ impl<'a> SeriesLookup<'a> {
         }
     }
 
-    async fn get(&self) -> AppResult<Option<&SeriesContext>> {
+    async fn get(&self) -> ProviderResult<Option<&SeriesContext>> {
         self.row
             .get_or_try_init(|| async {
                 emby_db::repo::items::series_hierarchy(self.pool, self.item_id)
@@ -910,9 +910,10 @@ impl<'a> SeriesLookup<'a> {
             })
             .await
             .map(Option::as_ref)
+            .map_err(Into::into)
     }
 
-    async fn key(&self, media_type: MediaType, provider: &str) -> AppResult<Option<String>> {
+    async fn key(&self, media_type: MediaType, provider: &str) -> ProviderResult<Option<String>> {
         let Some(row) = self.get().await? else {
             return Ok(None);
         };

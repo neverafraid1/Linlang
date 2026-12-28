@@ -143,7 +143,7 @@ async fn four_429s_return_service_unavailable() {
     let server = MockServer::start([BUSY; 4]).await;
     let tmdb = server.tmdb();
     let error = tmdb.get_collection_metadata("1", None).await.unwrap_err();
-    assert!(matches!(error, AppError::ServiceUnavailable(_)));
+    assert!(matches!(error, MetadataError::ServiceUnavailable(_)));
     let expected = "TMDB 请求触发限流（HTTP 429），请稍后重试";
     assert_eq!(error.to_string(), expected);
     assert_eq!(server.finish().await.len(), 4);
@@ -215,7 +215,10 @@ async fn tvdb_login_does_not_hold_cache_write_lock_and_cancelled_leader_yields()
     );
     assert!(futures_util::poll!(&mut second).is_pending());
     tx.send(true)?;
-    assert!(matches!(first.await, Err(AppError::ServiceUnavailable(_))));
+    assert!(matches!(
+        first.await,
+        Err(MetadataError::ServiceUnavailable(_))
+    ));
     drop(permit);
     timeout(TIMEOUT, second).await??;
     let requests = server.finish().await;
@@ -281,7 +284,7 @@ async fn tvdb_refreshes_only_once_on_repeated_401() {
     server.connect(&mut provider.http);
     let query = MetadataSearchQuery::default();
     let error = provider.search(&query).await.unwrap_err();
-    assert!(matches!(error, AppError::ValidationError(_)));
+    assert!(matches!(error, MetadataError::ValidationError(_)));
     assert!(error.to_string().contains("401"));
     assert_eq!(server.finish().await.len(), 4);
 }
@@ -333,7 +336,7 @@ async fn cancellation_aborts_429_wait_and_preserves_shared_cooldown() {
         .unwrap()
         .unwrap()
         .unwrap_err();
-    assert!(matches!(error, AppError::ServiceUnavailable(_)));
+    assert!(matches!(error, MetadataError::ServiceUnavailable(_)));
     assert!(error.to_string().contains("取消"));
     assert!(sibling.http.rate_limiter.cooldown_remaining().is_some());
     let acquire = sibling.http.rate_limiter.acquire(None);
@@ -341,7 +344,7 @@ async fn cancellation_aborts_429_wait_and_preserves_shared_cooldown() {
 }
 
 #[tokio::test]
-async fn simultaneous_clients_share_one_successful_get() -> AppResult<()> {
+async fn simultaneous_clients_share_one_successful_get() -> ProviderResult<()> {
     let server = MockServer::start([COLLECTION]).await;
     let a = server.tmdb();
     let b = server.tmdb();
@@ -358,12 +361,12 @@ async fn simultaneous_clients_share_one_successful_get() -> AppResult<()> {
 }
 
 #[tokio::test]
-async fn caches_missing_art_but_retries_invalid_json() -> AppResult<()> {
+async fn caches_missing_art_but_retries_invalid_json() -> ProviderResult<()> {
     let server = MockServer::start([(404, None, ""), (200, None, "{"), COLLECTION]).await;
     let tmdb = server.tmdb();
     for _ in 0..3 {
         let result = tmdb.get_images("1", MediaType::Movie).await;
-        assert!(matches!(result, Err(AppError::NotFound(_))));
+        assert!(matches!(result, Err(MetadataError::NotFound(_))));
     }
     assert!(tmdb.get_collection_metadata("1", None).await.is_err());
     tmdb.get_collection_metadata("1", None).await?;
@@ -387,7 +390,7 @@ async fn cancelling_waiter_leaves_leader_and_its_cache_entry_intact() -> anyhow:
     tx.send(true)?;
     assert!(matches!(
         timeout(TIMEOUT, waiter).await?,
-        Err(AppError::ServiceUnavailable(_))
+        Err(MetadataError::ServiceUnavailable(_))
     ));
     drop(permit);
     assert_eq!(leader.await?.title.as_deref(), Some("Example"));
@@ -397,7 +400,7 @@ async fn cancelling_waiter_leaves_leader_and_its_cache_entry_intact() -> anyhow:
 }
 
 #[tokio::test]
-async fn tmdb_three_episodes_share_full_season_details() -> AppResult<()> {
+async fn tmdb_three_episodes_share_full_season_details() -> ProviderResult<()> {
     let season = r#"{"season_number":1,"episodes":[
         {"id":11,"season_number":1,"episode_number":1,"name":"First","overview":"Intro",
          "air_date":"2023-06-07","runtime":45,"vote_average":8.5,"still_path":"/still.jpg",
@@ -441,7 +444,7 @@ async fn tmdb_three_episodes_share_full_season_details() -> AppResult<()> {
 }
 
 #[tokio::test]
-async fn tmdb_language_fallback_is_cached_per_season_and_fills_only_blanks() -> AppResult<()> {
+async fn tmdb_language_fallback_is_cached_per_season_and_fills_only_blanks() -> ProviderResult<()> {
     let localized = r#"{"episodes":[
         {"id":11,"episode_number":1,"name":"Uno","overview":""},
         {"id":12,"episode_number":2,"name":"","overview":"Texto"}]}"#;
@@ -480,7 +483,7 @@ async fn cancelled_leader_hands_request_to_waiter() -> anyhow::Result<()> {
     tx.send(true)?;
     assert!(matches!(
         timeout(TIMEOUT, leader).await?,
-        Err(AppError::ServiceUnavailable(_))
+        Err(MetadataError::ServiceUnavailable(_))
     ));
     drop(permit);
     let result = timeout(TIMEOUT, waiter).await??;
@@ -490,7 +493,7 @@ async fn cancelled_leader_hands_request_to_waiter() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn cached_tvdb_search_skips_reauthentication_and_separates_years() -> AppResult<()> {
+async fn cached_tvdb_search_skips_reauthentication_and_separates_years() -> ProviderResult<()> {
     let login = (200, None, r#"{"data":{"token":"session"}}"#);
     let hits = (200, None, r#"{"data":[{"tvdb_id":"42","name":"Example"}]}"#);
     let server = MockServer::start([login, hits, login, hits]).await;
@@ -519,7 +522,7 @@ async fn cached_tvdb_search_skips_reauthentication_and_separates_years() -> AppR
 }
 
 #[tokio::test]
-async fn without_response_cache_bypasses_reads_and_refreshes_shared_cache() -> AppResult<()> {
+async fn without_response_cache_bypasses_reads_and_refreshes_shared_cache() -> ProviderResult<()> {
     let first_reply = (200, None, r#"{"id":1,"name":"Stale"}"#);
     let fresh_reply = (200, None, r#"{"id":1,"name":"Fresh"}"#);
     let server = MockServer::start([first_reply, fresh_reply]).await;
@@ -562,7 +565,7 @@ async fn without_response_cache_bypasses_reads_and_refreshes_shared_cache() -> A
 }
 
 #[tokio::test]
-async fn tmdb_cross_language_and_alias_searches_clear_auto_match_threshold() -> AppResult<()> {
+async fn tmdb_cross_language_and_alias_searches_clear_auto_match_threshold() -> ProviderResult<()> {
     let zh_spirited = (
         200,
         None,
@@ -671,8 +674,8 @@ async fn tmdb_cross_language_and_alias_searches_clear_auto_match_threshold() -> 
 }
 
 #[tokio::test]
-async fn tvdb_search_matches_chinese_translations_aliases_and_preserves_remote_ids() -> AppResult<()>
-{
+async fn tvdb_search_matches_chinese_translations_aliases_and_preserves_remote_ids()
+-> ProviderResult<()> {
     let login = (200, None, r#"{"data":{"token":"session"}}"#);
     let hits = (
         200,

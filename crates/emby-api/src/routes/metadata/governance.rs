@@ -10,10 +10,10 @@ use emby_dto::admin::{
 
 use super::*;
 
-fn library_scope(value: Option<&str>) -> AppResult<Option<i64>> {
+fn library_scope(value: Option<&str>) -> ApiResult<Option<i64>> {
     value
         .map(|id| {
-            parse_media_id(id).ok_or_else(|| AppError::ValidationError("Invalid LibraryId".into()))
+            parse_media_id(id).ok_or_else(|| ApiError::ValidationError("Invalid LibraryId".into()))
         })
         .transpose()
 }
@@ -28,7 +28,7 @@ fn names(value: Option<String>) -> Option<Vec<String>> {
     })
 }
 
-fn issue_query(q: MetadataIssueQuery) -> AppResult<ItemQuery> {
+fn issue_query(q: MetadataIssueQuery) -> ApiResult<ItemQuery> {
     let issue_filter = match q.issue_filter.unwrap_or(MetadataIssueFilter::All) {
         MetadataIssueFilter::All => None,
         MetadataIssueFilter::Unmatched => Some(MetadataIssue::Unmatched),
@@ -42,7 +42,7 @@ fn issue_query(q: MetadataIssueQuery) -> AppResult<ItemQuery> {
         Some(value) => {
             let kind = items::canonical_item_type(value);
             if !types.contains(&kind.as_str()) {
-                return Err(AppError::ValidationError("Invalid ItemType".into()));
+                return Err(ApiError::ValidationError("Invalid ItemType".into()));
             }
             vec![kind]
         }
@@ -123,7 +123,7 @@ pub(super) async fn list_metadata_issues(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<MetadataIssueQuery>,
-) -> AppResult<Json<MetadataIssuePage>> {
+) -> ApiResult<Json<MetadataIssuePage>> {
     require_admin(&auth)?;
     let mut query = issue_query(q)?;
     let flags = state.search_sort_flags().await;
@@ -157,7 +157,7 @@ pub(super) async fn retry_failed(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<MetadataRetryRequest>,
     body: Option<Json<MetadataRetryRequest>>,
-) -> AppResult<Json<MetadataRetryResult>> {
+) -> ApiResult<Json<MetadataRetryResult>> {
     require_admin(&auth)?;
     let request = body.map(|Json(value)| value).unwrap_or_default();
     let library_id = library_scope(request.library_id.or(query.library_id).as_deref())?;
@@ -165,7 +165,7 @@ pub(super) async fn retry_failed(
         None | Some(MetadataIssueFilter::All) => None,
         Some(MetadataIssueFilter::Failed) => Some("failed"),
         Some(MetadataIssueFilter::NoMatch) => Some("no_match"),
-        _ => return Err(AppError::ValidationError("Invalid retry filter".into())),
+        _ => return Err(ApiError::ValidationError("Invalid retry filter".into())),
     };
     let enqueued_count =
         scrape_tracking::retry_failed_scrapes(&state.db, library_id, status).await?;

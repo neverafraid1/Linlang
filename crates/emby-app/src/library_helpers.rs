@@ -1,9 +1,7 @@
 //! Library options and path validation shared by virtual folders and imports.
 
-use emby_core::{
-    error::{AppError, AppResult},
-    library_options::effective_library_options,
-};
+use crate::error::{AppError, AppResult};
+use emby_core::library_options::effective_library_options;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -47,11 +45,11 @@ pub fn create_library_options(options: Option<&Value>, collection_type: &str) ->
 }
 
 fn create_path_error(path: &str) -> AppError {
-    AppError::plain_text_status(400, format!("The specified path does not exist: {path}."))
+    AppError::LibraryPathMissing(path.into())
 }
 
 fn added_path_not_found_error(path: &str) -> AppError {
-    AppError::plain_text_status(404, format!("找不到文件 “{path}” 。"))
+    AppError::AddedPathMissing(path.into())
 }
 
 pub fn library_paths(paths: &Value) -> Vec<String> {
@@ -210,12 +208,7 @@ async fn validate_library_directory(path: &str, not_found: fn(&str) -> AppError)
             Err(not_found(path))
         }
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            Err(AppError::plain_text_status(
-                403,
-                format!(
-                    "Permission denied while accessing media path: {path}. Check the container MEDIA_GID/group_add setting."
-                ),
-            ))
+            Err(AppError::LibraryPermissionDenied(path.into()))
         }
         Err(error) => {
             tracing::warn!(path, kind = ?error.kind(), %error, "Filesystem error while validating media library path");

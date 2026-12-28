@@ -4,7 +4,7 @@ pub(super) async fn get_movie_recommendations(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<BrowseQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let user_id = user_id_from_query(&auth, q.user_id.as_deref())?;
     let category_limit = parse_recommendation_limit(q.category_limit.as_deref())?.unwrap_or(3);
     if category_limit <= 0 {
@@ -38,7 +38,7 @@ pub(super) async fn get_movie_recommendations(
                 .map(|policy| (policy.inclusive, &policy.tags)),
         }))
         .map_err(|error| {
-            AppError::InternalError(format!("Cannot encode recommendations cache key: {error}"))
+            ApiError::InternalError(format!("Cannot encode recommendations cache key: {error}"))
         })?;
         format!(
             "movie-recommendations:{user_id}:rating={rating_limit:?}:query={}:libraries={}",
@@ -165,10 +165,10 @@ pub(super) struct RecommendationPerson {
 // media query bounded for users with long playback histories.
 const RECOMMENDATION_RECENT_SOURCE_LIMIT: i64 = 50;
 
-pub(super) fn parse_recommendation_limit(value: Option<&str>) -> AppResult<Option<i32>> {
+pub(super) fn parse_recommendation_limit(value: Option<&str>) -> ApiResult<Option<i32>> {
     value
         .map(|value| {
-            value.parse::<i32>().map_err(|_| AppError::PlainText {
+            value.parse::<i32>().map_err(|_| ApiError::PlainText {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 message: format!("The input string '{value}' was not in a correct format."),
             })
@@ -176,7 +176,7 @@ pub(super) fn parse_recommendation_limit(value: Option<&str>) -> AppResult<Optio
         .transpose()
 }
 
-pub(super) fn validate_recommendation_parent_id(value: &str) -> AppResult<()> {
+pub(super) fn validate_recommendation_parent_id(value: &str) -> ApiResult<()> {
     if is_well_formed_media_id(value) {
         return Ok(());
     }
@@ -187,7 +187,7 @@ async fn recommendation_source_rows(
     state: &ApiState,
     user_id: Uuid,
     access: &UserAccessContext,
-) -> AppResult<Vec<emby_db::models::MediaItemRow>> {
+) -> ApiResult<Vec<emby_db::models::MediaItemRow>> {
     let ids = emby_db::repo::playstate::get_recently_played_item_ids_for_user(
         &state.db,
         user_id,
@@ -228,7 +228,7 @@ async fn recommendation_source_rows(
 async fn recommendation_fallback_rows(
     state: &ApiState,
     access: &UserAccessContext,
-) -> AppResult<Vec<emby_db::models::MediaItemRow>> {
+) -> ApiResult<Vec<emby_db::models::MediaItemRow>> {
     let mut query = ItemQuery {
         item_type: Some("Movie".into()),
         collapse_media_versions: true,

@@ -1,6 +1,7 @@
 //! Administrator-only HTTP routes for the library & collection cover generator
 //! (`/Linlang/CoverGenerator/*`).
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     body::{Body, Bytes},
@@ -18,7 +19,6 @@ use emby_app::cover_generator::{
     preview_request_to_params, preview_target_cover, save_custom_font,
     update_config as save_updated_config,
 };
-use emby_core::error::{AppError, AppResult};
 use emby_dto::admin::cover_generator::{
     CoverBatchGenerateRequest, CoverBatchGenerateResponse, CoverFontInfoDto,
     CoverFontUploadResponse, CoverGenerateRequest, CoverGenerateResponse,
@@ -79,7 +79,7 @@ struct JsonFontUploadPayload {
 async fn get_config(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<Json<CoverGeneratorConfigResponse>> {
+) -> ApiResult<Json<CoverGeneratorConfigResponse>> {
     require_admin(&auth)?;
     let cfg = load_config(&state).await?;
     let targets = list_targets(&state, &cfg).await?;
@@ -91,7 +91,7 @@ async fn update_config(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<UpdateCoverGeneratorConfigRequest>,
-) -> AppResult<Json<CoverGeneratorConfigResponse>> {
+) -> ApiResult<Json<CoverGeneratorConfigResponse>> {
     require_admin(&auth)?;
     let cfg = save_updated_config(&state, body).await?;
     let targets = list_targets(&state, &cfg).await?;
@@ -103,7 +103,7 @@ async fn preview_cover(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<CoverPreviewRequest>,
-) -> AppResult<Response> {
+) -> ApiResult<Response> {
     require_admin(&auth)?;
     let params = preview_request_to_params(body)?;
     let rendered = preview_target_cover(&state, params).await?;
@@ -126,7 +126,7 @@ async fn preview_cover(
     }
 
     builder.body(Body::from(rendered.bytes)).map_err(|error| {
-        AppError::InternalError(format!("Failed to build preview response: {error}"))
+        ApiError::InternalError(format!("Failed to build preview response: {error}"))
     })
 }
 
@@ -134,7 +134,7 @@ async fn generate_cover(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<CoverGenerateRequest>,
-) -> AppResult<Json<CoverGenerateResponse>> {
+) -> ApiResult<Json<CoverGenerateResponse>> {
     require_admin(&auth)?;
     let params = generate_request_to_params(body)?;
     let outcome = generate_and_apply_cover(&state, params).await?;
@@ -145,7 +145,7 @@ async fn generate_batch(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<CoverBatchGenerateRequest>,
-) -> AppResult<Json<CoverBatchGenerateResponse>> {
+) -> ApiResult<Json<CoverBatchGenerateResponse>> {
     require_admin(&auth)?;
     let outcome = generate_batch_covers(&state, body.target_keys, body.force, None, None).await?;
     Ok(Json(batch_outcome_to_dto(outcome)))
@@ -154,7 +154,7 @@ async fn generate_batch(
 async fn list_fonts(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<Json<Vec<CoverFontInfoDto>>> {
+) -> ApiResult<Json<Vec<CoverFontInfoDto>>> {
     require_admin(&auth)?;
     let fonts = list_available_cover_fonts(&state.config.data_dir).await?;
     Ok(Json(fonts.into_iter().map(font_info_to_dto).collect()))
@@ -165,7 +165,7 @@ async fn upload_font(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<FontUploadQuery>,
     request: Request,
-) -> AppResult<Json<CoverFontUploadResponse>> {
+) -> ApiResult<Json<CoverFontUploadResponse>> {
     require_admin(&auth)?;
     let (filename, bytes) = extract_font_upload(&query, request).await?;
     let saved = save_custom_font(&state.config.data_dir, &filename, bytes).await?;
@@ -178,7 +178,7 @@ async fn delete_font(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(filename): Path<String>,
-) -> AppResult<StatusCode> {
+) -> ApiResult<StatusCode> {
     require_admin(&auth)?;
     let deleted_font_id = delete_custom_font(&state.config.data_dir, &filename).await?;
     cleanup_deleted_font_references(&state, &deleted_font_id).await?;
@@ -188,7 +188,7 @@ async fn delete_font(
 async fn extract_font_upload(
     query: &FontUploadQuery,
     request: Request,
-) -> AppResult<(String, Vec<u8>)> {
+) -> ApiResult<(String, Vec<u8>)> {
     let mime = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -209,11 +209,11 @@ async fn extract_font_upload(
 async fn extract_multipart_font_upload(
     query: &FontUploadQuery,
     request: Request,
-) -> AppResult<(String, Vec<u8>)> {
+) -> ApiResult<(String, Vec<u8>)> {
     let mut form = Multipart::from_request(request, &())
         .await
         .map_err(|error| {
-            AppError::ValidationError(format!("Invalid multipart font upload: {error}"))
+            ApiError::ValidationError(format!("Invalid multipart font upload: {error}"))
         })?;
 
     let mut text_filename: Option<String> = None;
@@ -221,7 +221,7 @@ async fn extract_multipart_font_upload(
     let mut file_bytes: Option<Vec<u8>> = None;
 
     while let Some(field) = form.next_field().await.map_err(|error| {
-        AppError::ValidationError(format!("Cannot read font upload field: {error}"))
+        ApiError::ValidationError(format!("Cannot read font upload field: {error}"))
     })? {
         let is_filename_field = field.file_name().is_none()
             && field
@@ -230,7 +230,7 @@ async fn extract_multipart_font_upload(
         if is_filename_field {
             let raw = read_bounded_stream(field, MAX_FILENAME_FIELD_BYTES).await?;
             let parsed = String::from_utf8(raw).map_err(|_| {
-                AppError::ValidationError("Font filename field must be valid UTF-8".into())
+                ApiError::ValidationError("Font filename field must be valid UTF-8".into())
             })?;
             let trimmed = parsed.trim();
             if !trimmed.is_empty() {
@@ -246,7 +246,7 @@ async fn extract_multipart_font_upload(
             continue;
         }
         if file_bytes.is_some() {
-            return Err(AppError::ValidationError(
+            return Err(ApiError::ValidationError(
                 "Expected a single font file in multipart upload".into(),
             ));
         }
@@ -255,29 +255,29 @@ async fn extract_multipart_font_upload(
     }
 
     let bytes = file_bytes
-        .ok_or_else(|| AppError::ValidationError("Missing font file in multipart upload".into()))?;
+        .ok_or_else(|| ApiError::ValidationError("Missing font file in multipart upload".into()))?;
     let filename = file_filename
         .or(text_filename)
         .or_else(|| query.filename.clone())
-        .ok_or_else(|| AppError::ValidationError("Font filename is required".into()))?;
+        .ok_or_else(|| ApiError::ValidationError("Font filename is required".into()))?;
     Ok((filename, bytes))
 }
 
-async fn extract_json_font_upload(request: Request) -> AppResult<(String, Vec<u8>)> {
+async fn extract_json_font_upload(request: Request) -> ApiResult<(String, Vec<u8>)> {
     let body = axum::body::to_bytes(request.into_body(), MAX_FONT_UPLOAD_BODY_BYTES)
         .await
         .map_err(|error| {
-            AppError::ValidationError(format!("Cannot read font upload body: {error}"))
+            ApiError::ValidationError(format!("Cannot read font upload body: {error}"))
         })?;
     let mut payload: JsonFontUploadPayload = serde_json::from_slice(&body)
-        .map_err(|error| AppError::ValidationError(format!("Invalid font upload JSON: {error}")))?;
+        .map_err(|error| ApiError::ValidationError(format!("Invalid font upload JSON: {error}")))?;
     drop(body);
     payload.data_base64.retain(|c| !c.is_whitespace());
     let decoded = general_purpose::STANDARD
         .decode(payload.data_base64.as_bytes())
-        .map_err(|_| AppError::ValidationError("Invalid base64 font payload".into()))?;
+        .map_err(|_| ApiError::ValidationError("Invalid base64 font payload".into()))?;
     if decoded.len() > MAX_FONT_FILE_BYTES {
-        return Err(AppError::ValidationError(format!(
+        return Err(ApiError::ValidationError(format!(
             "Font file exceeds the {} MiB limit",
             MAX_FONT_FILE_BYTES / 1024 / 1024
         )));
@@ -288,7 +288,7 @@ async fn extract_json_font_upload(request: Request) -> AppResult<(String, Vec<u8
 async fn extract_raw_font_upload(
     query: &FontUploadQuery,
     request: Request,
-) -> AppResult<(String, Vec<u8>)> {
+) -> ApiResult<(String, Vec<u8>)> {
     let header_filename = request
         .headers()
         .get("x-font-filename")
@@ -297,7 +297,7 @@ async fn extract_raw_font_upload(
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
     let filename = query.filename.clone().or(header_filename).ok_or_else(|| {
-        AppError::ValidationError("Font filename query parameter is required".into())
+        ApiError::ValidationError("Font filename query parameter is required".into())
     })?;
     let bytes =
         read_bounded_stream(request.into_body().into_data_stream(), MAX_FONT_FILE_BYTES).await?;
@@ -307,11 +307,11 @@ async fn extract_raw_font_upload(
 async fn read_bounded_stream<E: std::fmt::Display>(
     mut stream: impl Stream<Item = Result<Bytes, E>> + Unpin,
     max_bytes: usize,
-) -> AppResult<Vec<u8>> {
+) -> ApiResult<Vec<u8>> {
     let mut out = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| {
-            AppError::ValidationError(format!("Cannot read font upload stream: {error}"))
+            ApiError::ValidationError(format!("Cannot read font upload stream: {error}"))
         })?;
         if out.len().saturating_add(chunk.len()) > max_bytes {
             let limit_label = if max_bytes >= 1024 * 1024 {
@@ -319,7 +319,7 @@ async fn read_bounded_stream<E: std::fmt::Display>(
             } else {
                 format!("{max_bytes} bytes")
             };
-            return Err(AppError::ValidationError(format!(
+            return Err(ApiError::ValidationError(format!(
                 "Upload payload exceeds the {limit_label} limit"
             )));
         }

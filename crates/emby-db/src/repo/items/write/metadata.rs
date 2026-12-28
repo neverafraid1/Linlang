@@ -16,7 +16,7 @@ async fn sync_canonical_keys_in_tx_orm(
     tx: &DatabaseTransaction,
     canonical: &CanonicalVersion,
     replace_provider_ids: bool,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let mut entities = vec![canonical.entity_id];
     entities.extend_from_slice(&canonical.locked_descendant_entity_ids);
     entities.sort_unstable();
@@ -47,7 +47,7 @@ fn provider_ids_value(ids: &JsonValue, replace: bool) -> Expr {
 /// Persist metadata and return the version that remains addressable after
 /// identity resolution. For normal files this is `id`; a duplicate synthetic
 /// Series/Season is collapsed into the canonical hierarchy version.
-pub async fn update_metadata(pool: &PgPool, id: i64, row: &MediaItemUpdate) -> AppResult<i64> {
+pub async fn update_metadata(pool: &PgPool, id: i64, row: &MediaItemUpdate) -> DbResult<i64> {
     let write = update_metadata_with_status(&orm_db(pool), id, row, false).await?;
     Ok(write.version_id)
 }
@@ -60,7 +60,7 @@ impl MediaItemUpdate {
         pool: &PgPool,
         id: i64,
         _hierarchy: bool,
-    ) -> AppResult<MigrationWrite> {
+    ) -> DbResult<MigrationWrite> {
         update_metadata_with_status(&orm_db(pool), id, self, true).await
     }
 }
@@ -70,7 +70,7 @@ async fn update_metadata_with_status(
     id: i64,
     row: &MediaItemUpdate,
     abort_if_source_locked: bool,
-) -> AppResult<MigrationWrite> {
+) -> DbResult<MigrationWrite> {
     let provider_ids_obj = row.provider_ids.as_ref().filter(|v| v.is_object());
     let replace_provider_ids = row.replace_provider_ids && provider_ids_obj.is_some();
     let will_sync_key = provider_ids_obj.is_some()
@@ -147,7 +147,7 @@ async fn update_metadata_with_status(
         });
     }
 
-    Err(AppError::InternalError(
+    Err(DbError::InternalError(
         "Canonical entity target changed repeatedly while updating metadata".into(),
     ))
 }
@@ -237,7 +237,7 @@ pub(super) async fn write_entity_metadata(
     row: &MediaItemUpdate,
     provider_ids: Option<&JsonValue>,
     replace: bool,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let current = MediaEntities::find_by_id(entity_id)
         .select_only()
         .columns([
@@ -291,9 +291,9 @@ pub async fn apply_manual_identification(
     pool: &PgPool,
     id: i64,
     provider_ids: &JsonValue,
-) -> AppResult<Option<(i64, Vec<i64>)>> {
+) -> DbResult<Option<(i64, Vec<i64>)>> {
     if !provider_ids.is_object() {
-        return Err(AppError::ValidationError(
+        return Err(DbError::ValidationError(
             "provider_ids must be a JSON object".into(),
         ));
     }
@@ -354,7 +354,7 @@ pub async fn apply_manual_identification(
         )));
     }
 
-    Err(AppError::InternalError(
+    Err(DbError::InternalError(
         "Canonical entity target changed repeatedly while applying manual identification".into(),
     ))
 }
@@ -365,7 +365,7 @@ pub async fn apply_manual_identification(
 /// Metadata entities may be shared by multiple physical presentations. In
 /// that case detach only the current presentation first, so repairing one
 /// scanner grouping cannot erase another directory's trusted identity.
-pub async fn reset_provider_identity_for_version(pool: &PgPool, id: i64) -> AppResult<bool> {
+pub async fn reset_provider_identity_for_version(pool: &PgPool, id: i64) -> DbResult<bool> {
     let LockedReset {
         transaction,
         presentation_id,

@@ -10,12 +10,12 @@ impl TranscodeManager {
         device_id: String,
         item_id: String,
         user_id: Option<Uuid>,
-    ) -> AppResult<DirectTranscodeStream> {
+    ) -> MediaResult<DirectTranscodeStream> {
         let session_lock = self.session_locks.lock_for(session_id.clone());
         let _gate = session_lock.lock().await;
         let caller_uid = user_id.unwrap_or_else(Uuid::nil);
         if self.session_owned_by_other_caller(&session_id, caller_uid, &device_id) {
-            return Err(AppError::Forbidden(
+            return Err(MediaError::Forbidden(
                 "PlaySessionId belongs to another active session".into(),
             ));
         }
@@ -30,12 +30,12 @@ impl TranscodeManager {
             .stderr(std::process::Stdio::piped());
         let mut child = command
             .spawn()
-            .map_err(|e| AppError::TranscodeError(format!("Failed to spawn FFmpeg: {e}")))?;
+            .map_err(|e| MediaError::TranscodeError(format!("Failed to spawn FFmpeg: {e}")))?;
 
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| AppError::TranscodeError("FFmpeg stdout unavailable".into()))?;
+            .ok_or_else(|| MediaError::TranscodeError("FFmpeg stdout unavailable".into()))?;
 
         // Spawn stderr monitor
         if let Some(stderr) = child.stderr.take() {

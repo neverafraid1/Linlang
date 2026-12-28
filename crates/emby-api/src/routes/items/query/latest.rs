@@ -40,7 +40,7 @@ async fn configure_latest_virtual_library_query(
     include_item_types: Option<&str>,
     group_items: bool,
     query: &mut ItemQuery,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let mapped_types = latest_virtual_types(include_item_types, group_items);
     if mapped_types.len() == 1 {
         query.item_type = mapped_types.into_iter().next();
@@ -117,7 +117,7 @@ async fn latest_external_list_items(
     user_id: Uuid,
     q: &LatestQuery,
     group_items: bool,
-) -> AppResult<Vec<Value>> {
+) -> ApiResult<Vec<Value>> {
     let mapped_types = latest_virtual_types(q.include_item_types.as_deref(), group_items);
     let filters = crate::routes::external_lists::ExternalListEvalFilters {
         include_item_types: mapped_types,
@@ -152,7 +152,7 @@ pub(in crate::routes::items) async fn get_latest_items(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id_str): Path<String>,
     Query(q): Query<LatestQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let user_id = authorized_item_path_user_id(&auth, &user_id_str)?;
     let mut query = ItemQuery {
         user_id: Some(user_id),
@@ -246,7 +246,7 @@ pub(in crate::routes::items) async fn get_latest_items(
             "CanDownload": access.can_download,
         }))
         .map_err(|error| {
-            AppError::InternalError(format!("Cannot encode latest-items cache key: {error}"))
+            ApiError::InternalError(format!("Cannot encode latest-items cache key: {error}"))
         })?;
         Some(format!(
             "latest-items:{user_id}:{}",
@@ -268,7 +268,7 @@ pub(in crate::routes::items) async fn get_latest_items(
         }
         .finalize_rows(&state, result.items, user_id, None, &access, None)
         .await?;
-        Ok::<_, AppError>(Value::Array(items))
+        Ok::<_, ApiError>(Value::Array(items))
     };
     let value = match cache_key.as_deref() {
         Some(cache_key) => {

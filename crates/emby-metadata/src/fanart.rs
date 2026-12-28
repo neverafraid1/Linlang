@@ -5,9 +5,9 @@
 
 use std::sync::Arc;
 
+use crate::error::ProviderResult;
 use async_trait::async_trait;
 use emby_core::concurrency::ProviderRateLimiter;
-use emby_core::error::AppResult;
 use reqwest::Method;
 use serde_json::Value;
 
@@ -63,7 +63,7 @@ impl FanartProvider {
         }
     }
 
-    async fn get_json(&self, path: &str) -> AppResult<Value> {
+    async fn get_json(&self, path: &str) -> ProviderResult<Value> {
         let request = self
             .http
             .send_with_rate_limit_retry(Method::GET, path, |request| {
@@ -90,7 +90,10 @@ impl MetadataProvider for FanartProvider {
         )
     }
 
-    async fn search(&self, _query: &MetadataSearchQuery) -> AppResult<Vec<MetadataSearchResult>> {
+    async fn search(
+        &self,
+        _query: &MetadataSearchQuery,
+    ) -> ProviderResult<Vec<MetadataSearchResult>> {
         Ok(vec![])
     }
 
@@ -99,7 +102,7 @@ impl MetadataProvider for FanartProvider {
         _external_id: &str,
         _media_type: MediaType,
         _language: Option<&str>,
-    ) -> AppResult<MetadataResult> {
+    ) -> ProviderResult<MetadataResult> {
         Ok(MetadataResult::default())
     }
 
@@ -107,7 +110,7 @@ impl MetadataProvider for FanartProvider {
         &self,
         external_id: &str,
         media_type: MediaType,
-    ) -> AppResult<Vec<RemoteImageResult>> {
+    ) -> ProviderResult<Vec<RemoteImageResult>> {
         let hierarchy = external_id.split(':').collect::<Vec<_>>();
         let series_id = hierarchy.first().copied().unwrap_or(external_id);
         let season_number = hierarchy.get(1).and_then(|value| value.parse::<i32>().ok());

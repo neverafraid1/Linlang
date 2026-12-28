@@ -15,7 +15,7 @@ pub(super) async fn project_chart_page(
     preloaded: Option<&ListUserData>,
     page_entries: Vec<ChartEntry>,
     options: ItemListOptions<'_>,
-) -> AppResult<Vec<Value>> {
+) -> ApiResult<Vec<Value>> {
     let mut local_indices = Vec::new();
     let mut local_rows = Vec::new();
     let mut slots: Vec<Option<Value>> = vec![None; page_entries.len()];
@@ -240,7 +240,7 @@ pub(crate) async fn virtual_item_detail_json(
     user_id: Uuid,
     is_admin: bool,
     item_id: i64,
-) -> AppResult<Option<Value>> {
+) -> ApiResult<Option<Value>> {
     let Some((item, list)) =
         emby_db::repo::external_lists::get_item_by_id(&state.db, item_id).await?
     else {

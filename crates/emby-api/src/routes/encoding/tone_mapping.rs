@@ -3,7 +3,7 @@ use super::*;
 pub(super) async fn get_tone_map_options(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let defaults = tone_map_options_defaults();
     let options = saved_encoding_options(&state, "encoding_tone_map_options", &defaults).await?;
@@ -16,7 +16,7 @@ pub(super) async fn get_tone_map_options(
 pub(super) async fn get_full_tone_map_options(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     tone_map_options_container(&state).await
 }
@@ -24,7 +24,7 @@ pub(super) async fn get_full_tone_map_options(
 pub(super) async fn get_public_tone_map_options(
     State(state): State<ApiState>,
     Extension(_auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     tone_map_options_container(&state).await
 }
 
@@ -32,7 +32,7 @@ pub(super) async fn update_tone_map_options(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     body: Bytes,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let defaults = tone_map_options_defaults();
     save_encoding_options(
         &state,
@@ -77,7 +77,7 @@ fn operating_system() -> &'static str {
     }
 }
 
-async fn tone_map_options_container(state: &ApiState) -> AppResult<Json<Value>> {
+async fn tone_map_options_container(state: &ApiState) -> ApiResult<Json<Value>> {
     let visibility = tone_map_visibility();
     let defaults = tone_map_options_defaults();
     let options = tone_map_options_with_visibility(

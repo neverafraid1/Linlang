@@ -2,8 +2,8 @@
 
 use std::collections::HashSet;
 
+use crate::error::DbResult;
 use chrono::{DateTime, Utc};
-use emby_core::error::AppResult;
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
@@ -127,7 +127,7 @@ pub async fn create_with_id(
     id: Uuid,
     scope: &str,
     source_url: &str,
-) -> AppResult<EmbyImportJobRow> {
+) -> DbResult<EmbyImportJobRow> {
     let db = orm_db(pool);
     let inserted = EmbyImportJobs::insert(JobActiveModel {
         id: Set(id),
@@ -142,7 +142,7 @@ pub async fn create_with_id(
     Ok(inserted.into())
 }
 
-pub async fn mark_running(pool: &PgPool, id: Uuid) -> AppResult<bool> {
+pub async fn mark_running(pool: &PgPool, id: Uuid) -> DbResult<bool> {
     let db = orm_db(pool);
     let res = EmbyImportJobs::update_many()
         .col_expr(JobCol::State, Expr::val("Running"))
@@ -156,7 +156,7 @@ pub async fn mark_running(pool: &PgPool, id: Uuid) -> AppResult<bool> {
     Ok(res.rows_affected > 0)
 }
 
-pub async fn mark_failed(pool: &PgPool, id: Uuid, error: &str) -> AppResult<()> {
+pub async fn mark_failed(pool: &PgPool, id: Uuid, error: &str) -> DbResult<()> {
     let db = orm_db(pool);
     EmbyImportJobs::update_many()
         .col_expr(JobCol::State, Expr::val("Failed"))
@@ -171,7 +171,7 @@ pub async fn mark_failed(pool: &PgPool, id: Uuid, error: &str) -> AppResult<()> 
     Ok(())
 }
 
-pub async fn mark_cancelled(pool: &PgPool, id: Uuid, message: &str) -> AppResult<bool> {
+pub async fn mark_cancelled(pool: &PgPool, id: Uuid, message: &str) -> DbResult<bool> {
     Ok(cancel_jobs(pool, Some(id), None, message, None).await? > 0)
 }
 
@@ -180,7 +180,7 @@ pub async fn finish_cancelled_with_progress(
     pool: &PgPool,
     id: Uuid,
     progress: &ProgressUpdate<'_>,
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     let affected = cancel_jobs(
         pool,
         Some(id),
@@ -200,7 +200,7 @@ async fn cancel_jobs(
     error: Option<&str>,
     message: &str,
     progress: Option<&ProgressUpdate<'_>>,
-) -> AppResult<u64> {
+) -> DbResult<u64> {
     let db = orm_db(pool);
     let tx = db.begin().await.map_err(orm_err)?;
 
@@ -252,7 +252,7 @@ fn progress_count(count: usize) -> i64 {
     i64::try_from(count).unwrap_or(i64::MAX)
 }
 
-pub async fn update(pool: &PgPool, id: Uuid, progress: ProgressUpdate<'_>) -> AppResult<()> {
+pub async fn update(pool: &PgPool, id: Uuid, progress: ProgressUpdate<'_>) -> DbResult<()> {
     let state = if progress.done {
         if progress.cancelled {
             "Cancelled"
@@ -306,7 +306,7 @@ pub async fn update(pool: &PgPool, id: Uuid, progress: ProgressUpdate<'_>) -> Ap
     Ok(())
 }
 
-pub async fn list(pool: &PgPool) -> AppResult<Vec<EmbyImportJobRow>> {
+pub async fn list(pool: &PgPool) -> DbResult<Vec<EmbyImportJobRow>> {
     let db = orm_db(pool);
     let rows = EmbyImportJobs::find()
         .order_by_desc(JobCol::CreatedAt)
@@ -320,7 +320,7 @@ pub async fn register_libraries(
     pool: &PgPool,
     job_id: Uuid,
     libraries: &[ImportLibrary<'_>],
-) -> AppResult<()> {
+) -> DbResult<()> {
     if libraries.is_empty() {
         return Ok(());
     }
@@ -369,7 +369,7 @@ pub async fn mark_library_running(
     pool: &PgPool,
     job_id: Uuid,
     source_library_id: &str,
-) -> AppResult<()> {
+) -> DbResult<()> {
     update_library_state(pool, job_id, source_library_id, "Running", None).await
 }
 
@@ -377,7 +377,7 @@ pub async fn mark_library_completed(
     pool: &PgPool,
     job_id: Uuid,
     source_library_id: &str,
-) -> AppResult<()> {
+) -> DbResult<()> {
     update_library_state(pool, job_id, source_library_id, "Completed", None).await
 }
 
@@ -386,7 +386,7 @@ pub async fn mark_library_failed(
     job_id: Uuid,
     source_library_id: &str,
     error: &str,
-) -> AppResult<()> {
+) -> DbResult<()> {
     update_library_state(pool, job_id, source_library_id, "Failed", Some(error)).await
 }
 
@@ -396,7 +396,7 @@ async fn update_library_state(
     source_library_id: &str,
     state: &str,
     error: Option<&str>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let db = orm_db(pool);
     EmbyImportJobLibraries::update_many()
         .col_expr(LibCol::State, Expr::val(state.to_owned()))
@@ -413,7 +413,7 @@ async fn update_library_state(
 pub async fn list_libraries(
     pool: &PgPool,
     job_ids: &[Uuid],
-) -> AppResult<Vec<EmbyImportJobLibraryRow>> {
+) -> DbResult<Vec<EmbyImportJobLibraryRow>> {
     if job_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -429,7 +429,7 @@ pub async fn list_libraries(
 
 /// A detached job cannot safely resume because its API key intentionally is
 /// never persisted.  Make the interruption explicit after a process restart.
-pub async fn cancel_interrupted(pool: &PgPool) -> AppResult<u64> {
+pub async fn cancel_interrupted(pool: &PgPool) -> DbResult<u64> {
     cancel_jobs(
         pool,
         None,
@@ -440,7 +440,7 @@ pub async fn cancel_interrupted(pool: &PgPool) -> AppResult<u64> {
     .await
 }
 
-pub async fn delete_finished(pool: &PgPool, job_id: Uuid) -> AppResult<bool> {
+pub async fn delete_finished(pool: &PgPool, job_id: Uuid) -> DbResult<bool> {
     let db = orm_db(pool);
     let res = EmbyImportJobs::delete_many()
         .filter(JobCol::Id.eq(job_id))

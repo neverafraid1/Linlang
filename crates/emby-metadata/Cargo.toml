@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+thiserror.workspace = true
 emby-core = { path = "../emby-core" }
 emby-db = { path = "../emby-db" }
 emby-scanner = { path = "../emby-scanner" }

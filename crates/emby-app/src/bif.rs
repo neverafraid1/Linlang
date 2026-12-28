@@ -1,9 +1,7 @@
 //! Library access checks and cached BIF preview lookup.
 
-use emby_core::{
-    error::{AppError, AppResult},
-    state::AppState,
-};
+use crate::error::{AppError, AppResult};
+use emby_core::state::AppState;
 use uuid::Uuid;
 
 pub use emby_media::bif::{BifAsset, BifFrame, BifManifest, empty_bif_bytes};
@@ -39,10 +37,7 @@ pub async fn accessible_bif_item(
 
 fn parse_bif_item_id(id: &str) -> AppResult<Option<i64>> {
     if !is_well_formed_media_id(id) {
-        return Err(AppError::plain_text_status(
-            500,
-            "Unrecognized Guid format.",
-        ));
+        return Err(AppError::InvalidBifId);
     }
     Ok(parse_media_id(id))
 }
@@ -72,8 +67,7 @@ mod tests {
         }
         assert!(matches!(
             parse_bif_item_id("invalid"),
-            Err(AppError::PlainText { status, message })
-                if status.as_u16() == 500 && message == "Unrecognized Guid format."
+            Err(AppError::InvalidBifId)
         ));
     }
 }

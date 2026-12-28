@@ -1,6 +1,6 @@
 //! Parent provider context and transactional propagation of renamed TV folders.
 
-use emby_core::error::AppResult;
+use crate::error::DbResult;
 use sea_orm::{
     ConnectionTrait, DatabaseTransaction, DbBackend, ExprTrait, FromQueryResult, JoinType,
     Statement,
@@ -28,7 +28,7 @@ query_result! {
     struct SeriesHierarchyQueryRow;
 }
 
-pub async fn series_hierarchy(pool: &PgPool, item_id: i64) -> AppResult<Option<SeriesHierarchy>> {
+pub async fn series_hierarchy(pool: &PgPool, item_id: i64) -> DbResult<Option<SeriesHierarchy>> {
     let mut query = Query::select();
     query
         .column(("series_entity", EntCol::ProviderIds))
@@ -66,7 +66,7 @@ pub async fn propagate_series_name(
     pool: &PgPool,
     series_id: i64,
     series_name: &str,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let (tx, ids) = MetadataTargets::Series.lock(pool, series_id).await?;
     propagate_extra_name_in_tx(&tx, ids, "SeriesName", series_name).await?;
     tx.commit().await.map_err(orm_err)
@@ -76,7 +76,7 @@ pub async fn propagate_season_name(
     pool: &PgPool,
     season_id: i64,
     season_name: &str,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let (tx, ids) = MetadataTargets::Season.lock(pool, season_id).await?;
     propagate_extra_name_in_tx(&tx, ids, "SeasonName", season_name).await?;
     tx.commit().await.map_err(orm_err)
@@ -96,7 +96,7 @@ async fn propagate_extra_name_in_tx(
     locked_ids: Vec<i64>,
     extra_key: &str,
     new_name: &str,
-) -> AppResult<()> {
+) -> DbResult<()> {
     if locked_ids.is_empty() {
         return Ok(());
     }
@@ -137,7 +137,7 @@ async fn propagate_extra_name_in_tx(
 async fn refresh_entity_search_keys_tx(
     tx: &DatabaseTransaction,
     rows: Vec<EntitySearchKeyRow>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     if rows.is_empty() {
         return Ok(());
     }

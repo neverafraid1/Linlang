@@ -1,10 +1,8 @@
 //! Content-addressed artwork storage and ownership.
 
+use crate::error::{AppError, AppResult};
 use bytes::Bytes;
-use emby_core::{
-    error::{AppError, AppResult},
-    state::AppState,
-};
+use emby_core::state::AppState;
 use emby_metadata::images::{
     MAX_STORED_IMAGE_BYTES, StoredImageBlob, decode_image_with_limits,
     read_image_dimensions_with_limits,

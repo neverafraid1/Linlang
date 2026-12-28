@@ -13,7 +13,7 @@ pub(super) async fn list_item_images(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let Some(request_id) = parse_media_id(&id) else {
         return list_person_images(&state, auth.user_id, &id).await;
     };
@@ -73,7 +73,7 @@ impl ListedImage {
 async fn inspect_owner_images(
     state: &ApiState,
     owner: ImageOwner,
-) -> AppResult<(Vec<ListedImage>, Vec<ImageRow>)> {
+) -> ApiResult<(Vec<ListedImage>, Vec<ImageRow>)> {
     let rows = emby_db::repo::images::list_owner_images_ordered(
         &state.db,
         owner.storage_type,
@@ -99,7 +99,7 @@ async fn inspect_owner_images(
     Ok((listed, missing))
 }
 
-async fn listed_owner_images(state: &ApiState, owner: ImageOwner) -> AppResult<Vec<ListedImage>> {
+async fn listed_owner_images(state: &ApiState, owner: ImageOwner) -> ApiResult<Vec<ListedImage>> {
     let (listed, missing) = inspect_owner_images(state, owner).await?;
     if missing.is_empty() {
         return Ok(listed);
@@ -257,7 +257,7 @@ pub(super) async fn serve_image(
             .await;
         }
         Ok(Some(kind)) => kind,
-        Err(error) => return error.into_response(),
+        Err(error) => return crate::ApiError::from(error).into_response(),
     };
 
     let image_type = canonical_image_type(image_type);
@@ -297,8 +297,8 @@ impl ItemImageRequest<'_> {
         id: &str,
         image_type: &str,
         index: i32,
-    ) -> AppResult<Response> {
-        let not_found = || AppError::NotFound(format!("Item or library {item_id} not found"));
+    ) -> ApiResult<Response> {
+        let not_found = || ApiError::NotFound(format!("Item or library {item_id} not found"));
         let cache_epoch = self.state.catalog_media_cache_epoch();
         let target = if let Some(cached) =
             self.state
@@ -375,7 +375,7 @@ impl ItemImageRequest<'_> {
         id: &str,
         image_type: &str,
         index: i32,
-    ) -> AppResult<Response> {
+    ) -> ApiResult<Response> {
         let owner = require_image_owner_access_for_kind(
             self.state,
             self.user_id,
@@ -489,7 +489,7 @@ async fn serve_external_list_item_image(
     {
         Ok(Some(pair)) => pair,
         Ok(None) => return None,
-        Err(error) => return Some(error.into_response()),
+        Err(error) => return Some(crate::ApiError::from(error).into_response()),
     };
     match crate::routes::external_lists::can_access_external_list_virtual_item(
         state, user_id, is_admin, &list,
@@ -878,7 +878,7 @@ pub(super) async fn serve_chapter_image(
     q: &ImageQuery,
     request_headers: &HeaderMap,
     include_body: bool,
-) -> AppResult<Option<Response>> {
+) -> ApiResult<Option<Response>> {
     let Some(asset) = chapter_image_asset(state, item_id, index).await? else {
         return Ok(None);
     };
@@ -908,7 +908,7 @@ pub(super) async fn chapter_image_asset(
     state: &ApiState,
     item_id: i64,
     index: i32,
-) -> AppResult<Option<ChapterImageAsset>> {
+) -> ApiResult<Option<ChapterImageAsset>> {
     let Some(index) = usize::try_from(index).ok() else {
         return Ok(None);
     };

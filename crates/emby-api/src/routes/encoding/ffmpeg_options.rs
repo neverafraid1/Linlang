@@ -3,7 +3,7 @@ use super::*;
 pub(super) async fn get_ffmpeg_options(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let original_encoder_path = state.config.ffmpeg_path.display().to_string();
     let original_probe_path = state.config.ffprobe_path.display().to_string();
@@ -36,7 +36,7 @@ pub(super) async fn update_ffmpeg_options(
     State(_state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     body: Bytes,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     if body.is_empty() {
         return Err(codec_not_found_error());

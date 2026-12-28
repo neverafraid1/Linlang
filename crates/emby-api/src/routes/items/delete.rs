@@ -1,5 +1,6 @@
 //! Item deletion, version deletion, bulk deletion, DeleteInfo, and STRM deep delete.
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json,
     body::Bytes,
@@ -8,10 +9,7 @@ use axum::{
     response::IntoResponse,
 };
 use emby_app::library_helpers::LibraryRoots;
-use emby_core::{
-    error::{AppError, AppResult},
-    state::WsMessage,
-};
+use emby_core::state::WsMessage;
 use emby_media::strm::{MediaSource, read_strm_file, resolve_strm_target};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,12 +28,12 @@ use crate::state::ApiState;
 pub(super) async fn require_content_deletion(
     state: &ApiState,
     auth: &AuthenticatedUser,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     // An unbound API key is administrator-authenticated for most routes, but
     // Emby still requires a real user with content deletion enabled here.
     if auth.user_id.is_nil() || !policy_allows(state, auth.user_id, "EnableContentDeletion").await?
     {
-        return Err(AppError::PlainText {
+        return Err(ApiError::PlainText {
             status: StatusCode::BAD_REQUEST,
             message: "Item cannot be deleted".into(),
         });
@@ -48,22 +46,26 @@ pub(super) async fn item_tree_paths(
     item_id: i64,
     is_folder: bool,
     item_path: Option<&str>,
-) -> AppResult<Vec<String>> {
+) -> ApiResult<Vec<String>> {
     if !is_folder {
         return Ok(item_path.into_iter().map(str::to_string).collect());
     }
-    emby_db::repo::items::get_item_tree_paths(&state.db, item_id).await
+    emby_db::repo::items::get_item_tree_paths(&state.db, item_id)
+        .await
+        .map_err(Into::into)
 }
 
 pub(super) async fn item_tree_ids(
     state: &ApiState,
     item_id: i64,
     is_folder: bool,
-) -> AppResult<Vec<i64>> {
+) -> ApiResult<Vec<i64>> {
     if !is_folder {
         return Ok(vec![item_id]);
     }
-    emby_db::repo::items::get_item_tree_ids(&state.db, item_id).await
+    emby_db::repo::items::get_item_tree_ids(&state.db, item_id)
+        .await
+        .map_err(Into::into)
 }
 
 pub(super) fn is_remote_item_path(path: &str) -> bool {
@@ -74,7 +76,7 @@ pub(super) async fn path_is_within_library(
     state: &ApiState,
     library_id: i64,
     path: &FsPath,
-) -> AppResult<bool> {
+) -> ApiResult<bool> {
     let Some(parent) = path.parent() else {
         return Ok(false);
     };
@@ -102,7 +104,7 @@ pub(super) async fn prepare_library_item_file_removal(
     state: &ApiState,
     library_id: i64,
     path: &str,
-) -> AppResult<Option<PathBuf>> {
+) -> ApiResult<Option<PathBuf>> {
     if is_remote_item_path(path) {
         return Ok(None);
     }
@@ -114,7 +116,7 @@ pub(super) async fn prepare_library_item_file_removal(
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(AppError::IoError(std::io::Error::new(
+            return Err(ApiError::IoError(std::io::Error::new(
                 error.kind(),
                 format!("Cannot inspect item file {}: {error}", path.display()),
             )));
@@ -125,7 +127,7 @@ pub(super) async fn prepare_library_item_file_removal(
     }
     if !path_is_within_library(state, library_id, &path).await? {
         tracing::warn!(path = %path.display(), library_id = %library_id, "Refusing to delete item file outside library roots");
-        return Err(AppError::PlainText {
+        return Err(ApiError::PlainText {
             status: StatusCode::BAD_REQUEST,
             message: "Item cannot be deleted".into(),
         });
@@ -133,11 +135,11 @@ pub(super) async fn prepare_library_item_file_removal(
     Ok(Some(path))
 }
 
-pub(super) async fn remove_prepared_file(path: &FsPath, description: &str) -> AppResult<()> {
+pub(super) async fn remove_prepared_file(path: &FsPath, description: &str) -> ApiResult<()> {
     match tokio::fs::remove_file(path).await {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(AppError::IoError(std::io::Error::new(
+        Err(error) => Err(ApiError::IoError(std::io::Error::new(
             error.kind(),
             format!("Cannot delete {description} {}: {error}", path.display()),
         ))),
@@ -151,7 +153,7 @@ pub(super) fn is_strm_file_path(path: &str) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("strm"))
 }
 
-pub(super) async fn prepare_deep_strm_target_file(strm_path: &str) -> AppResult<Option<PathBuf>> {
+pub(super) async fn prepare_deep_strm_target_file(strm_path: &str) -> ApiResult<Option<PathBuf>> {
     let strm_path = PathBuf::from(strm_path);
     if !strm_path.is_absolute() || !is_strm_file_path(strm_path.to_string_lossy().as_ref()) {
         return Ok(None);
@@ -160,7 +162,7 @@ pub(super) async fn prepare_deep_strm_target_file(strm_path: &str) -> AppResult<
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(AppError::IoError(std::io::Error::new(
+            return Err(ApiError::IoError(std::io::Error::new(
                 error.kind(),
                 format!("Cannot inspect STRM file {}: {error}", strm_path.display()),
             )));
@@ -191,7 +193,7 @@ pub(super) async fn prepare_deep_strm_target_file(strm_path: &str) -> AppResult<
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(AppError::IoError(std::io::Error::new(
+            return Err(ApiError::IoError(std::io::Error::new(
                 error.kind(),
                 format!("Cannot inspect STRM target {}: {error}", target.display()),
             )));
@@ -205,7 +207,7 @@ pub(super) async fn prepare_deep_strm_target_file(strm_path: &str) -> AppResult<
 }
 
 #[cfg(test)]
-pub(super) async fn remove_deep_strm_target_file(strm_path: &str) -> AppResult<()> {
+pub(super) async fn remove_deep_strm_target_file(strm_path: &str) -> ApiResult<()> {
     let Some(target) = prepare_deep_strm_target_file(strm_path).await? else {
         return Ok(());
     };
@@ -216,7 +218,7 @@ pub(super) async fn prepare_deep_library_strm_target_file(
     state: &ApiState,
     library_id: i64,
     strm_path: &str,
-) -> AppResult<Option<PathBuf>> {
+) -> ApiResult<Option<PathBuf>> {
     let path = PathBuf::from(strm_path);
     if !path.is_absolute() || !is_strm_file_path(strm_path) {
         return Ok(None);
@@ -227,7 +229,7 @@ pub(super) async fn prepare_deep_library_strm_target_file(
     // arbitrary-path operation.
     if !path_is_within_library(state, library_id, &path).await? {
         tracing::warn!(path = %path.display(), library_id = %library_id, "Refusing deep deletion for STRM outside library roots");
-        return Err(AppError::PlainText {
+        return Err(ApiError::PlainText {
             status: StatusCode::BAD_REQUEST,
             message: "Item cannot be deleted".into(),
         });
@@ -238,7 +240,7 @@ pub(super) async fn prepare_deep_library_strm_target_file(
 pub(super) async fn library_deep_delete_enabled(
     state: &ApiState,
     library_id: i64,
-) -> AppResult<bool> {
+) -> ApiResult<bool> {
     Ok(emby_db::repo::libraries::get_by_id(&state.db, library_id)
         .await?
         .and_then(|library| {
@@ -253,7 +255,7 @@ pub(super) async fn library_deep_delete_enabled(
 pub(super) async fn delete_media_item_tree(
     state: &ApiState,
     item: &emby_db::models::MediaItemRow,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let item_ids = item_tree_ids(state, item.id, item.is_folder).await?;
     let paths = item_tree_paths(state, item.id, item.is_folder, item.path.as_deref()).await?;
     delete_media_versions_and_files(state, item.library_id, item_ids, paths).await
@@ -268,7 +270,7 @@ pub(super) async fn delete_media_versions_and_files(
     library_id: i64,
     mut item_ids: Vec<i64>,
     mut paths: Vec<String>,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     item_ids.sort_unstable();
     item_ids.dedup();
     paths.sort_unstable();
@@ -358,7 +360,7 @@ pub(super) async fn delete_media_versions_and_files(
             for marked in &marked_paths {
                 state.unmark_recently_deleted_path(library_id, marked);
             }
-            return Err(error);
+            return Err(error.into());
         }
     };
     for id in &cleanup.version_ids {
@@ -407,7 +409,7 @@ pub(super) async fn delete_media_item_by_id(
     state: &ApiState,
     auth: &AuthenticatedUser,
     item_id: i64,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     require_content_deletion(state, auth).await?;
     let Some(item) = emby_db::repo::items::get_by_id(&state.db, item_id).await? else {
         return Ok(());
@@ -420,10 +422,10 @@ pub(super) async fn delete_item_by_id(
     state: &ApiState,
     auth: &AuthenticatedUser,
     item_id: i64,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     if let Some(collection) = emby_db::repo::collections::get_by_id(&state.db, item_id).await? {
         if !auth.is_admin && collection.user_id != Some(auth.user_id) {
-            return Err(AppError::Forbidden(
+            return Err(ApiError::Forbidden(
                 "Cannot manage another user's collection".into(),
             ));
         }
@@ -431,7 +433,7 @@ pub(super) async fn delete_item_by_id(
         let removed_images = match delete_if_unmanaged(&state.db, item_id).await? {
             DeleteCollectionOutcome::Deleted(paths) => paths,
             DeleteCollectionOutcome::Managed => {
-                return Err(AppError::Conflict(
+                return Err(ApiError::Conflict(
                     "This collection is managed by Smart Curation; delete its rule in Smart Curation instead".into(),
                 ));
             }
@@ -444,7 +446,7 @@ pub(super) async fn delete_item_by_id(
     }
     if let Some(playlist) = emby_db::repo::playlists::get_by_id(&state.db, item_id).await? {
         if !auth.is_admin && playlist.user_id != auth.user_id {
-            return Err(AppError::Forbidden(
+            return Err(ApiError::Forbidden(
                 "Cannot access another user's playlist".into(),
             ));
         }
@@ -460,7 +462,7 @@ pub(super) async fn delete_item(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let uid = parse_item_resource_id(&id)?;
     delete_item_by_id(&state, &auth, uid).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -481,7 +483,7 @@ pub(super) async fn delete_item_version(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<DeleteVersionQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_content_deletion(&state, &auth).await?;
     let Some(item_id) = parse_media_id(&id) else {
         // Emby treats a well-formed, already-removed version as an idempotent
@@ -517,7 +519,7 @@ pub(super) async fn get_delete_info(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_content_deletion(&state, &auth).await?;
     let uid = parse_item_resource_id(&id)?;
     let row = emby_db::repo::items::get_by_id(&state.db, uid)
@@ -534,7 +536,7 @@ pub(super) async fn bulk_delete_items(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<BulkMediaIdsQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let ids = csv_media_ids(q.ids.as_deref())?;
     for id in ids {
         delete_item_by_id(&state, &auth, id).await?;
@@ -547,28 +549,28 @@ pub(super) async fn bulk_delete_items_post(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<BulkMediaIdsQuery>,
     body: Bytes,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let ids = if body.is_empty() {
         csv_media_ids(query.ids.as_deref())?
     } else {
         let body: Value = serde_json::from_slice(&body)
-            .map_err(|_| AppError::ValidationError("Invalid delete request body".into()))?;
+            .map_err(|_| ApiError::ValidationError("Invalid delete request body".into()))?;
         body.get("Ids")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .map(|value| match value {
                 Value::String(id) => parse_media_id(id)
-                    .ok_or_else(|| AppError::ValidationError(format!("Invalid item ID: {id}"))),
+                    .ok_or_else(|| ApiError::ValidationError(format!("Invalid item ID: {id}"))),
                 Value::Number(n) => n
                     .as_i64()
                     .filter(|id| *id > 3)
-                    .ok_or_else(|| AppError::ValidationError(format!("Invalid item ID: {n}"))),
-                _ => Err(AppError::ValidationError(
+                    .ok_or_else(|| ApiError::ValidationError(format!("Invalid item ID: {n}"))),
+                _ => Err(ApiError::ValidationError(
                     "Item ID must be a string or integer".into(),
                 )),
             })
-            .collect::<AppResult<Vec<_>>>()?
+            .collect::<ApiResult<Vec<_>>>()?
     };
     for id in ids {
         delete_item_by_id(&state, &auth, id).await?;

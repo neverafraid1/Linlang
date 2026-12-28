@@ -1,6 +1,6 @@
 //! Merge inactive content keys after the coordinator locks affected owners.
 
-use emby_core::error::AppResult;
+use crate::error::DbResult;
 use sea_orm::{ConnectionTrait, DatabaseTransaction, DbBackend, Statement};
 use uuid::Uuid;
 
@@ -122,7 +122,7 @@ pub(in crate::repo) async fn merge_tx(
     tx: &DatabaseTransaction,
     old: &[String],
     new: &[String],
-) -> AppResult<()> {
+) -> DbResult<()> {
     // arch-guard: allow-raw-sql(PG18 ordered FOR UPDATE and windowed playstate merge with reset-aware ON CONFLICT)
     let statement = Statement::from_sql_and_values(
         DbBackend::Postgres,

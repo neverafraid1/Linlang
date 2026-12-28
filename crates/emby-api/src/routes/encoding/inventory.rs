@@ -3,7 +3,7 @@ use super::*;
 pub(super) async fn get_video_codec_info(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let codecs = video_codec_info(&state).await;
     Ok(Json(Value::Array(codecs.to_vec())))
@@ -11,7 +11,7 @@ pub(super) async fn get_video_codec_info(
 
 pub(super) async fn get_default_codec_config(
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     // Linlang currently has no independently configured hardware codec defaults.
     // Returning an empty configuration is more accurate than claiming a generic

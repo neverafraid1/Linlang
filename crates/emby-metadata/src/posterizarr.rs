@@ -1,9 +1,7 @@
 use std::time::Duration;
 
-use emby_core::{
-    concurrency::until_cancelled,
-    error::{AppError, AppResult},
-};
+use crate::error::{MetadataError, ProviderResult};
+use emby_core::concurrency::until_cancelled;
 use reqwest::{Client, Response, StatusCode};
 use tokio::sync::watch;
 
@@ -230,7 +228,7 @@ impl MetadataProvider for PosterizarrImageFetcher {
     fn posterizarr(&self) -> Option<&PosterizarrImageFetcher> {
         Some(self)
     }
-    async fn search(&self, _: &MetadataSearchQuery) -> AppResult<Vec<MetadataSearchResult>> {
+    async fn search(&self, _: &MetadataSearchQuery) -> ProviderResult<Vec<MetadataSearchResult>> {
         Ok(Vec::new())
     }
     async fn get_metadata(
@@ -238,10 +236,10 @@ impl MetadataProvider for PosterizarrImageFetcher {
         _: &str,
         _: MediaType,
         _: Option<&str>,
-    ) -> AppResult<MetadataResult> {
-        Err(AppError::NotFound("Image-only provider".into()))
+    ) -> ProviderResult<MetadataResult> {
+        Err(MetadataError::NotFound("Image-only provider".into()))
     }
-    async fn get_images(&self, _: &str, _: MediaType) -> AppResult<Vec<RemoteImageResult>> {
+    async fn get_images(&self, _: &str, _: MediaType) -> ProviderResult<Vec<RemoteImageResult>> {
         Ok(Vec::new())
     }
 }

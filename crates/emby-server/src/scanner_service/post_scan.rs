@@ -575,7 +575,7 @@ impl PostScan {
         name: &str,
         path: &str,
         is_remote: bool,
-        outcome: emby_core::error::AppResult<Option<emby_media::probe::ProbeResult>>,
+        outcome: emby_media::MediaResult<Option<emby_media::probe::ProbeResult>>,
     ) {
         match outcome {
             Ok(Some(resolved)) => {

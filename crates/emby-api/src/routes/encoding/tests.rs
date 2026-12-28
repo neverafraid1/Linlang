@@ -74,7 +74,7 @@ fn invalid_codec_updates_are_rejected_and_legacy_damage_is_isolated() {
     ] {
         assert!(matches!(
             definition.resolve(invalid.as_object().unwrap(), ParameterOrigin::Update),
-            Err(AppError::ValidationError(_))
+            Err(ApiError::ValidationError(_))
         ));
     }
     let legacy = json!({"Preset":"slow", "ConstantRateFactor":"bad", "ThreadCount":16});

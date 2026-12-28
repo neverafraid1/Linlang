@@ -24,7 +24,7 @@ pub struct DeletedMediaCleanup {
     pub image_paths: Vec<String>,
 }
 
-pub async fn delete(pool: &PgPool, id: i64) -> AppResult<DeletedMediaCleanup> {
+pub async fn delete(pool: &PgPool, id: i64) -> DbResult<DeletedMediaCleanup> {
     delete_many(pool, &[id]).await
 }
 
@@ -32,7 +32,7 @@ pub async fn delete(pool: &PgPool, id: i64) -> AppResult<DeletedMediaCleanup> {
 /// share an entity or a presentation, so cleanup remains conditional on there
 /// being no surviving version.  Keeping all three deletion stages in the same
 /// transaction avoids both per-file commits and transient orphan rows.
-pub async fn delete_many(pool: &PgPool, ids: &[i64]) -> AppResult<DeletedMediaCleanup> {
+pub async fn delete_many(pool: &PgPool, ids: &[i64]) -> DbResult<DeletedMediaCleanup> {
     delete_candidates(&orm_db(pool), ids, None).await
 }
 
@@ -41,7 +41,7 @@ pub async fn delete_many(pool: &PgPool, ids: &[i64]) -> AppResult<DeletedMediaCl
 pub async fn delete_many_matching_paths(
     pool: &PgPool,
     candidates: &[(i64, String)],
-) -> AppResult<DeletedMediaCleanup> {
+) -> DbResult<DeletedMediaCleanup> {
     let ids: Vec<_> = candidates.iter().map(|(id, _)| *id).collect();
     let paths = candidates
         .iter()
@@ -54,7 +54,7 @@ async fn delete_candidates(
     db: &DatabaseConnection,
     ids: &[i64],
     paths: Option<&HashSet<(i64, &str)>>,
-) -> AppResult<DeletedMediaCleanup> {
+) -> DbResult<DeletedMediaCleanup> {
     if ids.is_empty() {
         return Ok(DeletedMediaCleanup::default());
     }
@@ -83,7 +83,7 @@ pub(super) async fn lock_deletion_versions(
     ids: &[i64],
     paths: Option<&HashSet<(i64, &str)>>,
     parent_ids: &[i64],
-) -> AppResult<LockedDeletion> {
+) -> DbResult<LockedDeletion> {
     let rows = lock_version_families(tx, ids, parent_ids).await?;
     let requested: HashSet<_> = ids.iter().copied().collect();
     let targets: Vec<_> = rows
@@ -112,7 +112,7 @@ impl LockedDeletion {
         tx: &DatabaseTransaction,
         destination: Option<i64>,
         mut entities: Vec<i64>,
-    ) -> AppResult<bool> {
+    ) -> DbResult<bool> {
         let presentations: Vec<_> = self
             .versions
             .iter()
@@ -132,7 +132,7 @@ impl LockedDeletion {
         version_membership_locked(tx, &affected, &locked).await
     }
 
-    pub(super) async fn execute(&self, tx: &DatabaseTransaction) -> AppResult<DeletedMediaCleanup> {
+    pub(super) async fn execute(&self, tx: &DatabaseTransaction) -> DbResult<DeletedMediaCleanup> {
         if self.targets.is_empty() {
             return Ok(DeletedMediaCleanup::default());
         }
@@ -144,7 +144,7 @@ async fn delete_many_in_locked_tx(
     transaction: &DatabaseTransaction,
     entity_versions: &[LockedVersion],
     targets: &[(i64, i64)],
-) -> AppResult<DeletedMediaCleanup> {
+) -> DbResult<DeletedMediaCleanup> {
     let ids: Vec<_> = targets.iter().map(|&(id, _)| id).collect();
     let requested_set: HashSet<_> = ids.iter().copied().collect();
 
@@ -233,7 +233,7 @@ pub async fn delete_orphaned_synthetic_tv_containers(
     library_id: i64,
     container_type: &str,
     candidate_ids: Option<&[i64]>,
-) -> AppResult<DeletedMediaCleanup> {
+) -> DbResult<DeletedMediaCleanup> {
     let child_link_col = match container_type {
         "Season" => EntCol::SeasonId,
         "Series" => EntCol::SeriesId,
@@ -284,7 +284,7 @@ async fn orphaned_tv_ids(
     container_type: &str,
     child_link_col: EntCol,
     candidate_ids: Option<&[i64]>,
-) -> AppResult<Vec<i64>> {
+) -> DbResult<Vec<i64>> {
     let children = Query::select()
         .column(EntCol::Id)
         .from(MediaEntities)

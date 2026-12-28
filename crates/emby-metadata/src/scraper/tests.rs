@@ -5,8 +5,8 @@ mod provider_tests {
     use std::collections::HashMap;
     use std::path::Path;
 
+    use crate::error::ProviderResult;
     use async_trait::async_trait;
-    use emby_core::error::AppResult;
 
     use super::{
         ScrapeOptions, ScrapeSource, clean_title_and_year, image_requirements_satisfied,
@@ -37,7 +37,7 @@ mod provider_tests {
         async fn search(
             &self,
             query: &MetadataSearchQuery,
-        ) -> AppResult<Vec<MetadataSearchResult>> {
+        ) -> ProviderResult<Vec<MetadataSearchResult>> {
             self.0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -67,17 +67,22 @@ mod provider_tests {
             _: &str,
             _: MediaType,
             _: Option<&str>,
-        ) -> AppResult<MetadataResult> {
+        ) -> ProviderResult<MetadataResult> {
             Ok(MetadataResult::default())
         }
 
-        async fn get_images(&self, _: &str, _: MediaType) -> AppResult<Vec<RemoteImageResult>> {
+        async fn get_images(
+            &self,
+            _: &str,
+            _: MediaType,
+        ) -> ProviderResult<Vec<RemoteImageResult>> {
             Ok(Vec::new())
         }
     }
 
     #[tokio::test]
-    async fn bilingual_search_retries_without_filter_but_retains_year_evidence() -> AppResult<()> {
+    async fn bilingual_search_retries_without_filter_but_retains_year_evidence()
+    -> ProviderResult<()> {
         let provider = SearchFixture::default();
         let query = MetadataSearchQuery {
             name: "沙丘 Dune".into(),
@@ -96,7 +101,7 @@ mod provider_tests {
     }
 
     #[tokio::test]
-    async fn unrelated_hits_never_produce_a_lookup() -> AppResult<()> {
+    async fn unrelated_hits_never_produce_a_lookup() -> ProviderResult<()> {
         let provider = SearchFixture::default();
         let query = MetadataSearchQuery {
             name: "Missing".into(),
@@ -124,7 +129,7 @@ mod provider_tests {
         async fn search(
             &self,
             _query: &MetadataSearchQuery,
-        ) -> AppResult<Vec<MetadataSearchResult>> {
+        ) -> ProviderResult<Vec<MetadataSearchResult>> {
             Ok(Vec::new())
         }
 
@@ -133,7 +138,7 @@ mod provider_tests {
             _external_id: &str,
             _media_type: MediaType,
             _language: Option<&str>,
-        ) -> AppResult<MetadataResult> {
+        ) -> ProviderResult<MetadataResult> {
             Ok(MetadataResult::default())
         }
 
@@ -141,7 +146,7 @@ mod provider_tests {
             &self,
             _external_id: &str,
             _media_type: MediaType,
-        ) -> AppResult<Vec<RemoteImageResult>> {
+        ) -> ProviderResult<Vec<RemoteImageResult>> {
             Ok(Vec::new())
         }
     }
@@ -916,7 +921,7 @@ mod decoupling_unit_tests {
     }
 
     #[test]
-    fn nfo_locks_prevent_remote_backfill_and_merge_with_existing_locks() -> AppResult<()> {
+    fn nfo_locks_prevent_remote_backfill_and_merge_with_existing_locks() -> ProviderResult<()> {
         let local = nfo_to_metadata_result(emby_scanner::nfo::parse_str(
             "<movie><title>Local</title><lockedfields>Overview|Tags</lockedfields></movie>",
         )?);
@@ -946,7 +951,7 @@ mod decoupling_unit_tests {
     }
 
     #[test]
-    fn nfo_person_and_collection_survive_scrape_and_export() -> AppResult<()> {
+    fn nfo_person_and_collection_survive_scrape_and_export() -> ProviderResult<()> {
         let nfo = emby_scanner::nfo::parse_str(
             r#"<movie>
             <country>Japan</country><set><name>Collection</name><tmdbid>55</tmdbid></set>
@@ -1298,7 +1303,7 @@ mod decoupling_unit_tests {
         assert_eq!(artwork.staged[0].width, Some(2));
         // The server is now gone. A repeated request must reuse the 404.
         let missing = download_image(&artwork.client, &images[0].url, &dir).await;
-        assert!(matches!(missing, Err(AppError::NotFound(_))));
+        assert!(matches!(missing, Err(MetadataError::NotFound(_))));
         tokio::fs::remove_dir_all(dir).await?;
         Ok(())
     }
@@ -1322,7 +1327,7 @@ mod decoupling_unit_tests {
         async fn search(
             &self,
             query: &MetadataSearchQuery,
-        ) -> AppResult<Vec<crate::provider::MetadataSearchResult>> {
+        ) -> ProviderResult<Vec<crate::provider::MetadataSearchResult>> {
             assert_eq!(self.name(), "TheTvDb");
             assert_eq!(query.provider_ids["Tmdb"], "111");
             Ok(vec![crate::provider::MetadataSearchResult {
@@ -1344,7 +1349,7 @@ mod decoupling_unit_tests {
             id: &str,
             _: MediaType,
             _: Option<&str>,
-        ) -> AppResult<MetadataResult> {
+        ) -> ProviderResult<MetadataResult> {
             let provider_ids = match self.name() {
                 "TheTvDb" => {
                     HashMap::from([("Tmdb".into(), "222".into()), ("Tvdb".into(), id.into())])
@@ -1358,7 +1363,11 @@ mod decoupling_unit_tests {
             })
         }
 
-        async fn get_images(&self, _: &str, _: MediaType) -> AppResult<Vec<RemoteImageResult>> {
+        async fn get_images(
+            &self,
+            _: &str,
+            _: MediaType,
+        ) -> ProviderResult<Vec<RemoteImageResult>> {
             Ok(Vec::new())
         }
 
@@ -1366,9 +1375,9 @@ mod decoupling_unit_tests {
             &self,
             _: &str,
             _: Option<&str>,
-        ) -> AppResult<Vec<EpisodeCatalogEntry>> {
+        ) -> ProviderResult<Vec<EpisodeCatalogEntry>> {
             match self.name() {
-                "TheMovieDb" => Err(AppError::BadGateway("Season lookup failed".into())),
+                "TheMovieDb" => Err(MetadataError::BadGateway("Season lookup failed".into())),
                 _ => Ok(vec![EpisodeCatalogEntry::default(); 2]),
             }
         }

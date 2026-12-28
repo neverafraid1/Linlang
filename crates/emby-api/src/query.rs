@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Deserializer, de};
 
+use crate::error::ApiError;
 use axum::{
     body::Body,
     extract::MatchedPath,
@@ -9,7 +10,6 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use emby_core::error::AppError;
 
 struct BooleanQueryRoute {
     method: &'static str,
@@ -121,7 +121,7 @@ pub async fn omit_empty_query_parameters(mut request: Request<Body>, next: Next)
         match normalize_emby_query_parameters(query, request.method(), matched_path.as_deref()) {
             Ok(query) => query,
             Err(message) => {
-                return AppError::PlainText {
+                return ApiError::PlainText {
                     status: StatusCode::INTERNAL_SERVER_ERROR,
                     message,
                 }
@@ -392,7 +392,7 @@ fn decode_form_component(value: &str) -> String {
 pub fn parse_emby_optional_i32_query_parameter(
     query: Option<&str>,
     parameter: &str,
-) -> Result<Option<i32>, AppError> {
+) -> Result<Option<i32>, ApiError> {
     let joined = query
         .into_iter()
         .flat_map(|query| query.split('&'))
@@ -410,7 +410,7 @@ pub fn parse_emby_optional_i32_query_parameter(
     value
         .parse::<i32>()
         .map(Some)
-        .map_err(|_| AppError::PlainText {
+        .map_err(|_| ApiError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("The input string '{joined}' was not in a correct format."),
         })
@@ -492,8 +492,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use crate::error::ApiError;
     use axum::http::{Method, StatusCode};
-    use emby_core::error::AppError;
 
     use super::{
         emby_paged_total_record_count, normalize_emby_query_parameters,
@@ -782,7 +782,7 @@ mod tests {
         let error = parse_emby_optional_i32_query_parameter(Some("Width=320&width=wat"), "Width")
             .unwrap_err();
         match error {
-            AppError::PlainText { status, message } => {
+            ApiError::PlainText { status, message } => {
                 assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
                 assert_eq!(
                     message,

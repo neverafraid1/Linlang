@@ -3,7 +3,7 @@
 use std::future::{Future, pending};
 use std::time::Duration;
 
-use emby_core::error::AppResult;
+use crate::error::AppResult;
 use emby_db::repo::tasks;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -46,7 +46,11 @@ impl TaskScheduler {
                 service.subscribe_stop(),
                 service.subscribe_job_shutdown(),
                 dispatch_due,
-                || tasks::next_due_delay_secs(service.db()),
+                || async {
+                    tasks::next_due_delay_secs(service.db())
+                        .await
+                        .map_err(Into::into)
+                },
                 tokio::time::sleep,
             )
             .await;

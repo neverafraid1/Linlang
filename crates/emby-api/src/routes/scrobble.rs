@@ -6,6 +6,7 @@
 //! - Rejects API-key auth and `Uuid::nil()` (requires an interactive user login).
 //! - Never leaks upstream OAuth tokens, client_ids, or upstream HTTP 401 codes.
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     extract::{Extension, Path, Query, State},
@@ -13,10 +14,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use emby_core::{
-    error::{AppError, AppResult},
-    state::MediaResourceKind,
-};
+use emby_core::state::MediaResourceKind;
 use emby_db::repo::scrobble::ScrobbleAccountOptionsUpdate;
 use emby_dto::admin::{
     ScrobbleAvailableLibrary, ScrobbleDeviceCodeStart, ScrobbleDevicePollResult,
@@ -62,11 +60,11 @@ pub fn router() -> Router<ApiState> {
         )
 }
 
-fn scrobble_context(raw: &str, auth: &AuthenticatedUser) -> AppResult<(ScrobbleProvider, Uuid)> {
+fn scrobble_context(raw: &str, auth: &AuthenticatedUser) -> ApiResult<(ScrobbleProvider, Uuid)> {
     let provider = ScrobbleProvider::parse(raw)
-        .ok_or_else(|| AppError::NotFound(format!("Unknown scrobble provider '{raw}'")))?;
+        .ok_or_else(|| ApiError::NotFound(format!("Unknown scrobble provider '{raw}'")))?;
     if auth.is_api_key || auth.user_id.is_nil() {
-        return Err(AppError::Forbidden(
+        return Err(ApiError::Forbidden(
             "Scrobble integration requires an interactive user login".into(),
         ));
     }
@@ -77,7 +75,7 @@ async fn get_status(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
-) -> AppResult<Json<ScrobbleStatus>> {
+) -> ApiResult<Json<ScrobbleStatus>> {
     let (provider, user_id) = scrobble_context(&provider_raw, &auth)?;
 
     let access = UserAccessContext::load(&state, user_id).await?;
@@ -156,15 +154,14 @@ async fn start_device_code(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
-) -> AppResult<Json<ScrobbleDeviceCodeStart>> {
+) -> ApiResult<Json<ScrobbleDeviceCodeStart>> {
     let (provider, user_id) = scrobble_context(&provider_raw, &auth)?;
 
     let dto = state
         .scrobble
         .client
         .start_device_flow(&state.inner, user_id, provider)
-        .await
-        .map_err(|err| err.into_api_error())?;
+        .await?;
     Ok(Json(dto))
 }
 
@@ -172,15 +169,14 @@ async fn poll_device_code(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
-) -> AppResult<Json<ScrobbleDevicePollResult>> {
+) -> ApiResult<Json<ScrobbleDevicePollResult>> {
     let (provider, user_id) = scrobble_context(&provider_raw, &auth)?;
 
     let result = state
         .scrobble
         .client
         .poll_device_flow(&state.inner, user_id, provider)
-        .await
-        .map_err(|err| err.into_api_error())?;
+        .await?;
     if result.status == ScrobbleDevicePollStatus::Authorized {
         if let Err(err) = state.scrobble.reload(&state.inner).await {
             tracing::warn!(%err, "Failed to reload scrobble cache after authorization");
@@ -200,7 +196,7 @@ async fn disconnect_account(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let (provider, user_id) = scrobble_context(&provider_raw, &auth)?;
 
     let existing_token = {
@@ -238,12 +234,12 @@ async fn update_options(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
     Json(body): Json<ScrobbleOptionsPayload>,
-) -> AppResult<StatusCode> {
+) -> ApiResult<StatusCode> {
     let (provider, user_id) = scrobble_context(&provider_raw, &auth)?;
 
     let existing = emby_db::repo::scrobble::get(&state.db, user_id, provider.as_str())
         .await?
-        .ok_or_else(|| AppError::NotFound("Scrobble account is not connected".into()))?;
+        .ok_or_else(|| ApiError::NotFound("Scrobble account is not connected".into()))?;
 
     let access = UserAccessContext::load(&state, user_id).await?;
     let visible_set: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
@@ -254,12 +250,12 @@ async fn update_options(
             continue;
         }
         let id = parse_media_id(trimmed)
-            .ok_or_else(|| AppError::ValidationError(format!("Unknown library ID '{trimmed}'")))?;
+            .ok_or_else(|| ApiError::ValidationError(format!("Unknown library ID '{trimmed}'")))?;
         let kind = resolve_media_resource_kind_cached(&state.inner, id)
             .await?
-            .ok_or_else(|| AppError::ValidationError(format!("Unknown library ID '{trimmed}'")))?;
+            .ok_or_else(|| ApiError::ValidationError(format!("Unknown library ID '{trimmed}'")))?;
         if kind != MediaResourceKind::Library {
-            return Err(AppError::ValidationError(format!(
+            return Err(ApiError::ValidationError(format!(
                 "Resource '{trimmed}' is not a library"
             )));
         }
@@ -267,12 +263,12 @@ async fn update_options(
             .await?
             .is_some_and(|lib| lib.is_virtual())
         {
-            return Err(AppError::ValidationError(format!(
+            return Err(ApiError::ValidationError(format!(
                 "Virtual library '{trimmed}' cannot be used as a scrobble exclusion"
             )));
         }
         if !visible_set.contains(&id) {
-            return Err(AppError::Forbidden(format!(
+            return Err(ApiError::Forbidden(format!(
                 "User does not have access to library '{trimmed}'"
             )));
         }
@@ -317,7 +313,7 @@ async fn update_options(
         reset_cursors,
     )
     .await
-    .map_err(|err| ScrobbleClientError::from(err).into_api_error())?;
+    .map_err(ScrobbleClientError::from)?;
     drop(guard);
     state.scrobble.reload(&state.inner).await?;
 
@@ -329,7 +325,7 @@ async fn trigger_import(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
     Query(query): Query<ScrobbleImportQuery>,
-) -> AppResult<Json<ScrobbleImportReport>> {
+) -> ApiResult<Json<ScrobbleImportReport>> {
     let (provider, user_id) = scrobble_context(&provider_raw, &auth)?;
     let force_full = query.force_full.unwrap_or(false);
 
@@ -341,8 +337,7 @@ async fn trigger_import(
         force_full,
         None,
     )
-    .await
-    .map_err(|err| err.into_api_error())?;
+    .await?;
     Ok(Json(report))
 }
 
@@ -350,12 +345,10 @@ async fn trigger_export(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
-) -> AppResult<Json<ScrobbleExportReport>> {
+) -> ApiResult<Json<ScrobbleExportReport>> {
     let (provider, user_id) = scrobble_context(&provider_raw, &auth)?;
 
-    let report = export_user(&state.inner, &state.scrobble, user_id, provider, None)
-        .await
-        .map_err(|err| err.into_api_error())?;
+    let report = export_user(&state.inner, &state.scrobble, user_id, provider, None).await?;
     Ok(Json(report))
 }
 
@@ -363,7 +356,7 @@ async fn get_logs(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
-) -> AppResult<Json<Vec<ScrobbleLogEntry>>> {
+) -> ApiResult<Json<Vec<ScrobbleLogEntry>>> {
     let (provider, user_id) = scrobble_context(&provider_raw, &auth)?;
     Ok(Json(state.scrobble.get_logs(user_id, provider)))
 }
@@ -372,7 +365,7 @@ async fn clear_logs(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let (provider, user_id) = scrobble_context(&provider_raw, &auth)?;
     state.scrobble.clear_logs(user_id, provider);
     Ok(StatusCode::NO_CONTENT)
@@ -396,11 +389,11 @@ mod tests {
         };
         assert!(matches!(
             scrobble_context("unknown", &auth),
-            Err(AppError::NotFound(message)) if message == "Unknown scrobble provider 'unknown'"
+            Err(ApiError::NotFound(message)) if message == "Unknown scrobble provider 'unknown'"
         ));
         assert!(matches!(
             scrobble_context("trakt", &auth),
-            Err(AppError::Forbidden(_))
+            Err(ApiError::Forbidden(_))
         ));
     }
 }

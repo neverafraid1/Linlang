@@ -42,7 +42,7 @@ async fn sibling_ids(
     tx: &DatabaseTransaction,
     entity_id: i64,
     presentation_id: i64,
-) -> AppResult<Vec<i64>> {
+) -> DbResult<Vec<i64>> {
     let same_entity = VerCol::EntityId.eq(entity_id);
     let same_presentation = VerCol::PresentationId.eq(presentation_id);
     MediaVersions::find()
@@ -64,7 +64,7 @@ async fn detach_episode(
     presentation_id: i64,
     entity_id: i64,
     siblings: &[(i64, i64)],
-) -> AppResult<i64> {
+) -> DbResult<i64> {
     if siblings
         .iter()
         .any(|&(version, presentation)| version != id && presentation == presentation_id)
@@ -93,7 +93,7 @@ pub async fn update_tv_episode_structure(
     index_number: Option<i32>,
     parent_index_number: Option<i32>,
     managed_extra_patch: &JsonValue,
-) -> AppResult<EpisodeStructureUpdate> {
+) -> DbResult<EpisodeStructureUpdate> {
     const MANAGED_HIERARCHY_KEYS: [&str; 2] = ["SeriesName", "SeasonName"];
     let patch = JsonValue::Object(
         MANAGED_HIERARCHY_KEYS
@@ -220,7 +220,7 @@ pub async fn update_tv_episode_structure(
         return Ok(outcome);
     }
 
-    Err(AppError::InternalError(
+    Err(DbError::InternalError(
         "Episode version membership changed repeatedly while updating hierarchy structure".into(),
     ))
 }

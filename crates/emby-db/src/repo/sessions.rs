@@ -1,7 +1,7 @@
 //! Repository for `sessions` and `session_access_tokens` tables.
 
+use crate::error::DbResult;
 use chrono::{DateTime, Utc};
-use emby_core::error::AppResult;
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, Condition, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, JoinType,
@@ -43,7 +43,7 @@ fn model_to_row(m: Model) -> SessionRow {
     }
 }
 
-pub async fn get_by_token(pool: &PgPool, token: &str) -> AppResult<Option<SessionRow>> {
+pub async fn get_by_token(pool: &PgPool, token: &str) -> DbResult<Option<SessionRow>> {
     let row = Sessions::find()
         .join(JoinType::InnerJoin, Relation::SessionAccessTokens.def())
         .filter(TokenColumn::Token.eq(token))
@@ -53,7 +53,7 @@ pub async fn get_by_token(pool: &PgPool, token: &str) -> AppResult<Option<Sessio
     Ok(row.map(model_to_row))
 }
 
-pub async fn get_by_id(pool: &PgPool, id: &str) -> AppResult<Option<SessionRow>> {
+pub async fn get_by_id(pool: &PgPool, id: &str) -> DbResult<Option<SessionRow>> {
     let row = Sessions::find_by_id(id)
         .one(&orm_db(pool))
         .await
@@ -68,7 +68,7 @@ fn session_is_active_expr() -> sea_orm::sea_query::SimpleExpr {
     Expr::cust("sessions.is_active = TRUE")
 }
 
-pub async fn get_active(pool: &PgPool) -> AppResult<Vec<SessionRow>> {
+pub async fn get_active(pool: &PgPool) -> DbResult<Vec<SessionRow>> {
     let rows = Sessions::find()
         .filter(session_is_active_expr())
         .order_by_desc(Column::LastActivityDate)
@@ -80,7 +80,7 @@ pub async fn get_active(pool: &PgPool) -> AppResult<Vec<SessionRow>> {
 
 /// Read one active session by its canonical ID instead of materializing the
 /// complete active-session list for `/Sessions?Id=...` requests.
-pub async fn get_active_by_id(pool: &PgPool, id: &str) -> AppResult<Option<SessionRow>> {
+pub async fn get_active_by_id(pool: &PgPool, id: &str) -> DbResult<Option<SessionRow>> {
     let row = Sessions::find()
         .filter(Column::Id.eq(id))
         .filter(session_is_active_expr())
@@ -93,7 +93,7 @@ pub async fn get_active_by_id(pool: &PgPool, id: &str) -> AppResult<Option<Sessi
 /// Device-scoped session polling is common in client management screens.
 /// Keep the response ordering identical to the unfiltered active-session
 /// query while allowing PostgreSQL to use the device lookup index first.
-pub async fn get_active_by_device(pool: &PgPool, device_id: &str) -> AppResult<Vec<SessionRow>> {
+pub async fn get_active_by_device(pool: &PgPool, device_id: &str) -> DbResult<Vec<SessionRow>> {
     let rows = Sessions::find()
         .filter(Column::DeviceId.eq(device_id))
         .filter(session_is_active_expr())
@@ -107,7 +107,7 @@ pub async fn get_active_by_device(pool: &PgPool, device_id: &str) -> AppResult<V
 pub async fn get_latest_active_by_device(
     pool: &PgPool,
     device_id: &str,
-) -> AppResult<Option<SessionRow>> {
+) -> DbResult<Option<SessionRow>> {
     let row = Sessions::find()
         .filter(Column::DeviceId.eq(device_id))
         .filter(session_is_active_expr())
@@ -122,7 +122,7 @@ pub async fn get_active_by_user_and_device(
     pool: &PgPool,
     user_id: Uuid,
     device_id: &str,
-) -> AppResult<Option<SessionRow>> {
+) -> DbResult<Option<SessionRow>> {
     let row = Sessions::find()
         .filter(Column::UserId.eq(user_id))
         .filter(Column::DeviceId.eq(device_id))
@@ -146,7 +146,7 @@ async fn upsert_session_row<C: ConnectionTrait>(
     app_version: Option<&str>,
     remote_end_point: Option<&str>,
     capabilities: &JsonValue,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let model = ActiveModel {
         id: Set(session_id.to_owned()),
         user_id: Set(user_id),
@@ -211,7 +211,7 @@ pub async fn insert(
     app_version: Option<&str>,
     remote_end_point: Option<&str>,
     capabilities: &JsonValue,
-) -> AppResult<()> {
+) -> DbResult<()> {
     upsert_session_row(
         &orm_db(pool),
         session_id,
@@ -241,7 +241,7 @@ pub async fn upsert_with_access_token(
     remote_end_point: Option<&str>,
     capabilities: &JsonValue,
     token: &str,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     upsert_session_row(
         &tx,
@@ -274,10 +274,7 @@ pub async fn upsert_with_access_token(
     Ok(())
 }
 
-pub async fn access_token_for_session(
-    pool: &PgPool,
-    session_id: &str,
-) -> AppResult<Option<String>> {
+pub async fn access_token_for_session(pool: &PgPool, session_id: &str) -> DbResult<Option<String>> {
     SessionAccessTokens::find()
         .select_only()
         .column(TokenColumn::Token)
@@ -294,7 +291,7 @@ pub async fn update_now_playing(
     session_id: &str,
     item_id: Option<i64>,
     position_ticks: Option<i64>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     Sessions::update_many()
         .col_expr(Column::NowPlayingItemId, Expr::val(item_id))
         .col_expr(Column::NowPlayingPositionTicks, Expr::val(position_ticks))
@@ -313,7 +310,7 @@ pub async fn clear_now_playing_if_matches(
     pool: &PgPool,
     session_id: &str,
     expected_item_id: Option<i64>,
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     let mut upd = Sessions::update_many()
         .col_expr(Column::NowPlayingItemId, Expr::val(Option::<i64>::None))
         .col_expr(
@@ -339,7 +336,7 @@ pub async fn clear_now_playing_if_matches(
 pub async fn update_now_playing_positions_batch(
     pool: &PgPool,
     updates: &[(String, i64, i64)],
-) -> AppResult<u64> {
+) -> DbResult<u64> {
     if updates.is_empty() {
         return Ok(0);
     }
@@ -367,7 +364,7 @@ pub async fn update_now_playing_positions_batch(
     Ok(res.rows_affected())
 }
 
-pub async fn clear_stale_now_playing(pool: &PgPool, older_than: DateTime<Utc>) -> AppResult<u64> {
+pub async fn clear_stale_now_playing(pool: &PgPool, older_than: DateTime<Utc>) -> DbResult<u64> {
     let res = Sessions::update_many()
         .col_expr(Column::NowPlayingItemId, Expr::val(Option::<i64>::None))
         .col_expr(
@@ -385,7 +382,7 @@ pub async fn clear_stale_now_playing(pool: &PgPool, older_than: DateTime<Utc>) -
 /// Atomically revoke an access token and mark its backing session inactive
 /// in a single CTE statement so logout cannot leave a live token on an
 /// inactive session.
-pub async fn logout_by_access_token(pool: &PgPool, token: &str) -> AppResult<()> {
+pub async fn logout_by_access_token(pool: &PgPool, token: &str) -> DbResult<()> {
     // arch-guard: allow-raw-sql(single-statement DELETE RETURNING CTE coupled with sessions UPDATE)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
@@ -418,7 +415,7 @@ pub async fn revoke_for_user_except(
     pool: &PgPool,
     user_id: Uuid,
     keep_session_id: Option<&str>,
-) -> AppResult<Vec<(String, Option<String>)>> {
+) -> DbResult<Vec<(String, Option<String>)>> {
     // arch-guard: allow-raw-sql(atomic multi-CTE DELETE USING + UPDATE RETURNING session revocation)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
@@ -455,7 +452,7 @@ pub async fn revoke_for_user_except(
 
 /// Batch-touch `sessions.last_activity_date` and monotonically advance owning
 /// `users.last_activity_at` in canonical `users (ORDER BY id) -> sessions` lock order.
-pub async fn touch_batch(pool: &PgPool, session_ids: &[String]) -> AppResult<()> {
+pub async fn touch_batch(pool: &PgPool, session_ids: &[String]) -> DbResult<()> {
     if session_ids.is_empty() {
         return Ok(());
     }
@@ -511,7 +508,7 @@ pub async fn touch_batch(pool: &PgPool, session_ids: &[String]) -> AppResult<()>
     Ok(())
 }
 
-pub async fn delete_old(pool: &PgPool, older_than: DateTime<Utc>) -> AppResult<u64> {
+pub async fn delete_old(pool: &PgPool, older_than: DateTime<Utc>) -> DbResult<u64> {
     let res = Sessions::delete_many()
         .filter(Column::LastActivityDate.lt(older_than.fixed_offset()))
         .filter(Column::IsActive.eq(false))
@@ -521,7 +518,7 @@ pub async fn delete_old(pool: &PgPool, older_than: DateTime<Utc>) -> AppResult<u
     Ok(res.rows_affected)
 }
 
-pub async fn timeout_inactive(pool: &PgPool, cutoff: DateTime<Utc>) -> AppResult<Vec<String>> {
+pub async fn timeout_inactive(pool: &PgPool, cutoff: DateTime<Utc>) -> DbResult<Vec<String>> {
     let update = Query::update()
         .table(Sessions)
         .value(Column::IsActive, false)
@@ -542,7 +539,7 @@ pub async fn update_capabilities(
     pool: &PgPool,
     session_id: &str,
     capabilities: &JsonValue,
-) -> AppResult<()> {
+) -> DbResult<()> {
     Sessions::update_many()
         .col_expr(Column::Capabilities, Expr::val(capabilities.clone()))
         .filter(Column::Id.eq(session_id))

@@ -1,5 +1,6 @@
 //! BrandingService + WebAppService + OpenApiService + NotificationsService + misc route handlers.
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     extract::{Extension, Query, State},
@@ -7,7 +8,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use emby_core::error::{AppError, AppResult};
 use emby_db::repo::items::SortDirection;
 use emby_db::repo::taxonomy::DictionaryKind;
 use serde::Deserialize;
@@ -186,7 +186,7 @@ fn store_branding_snapshot(
     );
 }
 
-async fn load_branding_settings(state: &ApiState) -> AppResult<(String, String)> {
+async fn load_branding_settings(state: &ApiState) -> ApiResult<(String, String)> {
     let now = Instant::now();
     if let Some(hit) = cached_branding_snapshot(state, now) {
         return Ok(hit);
@@ -210,12 +210,12 @@ async fn load_branding_settings(state: &ApiState) -> AppResult<(String, String)>
     Ok((disclaimer, css))
 }
 
-async fn get_branding_config(State(state): State<ApiState>) -> AppResult<Response> {
+async fn get_branding_config(State(state): State<ApiState>) -> ApiResult<Response> {
     let (disclaimer, css) = load_branding_settings(&state).await?;
     Ok(branding_config_response(&disclaimer, &css))
 }
 
-async fn get_branding_css(State(state): State<ApiState>) -> AppResult<Response> {
+async fn get_branding_css(State(state): State<ApiState>) -> ApiResult<Response> {
     let (_, css) = load_branding_settings(&state).await?;
     Ok(branding_css_response(&css))
 }
@@ -271,7 +271,7 @@ async fn list_tag_dictionary(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<TagQuery>,
     kind: DictionaryKind,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let user_id = requested_user_id(&auth, q.user_id.as_deref())?;
     let access = UserAccessContext::load(&state, user_id).await?;
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
@@ -405,7 +405,7 @@ async fn find_trailers(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<TrailersQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     use crate::routes::items::row_to_dto_with_server_id;
     use emby_db::repo::items::ItemQuery;
     use emby_dto::base_item::BaseItemDto;
@@ -434,15 +434,15 @@ async fn find_trailers(
     }))
 }
 
-fn requested_user_id(auth: &AuthenticatedUser, requested: Option<&str>) -> AppResult<Uuid> {
+fn requested_user_id(auth: &AuthenticatedUser, requested: Option<&str>) -> ApiResult<Uuid> {
     let requested = requested
         .map(|value| {
-            Uuid::parse_str(value).map_err(|_| AppError::ValidationError("Invalid user ID".into()))
+            Uuid::parse_str(value).map_err(|_| ApiError::ValidationError("Invalid user ID".into()))
         })
         .transpose()?
         .unwrap_or(auth.user_id);
     if !auth.is_admin && requested != auth.user_id {
-        return Err(AppError::Forbidden(
+        return Err(ApiError::Forbidden(
             "Cannot access another user's media".into(),
         ));
     }
@@ -495,8 +495,8 @@ async fn web_config_pages(Extension(_auth): Extension<AuthenticatedUser>) -> imp
 
 async fn web_strings_unavailable(
     Extension(_auth): Extension<AuthenticatedUser>,
-) -> AppResult<Response> {
-    Err(AppError::PlainText {
+) -> ApiResult<Response> {
+    Err(ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "Sequence contains no matching element".into(),
     })

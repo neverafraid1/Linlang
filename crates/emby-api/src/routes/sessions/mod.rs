@@ -1,5 +1,6 @@
 //! SessionsService + PlaystateService route handlers.
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -8,10 +9,7 @@ use axum::{
     response::IntoResponse,
     routing::{delete, get, post},
 };
-use emby_core::{
-    error::{AppError, AppResult},
-    state::{PlaybackProgressUpdate, WsMessage},
-};
+use emby_core::state::{PlaybackProgressUpdate, WsMessage};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -133,10 +131,10 @@ pub(super) fn canonical_session_id(value: &str) -> String {
         .unwrap_or_else(|_| value.to_string())
 }
 
-pub(super) async fn parse_session_media_id(state: &ApiState, id: &str) -> AppResult<i64> {
+pub(super) async fn parse_session_media_id(state: &ApiState, id: &str) -> ApiResult<i64> {
     resolve_media_item_id_cached(&state.inner, id)
         .await?
-        .ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))
+        .ok_or_else(|| ApiError::ValidationError("Invalid item ID".into()))
 }
 
 pub(super) fn resolve_playback_report_item_id(id: &str) -> Option<i64> {

@@ -93,12 +93,12 @@ pub(super) struct PlaybackPingQuery {
     pub(super) play_session_id: Option<String>,
 }
 
-pub(super) fn required_play_session_id(query: &PlaybackPingQuery) -> AppResult<&str> {
+pub(super) fn required_play_session_id(query: &PlaybackPingQuery) -> ApiResult<&str> {
     query
         .play_session_id
         .as_deref()
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| AppError::PlainText {
+        .ok_or_else(|| ApiError::PlainText {
             status: StatusCode::BAD_REQUEST,
             message: "Value cannot be null. (Parameter 'key')".into(),
         })
@@ -385,7 +385,7 @@ pub(super) async fn get_sessions(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<SessionsQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     // openapi.json: GET /Sessions 返回活跃 sessions 数组
     // Apply exact filters in SQL before assembling session DTOs.  A server
     // with many concurrent players otherwise reads every active session for a
@@ -434,7 +434,7 @@ pub(super) async fn update_capabilities(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<CapabilitiesQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let session_id = canonical_session_id(q.id.as_deref().unwrap_or(&auth.session_id));
     let runtime_lock = state.session_runtime_lock(&session_id);
     let _runtime_guard = runtime_lock.lock().await;
@@ -471,7 +471,7 @@ pub(super) async fn update_full_capabilities(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<CapabilitiesQuery>,
     body: Option<Json<Value>>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let session_id = canonical_session_id(q.id.as_deref().unwrap_or(&auth.session_id));
     if emby_db::repo::sessions::get_by_id(&state.db, &session_id)
         .await?
@@ -488,7 +488,7 @@ pub(super) async fn get_play_queue(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<PlayQueueQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     // A remote-control poll normally targets one session or one device.  Do
     // not materialize every active playback session before applying an exact
     // filter; retain the second in-memory check below for requests containing
@@ -569,7 +569,7 @@ pub(super) async fn send_command(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     body: Option<Json<Value>>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let id = canonical_session_id(&id);
     require_session_control(&state, &auth, &id).await?;
     let command = body.map(|Json(value)| value).unwrap_or_else(|| json!({}));
@@ -590,7 +590,7 @@ pub(super) async fn send_named_command(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, command)): Path<(String, String)>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let id = canonical_session_id(&id);
     require_session_control(&state, &auth, &id).await?;
     send_control_general_command(&state, &id, auth.user_id, &command);
@@ -603,7 +603,7 @@ pub(super) async fn instruct_play(
     Path(id): Path<String>,
     Query(q): Query<PlayInstructionQuery>,
     body: Option<Json<Value>>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let id = canonical_session_id(&id);
     require_session_control(&state, &auth, &id).await?;
     let mut command = body.map(|Json(value)| value).unwrap_or_else(|| json!({}));
@@ -622,12 +622,12 @@ pub(super) async fn instruct_play(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn parse_optional_json_object(body: Bytes) -> AppResult<Value> {
+fn parse_optional_json_object(body: Bytes) -> ApiResult<Value> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(json!({}));
     }
     serde_json::from_slice::<Value>(&body)
-        .map_err(|err| AppError::ValidationError(format!("Invalid JSON body: {err}")))
+        .map_err(|err| ApiError::ValidationError(format!("Invalid JSON body: {err}")))
 }
 
 pub(super) async fn playstate_command(
@@ -635,7 +635,7 @@ pub(super) async fn playstate_command(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, command)): Path<(String, String)>,
     body: Bytes,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let id = canonical_session_id(&id);
     require_session_control(&state, &auth, &id).await?;
     let body = parse_optional_json_object(body)?;
@@ -649,7 +649,7 @@ pub(super) async fn send_message(
     Path(id): Path<String>,
     Query(query): Query<MessageQuery>,
     body: Bytes,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let id = canonical_session_id(&id);
     require_session_control(&state, &auth, &id).await?;
     let body = parse_optional_json_object(body)?;
@@ -690,7 +690,7 @@ pub(super) async fn instruct_viewing(
     Path(id): Path<String>,
     Query(q): Query<ViewingQuery>,
     body: Option<Json<Value>>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let id = canonical_session_id(&id);
     require_session_control(&state, &auth, &id).await?;
     let mut command = body.map(|Json(value)| value).unwrap_or_else(|| json!({}));
@@ -713,13 +713,13 @@ pub(super) async fn add_session_user(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, user_id)): Path<(String, String)>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let id = canonical_session_id(&id);
     let row = require_session_control(&state, &auth, &id).await?;
     let user_id =
-        Uuid::parse_str(&user_id).map_err(|_| AppError::NotFound("User not found".into()))?;
+        Uuid::parse_str(&user_id).map_err(|_| ApiError::NotFound("User not found".into()))?;
     let Some(user) = emby_db::repo::users::get_by_id(&state.db, user_id).await? else {
-        return Err(AppError::NotFound("User not found".into()));
+        return Err(ApiError::NotFound("User not found".into()));
     };
     if row.user_id.is_none() || row.user_id == Some(user_id) {
         return Ok(StatusCode::NO_CONTENT);
@@ -752,11 +752,11 @@ pub(super) async fn remove_session_user(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, user_id)): Path<(String, String)>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let id = canonical_session_id(&id);
     require_session_control(&state, &auth, &id).await?;
     let user_id =
-        Uuid::parse_str(&user_id).map_err(|_| AppError::NotFound("User not found".into()))?;
+        Uuid::parse_str(&user_id).map_err(|_| ApiError::NotFound("User not found".into()))?;
     let _ = update_session_runtime_state(&state, &id, |session_state| {
         let mut users = session_state
             .get(ADDITIONAL_USERS_STATE_KEY)

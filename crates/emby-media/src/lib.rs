@@ -1,3 +1,6 @@
+pub mod error;
+pub use error::{MediaError, MediaResult};
+
 pub mod artifacts;
 pub mod bif;
 pub mod chapters;

@@ -9,6 +9,7 @@ use tasks::*;
 mod library_options;
 pub use library_options::*;
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     extract::{
@@ -29,7 +30,6 @@ use emby_core::{
         default_image_render_concurrency, default_item_dto_concurrency,
         default_password_verification_concurrency, resolved_hardware_acceleration_setting,
     },
-    error::{AppError, AppResult},
     linlang_version,
     state::{
         PLAYBACK_TRACK_PREFERENCES_SETTING_KEY, PlaybackTrackPreferences, non_empty_config_value,
@@ -358,13 +358,13 @@ struct ActivityLogQuery {
     min_date: Option<String>,
 }
 
-fn activity_min_date_error(value: &str) -> AppError {
+fn activity_min_date_error(value: &str) -> ApiError {
     let normalized = if value.ends_with('Z') {
         value.to_owned()
     } else {
         format!("{value}Z")
     };
-    AppError::PlainText {
+    ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: if value.chars().next().is_some_and(char::is_alphabetic) {
             format!(
@@ -376,7 +376,7 @@ fn activity_min_date_error(value: &str) -> AppError {
     }
 }
 
-fn parse_activity_min_date(value: &str) -> AppResult<chrono::DateTime<chrono::Utc>> {
+fn parse_activity_min_date(value: &str) -> ApiResult<chrono::DateTime<chrono::Utc>> {
     if let Ok(value) = chrono::DateTime::parse_from_rfc3339(value) {
         return Ok(value.with_timezone(&chrono::Utc));
     }
@@ -418,7 +418,7 @@ fn parse_activity_min_date(value: &str) -> AppResult<chrono::DateTime<chrono::Ut
         && date_prefix.len() == 10
         && chrono::NaiveDate::parse_from_str(date_prefix, "%Y-%m-%d").is_err()
     {
-        return Err(AppError::PlainText {
+        return Err(ApiError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!(
                 "The DateTime represented by the string '{normalized}' is not supported in calendar 'System.Globalization.GregorianCalendar'.",
@@ -437,7 +437,7 @@ async fn get_activity_log(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<ActivityLogQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
     let start = q.start_index.unwrap_or(0).max(0);
     let limit = q.limit.map(|value| value.max(0));
@@ -484,10 +484,10 @@ async fn control_server(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     action: ServerControl,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
     if !state.request_server_control(action) {
-        return Err(AppError::PlainText {
+        return Err(ApiError::PlainText {
             status: StatusCode::SERVICE_UNAVAILABLE,
             message: "Server process control is unavailable.".into(),
         });
@@ -500,7 +500,7 @@ async fn get_endpoint_info(
     Extension(_auth): Extension<AuthenticatedUser>,
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let (is_behind_proxy, local_networks) = client_network_settings(&state).await?;
     let peer_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
     let client_ip =
@@ -625,7 +625,7 @@ pub(crate) async fn require_server_feature(
     state: &ApiState,
     auth: &AuthenticatedUser,
     feature: &str,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     if auth.is_admin {
         return Ok(());
     }
@@ -633,7 +633,7 @@ pub(crate) async fn require_server_feature(
         .await?
         .map(|user| user.name)
         .unwrap_or_else(|| "Unknown".into());
-    Err(AppError::PlainText {
+    Err(ApiError::PlainText {
         status: StatusCode::FORBIDDEN,
         message: server_feature_denied_message(&name, feature),
     })

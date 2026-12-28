@@ -6,7 +6,7 @@ pub(super) async fn search_remote_handler(
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
     item_type: &str,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     search_remote(state, body, item_type).await
 }
@@ -14,7 +14,7 @@ pub(super) async fn search_remote_handler(
 pub(super) async fn search_empty(
     Extension(auth): Extension<AuthenticatedUser>,
     Json(_body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     Ok(Json(json!([])))
 }
@@ -46,7 +46,7 @@ pub(super) async fn search_remote(
     state: ApiState,
     body: Value,
     item_type: &str,
-) -> AppResult<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let search_info = body.get("SearchInfo").or_else(|| body.get("searchInfo"));
     let name = search_info
         .and_then(|s| s.get("Name").or_else(|| s.get("name")))
@@ -141,7 +141,7 @@ pub(super) async fn search_remote(
 
     let mut items = Vec::new();
     let mut successful_provider_requests = 0usize;
-    let mut provider_errors: Vec<(&str, AppError)> = Vec::new();
+    let mut provider_errors: Vec<(&str, ApiError)> = Vec::new();
     let sources = provider_cfg.providers.scrape_sources();
     let selected_sources = select_remote_search_sources(
         &sources,
@@ -231,7 +231,7 @@ fn select_remote_search_sources<'a, 'b>(
         .collect()
 }
 
-pub(super) fn combine_metadata_search_errors(mut errors: Vec<(&str, AppError)>) -> AppError {
+pub(super) fn combine_metadata_search_errors(mut errors: Vec<(&str, ApiError)>) -> ApiError {
     if errors.len() == 1
         && let Some((_, error)) = errors.pop()
     {
@@ -242,14 +242,14 @@ pub(super) fn combine_metadata_search_errors(mut errors: Vec<(&str, AppError)>) 
         .map(|(name, error)| format!("{name}: {error}"))
         .collect::<Vec<_>>()
         .join("; ");
-    AppError::BadGateway(format!("所有元数据搜索源均失败：{summary}"))
+    ApiError::BadGateway(format!("所有元数据搜索源均失败：{summary}"))
 }
 
 pub(super) async fn search_provider_results(
     provider: &dyn MetadataProvider,
     query: &emby_metadata::provider::MetadataSearchQuery,
     item_type: &str,
-) -> AppResult<Vec<Value>> {
+) -> ApiResult<Vec<Value>> {
     let results = provider.search(query).await?;
     Ok(results
         .into_iter()
@@ -282,7 +282,7 @@ pub(super) async fn search_library_options(
     body: &Value,
     search_info: Option<&Value>,
     item_type: &str,
-) -> AppResult<serde_json::Value> {
+) -> ApiResult<serde_json::Value> {
     for source in [Some(body), search_info].into_iter().flatten() {
         for key in ["ItemId", "itemId", "Id", "id", "ParentId", "parentId"] {
             let Some(id) = source.get(key).and_then(|v| {
@@ -314,8 +314,8 @@ pub(super) async fn search_library_options(
 
 pub(super) type ManualProviderIds = std::collections::BTreeMap<&'static str, String>;
 
-fn normalize_manual_id(provider: &str, id: &str) -> AppResult<String> {
-    let invalid = || AppError::ValidationError(format!("Invalid {provider} ID"));
+fn normalize_manual_id(provider: &str, id: &str) -> ApiResult<String> {
+    let invalid = || ApiError::ValidationError(format!("Invalid {provider} ID"));
     if provider != "Imdb" {
         return emby_metadata::merge::is_numeric_provider_id(id)
             .then(|| id.trim_start_matches('0').to_owned())
@@ -333,10 +333,10 @@ fn normalize_manual_id(provider: &str, id: &str) -> AppResult<String> {
 /// reset. Auxiliary keys such as TmdbSeries cannot identify an item alone.
 pub(super) fn normalize_manual_identification_provider_ids(
     provider_ids: &Value,
-) -> AppResult<ManualProviderIds> {
+) -> ApiResult<ManualProviderIds> {
     let ids = provider_ids
         .as_object()
-        .ok_or_else(|| AppError::ValidationError("ProviderIds must be an object".into()))?;
+        .ok_or_else(|| ApiError::ValidationError("ProviderIds must be an object".into()))?;
     let mut normalized = ManualProviderIds::new();
     for (key, value) in ids {
         let id = value
@@ -344,7 +344,7 @@ pub(super) fn normalize_manual_identification_provider_ids(
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .ok_or_else(|| {
-                AppError::ValidationError("ProviderIds values must be non-empty strings".into())
+                ApiError::ValidationError("ProviderIds values must be non-empty strings".into())
             })?;
         let Some(provider) = [
             "Tmdb",
@@ -369,13 +369,13 @@ pub(super) fn normalize_manual_identification_provider_ids(
             continue;
         }
         if normalized.insert(provider, id).is_some() {
-            return Err(AppError::ValidationError(format!(
+            return Err(ApiError::ValidationError(format!(
                 "Duplicate {provider} ID"
             )));
         }
     }
     if normalized.is_empty() {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "ProviderIds must include a supported direct ID".into(),
         ));
     }
@@ -387,15 +387,15 @@ pub(super) fn normalize_manual_identification_provider_ids(
 pub(super) fn manual_ids_for_target(
     mut ids: ManualProviderIds,
     collection: bool,
-) -> AppResult<ManualProviderIds> {
+) -> ApiResult<ManualProviderIds> {
     let collection_id = ids.remove("TmdbCollection");
     if !collection {
         return (!ids.is_empty()).then_some(ids).ok_or_else(|| {
-            AppError::ValidationError("A Tmdb, Tvdb, Imdb or Bangumi item ID is required".into())
+            ApiError::ValidationError("A Tmdb, Tvdb, Imdb or Bangumi item ID is required".into())
         });
     }
     match (ids.get("Tmdb"), collection_id) {
-        (Some(id), Some(alias)) if *id != alias => Err(AppError::ValidationError(
+        (Some(id), Some(alias)) if *id != alias => Err(ApiError::ValidationError(
             "Conflicting collection IDs".into(),
         )),
         (Some(_), _) => Ok(ids),
@@ -403,7 +403,7 @@ pub(super) fn manual_ids_for_target(
             ids.insert("Tmdb", id);
             Ok(ids)
         }
-        (None, None) => Err(AppError::ValidationError(
+        (None, None) => Err(ApiError::ValidationError(
             "A Tmdb collection ID is required".into(),
         )),
     }
@@ -415,7 +415,7 @@ pub(super) async fn apply_search_result(
     Path(id): Path<String>,
     Query(q): Query<ApplySearchQuery>,
     Json(body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let item_id = parse_metadata_apply_resource_id(&id)?;
     let provider_ids = normalize_manual_identification_provider_ids(
@@ -640,7 +640,7 @@ pub(super) async fn apply_search_result(
 pub(super) fn series_search_ids_for_child(
     row: &emby_db::models::MediaItemRow,
     provider_ids: &ManualProviderIds,
-) -> AppResult<Value> {
+) -> ApiResult<Value> {
     series_search_ids_for_child_fields(
         &row.r#type,
         row.parent_index_number,
@@ -654,19 +654,19 @@ pub(super) fn series_search_ids_for_child_fields(
     parent_index_number: Option<i32>,
     index_number: Option<i32>,
     provider_ids: &ManualProviderIds,
-) -> AppResult<Value> {
+) -> ApiResult<Value> {
     let suffix = match (item_type, parent_index_number, index_number) {
         ("Season", _, Some(season)) if season >= 0 => format!(":{season}"),
         ("Episode", Some(season), Some(episode)) if season >= 0 && episode > 0 => {
             format!(":{season}:{episode}")
         }
         ("Season", _, _) => {
-            return Err(AppError::ValidationError(
+            return Err(ApiError::ValidationError(
                 "A season number is required to apply a series search result to a season".into(),
             ));
         }
         ("Episode", _, _) => {
-            return Err(AppError::ValidationError(
+            return Err(ApiError::ValidationError(
                 "Season and episode numbers are required to apply a series search result".into(),
             ));
         }
@@ -685,7 +685,7 @@ pub(super) fn series_search_ids_for_child_fields(
         child_ids.insert("Bangumi".into(), json!(format!("{id}{suffix}")));
     }
     if child_ids.is_empty() {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "A Tmdb, Tvdb or Bangumi series ID is required for a season or episode".into(),
         ));
     }

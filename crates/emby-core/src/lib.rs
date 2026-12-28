@@ -5,6 +5,7 @@ pub mod chinese;
 pub mod concurrency;
 pub mod config;
 pub mod error;
+pub use error::{DomainError, DomainResult};
 pub mod jobs;
 pub mod library_options;
 pub mod media_info;

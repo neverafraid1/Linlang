@@ -26,8 +26,8 @@ fn scheduled_task_json(task: ScheduledTaskRow) -> Value {
     result
 }
 
-fn task_not_found() -> AppError {
-    AppError::PlainText {
+fn task_not_found() -> ApiError {
+    ApiError::PlainText {
         status: StatusCode::NOT_FOUND,
         message: "Task not found".into(),
     }
@@ -37,7 +37,7 @@ pub(super) async fn list_scheduled_tasks(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<ScheduledTasksQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
     let tasks = state.task_service()?;
     let tasks = tasks
@@ -53,7 +53,7 @@ pub(super) async fn get_scheduled_task(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
     let tasks = state.task_service()?;
     let task = tasks.get(&id).await?.ok_or_else(task_not_found)?;
@@ -65,7 +65,7 @@ pub(super) async fn update_task_triggers(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
     let tasks = state.task_service()?;
     if !tasks.update_triggers(&id, body).await? {
@@ -78,12 +78,12 @@ pub(super) async fn start_task(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
     let tasks = state.task_service()?;
     match tasks.dispatch_by_id(&id).await? {
         StartTaskResult::NotFound => Err(task_not_found()),
-        StartTaskResult::NotIdle => Err(AppError::PlainText {
+        StartTaskResult::NotIdle => Err(ApiError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "Cannot run a Task unless it is in the Idle state.".into(),
         }),
@@ -95,7 +95,7 @@ pub(super) async fn stop_task(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
     let tasks = state.task_service()?;
     match tasks.request_cancel(&id).await? {

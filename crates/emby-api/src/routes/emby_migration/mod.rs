@@ -1,5 +1,6 @@
 //! Administrator HTTP endpoints for importing an Emby server.
 
+use crate::error::ApiResult;
 use axum::{
     Json, Router,
     extract::{Extension, Path, State},
@@ -7,7 +8,6 @@ use axum::{
     routing::{delete, post},
 };
 use emby_app::emby_migration;
-use emby_core::error::AppResult;
 use emby_dto::admin::{
     EmbyImportAccepted, EmbyImportJob, EmbyMigrationPreview, EmbyMigrationPreviewRequest,
     EmbyMigrationRequest,
@@ -31,18 +31,19 @@ async fn preview(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(request): Json<EmbyMigrationPreviewRequest>,
-) -> AppResult<Json<EmbyMigrationPreview>> {
+) -> ApiResult<Json<EmbyMigrationPreview>> {
     require_admin(&auth)?;
     emby_migration::preview_source(&state.inner, &state.playback_reporting, request)
         .await
         .map(Json)
+        .map_err(Into::into)
 }
 
 async fn import(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(request): Json<EmbyMigrationRequest>,
-) -> AppResult<(StatusCode, Json<EmbyImportAccepted>)> {
+) -> ApiResult<(StatusCode, Json<EmbyImportAccepted>)> {
     require_admin(&auth)?;
     let accepted = emby_migration::start_import_job(&state.inner, request, || {
         state.try_begin_emby_migration()
@@ -55,7 +56,7 @@ async fn cancel_job(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(job_id): Path<Uuid>,
-) -> AppResult<(StatusCode, Json<EmbyImportAccepted>)> {
+) -> ApiResult<(StatusCode, Json<EmbyImportAccepted>)> {
     require_admin(&auth)?;
     let accepted = emby_migration::cancel_import_job(&state.inner, job_id).await?;
     Ok((StatusCode::ACCEPTED, Json(accepted)))
@@ -64,18 +65,19 @@ async fn cancel_job(
 async fn list_jobs(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<Json<Vec<EmbyImportJob>>> {
+) -> ApiResult<Json<Vec<EmbyImportJob>>> {
     require_admin(&auth)?;
     emby_migration::list_import_jobs(&state.inner)
         .await
         .map(Json)
+        .map_err(Into::into)
 }
 
 async fn delete_job(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(job_id): Path<Uuid>,
-) -> AppResult<StatusCode> {
+) -> ApiResult<StatusCode> {
     require_admin(&auth)?;
     emby_migration::delete_import_job(&state.inner, job_id).await?;
     Ok(StatusCode::NO_CONTENT)

@@ -35,6 +35,6 @@ pub(super) async fn video_index_bif(
             serve_file_with_range(&path, "application/octet-stream", headers).await
         }
         Ok(None) => serve_bif_bytes(crate::bif::empty_bif_bytes(), headers),
-        Err(error) => error.into_response(),
+        Err(error) => crate::ApiError::from(error).into_response(),
     }
 }

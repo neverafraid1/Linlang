@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use emby_core::error::AppResult;
+use crate::error::AppResult;
 
 use crate::access::UserAccessContext;
 

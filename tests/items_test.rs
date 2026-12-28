@@ -2376,7 +2376,7 @@ async fn seaorm_episode_structure_split_tag_edits_and_metadata_reset_contracts()
         search_keys().await?,
         entity_search_and_sort_keys("黎明 HD", None, Some("黎明 hd"), &moved.extra_data)
     );
-    let count = items::edit_media_streams(&pool, edited, |streams| {
+    let count = items::edit_media_streams(&pool, edited, |streams| -> emby_db::DbResult<_> {
         streams.push(json!({"Type": "Subtitle", "IsExternal": true, "Index": 1}));
         Ok(streams.len())
     })

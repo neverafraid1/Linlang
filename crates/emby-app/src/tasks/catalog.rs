@@ -1,5 +1,5 @@
+use crate::error::{AppError, AppResult};
 use chrono::Utc;
-use emby_core::error::{AppError, AppResult};
 use emby_db::repo::tasks::TaskDefinition;
 use serde_json::Value;
 
@@ -146,11 +146,13 @@ pub(super) fn builtin_task_definitions() -> Vec<TaskDefinition> {
 pub async fn ensure_builtin_tasks(pool: &emby_db::PgPool) -> AppResult<()> {
     let tx = emby_db::begin_tx(pool).await?;
     ensure_builtin_tasks_tx(&tx).await?;
-    tx.commit().await
+    tx.commit().await.map_err(Into::into)
 }
 
 pub(super) async fn ensure_builtin_tasks_tx(tx: &emby_db::DbTransaction) -> AppResult<()> {
-    emby_db::repo::tasks::upsert_definitions_tx(tx, &builtin_task_definitions()).await
+    emby_db::repo::tasks::upsert_definitions_tx(tx, &builtin_task_definitions())
+        .await
+        .map_err(Into::into)
 }
 
 /// Only replace the exact managed schedule or an empty schedule, preserving user edits.

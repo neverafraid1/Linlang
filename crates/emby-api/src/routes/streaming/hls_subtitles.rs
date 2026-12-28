@@ -200,7 +200,7 @@ pub(super) async fn serve_hls_subtitle_segment(
     include_body: bool,
 ) -> Response {
     let Some(length) = q.subtitle_segment_length.filter(|length| *length > 0) else {
-        return AppError::ValidationError("Expected a positive SubtitleSegmentLength".into())
+        return ApiError::ValidationError("Expected a positive SubtitleSegmentLength".into())
             .into_response();
     };
     let source = q.media_source_id.as_deref();

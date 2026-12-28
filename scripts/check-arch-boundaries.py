@@ -160,6 +160,7 @@ MANIFEST_RULES = {
         crate: ("lower-crate-dag", {"emby-app", "emby-api", "linlang-server", "sea-orm"})
         for crate in NON_DB_LOWER_CRATES
     },
+    "emby-core": ("lower-crate-dag", {"emby-app", "emby-api", "linlang-server", "sea-orm", "axum"}),
     **{
         crate: ("lower-crate-dag", W1_PACKAGES | {"sea-orm"})
         for crate in ("emby-cover-render", "emby-clouddrive")
@@ -989,7 +990,11 @@ def w2_source_violations(crate, src, files):
     forbidden = {
         "emby-media": {"AppConfig", "AppState", "RuntimeConfig"},
         "emby-metadata": {"AppConfig", "AppState", "RuntimeConfig", "from_app_state"},
-    }.get(crate)
+    }.get(crate, set())
+    if crate in {"emby-core", "emby-db", "emby-media", "emby-metadata", "emby-scanner"}:
+        forbidden.update({"AppError", "AppResult", "ApiError", "ApiResult", "IntoResponse"})
+    if crate == "emby-core":
+        forbidden.add("axum")
     if not forbidden:
         return
     for path, file in files.items():
@@ -1339,6 +1344,7 @@ def emby_db_violations(root: Path):
         files[path] = words, lines, pairs, aliases, bindings
         yield from raw_sql_violations(path, words, lines, guards)
         yield from db_boundary_errors(src, path, words, lines, pairs)
+        yield from w2_source_violations("emby-db", src, {path: RustFile(words, lines, pairs)})
 
     # PgPool is an allowed type. Its methods import no other SQLx symbols.
     sqlx = db_aliases(src, files, sqlx_path, excluded={("sqlx", "PgPool")})

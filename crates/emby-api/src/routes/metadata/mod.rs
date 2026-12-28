@@ -5,6 +5,7 @@ use std::{
     sync::Arc,
 };
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     extract::{Extension, Path, Query, State},
@@ -12,10 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use emby_core::{
-    error::{AppError, AppResult},
-    state::WsMessage,
-};
+use emby_core::state::WsMessage;
 use emby_metadata::provider::{MediaType, MetadataProvider, MetadataSearchResult};
 use emby_metadata::scraper::{ScrapeOptions, fetcher_matches};
 use futures_util::{StreamExt, stream};
@@ -222,7 +220,7 @@ pub(super) async fn get_external_id_infos(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let Some(resource) = find_metadata_read_resource(&state, &auth, &id).await? else {
         // Emby intentionally treats a well-formed but no-longer-present id
         // as having no editable external identifiers. The other metadata
@@ -236,7 +234,7 @@ pub(super) async fn get_metadata_editor(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let resource = require_metadata_read_resource(&state, &auth, &id).await?;
     let item_type = resource.item_type();
     let provider_ids = resource.provider_ids();
@@ -311,7 +309,7 @@ pub(super) async fn find_metadata_read_resource(
     state: &ApiState,
     auth: &AuthenticatedUser,
     id: &str,
-) -> AppResult<Option<MetadataReadResource>> {
+) -> ApiResult<Option<MetadataReadResource>> {
     let Some(item_id) = parse_metadata_read_resource_id(id)? else {
         return Ok(None);
     };
@@ -332,13 +330,13 @@ pub(super) async fn require_metadata_read_resource(
     state: &ApiState,
     auth: &AuthenticatedUser,
     id: &str,
-) -> AppResult<MetadataReadResource> {
+) -> ApiResult<MetadataReadResource> {
     find_metadata_read_resource(state, auth, id)
         .await?
         .ok_or_else(emby_object_ref_error)
 }
 
-pub(super) fn parse_metadata_read_resource_id(id: &str) -> AppResult<Option<i64>> {
+pub(super) fn parse_metadata_read_resource_id(id: &str) -> ApiResult<Option<i64>> {
     if let Some(parsed) = parse_media_id(id) {
         return Ok(Some(parsed));
     }
@@ -348,18 +346,18 @@ pub(super) fn parse_metadata_read_resource_id(id: &str) -> AppResult<Option<i64>
     Err(emby_guid_format_error())
 }
 
-pub(super) fn metadata_requested_item_not_found_error() -> AppError {
-    AppError::PlainText {
+pub(super) fn metadata_requested_item_not_found_error() -> ApiError {
+    ApiError::PlainText {
         status: StatusCode::NOT_FOUND,
         message: "找不到所请求的项目。可能已从服务器中删除了。".into(),
     }
 }
 
-pub(super) fn parse_metadata_download_resource_id(id: &str) -> AppResult<i64> {
+pub(super) fn parse_metadata_download_resource_id(id: &str) -> ApiResult<i64> {
     parse_metadata_read_resource_id(id)?.ok_or_else(metadata_requested_item_not_found_error)
 }
 
-pub(super) fn parse_metadata_apply_resource_id(id: &str) -> AppResult<i64> {
+pub(super) fn parse_metadata_apply_resource_id(id: &str) -> ApiResult<i64> {
     parse_metadata_read_resource_id(id)?.ok_or_else(emby_object_ref_error)
 }
 

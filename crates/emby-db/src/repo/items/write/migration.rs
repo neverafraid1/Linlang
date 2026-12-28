@@ -42,13 +42,13 @@ impl MigrationWrite {
     }
 }
 
-pub async fn insert_migrated_item(pool: &PgPool, row: &MediaItemInsert) -> AppResult<(i64, i64)> {
+pub async fn insert_migrated_item(pool: &PgPool, row: &MediaItemInsert) -> DbResult<(i64, i64)> {
     let result = row.insert_migrated_with_status(pool).await?;
     Ok((result.version_id, result.entity_id))
 }
 
 impl MediaItemInsert {
-    pub async fn insert_migrated_with_status(&self, pool: &PgPool) -> AppResult<MigrationWrite> {
+    pub async fn insert_migrated_with_status(&self, pool: &PgPool) -> DbResult<MigrationWrite> {
         let db = orm_db(pool);
         let extracted = extract_insert_fields(self);
         let identities = user_data_key::trusted_provider_pairs_from_json(&self.provider_ids);
@@ -76,7 +76,7 @@ impl MediaItemInsert {
             tx.commit().await.map_err(orm_err)?;
             return Ok(write);
         }
-        Err(AppError::Conflict(
+        Err(DbError::Conflict(
             "Migration identity changed repeatedly while acquiring locks".into(),
         ))
     }
@@ -132,7 +132,7 @@ struct MigrationPlan {
 async fn series_providers(
     tx: &DatabaseTransaction,
     id: Option<i64>,
-) -> AppResult<Option<JsonValue>> {
+) -> DbResult<Option<JsonValue>> {
     let Some(id) = id else { return Ok(None) };
     series_provider_query(id)
         .into_tuple::<JsonValue>()
@@ -147,7 +147,7 @@ impl MigrationPlan {
         row: &MediaItemInsert,
         identities: &[(String, String)],
         series: Option<JsonValue>,
-    ) -> AppResult<Self> {
+    ) -> DbResult<Self> {
         let owner_id = provider_bindings::matching_provider_owner(
             tx,
             row.library_id,
@@ -247,7 +247,7 @@ impl MigrationPlan {
         tx: &DatabaseTransaction,
         row: &MediaItemInsert,
         identities: &[(String, String)],
-    ) -> AppResult<Option<Self>> {
+    ) -> DbResult<Option<Self>> {
         let parents = parent_versions(row);
         let series = if let Some(owner) = &self.owner {
             if !self.lock_owner_family(tx, row, owner, parents).await? {
@@ -268,7 +268,7 @@ impl MigrationPlan {
         row: &MediaItemInsert,
         owner: &ProviderOwner,
         mut parents: Vec<i64>,
-    ) -> AppResult<bool> {
+    ) -> DbResult<bool> {
         parents.extend(owner.series_id);
         let versions = locks::entity_version_ids(tx, owner.id).await?;
         let locked = locks::lock_versions_ordered_mixed(tx, &versions, &parents).await?;
@@ -295,7 +295,7 @@ impl MigrationPlan {
         row: &MediaItemInsert,
         extracted: &ExtractedInsertFields,
         identities: &[(String, String)],
-    ) -> AppResult<MigrationWrite> {
+    ) -> DbResult<MigrationWrite> {
         if let Some(owner) = self.owner {
             return attach_to_owner(tx, row, extracted, identities, owner, self.descendants).await;
         }
@@ -341,13 +341,13 @@ async fn attach_to_owner(
     identities: &[(String, String)],
     owner: ProviderOwner,
     descendants: Vec<i64>,
-) -> AppResult<MigrationWrite> {
+) -> DbResult<MigrationWrite> {
     let reuse = row.is_synthetic && matches!(row.item_type.as_str(), "Series" | "Season");
     let version_id = if reuse {
         versions::synthetic_version_id(tx, owner.id)
             .await?
             .or(owner.primary_version_id)
-            .ok_or_else(|| AppError::Conflict("Migration target has no surviving version".into()))?
+            .ok_or_else(|| DbError::Conflict("Migration target has no surviving version".into()))?
     } else {
         insert_singleton(tx, row, extracted, InsertMode::Migration, owner.id).await?
     };

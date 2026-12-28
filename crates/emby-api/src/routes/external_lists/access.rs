@@ -10,7 +10,7 @@ pub(crate) async fn external_collection_scope(
     collection: &emby_db::models::CollectionRow,
     source_ids: &[i64],
     access: &UserAccessContext,
-) -> AppResult<Option<Vec<i64>>> {
+) -> ApiResult<Option<Vec<i64>>> {
     let col_id = collection.id;
     let admin = is_admin || access.is_admin;
     if !admin && collection.user_id.is_some_and(|owner| owner != user_id) {
@@ -60,7 +60,7 @@ pub(crate) async fn can_access_external_list_virtual_item(
     user_id: Uuid,
     is_admin: bool,
     list: &emby_db::repo::external_lists::ExternalListAccess,
-) -> AppResult<bool> {
+) -> ApiResult<bool> {
     if !list.show_missing_items {
         return Ok(false);
     }
@@ -69,7 +69,9 @@ pub(crate) async fn can_access_external_list_virtual_item(
             let Some(lib_id) = list.target_library_id else {
                 return Ok(false);
             };
-            can_access_library(state, user_id, lib_id).await
+            can_access_library(state, user_id, lib_id)
+                .await
+                .map_err(Into::into)
         }
         "collection" => {
             let Some(id) = list.target_collection_id else {

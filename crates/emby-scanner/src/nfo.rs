@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use emby_core::error::{AppError, AppResult};
+use crate::error::{ScannerError, ScannerResult};
 use emby_core::metadata_fields::{PROVIDERS, managed_provider};
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -75,11 +75,11 @@ struct NfoParseState {
 }
 
 /// Parse an NFO file from disk.
-pub async fn parse_file(path: &Path) -> AppResult<NfoMetadata> {
+pub async fn parse_file(path: &Path) -> ScannerResult<NfoMetadata> {
     parse_str(&read_xml(path).await?)
 }
 
-pub(crate) async fn read_xml(path: &Path) -> AppResult<String> {
+pub(crate) async fn read_xml(path: &Path) -> ScannerResult<String> {
     let mut content = Vec::new();
     crate::scanner::traversal_io(std::time::Duration::from_secs(15), async {
         let file = tokio::fs::File::open(path).await?;
@@ -87,20 +87,20 @@ pub(crate) async fn read_xml(path: &Path) -> AppResult<String> {
     })
     .await
     .map_err(|e| {
-        AppError::IoError(std::io::Error::new(
+        ScannerError::IoError(std::io::Error::new(
             e.kind(),
             format!("Cannot read NFO {}: {e}", path.display()),
         ))
     })?;
     if content.len() as u64 > MAX_NFO_BYTES {
-        return Err(AppError::ValidationError(format!(
+        return Err(ScannerError::ValidationError(format!(
             "NFO {} exceeds the {} MiB size limit",
             path.display(),
             MAX_NFO_BYTES / 1024 / 1024
         )));
     }
     String::from_utf8(content).map_err(|error| {
-        AppError::ValidationError(format!(
+        ScannerError::ValidationError(format!(
             "NFO {} is not valid UTF-8: {error}",
             path.display()
         ))
@@ -108,7 +108,7 @@ pub(crate) async fn read_xml(path: &Path) -> AppResult<String> {
 }
 
 /// Parse NFO XML content from a string.
-pub fn parse_str(content: &str) -> AppResult<NfoMetadata> {
+pub fn parse_str(content: &str) -> ScannerResult<NfoMetadata> {
     let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     let mut meta = NfoMetadata::default();
     let mut reader = Reader::from_str(content);
@@ -141,7 +141,7 @@ pub fn parse_str(content: &str) -> AppResult<NfoMetadata> {
             }
             Ok(Event::Eof) => break,
             Err(e) => {
-                return Err(AppError::ValidationError(format!(
+                return Err(ScannerError::ValidationError(format!(
                     "NFO XML parse error: {e}"
                 )));
             }
@@ -383,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn locks_collection_countries_and_actor_ids_are_scoped() -> AppResult<()> {
+    fn locks_collection_countries_and_actor_ids_are_scoped() -> ScannerResult<()> {
         let meta = parse_str(
             r#"<movie>
             <tmdbid>42</tmdbid><lockdata>TRUE</lockdata>
@@ -411,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_collection_and_false_lock() -> AppResult<()> {
+    fn plain_collection_and_false_lock() -> ScannerResult<()> {
         let meta = parse_str("<movie><set>Group</set><lockdata>false</lockdata></movie>")?;
         assert!(!meta.lock_data);
         assert_eq!(meta.collection_name.as_deref(), Some("Group"));
@@ -505,7 +505,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_bangumi_tags_unique_ids_actor_ids_and_lock_mapping() -> AppResult<()> {
+    fn parses_bangumi_tags_unique_ids_actor_ids_and_lock_mapping() -> ScannerResult<()> {
         let direct = parse_str(
             r#"<tvshow>
                 <title>葬送的芙莉莲</title>
@@ -558,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_utf8_bom_prefixed_nfo() -> AppResult<()> {
+    fn parses_utf8_bom_prefixed_nfo() -> ScannerResult<()> {
         let with_bom = format!("\u{FEFF}{MOVIE_NFO}");
         let meta = parse_str(&with_bom)?;
         assert_eq!(meta.title.as_deref(), Some("The Dark Knight"));

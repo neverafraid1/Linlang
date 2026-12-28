@@ -9,12 +9,12 @@ pub(in crate::routes::items) use boxsets::*;
 mod next_up;
 pub use next_up::*;
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json,
     extract::{Extension, Path, State},
     response::IntoResponse,
 };
-use emby_core::error::{AppError, AppResult};
 use emby_db::repo::items::ItemQuery;
 use emby_dto::base_item::{BaseItemDto, BaseItemPerson};
 use serde_json::{Map, Value, json};
@@ -138,7 +138,7 @@ impl ListEnrichmentTargets {
         state: &ApiState,
         user_id: Uuid,
         access: Option<&UserAccessContext>,
-    ) -> AppResult<ListUserData> {
+    ) -> ApiResult<ListUserData> {
         let need_counts =
             self.include_tv_counts && (!self.series_ids.is_empty() || !self.season_ids.is_empty());
         let loaded_access;
@@ -213,7 +213,7 @@ impl<'a> ItemListOptions<'a> {
         preloaded_series: Option<&emby_db::models::MediaItemRow>,
         access: &UserAccessContext,
         preloaded: Option<&ListUserData>,
-    ) -> AppResult<Vec<Value>> {
+    ) -> ApiResult<Vec<Value>> {
         let items = rows_to_list_dtos_off_thread(
             state,
             rows,
@@ -243,7 +243,7 @@ pub async fn finalize_item_list(
     items: Vec<BaseItemDto>,
     user_id: Uuid,
     options: ItemListOptions<'_>,
-) -> AppResult<Vec<Value>> {
+) -> ApiResult<Vec<Value>> {
     finalize_item_list_with_parent_series(state, items, user_id, options, None, None, None).await
 }
 
@@ -255,7 +255,7 @@ async fn finalize_item_list_with_parent_series(
     preloaded_series: Option<&emby_db::models::MediaItemRow>,
     access: Option<&UserAccessContext>,
     preloaded: Option<&ListUserData>,
-) -> AppResult<Vec<Value>> {
+) -> ApiResult<Vec<Value>> {
     if options.enable_user_data != Some(false) {
         let fresh_preloaded;
         let effective_preloaded = if let Some(preloaded) = preloaded {
@@ -379,7 +379,7 @@ pub(super) async fn playlist_folder_items(
     enable_images: Option<bool>,
     enable_image_types: Option<&str>,
     image_type_limit: Option<i32>,
-) -> AppResult<(Vec<Value>, i32)> {
+) -> ApiResult<(Vec<Value>, i32)> {
     if is_folder == Some(false) {
         return Ok((Vec::new(), 0));
     }
@@ -484,7 +484,7 @@ pub(super) fn collection_type_is_allowed(query: &ItemsQuery) -> bool {
 pub(super) async fn collections_requested_by_id(
     state: &ApiState,
     requested_ids: &[i64],
-) -> AppResult<Vec<emby_db::models::CollectionRow>> {
+) -> ApiResult<Vec<emby_db::models::CollectionRow>> {
     if requested_ids.is_empty() {
         return Ok(Vec::new());
     }

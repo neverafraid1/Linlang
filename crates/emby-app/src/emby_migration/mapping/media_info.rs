@@ -220,6 +220,7 @@ pub(in crate::emby_migration) async fn import_media_info(
         info.run_time_ticks,
     )
     .await
+    .map_err(Into::into)
 }
 
 /// Emby can return a structurally non-empty `MediaSources` array before it has

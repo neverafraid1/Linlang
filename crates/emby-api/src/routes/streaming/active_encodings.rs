@@ -23,7 +23,7 @@ pub(crate) async fn cancel_active_encodings_handler(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<CancelEncodingsQuery>,
-) -> AppResult<StatusCode> {
+) -> ApiResult<StatusCode> {
     if let Some(session_id) = q
         .play_session_id
         .as_deref()
@@ -37,7 +37,7 @@ pub(crate) async fn cancel_active_encodings_handler(
                 &auth.device_id,
             )
         {
-            return Err(AppError::Forbidden(
+            return Err(ApiError::Forbidden(
                 "Cannot cancel another session's transcode".into(),
             ));
         }
@@ -56,7 +56,7 @@ pub(crate) async fn cancel_active_encodings_handler(
         .filter(|s| !s.is_empty())
     {
         if !auth.is_admin && device_id != auth.device_id {
-            return Err(AppError::Forbidden(
+            return Err(ApiError::Forbidden(
                 "Cannot cancel another device's transcodes".into(),
             ));
         }

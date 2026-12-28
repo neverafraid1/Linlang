@@ -8,9 +8,9 @@ pub(super) async fn list_person_images(
     state: &ApiState,
     user_id: Uuid,
     person_id: &str,
-) -> AppResult<Json<Vec<Value>>> {
+) -> ApiResult<Json<Vec<Value>>> {
     let Some(record) = find_person_record_for_user(state, user_id, person_id).await? else {
-        return Err(AppError::NotFound(format!("Item {person_id} not found")));
+        return Err(ApiError::NotFound(format!("Item {person_id} not found")));
     };
     let mut path = record.image_url;
     if let (Some(local), Some(_)) = (&record.image_path, &record.person.primary_image_tag) {
@@ -22,8 +22,8 @@ pub(super) async fn list_person_images(
             LocalFileProbe::Missing => {}
             LocalFileProbe::Unavailable(error) => {
                 tracing::warn!(path = %local, %error, "Cannot inspect person image");
-                return Err(AppError::plain_text_status(
-                    503,
+                return Err(ApiError::plain_text_status(
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
                     "Image temporarily unavailable",
                 ));
             }
@@ -151,7 +151,7 @@ impl RemotePortrait {
             .unwrap_or_else(|| stable_tag(&self.image_url))
     }
 
-    async fn is_current(&self, state: &ApiState) -> AppResult<bool> {
+    async fn is_current(&self, state: &ApiState) -> ApiResult<bool> {
         let Some(key) = self.identity_key.as_deref() else {
             return Ok(true);
         };
@@ -169,7 +169,7 @@ impl RemotePortrait {
         state: &ApiState,
         image: emby_metadata::images::TaggedImage<'_>,
         mime: &str,
-    ) -> AppResult<bool> {
+    ) -> ApiResult<bool> {
         let Some(identity_key) = self.identity_key.as_deref() else {
             return Ok(true);
         };
@@ -216,7 +216,7 @@ async fn serve_remote_portrait(
     include_body: bool,
     q: &ImageQuery,
     request_headers: &HeaderMap,
-) -> AppResult<Option<Response>> {
+) -> ApiResult<Option<Response>> {
     let tag = remote.cache_tag();
     let cache_control = image_cache_control_for_query(q, &tag);
     let transform = query_has_dimension_bounds(q) || q.format.is_some() || q.quality.is_some();
@@ -264,13 +264,16 @@ async fn serve_remote_portrait(
 
     let bytes = read_remote_image_bytes(response).await.map_err(|error| {
         tracing::warn!(%error, "Failed to read remote person image");
-        AppError::plain_text_status(502, "Failed to read remote image")
+        ApiError::plain_text_status(
+            axum::http::StatusCode::BAD_GATEWAY,
+            "Failed to read remote image",
+        )
     })?;
     drop(download_permit);
     let bytes = Bytes::from(bytes);
     let (width, height) = state.validate_image(bytes.clone()).await.map_err(|error| {
         tracing::warn!(%error, "Rejecting invalid or corrupt remote person portrait");
-        AppError::plain_text_status(502, "Invalid remote image")
+        ApiError::plain_text_status(axum::http::StatusCode::BAD_GATEWAY, "Invalid remote image")
     })?;
 
     // Fresh bytes retain their content identity even when publication fails.
@@ -348,20 +351,23 @@ async fn request_portrait(
     state: &ApiState,
     method: reqwest::Method,
     url: &str,
-) -> AppResult<reqwest::Response> {
+) -> ApiResult<reqwest::Response> {
     match send_remote_image_request(state, method, url).await {
         Ok(response) if response.status().is_success() => return Ok(response),
         Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => {
-            return Err(AppError::plain_text_status(404, "Image not found"));
+            return Err(ApiError::plain_text_status(
+                axum::http::StatusCode::NOT_FOUND,
+                "Image not found",
+            ));
         }
         Ok(response) => {
             tracing::warn!(status = %response.status(), "Remote portrait request failed");
         }
-        Err(error @ AppError::ValidationError(_)) => return Err(error),
+        Err(error @ ApiError::ValidationError(_)) => return Err(error),
         Err(error) => tracing::warn!(%error, "Failed to fetch remote person image"),
     }
-    Err(AppError::plain_text_status(
-        502,
+    Err(ApiError::plain_text_status(
+        axum::http::StatusCode::BAD_GATEWAY,
         "Failed to fetch remote image",
     ))
 }

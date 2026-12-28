@@ -6,7 +6,7 @@
 //! apply them to library visibility. Keep the evaluation in one place so
 //! browse, detail and streaming routes cannot drift apart.
 
-use emby_core::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult};
 use emby_core::state::AppState;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -14,14 +14,14 @@ use uuid::Uuid;
 
 use crate::resource_ids::parse_media_id;
 
-async fn user_policy(state: &AppState, user_id: Uuid) -> AppResult<Value> {
+async fn user_policy(state: &AppState, user_id: Uuid) -> emby_db::DbResult<Value> {
     if let Some(policy) = state.cached_user_policy(user_id).await {
         return Ok(policy);
     }
     let epoch = state.auth_cache_epoch();
     let policy = emby_db::repo::users::get_policy(&state.db, user_id)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?;
+        .ok_or_else(|| emby_db::DbError::NotFound(format!("User {user_id} not found")))?;
     state
         .cache_user_policy_if_current(user_id, policy.clone(), epoch)
         .await;
@@ -46,15 +46,15 @@ pub struct UserAccessContext {
 }
 
 impl UserAccessContext {
-    pub async fn for_user(state: &AppState, user_id: Uuid) -> AppResult<Self> {
+    pub async fn for_user(state: &AppState, user_id: Uuid) -> emby_db::DbResult<Self> {
         Self::load(state, user_id).await
     }
 
-    pub async fn load(state: &AppState, user_id: Uuid) -> AppResult<Self> {
+    pub async fn load(state: &AppState, user_id: Uuid) -> emby_db::DbResult<Self> {
         Self::load_for_app_state(state, user_id).await
     }
 
-    pub async fn load_for_app_state(state: &AppState, user_id: Uuid) -> AppResult<Self> {
+    pub async fn load_for_app_state(state: &AppState, user_id: Uuid) -> emby_db::DbResult<Self> {
         Self::load_with_permissions(state, user_id)
             .await
             .map(|(ctx, _)| ctx)
@@ -63,7 +63,7 @@ impl UserAccessContext {
     async fn load_with_permissions(
         state: &AppState,
         user_id: Uuid,
-    ) -> AppResult<(Self, MediaPermissions)> {
+    ) -> emby_db::DbResult<(Self, MediaPermissions)> {
         let visible_epoch = state.visible_library_ids_epoch();
         let permissions = MediaPermissions::load(state, user_id).await?;
         let Some(policy) = permissions.0.as_ref() else {
@@ -240,7 +240,7 @@ fn policy_ids(policy: &Value, key: &str) -> Vec<i64> {
 
 /// Returns every library the user may browse. Administrators always retain
 /// access to all libraries, matching the server-side policy behavior.
-pub async fn visible_library_ids(state: &AppState, user_id: Uuid) -> AppResult<Vec<i64>> {
+pub async fn visible_library_ids(state: &AppState, user_id: Uuid) -> emby_db::DbResult<Vec<i64>> {
     if let Some(library_ids) = state.cached_visible_library_ids(user_id).await {
         return Ok(library_ids);
     }
@@ -263,7 +263,7 @@ async fn visible_library_ids_with_policy_at_epoch(
     user_id: Uuid,
     policy: &Value,
     expected_epoch: u64,
-) -> AppResult<Vec<i64>> {
+) -> emby_db::DbResult<Vec<i64>> {
     if let Some(library_ids) = state.cached_visible_library_ids(user_id).await {
         return Ok(library_ids);
     }
@@ -359,7 +359,7 @@ pub fn policy_flag_enabled(policy: &Value, flag: &str) -> bool {
 pub struct MediaPermissions(Option<Value>);
 
 impl MediaPermissions {
-    pub async fn load(state: &AppState, user_id: Uuid) -> AppResult<Self> {
+    pub async fn load(state: &AppState, user_id: Uuid) -> emby_db::DbResult<Self> {
         if user_id.is_nil() {
             return Ok(Self(None));
         }

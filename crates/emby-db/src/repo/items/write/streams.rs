@@ -18,7 +18,7 @@ async fn lock_media_streams(
     tx: &DatabaseTransaction,
     id: i64,
     write: StreamWrite,
-) -> AppResult<Option<(JsonValue, Vec<JsonValue>)>> {
+) -> DbResult<Option<(JsonValue, Vec<JsonValue>)>> {
     let query = MediaVersions::find_by_id(id)
         .select_only()
         .column(VerCol::MediaStreams);
@@ -230,7 +230,7 @@ impl super::super::ScannerMediaItemRow {
         pool: &PgPool,
         desired: &[JsonValue],
         managed_subtitles_dir: &Path,
-    ) -> AppResult<bool> {
+    ) -> DbResult<bool> {
         let existing = self
             .media_streams
             .as_array()
@@ -249,7 +249,7 @@ pub async fn sync_external_subtitles(
     pool: &PgPool,
     version_id: i64,
     desired: &[JsonValue],
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     sync_scanner_subtitles(&orm_db(pool), version_id, desired, None).await
 }
 
@@ -268,7 +268,7 @@ async fn save_stream_edit(
     id: i64,
     mut sources: JsonValue,
     streams: Vec<JsonValue>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let streams = JsonValue::Array(streams);
     sync_source_streams(&mut sources, &streams);
     tx.execute(&stream_update(id, sources, streams))
@@ -278,15 +278,15 @@ async fn save_stream_edit(
 }
 
 /// Run the edit against the current version row, serialized with probes.
-pub async fn edit_media_streams<T>(
+pub async fn edit_media_streams<T, E: From<DbError>>(
     pool: &PgPool,
     version_id: i64,
-    edit: impl FnOnce(&mut Vec<JsonValue>) -> AppResult<T>,
-) -> AppResult<T> {
+    edit: impl FnOnce(&mut Vec<JsonValue>) -> Result<T, E>,
+) -> Result<T, E> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     let (sources, mut streams) = lock_media_streams(&tx, version_id, StreamWrite::Edit)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("Item {version_id} not found")))?;
+        .ok_or_else(|| DbError::NotFound(format!("Item {version_id} not found")))?;
     let result = edit(&mut streams)?;
     save_stream_edit(&tx, version_id, sources, streams).await?;
     tx.commit().await.map_err(orm_err)?;
@@ -298,7 +298,7 @@ async fn sync_scanner_subtitles(
     version_id: i64,
     desired: &[JsonValue],
     managed_subtitles_dir: Option<&Path>,
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     let tx = db.begin().await.map_err(orm_err)?;
     let Some((sources, existing)) = lock_media_streams(&tx, version_id, StreamWrite::Edit).await?
     else {
@@ -330,7 +330,7 @@ pub async fn update_media_info(
     container: Option<&str>,
     size: Option<i64>,
     run_time_ticks: Option<i64>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     // A successful probe can only promote this row. Clearing a runtime can
     // instead promote any sibling, which must be locked before the entity.
     let db = orm_db(pool);
@@ -343,7 +343,7 @@ pub async fn update_media_info(
     };
     let (_, existing) = lock_media_streams(&tx, id, StreamWrite::Probe)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
+        .ok_or_else(|| DbError::NotFound(format!("Item {id} not found")))?;
     let merged = merge_external_subtitles(media_streams, existing);
     let mut sources = media_sources.clone();
     if merged != *media_streams {
@@ -370,7 +370,7 @@ pub async fn persist_probed_media(
     pool: &PgPool,
     id: i64,
     fields: &emby_core::media_info::ProbedMediaFields,
-) -> AppResult<()> {
+) -> DbResult<()> {
     update_media_info(
         pool,
         id,
@@ -407,7 +407,7 @@ pub(super) fn strip_chapter_image_fields(chapters: JsonValue) -> JsonValue {
 /// Clear stored technical media info on a physical version (e.g. when a local
 /// media file is replaced in-place with a different file size) so subsequent
 /// scan or on-demand playback re-probes fresh codecs, dimensions, and streams.
-pub async fn invalidate_media_info_for_version(pool: &PgPool, id: i64) -> AppResult<()> {
+pub async fn invalidate_media_info_for_version(pool: &PgPool, id: i64) -> DbResult<()> {
     replace_media_content(pool, id, None).await
 }
 
@@ -417,7 +417,7 @@ pub async fn replace_media_content(
     pool: &PgPool,
     id: i64,
     new_target: Option<&str>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let tx = begin_version_change(&orm_db(pool), &[id]).await?;
     let (raw_streams, raw_chapters) = MediaVersions::find_by_id(id)
         .select_only()
@@ -427,7 +427,7 @@ pub async fn replace_media_content(
         .one(&tx)
         .await
         .map_err(orm_err)?
-        .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
+        .ok_or_else(|| DbError::NotFound(format!("Item {id} not found")))?;
     let mut streams = match raw_streams {
         JsonValue::Array(streams) => streams,
         _ => Vec::new(),
@@ -463,7 +463,7 @@ pub async fn replace_media_content(
 
 /// A signed URL refresh changes only the typed target. Source JSON is a
 /// probe snapshot, never the authority for a STRM item's current path.
-pub async fn update_strm_target(pool: &PgPool, id: i64, strm_target: &str) -> AppResult<()> {
+pub async fn update_strm_target(pool: &PgPool, id: i64, strm_target: &str) -> DbResult<()> {
     let update = Query::update()
         .table(MediaVersions)
         .value(VerCol::StrmTarget, strm_target)
@@ -472,7 +472,7 @@ pub async fn update_strm_target(pool: &PgPool, id: i64, strm_target: &str) -> Ap
         .take();
     let result = orm_db(pool).execute(&update).await.map_err(orm_err)?;
     if result.rows_affected() == 0 {
-        return Err(AppError::NotFound(format!("Item {id} not found")));
+        return Err(DbError::NotFound(format!("Item {id} not found")));
     }
     Ok(())
 }

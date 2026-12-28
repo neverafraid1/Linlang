@@ -1,8 +1,8 @@
 use std::sync::OnceLock;
 
+use crate::error::AppResult;
 use emby_core::{
     concurrency::KeyedAsyncLocks,
-    error::AppResult,
     virtual_library::{VirtualLibraryConfig, VirtualLibraryMode, VirtualWatchedFilter},
 };
 use emby_db::repo::items::ItemQuery;
@@ -72,7 +72,9 @@ pub async fn evaluate_smart_collection_matched_ids(
         false,
     )
     .await?;
-    emby_db::repo::items::query_ordered_version_ids(&state.db, &query).await
+    emby_db::repo::items::query_ordered_version_ids(&state.db, &query)
+        .await
+        .map_err(Into::into)
 }
 
 pub async fn sync_smart_collection_members_locked(

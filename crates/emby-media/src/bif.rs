@@ -9,8 +9,8 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use crate::error::{MediaError, MediaResult};
 use emby_core::concurrency::KeyedAsyncLocks;
-use emby_core::error::{AppError, AppResult};
 use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
@@ -101,7 +101,7 @@ pub fn empty_bif_bytes() -> Vec<u8> {
 
 /// Ensure a BIF preview archive exists on disk for the target media item,
 /// returning the cached asset immediately if present.
-pub async fn ensure_bif_asset_for_item(params: BifGenerateParams<'_>) -> AppResult<BifAsset> {
+pub async fn ensure_bif_asset_for_item(params: BifGenerateParams<'_>) -> MediaResult<BifAsset> {
     let width = normalize_width(params.requested_width);
     let dir = params
         .cache_dir
@@ -177,12 +177,12 @@ async fn generate_bif_asset(
     dir: &Path,
     manifest_path: &Path,
     bif_path: &Path,
-) -> AppResult<BifAsset> {
+) -> MediaResult<BifAsset> {
     if params.cancel_rx.is_some_and(|rx| *rx.borrow()) {
-        return Err(AppError::InternalError("BIF extraction cancelled".into()));
+        return Err(MediaError::InternalError("BIF extraction cancelled".into()));
     }
     tokio::fs::create_dir_all(dir).await.map_err(|e| {
-        AppError::IoError(std::io::Error::new(
+        MediaError::IoError(std::io::Error::new(
             e.kind(),
             format!("Cannot create BIF cache directory: {e}"),
         ))
@@ -208,14 +208,16 @@ async fn generate_bif_asset(
         },
     };
     if duration_secs <= 0.0 {
-        return Err(AppError::NotFound("Cannot determine video duration".into()));
+        return Err(MediaError::NotFound(
+            "Cannot determine video duration".into(),
+        ));
     }
 
     let interval_secs = choose_interval_secs(duration_secs);
     let staging_dir = dir.join(format!(".frames-{}", Uuid::new_v4().simple()));
     tokio::fs::create_dir_all(&staging_dir)
         .await
-        .map_err(AppError::IoError)?;
+        .map_err(MediaError::IoError)?;
 
     let build_result = async {
         run_ffmpeg_thumbnail_extract(
@@ -231,7 +233,7 @@ async fn generate_bif_asset(
 
         let (frames, sizes) = collect_frames(&staging_dir, interval_secs).await?;
         if frames.is_empty() {
-            return Err(AppError::NotFound(
+            return Err(MediaError::NotFound(
                 "No seek thumbnails were generated".into(),
             ));
         }
@@ -271,12 +273,12 @@ async fn generate_bif_asset(
     build_result
 }
 
-async fn write_manifest_file(manifest_path: &Path, manifest: &BifManifest) -> AppResult<()> {
+async fn write_manifest_file(manifest_path: &Path, manifest: &BifManifest) -> MediaResult<()> {
     let manifest_bytes = serde_json::to_vec_pretty(manifest)
-        .map_err(|e| AppError::InternalError(format!("Cannot encode BIF manifest: {e}")))?;
+        .map_err(|e| MediaError::InternalError(format!("Cannot encode BIF manifest: {e}")))?;
     let parent = manifest_path
         .parent()
-        .ok_or_else(|| AppError::InternalError("BIF manifest has no parent directory".into()))?;
+        .ok_or_else(|| MediaError::InternalError("BIF manifest has no parent directory".into()))?;
     let temporary = parent.join(format!(".manifest-{}.json.tmp", Uuid::new_v4().simple()));
     let write_res = async {
         let mut file = tokio::fs::File::create(&temporary).await?;
@@ -288,7 +290,7 @@ async fn write_manifest_file(manifest_path: &Path, manifest: &BifManifest) -> Ap
     .await;
     if let Err(error) = write_res {
         let _ = tokio::fs::remove_file(&temporary).await;
-        return Err(AppError::IoError(error));
+        return Err(MediaError::IoError(error));
     }
     Ok(())
 }
@@ -298,9 +300,11 @@ fn choose_interval_secs(duration_secs: f64) -> u32 {
     DEFAULT_INTERVAL_SECS.max(capped)
 }
 
-async fn clear_generated_frames(dir: &Path) -> AppResult<()> {
-    let mut entries = tokio::fs::read_dir(dir).await.map_err(AppError::IoError)?;
-    while let Some(entry) = entries.next_entry().await.map_err(AppError::IoError)? {
+async fn clear_generated_frames(dir: &Path) -> MediaResult<()> {
+    let mut entries = tokio::fs::read_dir(dir)
+        .await
+        .map_err(MediaError::IoError)?;
+    while let Some(entry) = entries.next_entry().await.map_err(MediaError::IoError)? {
         let path = entry.path();
         let name = path.file_name().and_then(|v| v.to_str()).unwrap_or("");
         // Never remove an existing `index.bif` or `manifest.json` here; both are
@@ -310,7 +314,7 @@ async fn clear_generated_frames(dir: &Path) -> AppResult<()> {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
-                    return Err(AppError::IoError(std::io::Error::new(
+                    return Err(MediaError::IoError(std::io::Error::new(
                         error.kind(),
                         format!("Cannot remove stale BIF frame {}: {error}", path.display()),
                     )));
@@ -326,9 +330,9 @@ async fn probe_duration_and_hdr(
     input: &str,
     cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
     known: Option<f64>,
-) -> AppResult<(f64, bool)> {
+) -> MediaResult<(f64, bool)> {
     if cancel_rx.is_some_and(|rx| *rx.borrow()) {
-        return Err(AppError::InternalError("BIF extraction cancelled".into()));
+        return Err(MediaError::InternalError("BIF extraction cancelled".into()));
     }
     let mut command = media_command(ffprobe_path);
     if known.is_none() {
@@ -355,12 +359,12 @@ async fn probe_duration_and_hdr(
     )
     .await?;
     if !output.status.success() {
-        return Err(AppError::InternalError(
+        return Err(MediaError::InternalError(
             "ffprobe could not read duration".into(),
         ));
     }
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|error| {
-        AppError::InternalError(format!("ffprobe returned invalid duration JSON: {error}"))
+        MediaError::InternalError(format!("ffprobe returned invalid duration JSON: {error}"))
     })?;
     let duration_secs = json
         .get("format")
@@ -381,7 +385,7 @@ async fn run_ffmpeg_thumbnail_extract_once(
     filter: &str,
     use_vulkan: bool,
     cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
-) -> AppResult<std::process::Output> {
+) -> MediaResult<std::process::Output> {
     let mut command = media_command(ffmpeg_path);
     command.args([
         "-hide_banner",
@@ -420,14 +424,14 @@ async fn run_ffmpeg_thumbnail_extract_once(
     .await
 }
 
-fn format_ffmpeg_extract_failure(output: &std::process::Output) -> AppError {
+fn format_ffmpeg_extract_failure(output: &std::process::Output) -> MediaError {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let detail = redact_media_urls_in_text(stderr.trim())
         .chars()
         .take(1_000)
         .collect::<String>();
     let detail = (!detail.is_empty()).then(|| format!(": {detail}"));
-    AppError::InternalError(format!(
+    MediaError::InternalError(format!(
         "ffmpeg thumbnail extraction exited with {}{}",
         output.status,
         detail.unwrap_or_default(),
@@ -442,9 +446,9 @@ async fn run_ffmpeg_thumbnail_extract(
     interval_secs: u32,
     is_hdr: bool,
     cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
-) -> AppResult<()> {
+) -> MediaResult<()> {
     if cancel_rx.is_some_and(|rx| *rx.borrow()) {
-        return Err(AppError::InternalError("BIF extraction cancelled".into()));
+        return Err(MediaError::InternalError("BIF extraction cancelled".into()));
     }
     let output_pattern = dir.join("frame_%05d.jpg");
     let fps_prefix = format!("fps=1/{interval_secs}");
@@ -488,35 +492,37 @@ async fn wait_command_output_cancelable(
     cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
     timeout_msg: &str,
     io_error_prefix: &str,
-) -> AppResult<std::process::Output> {
+) -> MediaResult<std::process::Output> {
     if let Some(rx) = cancel_rx {
         let mut rx = rx.clone();
         if *rx.borrow() {
-            return Err(AppError::InternalError("BIF extraction cancelled".into()));
+            return Err(MediaError::InternalError("BIF extraction cancelled".into()));
         }
         tokio::select! {
             res = tokio::time::timeout(timeout, command.output()) => {
-                res.map_err(|_| AppError::InternalError(timeout_msg.into()))?
-                    .map_err(|e| AppError::InternalError(format!("{io_error_prefix}: {e}")))
+                res.map_err(|_| MediaError::InternalError(timeout_msg.into()))?
+                    .map_err(|e| MediaError::InternalError(format!("{io_error_prefix}: {e}")))
             }
             _ = rx.wait_for(|is_cancelled| *is_cancelled) => {
                 // Dropping `command.output()` drops the spawned child, whose
                 // `kill_on_drop(true)` terminates FFmpeg/FFprobe immediately.
-                Err(AppError::InternalError("BIF extraction cancelled".into()))
+                Err(MediaError::InternalError("BIF extraction cancelled".into()))
             }
         }
     } else {
         tokio::time::timeout(timeout, command.output())
             .await
-            .map_err(|_| AppError::InternalError(timeout_msg.into()))?
-            .map_err(|e| AppError::InternalError(format!("{io_error_prefix}: {e}")))
+            .map_err(|_| MediaError::InternalError(timeout_msg.into()))?
+            .map_err(|e| MediaError::InternalError(format!("{io_error_prefix}: {e}")))
     }
 }
 
-async fn collect_frames(dir: &Path, interval_secs: u32) -> AppResult<(Vec<BifFrame>, Vec<u64>)> {
+async fn collect_frames(dir: &Path, interval_secs: u32) -> MediaResult<(Vec<BifFrame>, Vec<u64>)> {
     let mut paths = Vec::new();
-    let mut entries = tokio::fs::read_dir(dir).await.map_err(AppError::IoError)?;
-    while let Some(entry) = entries.next_entry().await.map_err(AppError::IoError)? {
+    let mut entries = tokio::fs::read_dir(dir)
+        .await
+        .map_err(MediaError::IoError)?;
+    while let Some(entry) = entries.next_entry().await.map_err(MediaError::IoError)? {
         let path = entry.path();
         if path.extension().and_then(|v| v.to_str()) == Some("jpg") {
             paths.push(path);
@@ -556,10 +562,10 @@ async fn write_bif_file(
     manifest: &BifManifest,
     dir: &Path,
     sizes: &[u64],
-) -> AppResult<()> {
+) -> MediaResult<()> {
     let parent = bif_path
         .parent()
-        .ok_or_else(|| AppError::InternalError("BIF output has no parent directory".into()))?;
+        .ok_or_else(|| MediaError::InternalError("BIF output has no parent directory".into()))?;
     let temporary = parent.join(format!(".index-{}.bif.tmp", Uuid::new_v4().simple()));
     if let Err(error) = write_bif_file_inner(&temporary, manifest, dir, sizes).await {
         let _ = tokio::fs::remove_file(&temporary).await;
@@ -567,7 +573,7 @@ async fn write_bif_file(
     }
     if let Err(error) = tokio::fs::rename(&temporary, bif_path).await {
         let _ = tokio::fs::remove_file(&temporary).await;
-        return Err(AppError::IoError(std::io::Error::new(
+        return Err(MediaError::IoError(std::io::Error::new(
             error.kind(),
             format!("Cannot publish BIF file: {error}"),
         )));
@@ -580,27 +586,28 @@ async fn write_bif_file_inner(
     manifest: &BifManifest,
     dir: &Path,
     sizes: &[u64],
-) -> AppResult<()> {
+) -> MediaResult<()> {
     let count = u32::try_from(manifest.thumbnails.len())
-        .map_err(|_| AppError::InternalError("Too many BIF thumbnails".into()))?;
+        .map_err(|_| MediaError::InternalError("Too many BIF thumbnails".into()))?;
     let mut offset = 64_u64
         .checked_add(u64::from(count + 1) * 8)
-        .ok_or_else(|| AppError::InternalError("BIF index is too large".into()))?;
+        .ok_or_else(|| MediaError::InternalError("BIF index is too large".into()))?;
     let mut offsets = Vec::with_capacity(manifest.thumbnails.len());
     for &size in sizes {
         offsets.push(u32::try_from(offset).map_err(|_| {
-            AppError::InternalError("BIF output exceeds the 4 GiB format limit".into())
+            MediaError::InternalError("BIF output exceeds the 4 GiB format limit".into())
         })?);
         offset = offset
             .checked_add(size)
-            .ok_or_else(|| AppError::InternalError("BIF output size overflow".into()))?;
+            .ok_or_else(|| MediaError::InternalError("BIF output size overflow".into()))?;
     }
-    let final_offset = u32::try_from(offset)
-        .map_err(|_| AppError::InternalError("BIF output exceeds the 4 GiB format limit".into()))?;
+    let final_offset = u32::try_from(offset).map_err(|_| {
+        MediaError::InternalError("BIF output exceeds the 4 GiB format limit".into())
+    })?;
 
     let mut output = tokio::fs::File::create(path)
         .await
-        .map_err(AppError::IoError)?;
+        .map_err(MediaError::IoError)?;
     output
         .write_all(&[0x89, b'B', b'I', b'F', b'\r', b'\n', 0x1a, b'\n'])
         .await?;
@@ -620,15 +627,15 @@ async fn write_bif_file_inner(
     for (frame, &size) in manifest.thumbnails.iter().zip(sizes) {
         let mut image = tokio::fs::File::open(dir.join(&frame.file_name))
             .await
-            .map_err(AppError::IoError)?;
+            .map_err(MediaError::IoError)?;
         let copied = tokio::io::copy(&mut image, &mut output).await?;
         if copied != size {
-            return Err(AppError::InternalError(
+            return Err(MediaError::InternalError(
                 "BIF frame size changed during encoding".into(),
             ));
         }
     }
-    output.flush().await.map_err(AppError::IoError)
+    output.flush().await.map_err(MediaError::IoError)
 }
 
 fn hash_file_tag(path: &Path, meta: &std::fs::Metadata) -> String {

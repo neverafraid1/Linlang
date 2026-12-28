@@ -1,5 +1,6 @@
 //! GenresService + PersonsService + StudiosService + OfficialRatingService route handlers.
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     body::Body,
@@ -8,7 +9,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use emby_core::error::{AppError, AppResult};
 use emby_db::repo::items::{SortDirection, SortSpec};
 use emby_db::repo::taxonomy::{GenreRow, TaxonomyKind};
 use serde::Deserialize;
@@ -172,7 +172,7 @@ async fn resolve_taxonomy_scope(
     viewer_user_id: Uuid,
     parent_id: Option<i64>,
     include_types: Option<Vec<String>>,
-) -> AppResult<ResolvedTaxonomyScope> {
+) -> ApiResult<ResolvedTaxonomyScope> {
     if let Some(vscope) = crate::routes::virtual_libraries::resolve_virtual_library_matched_scope(
         state,
         parent_id,
@@ -212,7 +212,7 @@ async fn taxonomy_values_for_query(
     q: &TaxonomyQuery,
     auth: &AuthenticatedUser,
     kind: TaxonomyKind,
-) -> AppResult<Vec<String>> {
+) -> ApiResult<Vec<String>> {
     let cache_kind = match kind {
         TaxonomyKind::Genres => "genres",
         TaxonomyKind::Studios => "studios",
@@ -242,7 +242,8 @@ async fn taxonomy_values_for_query(
             resolved.access.policy_inclusive(),
             resolved.scoped_entity_ids.as_deref(),
         )
-        .await;
+        .await
+        .map_err(Into::into);
     }
     let scope = catalog_cache_key_fragment(
         &resolved.access,
@@ -286,10 +287,10 @@ async fn taxonomy_values_for_query(
         .unwrap_or_default())
 }
 
-fn taxonomy_user_id(auth: &AuthenticatedUser, requested: Option<&str>) -> AppResult<Uuid> {
+fn taxonomy_user_id(auth: &AuthenticatedUser, requested: Option<&str>) -> ApiResult<Uuid> {
     let policy_user_id = parse_emby_query_user_id(requested)?.unwrap_or(auth.user_id);
     if !auth.is_admin && policy_user_id != auth.user_id {
-        return Err(emby_core::error::AppError::Forbidden(
+        return Err(crate::error::ApiError::Forbidden(
             "Cannot access another user's taxonomy".into(),
         ));
     }
@@ -331,7 +332,7 @@ async fn genre_taxonomy_result(
     state: &ApiState,
     values: Vec<String>,
     q: &TaxonomyQuery,
-) -> AppResult<Value> {
+) -> ApiResult<Value> {
     let enable_chinese_search = state.search_sort_flags().await.enable_chinese_search;
     let page = paged_taxonomy_values(values, q, enable_chinese_search);
     let records = ensure_genre_rows(state, &page.items).await?;
@@ -360,11 +361,13 @@ async fn genre_taxonomy_result(
     }))
 }
 
-async fn ensure_genre_rows(state: &ApiState, names: &[String]) -> AppResult<Vec<GenreRow>> {
-    emby_db::repo::taxonomy::ensure_genre_rows(&state.db, names).await
+async fn ensure_genre_rows(state: &ApiState, names: &[String]) -> ApiResult<Vec<GenreRow>> {
+    emby_db::repo::taxonomy::ensure_genre_rows(&state.db, names)
+        .await
+        .map_err(Into::into)
 }
 
-async fn genre_primary_tags<I>(state: &ApiState, ids: I) -> AppResult<HashMap<i64, String>>
+async fn genre_primary_tags<I>(state: &ApiState, ids: I) -> ApiResult<HashMap<i64, String>>
 where
     I: IntoIterator<Item = i64>,
 {
@@ -379,7 +382,7 @@ async fn ensure_visible_genre(
     auth: &AuthenticatedUser,
     requested_name: &str,
     q: &TaxonomyQuery,
-) -> AppResult<GenreRow> {
+) -> ApiResult<GenreRow> {
     let name = taxonomy_values_for_query(state, q, auth, TaxonomyKind::Genres)
         .await?
         .into_iter()
@@ -389,7 +392,7 @@ async fn ensure_visible_genre(
         .await?
         .into_iter()
         .next()
-        .ok_or_else(|| AppError::InternalError("Genre record was not created".into()))
+        .ok_or_else(|| ApiError::InternalError("Genre record was not created".into()))
 }
 
 async fn visible_taxonomy_value(
@@ -398,7 +401,7 @@ async fn visible_taxonomy_value(
     requested_name: &str,
     kind: TaxonomyKind,
     q: &TaxonomyQuery,
-) -> AppResult<(String, chrono::DateTime<chrono::Utc>)> {
+) -> ApiResult<(String, chrono::DateTime<chrono::Utc>)> {
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let viewer_user_id = taxonomy_user_id(auth, q.user_id.as_deref())?;
@@ -546,7 +549,7 @@ pub(crate) async fn genre_detail_item_by_id(
     state: &ApiState,
     id: i64,
     include_user_data: bool,
-) -> AppResult<Option<Value>> {
+) -> ApiResult<Option<Value>> {
     let Some(row) = emby_db::repo::taxonomy::get_genre_by_id(&state.db, id).await? else {
         return Ok(None);
     };
@@ -574,7 +577,7 @@ async fn genre_detail_item(
     state: &ApiState,
     row: GenreRow,
     include_user_data: bool,
-) -> AppResult<Value> {
+) -> ApiResult<Value> {
     let primary_tags = genre_primary_tags(state, [row.id]).await?;
     Ok(taxonomy_detail_item(
         genre_base_item(&state.config.server_id, &row, &primary_tags),
@@ -587,8 +590,10 @@ async fn genre_detail_item(
     ))
 }
 
-pub(crate) async fn clear_genre_auto_primary(state: &ApiState, id: i64) -> AppResult<()> {
-    emby_db::repo::taxonomy::clear_genre_auto_primary(&state.db, id).await
+pub(crate) async fn clear_genre_auto_primary(state: &ApiState, id: i64) -> ApiResult<()> {
+    emby_db::repo::taxonomy::clear_genre_auto_primary(&state.db, id)
+        .await
+        .map_err(Into::into)
 }
 
 fn paged_taxonomy_values(
@@ -669,7 +674,7 @@ async fn cached_fast_person_taxonomy_rows_page(
     start: i64,
     limit: i64,
     include_total: bool,
-) -> AppResult<PersonTaxonomyPage> {
+) -> ApiResult<PersonTaxonomyPage> {
     let scope = std::sync::LazyLock::new(scope);
     let page_fut = async {
         let page_cache_key = || {
@@ -696,7 +701,7 @@ async fn cached_fast_person_taxonomy_rows_page(
             .map(Value::take)
             .and_then(|items| serde_json::from_value(items).ok())
             .unwrap_or_default();
-        Ok::<_, AppError>(rows)
+        Ok::<_, ApiError>(rows)
     };
     let total_fut = async {
         let total_cache_key = || format!("person-taxonomy-total:{}", scope.as_str());
@@ -710,7 +715,7 @@ async fn cached_fast_person_taxonomy_rows_page(
                 Ok(json!({ "TotalRecordCount": total }))
             })
             .await?;
-        Ok::<_, AppError>(
+        Ok::<_, ApiError>(
             total_value
                 .get("TotalRecordCount")
                 .and_then(Value::as_u64)
@@ -746,7 +751,7 @@ async fn person_taxonomy_page_for_query(
     state: &ApiState,
     q: &TaxonomyQuery,
     auth: &AuthenticatedUser,
-) -> AppResult<PersonTaxonomyPage> {
+) -> ApiResult<PersonTaxonomyPage> {
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let user_id = taxonomy_user_id(auth, q.user_id.as_deref())?;
@@ -898,7 +903,7 @@ async fn list_genres(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<TaxonomyQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     if taxonomy_requested_is_favorite(&q) == Some(true) {
         let _ = taxonomy_user_id(&auth, q.user_id.as_deref())?;
         return Ok(Json(empty_items_value()));
@@ -912,7 +917,7 @@ async fn get_genre(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(name): Path<String>,
     Query(q): Query<TaxonomyQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let row = ensure_visible_genre(&state, &auth, &name, &q).await?;
     Ok(Json(
         genre_detail_item(&state, row, has_explicit_query_user_id(&q)).await?,
@@ -966,7 +971,7 @@ async fn list_favorite_persons(
     q: &TaxonomyQuery,
     user_id: Uuid,
     is_favorite: bool,
-) -> AppResult<Value> {
+) -> ApiResult<Value> {
     let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
@@ -1035,7 +1040,7 @@ async fn person_rows_to_taxonomy_items(
     q: &TaxonomyQuery,
     user_id: Uuid,
     rows: Vec<emby_db::repo::people::PersonRow>,
-) -> AppResult<Vec<Value>> {
+) -> ApiResult<Vec<Value>> {
     let include_user_data = has_explicit_query_user_id(q);
     let favorite_person_ids = if include_user_data && !rows.is_empty() {
         let person_ids: Vec<i64> = rows.iter().map(|person| person.id).collect();
@@ -1064,7 +1069,7 @@ async fn person_names_to_taxonomy_items(
     user_id: Uuid,
     names: &[String],
     access: &crate::routes::access::UserAccessContext,
-) -> AppResult<Vec<Value>> {
+) -> ApiResult<Vec<Value>> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
@@ -1134,7 +1139,7 @@ async fn list_persons(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<TaxonomyQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let user_id = taxonomy_user_id(&auth, q.user_id.as_deref())?;
     if let Some(is_favorite) = taxonomy_requested_is_favorite(&q) {
         return Ok(Json(
@@ -1166,7 +1171,7 @@ async fn get_person(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(name): Path<String>,
     Query(q): Query<TaxonomyQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let user_id = taxonomy_user_id(&auth, q.user_id.as_deref())?;
     let (canonical_name, date_created) =
         visible_taxonomy_value(&state, &auth, &name, TaxonomyKind::People, &q).await?;
@@ -1177,7 +1182,7 @@ async fn get_person(
         attach_user_data(&state, &mut person, user_id).await?;
     }
     let item = serde_json::to_value(person).map_err(|error| {
-        AppError::InternalError(format!("Cannot serialize person detail: {error}"))
+        ApiError::InternalError(format!("Cannot serialize person detail: {error}"))
     })?;
     Ok(Json(taxonomy_detail_item(
         item,
@@ -1238,7 +1243,7 @@ async fn list_studios(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<TaxonomyQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     if taxonomy_requested_is_favorite(&q) == Some(true) {
         let _ = taxonomy_user_id(&auth, q.user_id.as_deref())?;
         return Ok(Json(empty_items_value()));
@@ -1259,7 +1264,7 @@ async fn get_studio(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(name): Path<String>,
     Query(q): Query<TaxonomyQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let (canonical_name, date_created) =
         visible_taxonomy_value(&state, &auth, &name, TaxonomyKind::Studios, &q).await?;
     Ok(Json(taxonomy_detail_item(
@@ -1281,7 +1286,7 @@ async fn list_official_ratings(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<TaxonomyQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let policy_user_id = taxonomy_user_id(&auth, q.user_id.as_deref())?;
     if taxonomy_requested_is_favorite(&q) == Some(true) {
         return Ok(Json(empty_items_value()));
@@ -1333,7 +1338,7 @@ async fn serve_genre_image(
 ) -> Response {
     let q = q.normalized();
     if !known_image_type(image_type) {
-        return AppError::PlainText {
+        return ApiError::PlainText {
             status: StatusCode::BAD_REQUEST,
             message: format!("Requested value '{image_type}' was not found."),
         }
@@ -1355,7 +1360,7 @@ async fn serve_genre_image(
     .await
     {
         Ok(row) => row,
-        Err(error) => return error.into_response(),
+        Err(error) => return crate::ApiError::from(error).into_response(),
     };
     let Some(img) = row else {
         return missing_genre_image_response(name, &image_type, include_body);

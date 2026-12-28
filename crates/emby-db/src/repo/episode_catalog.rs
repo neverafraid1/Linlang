@@ -1,7 +1,7 @@
 //! Persisted remote TV episode catalogues used for virtual Emby episodes.
 
+use crate::error::DbResult;
 use chrono::{DateTime, Utc};
-use emby_core::error::AppResult;
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, DbBackend, DerivePartialModel, EntityTrait, FromQueryResult, QueryFilter,
@@ -84,7 +84,7 @@ pub async fn replace_series_catalog(
     series_id: i64,
     provider: &str,
     entries: &[RemoteEpisodeCatalogEntry],
-) -> AppResult<()> {
+) -> DbResult<()> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     // Tier 2a: lock parent Series `media_versions` row FOR SHARE BEFORE
     // deleting/inserting `remote_episode_catalog` so PostgreSQL's implicit FK
@@ -139,7 +139,7 @@ pub async fn replace_series_catalog(
 pub async fn get_for_series_ids(
     pool: &PgPool,
     series_ids: &[i64],
-) -> AppResult<Vec<RemoteEpisodeCatalogRow>> {
+) -> DbResult<Vec<RemoteEpisodeCatalogRow>> {
     if series_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -169,7 +169,7 @@ pub async fn virtual_episode_page(
     kind: VirtualEpisodeKind,
     start_index: i64,
     limit: Option<i64>,
-) -> AppResult<PagedResult<VirtualEpisode>> {
+) -> DbResult<PagedResult<VirtualEpisode>> {
     let (tags, visibility) = positional_policy_filter(
         "series",
         3,

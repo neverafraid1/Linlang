@@ -68,7 +68,7 @@ impl ParsedSubtitleLru {
 static PARSED_SUBTITLE_CACHE: LazyLock<StdMutex<ParsedSubtitleLru>> =
     LazyLock::new(StdMutex::default);
 
-async fn read_bounded_subtitle_bytes(path: &str) -> AppResult<Vec<u8>> {
+async fn read_bounded_subtitle_bytes(path: &str) -> ApiResult<Vec<u8>> {
     use tokio::io::AsyncReadExt;
 
     let file = tokio::fs::File::open(path).await?;
@@ -89,7 +89,7 @@ async fn read_bounded_subtitle_bytes(path: &str) -> AppResult<Vec<u8>> {
 pub(super) async fn read_subtitle_payload(
     path: &str,
     request: SubtitleRequest,
-) -> AppResult<(Vec<u8>, &'static str)> {
+) -> ApiResult<(Vec<u8>, &'static str)> {
     match request {
         SubtitleRequest::Direct { format, window } => {
             let data = read_bounded_subtitle_bytes(path).await?;
@@ -98,7 +98,7 @@ pub(super) async fn read_subtitle_payload(
                 SubtitleRequest::render_direct(format, window, &path, data)
             })
             .await
-            .map_err(|error| AppError::InternalError(format!("Subtitle task failed: {error}")))?
+            .map_err(|error| ApiError::InternalError(format!("Subtitle task failed: {error}")))?
         }
         SubtitleRequest::Hls(window) => {
             let meta = tokio::fs::metadata(path).await?;
@@ -122,7 +122,7 @@ pub(super) async fn read_subtitle_payload(
                     })
                     .await
                     .map_err(|error| {
-                        AppError::InternalError(format!("Subtitle task failed: {error}"))
+                        ApiError::InternalError(format!("Subtitle task failed: {error}"))
                     })??;
                     lock_unpoisoned(&PARSED_SUBTITLE_CACHE).insert(cache_key, Arc::clone(&parsed));
                     parsed

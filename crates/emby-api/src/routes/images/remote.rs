@@ -26,7 +26,7 @@ async fn save_uploaded_image(
     image_type: &str,
     index: Option<i32>,
     body: axum::body::Bytes,
-) -> AppResult<StatusCode> {
+) -> ApiResult<StatusCode> {
     require_admin(auth)?;
     let owner = resolve_image_owner_from_str(state, id).await?;
     let body = decode_uploaded_image_body(body)?;
@@ -51,7 +51,7 @@ async fn delete_owned_image(
     id: &str,
     image_type: &str,
     index: Option<i32>,
-) -> AppResult<StatusCode> {
+) -> ApiResult<StatusCode> {
     require_admin(auth)?;
     let owner = resolve_image_owner_from_str(state, id).await?;
     delete_image_rows(
@@ -72,7 +72,7 @@ pub(super) async fn upload_image(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, image_type)): Path<(String, String)>,
     body: axum::body::Bytes,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     save_uploaded_image(&state, &auth, &id, &image_type, None, body).await
 }
 
@@ -81,7 +81,7 @@ pub(super) async fn upload_image_by_index(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, image_type, index)): Path<(String, String, i32)>,
     body: axum::body::Bytes,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     save_uploaded_image(&state, &auth, &id, &image_type, Some(index), body).await
 }
 
@@ -89,7 +89,7 @@ pub(super) async fn delete_image(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, image_type)): Path<(String, String)>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     delete_owned_image(&state, &auth, &id, &image_type, None).await
 }
 
@@ -97,7 +97,7 @@ pub(super) async fn delete_image_by_index(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, image_type, index)): Path<(String, String, i32)>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     delete_owned_image(&state, &auth, &id, &image_type, Some(index)).await
 }
 
@@ -106,7 +106,7 @@ pub(super) async fn delete_image_post(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, image_type)): Path<(String, String)>,
     Query(q): Query<ImageDeleteQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     delete_owned_image(&state, &auth, &id, &image_type, q.index).await
 }
 
@@ -115,7 +115,7 @@ pub(super) async fn update_image_index(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, image_type, index)): Path<(String, String, i32)>,
     Query(q): Query<ImageIndexQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let request_id = parse_image_owner_id(&id)?;
     let owner = resolve_image_owner_result(&state, request_id).await?;
@@ -130,7 +130,7 @@ pub(super) async fn update_image_index(
     )
     .await?;
     if !swapped {
-        return Err(AppError::NotFound("Image not found".into()));
+        return Err(ApiError::NotFound("Image not found".into()));
     }
     state.invalidate_media_read_cache().await;
     broadcast_owner_image_change(&state, &id, owner);
@@ -142,7 +142,7 @@ pub(super) async fn update_image_from_url(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, image_type, index)): Path<(String, String, i32)>,
     Query(q): Query<ImageUrlQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let owner = resolve_image_owner_from_str(&state, &id).await?;
     save_remote_image(
@@ -166,7 +166,7 @@ pub(crate) async fn save_remote_image(
     image_type: &str,
     index: Option<i32>,
     url: &str,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let canonical_type = canonical_image_type(image_type);
     let lock = state.remote_image_download_lock(remote_image_lock_key(
         owner_type,
@@ -178,7 +178,7 @@ pub(crate) async fn save_remote_image(
     let _permit = state.acquire_remote_image_download_permit().await?;
     let response = send_remote_image_request(state, reqwest::Method::GET, url).await?;
     if !response.status().is_success() {
-        return Err(AppError::PlainText {
+        return Err(ApiError::PlainText {
             status: StatusCode::BAD_GATEWAY,
             message: format!("远程图片服务器返回 HTTP {}", response.status()),
         });
@@ -199,9 +199,10 @@ pub(crate) async fn save_remote_image(
         content_type.as_deref(),
     )
     .await
+    .map_err(Into::into)
 }
 
-fn remote_image_request_error(error: reqwest::Error) -> AppError {
+fn remote_image_request_error(error: reqwest::Error) -> ApiError {
     let (status, message) = if error.is_timeout() {
         (StatusCode::GATEWAY_TIMEOUT, "远程图片下载超时")
     } else if error.is_connect() {
@@ -210,18 +211,18 @@ fn remote_image_request_error(error: reqwest::Error) -> AppError {
         (StatusCode::BAD_GATEWAY, "远程图片传输失败")
     };
     tracing::warn!(error = %error.without_url(), "Remote image request failed");
-    AppError::PlainText {
+    ApiError::PlainText {
         status,
         message: message.into(),
     }
 }
 
-pub(crate) async fn read_remote_image_bytes(resp: reqwest::Response) -> AppResult<Vec<u8>> {
+pub(crate) async fn read_remote_image_bytes(resp: reqwest::Response) -> ApiResult<Vec<u8>> {
     if resp
         .content_length()
         .is_some_and(|length| length > MAX_REMOTE_IMAGE_BYTES as u64)
     {
-        return Err(AppError::ValidationError(format!(
+        return Err(ApiError::ValidationError(format!(
             "Remote image exceeds the {MAX_REMOTE_IMAGE_BYTES}-byte limit"
         )));
     }
@@ -231,7 +232,7 @@ pub(crate) async fn read_remote_image_bytes(resp: reqwest::Response) -> AppResul
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(remote_image_request_error)?;
         if body.len().saturating_add(chunk.len()) > MAX_REMOTE_IMAGE_BYTES {
-            return Err(AppError::ValidationError(format!(
+            return Err(ApiError::ValidationError(format!(
                 "Remote image exceeds the {MAX_REMOTE_IMAGE_BYTES}-byte limit"
             )));
         }
@@ -247,7 +248,7 @@ pub(crate) async fn send_remote_image_request(
     state: &ApiState,
     method: reqwest::Method,
     url: &str,
-) -> AppResult<reqwest::Response> {
+) -> ApiResult<reqwest::Response> {
     let client = state.image_http_client().await?;
     let has_proxy = state
         .runtime_config
@@ -258,7 +259,7 @@ pub(crate) async fn send_remote_image_request(
         .map(str::trim)
         .is_some_and(|value| !value.is_empty());
     let mut current = reqwest::Url::parse(url)
-        .map_err(|error| AppError::ValidationError(format!("Invalid image URL: {error}")))?;
+        .map_err(|error| ApiError::ValidationError(format!("Invalid image URL: {error}")))?;
     for redirect_count in 0..=MAX_REMOTE_IMAGE_REDIRECTS {
         validate_remote_image_url(&current, has_proxy).await?;
         let response = client
@@ -270,7 +271,7 @@ pub(crate) async fn send_remote_image_request(
             return Ok(response);
         }
         if redirect_count == MAX_REMOTE_IMAGE_REDIRECTS {
-            return Err(AppError::ValidationError(
+            return Err(ApiError::ValidationError(
                 "Remote image has too many redirects".into(),
             ));
         }
@@ -279,10 +280,10 @@ pub(crate) async fn send_remote_image_request(
             .get(reqwest::header::LOCATION)
             .and_then(|value| value.to_str().ok())
             .ok_or_else(|| {
-                AppError::ValidationError("Remote image redirect has no valid Location".into())
+                ApiError::ValidationError("Remote image redirect has no valid Location".into())
             })?;
         current = current.join(location).map_err(|error| {
-            AppError::ValidationError(format!("Invalid remote image redirect: {error}"))
+            ApiError::ValidationError(format!("Invalid remote image redirect: {error}"))
         })?;
     }
     unreachable!("redirect loop has a bounded return path")
@@ -291,23 +292,23 @@ pub(crate) async fn send_remote_image_request(
 pub(super) async fn validate_remote_image_url(
     url: &reqwest::Url,
     has_proxy: bool,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     if !matches!(url.scheme(), "http" | "https") {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "Image URL must use HTTP or HTTPS".into(),
         ));
     }
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "Image URL must not contain credentials".into(),
         ));
     }
     let port = url
         .port_or_known_default()
-        .ok_or_else(|| AppError::ValidationError("Image URL has no valid port".into()))?;
+        .ok_or_else(|| ApiError::ValidationError("Image URL has no valid port".into()))?;
     let host = url
         .host_str()
-        .ok_or_else(|| AppError::ValidationError("Image URL must contain a host".into()))?;
+        .ok_or_else(|| ApiError::ValidationError("Image URL must contain a host".into()))?;
     // `reqwest::Url::host_str()` wraps IPv6 literals in square brackets (`[::1]`),
     // so strip brackets before `IpAddr` parsing to avoid bypassing IP validation.
     let bare_host = host
@@ -320,7 +321,7 @@ pub(super) async fn validate_remote_image_url(
         || lower_host.ends_with(".local")
         || lower_host.ends_with(".internal")
     {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "Image URL resolves to a private or reserved address".into(),
         ));
     }
@@ -336,11 +337,11 @@ pub(super) async fn validate_remote_image_url(
         let addresses: Vec<_> = tokio::net::lookup_host((bare_host, port))
             .await
             .map_err(|error| {
-                AppError::ValidationError(format!("Cannot resolve image host: {error}"))
+                ApiError::ValidationError(format!("Cannot resolve image host: {error}"))
             })?
             .collect();
         if addresses.is_empty() {
-            return Err(AppError::ValidationError(
+            return Err(ApiError::ValidationError(
                 "Image host resolved to no addresses".into(),
             ));
         }
@@ -351,7 +352,7 @@ pub(super) async fn validate_remote_image_url(
     }
 }
 
-pub(super) fn validate_remote_ip(address: IpAddr) -> AppResult<()> {
+pub(super) fn validate_remote_ip(address: IpAddr) -> ApiResult<()> {
     let public = match address {
         IpAddr::V4(address) => is_public_ipv4(address),
         IpAddr::V6(address) => is_public_ipv6(address),
@@ -359,7 +360,7 @@ pub(super) fn validate_remote_ip(address: IpAddr) -> AppResult<()> {
     if public {
         Ok(())
     } else {
-        Err(AppError::ValidationError(
+        Err(ApiError::ValidationError(
             "Image URL resolves to a private or reserved address".into(),
         ))
     }
@@ -407,7 +408,7 @@ pub(super) async fn clear_taxonomy_auto_image(
     owner_type: &str,
     owner_id: i64,
     image_type: &str,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     if owner_type == "Genre" && image_type.eq_ignore_ascii_case("Primary") {
         crate::routes::taxonomy::clear_genre_auto_primary(state, owner_id).await?;
     }
@@ -425,7 +426,7 @@ pub(super) struct RemoteImageQuery {
 /// raster `Content-Type` and `X-Content-Type-Options: nosniff`.
 pub(super) fn build_proxied_image_response(bytes: Vec<u8>) -> Response {
     if !has_image_signature(&bytes) {
-        return AppError::ValidationError("Remote resource is not a supported raster image".into())
+        return ApiError::ValidationError("Remote resource is not a supported raster image".into())
             .into_response();
     }
     let content_type = format_to_mime(infer_image_format(&bytes));
@@ -456,7 +457,7 @@ pub(crate) async fn proxy_remote_image_response(state: &ApiState, url: &str) -> 
             };
             build_proxied_image_response(bytes)
         }
-        Err(error @ AppError::ValidationError(_)) => error.into_response(),
+        Err(error @ ApiError::ValidationError(_)) => error.into_response(),
         Err(error) => {
             tracing::warn!(url = %url, %error, "Failed to fetch remote image");
             (StatusCode::BAD_GATEWAY, "Failed to fetch remote image").into_response()

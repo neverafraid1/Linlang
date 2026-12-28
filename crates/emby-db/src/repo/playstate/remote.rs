@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::error::{DbError, DbResult};
 use chrono::{DateTime, Utc};
-use emby_core::error::{AppError, AppResult};
 use sea_orm::{ConnectionTrait, DatabaseTransaction, DbBackend, Statement};
 use serde::Serialize;
 use uuid::Uuid;
@@ -46,7 +46,7 @@ pub(in crate::repo) async fn watched_tx(
     tx: &DatabaseTransaction,
     user_id: Uuid,
     updates: Vec<&RemoteWatchedUpdate>,
-) -> AppResult<usize> {
+) -> DbResult<usize> {
     // Collapse by ascending `data_key` (UTF-8 byte order == PostgreSQL COLLATE "C").
     let mut by_key: BTreeMap<String, (Option<DateTime<Utc>>, i32)> = BTreeMap::new();
     for update in updates {
@@ -74,7 +74,7 @@ pub(in crate::repo) async fn watched_tx(
         })
         .collect();
     let payload = serde_json::to_value(&items)
-        .map_err(|e| AppError::InternalError(format!("serialize remote watched batch: {e}")))?;
+        .map_err(|e| DbError::InternalError(format!("serialize remote watched batch: {e}")))?;
 
     // A direct zero-count edit may retain a last_played_date. Both local
     // timestamps are lower bounds for a watch that could supersede a reset.
@@ -145,7 +145,7 @@ pub(in crate::repo) async fn unwatched_tx(
     tx: &DatabaseTransaction,
     user_id: Uuid,
     mut updates: Vec<&RemoteUnwatchedUpdate>,
-) -> AppResult<usize> {
+) -> DbResult<usize> {
     if updates.is_empty() {
         return Ok(0);
     }
@@ -164,7 +164,7 @@ pub(in crate::repo) async fn unwatched_tx(
         })
         .collect();
     let payload = serde_json::to_value(&items)
-        .map_err(|e| AppError::InternalError(format!("serialize remote unwatched batch: {e}")))?;
+        .map_err(|e| DbError::InternalError(format!("serialize remote unwatched batch: {e}")))?;
 
     // Lock in canonical key order, then compare against the pre-fetch snapshot.
     // A local rewatch can advance either timestamp independently.
@@ -207,7 +207,7 @@ pub(in crate::repo) async fn resume_tx(
     tx: &DatabaseTransaction,
     user_id: Uuid,
     updates: Vec<&RemoteResumeUpdate>,
-) -> AppResult<usize> {
+) -> DbResult<usize> {
     let mut by_key: BTreeMap<String, (i64, DateTime<Utc>)> = BTreeMap::new();
     for update in updates {
         if update.position_ticks <= 0 {
@@ -236,7 +236,7 @@ pub(in crate::repo) async fn resume_tx(
         })
         .collect();
     let payload = serde_json::to_value(&items)
-        .map_err(|e| AppError::InternalError(format!("serialize remote resume batch: {e}")))?;
+        .map_err(|e| DbError::InternalError(format!("serialize remote resume batch: {e}")))?;
 
     // arch-guard: allow-raw-sql(PG18 jsonb_to_recordset batch upsert with COLLATE "C" lock ordering and conditional resume merge on user_item_data)
     let result = tx

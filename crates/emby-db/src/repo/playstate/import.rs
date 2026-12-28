@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::error::DbResult;
 use chrono::{DateTime, Utc};
-use emby_core::error::AppResult;
 use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
 use serde_json::{Value as JsonValue, json};
 use sqlx::PgPool;
@@ -145,7 +145,7 @@ pub async fn merge_imported_user_data_batch(
     pool: &PgPool,
     user_id: Uuid,
     entries: &[ImportedUserItemData],
-) -> AppResult<MergeImportedUserDataStats> {
+) -> DbResult<MergeImportedUserDataStats> {
     if entries.is_empty() {
         return Ok(MergeImportedUserDataStats::default());
     }

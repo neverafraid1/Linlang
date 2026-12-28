@@ -3,6 +3,7 @@ use super::{
     ItemQuery, ItemQueryExecution, Projection, QueryPlan, VirtualLibraryQuery,
     effective_item_query_limit, filters,
 };
+use crate::error::DbResult;
 use crate::{
     entities::{
         collection_items::Entity as CollectionItems, media_entities::Entity as MediaEntities,
@@ -19,7 +20,6 @@ use crate::{
         SortKey, SortSpec, SqlSortTerm, apply_projected_sort_orders, projected_sort_order_parts,
     },
 };
-use emby_core::error::AppResult;
 use sea_orm::{
     Condition, ConnectionTrait, DatabaseConnection, DbBackend, ExprTrait, JoinType, Statement,
     Value,
@@ -276,7 +276,7 @@ impl QueryPlan<'_> {
 pub(super) async fn fetch_identifiers(
     db: &DatabaseConnection,
     plan: &QueryPlan<'_>,
-) -> AppResult<ItemQueryExecution> {
+) -> DbResult<ItemQueryExecution> {
     // Membership has no presentation order. Only virtual pool ranking can
     // select a different representative from the entity's primary version.
     if plan.projection == Projection::Targets && plan.virtual_pool().is_none() {
@@ -303,13 +303,13 @@ pub(super) async fn fetch_identifiers(
         Ok(ItemQueryExecution::Targets(
             rows.into_iter()
                 .map(|row| row.try_get_many_by_index().map_err(orm_err))
-                .collect::<AppResult<_>>()?,
+                .collect::<DbResult<_>>()?,
         ))
     } else {
         Ok(ItemQueryExecution::VersionIds(
             rows.into_iter()
                 .map(|row| row.try_get_by_index(0).map_err(orm_err))
-                .collect::<AppResult<_>>()?,
+                .collect::<DbResult<_>>()?,
         ))
     }
 }
@@ -317,7 +317,7 @@ pub(super) async fn fetch_identifiers(
 pub(super) async fn fetch_page(
     db: &DatabaseConnection,
     plan: &QueryPlan<'_>,
-) -> AppResult<(Vec<MediaItemRow>, Option<i64>)> {
+) -> DbResult<(Vec<MediaItemRow>, Option<i64>)> {
     let q = plan.q;
     if can_use_date_played_desc_top_n(q, &plan.sort)
         && let (Some(uid), Some(limit)) = (q.user_id, plan.limit)
@@ -592,7 +592,7 @@ async fn try_query_date_played_desc_top_n(
     plan: &QueryPlan<'_>,
     uid: Uuid,
     limit: i64,
-) -> AppResult<Option<Vec<MediaItemRow>>> {
+) -> DbResult<Option<Vec<MediaItemRow>>> {
     let stmt = build_date_played_desc_top_n_query(plan, uid, limit);
     let rows = fetch_media_items_from_statement(db, stmt, plan.q.lite_projection).await?;
     if rows.len() >= limit as usize {

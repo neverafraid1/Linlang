@@ -1,7 +1,7 @@
 //! Virtual Person records, normalization, filtering, and mixed-list person projection.
 
+use crate::error::ApiResult;
 use chrono::{DateTime, Datelike, Utc};
-use emby_core::error::AppResult;
 use emby_db::repo::{
     SortClause, SortKey, SortSpec,
     items::ItemQuery,
@@ -86,7 +86,7 @@ pub async fn find_person_record_for_user(
     state: &ApiState,
     user_id: Uuid,
     id_or_name: &str,
-) -> AppResult<Option<PersonRecord>> {
+) -> ApiResult<Option<PersonRecord>> {
     let needle = id_or_name.trim();
     if needle.is_empty() {
         return Ok(None);
@@ -117,7 +117,7 @@ pub async fn find_person_item_dto_for_user(
     state: &ApiState,
     user_id: Uuid,
     id_or_name: &str,
-) -> AppResult<Option<BaseItemDto>> {
+) -> ApiResult<Option<BaseItemDto>> {
     let Some(record) = find_person_record_for_user(state, user_id, id_or_name).await? else {
         return Ok(None);
     };
@@ -225,7 +225,7 @@ pub(super) async fn apply_person_filters(
     person_ids: Option<&str>,
     persons: Option<&str>,
     person_types: Option<&str>,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let requested_ids = csv_values(person_ids);
     let mut identity_keys = Vec::new();
     let names = csv_values(persons);
@@ -536,7 +536,7 @@ async fn person_dtos_with_optional_user_data(
     rows: Vec<people::PersonRow>,
     known_favorite: Option<bool>,
     include_user_data: bool,
-) -> AppResult<Vec<BaseItemDto>> {
+) -> ApiResult<Vec<BaseItemDto>> {
     let favorites = if include_user_data && known_favorite.is_none() {
         let ids: Vec<_> = rows.iter().map(|row| row.id).collect();
         people::favorite_ids(&state.db, user_id, &ids).await?
@@ -926,7 +926,7 @@ pub(super) async fn virtual_people_page(
     exclude_tokens: &[String],
     include_user_data: bool,
     mixed: bool,
-) -> AppResult<(Vec<BaseItemDto>, i64)> {
+) -> ApiResult<(Vec<BaseItemDto>, i64)> {
     let user_id = *query.user_id.get_or_insert(visibility_user_id);
     let library_ids = query.library_ids.as_deref().unwrap_or_default();
     let policy = emby_db::repo::VisibilityPolicy {
@@ -1002,7 +1002,7 @@ pub(super) async fn projected_requested_virtual_people(
     enable_images: Option<bool>,
     enable_image_types: Option<&str>,
     image_type_limit: Option<i32>,
-) -> AppResult<Vec<Value>> {
+) -> ApiResult<Vec<Value>> {
     if requested_ids.is_empty() {
         return Ok(Vec::new());
     }

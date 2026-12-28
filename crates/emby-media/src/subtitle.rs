@@ -3,7 +3,7 @@
 //! Supports conversion between SRT, ASS/SSA, and WebVTT formats.
 //! All conversions preserve timestamps and text content.
 
-use emby_core::error::{AppError, AppResult};
+use crate::error::{MediaError, MediaResult};
 
 use crate::command::HlsClock;
 
@@ -92,16 +92,16 @@ pub fn subtitle_mime(extension: &str) -> &'static str {
     }
 }
 
-fn subtitle_text(data: &[u8]) -> AppResult<&str> {
+fn subtitle_text(data: &[u8]) -> MediaResult<&str> {
     std::str::from_utf8(data)
-        .map_err(|_| AppError::ValidationError("Subtitle conversion requires UTF-8".into()))
+        .map_err(|_| MediaError::ValidationError("Subtitle conversion requires UTF-8".into()))
 }
 
 /// A known original can be sent unchanged, including non-UTF-8 originals.
 /// Cross-format requests must have both a parser and a renderer.
-pub fn convert_file(data: Vec<u8>, path: &str, requested: &str) -> AppResult<Vec<u8>> {
+pub fn convert_file(data: Vec<u8>, path: &str, requested: &str) -> MediaResult<Vec<u8>> {
     let unsupported =
-        || AppError::ValidationError(format!("Unsupported subtitle conversion to {requested}"));
+        || MediaError::ValidationError(format!("Unsupported subtitle conversion to {requested}"));
     let source = file_extension(path).ok_or_else(unsupported)?;
     let target = original_extension(requested).ok_or_else(unsupported)?;
     if source == target {
@@ -142,7 +142,7 @@ impl HlsSubtitleSegment {
         })
     }
 
-    pub fn render_file(self, path: &str, data: &[u8]) -> AppResult<Vec<u8>> {
+    pub fn render_file(self, path: &str, data: &[u8]) -> MediaResult<Vec<u8>> {
         Ok(IndexedSubtitleCues::parse(path, data)?.render(self))
     }
 }
@@ -154,7 +154,7 @@ pub struct IndexedSubtitleCues {
 }
 
 impl IndexedSubtitleCues {
-    pub fn parse(path: &str, data: &[u8]) -> AppResult<Self> {
+    pub fn parse(path: &str, data: &[u8]) -> MediaResult<Self> {
         let mut cues = parse_file_cues(path, data)?;
         cues.retain(|cue| cue.start_ms < cue.end_ms);
         cues.sort_by(|a, b| {
@@ -212,10 +212,10 @@ impl IndexedSubtitleCues {
 }
 
 /// Parse subtitle bytes directly into [`SubtitleCue`]s based on the file extension.
-pub fn parse_file_cues(path: &str, data: &[u8]) -> AppResult<Vec<SubtitleCue>> {
+pub fn parse_file_cues(path: &str, data: &[u8]) -> MediaResult<Vec<SubtitleCue>> {
     let from = file_extension(path)
         .and_then(SubtitleFormat::from_extension)
-        .ok_or_else(|| AppError::ValidationError("Unsupported WebVTT conversion".into()))?;
+        .ok_or_else(|| MediaError::ValidationError("Unsupported WebVTT conversion".into()))?;
     parse_cues(subtitle_text(data)?, from)
 }
 
@@ -233,7 +233,7 @@ pub struct SubtitleCue {
 }
 
 /// Convert subtitle content from one format to another.
-pub fn convert(content: &str, from: SubtitleFormat, to: SubtitleFormat) -> AppResult<String> {
+pub fn convert(content: &str, from: SubtitleFormat, to: SubtitleFormat) -> MediaResult<String> {
     if from == to {
         return Ok(content.to_string());
     }
@@ -249,7 +249,7 @@ pub fn convert(content: &str, from: SubtitleFormat, to: SubtitleFormat) -> AppRe
 }
 
 /// Parse subtitle text in `from` format into normalized [`SubtitleCue`]s.
-pub fn parse_cues(content: &str, from: SubtitleFormat) -> AppResult<Vec<SubtitleCue>> {
+pub fn parse_cues(content: &str, from: SubtitleFormat) -> MediaResult<Vec<SubtitleCue>> {
     match from {
         SubtitleFormat::Srt => parse_srt(content),
         SubtitleFormat::Ass => parse_ass(content),
@@ -278,7 +278,7 @@ fn read_cue_text<'a>(lines: &mut impl Iterator<Item = &'a str>) -> String {
 // SRT
 // ============================================================
 
-fn parse_srt(content: &str) -> AppResult<Vec<SubtitleCue>> {
+fn parse_srt(content: &str) -> MediaResult<Vec<SubtitleCue>> {
     let normalized = normalize_subtitle_text(content);
     let mut cues = Vec::new();
     let mut lines = normalized.lines();
@@ -302,7 +302,7 @@ fn parse_srt(content: &str) -> AppResult<Vec<SubtitleCue>> {
         };
 
         let (start_ms, end_ms) = parse_srt_timestamp(&ts_line).map_err(|e| {
-            AppError::ValidationError(format!("Invalid SRT timestamp '{ts_line}': {e}"))
+            MediaError::ValidationError(format!("Invalid SRT timestamp '{ts_line}': {e}"))
         })?;
 
         cues.push(SubtitleCue {
@@ -383,7 +383,7 @@ fn render_srt(cues: &[SubtitleCue]) -> String {
 // WebVTT
 // ============================================================
 
-fn parse_vtt(content: &str) -> AppResult<Vec<SubtitleCue>> {
+fn parse_vtt(content: &str) -> MediaResult<Vec<SubtitleCue>> {
     let normalized = normalize_subtitle_text(content);
     let mut lines = normalized.lines().peekable();
 
@@ -423,7 +423,7 @@ fn parse_vtt(content: &str) -> AppResult<Vec<SubtitleCue>> {
             }
         };
         let (start_ms, end_ms) = parse_vtt_timestamp(timing_line).map_err(|e| {
-            AppError::ValidationError(format!("Invalid WebVTT timestamp '{timing_line}': {e}"))
+            MediaError::ValidationError(format!("Invalid WebVTT timestamp '{timing_line}': {e}"))
         })?;
 
         cues.push(SubtitleCue {
@@ -585,7 +585,7 @@ const DEFAULT_ASS_EVENT_FORMAT: &[&str] = &[
     "layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text",
 ];
 
-fn parse_ass(content: &str) -> AppResult<Vec<SubtitleCue>> {
+fn parse_ass(content: &str) -> MediaResult<Vec<SubtitleCue>> {
     let normalized = normalize_subtitle_text(content);
     let mut cues = Vec::new();
     let mut in_events = false;
@@ -750,7 +750,7 @@ mod tests {
             );
             assert!(matches!(
                 convert_file(bytes.clone(), &path, "vtt"),
-                Err(AppError::ValidationError(_))
+                Err(MediaError::ValidationError(_))
             ));
             assert!(convert_file(bytes, "original.srt", ext).is_err());
         }

@@ -1,7 +1,5 @@
-use emby_core::{
-    error::{AppError, AppResult},
-    posterizarr::PosterizarrRuntimeConfig,
-};
+use crate::error::{AppError, AppResult};
+use emby_core::posterizarr::PosterizarrRuntimeConfig;
 use emby_dto::admin::{PosterizarrConfigView, PosterizarrWsStatus, UpdatePosterizarrConfigPayload};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};

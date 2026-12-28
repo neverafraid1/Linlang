@@ -61,7 +61,7 @@ async fn ensure_delete_settings(state: &AppState) -> bool {
 /// updates. Readers of unrelated settings remain free during database I/O.
 async fn recover_delete_settings(
     runtime: &RuntimeConfigStore,
-    read: impl Future<Output = emby_core::error::AppResult<HashMap<String, String>>>,
+    read: impl Future<Output = emby_db::DbResult<HashMap<String, String>>>,
 ) -> bool {
     if runtime.read().await.delete_settings_ready {
         return true;
@@ -72,7 +72,8 @@ async fn recover_delete_settings(
     }
     match read
         .await
-        .and_then(|settings| ScanDeleteSettings::from_settings(&settings))
+        .map_err(emby_app::AppError::from)
+        .and_then(|settings| ScanDeleteSettings::from_settings(&settings).map_err(Into::into))
     {
         Ok(policy) => {
             let mut rt = runtime.write().await;
@@ -1381,7 +1382,7 @@ async fn finish_rename(
     library_id: i64,
     from_str: &str,
     to_str: &str,
-    migration_result: emby_core::error::AppResult<items::RenamedPathOutcome>,
+    migration_result: emby_db::DbResult<items::RenamedPathOutcome>,
 ) -> RenameAction {
     match migration_result {
         Ok(outcome) if outcome.conflicted => {
@@ -3005,7 +3006,7 @@ impl LibraryScan {
                 }
                 errors.append(&mut batch.errors);
             }
-            Ok::<_, emby_core::error::AppError>(errors)
+            Ok::<_, emby_scanner::ScannerError>(errors)
         });
 
         let mut ingestion = ScanIngestion::new(self.extract_previews_after_scan);
@@ -3714,7 +3715,7 @@ mod tests {
         let recovery = recover_delete_settings(runtime, async {
             pending
                 .await
-                .map_err(|_| emby_core::error::AppError::InternalError("read cancelled".into()))?;
+                .map_err(|_| emby_db::DbError::InternalError("read cancelled".into()))?;
             Ok(HashMap::from([
                 ("scan_delete_protect_min_items".to_owned(), "7".to_owned()),
                 (

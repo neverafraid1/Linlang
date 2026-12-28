@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
+use crate::error::{DbError, DbResult};
 use chrono::{DateTime, Utc};
-use emby_core::error::{AppError, AppResult};
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DerivePartialModel, EntityTrait,
@@ -167,11 +167,11 @@ query_result! {
 #[derive(Debug)]
 pub enum BindingWriteError {
     StaleBinding,
-    Database(AppError),
+    Database(DbError),
 }
 
-impl From<AppError> for BindingWriteError {
-    fn from(err: AppError) -> Self {
+impl From<DbError> for BindingWriteError {
+    fn from(err: DbError) -> Self {
         Self::Database(err)
     }
 }
@@ -233,7 +233,7 @@ pub async fn get(
     pool: &PgPool,
     user_id: Uuid,
     provider: &str,
-) -> AppResult<Option<UserScrobbleAccountRow>> {
+) -> DbResult<Option<UserScrobbleAccountRow>> {
     let db = orm_db(pool);
     let row = UserScrobbleAccounts::find_by_id((user_id, provider.to_owned()))
         .one(&db)
@@ -243,7 +243,7 @@ pub async fn get(
 }
 
 /// Lists all enabled accounts whose owning Linlang user is NOT disabled.
-pub async fn list_enabled_active(pool: &PgPool) -> AppResult<Vec<UserScrobbleAccountRow>> {
+pub async fn list_enabled_active(pool: &PgPool) -> DbResult<Vec<UserScrobbleAccountRow>> {
     let db = orm_db(pool);
     let rows = UserScrobbleAccounts::find()
         .join(JoinType::InnerJoin, AccRel::Users.def())
@@ -256,7 +256,7 @@ pub async fn list_enabled_active(pool: &PgPool) -> AppResult<Vec<UserScrobbleAcc
     Ok(rows.into_iter().map(account_model_to_row).collect())
 }
 
-pub async fn list_active_user_ids(pool: &PgPool) -> AppResult<Vec<Uuid>> {
+pub async fn list_active_user_ids(pool: &PgPool) -> DbResult<Vec<Uuid>> {
     let db = orm_db(pool);
     UserScrobbleAccounts::find()
         .join(JoinType::InnerJoin, AccRel::Users.def())
@@ -274,7 +274,7 @@ pub async fn list_active_user_ids(pool: &PgPool) -> AppResult<Vec<Uuid>> {
 pub async fn list_enabled_active_by_provider(
     pool: &PgPool,
     provider: &str,
-) -> AppResult<Vec<UserScrobbleAccountRow>> {
+) -> DbResult<Vec<UserScrobbleAccountRow>> {
     let db = orm_db(pool);
     let rows = UserScrobbleAccounts::find()
         .join(JoinType::InnerJoin, AccRel::Users.def())
@@ -299,7 +299,7 @@ pub async fn upsert_tokens(
     access_token: &str,
     refresh_token: &str,
     token_expires_at: DateTime<Utc>,
-) -> AppResult<UserScrobbleAccountRow> {
+) -> DbResult<UserScrobbleAccountRow> {
     let db = orm_db(pool);
     let saved = UserScrobbleAccounts::insert(AccountActiveModel {
         user_id: Set(user_id),
@@ -561,7 +561,7 @@ pub async fn delete_returning_token(
     pool: &PgPool,
     user_id: Uuid,
     provider: &str,
-) -> AppResult<Option<String>> {
+) -> DbResult<Option<String>> {
     let delete = Query::delete()
         .from_table(UserScrobbleAccounts)
         .and_where(AccCol::UserId.eq(user_id))
@@ -582,7 +582,7 @@ pub async fn delete_returning_token(
 pub async fn resolve_media_targets(
     pool: &PgPool,
     version_ids: &[i64],
-) -> AppResult<Vec<ScrobbleMediaTarget>> {
+) -> DbResult<Vec<ScrobbleMediaTarget>> {
     if version_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -645,7 +645,7 @@ pub async fn list_syncable_movies(
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
-) -> AppResult<Vec<SyncableMovieRow>> {
+) -> DbResult<Vec<SyncableMovieRow>> {
     list_syncable_movies_impl(
         pool,
         user_id,
@@ -669,7 +669,7 @@ pub async fn list_syncable_movies_by_versions(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
     version_ids: &[i64],
-) -> AppResult<Vec<SyncableMovieRow>> {
+) -> DbResult<Vec<SyncableMovieRow>> {
     list_syncable_movies_impl(
         pool,
         user_id,
@@ -692,7 +692,7 @@ pub async fn list_syncable_episodes(
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
-) -> AppResult<Vec<SyncableEpisodeRow>> {
+) -> DbResult<Vec<SyncableEpisodeRow>> {
     list_syncable_episodes_impl(
         pool,
         user_id,
@@ -716,7 +716,7 @@ pub async fn list_syncable_episodes_by_versions(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
     version_ids: &[i64],
-) -> AppResult<Vec<SyncableEpisodeRow>> {
+) -> DbResult<Vec<SyncableEpisodeRow>> {
     list_syncable_episodes_impl(
         pool,
         user_id,
@@ -800,7 +800,7 @@ async fn list_syncable_movies_impl(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
     version_ids: Option<&[i64]>,
-) -> AppResult<Vec<SyncableMovieRow>> {
+) -> DbResult<Vec<SyncableMovieRow>> {
     if effective_library_ids.is_empty() || version_ids.is_some_and(<[i64]>::is_empty) {
         return Ok(Vec::new());
     }
@@ -854,7 +854,7 @@ async fn list_syncable_movies_impl(
 pub async fn get_movie_collection_media_by_versions(
     pool: &PgPool,
     version_ids: &[i64],
-) -> AppResult<HashMap<i64, MovieCollectionMediaRow>> {
+) -> DbResult<HashMap<i64, MovieCollectionMediaRow>> {
     if version_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -877,7 +877,7 @@ async fn list_syncable_episodes_impl(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
     version_ids: Option<&[i64]>,
-) -> AppResult<Vec<SyncableEpisodeRow>> {
+) -> DbResult<Vec<SyncableEpisodeRow>> {
     if effective_library_ids.is_empty() || version_ids.is_some_and(<[i64]>::is_empty) {
         return Ok(Vec::new());
     }
@@ -963,7 +963,7 @@ pub async fn list_syncable_series(
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
-) -> AppResult<Vec<SyncableSeriesRow>> {
+) -> DbResult<Vec<SyncableSeriesRow>> {
     if effective_library_ids.is_empty() {
         return Ok(Vec::new());
     }

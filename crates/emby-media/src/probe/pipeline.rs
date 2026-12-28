@@ -2,7 +2,7 @@ use super::*;
 
 /// Unified media-info resolution pipeline shared by scanner ingestion,
 /// on-demand `PlaybackInfo`, and manual metadata refreshes.
-pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> AppResult<Option<ProbeResult>> {
+pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> MediaResult<Option<ProbeResult>> {
     let resolved_target = req.source.as_ffmpeg_input();
 
     // 1. Try pre-computed `-mediainfo.json` sidecar unless force-reprobing.
@@ -37,7 +37,7 @@ pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> AppResult<Option
     // Unknown schemes can have valid offline sidecars, but must not be
     // passed to libavformat as local paths or implicitly enabled protocols.
     if req.source.is_remote() && !crate::strm::is_remote_media_url(&resolved_target) {
-        return Err(AppError::ValidationError(
+        return Err(MediaError::ValidationError(
             "Unsupported remote media protocol".into(),
         ));
     }
@@ -49,15 +49,15 @@ pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> AppResult<Option
 async fn resolve_live_probe(
     _req: MediaProbeRequest<'_>,
     _resolved_target: String,
-) -> AppResult<Option<ProbeResult>> {
-    Err(AppError::NativeProbeUnavailable)
+) -> MediaResult<Option<ProbeResult>> {
+    Err(MediaError::NativeProbeUnavailable)
 }
 
 #[cfg(feature = "native-probe")]
 async fn resolve_live_probe(
     req: MediaProbeRequest<'_>,
     resolved_target: String,
-) -> AppResult<Option<ProbeResult>> {
+) -> MediaResult<Option<ProbeResult>> {
     // 2. Acquire background concurrency permits BEFORE taking the shared
     // process-wide FFmpeg `probe_semaphore` so waiting/sleeping background
     // scan tasks never starve foreground `PlaybackInfo` probes:
@@ -82,7 +82,7 @@ async fn resolve_live_probe(
             Arc::clone(budget)
                 .acquire_owned()
                 .await
-                .map_err(|_| AppError::InternalError("Background CPU budget closed".into()))?,
+                .map_err(|_| MediaError::InternalError("Background CPU budget closed".into()))?,
         ),
         _ => None,
     };
@@ -90,7 +90,7 @@ async fn resolve_live_probe(
     let probe_permit = Arc::clone(req.probe_semaphore)
         .acquire_owned()
         .await
-        .map_err(|_| AppError::InternalError("Probe semaphore closed".into()))?;
+        .map_err(|_| MediaError::InternalError("Probe semaphore closed".into()))?;
 
     // Dropping the async caller cannot interrupt a running FFmpeg probe.
     // Move `probe_permit` and `cpu_permit` into `spawn_blocking` so they remain
@@ -107,7 +107,7 @@ async fn resolve_live_probe(
             )
         })
         .await
-        .map_err(|e| AppError::InternalError(format!("Probe task panicked: {e}")))?;
+        .map_err(|e| MediaError::InternalError(format!("Probe task panicked: {e}")))?;
     drop(probe_permit);
     drop(cpu_permit);
     let mut result = result?;

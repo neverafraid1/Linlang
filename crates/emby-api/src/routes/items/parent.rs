@@ -1,10 +1,7 @@
 //! Request-scoped parent dispatch and browse scope.
 
-use emby_core::{
-    error::{AppError, AppResult},
-    state::MediaResourceKind,
-    virtual_library::VirtualLibraryConfig,
-};
+use crate::error::{ApiError, ApiResult};
+use emby_core::{state::MediaResourceKind, virtual_library::VirtualLibraryConfig};
 use emby_db::{
     models::{CollectionRow, LibraryRow},
     repo::items::ItemQuery,
@@ -45,7 +42,7 @@ impl<'a> ResolvedParent<'a> {
             .unwrap_or_else(|| state.media_resource_kinds.get(&id).map(|kind| *kind))
     }
 
-    async fn kind(&self, state: &ApiState, id: i64) -> AppResult<Option<MediaResourceKind>> {
+    async fn kind(&self, state: &ApiState, id: i64) -> ApiResult<Option<MediaResourceKind>> {
         let kind = self
             .kind
             .get_or_try_init(|| resolve_media_resource_kind_cached(&state.inner, id))
@@ -56,12 +53,12 @@ impl<'a> ResolvedParent<'a> {
     pub(super) async fn library(
         &self,
         state: &ApiState,
-    ) -> AppResult<Option<&(LibraryRow, Option<VirtualLibraryConfig>)>> {
+    ) -> ApiResult<Option<&(LibraryRow, Option<VirtualLibraryConfig>)>> {
         let value = self
             .library
             .get_or_try_init(|| async {
                 let Some(id) = parse_optional_parent_id(self.raw)? else {
-                    return Ok::<_, AppError>(None);
+                    return Ok::<_, ApiError>(None);
                 };
                 if id == NONEXISTENT_MEDIA_ID
                     || self
@@ -81,7 +78,7 @@ impl<'a> ResolvedParent<'a> {
         Ok(value.as_ref())
     }
 
-    pub(super) async fn collection(&self, state: &ApiState) -> AppResult<Option<CollectionRow>> {
+    pub(super) async fn collection(&self, state: &ApiState) -> ApiResult<Option<CollectionRow>> {
         let Some(id) = parse_optional_parent_id(self.raw)? else {
             return Ok(None);
         };
@@ -90,7 +87,9 @@ impl<'a> ResolvedParent<'a> {
         {
             return Ok(None);
         }
-        emby_db::repo::collections::get_by_id(&state.db, id).await
+        emby_db::repo::collections::get_by_id(&state.db, id)
+            .await
+            .map_err(Into::into)
     }
 }
 
@@ -99,7 +98,7 @@ pub(crate) async fn apply_parent_or_library_filter_detailed<'a>(
     query: &mut ItemQuery,
     parent: &'a ResolvedParent<'_>,
     recursive: bool,
-) -> AppResult<Option<(&'a LibraryRow, Option<&'a VirtualLibraryConfig>)>> {
+) -> ApiResult<Option<(&'a LibraryRow, Option<&'a VirtualLibraryConfig>)>> {
     let Some(parsed) = parse_optional_parent_id(parent.raw)? else {
         return Ok(None);
     };
@@ -160,7 +159,7 @@ pub async fn apply_parent_or_library_filter(
     query: &mut ItemQuery,
     id: &str,
     recursive: bool,
-) -> AppResult<Option<String>> {
+) -> ApiResult<Option<String>> {
     let parent = ResolvedParent::new(Some(id));
     Ok(
         apply_parent_or_library_filter_detailed(state, query, &parent, recursive)
@@ -176,7 +175,7 @@ pub async fn apply_parent_or_library_filter(
 pub(super) async fn root_browse_mode(
     state: &ApiState,
     parent: &ResolvedParent<'_>,
-) -> AppResult<Option<RootBrowseMode>> {
+) -> ApiResult<Option<RootBrowseMode>> {
     let Some(raw_parent_id) = parent.raw else {
         return Ok(Some(RootBrowseMode::Default));
     };
@@ -217,7 +216,7 @@ pub(super) async fn resolve_boxsets_library_parent(
     state: &ApiState,
     parent: &ResolvedParent<'_>,
     viewer_user_id: Uuid,
-) -> AppResult<Option<bool>> {
+) -> ApiResult<Option<bool>> {
     let Some((lib, _)) = parent.library(state).await? else {
         return Ok(None);
     };
@@ -235,7 +234,7 @@ pub(super) async fn resolve_box_set_parent_scope(
     state: &ApiState,
     parent: &ResolvedParent<'_>,
     viewer_user_id: Uuid,
-) -> AppResult<BoxSetParentScope> {
+) -> ApiResult<BoxSetParentScope> {
     let Some(raw) = parent.raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(BoxSetParentScope::AllVisible);
     };

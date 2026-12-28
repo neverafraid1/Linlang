@@ -863,7 +863,7 @@ async fn test_has_subtitles_trigger_sync_and_filter() {
     assert!(fetch_ids(false).await.is_empty());
 
     // 3. edit_media_streams removes subtitle from A -> true -> false
-    emby_db::repo::items::edit_media_streams(&pool, movie_a, |streams| {
+    emby_db::repo::items::edit_media_streams(&pool, movie_a, |streams| -> emby_db::DbResult<_> {
         streams.retain(|s| s.get("Type").and_then(|v| v.as_str()) != Some("Subtitle"));
         Ok(())
     })

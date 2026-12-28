@@ -4,8 +4,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::error::{MetadataError, ProviderResult};
 use emby_core::concurrency::lock_unpoisoned;
-use emby_core::error::{AppError, AppResult};
 use reqwest::{StatusCode, Url};
 use serde::de::DeserializeOwned;
 use tokio::sync::Notify;
@@ -46,9 +46,9 @@ impl CacheKind {
     }
 }
 
-fn cache_key(http: &ProviderHttp, path: &str, params: &[(&str, &str)]) -> AppResult<Arc<str>> {
+fn cache_key(http: &ProviderHttp, path: &str, params: &[(&str, &str)]) -> ProviderResult<Arc<str>> {
     let mut url = Url::parse(&format!("{}{path}", http.base_url))
-        .map_err(|_| AppError::ValidationError("Invalid provider URL".into()))?;
+        .map_err(|_| MetadataError::ValidationError("Invalid provider URL".into()))?;
     url.query_pairs_mut().extend_pairs(params.iter().copied());
     Ok(normalized_key(http.name, url))
 }
@@ -146,11 +146,11 @@ fn artwork_cache_key(mut url: Url) -> Arc<str> {
 pub(crate) async fn get_artwork_response(
     client: &reqwest::Client,
     url: &str,
-) -> AppResult<reqwest::Response> {
-    let url =
-        Url::parse(url).map_err(|_| AppError::ValidationError("Invalid artwork URL".into()))?;
+) -> ProviderResult<reqwest::Response> {
+    let url = Url::parse(url)
+        .map_err(|_| MetadataError::ValidationError("Invalid artwork URL".into()))?;
     let key = artwork_cache_key(url.clone());
-    let missing = || AppError::NotFound("Artwork HTTP 404 Not Found".into());
+    let missing = || MetadataError::NotFound("Artwork HTTP 404 Not Found".into());
     let flight = match super::RESPONSE_CACHE.acquire(key).await {
         Lookup::Hit(_) => return Err(missing()),
         Lookup::Leader(flight) => flight,
@@ -287,8 +287,8 @@ impl ProviderHttp {
         &'a self,
         path: &str,
         params: &[(&str, &str)],
-        fetch: impl Future<Output = AppResult<ProviderResponse<'a>>>,
-    ) -> AppResult<T> {
+        fetch: impl Future<Output = ProviderResult<ProviderResponse<'a>>>,
+    ) -> ProviderResult<T> {
         let key = cache_key(self, path, params)?;
         let _flight = if self.bypass_cache {
             None
@@ -323,13 +323,13 @@ impl ProviderHttp {
         Ok(parsed)
     }
 
-    fn parse_bytes<T: DeserializeOwned>(&self, bytes: &[u8]) -> AppResult<T> {
+    fn parse_bytes<T: DeserializeOwned>(&self, bytes: &[u8]) -> ProviderResult<T> {
         serde_json::from_slice(bytes)
-            .map_err(|_| AppError::BadGateway(format!("{} 返回了无效的响应数据", self.name)))
+            .map_err(|_| MetadataError::BadGateway(format!("{} 返回了无效的响应数据", self.name)))
     }
 
-    fn missing(&self) -> AppError {
-        AppError::NotFound(format!("{} HTTP 404 Not Found", self.name))
+    fn missing(&self) -> MetadataError {
+        MetadataError::NotFound(format!("{} HTTP 404 Not Found", self.name))
     }
 }
 
@@ -338,7 +338,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keys_are_normalized_and_exclude_credentials() -> AppResult<()> {
+    fn keys_are_normalized_and_exclude_credentials() -> ProviderResult<()> {
         let http = ProviderHttp::new(
             "test",
             "https://example.test/v3",

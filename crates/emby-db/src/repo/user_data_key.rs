@@ -5,6 +5,7 @@
 //! favorites, ratings, collections, and playlists bind to logical content
 //! identity rather than volatile `media_versions(id)` rows.
 
+use crate::error::DbResult;
 use crate::{
     entities::{
         collection_items::{Column as CollectionItemCol, Entity as CollectionItems},
@@ -18,7 +19,6 @@ use crate::{
     },
     orm::{col_eq_any, fetch_all, fetch_rows, orm_db, orm_err},
 };
-use emby_core::error::AppResult;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, ExprTrait,
     FromQueryResult, JoinType, Order, QueryFilter, QueryOrder, QuerySelect, Statement,
@@ -326,7 +326,7 @@ pub fn cross_library_scopes_for_provider_ids(
 pub(crate) async fn lock_udk_scopes_advisory_orm(
     tx: &DatabaseTransaction,
     scopes: &[String],
-) -> AppResult<()> {
+) -> DbResult<()> {
     let mut sorted = scopes.to_vec();
     sorted.sort();
     sorted.dedup();
@@ -363,7 +363,7 @@ struct LockedEntityPartial {
 async fn lock_version_entity_ids_orm(
     tx: &DatabaseTransaction,
     version_ids: &[i64],
-) -> AppResult<(Vec<(i64, i64)>, Vec<i64>)> {
+) -> DbResult<(Vec<(i64, i64)>, Vec<i64>)> {
     if version_ids.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -393,7 +393,7 @@ async fn lock_version_entity_ids_orm(
 async fn resolve_locked_version_entities_orm(
     tx: &DatabaseTransaction,
     version_ids: &[i64],
-) -> AppResult<HashMap<i64, LockedVersionEntity>> {
+) -> DbResult<HashMap<i64, LockedVersionEntity>> {
     let (version_entities, entity_ids) = lock_version_entity_ids_orm(tx, version_ids).await?;
     if entity_ids.is_empty() {
         return Ok(HashMap::new());
@@ -439,7 +439,7 @@ async fn resolve_locked_version_entities_orm(
 pub(crate) async fn resolve_version_data_keys_locked_orm(
     tx: &DatabaseTransaction,
     version_ids: &[i64],
-) -> AppResult<HashMap<i64, String>> {
+) -> DbResult<HashMap<i64, String>> {
     let (versions, entity_ids) = lock_version_entity_ids_orm(tx, version_ids).await?;
     if entity_ids.is_empty() {
         return Ok(HashMap::new());
@@ -468,7 +468,7 @@ pub(crate) async fn resolve_version_data_keys_locked_orm(
 pub(crate) async fn resolve_single_version_data_key_locked_orm(
     tx: &DatabaseTransaction,
     version_id: i64,
-) -> AppResult<Option<String>> {
+) -> DbResult<Option<String>> {
     let mut map = resolve_version_data_keys_locked_orm(tx, &[version_id]).await?;
     Ok(map.remove(&version_id))
 }
@@ -477,7 +477,7 @@ pub(crate) async fn resolve_single_version_data_key_locked_orm(
 pub async fn resolve_single_version_data_key_locked_in_tx(
     tx: &crate::DbTransaction,
     version_id: i64,
-) -> AppResult<Option<String>> {
+) -> DbResult<Option<String>> {
     resolve_single_version_data_key_locked_orm(tx.conn(), version_id).await
 }
 
@@ -571,7 +571,7 @@ pub(crate) fn entity_identity_query() -> SelectStatement {
 pub async fn migration_targets_for_versions(
     pool: &PgPool,
     version_ids: &[i64],
-) -> AppResult<HashMap<i64, MigrationTarget>> {
+) -> DbResult<HashMap<i64, MigrationTarget>> {
     if version_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -1024,7 +1024,7 @@ struct LandedCandidateOrm {
 async fn lock_deferred_scopes_orm(
     tx: &DatabaseTransaction,
     refs: &[ResolvedMediaRef],
-) -> AppResult<()> {
+) -> DbResult<()> {
     let scopes = collect_deferred_lock_scopes(refs);
     if !scopes.is_empty() {
         lock_udk_scopes_advisory_orm(tx, &scopes).await?;
@@ -1035,13 +1035,13 @@ async fn lock_deferred_scopes_orm(
 async fn deferred_candidates_orm(
     tx: &DatabaseTransaction,
     refs: &[ResolvedMediaRef],
-) -> AppResult<HashMap<i64, Vec<MigrationTarget>>> {
+) -> DbResult<HashMap<i64, Vec<MigrationTarget>>> {
     let inputs = collect_deferred_query_inputs(refs);
     if inputs.is_empty() {
         return Ok(HashMap::new());
     }
     let payload = serde_json::to_value(&inputs).map_err(|e| {
-        emby_core::error::AppError::InternalError(format!("serialize deferred query inputs: {e}"))
+        crate::error::DbError::InternalError(format!("serialize deferred query inputs: {e}"))
     })?;
     let sql = r#"WITH queries AS (
                SELECT * FROM jsonb_to_recordset($1::jsonb)
@@ -1095,7 +1095,7 @@ async fn deferred_candidates_orm(
 pub(crate) async fn resolve_media_refs_locked_orm(
     tx: &DatabaseTransaction,
     refs: &[ResolvedMediaRef],
-) -> AppResult<Vec<Option<ResolvedLockedKey>>> {
+) -> DbResult<Vec<Option<ResolvedLockedKey>>> {
     lock_deferred_scopes_orm(tx, refs).await?;
     let landed = deferred_candidates_orm(tx, refs).await?;
     let planned: Vec<_> = refs
@@ -1120,7 +1120,7 @@ pub(crate) async fn resolve_media_refs_locked_orm(
 pub async fn resolve_media_refs_locked_in_tx(
     tx: &crate::DbTransaction,
     refs: &[ResolvedMediaRef],
-) -> AppResult<Vec<Option<ResolvedLockedKey>>> {
+) -> DbResult<Vec<Option<ResolvedLockedKey>>> {
     resolve_media_refs_locked_orm(tx.conn(), refs).await
 }
 
@@ -1129,7 +1129,7 @@ pub async fn merge_content_keys(
     pool: &PgPool,
     old_keys: &[String],
     new_keys: &[String],
-) -> AppResult<()> {
+) -> DbResult<()> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     merge_content_keys_in_tx_orm(&tx, old_keys, new_keys).await?;
     tx.commit().await.map_err(orm_err)
@@ -1180,7 +1180,7 @@ pub(crate) async fn merge_content_keys_in_tx_orm(
     tx: &DatabaseTransaction,
     old_keys: &[String],
     new_keys: &[String],
-) -> AppResult<()> {
+) -> DbResult<()> {
     let (old, new) = filter_key_pairs(old_keys, new_keys);
     if old.is_empty() {
         return Ok(());
@@ -1214,7 +1214,7 @@ async fn lock_content_key_owners(
     tx: &DatabaseTransaction,
     old: &[String],
     new: &[String],
-) -> AppResult<()> {
+) -> DbResult<()> {
     let collection_owners = Query::select()
         .column((Collections, CollectionCol::UserId))
         .from(Collections)
@@ -1282,7 +1282,7 @@ async fn merge_collection_keys(
     tx: &DatabaseTransaction,
     old: &[String],
     new: &[String],
-) -> AppResult<()> {
+) -> DbResult<()> {
     let parents = Query::select()
         .column(CollectionItemCol::CollectionId)
         .from(CollectionItems)
@@ -1348,7 +1348,7 @@ async fn repoint_playlist_keys(
     tx: &DatabaseTransaction,
     old: &[String],
     new: &[String],
-) -> AppResult<()> {
+) -> DbResult<()> {
     let parents = Query::select()
         .column(PlaylistItemCol::PlaylistId)
         .from(PlaylistItems)
@@ -1514,7 +1514,7 @@ pub(crate) async fn sync_locked_entities_user_data_keys_orm(
     entity_ids: &[i64],
     extra: &KeySyncExtra,
     mode: KeySyncMode,
-) -> AppResult<()> {
+) -> DbResult<()> {
     sync_locked_keys(tx, entity_ids, extra, mode, None).await
 }
 
@@ -1526,7 +1526,7 @@ pub(crate) async fn sync_migrated_keys(
     owner: i64,
     added_aliases: &[String],
     mut descendants: Vec<i64>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     descendants.push(owner);
     sync_locked_keys(
         tx,
@@ -1544,7 +1544,7 @@ async fn sync_locked_keys(
     extra: &KeySyncExtra,
     mode: KeySyncMode,
     migration_aliases: Option<(i64, &[String])>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     if entity_ids.is_empty() && extra.absorbed_source_keys.is_empty() {
         return Ok(());
     }
@@ -1595,7 +1595,7 @@ pub(crate) async fn merge_absorbed_entity_keys_into_target_orm(
     tx: &DatabaseTransaction,
     source_keys: &[String],
     target_entity_id: i64,
-) -> AppResult<()> {
+) -> DbResult<()> {
     if source_keys.is_empty() {
         return Ok(());
     }

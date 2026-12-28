@@ -88,10 +88,10 @@ impl AvFormatInput {
         error_path: &str,
         timeout: std::time::Duration,
         mut options: Option<AvDictionary>,
-    ) -> AppResult<Self> {
+    ) -> MediaResult<Self> {
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let c_input = std::ffi::CString::new(input).map_err(|_| AppError::MediaProbeError {
+        let c_input = std::ffi::CString::new(input).map_err(|_| MediaError::MediaProbeError {
             path: error_path.to_string(),
             reason: "Invalid media path: interior NUL byte".into(),
         })?;
@@ -107,7 +107,7 @@ impl AvFormatInput {
         unsafe {
             let mut ctx = ffmpeg_sys_next::avformat_alloc_context();
             if ctx.is_null() {
-                return Err(AppError::MediaProbeError {
+                return Err(MediaError::MediaProbeError {
                     path: error_path.to_string(),
                     reason: "avformat_alloc_context returned null".into(),
                 });
@@ -139,7 +139,7 @@ impl AvFormatInput {
                 } else {
                     format!("Cannot open media: {err_msg}")
                 };
-                return Err(AppError::MediaProbeError {
+                return Err(MediaError::MediaProbeError {
                     path: error_path.to_string(),
                     reason,
                 });
@@ -161,7 +161,7 @@ impl AvFormatInput {
                 } else {
                     format!("Cannot read stream info: {err_msg}")
                 };
-                return Err(AppError::MediaProbeError {
+                return Err(MediaError::MediaProbeError {
                     path: error_path.to_string(),
                     reason,
                 });
@@ -197,14 +197,14 @@ fn ffmpeg_error_string(err: std::ffi::c_int) -> String {
     }
 }
 
-fn ensure_ffmpeg_network_initialized(error_path: &str) -> AppResult<()> {
+fn ensure_ffmpeg_network_initialized(error_path: &str) -> MediaResult<()> {
     static NETWORK_INIT: OnceLock<Result<(), std::ffi::c_int>> = OnceLock::new();
     let res = *NETWORK_INIT.get_or_init(|| {
         // SAFETY: `avformat_network_init` is thread-safe and initialized once per process.
         let rc = unsafe { ffmpeg_sys_next::avformat_network_init() };
         if rc < 0 { Err(rc) } else { Ok(()) }
     });
-    res.map_err(|rc| AppError::MediaProbeError {
+    res.map_err(|rc| MediaError::MediaProbeError {
         path: error_path.to_string(),
         reason: format!("ffmpeg network init failed: {}", ffmpeg_error_string(rc)),
     })
@@ -238,7 +238,7 @@ fn rational_frame_rate(rate: ffmpeg_sys_next::AVRational) -> Option<f32> {
 }
 
 /// Synchronous probe implementation — runs in a blocking thread.
-pub(super) fn probe_sync(input: &str, force_direct_http: bool) -> AppResult<ProbeResult> {
+pub(super) fn probe_sync(input: &str, force_direct_http: bool) -> MediaResult<ProbeResult> {
     probe_sync_with_timeout(input, force_direct_http, MEDIA_PROBE_TIMEOUT)
 }
 
@@ -246,7 +246,7 @@ pub(super) fn probe_sync_with_timeout(
     input: &str,
     force_direct_http: bool,
     timeout: std::time::Duration,
-) -> AppResult<ProbeResult> {
+) -> MediaResult<ProbeResult> {
     use ffmpeg_sys_next::AVMediaType;
 
     let error_path = if force_direct_http {

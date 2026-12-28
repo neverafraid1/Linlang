@@ -9,12 +9,12 @@ pub(super) struct RemoteSubtitleQuery {
     is_hearing_impaired: Option<bool>,
 }
 
-async fn require_subtitle_downloading(state: &ApiState, user_id: Uuid) -> AppResult<()> {
+async fn require_subtitle_downloading(state: &ApiState, user_id: Uuid) -> ApiResult<()> {
     if let Some(user_name) =
         crate::routes::access::policy_denied_user_name(state, user_id, "EnableSubtitleDownloading")
             .await?
     {
-        return Err(AppError::Forbidden(format!(
+        return Err(ApiError::Forbidden(format!(
             "User {user_name} does not have access to SubtitleDownloading feature."
         )));
     }
@@ -26,9 +26,9 @@ pub(super) async fn download_remote_subtitle(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, subtitle_id)): Path<(String, String)>,
     Query(q): Query<RemoteSubtitleQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_subtitle_downloading(&state, auth.user_id).await?;
-    let item_id = parse_media_id(&id).ok_or_else(|| AppError::PlainText {
+    let item_id = parse_media_id(&id).ok_or_else(|| ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "Unrecognized Guid format.".into(),
     })?;
@@ -75,7 +75,7 @@ pub(super) async fn download_provider_subtitle(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(subtitle_id): Path<String>,
-) -> AppResult<Response> {
+) -> ApiResult<Response> {
     require_subtitle_downloading(&state, auth.user_id).await?;
     if !valid_remote_subtitle_id(&subtitle_id) || !opensubtitles_is_configured(&state).await {
         return Err(unavailable_remote_subtitle_error());
@@ -101,9 +101,9 @@ pub(super) async fn search_remote_subtitles(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, language)): Path<(String, String)>,
     Query(q): Query<RemoteSubtitleQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let item_id =
-        parse_media_id(&id).ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
+        parse_media_id(&id).ok_or_else(|| ApiError::ValidationError("Invalid item ID".into()))?;
     let row = require_item_media_source_access(
         &state,
         auth.user_id,
@@ -165,7 +165,7 @@ pub(super) async fn search_remote_subtitles(
     Ok(Json(filtered))
 }
 
-async fn build_opensubtitles_client(state: &ApiState) -> AppResult<OpenSubtitlesClient> {
+async fn build_opensubtitles_client(state: &ApiState) -> ApiResult<OpenSubtitlesClient> {
     let rt = state.runtime_config.read().await;
     OpenSubtitlesClient::new(OpenSubtitlesConfig {
         api_key: non_empty_config_value(rt.opensubtitles_api_key.clone()).unwrap_or_default(),
@@ -173,6 +173,7 @@ async fn build_opensubtitles_client(state: &ApiState) -> AppResult<OpenSubtitles
         password: rt.opensubtitles_password.clone(),
         http_proxy: rt.http_proxy.clone(),
     })
+    .map_err(Into::into)
 }
 
 async fn opensubtitles_is_configured(state: &ApiState) -> bool {
@@ -185,10 +186,10 @@ async fn opensubtitles_is_configured(state: &ApiState) -> bool {
     username.is_some() && password.is_some()
 }
 
-pub(super) fn unavailable_remote_subtitle_error() -> AppError {
+pub(super) fn unavailable_remote_subtitle_error() -> ApiError {
     // Current Emby returns this plain 500 when no subtitle provider can resolve
     // a requested remote subtitle. Do not leak Linlang's provider credentials.
-    AppError::PlainText {
+    ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "Index was outside the bounds of the array.".into(),
     }

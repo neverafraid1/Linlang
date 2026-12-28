@@ -14,6 +14,7 @@ use inventory::*;
 use subtitle_options::*;
 use tone_mapping::*;
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -22,7 +23,6 @@ use axum::{
     response::IntoResponse,
     routing::get,
 };
-use emby_core::error::{AppError, AppResult};
 use emby_media::process::media_command;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -151,7 +151,7 @@ impl CodecParameterDefinition {
         &self,
         fields: &serde_json::Map<String, Value>,
         origin: ParameterOrigin,
-    ) -> AppResult<SoftwareEncoderSettings> {
+    ) -> ApiResult<SoftwareEncoderSettings> {
         let mut settings = self.defaults.clone();
         for (field, value) in fields {
             if let Err(error) = self.apply_parameter(&mut settings, field, value) {
@@ -175,8 +175,8 @@ impl CodecParameterDefinition {
         settings: &mut SoftwareEncoderSettings,
         field: &str,
         value: &Value,
-    ) -> AppResult<()> {
-        let invalid = || AppError::ValidationError(format!("Invalid codec parameter: {field}"));
+    ) -> ApiResult<()> {
+        let invalid = || ApiError::ValidationError(format!("Invalid codec parameter: {field}"));
         let x264 = self.defaults.x264_options.is_some();
         match field {
             // Nullable editor controls revert to the codec default when cleared.

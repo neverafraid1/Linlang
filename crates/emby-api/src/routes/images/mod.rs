@@ -1,5 +1,6 @@
 //! ImageService route handlers.
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     body::Body,
@@ -9,7 +10,6 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine as _, engine::general_purpose};
-use emby_core::error::{AppError, AppResult};
 use emby_metadata::images::{MAX_RENDER_DIMENSION, MAX_STORED_IMAGE_BYTES};
 use futures_util::StreamExt;
 use serde::{Deserialize, Deserializer, de::Error as _};

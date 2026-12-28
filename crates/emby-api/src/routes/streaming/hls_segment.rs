@@ -54,7 +54,7 @@ async fn revalidate_hls_segment_fallback(
     // Only an authorization failure on this output warrants retiring it.
     // A transient database error must not destroy a live session.
     let epoch_before = state.visible_library_ids_epoch();
-    let authorized: AppResult<bool> = async {
+    let authorized: ApiResult<bool> = async {
         if !crate::routes::access::policy_allows(state, auth.user_id, "EnableMediaPlayback").await?
         {
             return Ok(false);
@@ -66,7 +66,7 @@ async fn revalidate_hls_segment_fallback(
     .await;
     match authorized {
         Ok(true) => {}
-        Ok(false) | Err(AppError::NotFound(_) | AppError::Forbidden(_)) => {
+        Ok(false) | Err(ApiError::NotFound(_) | ApiError::Forbidden(_)) => {
             return Err(deny_hls_output(state, &meta.session_id).await);
         }
         Err(error) => return Err(error.into_response()),
@@ -100,7 +100,7 @@ async fn revalidate_hls_segment_fallback(
 
 async fn deny_hls_output(state: &ApiState, session_id: &str) -> Response {
     state.transcode_manager.cleanup_hls(session_id).await;
-    AppError::Forbidden("Access to this media item is denied".into()).into_response()
+    ApiError::Forbidden("Access to this media item is denied".into()).into_response()
 }
 
 pub(super) async fn fixed_hls_segment(
@@ -257,7 +257,7 @@ async fn serve_hls_segment(
                     .await;
             }
             Ok(None) => {}
-            Err(error) => return error.into_response(),
+            Err(error) => return crate::ApiError::from(error).into_response(),
         }
     }
 
@@ -288,7 +288,7 @@ async fn serve_hls_segment(
             serve_hls_segment_file(&path, content_type, dynamic_hls, include_body).await
         }
         Ok(None) => hls_segment_not_found_response(dynamic_hls, include_body),
-        Err(error) => error.into_response(),
+        Err(error) => crate::ApiError::from(error).into_response(),
     }
 }
 

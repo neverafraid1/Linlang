@@ -2,12 +2,12 @@
 //! persistence, transaction boundaries, and background task orchestration to
 //! [`emby_app::enhancements`].
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     extract::{Extension, State},
     routing::{get, post},
 };
-use emby_core::error::{AppError, AppResult};
 use emby_dto::admin::{BackgroundTriggerResponse, EnhancementsPayload, LibraryEnhancementPatch};
 use serde::Deserialize;
 use serde_json::Value;
@@ -36,7 +36,7 @@ pub fn router() -> Router<ApiState> {
 async fn get_enhancements(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<Json<EnhancementsPayload>> {
+) -> ApiResult<Json<EnhancementsPayload>> {
     require_admin(&auth)?;
     Ok(Json(
         emby_app::enhancements::load_enhancements_payload(&state.inner).await?,
@@ -54,14 +54,14 @@ async fn update_enhancements(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<IncomingEnhancementsPatch>,
-) -> AppResult<Json<EnhancementsPayload>> {
+) -> ApiResult<Json<EnhancementsPayload>> {
     require_admin(&auth)?;
 
     let mut resolved_patches: Vec<(i64, LibraryEnhancementPatch)> = Vec::new();
     if let Some(patches) = body.libraries {
         for patch in patches {
             let Some(lib_id) = parse_media_id(&patch.id) else {
-                return Err(AppError::NotFound(format!(
+                return Err(ApiError::NotFound(format!(
                     "Library {} not found",
                     patch.id
                 )));
@@ -83,7 +83,7 @@ async fn update_enhancements(
 async fn rebuild_search_index(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<Json<BackgroundTriggerResponse>> {
+) -> ApiResult<Json<BackgroundTriggerResponse>> {
     require_admin(&auth)?;
     Ok(Json(emby_app::enhancements::trigger_search_index_rebuild(
         &state.inner,
@@ -93,7 +93,7 @@ async fn rebuild_search_index(
 async fn trigger_catch_up_refresh(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<Json<BackgroundTriggerResponse>> {
+) -> ApiResult<Json<BackgroundTriggerResponse>> {
     require_admin(&auth)?;
     Ok(Json(
         emby_app::enhancements::trigger_catch_up_refresh(state.task_service()?).await?,

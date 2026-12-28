@@ -4,7 +4,7 @@ mod counts;
 mod filters;
 mod pagination;
 
-use emby_core::error::AppResult;
+use crate::error::DbResult;
 use sea_orm::DatabaseConnection;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -224,7 +224,7 @@ enum ItemQueryExecution {
     Targets(Vec<(i64, i64)>),
 }
 
-pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<MediaItemRow>> {
+pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> DbResult<PagedResult<MediaItemRow>> {
     match execute_item_query(&orm_db(pool), q, Projection::Rows).await? {
         ItemQueryExecution::Rows(result) => Ok(result),
         _ => unreachable!("full query returns rows"),
@@ -235,7 +235,7 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
 /// sampling, pinning, and `max_pool_items` cap) returning only matching
 /// `(entity_id, selected_version_id)` pairs without projecting wide JSONB columns.
 /// Unranked scopes return unordered membership with the primary version ID.
-pub async fn query_matching_targets(pool: &PgPool, q: &ItemQuery) -> AppResult<Vec<(i64, i64)>> {
+pub async fn query_matching_targets(pool: &PgPool, q: &ItemQuery) -> DbResult<Vec<(i64, i64)>> {
     if q.force_empty {
         return Ok(Vec::new());
     }
@@ -246,7 +246,7 @@ pub async fn query_matching_targets(pool: &PgPool, q: &ItemQuery) -> AppResult<V
 }
 
 /// Same representative selection and final ordering as query_items.
-pub async fn query_ordered_version_ids(pool: &PgPool, q: &ItemQuery) -> AppResult<Vec<i64>> {
+pub async fn query_ordered_version_ids(pool: &PgPool, q: &ItemQuery) -> DbResult<Vec<i64>> {
     if q.force_empty || effective_item_query_limit(q) == Some(0) {
         return Ok(Vec::new());
     }
@@ -343,7 +343,7 @@ async fn execute_item_query(
     db: &DatabaseConnection,
     q: &ItemQuery,
     projection: Projection,
-) -> AppResult<ItemQueryExecution> {
+) -> DbResult<ItemQueryExecution> {
     let mut normalized = q.clone();
     for t in normalized
         .item_type

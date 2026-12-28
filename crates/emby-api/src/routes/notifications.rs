@@ -1,6 +1,7 @@
 //! Emby-compatible `/Notifications/*`, `/Webhooks/*`, and Linlang admin
 //! `/Linlang/Webhooks/*` route handlers.
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -9,11 +10,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use emby_core::{
-    error::{AppError, AppResult},
-    state::MediaResourceKind,
-    webhook::WebhookEvent,
-};
+use emby_core::{state::MediaResourceKind, webhook::WebhookEvent};
 use emby_db::models::UserNotificationRow;
 use emby_db::repo::notifications::UpsertUserNotification;
 use emby_dto::admin::{WebhookDeliveryRecord, WebhookTestResult};
@@ -59,9 +56,9 @@ pub fn router() -> Router<ApiState> {
         )
 }
 
-fn require_admin(auth: &AuthenticatedUser) -> AppResult<()> {
+fn require_admin(auth: &AuthenticatedUser) -> ApiResult<()> {
     if !auth.is_admin {
-        return Err(AppError::Forbidden("Administrator access required".into()));
+        return Err(ApiError::Forbidden("Administrator access required".into()));
     }
     Ok(())
 }
@@ -94,12 +91,12 @@ async fn list_configured_notifications(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<ConfiguredQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let rows = if let Some(raw_user_id) = query.user_id.as_deref().filter(|v| !v.trim().is_empty())
     {
         let user_id = Uuid::parse_str(raw_user_id.trim())
-            .map_err(|_| AppError::ValidationError("Invalid UserId".into()))?;
+            .map_err(|_| ApiError::ValidationError("Invalid UserId".into()))?;
         emby_db::repo::notifications::list_by_user(&state.db, user_id).await?
     } else {
         emby_db::repo::notifications::list_all(&state.db).await?
@@ -113,12 +110,12 @@ async fn save_configured_notification(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<UserNotificationInfo>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let existing = match body.id.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
         Some(raw_id) => {
             let id = Uuid::parse_str(raw_id)
-                .map_err(|_| AppError::ValidationError("Invalid notification Id".into()))?;
+                .map_err(|_| ApiError::ValidationError("Invalid notification Id".into()))?;
             emby_db::repo::notifications::get_by_id(&state.db, id).await?
         }
         None => None,
@@ -141,16 +138,16 @@ async fn delete_configured_notification(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<DeleteConfiguredQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let raw_id = query
         .id
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| AppError::ValidationError("Id query parameter is required".into()))?;
+        .ok_or_else(|| ApiError::ValidationError("Id query parameter is required".into()))?;
     let id = Uuid::parse_str(raw_id)
-        .map_err(|_| AppError::ValidationError("Invalid notification Id".into()))?;
+        .map_err(|_| ApiError::ValidationError("Invalid notification Id".into()))?;
     emby_db::repo::notifications::delete(&state.db, id).await?;
     state.webhooks.reload(&state.inner).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -160,12 +157,12 @@ async fn test_notification_service(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<UserNotificationInfo>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let config = build_test_config(&state, &auth, &body).await?;
     let result = state.webhooks.send_test(&state.inner, &config).await;
     if !result.ok {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             result
                 .error
                 .unwrap_or_else(|| "Webhook test delivery failed".into()),
@@ -179,7 +176,7 @@ async fn admin_test_webhook(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<UserNotificationInfo>,
-) -> AppResult<Json<WebhookTestResult>> {
+) -> ApiResult<Json<WebhookTestResult>> {
     require_admin(&auth)?;
     let config = build_test_config(&state, &auth, &body).await?;
     let result = state.webhooks.send_test(&state.inner, &config).await;
@@ -204,13 +201,13 @@ async fn send_admin_notification(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<AdminNotificationInput>,
     body: Bytes,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let body_input: AdminNotificationInput = if body.is_empty() {
         AdminNotificationInput::default()
     } else {
         serde_json::from_slice(&body)
-            .map_err(|_| AppError::ValidationError("Invalid JSON request body".into()))?
+            .map_err(|_| ApiError::ValidationError("Invalid JSON request body".into()))?
     };
 
     let name = query
@@ -218,7 +215,7 @@ async fn send_admin_notification(
         .or(body_input.name)
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| AppError::ValidationError("Name is required".into()))?;
+        .ok_or_else(|| ApiError::ValidationError("Name is required".into()))?;
     let description = query
         .description
         .or(body_input.description)
@@ -252,7 +249,7 @@ async fn get_webhook_sample(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<WebhookSampleQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let enable_multipart = query.enable_multipart_form_data.unwrap_or(true);
     let server_name = state
@@ -281,7 +278,7 @@ async fn receive_webhook_test(
 async fn list_webhook_deliveries(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<Json<Vec<WebhookDeliveryRecord>>> {
+) -> ApiResult<Json<Vec<WebhookDeliveryRecord>>> {
     require_admin(&auth)?;
     Ok(Json(state.webhooks.deliveries()))
 }
@@ -289,7 +286,7 @@ async fn list_webhook_deliveries(
 async fn clear_webhook_deliveries(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     state.webhooks.clear_deliveries();
     Ok(StatusCode::NO_CONTENT)
@@ -352,14 +349,14 @@ async fn build_upsert_entry(
     auth: &AuthenticatedUser,
     body: &UserNotificationInfo,
     existing: Option<&UserNotificationRow>,
-) -> AppResult<UpsertUserNotification> {
+) -> ApiResult<UpsertUserNotification> {
     let notifier_key = if body.notifier_key.trim().is_empty() {
         NOTIFIER_KEY.to_string()
     } else {
         body.notifier_key.trim().to_ascii_lowercase()
     };
     if notifier_key != NOTIFIER_KEY {
-        return Err(AppError::ValidationError(format!(
+        return Err(ApiError::ValidationError(format!(
             "Unsupported NotifierKey '{notifier_key}'"
         )));
     }
@@ -370,8 +367,8 @@ async fn build_upsert_entry(
         .or_else(|| body.options.get("url"))
         .map(|v| v.trim())
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| AppError::ValidationError("Options.Url is required".into()))?;
-    validate_webhook_url(url).map_err(AppError::ValidationError)?;
+        .ok_or_else(|| ApiError::ValidationError("Options.Url is required".into()))?;
+    validate_webhook_url(url).map_err(ApiError::ValidationError)?;
 
     let enable_multipart = body
         .options
@@ -413,14 +410,14 @@ async fn build_upsert_entry(
         .filter(|v| !v.is_empty())
     {
         Some(raw) => Some(
-            Uuid::parse_str(raw).map_err(|_| AppError::ValidationError("Invalid UserId".into()))?,
+            Uuid::parse_str(raw).map_err(|_| ApiError::ValidationError("Invalid UserId".into()))?,
         ),
         None => existing
             .and_then(|row| row.user_id)
             .or_else(|| (!auth.user_id.is_nil()).then_some(auth.user_id)),
     };
     if body.is_self_notification && owner_user_id.is_none() {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "IsSelfNotification requires a valid UserId".into(),
         ));
     }
@@ -463,7 +460,7 @@ async fn build_test_config(
     state: &ApiState,
     auth: &AuthenticatedUser,
     body: &UserNotificationInfo,
-) -> AppResult<WebhookConfig> {
+) -> ApiResult<WebhookConfig> {
     let existing = match body.id.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
         Some(raw_id) => match Uuid::parse_str(raw_id) {
             Ok(id) => emby_db::repo::notifications::get_by_id(&state.db, id).await?,
@@ -491,18 +488,18 @@ async fn build_test_config(
         updated_at: chrono::Utc::now(),
     };
     WebhookConfig::from_row(&synthetic_row)
-        .ok_or_else(|| AppError::ValidationError("Invalid webhook configuration".into()))
+        .ok_or_else(|| ApiError::ValidationError("Invalid webhook configuration".into()))
 }
 
 fn resolve_custom_headers(
     body: &UserNotificationInfo,
     existing: Option<&UserNotificationRow>,
-) -> AppResult<HashMap<String, String>> {
+) -> ApiResult<HashMap<String, String>> {
     if body.clear_custom_headers == Some(true) {
         return Ok(HashMap::new());
     }
     if let Some(incoming) = body.custom_headers.as_ref() {
-        return validate_custom_headers(incoming).map_err(AppError::ValidationError);
+        return validate_custom_headers(incoming).map_err(ApiError::ValidationError);
     }
     Ok(existing
         .and_then(|row| row.custom_headers.as_object())
@@ -514,7 +511,7 @@ fn resolve_custom_headers(
         .unwrap_or_default())
 }
 
-fn parse_uuid_list(values: &[String], field: &str) -> AppResult<Vec<Uuid>> {
+fn parse_uuid_list(values: &[String], field: &str) -> ApiResult<Vec<Uuid>> {
     let mut parsed = Vec::with_capacity(values.len());
     for raw in values {
         let trimmed = raw.trim();
@@ -522,7 +519,7 @@ fn parse_uuid_list(values: &[String], field: &str) -> AppResult<Vec<Uuid>> {
             continue;
         }
         let id = Uuid::parse_str(trimmed)
-            .map_err(|_| AppError::ValidationError(format!("Invalid UUID in {field}")))?;
+            .map_err(|_| ApiError::ValidationError(format!("Invalid UUID in {field}")))?;
         if !parsed.contains(&id) {
             parsed.push(id);
         }
@@ -530,7 +527,7 @@ fn parse_uuid_list(values: &[String], field: &str) -> AppResult<Vec<Uuid>> {
     Ok(parsed)
 }
 
-async fn resolve_library_ids(state: &ApiState, values: &[String]) -> AppResult<Vec<i64>> {
+async fn resolve_library_ids(state: &ApiState, values: &[String]) -> ApiResult<Vec<i64>> {
     let mut resolved = Vec::with_capacity(values.len());
     for raw in values {
         let trimmed = raw.trim();
@@ -538,15 +535,15 @@ async fn resolve_library_ids(state: &ApiState, values: &[String]) -> AppResult<V
             continue;
         }
         let id = parse_media_id(trimmed).ok_or_else(|| {
-            AppError::ValidationError(format!("Unknown library ID '{trimmed}' in LibraryIds"))
+            ApiError::ValidationError(format!("Unknown library ID '{trimmed}' in LibraryIds"))
         })?;
         let kind = resolve_media_resource_kind_cached(&state.inner, id)
             .await?
             .ok_or_else(|| {
-                AppError::ValidationError(format!("Unknown library ID '{trimmed}' in LibraryIds"))
+                ApiError::ValidationError(format!("Unknown library ID '{trimmed}' in LibraryIds"))
             })?;
         if kind != MediaResourceKind::Library {
-            return Err(AppError::ValidationError(format!(
+            return Err(ApiError::ValidationError(format!(
                 "Resource '{trimmed}' in LibraryIds is not a library"
             )));
         }

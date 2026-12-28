@@ -1,16 +1,14 @@
 //! Encapsulated SeaORM 2.0 runtime bridge over the shared `sqlx::PgPool`.
 //!
 //! `sea-orm` stays strictly internal to `emby-db`: upstream crates pass `&PgPool`
-//! or the opaque [`DbTransaction`] handle and receive [`AppResult<T>`].
+//! or the opaque [`DbTransaction`] handle and receive [`DbResult<T>`].
 
-use std::sync::Arc;
-
+use crate::error::{DbError, DbResult};
 use chrono::{DateTime, Utc};
-use emby_core::error::{AppError, AppResult};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr,
-    ExprTrait, FromQueryResult, RuntimeErr, SqlxPostgresConnector, Statement, TransactionTrait,
-    TryGetableMany, Value,
+    ExprTrait, FromQueryResult, SqlxPostgresConnector, Statement, TransactionTrait, TryGetableMany,
+    Value,
     sea_query::{Alias, Expr, SelectStatement, SimpleExpr, extension::postgres::PgFunc},
 };
 use sqlx::PgPool;
@@ -86,28 +84,28 @@ pub(crate) fn orm_db(pool: &PgPool) -> DatabaseConnection {
 pub(crate) async fn fetch_all<R: FromQueryResult>(
     conn: &impl ConnectionTrait,
     stmt: Statement,
-) -> AppResult<Vec<R>> {
+) -> DbResult<Vec<R>> {
     R::find_by_statement(stmt).all(conn).await.map_err(orm_err)
 }
 
 pub(crate) async fn fetch_optional<R: FromQueryResult>(
     conn: &impl ConnectionTrait,
     stmt: Statement,
-) -> AppResult<Option<R>> {
+) -> DbResult<Option<R>> {
     R::find_by_statement(stmt).one(conn).await.map_err(orm_err)
 }
 
 pub(crate) async fn fetch_rows<R: FromQueryResult>(
     conn: &impl ConnectionTrait,
     select: &SelectStatement,
-) -> AppResult<Vec<R>> {
+) -> DbResult<Vec<R>> {
     fetch_all(conn, DbBackend::Postgres.build(select)).await
 }
 
 pub(crate) async fn fetch_optional_row<R: FromQueryResult>(
     conn: &impl ConnectionTrait,
     select: &SelectStatement,
-) -> AppResult<Option<R>> {
+) -> DbResult<Option<R>> {
     fetch_optional(conn, DbBackend::Postgres.build(select)).await
 }
 
@@ -115,7 +113,7 @@ pub(crate) async fn fetch_optional_row<R: FromQueryResult>(
 pub(crate) async fn fetch_values<T: TryGetableMany>(
     conn: &impl ConnectionTrait,
     select: &SelectStatement,
-) -> AppResult<Vec<T>> {
+) -> DbResult<Vec<T>> {
     conn.query_all(select)
         .await
         .map_err(orm_err)?
@@ -127,7 +125,7 @@ pub(crate) async fn fetch_values<T: TryGetableMany>(
 pub(crate) async fn fetch_optional_value<T: TryGetableMany>(
     conn: &impl ConnectionTrait,
     select: &SelectStatement,
-) -> AppResult<Option<T>> {
+) -> DbResult<Option<T>> {
     conn.query_one(select)
         .await
         .map_err(orm_err)?
@@ -136,39 +134,9 @@ pub(crate) async fn fetch_optional_value<T: TryGetableMany>(
         .map_err(orm_err)
 }
 
-/// Maps a [`sea_orm::DbErr`] into [`AppError`] while preserving `RowNotFound`
-/// and PostgreSQL SQLSTATE codes even when `Arc<sqlx::Error>` has multiple owners.
-pub(crate) fn orm_err(err: DbErr) -> AppError {
-    match err {
-        DbErr::RecordNotFound(_) => AppError::DatabaseError(sqlx::Error::RowNotFound),
-        DbErr::Exec(RuntimeErr::SqlxError(arc))
-        | DbErr::Query(RuntimeErr::SqlxError(arc))
-        | DbErr::Conn(RuntimeErr::SqlxError(arc)) => match Arc::try_unwrap(arc) {
-            Ok(sqlx_err) => AppError::DatabaseError(sqlx_err),
-            Err(shared) => {
-                if matches!(*shared, sqlx::Error::RowNotFound) {
-                    AppError::DatabaseError(sqlx::Error::RowNotFound)
-                } else {
-                    let code = shared
-                        .as_database_error()
-                        .and_then(|db_err| db_err.code().map(|c| c.into_owned()));
-                    AppError::OrmDatabaseError {
-                        code,
-                        message: shared.to_string(),
-                        retryable: AppError::is_transient_sqlx_transport(&shared),
-                    }
-                }
-            }
-        },
-        other => AppError::OrmDatabaseError {
-            code: None,
-            message: other.to_string(),
-            retryable: matches!(
-                other,
-                DbErr::ConnectionAcquire(sea_orm::ConnAcquireErr::Timeout)
-            ),
-        },
-    }
+/// The conversion is shared by direct SQLx and SeaORM callers.
+pub(crate) fn orm_err(err: DbErr) -> DbError {
+    err.into()
 }
 
 /// Opaque transaction handle for atomic multi-repository operations across
@@ -177,7 +145,7 @@ pub(crate) fn orm_err(err: DbErr) -> AppError {
 pub struct DbTransaction(pub(crate) DatabaseTransaction);
 
 /// Begins a new PostgreSQL transaction on the shared [`PgPool`].
-pub async fn begin_tx(pool: &PgPool) -> AppResult<DbTransaction> {
+pub async fn begin_tx(pool: &PgPool) -> DbResult<DbTransaction> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     Ok(DbTransaction(tx))
 }
@@ -190,7 +158,7 @@ impl DbTransaction {
 
     /// Identifies this transaction's PostgreSQL session for lock-barrier tests.
     #[doc(hidden)]
-    pub async fn backend_pid(&self) -> AppResult<i32> {
+    pub async fn backend_pid(&self) -> DbResult<i32> {
         // arch-guard: allow-raw-sql(PostgreSQL pg_backend_pid identifies the transaction's own backend)
         let stmt = Statement::from_string(DbBackend::Postgres, "SELECT pg_backend_pid() AS pid");
         self.conn()
@@ -203,13 +171,13 @@ impl DbTransaction {
     }
 
     /// Commits the transaction.
-    pub async fn commit(self) -> AppResult<()> {
+    pub async fn commit(self) -> DbResult<()> {
         self.0.commit().await.map_err(orm_err)
     }
 
     /// Explicitly rolls back the transaction (dropping without `commit` also
     /// rolls back on connection return).
-    pub async fn rollback(self) -> AppResult<()> {
+    pub async fn rollback(self) -> DbResult<()> {
         self.0.rollback().await.map_err(orm_err)
     }
 }
@@ -217,6 +185,8 @@ impl DbTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sea_orm::RuntimeErr;
+    use std::sync::Arc;
 
     #[test]
     fn col_in_scope_uses_false_equality_or_one_array_bind() {
@@ -242,6 +212,34 @@ mod tests {
     }
 
     #[test]
+    fn shared_sqlx_errors_keep_sqlstate_and_missing_row_across_orm_paths() {
+        for wrap in [DbErr::Exec, DbErr::Query, DbErr::Conn] {
+            for (code, transient) in [
+                ("23505", false),
+                ("23503", false),
+                ("55P03", true),
+                ("08P01", false),
+            ] {
+                let driver = Arc::new(crate::test_driver::sqlstate(code));
+                let shared = orm_err(wrap(RuntimeErr::SqlxError(driver.clone())));
+                assert_eq!(shared.sqlstate_code().as_deref(), Some(code));
+                assert_eq!(shared.is_retryable_db_error(), transient);
+                assert!(!shared.is_db_not_found());
+                assert_eq!(
+                    Arc::strong_count(&driver),
+                    2,
+                    "driver source lost for {code}"
+                );
+            }
+            let missing = Arc::new(sqlx::Error::RowNotFound);
+            let shared = orm_err(wrap(RuntimeErr::SqlxError(missing.clone())));
+            assert!(shared.is_db_not_found());
+            assert!(!shared.is_retryable_db_error());
+            assert_eq!(Arc::strong_count(&missing), 2);
+        }
+    }
+
+    #[test]
     fn orm_err_preserves_row_not_found_and_sqlx_database_error() {
         use std::io::ErrorKind;
 
@@ -251,10 +249,7 @@ mod tests {
         let wrapped = sea_orm::DbErr::Query(sea_orm::RuntimeErr::SqlxError(std::sync::Arc::new(
             sqlx::Error::PoolClosed,
         )));
-        assert!(matches!(
-            orm_err(wrapped),
-            emby_core::error::AppError::DatabaseError(sqlx::Error::PoolClosed)
-        ));
+        assert!(matches!(orm_err(wrapped), DbError::Driver(_)));
 
         let row_not_found_arc = std::sync::Arc::new(sqlx::Error::RowNotFound);
         let _clone_nf = std::sync::Arc::clone(&row_not_found_arc);
@@ -277,10 +272,7 @@ mod tests {
             let arc = Arc::new(driver);
             let shared = orm_err(DbErr::Conn(RuntimeErr::SqlxError(Arc::clone(&arc))));
             assert_eq!(shared.is_retryable_db_error(), retryable);
-            assert!(matches!(
-                shared,
-                AppError::OrmDatabaseError { code: None, .. }
-            ));
+            assert!(matches!(shared, DbError::Driver(_)));
             let owned = orm_err(DbErr::Exec(RuntimeErr::SqlxError(arc)));
             assert_eq!(owned.is_retryable_db_error(), retryable);
         }

@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use emby_core::error::AppResult;
+use crate::error::DbResult;
 use sea_orm::{
     ColumnTrait, Condition, DatabaseTransaction, EntityTrait, ExprTrait, JoinType, QueryFilter,
     QuerySelect, Set,
@@ -55,7 +55,7 @@ const BINDING_COLUMNS: [ProviderCol; 3] = [
 pub(super) async fn bindings_for_entities(
     tx: &DatabaseTransaction,
     ids: Vec<i64>,
-) -> AppResult<Vec<Binding>> {
+) -> DbResult<Vec<Binding>> {
     Providers::find()
         .select_only()
         .columns(BINDING_COLUMNS)
@@ -74,7 +74,7 @@ pub(super) async fn provider_owners(
     item_type: &str,
     source: ProviderSource,
     identities: &[Identity],
-) -> AppResult<Vec<Binding>> {
+) -> DbResult<Vec<Binding>> {
     if identities.is_empty() {
         return Ok(Vec::new());
     }
@@ -121,7 +121,7 @@ pub(super) async fn matching_provider_owner(
     item_type: &str,
     source: ProviderSource,
     identities: &[Identity],
-) -> AppResult<Option<i64>> {
+) -> DbResult<Option<i64>> {
     let owners = provider_owners(tx, library_id, item_type, source, identities).await?;
     if owners.is_empty() {
         return Ok(None);
@@ -155,7 +155,7 @@ pub(super) async fn unclaimed_provider_ids(
     item_type: &str,
     identities: &[Identity],
     mut ids: JsonValue,
-) -> AppResult<JsonValue> {
+) -> DbResult<JsonValue> {
     if !identities.is_empty() {
         let claimed = Providers::find()
             .select_only()
@@ -177,7 +177,7 @@ pub(super) async fn insert_bindings(
     item_type: &str,
     identities: Vec<Identity>,
     ignore_conflicts: bool,
-) -> AppResult<()> {
+) -> DbResult<()> {
     if identities.is_empty() {
         return Ok(());
     }
@@ -209,7 +209,7 @@ pub(super) async fn bind_canonical_provider_ids(
     provider_ids: Option<&JsonValue>,
     replace_existing: bool,
     write_bindings: bool,
-) -> AppResult<Option<JsonValue>> {
+) -> DbResult<Option<JsonValue>> {
     let mut result = provider_ids.cloned();
     if !write_bindings {
         return Ok(result);

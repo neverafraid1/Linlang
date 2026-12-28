@@ -221,7 +221,7 @@ pub(super) async fn start_hls_playlist_with_optional_fallback(
         .await
     {
         Ok(handle) => handle,
-        Err(e) => return e.into_response(),
+        Err(e) => return crate::ApiError::from(e).into_response(),
     };
     match await_hls_playlist(handle, fallback_params.is_some()).await {
         PlaylistOutcome::Ready(content) => {
@@ -248,13 +248,13 @@ pub(super) async fn start_hls_playlist_with_optional_fallback(
 }
 
 async fn software_playlist_response(
-    fallback: AppResult<emby_media::transcode::HlsSessionHandle>,
+    fallback: emby_media::MediaResult<emby_media::transcode::HlsSessionHandle>,
     auth: &AuthenticatedUser,
     media_source_id: Option<&str>,
 ) -> Response {
     let handle = match fallback {
         Ok(handle) => handle,
-        Err(error) => return error.into_response(),
+        Err(error) => return crate::ApiError::from(error).into_response(),
     };
     match await_hls_playlist(handle, false).await {
         PlaylistOutcome::Ready(content) => {
@@ -281,7 +281,7 @@ async fn try_prepare_reusable_hls(
     }
     let permissions = MediaPermissions::load(state, auth.user_id)
         .await
-        .map_err(|err| Box::new(err.into_response()))?;
+        .map_err(|err| Box::new(crate::ApiError::from(err).into_response()))?;
     if let Some(response) = media_playback_denial(state, auth, &permissions).await {
         return Err(Box::new(response));
     }
@@ -405,7 +405,7 @@ pub(super) async fn hls_media_playlist(
             &device_id,
         )
     {
-        return AppError::Forbidden("PlaySessionId belongs to another active session".into())
+        return ApiError::Forbidden("PlaySessionId belongs to another active session".into())
             .into_response();
     }
     let params = build_transcode_params(

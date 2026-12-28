@@ -1,9 +1,7 @@
-use emby_core::{
-    error::AppResult,
-    virtual_library::{
-        VirtualHdrFilter, VirtualLibraryConfig, VirtualLibraryMode, VirtualResolutionFilter,
-        VirtualWatchedFilter,
-    },
+use crate::error::AppResult;
+use emby_core::virtual_library::{
+    VirtualHdrFilter, VirtualLibraryConfig, VirtualLibraryMode, VirtualResolutionFilter,
+    VirtualWatchedFilter,
 };
 use emby_db::repo::items::{ItemQuery, VirtualLibraryQuery};
 use uuid::Uuid;

@@ -17,12 +17,12 @@ use tokio::{
 };
 use tokio_util::io::ReaderStream;
 
+use crate::error::{ApiError, ApiResult};
 use emby_app::{
     backup::{self, BackupContext},
     temp_file::TempFileGuard,
     types::ServerControl,
 };
-use emby_core::error::{AppError, AppResult};
 use emby_dto::admin::{BackupListResponse, BackupStatus, UploadedBackup};
 
 use crate::{middleware::auth::AuthenticatedUser, routes::access::require_admin, state::ApiState};
@@ -67,7 +67,7 @@ fn restore_context(state: ApiState) -> BackupContext {
 async fn get_backups(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<Json<BackupListResponse>> {
+) -> ApiResult<Json<BackupListResponse>> {
     require_admin(&auth)?;
     let context = backup_context(&state);
     let backups = backup::list_backups(&context.app).await?;
@@ -80,7 +80,7 @@ async fn get_backups(
 async fn start_backup(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<(StatusCode, Json<BackupStatus>)> {
+) -> ApiResult<(StatusCode, Json<BackupStatus>)> {
     require_admin(&auth)?;
     let status = backup::spawn_backup_job(backup_context(&state))?;
     Ok((StatusCode::ACCEPTED, Json(status)))
@@ -90,7 +90,7 @@ async fn upload_backup(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     request: Request,
-) -> AppResult<(StatusCode, Json<UploadedBackup>)> {
+) -> ApiResult<(StatusCode, Json<UploadedBackup>)> {
     require_admin(&auth)?;
     let dir = backup::backups_dir(&state);
     tokio::fs::create_dir_all(&dir).await?;
@@ -108,13 +108,13 @@ async fn upload_backup(
     Ok((StatusCode::CREATED, Json(UploadedBackup { name, size })))
 }
 
-fn upload_error(error: impl std::fmt::Display) -> AppError {
-    AppError::ValidationError(format!("Cannot receive backup upload: {error}"))
+fn upload_error(error: impl std::fmt::Display) -> ApiError {
+    ApiError::ValidationError(format!("Cannot receive backup upload: {error}"))
 }
 
 // The admin client posts raw gzip. Multipart clients send the same bytes in
 // a single field. Both share the streaming size limit and server-generated name.
-async fn receive_upload(request: Request, file: &mut (impl AsyncWrite + Unpin)) -> AppResult<u64> {
+async fn receive_upload(request: Request, file: &mut (impl AsyncWrite + Unpin)) -> ApiResult<u64> {
     let multipart = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -143,13 +143,13 @@ async fn receive_upload(request: Request, file: &mut (impl AsyncWrite + Unpin)) 
 async fn write_upload<E: std::fmt::Display>(
     file: &mut (impl AsyncWrite + Unpin),
     mut stream: impl Stream<Item = Result<Bytes, E>> + Unpin,
-) -> AppResult<u64> {
+) -> ApiResult<u64> {
     let mut size = 0_u64;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(upload_error)?;
         size = size.saturating_add(chunk.len() as u64);
         if size > MAX_UPLOAD_BYTES {
-            return Err(AppError::ValidationError(
+            return Err(ApiError::ValidationError(
                 "Backup upload exceeds the 100 GiB limit".into(),
             ));
         }
@@ -162,14 +162,14 @@ async fn download_backup(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     AxumPath(name): AxumPath<String>,
-) -> AppResult<Response> {
+) -> ApiResult<Response> {
     require_admin(&auth)?;
     let path = backup::backup_path(&state, &name)?;
     let file = tokio::fs::File::open(&path)
         .await
         .map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => AppError::NotFound("Backup not found".into()),
-            _ => AppError::IoError(error),
+            std::io::ErrorKind::NotFound => ApiError::NotFound("Backup not found".into()),
+            _ => ApiError::IoError(error),
         })?;
     let size = file.metadata().await?.len();
     let mut response = Response::new(Body::from_stream(ReaderStream::with_capacity(
@@ -181,21 +181,21 @@ async fn download_backup(
         HeaderValue::from_static("application/gzip"),
     );
     let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
-        .map_err(|_| AppError::ValidationError("Invalid backup name".into()))?;
+        .map_err(|_| ApiError::ValidationError("Invalid backup name".into()))?;
     response
         .headers_mut()
         .insert(header::CONTENT_DISPOSITION, disposition);
     response.headers_mut().insert(
         header::CONTENT_LENGTH,
         HeaderValue::from_str(&size.to_string())
-            .map_err(|_| AppError::InternalError("Invalid backup size".into()))?,
+            .map_err(|_| ApiError::InternalError("Invalid backup size".into()))?,
     );
     Ok(response)
 }
 
-fn ensure_restore_control_available(state: &ApiState) -> AppResult<()> {
+fn ensure_restore_control_available(state: &ApiState) -> ApiResult<()> {
     if !state.can_control_server() {
-        return Err(AppError::ServiceUnavailable(
+        return Err(ApiError::ServiceUnavailable(
             "Server restart control is unavailable in this environment; online restore requires process supervision".into(),
         ));
     }
@@ -206,7 +206,7 @@ async fn start_restore(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     AxumPath(name): AxumPath<String>,
-) -> AppResult<(StatusCode, Json<BackupStatus>)> {
+) -> ApiResult<(StatusCode, Json<BackupStatus>)> {
     require_admin(&auth)?;
     ensure_restore_control_available(&state)?;
     let status = backup::spawn_restore_job(restore_context(state), name).await?;

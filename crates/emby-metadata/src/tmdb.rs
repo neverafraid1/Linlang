@@ -5,9 +5,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::error::{MetadataError, ProviderResult};
 use async_trait::async_trait;
 use emby_core::concurrency::ProviderRateLimiter;
-use emby_core::error::{AppError, AppResult};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use reqwest::Method;
 use serde::Deserialize;
@@ -51,7 +51,7 @@ struct CatalogEpisode {
 }
 
 impl CatalogSeries {
-    fn validated_seasons(mut self) -> AppResult<Vec<CatalogSeason>> {
+    fn validated_seasons(mut self) -> ProviderResult<Vec<CatalogSeason>> {
         self.seasons.sort_by_key(|season| season.season_number);
         let regular = self.seasons.iter().filter(|s| s.season_number > 0).count();
         if self.number_of_seasons.is_some_and(|count| count != regular)
@@ -61,14 +61,14 @@ impl CatalogSeries {
                 .windows(2)
                 .any(|pair| pair[0].season_number == pair[1].season_number)
         {
-            return Err(AppError::BadGateway("Invalid TMDB season list".into()));
+            return Err(MetadataError::BadGateway("Invalid TMDB season list".into()));
         }
         Ok(self.seasons)
     }
 }
 
 impl CatalogSeasonDetail {
-    fn into_entries(self, season: &CatalogSeason) -> AppResult<Vec<EpisodeCatalogEntry>> {
+    fn into_entries(self, season: &CatalogSeason) -> ProviderResult<Vec<EpisodeCatalogEntry>> {
         if season
             .episode_count
             .is_some_and(|n| n != self.episodes.len())
@@ -77,7 +77,7 @@ impl CatalogSeasonDetail {
                 .iter()
                 .any(|episode| episode.season_number != season.season_number)
         {
-            return Err(AppError::BadGateway(format!(
+            return Err(MetadataError::BadGateway(format!(
                 "Incomplete TMDB season {}",
                 season.season_number
             )));
@@ -399,7 +399,7 @@ impl TmdbProvider {
         &self,
         path: &str,
         params: &[(&str, &str)],
-    ) -> AppResult<T> {
+    ) -> ProviderResult<T> {
         let request = self
             .http
             .send_with_rate_limit_retry(Method::GET, path, |request| {
@@ -597,7 +597,7 @@ impl TmdbProvider {
     pub async fn search_collection(
         &self,
         query: &MetadataSearchQuery,
-    ) -> AppResult<Vec<MetadataSearchResult>> {
+    ) -> ProviderResult<Vec<MetadataSearchResult>> {
         #[derive(Deserialize)]
         struct TmdbCollectionSearchItem {
             id: i64,
@@ -643,7 +643,7 @@ impl TmdbProvider {
         &self,
         external_id: &str,
         language: Option<&str>,
-    ) -> AppResult<MetadataResult> {
+    ) -> ProviderResult<MetadataResult> {
         let external_id = validate_numeric_external_id(external_id, "TMDB collection")?;
         #[derive(Deserialize)]
         struct TmdbCollectionDetail {
@@ -669,7 +669,7 @@ impl TmdbProvider {
     pub async fn get_collection_images(
         &self,
         external_id: &str,
-    ) -> AppResult<Vec<RemoteImageResult>> {
+    ) -> ProviderResult<Vec<RemoteImageResult>> {
         let external_id = validate_numeric_external_id(external_id, "TMDB collection")?;
         #[derive(Deserialize)]
         struct ImagesResponse {
@@ -699,14 +699,14 @@ impl TmdbProvider {
         Ok(images)
     }
 
-    fn parse_season_external_id(external_id: &str) -> AppResult<(&str, &str)> {
+    fn parse_season_external_id(external_id: &str) -> ProviderResult<(&str, &str)> {
         let parts: Vec<&str> = external_id
             .split([':', '/', '|'])
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
         if parts.len() != 2 {
-            return Err(AppError::ValidationError(
+            return Err(MetadataError::ValidationError(
                 "TMDB season id must be series_id:season_number".into(),
             ));
         }
@@ -716,14 +716,14 @@ impl TmdbProvider {
         ))
     }
 
-    fn parse_episode_external_id(external_id: &str) -> AppResult<(&str, &str, &str)> {
+    fn parse_episode_external_id(external_id: &str) -> ProviderResult<(&str, &str, &str)> {
         let parts: Vec<&str> = external_id
             .split([':', '/', '|'])
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
         if parts.len() != 3 {
-            return Err(AppError::ValidationError(
+            return Err(MetadataError::ValidationError(
                 "TMDB episode id must be series_id:season_number:episode_number".into(),
             ));
         }
@@ -738,7 +738,7 @@ impl TmdbProvider {
         &self,
         external_id: &str,
         language: &str,
-    ) -> AppResult<MetadataResult> {
+    ) -> ProviderResult<MetadataResult> {
         let (series_id, season_number) = Self::parse_season_external_id(external_id)?;
         let endpoint = format!("/tv/{series_id}/season/{season_number}");
         #[derive(Deserialize, Default)]
@@ -790,7 +790,7 @@ impl TmdbProvider {
         &self,
         endpoint: &str,
         language: &str,
-    ) -> AppResult<T> {
+    ) -> ProviderResult<T> {
         self.get(
             endpoint,
             &[
@@ -807,7 +807,7 @@ impl TmdbProvider {
         season: i32,
         episode: i32,
         language: &str,
-    ) -> AppResult<TmdbEpisodeDetail> {
+    ) -> ProviderResult<TmdbEpisodeDetail> {
         #[derive(Deserialize)]
         struct Season {
             season_number: Option<i32>,
@@ -816,7 +816,9 @@ impl TmdbProvider {
 
         let batch: Season = self.season_json(endpoint, language).await?;
         if batch.season_number.is_some_and(|number| number != season) {
-            return Err(AppError::BadGateway("Unexpected TMDB season number".into()));
+            return Err(MetadataError::BadGateway(
+                "Unexpected TMDB season number".into(),
+            ));
         }
         batch
             .episodes
@@ -825,21 +827,23 @@ impl TmdbProvider {
                 entry.episode_number == episode
                     && entry.season_number.is_none_or(|number| number == season)
             })
-            .ok_or_else(|| AppError::NotFound(format!("Missing TMDB episode {season}x{episode}")))
+            .ok_or_else(|| {
+                MetadataError::NotFound(format!("Missing TMDB episode {season}x{episode}"))
+            })
     }
 
     async fn get_episode_metadata(
         &self,
         external_id: &str,
         language: &str,
-    ) -> AppResult<MetadataResult> {
+    ) -> ProviderResult<MetadataResult> {
         let (series_id, season, episode) = Self::parse_episode_external_id(external_id)?;
         let season = season
             .parse::<i32>()
-            .map_err(|_| AppError::ValidationError("Invalid TMDB season".into()))?;
+            .map_err(|_| MetadataError::ValidationError("Invalid TMDB season".into()))?;
         let episode = episode
             .parse::<i32>()
-            .map_err(|_| AppError::ValidationError("Invalid TMDB episode".into()))?;
+            .map_err(|_| MetadataError::ValidationError("Invalid TMDB episode".into()))?;
         let endpoint = format!("/tv/{series_id}/season/{season}");
         let mut detail = self
             .get_episode_details(&endpoint, season, episode, language)
@@ -926,7 +930,10 @@ impl MetadataProvider for TmdbProvider {
         )
     }
 
-    async fn search(&self, query: &MetadataSearchQuery) -> AppResult<Vec<MetadataSearchResult>> {
+    async fn search(
+        &self,
+        query: &MetadataSearchQuery,
+    ) -> ProviderResult<Vec<MetadataSearchResult>> {
         let media_type = query.media_type.unwrap_or(MediaType::Movie);
         let search_language = query.language.as_deref().unwrap_or(&self.language);
 
@@ -1066,7 +1073,7 @@ impl MetadataProvider for TmdbProvider {
         external_id: &str,
         media_type: MediaType,
         language: Option<&str>,
-    ) -> AppResult<MetadataResult> {
+    ) -> ProviderResult<MetadataResult> {
         let lang = language.unwrap_or(&self.language);
         let endpoint = match media_type {
             MediaType::Movie => {
@@ -1342,7 +1349,7 @@ impl MetadataProvider for TmdbProvider {
         &self,
         external_id: &str,
         media_type: MediaType,
-    ) -> AppResult<Vec<RemoteImageResult>> {
+    ) -> ProviderResult<Vec<RemoteImageResult>> {
         let endpoint = match media_type {
             MediaType::Movie => {
                 let id = validate_numeric_external_id(external_id, "TMDB movie")?;
@@ -1401,7 +1408,7 @@ impl MetadataProvider for TmdbProvider {
         &self,
         external_id: &str,
         language: Option<&str>,
-    ) -> AppResult<Vec<EpisodeCatalogEntry>> {
+    ) -> ProviderResult<Vec<EpisodeCatalogEntry>> {
         let external_id = validate_numeric_external_id(external_id, "TMDB series")?;
         let language = language.unwrap_or(&self.language);
         let series: CatalogSeries = self
@@ -1424,7 +1431,9 @@ impl MetadataProvider for TmdbProvider {
         let mut entries = season_entries.into_iter().flatten().collect::<Vec<_>>();
         // The series total can exclude specials. A shortfall is still incomplete.
         if expected_episodes.is_some_and(|count| entries.len() < count) {
-            return Err(AppError::BadGateway("Incomplete TMDB catalogue".into()));
+            return Err(MetadataError::BadGateway(
+                "Incomplete TMDB catalogue".into(),
+            ));
         }
         entries.sort_by_key(|entry| (entry.season_number, entry.episode_number));
         Ok(entries)
@@ -1512,8 +1521,8 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    use crate::error::MetadataError;
     use emby_core::concurrency::ProviderRateLimiter;
-    use emby_core::error::AppError;
 
     use crate::provider::{
         MediaType, MetadataProvider, MetadataSearchQuery, MetadataSearchResult,
@@ -1639,7 +1648,7 @@ mod tests {
                 .await
                 .expect_err("path traversal / non-numeric TMDB ID must be rejected");
             assert!(
-                matches!(err, AppError::ValidationError(_)),
+                matches!(err, MetadataError::ValidationError(_)),
                 "expected ValidationError for '{bad_id}', got {err:?}"
             );
             let col_err = provider
@@ -1647,7 +1656,7 @@ mod tests {
                 .await
                 .expect_err("path traversal / non-numeric TMDB collection ID must be rejected");
             assert!(
-                matches!(col_err, AppError::ValidationError(_)),
+                matches!(col_err, MetadataError::ValidationError(_)),
                 "expected ValidationError for collection '{bad_id}', got {col_err:?}"
             );
         }

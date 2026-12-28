@@ -23,7 +23,7 @@ fn playback_user_scope_rejects_cross_user_updates() {
         .expect_err("cross-user update must be rejected");
     assert!(matches!(
         error,
-        AppError::Forbidden(message) if message == "Cannot update another user's data"
+        ApiError::Forbidden(message) if message == "Cannot update another user's data"
     ));
 }
 
@@ -39,7 +39,7 @@ fn playback_user_scope_allows_admin_and_rejects_malformed_ids() {
     for value in ["not-a-user-id", padded.as_str()] {
         assert!(matches!(
             playback_user_id(&admin, Some(value)),
-            Err(AppError::ValidationError(message)) if message == "Invalid user ID"
+            Err(ApiError::ValidationError(message)) if message == "Invalid user ID"
         ));
     }
 }
@@ -152,7 +152,7 @@ fn playback_ping_requires_a_nonempty_query_key() {
     let missing = PlaybackPingQuery::default();
     assert!(matches!(
         required_play_session_id(&missing),
-        Err(AppError::PlainText { .. })
+        Err(ApiError::PlainText { .. })
     ));
 
     let empty = PlaybackPingQuery {
@@ -160,7 +160,7 @@ fn playback_ping_requires_a_nonempty_query_key() {
     };
     assert!(matches!(
         required_play_session_id(&empty),
-        Err(AppError::PlainText { .. })
+        Err(ApiError::PlainText { .. })
     ));
 
     let valid = PlaybackPingQuery {
@@ -183,7 +183,7 @@ fn api_key_paging_uses_reference_integer_rules() {
     assert_eq!(parse_api_key_page_value(Some("1")).unwrap(), Some(1));
     assert_eq!(parse_api_key_page_value(Some("-1")).unwrap(), Some(-1));
     let error = parse_api_key_page_value(Some("bad")).expect_err("bad integer must fail");
-    assert!(matches!(error, AppError::PlainText { .. }));
+    assert!(matches!(error, ApiError::PlainText { .. }));
 
     assert_eq!(admin_page_window(None, None), (0, 300, false));
     assert_eq!(admin_page_window(Some(0), None), (0, 300, false));

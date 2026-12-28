@@ -1,6 +1,7 @@
 //! Resource kind resolution for Emby's unified numeric resource IDs.
 
-use emby_core::{error::AppResult, state::MediaResourceKind};
+use crate::error::DbResult;
+use emby_core::state::MediaResourceKind;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, EntityTrait,
     sea_query::{Alias, Expr, Query, SelectStatement, UnionType},
@@ -40,7 +41,7 @@ fn kind_select<E: EntityTrait>(
 /// Resolves which backing table owns a numeric resource ID allocated from
 /// `emby_public_media_id_seq`. Because all six tables share one monotonic
 /// sequence, at most one row can match.
-pub async fn resolve_resource_kind(pool: &PgPool, id: i64) -> AppResult<Option<MediaResourceKind>> {
+pub async fn resolve_resource_kind(pool: &PgPool, id: i64) -> DbResult<Option<MediaResourceKind>> {
     let mut select = kind_select(
         "media_version",
         media_versions::Entity,

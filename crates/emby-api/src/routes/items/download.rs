@@ -2,13 +2,13 @@
 
 use std::net::SocketAddr;
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     extract::{ConnectInfo, Extension, Path, State},
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use emby_app::direct_link::DirectLinkRequestType;
-use emby_core::error::{AppError, AppResult};
 
 use super::query::parse_item_resource_id;
 use crate::middleware::auth::AuthenticatedUser;
@@ -25,7 +25,7 @@ pub(super) async fn download_item(
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(id): Path<String>,
-) -> AppResult<Response> {
+) -> ApiResult<Response> {
     serve_item_file(state, auth, method, headers, connect_info, id, true).await
 }
 
@@ -36,7 +36,7 @@ pub(super) async fn file_item(
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(id): Path<String>,
-) -> AppResult<Response> {
+) -> ApiResult<Response> {
     // `/Items/{Id}/File` is a content URL, not the policy-gated download
     // feature. Real Emby keeps it accessible when downloads are disabled.
     serve_item_file(state, auth, method, headers, connect_info, id, false).await
@@ -50,7 +50,7 @@ pub(super) async fn serve_item_file(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     id: String,
     enforce_download_policy: bool,
-) -> AppResult<Response> {
+) -> ApiResult<Response> {
     let uid = parse_item_resource_id(&id)?;
     let (row, permissions) = require_item_with_permissions(&state, auth.user_id, uid).await?;
     if (enforce_download_policy || !permissions.allows("EnableMediaPlayback"))
@@ -71,11 +71,11 @@ pub(super) async fn serve_item_file(
             .into_response());
     }
     if row.is_folder {
-        return Err(AppError::NotFound("Item has no downloadable file".into()));
+        return Err(ApiError::NotFound("Item has no downloadable file".into()));
     }
     let path = row
         .play_path()
-        .ok_or_else(|| AppError::NotFound("Item has no file path".into()))?;
+        .ok_or_else(|| ApiError::NotFound("Item has no file path".into()))?;
 
     if method == Method::GET
         && let Some(response) = try_direct_link_redirect(
@@ -110,15 +110,15 @@ pub(super) async fn serve_item_file(
     serve_local_download(path, headers).await
 }
 
-pub(super) async fn serve_local_download(path: &str, headers: HeaderMap) -> AppResult<Response> {
+pub(super) async fn serve_local_download(path: &str, headers: HeaderMap) -> ApiResult<Response> {
     let metadata = tokio::fs::metadata(path).await.map_err(|e| {
-        AppError::IoError(std::io::Error::new(
+        ApiError::IoError(std::io::Error::new(
             e.kind(),
             format!("Cannot open file: {e}"),
         ))
     })?;
     if !metadata.is_file() {
-        return Err(AppError::NotFound("Item has no downloadable file".into()));
+        return Err(ApiError::NotFound("Item has no downloadable file".into()));
     }
     let file_size = metadata.len();
 
@@ -144,7 +144,7 @@ pub(super) async fn serve_local_download(path: &str, headers: HeaderMap) -> AppR
     crate::media_io::serve_local_media(path, file_size, content_type, headers, Some(disposition))
         .await
         .map_err(|(op, error)| {
-            AppError::IoError(std::io::Error::new(
+            ApiError::IoError(std::io::Error::new(
                 error.kind(),
                 format!("Cannot {op} file: {error}"),
             ))

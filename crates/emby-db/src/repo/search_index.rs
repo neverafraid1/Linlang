@@ -1,9 +1,7 @@
 //! Chinese search token & pinyin sort key builders and batch backfill helpers.
 
-use emby_core::{
-    chinese::{build_search_tokens, pinyin_sort_key},
-    error::AppResult,
-};
+use crate::error::DbResult;
+use emby_core::chinese::{build_search_tokens, pinyin_sort_key};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbBackend, DerivePartialModel, EntityTrait, ExprTrait,
     FromQueryResult, QueryFilter, QueryOrder, QuerySelect, QueryTrait, Statement,
@@ -104,7 +102,7 @@ fn non_blank_name(column: impl ColumnTrait) -> Expr {
 pub async fn backfill_search_indexes(
     pool: &PgPool,
     force_all: bool,
-) -> AppResult<SearchIndexBackfillStats> {
+) -> DbResult<SearchIndexBackfillStats> {
     let mut stats = SearchIndexBackfillStats::default();
     if !force_all
         && crate::repo::settings::get(pool, SEARCH_INDEX_BACKFILL_MARKER_KEY)

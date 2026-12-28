@@ -8,8 +8,8 @@ mod write;
 pub use analytics::*;
 pub use write::*;
 
+use crate::error::{DbError, DbResult};
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Timelike, Utc};
-use emby_core::error::{AppError, AppResult};
 use sea_orm::{
     ActiveValue::{NotSet, Set},
     EntityTrait, FromQueryResult, QueryOrder, QuerySelect, QueryTrait,
@@ -401,7 +401,7 @@ fn build_playlist_name_like_pattern(raw: &str) -> Option<String> {
 
 // ── Ignored Users (Emby `UserList`) ─────────────────────────────
 
-pub async fn list_ignored_users(pool: &PgPool) -> AppResult<Vec<String>> {
+pub async fn list_ignored_users(pool: &PgPool) -> DbResult<Vec<String>> {
     let query = IgnoredUsers::find()
         .select_only()
         .column(Column::UserIdRaw)
@@ -409,15 +409,15 @@ pub async fn list_ignored_users(pool: &PgPool) -> AppResult<Vec<String>> {
     fetch_values(&orm_db(pool), query.as_query()).await
 }
 
-fn validated_user_id(raw: &str) -> AppResult<String> {
+fn validated_user_id(raw: &str) -> DbResult<String> {
     let normalized = normalize_user_id_raw(raw);
     if normalized.is_empty() {
-        return Err(AppError::ValidationError("Invalid user ID".into()));
+        return Err(DbError::ValidationError("Invalid user ID".into()));
     }
     Ok(normalized)
 }
 
-pub async fn add_ignored_user(pool: &PgPool, user_id_raw: &str) -> AppResult<()> {
+pub async fn add_ignored_user(pool: &PgPool, user_id_raw: &str) -> DbResult<()> {
     IgnoredUsers::insert(ActiveModel {
         user_id_raw: Set(validated_user_id(user_id_raw)?),
         created_at: NotSet,
@@ -433,7 +433,7 @@ pub async fn add_ignored_user(pool: &PgPool, user_id_raw: &str) -> AppResult<()>
     Ok(())
 }
 
-pub async fn remove_ignored_user(pool: &PgPool, user_id_raw: &str) -> AppResult<()> {
+pub async fn remove_ignored_user(pool: &PgPool, user_id_raw: &str) -> DbResult<()> {
     IgnoredUsers::delete_by_id(validated_user_id(user_id_raw)?)
         .exec(&orm_db(pool))
         .await
@@ -444,7 +444,7 @@ pub async fn remove_ignored_user(pool: &PgPool, user_id_raw: &str) -> AppResult<
 pub async fn replace_ignored_users_tx(
     tx: &crate::DbTransaction,
     user_ids: &[String],
-) -> AppResult<()> {
+) -> DbResult<()> {
     IgnoredUsers::delete_many()
         .exec(tx.conn())
         .await

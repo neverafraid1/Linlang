@@ -15,6 +15,12 @@ pub(super) enum SyncStepError {
     Failed(AppError),
 }
 
+impl From<emby_db::DbError> for SyncStepError {
+    fn from(error: emby_db::DbError) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
 pub(super) fn ordered_collection_version_ids(
     list: &ExternalListRow,
     persisted_items: &[impl external_lists::MatchEntry],
@@ -144,9 +150,7 @@ async fn sync_external_list_inner(
         .map_err(SyncStepError::Failed)?;
 
     if matches!(list.provider.as_str(), "mdblist" | "trakt_list") {
-        let existing_items = external_lists::list_items(&state.db, list.id)
-            .await
-            .map_err(SyncStepError::Failed)?;
+        let existing_items = external_lists::list_items(&state.db, list.id).await?;
         merge_existing_enriched_metadata(&mut fetched_items, &existing_items);
 
         if list.show_missing_items
@@ -172,20 +176,15 @@ async fn sync_external_list_inner(
         return Err(SyncStepError::Cancelled);
     }
 
-    external_lists::replace_items(&state.db, list.id, &fetched_items)
-        .await
-        .map_err(SyncStepError::Failed)?;
-    let persisted_items = external_lists::list_item_stubs(&state.db, list.id)
-        .await
-        .map_err(SyncStepError::Failed)?;
+    external_lists::replace_items(&state.db, list.id, &fetched_items).await?;
+    let persisted_items = external_lists::list_item_stubs(&state.db, list.id).await?;
     let matched_map = external_lists::match_items_to_local_versions(
         &state.db,
         &persisted_items,
         &effective_library_ids,
         VisibilityPolicy::default(),
     )
-    .await
-    .map_err(SyncStepError::Failed)?;
+    .await?;
 
     let total_entries = persisted_items.len();
     let matched_entries = matched_map.len();
@@ -202,8 +201,7 @@ async fn sync_external_list_inner(
             .as_ref()
             .map(|(col_id, ids)| (*col_id, ids.as_slice())),
     )
-    .await
-    .map_err(SyncStepError::Failed)?;
+    .await?;
 
     state.invalidate_media_read_cache().await;
 

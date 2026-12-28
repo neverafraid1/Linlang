@@ -4,8 +4,8 @@ mod metadata;
 
 pub(super) use metadata::MetadataTargets;
 
+use crate::error::DbResult;
 use chrono::Utc;
-use emby_core::error::AppResult;
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, ConnectionTrait, EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect,
@@ -56,7 +56,7 @@ pub fn is_system_boxsets_library(lib: &LibraryRow) -> bool {
         && lib.paths.as_array().is_some_and(Vec::is_empty)
 }
 
-pub async fn get_all(pool: &PgPool) -> AppResult<Vec<LibraryRow>> {
+pub async fn get_all(pool: &PgPool) -> DbResult<Vec<LibraryRow>> {
     let rows = Libraries::find()
         .order_by_asc(Column::Name)
         .all(&orm_db(pool))
@@ -65,7 +65,7 @@ pub async fn get_all(pool: &PgPool) -> AppResult<Vec<LibraryRow>> {
     Ok(rows.into_iter().map(model_to_row).collect())
 }
 
-pub async fn list_ids(pool: &PgPool) -> AppResult<Vec<i64>> {
+pub async fn list_ids(pool: &PgPool) -> DbResult<Vec<i64>> {
     Libraries::find()
         .select_only()
         .column(Column::Id)
@@ -76,7 +76,7 @@ pub async fn list_ids(pool: &PgPool) -> AppResult<Vec<i64>> {
         .map_err(orm_err)
 }
 
-pub async fn list_ids_and_types(pool: &PgPool) -> AppResult<Vec<(i64, bool)>> {
+pub async fn list_ids_and_types(pool: &PgPool) -> DbResult<Vec<(i64, bool)>> {
     Libraries::find()
         .select_only()
         .column(Column::Id)
@@ -95,7 +95,7 @@ pub async fn list_ids_and_types(pool: &PgPool) -> AppResult<Vec<(i64, bool)>> {
         .map_err(orm_err)
 }
 
-async fn has_any_collections<C: ConnectionTrait>(conn: &C) -> AppResult<bool> {
+async fn has_any_collections<C: ConnectionTrait>(conn: &C) -> DbResult<bool> {
     let first = collections::Entity::find()
         .select_only()
         .column(collections::Column::Id)
@@ -106,7 +106,7 @@ async fn has_any_collections<C: ConnectionTrait>(conn: &C) -> AppResult<bool> {
     Ok(first.is_some())
 }
 
-async fn find_first_boxsets_library<C: ConnectionTrait>(conn: &C) -> AppResult<Option<LibraryRow>> {
+async fn find_first_boxsets_library<C: ConnectionTrait>(conn: &C) -> DbResult<Option<LibraryRow>> {
     let row = Libraries::find()
         .filter(Expr::cust("LOWER(type) = 'boxsets'"))
         .order_by_asc(Column::Id)
@@ -118,7 +118,7 @@ async fn find_first_boxsets_library<C: ConnectionTrait>(conn: &C) -> AppResult<O
 
 /// Lazily materializes the top-level Emby `CollectionType: "boxsets"` ("合集")
 /// library row once at least one collection exists in `collections`.
-pub async fn ensure_system_boxsets_library(pool: &PgPool) -> AppResult<(Option<LibraryRow>, bool)> {
+pub async fn ensure_system_boxsets_library(pool: &PgPool) -> DbResult<(Option<LibraryRow>, bool)> {
     let db = orm_db(pool);
     let existing = find_first_boxsets_library(&db).await?;
     let has_collections = has_any_collections(&db).await?;
@@ -160,7 +160,7 @@ pub async fn ensure_system_boxsets_library(pool: &PgPool) -> AppResult<(Option<L
     Ok((Some(model_to_row(created)), true))
 }
 
-pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<LibraryRow>> {
+pub async fn get_by_id(pool: &PgPool, id: i64) -> DbResult<Option<LibraryRow>> {
     let row = Libraries::find_by_id(id)
         .one(&orm_db(pool))
         .await
@@ -174,7 +174,7 @@ pub async fn insert(
     library_type: &str,
     paths: &JsonValue,
     options: &JsonValue,
-) -> AppResult<i64> {
+) -> DbResult<i64> {
     let model = ActiveModel {
         name: Set(name.to_owned()),
         r#type: Set(library_type.to_owned()),
@@ -195,7 +195,7 @@ pub async fn update(
     name: Option<&str>,
     paths: Option<&JsonValue>,
     options: Option<&JsonValue>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     if name.is_none() && paths.is_none() && options.is_none() {
         return Ok(());
     }
@@ -219,7 +219,7 @@ pub async fn update_virtual_library(
     name: &str,
     collection_type: &str,
     options: &JsonValue,
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     let res = Libraries::update_many()
         .col_expr(Column::Name, Expr::val(name.to_owned()))
         .col_expr(Column::Type, Expr::val(collection_type.to_owned()))
@@ -259,10 +259,11 @@ pub fn merge_library_options(previous: &JsonValue, mut replacement: JsonValue) -
     replacement
 }
 
-async fn update_locked_on<C, F>(conn: &C, id: i64, mutate: F) -> AppResult<Option<bool>>
+async fn update_locked_on<C, F, E>(conn: &C, id: i64, mutate: F) -> Result<Option<bool>, E>
 where
+    E: From<crate::DbError>,
     C: ConnectionTrait,
-    F: FnOnce(&LibraryRow) -> AppResult<Option<(Option<JsonValue>, Option<JsonValue>)>>,
+    F: FnOnce(&LibraryRow) -> Result<Option<(Option<JsonValue>, Option<JsonValue>)>, E>,
 {
     let Some(model) = Libraries::find_by_id(id)
         .lock_exclusive()
@@ -292,22 +293,23 @@ where
 
 /// Atomically read, mutate, and persist a library's `paths` and/or `options`
 /// JSONB columns under a `FOR UPDATE` row lock inside an existing [`DbTransaction`].
-pub async fn update_locked_with_tx<F>(
+pub async fn update_locked_with_tx<F, E>(
     tx: &DbTransaction,
     id: i64,
     mutate: F,
-) -> AppResult<Option<bool>>
+) -> Result<Option<bool>, E>
 where
-    F: FnOnce(&LibraryRow) -> AppResult<Option<(Option<JsonValue>, Option<JsonValue>)>>,
+    E: From<crate::DbError>,
+    F: FnOnce(&LibraryRow) -> Result<Option<(Option<JsonValue>, Option<JsonValue>)>, E>,
 {
     update_locked_on(tx.conn(), id, mutate).await
 }
 
 /// Atomically read, mutate, and persist a library's `paths` and/or `options`
 /// JSONB columns under a `FOR UPDATE` row lock.
-pub async fn update_locked_with<F>(pool: &PgPool, id: i64, mutate: F) -> AppResult<Option<bool>>
+pub async fn update_locked_with<F>(pool: &PgPool, id: i64, mutate: F) -> DbResult<Option<bool>>
 where
-    F: FnOnce(&LibraryRow) -> AppResult<Option<(Option<JsonValue>, Option<JsonValue>)>>,
+    F: FnOnce(&LibraryRow) -> DbResult<Option<(Option<JsonValue>, Option<JsonValue>)>>,
 {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     let outcome = update_locked_on(&tx, id, mutate).await?;
@@ -319,7 +321,7 @@ where
     Ok(outcome)
 }
 
-pub async fn touch_scan(pool: &PgPool, id: i64) -> AppResult<()> {
+pub async fn touch_scan(pool: &PgPool, id: i64) -> DbResult<()> {
     Libraries::update_many()
         .col_expr(Column::LastScanAt, Expr::current_timestamp())
         .filter(Column::Id.eq(id))
@@ -330,7 +332,7 @@ pub async fn touch_scan(pool: &PgPool, id: i64) -> AppResult<()> {
 }
 
 /// Atomically delete a library together with its polymorphic `images` rows.
-pub async fn delete(pool: &PgPool, id: i64) -> AppResult<Vec<String>> {
+pub async fn delete(pool: &PgPool, id: i64) -> DbResult<Vec<String>> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     lock_id_exists(&tx, Libraries, Column::Id, id, LockType::Update).await?;
 
@@ -362,7 +364,7 @@ pub async fn delete(pool: &PgPool, id: i64) -> AppResult<Vec<String>> {
 pub async fn get_options_and_type_for_version(
     pool: &PgPool,
     version_id: i64,
-) -> AppResult<Option<(JsonValue, String)>> {
+) -> DbResult<Option<(JsonValue, String)>> {
     Libraries::find()
         .select_only()
         .columns([Column::Options, Column::Type])

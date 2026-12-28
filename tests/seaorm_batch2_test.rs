@@ -1,5 +1,5 @@
 use crate::common::{empty_media_insert, insert_test_library, test_pool, test_pool_with_size};
-use emby_core::error::AppError;
+use emby_db::error::DbError;
 use emby_db::repo::{collections, images, items, user_data_key, users};
 use serde_json::json;
 use sqlx::Row;
@@ -635,7 +635,7 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() {
         let removed = deleted.unwrap_or_else(|err| panic!("delete round {round}: {err:?}"));
         let cover = match updated {
             Ok(0) => path("new"),
-            Err(AppError::NotFound(_)) => path("old"),
+            Err(DbError::NotFound(_)) => path("old"),
             other => panic!("collection upsert round {round}: {other:?}"),
         };
         assert_eq!(removed, [path("avatar"), cover]);

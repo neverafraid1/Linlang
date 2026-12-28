@@ -1,6 +1,6 @@
 //! Asset candidate lookup for Posterizarr artwork companion folders.
 
-use emby_core::error::AppResult;
+use crate::error::DbResult;
 use sea_orm::{
     ColumnTrait, Condition, DerivePartialModel, EntityTrait, ExprTrait, JoinType, Order,
     QueryFilter, QueryOrder, QuerySelect, QueryTrait, RelationTrait,
@@ -86,7 +86,7 @@ async fn find_indexed_assets(
     db: &sea_orm::DatabaseConnection,
     key: &AssetLookup<'_>,
     root_type: &str,
-) -> AppResult<Option<Vec<(i64, i64)>>> {
+) -> DbResult<Option<Vec<(i64, i64)>>> {
     let tmdb = key
         .tmdb
         .map(str::trim)
@@ -156,7 +156,7 @@ async fn find_indexed_assets(
 }
 
 // Return at most two best candidates. The caller rejects ambiguous matches.
-pub async fn find_assets(pool: &PgPool, key: &AssetLookup<'_>) -> AppResult<Vec<(i64, i64)>> {
+pub async fn find_assets(pool: &PgPool, key: &AssetLookup<'_>) -> DbResult<Vec<(i64, i64)>> {
     let db = orm_db(pool);
     let root_type = if key.item_type == "Movie" {
         "Movie"

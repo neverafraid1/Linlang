@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
+use crate::error::{DbError, DbResult};
 use chrono::{DateTime, Utc};
-use emby_core::error::{AppError, AppResult};
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, Condition, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, JoinType,
@@ -35,7 +35,7 @@ pub async fn get_playback_context(
     item_id: i64,
     user_id: Uuid,
     session_id: &str,
-) -> AppResult<Option<PlaybackItemContext>> {
+) -> DbResult<Option<PlaybackItemContext>> {
     use sea_orm::ExprTrait;
     let sv = Alias::new("series_version");
     let se = Alias::new("series_entity");
@@ -89,7 +89,7 @@ pub async fn get_playback_context(
     Ok(row.map(PlaybackItemContext::from))
 }
 
-pub async fn insert_activity(pool: &PgPool, entry: &NewPlaybackActivity) -> AppResult<i64> {
+pub async fn insert_activity(pool: &PgPool, entry: &NewPlaybackActivity) -> DbResult<i64> {
     let db = orm_db(pool);
     let play = entry.play_duration_secs.max(0);
     let model = |user_id| ActiveModel {
@@ -171,14 +171,14 @@ struct ImportOutcome {
 pub async fn insert_imported_activities_batch(
     pool: &PgPool,
     entries: &[ImportedPlaybackActivity],
-) -> AppResult<ImportPlaybackHistoryResult> {
+) -> DbResult<ImportPlaybackHistoryResult> {
     if entries.is_empty() {
         return Ok(ImportPlaybackHistoryResult::default());
     }
     let entries = deduplicate_imports(entries);
     let total = entries.len();
     let payload = serde_json::to_value(entries)
-        .map_err(|e| AppError::InternalError(format!("serialize playback imports: {e}")))?;
+        .map_err(|e| DbError::InternalError(format!("serialize playback imports: {e}")))?;
     // arch-guard: allow-raw-sql(PG jsonb_to_recordset upsert with partial import key conflict and xmax outcome)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
@@ -222,7 +222,7 @@ pub async fn insert_imported_activities_batch(
 pub async fn update_activity_batch(
     pool: &PgPool,
     updates: &[ActivityDurationUpdate],
-) -> AppResult<()> {
+) -> DbResult<()> {
     if updates.is_empty() {
         return Ok(());
     }
@@ -239,7 +239,7 @@ pub async fn update_activity_batch(
         })
         .collect();
     let payload = serde_json::to_value(updates)
-        .map_err(|e| AppError::InternalError(format!("serialize playback updates: {e}")))?;
+        .map_err(|e| DbError::InternalError(format!("serialize playback updates: {e}")))?;
     // arch-guard: allow-raw-sql(PG UPDATE FROM jsonb_to_recordset for atomic per-activity duration and method changes)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
@@ -259,7 +259,7 @@ pub async fn update_activity_batch(
     Ok(())
 }
 
-pub async fn delete_activity(pool: &PgPool, id: i64) -> AppResult<bool> {
+pub async fn delete_activity(pool: &PgPool, id: i64) -> DbResult<bool> {
     let result = PlaybackActivity::delete_by_id(id)
         .exec(&orm_db(pool))
         .await
@@ -267,7 +267,7 @@ pub async fn delete_activity(pool: &PgPool, id: i64) -> AppResult<bool> {
     Ok(result.rows_affected > 0)
 }
 
-pub async fn delete_activities(pool: &PgPool, ids: &[i64]) -> AppResult<u64> {
+pub async fn delete_activities(pool: &PgPool, ids: &[i64]) -> DbResult<u64> {
     if ids.is_empty() {
         return Ok(0);
     }
@@ -286,7 +286,7 @@ pub async fn delete_older_than_batched(
     cutoff: DateTime<Utc>,
     batch_size: i64,
     cancel_rx: Option<&watch::Receiver<bool>>,
-) -> AppResult<u64> {
+) -> DbResult<u64> {
     let db = orm_db(pool);
     let batch_size = batch_size.clamp(100, 10_000) as u64;
     let doomed = PlaybackActivity::find()
@@ -312,7 +312,7 @@ pub async fn delete_older_than_batched(
     Ok(total_deleted)
 }
 
-pub async fn delete_unknown_users(pool: &PgPool) -> AppResult<u64> {
+pub async fn delete_unknown_users(pool: &PgPool) -> DbResult<u64> {
     use sea_orm::ExprTrait;
     let raw_id = Expr::cust_with_expr("REPLACE($1::text, '-', '')", UserCol::Id.into_expr());
     let known = Query::select()

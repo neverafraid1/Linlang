@@ -8,6 +8,7 @@
 //! `build.rs` / `NormalizeEmbyPath` automatically handles `/emby` prefix and
 //! case-insensitive matching.
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     extract::{Extension, Path, Query, State},
@@ -16,10 +17,7 @@ use axum::{
     routing::{delete, get, post},
 };
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, NaiveTime, Utc};
-use emby_core::{
-    error::{AppError, AppResult},
-    playback_reporting::PlaybackReportingConfig,
-};
+use emby_core::playback_reporting::PlaybackReportingConfig;
 use emby_db::repo::playback_reporting::{
     AssetBucketRow, BreakdownDimension, BreakdownRow, DailyTotalRow, MediaRankingRow,
     PlaybackHistoryFilter, PlaybackStatsFilter, UserActivitySummaryRow, clamp_tz_offset_mins,
@@ -98,16 +96,16 @@ fn parse_csv_types(raw: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-fn parse_naive_date(raw: Option<&str>, fallback: NaiveDate) -> AppResult<NaiveDate> {
+fn parse_naive_date(raw: Option<&str>, fallback: NaiveDate) -> ApiResult<NaiveDate> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(fallback);
     };
     NaiveDate::parse_from_str(s, "%Y-%m-%d")
-        .map_err(|_| AppError::ValidationError(format!("Invalid date '{s}', expected YYYY-MM-DD")))
+        .map_err(|_| ApiError::ValidationError(format!("Invalid date '{s}', expected YYYY-MM-DD")))
 }
 
-fn date_range_error() -> AppError {
-    AppError::ValidationError("Playback date range is out of bounds".into())
+fn date_range_error() -> ApiError {
+    ApiError::ValidationError("Playback date range is out of bounds".into())
 }
 
 /// Converts an inclusive local date range `[from_date, to_date]` with timezone
@@ -116,7 +114,7 @@ fn local_date_range_to_utc(
     from_date: NaiveDate,
     to_date: NaiveDate,
     tz_offset_mins: i32,
-) -> AppResult<(DateTime<Utc>, DateTime<Utc>)> {
+) -> ApiResult<(DateTime<Utc>, DateTime<Utc>)> {
     let offset = ChronoDuration::minutes(i64::from(clamp_tz_offset_mins(tz_offset_mins)));
     let midnight_utc = |date: NaiveDate| {
         date.and_time(NaiveTime::MIN)
@@ -150,7 +148,7 @@ fn resolve_emby_window(
     days: Option<i32>,
     end_date: Option<&str>,
     include_extra_day: bool,
-) -> AppResult<EmbyWindow> {
+) -> ApiResult<EmbyWindow> {
     let tz = server_local_tz_offset_mins();
     let days = days.unwrap_or(28).clamp(1, 3650);
     let end = parse_naive_date(end_date, today_in_offset(tz))?;
@@ -197,7 +195,7 @@ fn format_emby_duration_summary(total_secs: i64, empty_label: &str) -> String {
 
 async fn load_user_lookup(
     state: &ApiState,
-) -> AppResult<(HashMap<String, String>, HashMap<String, String>)> {
+) -> ApiResult<(HashMap<String, String>, HashMap<String, String>)> {
     let users = emby_db::repo::users::get_all(&state.db).await?;
     let user_ids: Vec<Uuid> = users.iter().map(|u| u.id).collect();
     let images = emby_db::repo::images::list_user_primary_images(&state.db, &user_ids).await?;
@@ -241,7 +239,7 @@ impl EmbyFilteredWindowQuery {
         &self,
         state: &ApiState,
         report: EmbyReport,
-    ) -> AppResult<(NaiveDate, NaiveDate, PlaybackStatsFilter)> {
+    ) -> ApiResult<(NaiveDate, NaiveDate, PlaybackStatsFilter)> {
         let (from_date, to_date, start_utc, end_utc, tz) = resolve_emby_window(
             self.days,
             self.end_date.as_deref(),
@@ -284,7 +282,7 @@ async fn emby_play_activity(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<EmbyPlayActivityQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let (from_date, to_date, filter) = EmbyFilteredWindowQuery {
         days: q.days,
@@ -365,7 +363,7 @@ async fn emby_hourly_report(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<EmbyFilteredWindowQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let (_, _, filter) = q.stats_filter(&state, EmbyReport::Breakdown).await?;
     let report =
@@ -378,10 +376,10 @@ async fn emby_breakdown_report(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(breakdown_type): Path<String>,
     Query(q): Query<EmbyFilteredWindowQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let dimension = BreakdownDimension::parse(&breakdown_type).ok_or_else(|| {
-        AppError::ValidationError(format!(
+        ApiError::ValidationError(format!(
             "Unsupported BreakdownType '{breakdown_type}'. Expected one of: ItemType, PlaybackMethod, ClientName, DeviceName, UserId"
         ))
     })?;
@@ -420,7 +418,7 @@ async fn emby_top_media_report(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<EmbyFilteredWindowQuery>,
     is_movies: bool,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let (_, _, filter) = q.stats_filter(&state, EmbyReport::TopMedia).await?;
     let rows = if is_movies {
@@ -445,7 +443,7 @@ async fn emby_user_activity(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<EmbyFilteredWindowQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     // Reference `ActivityRepository.GetUserReport` excludes UserList and does
     // not apply IgnoreSmallerThan.
@@ -506,7 +504,7 @@ async fn emby_user_playlist(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<EmbyUserPlaylistQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let (_, _, filter) = EmbyFilteredWindowQuery {
         days: q.days,
@@ -563,14 +561,14 @@ async fn emby_user_day_items(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_raw, date_str)): Path<(String, String)>,
     Query(q): Query<EmbyDayItemsQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let tz = server_local_tz_offset_mins();
     let day = parse_naive_date(Some(&date_str), today_in_offset(tz))?;
     let (start_utc, end_utc) = local_date_range_to_utc(day, day, tz)?;
     let normalized_uid = normalize_user_id_raw(&user_id_raw);
     if normalized_uid.is_empty() {
-        return Err(AppError::ValidationError("Invalid user_id".into()));
+        return Err(ApiError::ValidationError("Invalid user_id".into()));
     }
     let cfg = state.playback_reporting.get_config().await;
     let filter = PlaybackStatsFilter {
@@ -621,7 +619,7 @@ async fn emby_user_day_items(
 async fn emby_user_list(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let users = emby_db::repo::users::get_all(&state.db).await?;
     let ignored: HashSet<String> = emby_db::repo::playback_reporting::list_ignored_users(&state.db)
@@ -647,7 +645,7 @@ async fn emby_user_manage(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((action, id)): Path<(String, String)>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     match action.trim().to_ascii_lowercase().as_str() {
         "add" => {
@@ -663,7 +661,7 @@ async fn emby_user_manage(
                 emby_db::repo::playback_reporting::delete_unknown_users(&state.db).await?;
             Ok(Json(json!(removed)))
         }
-        other => Err(AppError::ValidationError(format!(
+        other => Err(ApiError::ValidationError(format!(
             "Unsupported action '{other}'. Expected add, remove, or remove_unknown"
         ))),
     }
@@ -672,7 +670,7 @@ async fn emby_user_manage(
 async fn emby_type_filter_list(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let types = emby_db::repo::playback_reporting::query_type_filter_list(&state.db).await?;
     Ok(Json(types))
@@ -681,7 +679,7 @@ async fn emby_type_filter_list(
 async fn emby_session_list(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let rows = state.active_sessions_snapshot().await?;
     let (user_names, image_tags) = load_user_lookup(&state).await?;
@@ -778,7 +776,7 @@ type AdminDateBounds = (
     Option<DateTime<Utc>>,
 );
 
-fn build_admin_date_bounds(days: Option<i32>, tz_offset_mins: i32) -> AppResult<AdminDateBounds> {
+fn build_admin_date_bounds(days: Option<i32>, tz_offset_mins: i32) -> ApiResult<AdminDateBounds> {
     let d = days.unwrap_or(30);
     if d <= 0 {
         return Ok((None, None, None, None));
@@ -830,7 +828,7 @@ fn daily_trend(
     points
 }
 
-async fn available_users(state: &ApiState) -> AppResult<Vec<PlaybackStatsUserOption>> {
+async fn available_users(state: &ApiState) -> ApiResult<Vec<PlaybackStatsUserOption>> {
     let users = emby_db::repo::users::get_all(&state.db).await?;
     Ok(users
         .into_iter()
@@ -889,7 +887,7 @@ async fn admin_summary(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<PlaybackStatsSummaryQuery>,
-) -> AppResult<Json<PlaybackStatsSummary>> {
+) -> ApiResult<Json<PlaybackStatsSummary>> {
     require_admin(&auth)?;
     let tz = clamp_tz_offset_mins(q.tz_offset_minutes.unwrap_or(0));
     let (from_date, to_date, start_utc, end_utc) = build_admin_date_bounds(q.days, tz)?;
@@ -1027,7 +1025,7 @@ async fn admin_history(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<PlaybackHistoryQuery>,
-) -> AppResult<Json<PlaybackHistoryPage>> {
+) -> ApiResult<Json<PlaybackHistoryPage>> {
     require_admin(&auth)?;
     let tz = clamp_tz_offset_mins(q.tz_offset_minutes.unwrap_or(0));
     let (_, _, start_utc, end_utc) = build_admin_date_bounds(q.days, tz)?;
@@ -1085,11 +1083,11 @@ async fn admin_delete_history_item(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<i64>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let deleted = emby_db::repo::playback_reporting::delete_activity(&state.db, id).await?;
     if !deleted {
-        return Err(AppError::NotFound(format!(
+        return Err(ApiError::NotFound(format!(
             "Playback activity record {id} not found"
         )));
     }
@@ -1114,7 +1112,7 @@ fn settings_view(
 async fn admin_get_settings(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<Json<PlaybackStatsSettings>> {
+) -> ApiResult<Json<PlaybackStatsSettings>> {
     require_admin(&auth)?;
     let pool = &state.db;
     let cfg = emby_app::playback_reporting::load_config(pool).await?;
@@ -1127,7 +1125,7 @@ async fn admin_update_settings(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<UpdatePlaybackStatsSettingsPayload>,
-) -> AppResult<Json<PlaybackStatsSettings>> {
+) -> ApiResult<Json<PlaybackStatsSettings>> {
     require_admin(&auth)?;
     let next = PlaybackReportingConfig {
         enabled: body.enabled,
@@ -1152,7 +1150,7 @@ async fn admin_cleanup(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<PlaybackStatsCleanupRequest>,
-) -> AppResult<Json<PlaybackStatsCleanupResult>> {
+) -> ApiResult<Json<PlaybackStatsCleanupResult>> {
     require_admin(&auth)?;
     let pool = &state.db;
     let deleted = match body.mode.trim().to_ascii_lowercase().as_str() {
@@ -1170,7 +1168,7 @@ async fn admin_cleanup(
         }
         "unknown_users" => emby_db::repo::playback_reporting::delete_unknown_users(pool).await?,
         other => {
-            return Err(AppError::ValidationError(format!(
+            return Err(ApiError::ValidationError(format!(
                 "Unsupported cleanup mode '{other}'. Expected 'expired' or 'unknown_users'"
             )));
         }
@@ -1217,7 +1215,7 @@ mod tests {
     }
 
     #[test]
-    fn local_day_uses_next_midnight_as_exclusive_end() -> AppResult<()> {
+    fn local_day_uses_next_midnight_as_exclusive_end() -> ApiResult<()> {
         let day = parse_naive_date(Some("2024-02-29"), NaiveDate::MIN)?;
         let (start, end) = local_date_range_to_utc(day, day, 480)?;
         assert_eq!(start.to_rfc3339(), "2024-02-28T16:00:00+00:00");
@@ -1230,7 +1228,7 @@ mod tests {
         for (day, offset) in [(NaiveDate::MAX, 0), (NaiveDate::MIN, 60)] {
             assert!(matches!(
                 local_date_range_to_utc(day, day, offset),
-                Err(AppError::ValidationError(_))
+                Err(ApiError::ValidationError(_))
             ));
         }
     }

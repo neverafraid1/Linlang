@@ -293,7 +293,7 @@ async fn dispatch_cloud_change(
     state: &AppState,
     change: &CloudFsChange,
     protection: &SharedMountProtection,
-) -> Result<(), emby_core::error::AppError> {
+) -> Result<(), emby_db::DbError> {
     let libraries: Vec<LibraryRow> = emby_db::repo::libraries::get_all(&state.db)
         .await?
         .into_iter()

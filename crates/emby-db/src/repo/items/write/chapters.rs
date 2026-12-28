@@ -3,7 +3,7 @@ use sea_orm::{
     sea_query::{Expr, Func, LockType, Query, UpdateStatement, extension::postgres::PgExpr},
 };
 
-use super::{AppResult, JsonValue, PgPool};
+use super::{DbResult, JsonValue, PgPool};
 use crate::{
     entities::media_versions::{Column as VerCol, Entity as MediaVersions},
     orm::{orm_db, orm_err},
@@ -44,7 +44,7 @@ pub(super) fn extract_skip_marker_ticks(
 /// media server. This deliberately updates the physical version rather than
 /// shared work metadata because chapter offsets may differ between versions,
 /// while keeping typed skip-marker columns synchronized for indexed lookups.
-pub async fn update_chapters(pool: &PgPool, id: i64, chapters: &JsonValue) -> AppResult<()> {
+pub async fn update_chapters(pool: &PgPool, id: i64, chapters: &JsonValue) -> DbResult<()> {
     let update = chapter_update(id, chapters.clone(), extract_skip_marker_ticks(chapters));
     orm_db(pool).execute(&update).await.map_err(orm_err)?;
     Ok(())
@@ -67,7 +67,7 @@ fn chapter_update(
 }
 
 // Serialize read-modify-write merges while allowing concurrent FK checks.
-async fn lock_chapters(tx: &DatabaseTransaction, id: i64) -> AppResult<Option<JsonValue>> {
+async fn lock_chapters(tx: &DatabaseTransaction, id: i64) -> DbResult<Option<JsonValue>> {
     MediaVersions::find_by_id(id)
         .select_only()
         .column(VerCol::Chapters)
@@ -118,7 +118,7 @@ pub async fn merge_chapter_images(
     pool: &PgPool,
     id: i64,
     chapter_entries: &[JsonValue],
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     use sea_orm::ExprTrait;
 
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
@@ -153,7 +153,7 @@ pub async fn merge_chapter_images(
 /// Record that chapter extraction already ran for this physical version and
 /// found no embedded chapters, so scheduled preview sweeps do not repeatedly
 /// spawn FFmpeg on chapterless videos until the file itself changes.
-pub async fn mark_chapters_probed_empty(pool: &PgPool, id: i64) -> AppResult<()> {
+pub async fn mark_chapters_probed_empty(pool: &PgPool, id: i64) -> DbResult<()> {
     let mut update = Query::update();
     update
         .table(MediaVersions)
@@ -174,7 +174,7 @@ pub async fn merge_intro_markers(
     id: i64,
     intro: Option<(i64, i64)>,
     credits_start: Option<i64>,
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     let valid_intro = intro.filter(|(start, end)| end > start);
     if valid_intro.is_none() && credits_start.is_none() {
         return Ok(false);
@@ -191,7 +191,7 @@ pub async fn merge_intro_markers(
         JsonValue::Array(entries) => entries,
         _ => {
             tx.rollback().await.map_err(orm_err)?;
-            return Err(emby_core::error::AppError::InternalError(format!(
+            return Err(crate::error::DbError::InternalError(format!(
                 "Corrupt chapters JSONB for item {id}; aborting marker update"
             )));
         }

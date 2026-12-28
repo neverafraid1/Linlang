@@ -1,8 +1,8 @@
 //! Repository for `user_track_selections` table.
 //! Stores per-user semantic audio/subtitle track memory scoped to item or series.
 
+use crate::error::DbResult;
 use chrono::{DateTime, Utc};
-use emby_core::error::AppResult;
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, Condition, DerivePartialModel, EntityTrait, QueryFilter,
     sea_query::OnConflict,
@@ -40,7 +40,7 @@ pub async fn upsert_for_item_and_series(
     series_id: Option<i64>,
     track_type: &str,
     selection: &Value,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let now = Utc::now().fixed_offset();
     let mut models = Vec::with_capacity(2);
     models.push(ActiveModel {
@@ -86,7 +86,7 @@ pub async fn get_for_playback(
     user_id: Uuid,
     item_id: i64,
     series_id: Option<i64>,
-) -> AppResult<Vec<UserTrackSelectionRow>> {
+) -> DbResult<Vec<UserTrackSelectionRow>> {
     let item_cond = Condition::all()
         .add(Column::ScopeType.eq("item"))
         .add(Column::ScopeId.eq(item_id));
@@ -116,7 +116,7 @@ pub async fn delete_for_user(
     pool: &PgPool,
     user_id: Uuid,
     track_type: Option<&str>,
-) -> AppResult<u64> {
+) -> DbResult<u64> {
     let mut del = UserTrackSelections::delete_many().filter(Column::UserId.eq(user_id));
     if let Some(track_type) = track_type {
         del = del.filter(Column::TrackType.eq(track_type));

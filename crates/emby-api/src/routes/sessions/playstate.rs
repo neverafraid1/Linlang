@@ -99,7 +99,7 @@ fn resolve_reporting_play_method(
 pub(super) fn playback_user_id(
     auth: &AuthenticatedUser,
     requested_user_id: Option<&str>,
-) -> AppResult<Option<Uuid>> {
+) -> ApiResult<Option<Uuid>> {
     if let Some(user_id) = requested_user_id.map(parse_user_uuid).transpose()? {
         require_user_scope(auth, user_id, "update")?;
         return Ok(Some(user_id));
@@ -112,7 +112,7 @@ async fn resolve_playback_media_item(
     playback_user: Option<Uuid>,
     item_id: i64,
     media_source_id: Option<&str>,
-) -> AppResult<Option<emby_db::models::MediaItemRow>> {
+) -> ApiResult<Option<emby_db::models::MediaItemRow>> {
     let item = if let Some(user_id) = playback_user {
         require_item_access(state, user_id, item_id).await?
     } else {
@@ -179,7 +179,7 @@ fn bind_playback_user(
     kind: PlaybackReportKind,
     user: Option<Uuid>,
     inherit: bool,
-) -> AppResult<Option<Uuid>> {
+) -> ApiResult<Option<Uuid>> {
     if kind == PlaybackReportKind::Start {
         target.cached = target
             .cached
@@ -190,7 +190,7 @@ fn bind_playback_user(
     match &target.cached {
         None => Ok(user),
         Some(active) if inherit || active.playback_user() == user => Ok(active.playback_user()),
-        Some(_) => Err(AppError::NotFound("Playback session not found".into())),
+        Some(_) => Err(ApiError::NotFound("Playback session not found".into())),
     }
 }
 
@@ -202,7 +202,7 @@ async fn resolve_runtime(
     target: PlaybackTarget,
     report: &PlaybackProgressInfo,
     reauthorize: bool,
-) -> AppResult<PlaybackRuntimeSnapshot> {
+) -> ApiResult<PlaybackRuntimeSnapshot> {
     let PlaybackTarget { item_id, cached } = target;
     let source = report
         .media_source_id
@@ -242,7 +242,7 @@ async fn apply_playback_started(
     report: &PlaybackProgressInfo,
     client: PlaybackClient,
     occurred_at: DateTime<Utc>,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let playback_user = runtime.playback_user();
     let item_id = runtime.item_id;
     let position_ticks = report.position_ticks;
@@ -487,7 +487,7 @@ async fn emit_progress_runtime_and_events(
     occurred_at: DateTime<Utc>,
     starting: bool,
     track_changed: bool,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let playback_user = runtime.playback_user();
     let item_id = runtime.resolved_item_id;
     let PlaybackRuntimeUpdate {
@@ -595,7 +595,7 @@ async fn apply_playback_stopped(
     mut runtime: PlaybackRuntimeSnapshot,
     report: &PlaybackProgressInfo,
     occurred_at: DateTime<Utc>,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let playback_user = runtime.playback_user();
     let item_id = runtime.item_id;
     if let Some(user_id) = playback_user {
@@ -737,7 +737,7 @@ async fn persist_playback_progress(
     occurred_at: DateTime<Utc>,
     legacy: bool,
     starting: bool,
-) -> AppResult<HeartbeatPositions> {
+) -> ApiResult<HeartbeatPositions> {
     let positions =
         HeartbeatPositions::resolve(state, &auth.session_id, runtime, report.position_ticks).await;
     // A terminal instance can still send heartbeats while the player closes.
@@ -835,7 +835,7 @@ async fn handle_playback_report(
     body: Bytes,
     legacy_path: Option<(String, String)>,
     client: PlaybackClient,
-) -> AppResult<StatusCode> {
+) -> ApiResult<StatusCode> {
     let occurred_at = Utc::now();
     let Some(body) = parse_playback_body(body) else {
         return Ok(StatusCode::NO_CONTENT);
@@ -853,7 +853,7 @@ async fn handle_playback_report(
         (playback_user, merge_playback_report(body, &query))
     };
     if legacy && kind == PlaybackReportKind::Progress && report.play_session_id.is_none() {
-        return Err(AppError::PlainText {
+        return Err(ApiError::PlainText {
             status: StatusCode::BAD_REQUEST,
             message: "Value cannot be null. (Parameter 'key')".into(),
         });
@@ -962,7 +962,7 @@ pub(super) async fn ping_playback(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<PlaybackPingQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let play_session_id = required_play_session_id(&query)?;
     let occurred_at = Utc::now();
     state
@@ -981,7 +981,7 @@ pub(super) async fn report_playback_stopped(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<PlaybackReportQuery>,
     body: Bytes,
-) -> AppResult<StatusCode> {
+) -> ApiResult<StatusCode> {
     handle_playback_report(
         &state,
         &auth,
@@ -1038,7 +1038,7 @@ async fn set_item_played(
     user_id_str: String,
     id_str: String,
     played: bool,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let user_id = parse_user_uuid(&user_id_str)?;
     let item_id = parse_session_media_id(&state, &id_str).await?;
     require_user_scope(&auth, user_id, "update")?;
@@ -1110,7 +1110,7 @@ pub(super) async fn mark_played(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, id_str)): Path<(String, String)>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     set_item_played(state, auth, user_id_str, id_str, true).await
 }
 
@@ -1118,7 +1118,7 @@ pub(super) async fn mark_unplayed(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, id_str)): Path<(String, String)>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     set_item_played(state, auth, user_id_str, id_str, false).await
 }
 
@@ -1143,7 +1143,7 @@ pub(super) async fn report_user_stopped(
     Path(path): Path<(String, String)>,
     Query(query): Query<PlaybackReportQuery>,
     body: Bytes,
-) -> AppResult<StatusCode> {
+) -> ApiResult<StatusCode> {
     handle_playback_report(
         &state,
         &auth,
@@ -1161,7 +1161,7 @@ pub(super) async fn update_user_data(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, item_id_str)): Path<(String, String)>,
     Json(body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let user_id = parse_user_uuid(&user_id_str)?;
     let item_id = parse_session_media_id(&state, &item_id_str).await?;
     require_user_scope(&auth, user_id, "update")?;
@@ -1217,7 +1217,7 @@ pub(crate) async fn build_user_item_data_json(
     state: &ApiState,
     user_id: Uuid,
     item_id: i64,
-) -> AppResult<Value> {
+) -> ApiResult<Value> {
     let Some(row) = emby_db::repo::playstate::get(&state.db, user_id, item_id).await? else {
         return Ok(crate::routes::items::default_user_data_json());
     };

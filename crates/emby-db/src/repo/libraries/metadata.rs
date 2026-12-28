@@ -1,6 +1,6 @@
 //! Coordinate metadata writes with the cascades started by library deletion.
 
-use emby_core::error::{AppError, AppResult};
+use crate::error::{DbError, DbResult};
 use sea_orm::{
     ColumnTrait, Condition, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
     TransactionTrait,
@@ -31,7 +31,7 @@ impl MetadataTargets {
         self,
         pool: &PgPool,
         version_id: i64,
-    ) -> AppResult<(DatabaseTransaction, Vec<i64>)> {
+    ) -> DbResult<(DatabaseTransaction, Vec<i64>)> {
         let children = match self {
             Self::Credits => None,
             Self::Series => Some(EntCol::SeriesId.eq(version_id)),
@@ -114,7 +114,7 @@ impl MetadataTargets {
             }
             return Ok((tx, ids));
         }
-        Err(AppError::InternalError(
+        Err(DbError::InternalError(
             "Library changed repeatedly while locking metadata targets".into(),
         ))
     }

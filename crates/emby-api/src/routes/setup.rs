@@ -3,6 +3,7 @@
 //! This is intentionally a Linlang-specific surface. It is public only while
 //! the database has no users, then becomes permanently unavailable.
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     extract::State,
@@ -10,10 +11,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use emby_core::{
-    error::{AppError, AppResult},
-    webhook::UserWebhookKind,
-};
+use emby_core::webhook::UserWebhookKind;
 use emby_db::repo::users::InitialAdminCreateResult;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -48,7 +46,7 @@ struct InitialAdminBody {
     password: Option<String>,
 }
 
-async fn get_setup_status(State(state): State<ApiState>) -> AppResult<impl IntoResponse> {
+async fn get_setup_status(State(state): State<ApiState>) -> ApiResult<impl IntoResponse> {
     Ok(Json(SetupStatus {
         needs_initial_admin: !emby_db::repo::users::exists_any(&state.db).await?,
     }))
@@ -57,20 +55,20 @@ async fn get_setup_status(State(state): State<ApiState>) -> AppResult<impl IntoR
 async fn create_initial_administrator(
     State(state): State<ApiState>,
     Json(body): Json<InitialAdminBody>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let username = body
         .username
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| AppError::ValidationError("Username is required".into()))?;
+        .ok_or_else(|| ApiError::ValidationError("Username is required".into()))?;
     let password = body
         .password
         .as_deref()
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| AppError::ValidationError("Password is required".into()))?;
+        .ok_or_else(|| ApiError::ValidationError("Password is required".into()))?;
     if password.chars().count() < 8 {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "Password must contain at least 8 characters".into(),
         ));
     }
@@ -94,13 +92,13 @@ async fn create_initial_administrator(
     {
         InitialAdminCreateResult::Created(id) => id,
         InitialAdminCreateResult::AlreadyInitialized => {
-            return Err(AppError::PlainText {
+            return Err(ApiError::PlainText {
                 status: StatusCode::CONFLICT,
                 message: "Initial setup has already been completed.".into(),
             });
         }
         InitialAdminCreateResult::DuplicateUsername => {
-            return Err(AppError::ValidationError(format!(
+            return Err(ApiError::ValidationError(format!(
                 "User '{username}' already exists"
             )));
         }

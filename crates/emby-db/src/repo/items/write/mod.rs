@@ -20,7 +20,7 @@ pub use deletion::*;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use emby_core::error::{AppError, AppResult};
+use crate::error::{DbError, DbResult};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbBackend, DbErr, EntityTrait, ExprTrait, QueryFilter,
     QueryOrder, QuerySelect, Statement, TransactionTrait,
@@ -172,12 +172,7 @@ impl super::lookup::MigrationSeasonTarget {
     /// A later episode may be the first source of a number. Upgrade the
     /// season and its still-unnumbered children together, including children
     /// imported on previous pages, and migrate their fallback keys once.
-    pub async fn supply_number(
-        self,
-        pool: &PgPool,
-        series_id: i64,
-        number: i32,
-    ) -> AppResult<Self> {
+    pub async fn supply_number(self, pool: &PgPool, series_id: i64, number: i32) -> DbResult<Self> {
         let tx = orm_db(pool).begin().await.map_err(orm_err)?;
         // Keep the two indexed lookups separate, then lock all show scopes
         // before taking any version or entity row locks.
@@ -208,7 +203,7 @@ impl super::lookup::MigrationSeasonTarget {
         let locked: Vec<_> = versions.iter().map(|v| v.id).collect();
         lock_entities_ordered(&tx, &entities).await?;
         if !version_membership_locked(&tx, &entities, &locked).await? {
-            return Err(AppError::Conflict(
+            return Err(DbError::Conflict(
                 "Season membership changed during number reconciliation".into(),
             ));
         }
@@ -291,7 +286,7 @@ fn merge_entity_extra_data(
 ///
 /// This is used when a pre-existing `.strm` filename was URL-escaped before
 /// Linlang learned to decode it during library discovery.
-pub async fn update_scanned_display_name(pool: &PgPool, id: i64, name: &str) -> AppResult<()> {
+pub async fn update_scanned_display_name(pool: &PgPool, id: i64, name: &str) -> DbResult<()> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     // Lock only the entity. The version subquery just resolves its owner.
     let current = MediaEntities::find()
@@ -327,7 +322,7 @@ pub async fn update_scanned_display_name(pool: &PgPool, id: i64, name: &str) -> 
 
 /// Trim the current JSON in one statement so a concurrent probe or subtitle
 /// edit cannot be undone by a stale copy of the primary media source.
-pub async fn remove_alternate_media_sources(pool: &PgPool, id: i64) -> AppResult<bool> {
+pub async fn remove_alternate_media_sources(pool: &PgPool, id: i64) -> DbResult<bool> {
     let update = Query::update()
         .table(MediaVersions)
         .value(
@@ -346,7 +341,7 @@ pub async fn remove_alternate_media_sources(pool: &PgPool, id: i64) -> AppResult
 /// Reset scraped metadata columns across all entities referenced by `item_ids`,
 /// clearing `media_entity_provider_ids` in the same transaction so reset items
 /// do not retain phantom provider identities or block future scrapes.
-pub async fn reset_metadata_fields_for_versions(pool: &PgPool, item_ids: &[i64]) -> AppResult<()> {
+pub async fn reset_metadata_fields_for_versions(pool: &PgPool, item_ids: &[i64]) -> DbResult<()> {
     if item_ids.is_empty() {
         return Ok(());
     }
@@ -424,7 +419,7 @@ pub async fn reset_metadata_fields_for_versions(pool: &PgPool, item_ids: &[i64])
     tx.commit().await.map_err(orm_err)
 }
 
-pub async fn set_item_public(pool: &PgPool, version_id: i64, is_public: bool) -> AppResult<()> {
+pub async fn set_item_public(pool: &PgPool, version_id: i64, is_public: bool) -> DbResult<()> {
     let update = Query::update()
         .table(MediaEntities)
         .value(
@@ -448,7 +443,7 @@ pub async fn add_entity_tags_for_version(
     pool: &PgPool,
     version_id: i64,
     new_tags: &[String],
-) -> AppResult<()> {
+) -> DbResult<()> {
     let trimmed: Vec<String> = new_tags
         .iter()
         .map(|tag| tag.trim().to_string())
@@ -496,7 +491,7 @@ pub async fn remove_entity_tags_for_version(
     pool: &PgPool,
     version_id: i64,
     del_tags: &[String],
-) -> AppResult<()> {
+) -> DbResult<()> {
     let normalized: Vec<String> = del_tags
         .iter()
         .map(|tag| tag.trim().to_lowercase())

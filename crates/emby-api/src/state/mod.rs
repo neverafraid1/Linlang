@@ -8,6 +8,7 @@ mod images;
 mod media_read;
 pub(crate) use images::*;
 
+use crate::error::{ApiError, ApiResult};
 use chrono::{DateTime, Utc};
 use dashmap::{DashMap, mapref::entry::Entry};
 pub use emby_app::http_client::{ProxyClientBuildError, ProxyHttpClientCache};
@@ -24,7 +25,6 @@ use emby_core::{
         default_image_render_concurrency, default_item_dto_concurrency,
         default_password_verification_concurrency, rendered_image_memory_cache_bytes,
     },
-    error::{AppError, AppResult},
     state::AppState,
 };
 use emby_db::repo::images::MediaVersionImageTarget;
@@ -396,9 +396,9 @@ impl ApiState {
         self
     }
 
-    pub(crate) fn task_service(&self) -> AppResult<&emby_app::tasks::TaskService> {
+    pub(crate) fn task_service(&self) -> ApiResult<&emby_app::tasks::TaskService> {
         self.tasks.as_ref().ok_or_else(|| {
-            AppError::ServiceUnavailable("Scheduled task service is unavailable".into())
+            ApiError::ServiceUnavailable("Scheduled task service is unavailable".into())
         })
     }
 
@@ -430,11 +430,15 @@ impl ApiState {
         self
     }
 
-    pub(crate) fn try_begin_emby_migration(&self) -> AppResult<tokio::sync::OwnedSemaphorePermit> {
+    pub(crate) fn try_begin_emby_migration(
+        &self,
+    ) -> emby_app::AppResult<tokio::sync::OwnedSemaphorePermit> {
         self.emby_migration_semaphore
             .clone()
             .try_acquire_owned()
-            .map_err(|_| AppError::ValidationError("An Emby migration is already running".into()))
+            .map_err(|_| {
+                emby_app::AppError::ValidationError("An Emby migration is already running".into())
+            })
     }
 
     pub fn validate_log_level(&self, value: &str) -> Result<&'static str, String> {
@@ -491,21 +495,21 @@ impl ApiState {
 
     pub(crate) async fn acquire_metadata_refresh_permit(
         &self,
-    ) -> AppResult<tokio::sync::OwnedSemaphorePermit> {
+    ) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
         self.metadata_refresh_semaphore
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| AppError::ServiceUnavailable("元数据刷新队列暂不可用".into()))
+            .map_err(|_| ApiError::ServiceUnavailable("元数据刷新队列暂不可用".into()))
     }
 
     pub(crate) async fn acquire_media_extraction_permit(
         &self,
-    ) -> AppResult<tokio::sync::SemaphorePermit<'_>> {
+    ) -> ApiResult<tokio::sync::SemaphorePermit<'_>> {
         self.media_extraction_semaphore
             .acquire()
             .await
-            .map_err(|_| AppError::ServiceUnavailable("媒体提取并发队列暂不可用".into()))
+            .map_err(|_| ApiError::ServiceUnavailable("媒体提取并发队列暂不可用".into()))
     }
 
     pub fn set_item_dto_concurrency(&self, limit: usize) {
@@ -520,11 +524,11 @@ impl ApiState {
 
     pub(crate) async fn acquire_password_verification_permit(
         &self,
-    ) -> AppResult<DynamicGatePermit> {
+    ) -> ApiResult<DynamicGatePermit> {
         Ok(self.password_verification_gate.acquire().await)
     }
 
-    pub(crate) async fn acquire_item_dto_permit(&self) -> AppResult<DynamicGatePermit> {
+    pub(crate) async fn acquire_item_dto_permit(&self) -> ApiResult<DynamicGatePermit> {
         Ok(self.item_dto_gate.acquire().await)
     }
 }

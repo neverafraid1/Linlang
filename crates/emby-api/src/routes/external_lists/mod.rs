@@ -15,6 +15,7 @@ pub(crate) use projection::*;
 
 use std::collections::{HashMap, HashSet};
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     extract::{Extension, Path, Query, State},
@@ -24,7 +25,6 @@ use axum::{
 };
 use emby_app::external_lists::{normalize_trakt_list_source, validate_trakt_chart_collection_type};
 use emby_core::{
-    error::{AppError, AppResult},
     state::MediaResourceKind,
     virtual_library::{VirtualLibraryConfig, VirtualLibraryMode},
 };

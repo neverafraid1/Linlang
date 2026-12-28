@@ -6,11 +6,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use emby_core::{
-    concurrency::lock_unpoisoned,
-    error::{AppError, AppResult},
-    state::AppState,
-};
+use crate::error::{AppError, AppResult};
+use emby_core::{concurrency::lock_unpoisoned, state::AppState};
 use emby_dto::admin::{
     PosterizarrConfigView, PosterizarrLogEntry, PosterizarrTestRequest, PosterizarrTestResult,
     PosterizarrWsStatus, UpdatePosterizarrConfigPayload,

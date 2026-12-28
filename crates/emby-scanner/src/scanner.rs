@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use emby_core::error::AppResult;
+use crate::error::ScannerResult;
 use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::debug;
 
@@ -81,7 +81,7 @@ pub async fn scan_directory(
     root: &Path,
     semaphore: Arc<Semaphore>,
     options: &ScanOptions,
-) -> AppResult<ScanResult> {
+) -> ScannerResult<ScanResult> {
     let (sender, mut receiver) = mpsc::channel(1);
     let scan = async move {
         scan_targets_stream_with_options_cancelable(
@@ -111,7 +111,7 @@ pub async fn scan_targets_stream_with_options_cancelable(
     options: &ScanOptions,
     sender: &mpsc::Sender<DiscoveredItem>,
     cancel_rx: Option<watch::Receiver<bool>>,
-) -> AppResult<ScanResult> {
+) -> ScannerResult<ScanResult> {
     let mut combined = ScanResult::default();
     let ignored_extensions = normalized_ignored_extensions(options);
     for target in targets {

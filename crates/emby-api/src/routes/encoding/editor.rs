@@ -35,7 +35,7 @@ pub(super) async fn saved_encoding_options(
     state: &ApiState,
     setting_key: &str,
     defaults: &Value,
-) -> AppResult<Value> {
+) -> ApiResult<Value> {
     let mut effective = defaults.clone();
     let Some(saved) = emby_db::repo::settings::get(&state.db, setting_key).await? else {
         return Ok(effective);
@@ -89,7 +89,7 @@ fn json_value_kind(value: &Value) -> &'static str {
 pub(super) fn parse_encoding_json_object(
     body: &[u8],
     type_name: &str,
-) -> AppResult<serde_json::Map<String, Value>> {
+) -> ApiResult<serde_json::Map<String, Value>> {
     let value: Value =
         serde_json::from_slice(body).map_err(|_| encoding_type_error(type_name, body))?;
     match value {
@@ -109,10 +109,10 @@ pub(super) async fn save_encoding_options(
     type_name: &str,
     parameter_name: &str,
     body: &[u8],
-) -> AppResult<()> {
+) -> ApiResult<()> {
     require_admin(auth)?;
     if body.is_empty() {
-        return Err(AppError::PlainText {
+        return Err(ApiError::PlainText {
             status: StatusCode::BAD_REQUEST,
             message: format!("SetOptions (Parameter '{parameter_name}')"),
         });
@@ -123,17 +123,19 @@ pub(super) async fn save_encoding_options(
         .into_iter()
         .flat_map(|fields| fields.keys().map(String::as_str));
     let encoded = serde_json::to_string(&filtered_encoding_fields(allowed_keys, &object))
-        .map_err(|error| AppError::InternalError(error.to_string()))?;
-    emby_db::repo::settings::set(&state.db, setting_key, &encoded).await
+        .map_err(|error| ApiError::InternalError(error.to_string()))?;
+    emby_db::repo::settings::set(&state.db, setting_key, &encoded)
+        .await
+        .map_err(Into::into)
 }
 
-fn encoding_type_error(type_name: &str, body: &[u8]) -> AppError {
+fn encoding_type_error(type_name: &str, body: &[u8]) -> ApiError {
     let body = String::from_utf8_lossy(body);
     let mut preview = body.chars().take(256).collect::<String>();
     if body.chars().count() > 256 {
         preview.push('…');
     }
-    AppError::PlainText {
+    ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: format!(
             "Type definitions should start with a '{{', expecting serialized type '{type_name}', got string starting with: {preview}"

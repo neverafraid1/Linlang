@@ -26,7 +26,7 @@ use std::sync::Arc;
 #[cfg(feature = "native-probe")]
 use std::sync::OnceLock;
 
-use emby_core::error::{AppError, AppResult};
+use crate::error::{MediaError, MediaResult};
 use emby_dto::enums::{MediaProtocol, MediaSourceType, MediaStreamType, SubtitleDeliveryMethod};
 use emby_dto::media_source::{MediaSourceInfo, MediaStream};
 use serde_json::{Map, Value};
@@ -44,10 +44,10 @@ const MAX_MEDIAINFO_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
 pub const MEDIA_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Returns `true` when `error` originated from our probe interrupt timeout.
-pub fn is_probe_timeout_error(error: &AppError) -> bool {
+pub fn is_probe_timeout_error(error: &MediaError) -> bool {
     matches!(
         error,
-        AppError::MediaProbeError { reason, .. } if reason.contains("timed out")
+        MediaError::MediaProbeError { reason, .. } if reason.contains("timed out")
     )
 }
 

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
 
-use emby_core::error::{AppError, AppResult};
+use crate::error::{DbError, DbResult};
 use futures_util::{StreamExt, stream};
 use sea_orm::{
     ActiveValue::Set,
@@ -34,20 +34,20 @@ use crate::{
     repo::locks::lock_id_exists,
 };
 
-fn string_column(rows: Vec<QueryResult>) -> AppResult<Vec<String>> {
+fn string_column(rows: Vec<QueryResult>) -> DbResult<Vec<String>> {
     rows.into_iter()
         .map(|row| row.try_get_by_index(0).map_err(orm_err))
         .collect()
 }
 
-pub async fn unreferenced_paths(pool: &PgPool, paths: &[String]) -> AppResult<Vec<String>> {
+pub async fn unreferenced_paths(pool: &PgPool, paths: &[String]) -> DbResult<Vec<String>> {
     unreferenced_paths_on(&orm_db(pool), paths).await
 }
 
 pub(crate) async fn unreferenced_paths_on<C: ConnectionTrait>(
     conn: &C,
     paths: &[String],
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     if paths.is_empty() {
         return Ok(Vec::new());
     }
@@ -96,7 +96,7 @@ async fn delete_returning(
     conn: &impl ConnectionTrait,
     filter: Condition,
     column: impl ColumnTrait,
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     let query = Query::delete()
         .from_table(column.entity_name())
         .cond_where(filter)
@@ -109,7 +109,7 @@ async fn delete_paths(
     conn: &impl ConnectionTrait,
     filter: Condition,
     path: impl ColumnTrait,
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     let mut paths = delete_returning(conn, filter, path).await?;
     paths.retain(|path| !path.is_empty());
     Ok(paths)
@@ -120,7 +120,7 @@ pub(crate) async fn delete_owner_image_paths_on<C: ConnectionTrait>(
     conn: &C,
     owner_type: &str,
     owner_ids: &[i64],
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     if owner_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -137,14 +137,14 @@ pub(crate) async fn delete_owner_image_paths_on<C: ConnectionTrait>(
 pub(crate) async fn delete_entity_image_paths_on<C: ConnectionTrait>(
     conn: &C,
     entity_ids: &[i64],
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     delete_owner_image_paths_on(conn, "item", entity_ids).await
 }
 
 pub(crate) async fn delete_user_avatar_paths_on<C: ConnectionTrait>(
     conn: &C,
     user_id: Uuid,
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     let filter = Condition::all().add(UserCol::UserId.eq(user_id));
     delete_paths(conn, filter, UserCol::Path).await
 }
@@ -168,7 +168,7 @@ const IMAGE_PRUNE_METADATA_CONCURRENCY: usize = 8;
 ///
 /// Limiting verification to one entity prevents a 500k-item catalogue from
 /// issuing millions of filesystem metadata calls during server startup.
-pub async fn prune_missing_files_for_entity(pool: &PgPool, entity_id: i64) -> AppResult<u64> {
+pub async fn prune_missing_files_for_entity(pool: &PgPool, entity_id: i64) -> DbResult<u64> {
     let rows = Images::find()
         .filter(owner_filter("Entity", entity_id))
         .order_by_asc(Col::ImageType)
@@ -231,7 +231,7 @@ pub async fn delete_missing_file_record(
     observed_path: &str,
     owner_type: &str,
     owner_id: i64,
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     let owner_exists = lock_image_owner_exists(&tx, owner_type, owner_id).await?;
     let types = delete_returning(
@@ -255,7 +255,7 @@ pub async fn delete_missing_file_record(
 pub async fn get_entity_image_tags(
     pool: &PgPool,
     version_id: i64,
-) -> AppResult<Option<(JsonValue, JsonValue)>> {
+) -> DbResult<Option<(JsonValue, JsonValue)>> {
     let db = orm_db(pool);
     let Some(entity_id) = MediaVersions::find_by_id(version_id)
         .select_only()
@@ -280,7 +280,7 @@ pub async fn get_entity_image_tags(
 /// Serialize all `Entity` image table mutations and denormalized `media_entities`
 /// tag refreshes for the same canonical entity so concurrent image writes/deletes
 /// cannot lose tags or race on `media_entities.image_tags`.
-async fn lock_entity_images_advisory(tx: &DatabaseTransaction, entity_id: i64) -> AppResult<()> {
+async fn lock_entity_images_advisory(tx: &DatabaseTransaction, entity_id: i64) -> DbResult<()> {
     super::lock_text_advisory_orm(tx, &format!("entity-images:{entity_id}")).await
 }
 
@@ -289,7 +289,7 @@ async fn lock_owner_row<C: ColumnTrait>(
     tx: &DatabaseTransaction,
     id: C,
     value: impl Into<Value>,
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     lock_id_exists(
         tx,
         C::EntityName::default(),
@@ -305,7 +305,7 @@ async fn lock_image_owner_exists(
     tx: &DatabaseTransaction,
     owner_type: &str,
     owner_id: i64,
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     match owner_type {
         "Entity" => {
             lock_entity_images_advisory(tx, owner_id).await?;
@@ -326,9 +326,9 @@ async fn lock_image_owner(
     tx: &DatabaseTransaction,
     owner_type: &str,
     owner_id: i64,
-) -> AppResult<()> {
+) -> DbResult<()> {
     if !lock_image_owner_exists(tx, owner_type, owner_id).await? {
-        return Err(AppError::NotFound(format!(
+        return Err(DbError::NotFound(format!(
             "{owner_type} {owner_id} not found"
         )));
     }
@@ -340,7 +340,7 @@ async fn finish_image_deletion(
     owner_type: &str,
     owner_id: i64,
     types: Vec<String>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     if types.is_empty() {
         return Ok(());
     }
@@ -377,7 +377,7 @@ async fn finish_image_deletion(
 async fn sync_entity_image_tags_in_transaction(
     tx: &DatabaseTransaction,
     entity_id: i64,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let rows = Images::find()
         .select_only()
         .columns([Col::ImageType, Col::Tag])
@@ -416,7 +416,7 @@ pub async fn list_owner_image_tags(
     pool: &PgPool,
     owner_type: &str,
     owner_ids: &[i64],
-) -> AppResult<Vec<(i64, String, String)>> {
+) -> DbResult<Vec<(i64, String, String)>> {
     if owner_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -488,7 +488,7 @@ pub async fn get_media_version_image_target(
     version_id: i64,
     image_type: &str,
     image_index: i32,
-) -> AppResult<Option<MediaVersionImageTarget>> {
+) -> DbResult<Option<MediaVersionImageTarget>> {
     let series_v = Alias::new("series_v");
     let series_e = Alias::new("series_e");
     let query = Query::select()
@@ -558,7 +558,7 @@ pub async fn backfill_dimensions_if_missing(
     expected_path: &str,
     width: i32,
     height: i32,
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     if width <= 0 || height <= 0 {
         return Ok(false);
     }
@@ -581,7 +581,7 @@ pub async fn get_owner_image(
     owner_id: i64,
     image_type: &str,
     image_index: i32,
-) -> AppResult<Option<ImageRow>> {
+) -> DbResult<Option<ImageRow>> {
     let row = Images::find()
         .filter(owner_images(owner_type, owner_id, image_type))
         .filter(Col::ImageIndex.eq(image_index))
@@ -597,7 +597,7 @@ pub async fn delete_owner_images(
     owner_id: i64,
     image_type: &str,
     image_index: Option<i32>,
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     lock_image_owner(&tx, owner_type, owner_id).await?;
     let filter = owner_images(owner_type, owner_id, image_type)
@@ -616,7 +616,7 @@ pub async fn list_owner_images_ordered(
     pool: &PgPool,
     owner_type: &str,
     owner_id: i64,
-) -> AppResult<Vec<ImageRow>> {
+) -> DbResult<Vec<ImageRow>> {
     let kind = |name: &str| Func::lower(Expr::col(Col::ImageType)).eq(name);
     let priority: Expr = Expr::case(kind("primary"), 0)
         .case(kind("art"), 1)
@@ -644,7 +644,7 @@ async fn move_image_index_tx(
     image_type: &str,
     from: i32,
     to: i32,
-) -> AppResult<u64> {
+) -> DbResult<u64> {
     let result = Images::update_many()
         .col_expr(Col::ImageIndex, Expr::val(to))
         .filter(owner_images(owner_type, owner_id, image_type))
@@ -662,7 +662,7 @@ pub async fn swap_owner_image_index(
     image_type: &str,
     index: i32,
     new_index: i32,
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     if index < 0 || new_index < 0 {
         return Ok(false);
     }
@@ -702,7 +702,7 @@ pub async fn list_owner_primary_tags(
     owner_type: &str,
     owner_ids: &[i64],
     case_insensitive: bool,
-) -> AppResult<Vec<(i64, String)>> {
+) -> DbResult<Vec<(i64, String)>> {
     if owner_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -728,7 +728,7 @@ pub async fn list_owner_primary_tags(
 pub async fn get_entity_artwork_paths(
     pool: &PgPool,
     entity_ids: &[i64],
-) -> AppResult<HashMap<(i64, bool), String>> {
+) -> DbResult<HashMap<(i64, bool), String>> {
     if entity_ids.is_empty() {
         return Ok(Default::default());
     }
@@ -757,7 +757,7 @@ pub async fn get_owner_image_path_and_tag(
     owner_id: i64,
     image_type: &str,
     image_index: i32,
-) -> AppResult<Option<(String, String)>> {
+) -> DbResult<Option<(String, String)>> {
     Images::find()
         .select_only()
         .columns([Col::Path, Col::Tag])
@@ -773,7 +773,7 @@ async fn next_image_index(
     tx: &DatabaseTransaction,
     filter: Condition,
     column: impl ColumnTrait,
-) -> AppResult<i32> {
+) -> DbResult<i32> {
     let query = Query::select()
         .expr(Func::coalesce([
             Func::max(Expr::col(column)).add(1),
@@ -804,10 +804,10 @@ pub async fn upsert_owner_image(
     height: Option<i32>,
     size: impl Into<Option<i64>>,
     format: &str,
-) -> AppResult<i32> {
+) -> DbResult<i32> {
     let requested_index = image_index.into();
     if matches!(requested_index, Some(index) if index < 0) {
-        return Err(AppError::ValidationError("Invalid image index".into()));
+        return Err(DbError::ValidationError("Invalid image index".into()));
     }
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     lock_image_owner(&tx, owner_type, owner_id).await?;
@@ -894,7 +894,7 @@ pub async fn replace_entity_images(
     pool: &PgPool,
     entity_id: i64,
     images: &[StagedImage],
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     // Sequential upserts kept the last download for each slot.
     let mut slots = BTreeMap::new();
     for image in images {
@@ -945,9 +945,9 @@ query_result! {
     struct UserPrimaryImageQueryRow;
 }
 
-async fn lock_user_owner(tx: &DatabaseTransaction, user_id: Uuid) -> AppResult<()> {
+async fn lock_user_owner(tx: &DatabaseTransaction, user_id: Uuid) -> DbResult<()> {
     if !lock_owner_row(tx, users::Column::Id, user_id).await? {
-        return Err(AppError::NotFound(format!("User {user_id} not found")));
+        return Err(DbError::NotFound(format!("User {user_id} not found")));
     }
     Ok(())
 }
@@ -956,7 +956,7 @@ async fn compact_user_image_indices(
     tx: &DatabaseTransaction,
     user_id: Uuid,
     image_type: &str,
-) -> AppResult<()> {
+) -> DbResult<()> {
     // arch-guard: allow-raw-sql(PostgreSQL ranked UPDATE FROM stages negative user image indices without unique conflicts)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
@@ -987,7 +987,7 @@ pub async fn get_user_image(
     user_id: Uuid,
     image_type: &str,
     image_index: i32,
-) -> AppResult<Option<UserImageRow>> {
+) -> DbResult<Option<UserImageRow>> {
     let row = UserImages::find()
         .filter(user_images_filter(user_id, image_type))
         .filter(UserCol::ImageIndex.eq(image_index))
@@ -1013,7 +1013,7 @@ pub async fn get_user_image_path_and_tag(
     user_id: Uuid,
     image_type: &str,
     image_index: i32,
-) -> AppResult<Option<(String, String)>> {
+) -> DbResult<Option<(String, String)>> {
     UserImages::find()
         .select_only()
         .columns([UserCol::Path, UserCol::Tag])
@@ -1028,7 +1028,7 @@ pub async fn get_user_image_path_and_tag(
 pub async fn list_user_primary_images(
     pool: &PgPool,
     user_ids: &[Uuid],
-) -> AppResult<Vec<UserPrimaryImageRow>> {
+) -> DbResult<Vec<UserPrimaryImageRow>> {
     if user_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -1055,10 +1055,10 @@ pub async fn upsert_user_image(
     height: Option<i32>,
     size: impl Into<Option<i64>>,
     format: &str,
-) -> AppResult<i32> {
+) -> DbResult<i32> {
     let requested_index = image_index.into();
     if matches!(requested_index, Some(index) if index < 0) {
-        return Err(AppError::ValidationError("Invalid image index".into()));
+        return Err(DbError::ValidationError("Invalid image index".into()));
     }
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     lock_user_owner(&tx, user_id).await?;
@@ -1109,7 +1109,7 @@ pub async fn delete_user_images(
     user_id: Uuid,
     image_type: &str,
     image_index: Option<i32>,
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     lock_user_owner(&tx, user_id).await?;
     let filter = user_images_filter(user_id, image_type)
@@ -1124,7 +1124,7 @@ pub async fn delete_user_images(
 
 /// List every cached artwork path currently referenced by `images`, `user_images`,
 /// or `people` for periodic orphaned-cache pruning.
-pub async fn list_all_referenced_paths(pool: &PgPool) -> AppResult<Vec<String>> {
+pub async fn list_all_referenced_paths(pool: &PgPool) -> DbResult<Vec<String>> {
     let query = Query::select()
         .column(Col::Path)
         .from(Images)
@@ -1151,7 +1151,7 @@ pub async fn list_all_referenced_paths(pool: &PgPool) -> AppResult<Vec<String>> 
 
 /// List every live `media_versions.id` for daily orphaned cache-directory
 /// reconciliation (`cache/{subtitles,attachments,chapters,bif}/<version_id>`).
-pub async fn list_all_version_ids(pool: &PgPool) -> AppResult<HashSet<i64>> {
+pub async fn list_all_version_ids(pool: &PgPool) -> DbResult<HashSet<i64>> {
     let ids = MediaVersions::find()
         .select_only()
         .column(VerCol::Id)

@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use emby_core::error::{AppError, AppResult};
+use crate::error::{DbError, DbResult};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend,
     DbErr, DerivePartialModel, EntityTrait, ExprTrait, FromQueryResult, QueryFilter, QueryOrder,
@@ -32,7 +32,7 @@ pub(super) async fn lock_source_group(
     library_id: i64,
     item_type: &str,
     source_group: &str,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let key = format!("source-group:{library_id}:{item_type}:{source_group}");
     lock_text_advisory_orm(tx, &key).await
 }
@@ -40,7 +40,7 @@ pub(super) async fn lock_source_group(
 pub(super) async fn lock_presentation(
     tx: &DatabaseTransaction,
     presentation_id: i64,
-) -> AppResult<()> {
+) -> DbResult<()> {
     lock_text_advisory_orm(tx, &format!("presentation:{presentation_id}")).await
 }
 
@@ -53,7 +53,7 @@ pub(super) async fn lock_provider_identities(
     library_id: i64,
     item_type: &str,
     identities: &[(String, String)],
-) -> AppResult<()> {
+) -> DbResult<()> {
     for (provider, external_id) in ordered_identities(identities) {
         let key = format!("{library_id}:{item_type}:{provider}:{external_id}");
         lock_text_advisory_orm(tx, &key).await?;
@@ -74,7 +74,7 @@ struct ScopeQueryRow {
 pub(super) async fn lock_version_scope_advisory(
     tx: &DatabaseTransaction,
     version_id: i64,
-) -> AppResult<(i64, i64, String, bool)> {
+) -> DbResult<(i64, i64, String, bool)> {
     let query = Query::select()
         .column((MediaVersions, VerCol::PresentationId))
         .column((MediaVersions, VerCol::LibraryId))
@@ -126,7 +126,7 @@ pub(super) async fn lock_version_scope_advisory(
             live.is_synthetic,
         ));
     }
-    Err(AppError::InternalError(
+    Err(DbError::InternalError(
         "Media version presentation changed repeatedly while acquiring locks".into(),
     ))
 }
@@ -134,7 +134,7 @@ pub(super) async fn lock_version_scope_advisory(
 pub(super) async fn entity_version_ids(
     tx: &DatabaseTransaction,
     entity_id: i64,
-) -> AppResult<Vec<i64>> {
+) -> DbResult<Vec<i64>> {
     MediaVersions::find()
         .select_only()
         .column(VerCol::Id)
@@ -162,7 +162,7 @@ pub(super) async fn lock_versions_ordered_mixed(
     tx: &DatabaseTransaction,
     update_ids: &[i64],
     share_only_ids: &[i64],
-) -> AppResult<Vec<(i64, i64)>> {
+) -> DbResult<Vec<(i64, i64)>> {
     let plan = mixed_lock_plan(update_ids, share_only_ids);
     let mut locked = Vec::with_capacity(plan.len());
     for run in plan.chunk_by(|a, b| a.1 == b.1) {
@@ -192,7 +192,7 @@ fn sorted_ids(ids: &[i64]) -> Vec<i64> {
 pub(super) async fn lock_presentations_ordered(
     tx: &DatabaseTransaction,
     presentation_ids: &[i64],
-) -> AppResult<Vec<i64>> {
+) -> DbResult<Vec<i64>> {
     if presentation_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -211,7 +211,7 @@ pub(super) async fn lock_presentations_ordered(
 pub(super) async fn lock_entities_ordered(
     tx: &DatabaseTransaction,
     entity_ids: &[i64],
-) -> AppResult<Vec<i64>> {
+) -> DbResult<Vec<i64>> {
     if entity_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -233,7 +233,7 @@ pub(super) async fn version_membership_locked(
     tx: &DatabaseTransaction,
     entities: &[i64],
     locked: &[i64],
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     let missing = MediaVersions::find()
         .select_only()
         .column(VerCol::Id)
@@ -252,7 +252,7 @@ pub(super) async fn pin_version_libraries(
     tx: &DatabaseTransaction,
     ids: &[i64],
     destination: Option<i64>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let mut libraries = MediaVersions::find()
         .select_only()
         .column(VerCol::LibraryId)
@@ -267,7 +267,7 @@ pub(super) async fn pin_version_libraries(
     if let Some(id) = destination
         && !pinned.contains(&id)
     {
-        return Err(AppError::NotFound(format!("Library {id} not found")));
+        return Err(DbError::NotFound(format!("Library {id} not found")));
     }
     Ok(())
 }
@@ -288,7 +288,7 @@ pub(super) async fn lock_version_families(
     tx: &DatabaseTransaction,
     ids: &[i64],
     parent_ids: &[i64],
-) -> AppResult<Vec<LockedVersion>> {
+) -> DbResult<Vec<LockedVersion>> {
     let families = Query::select()
         .column(VerCol::EntityId)
         .from(MediaVersions)
@@ -317,7 +317,7 @@ pub(super) async fn lock_version_families(
 pub(super) async fn begin_version_change(
     db: &DatabaseConnection,
     ids: &[i64],
-) -> AppResult<DatabaseTransaction> {
+) -> DbResult<DatabaseTransaction> {
     loop {
         let tx = db.begin().await.map_err(orm_err)?;
         pin_version_libraries(&tx, ids, None).await?;
@@ -334,7 +334,7 @@ pub(super) async fn begin_version_change(
     }
 }
 
-async fn inserted_id(tx: &DatabaseTransaction, insert: &InsertStatement) -> AppResult<i64> {
+async fn inserted_id(tx: &DatabaseTransaction, insert: &InsertStatement) -> DbResult<i64> {
     tx.query_one(insert)
         .await
         .map_err(orm_err)?
@@ -348,7 +348,7 @@ async fn inserted_id(tx: &DatabaseTransaction, insert: &InsertStatement) -> AppR
 pub(super) async fn create_provisional_entity(
     tx: &DatabaseTransaction,
     source_entity_id: i64,
-) -> AppResult<i64> {
+) -> DbResult<i64> {
     let local = [
         EntCol::Name,
         EntCol::SortName,
@@ -379,7 +379,7 @@ pub(super) async fn create_provisional_entity(
                 .chain([EntCol::DateCreated, EntCol::DateModified]),
         )
         .select_from(source)
-        .map_err(|err| AppError::InternalError(err.to_string()))?
+        .map_err(|err| DbError::InternalError(err.to_string()))?
         .returning_col(EntCol::Id);
     inserted_id(tx, &insert).await
 }
@@ -389,7 +389,7 @@ pub(super) async fn move_presentation_to_entity(
     presentation_id: i64,
     current_entity_id: i64,
     target_entity_id: i64,
-) -> AppResult<Option<String>> {
+) -> DbResult<Option<String>> {
     if current_entity_id == target_entity_id {
         return Ok(None);
     }
@@ -411,7 +411,7 @@ pub(super) async fn move_presentation_to_entity(
         .take();
     let moved = tx.execute(&versions).await.map_err(orm_err)?;
     if moved.rows_affected() == 0 {
-        return Err(AppError::InternalError(
+        return Err(DbError::InternalError(
             "Presentation changed while updating canonical metadata".into(),
         ));
     }
@@ -423,7 +423,7 @@ pub(super) async fn split_version_into_singleton_presentation(
     version_id: i64,
     source_presentation_id: i64,
     source_entity_id: i64,
-) -> AppResult<(i64, i64)> {
+) -> DbResult<(i64, i64)> {
     let entity_id = create_provisional_entity(tx, source_entity_id).await?;
     let source = Query::select()
         .expr(Expr::val(entity_id))
@@ -437,7 +437,7 @@ pub(super) async fn split_version_into_singleton_presentation(
         .into_table(Presentations)
         .columns([PresCol::EntityId, PresCol::LibraryId, PresCol::SourceGroup])
         .select_from(source)
-        .map_err(|err| AppError::InternalError(err.to_string()))?
+        .map_err(|err| DbError::InternalError(err.to_string()))?
         .returning_col(PresCol::Id);
     let presentation_id = inserted_id(tx, &insert).await?;
     let update = Query::update()
@@ -451,7 +451,7 @@ pub(super) async fn split_version_into_singleton_presentation(
         .and_where(VerCol::EntityId.eq(source_entity_id))
         .take();
     if tx.execute(&update).await.map_err(orm_err)?.rows_affected() != 1 {
-        return Err(AppError::InternalError(
+        return Err(DbError::InternalError(
             "Media version changed while splitting a source package".into(),
         ));
     }
@@ -461,7 +461,7 @@ pub(super) async fn split_version_into_singleton_presentation(
 pub(super) async fn required_entity_id_for_version_tx(
     tx: &DatabaseTransaction,
     version_id: i64,
-) -> AppResult<i64> {
+) -> DbResult<i64> {
     MediaVersions::find_by_id(version_id)
         .select_only()
         .column(VerCol::EntityId)
@@ -475,7 +475,7 @@ pub(super) async fn required_entity_id_for_version_tx(
 pub(super) async fn clear_entity_provider_identity_tx(
     tx: &DatabaseTransaction,
     entity_id: i64,
-) -> AppResult<()> {
+) -> DbResult<()> {
     media_entity_provider_ids::Entity::delete_many()
         .filter(media_entity_provider_ids::Column::EntityId.eq(entity_id))
         .exec(tx)
@@ -499,7 +499,7 @@ pub(super) async fn migrate_version_references(
     tx: &DatabaseTransaction,
     old_ids: &[i64],
     new_ids: &[i64],
-) -> AppResult<()> {
+) -> DbResult<()> {
     if old_ids.is_empty() {
         return Ok(());
     }
@@ -1057,11 +1057,11 @@ mod tests {
         );
         assert!(
             matches!(move_presentation_to_entity(&tx, -1, f.entity, -1).await,
-            Err(AppError::InternalError(s)) if s == "Presentation changed while updating canonical metadata")
+            Err(DbError::InternalError(s)) if s == "Presentation changed while updating canonical metadata")
         );
         assert!(
             matches!(split_version_into_singleton_presentation(&tx, -1, f.presentation, f.entity).await,
-            Err(AppError::InternalError(s)) if s == "Media version changed while splitting a source package")
+            Err(DbError::InternalError(s)) if s == "Media version changed while splitting a source package")
         );
         tx.rollback().await?;
         libraries::Entity::delete_by_id(f.library).exec(&db).await?;

@@ -2,13 +2,13 @@
 
 use std::collections::HashMap;
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json,
     extract::{Extension, Path, State},
     http::StatusCode,
     response::IntoResponse,
 };
-use emby_core::error::{AppError, AppResult};
 use emby_dto::base_item::BaseItemPerson;
 use serde_json::{Map, Value};
 
@@ -25,7 +25,7 @@ pub(super) async fn update_item_handler(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     body: Option<Json<serde_json::Value>>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     // Emby's unregistered /Items/SyncMediaInfo path falls through here. With
     // no JSON body it resolves the literal path as an item ID before body
@@ -34,7 +34,7 @@ pub(super) async fn update_item_handler(
         if id == "SyncMediaInfo" {
             return parse_update_item_resource_id(&id).map(|_| StatusCode::NO_CONTENT);
         }
-        return Err(AppError::PlainText {
+        return Err(ApiError::PlainText {
             status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
             message: "Expected request with `Content-Type: application/json`".into(),
         });
@@ -214,29 +214,29 @@ fn canonical_credit(
     entry: &Value,
     identities: &HashMap<i64, String>,
     fallbacks: &HashMap<String, &str>,
-) -> AppResult<Value> {
+) -> ApiResult<Value> {
     let mut fields = entry
         .as_object()
         .cloned()
-        .ok_or_else(|| AppError::ValidationError("People must contain person objects".into()))?;
+        .ok_or_else(|| ApiError::ValidationError("People must contain person objects".into()))?;
     // Only the repository can populate the public ID and portrait caches.
     fields.remove("PublicId");
     fields.remove("PrimaryImageTag");
     let key = match (decimal_person_id(entry), &entry["Id"]) {
         (Some(id), _) => identities
             .get(&id)
-            .ok_or_else(|| AppError::ValidationError(format!("Unknown person ID {id}")))?
+            .ok_or_else(|| ApiError::ValidationError(format!("Unknown person ID {id}")))?
             .as_str(),
         (_, Value::String(id))
             if !id.trim().is_empty() && id.trim().bytes().all(|c| c.is_ascii_digit()) =>
         {
-            return Err(AppError::ValidationError(
+            return Err(ApiError::ValidationError(
                 "Person ID is out of range".into(),
             ));
         }
         (_, Value::String(id)) => fallbacks.get(id.trim()).copied().unwrap_or(id.trim()),
         (_, Value::Null) => return Ok(Value::Object(fields)),
-        _ => return Err(AppError::ValidationError("Invalid person ID".into())),
+        _ => return Err(ApiError::ValidationError("Invalid person ID".into())),
     };
     fields.insert("Id".into(), Value::String(key.to_owned()));
     Ok(Value::Object(fields))
@@ -249,7 +249,7 @@ pub(super) fn restore_item_credits(
     stored: &Value,
     incoming: &[Value],
     identities: &HashMap<i64, String>,
-) -> AppResult<Value> {
+) -> ApiResult<Value> {
     let mut originals = Vec::new();
     let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
     for original in stored.as_array().into_iter().flatten() {
@@ -314,8 +314,8 @@ pub(super) fn restore_item_credits(
     Ok(Value::Array(result))
 }
 
-pub(super) fn update_item_type_error(body: &Value) -> AppError {
-    AppError::PlainText {
+pub(super) fn update_item_type_error(body: &Value) -> ApiError {
+    ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: format!(
             "Type definitions should start with a '{{', expecting serialized type 'UpdateItem', got string starting with: {body}"
@@ -323,7 +323,7 @@ pub(super) fn update_item_type_error(body: &Value) -> AppError {
     }
 }
 
-pub(super) fn parse_update_item_resource_id(id: &str) -> AppResult<i64> {
+pub(super) fn parse_update_item_resource_id(id: &str) -> ApiResult<i64> {
     if let Some(uid) = parse_media_id(id) {
         return Ok(uid);
     }
@@ -333,12 +333,12 @@ pub(super) fn parse_update_item_resource_id(id: &str) -> AppResult<i64> {
     Err(emby_guid_format_error())
 }
 
-pub(super) fn optional_i32_field(body: &Value, field: &str) -> AppResult<Option<i32>> {
+pub(super) fn optional_i32_field(body: &Value, field: &str) -> ApiResult<Option<i32>> {
     body.get(field)
         .and_then(Value::as_i64)
         .map(|value| {
             i32::try_from(value).map_err(|_| {
-                AppError::ValidationError(format!("{field} is outside the supported range"))
+                ApiError::ValidationError(format!("{field} is outside the supported range"))
             })
         })
         .transpose()

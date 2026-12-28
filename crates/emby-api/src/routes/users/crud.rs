@@ -8,7 +8,7 @@ use std::net::{IpAddr, SocketAddr};
 
 pub(super) async fn get_public_users(
     State(state): State<ApiState>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let rows = emby_db::repo::users::get_public(&state.db).await?;
     let items = user_rows_to_emby_json(&state, &rows, false).await?;
     Ok(Json(items))
@@ -17,7 +17,7 @@ pub(super) async fn get_public_users(
 pub(super) async fn get_users(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
     let rows = emby_db::repo::users::get_all(&state.db).await?;
     let items = user_rows_to_emby_json(&state, &rows, true).await?;
@@ -98,7 +98,7 @@ pub(super) async fn query_users(
     State(state): State<ApiState>,
     Extension(user): Extension<AuthenticatedUser>,
     Query(params): Query<UserQueryParams>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_server_feature(&state, &user, "ManageServer").await?;
     let rows = filter_user_rows(emby_db::repo::users::get_all(&state.db).await?, &params);
     let total = rows.len();
@@ -114,18 +114,18 @@ pub(super) async fn get_user_item_access(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(params): Query<UserQueryParams>,
-) -> AppResult<axum::response::Response> {
-    let item_id = params.item_id.ok_or_else(|| AppError::PlainText {
+) -> ApiResult<axum::response::Response> {
+    let item_id = params.item_id.ok_or_else(|| ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "Object reference not set to an instance of an object.".into(),
     })?;
     if !is_well_formed_media_id(&item_id) {
-        return Err(AppError::PlainText {
+        return Err(ApiError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "Unrecognized Guid format.".into(),
         });
     }
-    let resolved_item_id = parse_media_id(&item_id).ok_or_else(|| AppError::PlainText {
+    let resolved_item_id = parse_media_id(&item_id).ok_or_else(|| ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "Object reference not set to an instance of an object.".into(),
     })?;
@@ -133,13 +133,13 @@ pub(super) async fn get_user_item_access(
         .await?
         .is_none()
     {
-        return Err(AppError::PlainText {
+        return Err(ApiError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "Object reference not set to an instance of an object.".into(),
         });
     }
     if auth.user_id.is_nil() {
-        return Err(AppError::PlainText {
+        return Err(ApiError::PlainText {
             status: StatusCode::BAD_REQUEST,
             message: "Value cannot be null. (Parameter 'user')".into(),
         });
@@ -148,7 +148,7 @@ pub(super) async fn get_user_item_access(
     // Plain video-library media cannot carry Emby's per-item share grants.
     // The reference server rejects the read even for an administrator session;
     // success requires a separately provisioned shared-media fixture.
-    Err(AppError::PlainText {
+    Err(ApiError::PlainText {
         status: StatusCode::FORBIDDEN,
         message: "您没有被授予管理此内容的访问权限。请要求您的服务器管理员授予您适当的访问权限。"
             .into(),
@@ -159,7 +159,7 @@ pub(super) async fn get_user_prefixes(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(params): Query<UserQueryParams>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
     let rows = filter_user_rows(emby_db::repo::users::get_all(&state.db).await?, &params);
     let mut prefixes: Vec<Value> = rows
@@ -211,9 +211,9 @@ pub(super) struct StoredPasswordResetPin {
 pub(super) const PASSWORD_RESET_MAX_ATTEMPTS: u8 = 10;
 const FORGOT_PASSWORD_RATE_LIMIT_BUCKET: &str = "forgot-password-pin";
 
-fn forgot_password_rate_limit_error(retry_after: std::time::Duration) -> AppError {
+fn forgot_password_rate_limit_error(retry_after: std::time::Duration) -> ApiError {
     let retry_after_secs = retry_after.as_secs().max(1);
-    AppError::TooManyRequests {
+    ApiError::TooManyRequests {
         message: format!(
             "Too many password reset attempts. Please try again in {retry_after_secs} seconds."
         ),
@@ -232,7 +232,7 @@ async fn resolve_password_reset_rate_limit_ip(
     client_ip.filter(|_| !is_lan)
 }
 
-async fn hash_password_off_thread(state: &ApiState, password: &str) -> AppResult<String> {
+async fn hash_password_off_thread(state: &ApiState, password: &str) -> ApiResult<String> {
     if password.is_empty() {
         return Ok(String::new());
     }
@@ -243,14 +243,15 @@ async fn hash_password_off_thread(state: &ApiState, password: &str) -> AppResult
         password_hash_for(&password)
     })
     .await
-    .map_err(|error| AppError::InternalError(format!("Password hashing task failed: {error}")))?
+    .map_err(|error| ApiError::InternalError(format!("Password hashing task failed: {error}")))?
+    .map_err(Into::into)
 }
 
 async fn revoke_user_sessions(
     state: &ApiState,
     user_id: Uuid,
     keep_session_id: Option<&str>,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let revoked =
         emby_db::repo::sessions::revoke_for_user_except(&state.db, user_id, keep_session_id)
             .await?;
@@ -321,7 +322,7 @@ pub(super) async fn forgot_password(
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<ForgotPasswordBody>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let rate_limit_ip = resolve_password_reset_rate_limit_ip(&state, &headers, connect_info).await;
     if let Some(ip) = rate_limit_ip {
         if let Err(retry_after) = state
@@ -360,7 +361,7 @@ pub(super) async fn forgot_password(
 
     let now = chrono::Utc::now();
     let mut stored_pin: Option<StoredPasswordResetPin> = None;
-    emby_db::repo::users::update_password_reset_pin_state(&state.db, |existing| {
+    emby_db::repo::users::update_password_reset_pin_state(&state.db, |existing| -> ApiResult<_> {
         let active = existing
             .and_then(|raw| serde_json::from_str::<StoredPasswordResetPin>(&raw).ok())
             .filter(|stored| {
@@ -378,13 +379,13 @@ pub(super) async fn forgot_password(
             }
         });
         let encoded = serde_json::to_string(&stored)
-            .map_err(|e| AppError::InternalError(format!("Password reset state failed: {e}")))?;
+            .map_err(|e| ApiError::InternalError(format!("Password reset state failed: {e}")))?;
         stored_pin = Some(stored);
         Ok(encoded)
     })
     .await?;
     let stored =
-        stored_pin.ok_or_else(|| AppError::InternalError("Password reset state missing".into()))?;
+        stored_pin.ok_or_else(|| ApiError::InternalError("Password reset state missing".into()))?;
 
     let pin = &stored.pin;
     let expiration = password_reset_expiration(&stored).unwrap_or(fake_expiration);
@@ -392,7 +393,7 @@ pub(super) async fn forgot_password(
     let pin_file = state.config.data_dir.join("passwordreset.txt");
     if let Some(parent) = pin_file.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(|e| {
-            AppError::InternalError(format!("Create password reset dir failed: {e}"))
+            ApiError::InternalError(format!("Create password reset dir failed: {e}"))
         })?;
     }
     let contents = format!(
@@ -401,7 +402,7 @@ pub(super) async fn forgot_password(
     );
     tokio::fs::write(&pin_file, contents)
         .await
-        .map_err(|e| AppError::InternalError(format!("Write password reset PIN failed: {e}")))?;
+        .map_err(|e| ApiError::InternalError(format!("Write password reset PIN failed: {e}")))?;
 
     Ok(Json(json!({
         "Action": "PinCode",
@@ -415,7 +416,7 @@ pub(super) async fn redeem_forgot_password_pin(
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<ForgotPasswordPinBody>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let rate_limit_ip = resolve_password_reset_rate_limit_ip(&state, &headers, connect_info).await;
     if let Some(ip) = rate_limit_ip
         && let Err(retry_after) = state
@@ -427,35 +428,40 @@ pub(super) async fn redeem_forgot_password_pin(
 
     let entered_pin = body.pin.as_deref().map(str::trim).unwrap_or_default();
     let mut reset_user_ids: Vec<Uuid> = Vec::new();
-    let result = emby_db::repo::users::redeem_password_reset_pin_state(&state.db, |raw| {
-        let mut stored: StoredPasswordResetPin = match serde_json::from_str(&raw) {
-            Ok(stored) => stored,
-            Err(_) => return Ok(emby_db::repo::users::PasswordResetRedeemDecision::InvalidDelete),
-        };
-        let expired =
-            password_reset_expiration(&stored).is_none_or(|expires| expires <= chrono::Utc::now());
-        if entered_pin.is_empty()
-            || !password_reset_pin_matches(&stored.pin, entered_pin)
-            || expired
-        {
-            stored.failed_attempts = stored.failed_attempts.saturating_add(1);
-            if expired || stored.failed_attempts >= PASSWORD_RESET_MAX_ATTEMPTS {
-                return Ok(emby_db::repo::users::PasswordResetRedeemDecision::InvalidDelete);
+    let result =
+        emby_db::repo::users::redeem_password_reset_pin_state(&state.db, |raw| -> ApiResult<_> {
+            let mut stored: StoredPasswordResetPin = match serde_json::from_str(&raw) {
+                Ok(stored) => stored,
+                Err(_) => {
+                    return Ok(emby_db::repo::users::PasswordResetRedeemDecision::InvalidDelete);
+                }
+            };
+            let expired = password_reset_expiration(&stored)
+                .is_none_or(|expires| expires <= chrono::Utc::now());
+            if entered_pin.is_empty()
+                || !password_reset_pin_matches(&stored.pin, entered_pin)
+                || expired
+            {
+                stored.failed_attempts = stored.failed_attempts.saturating_add(1);
+                if expired || stored.failed_attempts >= PASSWORD_RESET_MAX_ATTEMPTS {
+                    return Ok(emby_db::repo::users::PasswordResetRedeemDecision::InvalidDelete);
+                }
+                let encoded = serde_json::to_string(&stored).map_err(|error| {
+                    ApiError::InternalError(format!("Password reset state failed: {error}"))
+                })?;
+                return Ok(
+                    emby_db::repo::users::PasswordResetRedeemDecision::FailedUpdate(encoded),
+                );
             }
-            let encoded = serde_json::to_string(&stored).map_err(|error| {
-                AppError::InternalError(format!("Password reset state failed: {error}"))
-            })?;
-            return Ok(emby_db::repo::users::PasswordResetRedeemDecision::FailedUpdate(encoded));
-        }
-        let target_ids: Vec<Uuid> = stored
-            .user_ids
-            .iter()
-            .filter_map(|id| Uuid::parse_str(id).ok())
-            .collect();
-        reset_user_ids = target_ids.clone();
-        Ok(emby_db::repo::users::PasswordResetRedeemDecision::ClearPasswords(target_ids))
-    })
-    .await?;
+            let target_ids: Vec<Uuid> = stored
+                .user_ids
+                .iter()
+                .filter_map(|id| Uuid::parse_str(id).ok())
+                .collect();
+            reset_user_ids = target_ids.clone();
+            Ok(emby_db::repo::users::PasswordResetRedeemDecision::ClearPasswords(target_ids))
+        })
+        .await?;
 
     match result {
         emby_db::repo::users::PasswordResetRedeemResult::NoActivePin
@@ -508,12 +514,12 @@ pub(super) async fn get_user(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let uid = parse_user_uuid(&user_id)?;
     require_user_scope(&auth, uid, "access")?;
     let row = emby_db::repo::users::get_by_id(&state.db, uid)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?;
+        .ok_or_else(|| ApiError::NotFound(format!("User {user_id} not found")))?;
     let user = user_row_to_emby_json_with_state(&state, &row, true).await?;
     Ok(Json(user))
 }
@@ -530,12 +536,12 @@ pub(super) async fn update_user(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id): Path<String>,
     Json(body): Json<UpdateUserBody>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let uid = parse_user_uuid(&user_id)?;
     if !auth.is_admin && auth.user_id != uid {
-        return Err(AppError::Forbidden("Cannot update another user".into()));
+        return Err(ApiError::Forbidden("Cannot update another user".into()));
     }
-    let configuration = body.configuration.ok_or_else(|| AppError::PlainText {
+    let configuration = body.configuration.ok_or_else(|| ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "Object reference not set to an instance of an object.".into(),
     })?;
@@ -543,13 +549,13 @@ pub(super) async fn update_user(
         Some(name) => {
             let name = name.trim().to_string();
             if name.is_empty() {
-                return Err(AppError::ValidationError("Name is required".into()));
+                return Err(ApiError::ValidationError("Name is required".into()));
             }
             if emby_db::repo::users::get_by_name(&state.db, &name)
                 .await?
                 .is_some_and(|user| user.id != uid)
             {
-                return Err(AppError::ValidationError(format!(
+                return Err(ApiError::ValidationError(format!(
                     "User '{name}' already exists"
                 )));
             }
@@ -565,7 +571,7 @@ pub(super) async fn update_user(
     )
     .await?
     {
-        return Err(AppError::NotFound(format!("User {user_id} not found")));
+        return Err(ApiError::NotFound(format!("User {user_id} not found")));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -574,24 +580,24 @@ pub(super) async fn delete_user(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let uid = parse_user_uuid(&user_id)?;
     if !auth.user_id.is_nil() && auth.user_id == uid {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "Cannot delete the current user".into(),
         ));
     }
     let row = emby_db::repo::users::get_by_id(&state.db, uid)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?;
+        .ok_or_else(|| ApiError::NotFound(format!("User {user_id} not found")))?;
     let removed_images = match emby_db::repo::users::delete_guarded(&state.db, uid).await? {
         emby_db::repo::users::DeleteUserResult::Deleted(images) => images,
         emby_db::repo::users::DeleteUserResult::NotFound => {
-            return Err(AppError::NotFound(format!("User {user_id} not found")));
+            return Err(ApiError::NotFound(format!("User {user_id} not found")));
         }
         emby_db::repo::users::DeleteUserResult::LastActiveAdmin => {
-            return Err(AppError::ValidationError(
+            return Err(ApiError::ValidationError(
                 "There must be at least one active administrator".into(),
             ));
         }
@@ -628,14 +634,14 @@ pub(super) fn user_copy_option_requested(options: &[String], expected: &str) -> 
         .any(|option| option.trim().eq_ignore_ascii_case(expected))
 }
 
-async fn validate_new_user_name<'a>(state: &ApiState, name: Option<&'a str>) -> AppResult<&'a str> {
-    let name = name.ok_or_else(|| AppError::ValidationError("Name is required".into()))?;
+async fn validate_new_user_name<'a>(state: &ApiState, name: Option<&'a str>) -> ApiResult<&'a str> {
+    let name = name.ok_or_else(|| ApiError::ValidationError("Name is required".into()))?;
     let name = name.trim();
     if name.is_empty() {
-        return Err(AppError::ValidationError("Name is required".into()));
+        return Err(ApiError::ValidationError("Name is required".into()));
     }
     if emby_db::repo::users::name_exists(&state.db, name).await? {
-        return Err(AppError::ValidationError(format!(
+        return Err(ApiError::ValidationError(format!(
             "User '{name}' already exists"
         )));
     }
@@ -649,7 +655,7 @@ async fn finish_user_creation(
     policy: &Value,
     configuration: &Value,
     copy_from: Option<Uuid>,
-) -> AppResult<(StatusCode, Json<Value>)> {
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let row = emby_db::repo::users::create_with_optional_playstate_copy(
         &state.db,
         name,
@@ -669,7 +675,7 @@ pub(super) async fn create_user(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<CreateUserBody>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let name = validate_new_user_name(&state, body.name.as_deref()).await?;
     let copy_options = body.user_copy_options.unwrap_or_default();
@@ -680,7 +686,7 @@ pub(super) async fn create_user(
     {
         Some(source_user_id) => {
             let source_user_id =
-                Uuid::parse_str(source_user_id).map_err(|_| AppError::PlainText {
+                Uuid::parse_str(source_user_id).map_err(|_| ApiError::PlainText {
                     status: StatusCode::INTERNAL_SERVER_ERROR,
                     message: "Unrecognized Guid format.".into(),
                 })?;
@@ -731,7 +737,7 @@ pub(super) async fn create_linlang_user(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<CreateLinlangUserBody>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let name = validate_new_user_name(&state, body.name.as_deref()).await?;
     let hash = match body.password.as_deref() {
@@ -739,7 +745,7 @@ pub(super) async fn create_linlang_user(
         _ => String::new(),
     };
     if !hash.is_empty() && emby_db::repo::users::name_exists(&state.db, name).await? {
-        return Err(AppError::ValidationError(format!(
+        return Err(ApiError::ValidationError(format!(
             "User '{name}' already exists"
         )));
     }
@@ -763,16 +769,16 @@ pub(super) async fn change_password(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id): Path<String>,
     Json(body): Json<ChangePasswordBody>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let uid = parse_user_uuid(&user_id)?;
     if !auth.is_admin && auth.user_id != uid {
-        return Err(AppError::Forbidden(
+        return Err(ApiError::Forbidden(
             "Cannot change another user's password".into(),
         ));
     }
     let row = emby_db::repo::users::get_by_id(&state.db, uid)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?;
+        .ok_or_else(|| ApiError::NotFound(format!("User {user_id} not found")))?;
 
     // Non-admins must verify current password
     if !auth.is_admin {
@@ -782,7 +788,7 @@ pub(super) async fn change_password(
             .or(body.current_password.as_deref())
             .unwrap_or("");
         if !verify_password_off_thread(&state, current, &row.password_hash).await? {
-            return Err(AppError::Unauthorized(
+            return Err(ApiError::Unauthorized(
                 "Current password is incorrect".into(),
             ));
         }
@@ -813,7 +819,7 @@ pub(super) async fn change_password(
 pub(super) async fn get_user_policy_not_found(
     Path(user_id): Path<String>,
 ) -> axum::response::Response {
-    AppError::PlainText {
+    ApiError::PlainText {
         status: StatusCode::NOT_FOUND,
         message: format!("找不到文件 “/Users/{user_id}/Policy” 。"),
     }
@@ -823,7 +829,7 @@ pub(super) async fn get_user_policy_not_found(
 pub(super) async fn get_user_configuration_not_found(
     Path(user_id): Path<String>,
 ) -> axum::response::Response {
-    AppError::PlainText {
+    ApiError::PlainText {
         status: StatusCode::NOT_FOUND,
         message: format!("找不到文件 “/Users/{user_id}/Configuration” 。"),
     }
@@ -835,7 +841,7 @@ pub(super) async fn update_user_policy(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id): Path<String>,
     Json(mut body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let uid = parse_user_uuid(&user_id)?;
     if let Some(policy) = body.as_object_mut() {
@@ -875,10 +881,10 @@ pub(super) async fn update_user_policy(
     {
         emby_db::repo::users::UpdateUserPolicyResult::Updated(row) => row,
         emby_db::repo::users::UpdateUserPolicyResult::NotFound => {
-            return Err(AppError::NotFound(format!("User {user_id} not found")));
+            return Err(ApiError::NotFound(format!("User {user_id} not found")));
         }
         emby_db::repo::users::UpdateUserPolicyResult::LastActiveAdmin => {
-            return Err(AppError::ValidationError(
+            return Err(ApiError::ValidationError(
                 "There must be at least one active administrator".into(),
             ));
         }
@@ -925,7 +931,7 @@ pub(super) async fn update_user_configuration(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id): Path<String>,
     Json(body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     save_configuration(&state, &auth, &user_id, ConfigurationUpdate::Replace(&body)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -934,11 +940,11 @@ pub(crate) fn require_user_scope(
     auth: &AuthenticatedUser,
     uid: Uuid,
     action: &str,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     if auth.is_admin || auth.user_id == uid {
         Ok(())
     } else {
-        Err(AppError::Forbidden(format!(
+        Err(ApiError::Forbidden(format!(
             "Cannot {action} another user's data"
         )))
     }
@@ -947,10 +953,10 @@ pub(crate) fn require_user_scope(
 pub(super) async fn user_config_object(
     state: &ApiState,
     uid: Uuid,
-) -> AppResult<(emby_db::models::UserRow, serde_json::Map<String, Value>)> {
+) -> ApiResult<(emby_db::models::UserRow, serde_json::Map<String, Value>)> {
     let row = emby_db::repo::users::get_by_id(&state.db, uid)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("User {uid} not found")))?;
+        .ok_or_else(|| ApiError::NotFound(format!("User {uid} not found")))?;
     let object = row.configuration.as_object().cloned().unwrap_or_default();
     Ok((row, object))
 }
@@ -959,13 +965,13 @@ async fn mutate_user_config_object(
     state: &ApiState,
     uid: Uuid,
     edit: impl FnOnce(&mut serde_json::Map<String, Value>),
-) -> AppResult<StatusCode> {
+) -> ApiResult<StatusCode> {
     let updated = emby_db::repo::users::update_configuration_with(&state.db, uid, |config| {
         edit(ensure_json_object(config));
     })
     .await?;
     if !updated {
-        return Err(AppError::NotFound(format!("User {uid} not found")));
+        return Err(ApiError::NotFound(format!("User {uid} not found")));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -975,7 +981,7 @@ pub(super) async fn connect_link_user(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id): Path<String>,
     Json(body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let uid = parse_user_uuid(&user_id)?;
     mutate_user_config_object(&state, uid, |config| {
@@ -988,7 +994,7 @@ pub(super) async fn connect_unlink_user(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let uid = parse_user_uuid(&user_id)?;
     mutate_user_config_object(&state, uid, |config| {
@@ -1003,14 +1009,14 @@ pub(super) async fn clear_track_selections(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id, track_type)): Path<(String, String)>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let uid = parse_user_uuid(&user_id)?;
     require_user_scope(&auth, uid, "clear")?;
     if emby_db::repo::users::get_by_id(&state.db, uid)
         .await?
         .is_none()
     {
-        return Err(AppError::NotFound(format!("User {user_id} not found")));
+        return Err(ApiError::NotFound(format!("User {user_id} not found")));
     }
     let track_filter = match track_type.to_ascii_lowercase().as_str() {
         "audio" => Some("audio"),
@@ -1025,7 +1031,7 @@ pub(super) async fn get_typed_setting(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id, key)): Path<(String, String)>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let uid = parse_user_uuid(&user_id)?;
     require_user_scope(&auth, uid, "read")?;
     let (_row, config) = user_config_object(&state, uid).await?;
@@ -1043,7 +1049,7 @@ pub(super) async fn update_typed_setting(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id, key)): Path<(String, String)>,
     body: axum::body::Bytes,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let uid = parse_user_uuid(&user_id)?;
     require_user_scope(&auth, uid, "update")?;
     let setting_value = if body.is_empty() {
@@ -1065,7 +1071,7 @@ pub(super) async fn update_user_configuration_partial(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id): Path<String>,
     Json(body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     save_configuration(&state, &auth, &user_id, ConfigurationUpdate::Patch(&body)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1075,15 +1081,15 @@ async fn save_configuration(
     auth: &AuthenticatedUser,
     user_id: &str,
     update: ConfigurationUpdate<'_>,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let uid = parse_user_uuid(user_id)?;
     if !auth.is_admin && auth.user_id != uid {
-        return Err(AppError::Forbidden(
+        return Err(ApiError::Forbidden(
             "Cannot update another user's configuration".into(),
         ));
     }
     if !update_configuration(state, uid, None, update).await? {
-        return Err(AppError::NotFound(format!("User {user_id} not found")));
+        return Err(ApiError::NotFound(format!("User {user_id} not found")));
     }
     Ok(())
 }

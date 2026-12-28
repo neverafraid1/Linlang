@@ -6,7 +6,7 @@
 //! primary keys directly from `emby_public_media_id_seq` (`START WITH 10`),
 //! eliminating the historical `UUID <-> public_id` translation middleware.
 
-use emby_core::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult};
 use emby_core::state::{AppState, MediaResourceKind};
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use std::fmt;

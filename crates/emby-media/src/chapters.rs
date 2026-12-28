@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use emby_core::error::{AppError, AppResult};
+use crate::error::{MediaError, MediaResult};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -35,7 +35,7 @@ pub struct ChapterInfo {
 async fn probe_chapters_and_hdr(
     ffprobe_path: &Path,
     media_path: &Path,
-) -> AppResult<(Vec<ChapterInfo>, bool)> {
+) -> MediaResult<(Vec<ChapterInfo>, bool)> {
     let mut command = media_command(ffprobe_path);
     command
         .args([
@@ -51,8 +51,8 @@ async fn probe_chapters_and_hdr(
         .arg(media_path);
     let output = tokio::time::timeout(FFPROBE_TIMEOUT, command.output())
         .await
-        .map_err(|_| AppError::InternalError("ffprobe chapter scan timed out".into()))?
-        .map_err(|e| AppError::InternalError(format!("ffprobe failed: {e}")))?;
+        .map_err(|_| MediaError::InternalError("ffprobe chapter scan timed out".into()))?
+        .map_err(|e| MediaError::InternalError(format!("ffprobe failed: {e}")))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -70,11 +70,11 @@ async fn probe_chapters_and_hdr(
                 media_path.display()
             )
         };
-        return Err(AppError::InternalError(message));
+        return Err(MediaError::InternalError(message));
     }
 
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|error| {
-        AppError::InternalError(format!("ffprobe returned invalid chapter JSON: {error}"))
+        MediaError::InternalError(format!("ffprobe returned invalid chapter JSON: {error}"))
     })?;
 
     let is_hdr = ffprobe_json_has_hdr_video(&json);
@@ -238,7 +238,7 @@ pub async fn extract_chapter_images(
     cache_dir: &Path,
     item_id: i64,
     cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
-) -> AppResult<Vec<ChapterInfo>> {
+) -> MediaResult<Vec<ChapterInfo>> {
     let (mut chapters, is_hdr) = probe_chapters_and_hdr(ffprobe_path, media_path).await?;
 
     if chapters.is_empty() {
@@ -247,7 +247,7 @@ pub async fn extract_chapter_images(
 
     let out_dir = cache_dir.join("chapters").join(item_id.to_string());
     tokio::fs::create_dir_all(&out_dir).await.map_err(|e| {
-        AppError::IoError(std::io::Error::new(
+        MediaError::IoError(std::io::Error::new(
             e.kind(),
             format!("Cannot create chapter dir: {e}"),
         ))
@@ -268,7 +268,7 @@ pub async fn extract_chapter_images(
         let img_path = out_dir.join(format!("chapter_{:04}.jpg", chapter.index));
 
         if tokio::fs::try_exists(&img_path).await.map_err(|error| {
-            AppError::IoError(std::io::Error::new(
+            MediaError::IoError(std::io::Error::new(
                 error.kind(),
                 format!(
                     "Cannot inspect chapter image {}: {error}",

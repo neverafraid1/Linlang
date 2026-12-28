@@ -72,7 +72,7 @@ impl TranscodeManager {
         item_id: &str,
         user_id: &str,
         segment_name: &str,
-    ) -> AppResult<Option<PathBuf>> {
+    ) -> MediaResult<Option<PathBuf>> {
         self.segment_path(segment_name, user_id, |access| access.item_id == item_id)
             .await
     }
@@ -87,7 +87,7 @@ impl TranscodeManager {
         user_id: &str,
         access_epoch: u64,
         segment_name: &str,
-    ) -> AppResult<Option<PathBuf>> {
+    ) -> MediaResult<Option<PathBuf>> {
         self.segment_path(segment_name, user_id, |access| {
             matches_segment_binding(
                 &access.requested_item_id,
@@ -105,7 +105,7 @@ impl TranscodeManager {
         name: &str,
         user_id: &str,
         allowed: impl FnOnce(&HlsAccessContext) -> bool,
-    ) -> AppResult<Option<PathBuf>> {
+    ) -> MediaResult<Option<PathBuf>> {
         let Some(segment) = HlsSegmentName::parse(name) else {
             return Ok(None);
         };
@@ -124,7 +124,7 @@ impl TranscodeManager {
         match tokio::fs::try_exists(&path).await {
             Ok(true) => Ok(Some(path)),
             Ok(false) => Ok(None),
-            Err(error) => Err(AppError::IoError(std::io::Error::new(
+            Err(error) => Err(MediaError::IoError(std::io::Error::new(
                 error.kind(),
                 format!("Cannot inspect HLS segment {}: {error}", path.display()),
             ))),

@@ -63,7 +63,10 @@ fn opensubtitles_errors_map_to_local_http_statuses() {
     })
     .err()
     .expect("invalid proxy must fail");
-    assert_eq!(bad_proxy.into_response().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        ApiError::from(bad_proxy).into_response().status(),
+        StatusCode::BAD_REQUEST
+    );
 
     for (upstream, expected) in [
         (StatusCode::UNAUTHORIZED, StatusCode::BAD_REQUEST),
@@ -75,7 +78,7 @@ fn opensubtitles_errors_map_to_local_http_statuses() {
         (StatusCode::INTERNAL_SERVER_ERROR, StatusCode::BAD_GATEWAY),
     ] {
         let error = classify_opensubtitles_http_status("search", upstream);
-        assert_eq!(error.into_response().status(), expected);
+        assert_eq!(ApiError::from(error).into_response().status(), expected);
     }
 }
 
@@ -337,7 +340,7 @@ fn remote_subtitle_ids_must_use_numeric_provider_file_ids() {
 #[test]
 fn unavailable_remote_subtitle_error_matches_reference_emby() {
     match unavailable_remote_subtitle_error() {
-        AppError::PlainText { status, message } => {
+        ApiError::PlainText { status, message } => {
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
             assert_eq!(message, "Index was outside the bounds of the array.");
         }
@@ -495,11 +498,11 @@ async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remot
     // 1. Default off blocks even local embedded extraction without touching cache/ffmpeg.
     assert!(matches!(
         extract_embedded_subtitle_to_cache(&state, &local_row, 2, "srt").await,
-        Err(AppError::NotFound(msg)) if msg.contains("disabled")
+        Err(ApiError::NotFound(msg)) if msg.contains("disabled")
     ));
     assert!(matches!(
         extract_attachment_to_cache(&state, &local_row, 3, "font.ttf").await,
-        Err(AppError::NotFound(msg)) if msg.contains("disabled")
+        Err(ApiError::NotFound(msg)) if msg.contains("disabled")
     ));
     assert!(!dir.path().join("subtitles").exists());
     assert!(!dir.path().join("attachments").exists());
@@ -512,11 +515,11 @@ async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remot
     }
     assert!(matches!(
         extract_embedded_subtitle_to_cache(&state, &remote_row, 2, "srt").await,
-        Err(AppError::NotFound(msg)) if msg.contains("remote")
+        Err(ApiError::NotFound(msg)) if msg.contains("remote")
     ));
     assert!(matches!(
         extract_attachment_to_cache(&state, &remote_row, 3, "font.ttf").await,
-        Err(AppError::NotFound(msg)) if msg.contains("remote")
+        Err(ApiError::NotFound(msg)) if msg.contains("remote")
     ));
     assert!(!dir.path().join("subtitles").exists());
     assert!(!dir.path().join("attachments").exists());
@@ -534,7 +537,7 @@ async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remot
     let cd_row = test_media_row("/mnt/cd2/115/Movie.mkv", None);
     assert!(matches!(
         extract_embedded_subtitle_to_cache(&state, &cd_row, 2, "vtt").await,
-        Err(AppError::NotFound(msg)) if msg.contains("CloudDrive2")
+        Err(ApiError::NotFound(msg)) if msg.contains("CloudDrive2")
     ));
     assert!(!dir.path().join("subtitles").exists());
 

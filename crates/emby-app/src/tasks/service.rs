@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use crate::error::{AppError, AppResult};
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
-use emby_core::error::{AppError, AppResult};
 use emby_core::jobs::{
     ActiveJobGuard, ActiveJobTracker, CancelReason, JobCancelGuard, JobCancelHandle,
 };
@@ -114,7 +114,7 @@ static SETTLEMENT_FAULTS: LazyLock<DashMap<usize, SettlementFaults>> = LazyLock:
 #[cfg(test)]
 fn settlement_connection_reset(message: String) -> AppError {
     let error = std::io::Error::new(std::io::ErrorKind::ConnectionReset, message);
-    AppError::DatabaseError(error.into())
+    emby_db::DbError::test_transport(error).into()
 }
 
 #[cfg(test)]
@@ -1063,11 +1063,11 @@ impl TaskService {
         if !is_enabled_filter_includes_builtin_tasks(enabled) {
             return Ok(Vec::new());
         }
-        tasks::list(self.db(), hidden).await
+        tasks::list(self.db(), hidden).await.map_err(Into::into)
     }
 
     pub async fn get(&self, id: &str) -> AppResult<Option<tasks::ScheduledTaskRow>> {
-        tasks::get_by_id(self.db(), id).await
+        tasks::get_by_id(self.db(), id).await.map_err(Into::into)
     }
 
     pub async fn update_triggers(&self, id: &str, body: Value) -> AppResult<bool> {
@@ -1197,7 +1197,7 @@ impl TaskService {
                 None => {}
             }
         }
-        tx.commit().await
+        tx.commit().await.map_err(Into::into)
     }
 
     async fn claim_manual(&self, id: &str, permit: TaskPermit) -> AppResult<StartTaskResult> {

@@ -1,7 +1,7 @@
 //! Repository for `api_keys` table.
 
+use crate::error::DbResult;
 use chrono::Utc;
-use emby_core::error::AppResult;
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
@@ -32,7 +32,7 @@ fn model_to_row(m: Model) -> ApiKeyRow {
     }
 }
 
-pub async fn count_all(pool: &PgPool) -> AppResult<i64> {
+pub async fn count_all(pool: &PgPool) -> DbResult<i64> {
     let count = ApiKeys::find()
         .count(&orm_db(pool))
         .await
@@ -40,7 +40,7 @@ pub async fn count_all(pool: &PgPool) -> AppResult<i64> {
     Ok(count as i64)
 }
 
-pub async fn list_page(pool: &PgPool, offset: i64, limit: i64) -> AppResult<Vec<ApiKeyRow>> {
+pub async fn list_page(pool: &PgPool, offset: i64, limit: i64) -> DbResult<Vec<ApiKeyRow>> {
     let rows = ApiKeys::find()
         .order_by_asc(Column::Id)
         .offset(Some(offset.max(0) as u64))
@@ -61,7 +61,7 @@ pub async fn insert(
     device_id: i64,
     device_name: &str,
     ip_address: &str,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let model = ActiveModel {
         key: Set(key.to_owned()),
         name: Set(name.to_owned()),
@@ -81,7 +81,7 @@ pub async fn insert(
     Ok(())
 }
 
-pub async fn delete_by_key(pool: &PgPool, key: &str) -> AppResult<u64> {
+pub async fn delete_by_key(pool: &PgPool, key: &str) -> DbResult<u64> {
     let res = ApiKeys::delete_many()
         .filter(Column::Key.eq(key))
         .exec(&orm_db(pool))
@@ -90,7 +90,7 @@ pub async fn delete_by_key(pool: &PgPool, key: &str) -> AppResult<u64> {
     Ok(res.rows_affected)
 }
 
-pub async fn delete_by_id(pool: &PgPool, id: i64) -> AppResult<Vec<String>> {
+pub async fn delete_by_id(pool: &PgPool, id: i64) -> DbResult<Vec<String>> {
     let delete = Query::delete()
         .from_table(ApiKeys)
         .and_where(Column::Id.eq(id))
@@ -105,7 +105,7 @@ pub async fn delete_by_id(pool: &PgPool, id: i64) -> AppResult<Vec<String>> {
         .collect()
 }
 
-pub async fn get_by_key(pool: &PgPool, key: &str) -> AppResult<Option<ApiKeyRow>> {
+pub async fn get_by_key(pool: &PgPool, key: &str) -> DbResult<Option<ApiKeyRow>> {
     let row = ApiKeys::find_by_id(key)
         .one(&orm_db(pool))
         .await
@@ -113,7 +113,7 @@ pub async fn get_by_key(pool: &PgPool, key: &str) -> AppResult<Option<ApiKeyRow>
     Ok(row.map(model_to_row))
 }
 
-pub async fn touch_last_used(pool: &PgPool, key: &str) -> AppResult<()> {
+pub async fn touch_last_used(pool: &PgPool, key: &str) -> DbResult<()> {
     ApiKeys::update_many()
         .col_expr(Column::LastUsedAt, Expr::current_timestamp())
         .filter(Column::Key.eq(key))

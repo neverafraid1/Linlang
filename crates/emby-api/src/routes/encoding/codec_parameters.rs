@@ -4,7 +4,7 @@ pub(super) async fn get_codec_parameters(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<CodecParametersQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let definition = resolve_codec_parameter_definition(&state, &query).await?;
     let mut object = saved_codec_parameters(&state, &definition)
@@ -28,7 +28,7 @@ pub(super) async fn update_codec_parameters(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<CodecParametersQuery>,
     body: Bytes,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let definition = resolve_codec_parameter_definition(&state, &query).await?;
     save_codec_parameters(&state, &auth, &definition, &body).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -37,11 +37,11 @@ pub(super) async fn update_codec_parameters(
 async fn resolve_codec_parameter_definition(
     state: &ApiState,
     query: &CodecParametersQuery,
-) -> AppResult<CodecParameterDefinition> {
+) -> ApiResult<CodecParameterDefinition> {
     if let Some(context) = query.parameter_context.as_deref()
         && !matches!(context, "Playback" | "Conversion")
     {
-        return Err(AppError::PlainText {
+        return Err(ApiError::PlainText {
             status: StatusCode::BAD_REQUEST,
             message: format!("Requested value '{context}' was not found."),
         });
@@ -49,7 +49,7 @@ async fn resolve_codec_parameter_definition(
     let codec_id = query
         .codec_id
         .as_deref()
-        .ok_or_else(|| AppError::PlainText {
+        .ok_or_else(|| ApiError::PlainText {
             status: StatusCode::BAD_REQUEST,
             message: "Value cannot be null. (Parameter 'key')".into(),
         })?;
@@ -112,8 +112,8 @@ pub(super) fn codec_parameter_definition(codec_id: &str) -> Option<CodecParamete
     }
 }
 
-pub(super) fn codec_not_found_error() -> AppError {
-    AppError::PlainText {
+pub(super) fn codec_not_found_error() -> ApiError {
+    ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "Object reference not set to an instance of an object.".into(),
     }
@@ -122,7 +122,7 @@ pub(super) fn codec_not_found_error() -> AppError {
 async fn saved_codec_parameters(
     state: &ApiState,
     definition: &CodecParameterDefinition,
-) -> AppResult<SoftwareEncoderSettings> {
+) -> ApiResult<SoftwareEncoderSettings> {
     let Some(saved) = emby_db::repo::settings::get(&state.db, definition.setting_key).await? else {
         return Ok(definition.defaults.clone());
     };
@@ -176,10 +176,10 @@ async fn save_codec_parameters(
     auth: &AuthenticatedUser,
     definition: &CodecParameterDefinition,
     body: &[u8],
-) -> AppResult<()> {
+) -> ApiResult<()> {
     require_admin(auth)?;
     if body.is_empty() {
-        return Err(AppError::PlainText {
+        return Err(ApiError::PlainText {
             status: StatusCode::BAD_REQUEST,
             message: "Value cannot be null. (Parameter 'encoderParameters')".into(),
         });
@@ -187,7 +187,7 @@ async fn save_codec_parameters(
     let object = parse_encoding_json_object(body, definition.type_name)?;
     let settings = definition.resolve(&object, ParameterOrigin::Update)?;
     let encoded = serde_json::to_string(&settings)
-        .map_err(|error| AppError::InternalError(error.to_string()))?;
+        .map_err(|error| ApiError::InternalError(error.to_string()))?;
     emby_db::repo::settings::set(&state.db, definition.setting_key, &encoded).await?;
     state
         .software_encoder_settings

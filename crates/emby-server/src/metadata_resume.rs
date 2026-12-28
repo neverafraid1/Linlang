@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use emby_app::AppResult;
 use emby_app::metadata_scrape::{ScrapeMode, ScrapeRequest};
 use emby_core::concurrency::KeyedAsyncLocks;
-use emby_core::error::AppResult;
 use emby_core::library_options::effective_library_options;
 use emby_core::state::{AppState, RuntimeConfig};
 use emby_db::models::{LibraryRow, ScrapeQueueItem};
@@ -213,7 +213,7 @@ async fn flush_dirty_resume_libraries(
         }
     }
     if let Some(error) = first_error {
-        return Err(error);
+        return Err(error.into());
     }
     Ok(())
 }
@@ -341,7 +341,7 @@ async fn resume_library(
     mut batch: Vec<ScrapeQueueItem>,
     cancel: &watch::Receiver<bool>,
     shutdown_rx: &watch::Receiver<bool>,
-) -> Result<(bool, bool), (bool, emby_core::error::AppError)> {
+) -> Result<(bool, bool), (bool, emby_app::AppError)> {
     let sources = ctx.providers.scrape_sources();
     let lock = LIBRARY_SCRAPES.lock_for(ctx.lib.id);
     let mut changed = false;
@@ -398,7 +398,7 @@ async fn resume_library(
                 match scrape_tracking::scrape_queue_item_due(&state.db, item.item_id).await {
                     Ok(true) => return Err((changed, error)),
                     Ok(false) => warn!(item_id = item.item_id, %error, "Resumed scrape failed"),
-                    Err(db_err) => return Err((changed, db_err)),
+                    Err(db_err) => return Err((changed, db_err.into())),
                 }
             }
         }

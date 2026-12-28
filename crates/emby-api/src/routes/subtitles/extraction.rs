@@ -6,7 +6,7 @@ pub(super) async fn resolve_subtitle_path(
     source: Option<&Value>,
     index: i32,
     requested_format: &str,
-) -> AppResult<String> {
+) -> ApiResult<String> {
     let streams = source
         .and_then(|source| source.get("MediaStreams"))
         .and_then(Value::as_array)
@@ -22,7 +22,7 @@ pub(super) async fn resolve_subtitle_path(
                     .and_then(Value::as_str)
                     .is_some_and(|value| value.eq_ignore_ascii_case("Subtitle"))
         })
-        .ok_or_else(|| AppError::NotFound("Subtitle stream not found".into()))?;
+        .ok_or_else(|| ApiError::NotFound("Subtitle stream not found".into()))?;
     if let Some(path) = stream
         .get("Path")
         .and_then(Value::as_str)
@@ -31,10 +31,10 @@ pub(super) async fn resolve_subtitle_path(
         return Ok(path.to_owned());
     }
     if stream.get("IsExternal").and_then(Value::as_bool) == Some(true) {
-        return Err(AppError::NotFound("Subtitle file not found".into()));
+        return Err(ApiError::NotFound("Subtitle file not found".into()));
     }
     if !is_text_subtitle_stream(stream) {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "Unsupported embedded subtitle codec".into(),
         ));
     }
@@ -47,9 +47,9 @@ pub(super) async fn extract_embedded_subtitle_to_cache(
     row: &emby_db::models::MediaItemRow,
     index: i32,
     requested_format: &str,
-) -> AppResult<std::path::PathBuf> {
+) -> ApiResult<std::path::PathBuf> {
     if !state.runtime_config.read().await.enable_subtitle_extraction {
-        return Err(AppError::NotFound(
+        return Err(ApiError::NotFound(
             "On-the-fly embedded subtitle extraction is disabled".into(),
         ));
     }
@@ -69,14 +69,14 @@ pub(super) async fn extract_embedded_subtitle_to_cache(
                 .stderr(std::process::Stdio::piped());
             let output = tokio::time::timeout(std::time::Duration::from_secs(60), command.output())
                 .await
-                .map_err(|_| AppError::GatewayTimeout("提取内嵌字幕超时（60 秒）".into()))?
+                .map_err(|_| ApiError::GatewayTimeout("提取内嵌字幕超时（60 秒）".into()))?
                 .map_err(|error| {
-                    AppError::InternalError(format!("ffmpeg subtitle extraction failed: {error}"))
+                    ApiError::InternalError(format!("ffmpeg subtitle extraction failed: {error}"))
                 })?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 let redacted = redact_media_urls_in_text(stderr.trim());
-                return Err(AppError::InternalError(format!(
+                return Err(ApiError::InternalError(format!(
                     "ffmpeg subtitle extraction exited with {}: {}",
                     output.status, redacted
                 )));
@@ -86,7 +86,7 @@ pub(super) async fn extract_embedded_subtitle_to_cache(
             match (tokio::fs::metadata(temp_path).await?.len(), extension) {
                 (0, "vtt") => tokio::fs::write(temp_path, b"WEBVTT\n\n").await?,
                 (0, _) => {
-                    return Err(AppError::TranscodeError(
+                    return Err(ApiError::TranscodeError(
                         "Embedded subtitle extraction produced no data".into(),
                     ));
                 }
@@ -108,10 +108,10 @@ pub(super) fn is_text_subtitle_stream(stream: &Value) -> bool {
 
 pub(super) fn subtitle_output_format(
     format: &str,
-) -> AppResult<(&'static str, &'static str, &'static str)> {
+) -> ApiResult<(&'static str, &'static str, &'static str)> {
     SubtitleFormat::from_extension(format)
         .map(SubtitleFormat::ffmpeg_output)
-        .ok_or_else(|| AppError::ValidationError(format!("Unsupported subtitle format: {format}")))
+        .ok_or_else(|| ApiError::ValidationError(format!("Unsupported subtitle format: {format}")))
 }
 
 pub(super) fn subtitle_io_error_response(
@@ -142,19 +142,19 @@ pub(super) async fn cached_extraction(
     folder: &str,
     filename: String,
     lock_key: String,
-    extract: impl AsyncFnOnce(&str, &std::path::Path) -> AppResult<()>,
-) -> AppResult<PathBuf> {
+    extract: impl AsyncFnOnce(&str, &std::path::Path) -> ApiResult<()>,
+) -> ApiResult<PathBuf> {
     let subtitle = folder == "subtitles";
     let input = row
         .play_path()
-        .ok_or_else(|| AppError::NotFound(format!("Item {} has no file path", row.id)))?;
+        .ok_or_else(|| ApiError::NotFound(format!("Item {} has no file path", row.id)))?;
     if emby_media::strm::is_remote_target(input) {
         let kind = if subtitle {
             "Embedded subtitle"
         } else {
             "Attachment"
         };
-        return Err(AppError::NotFound(format!(
+        return Err(ApiError::NotFound(format!(
             "{kind} extraction is not supported for remote media streams"
         )));
     }
@@ -168,20 +168,20 @@ pub(super) async fn cached_extraction(
             let _ = tokio::fs::remove_file(&output_path).await;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(AppError::IoError(error)),
+        Err(error) => return Err(ApiError::IoError(error)),
     }
 
     if subtitle
         && crate::routes::media_info::is_managed_subtitle_path(state, row.library_id, input).await
     {
-        return Err(AppError::NotFound(
+        return Err(ApiError::NotFound(
             "Embedded subtitle extraction is disabled for CloudDrive2 and 302 direct-link mounts"
                 .into(),
         ));
     }
     tokio::fs::create_dir_all(&dir).await?;
     if subtitle && !tokio::fs::try_exists(input).await? {
-        return Err(AppError::NotFound("Subtitle source file not found".into()));
+        return Err(ApiError::NotFound("Subtitle source file not found".into()));
     }
     let _permit = state.acquire_media_extraction_permit().await?;
     let extension = output_path

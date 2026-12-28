@@ -1,5 +1,6 @@
 //! EnvironmentService route handlers.
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     extract::{Extension, Query},
@@ -7,7 +8,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use emby_core::error::{AppError, AppResult};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -43,7 +43,7 @@ struct ValidatePathBody {
 async fn validate_path(
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<ValidatePathBody>,
-) -> AppResult<Response> {
+) -> ApiResult<Response> {
     require_admin(&auth)?;
     let Some(path) = body.path.as_deref() else {
         return Ok(object_reference_not_set_response());
@@ -89,7 +89,7 @@ async fn validate_path(
             })
         }
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            Err(AppError::PlainText {
+            Err(ApiError::PlainText {
                 status: StatusCode::FORBIDDEN,
                 message: format!(
                     "Permission denied while accessing path: {path}. Check the container MEDIA_GID/group_add setting."
@@ -98,7 +98,7 @@ async fn validate_path(
         }
         Err(error) => {
             tracing::warn!(path, kind = ?error.kind(), %error, "Filesystem error while validating path");
-            Err(AppError::IoError(error))
+            Err(ApiError::IoError(error))
         }
     }
 }
@@ -107,8 +107,8 @@ async fn verify_path_writable(
     path: &str,
     expects_file: bool,
     metadata: &std::fs::Metadata,
-) -> AppResult<()> {
-    let forbidden = || AppError::PlainText {
+) -> ApiResult<()> {
+    let forbidden = || ApiError::PlainText {
         status: StatusCode::FORBIDDEN,
         message: format!("Path is not writable: {path}"),
     };
@@ -124,7 +124,7 @@ async fn verify_path_writable(
                 std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
                     forbidden()
                 }
-                _ => AppError::IoError(error),
+                _ => ApiError::IoError(error),
             })?;
     } else {
         let probe = std::path::Path::new(path)
@@ -146,13 +146,13 @@ async fn verify_path_writable(
             {
                 return Err(forbidden());
             }
-            Err(error) => return Err(AppError::IoError(error)),
+            Err(error) => return Err(ApiError::IoError(error)),
         }
     }
     Ok(())
 }
 
-async fn get_default_browser(Extension(auth): Extension<AuthenticatedUser>) -> AppResult<Response> {
+async fn get_default_browser(Extension(auth): Extension<AuthenticatedUser>) -> ApiResult<Response> {
     require_admin(&auth)?;
     Ok(json_text_response("{}"))
 }
@@ -168,7 +168,7 @@ struct DirectoryQuery {
 async fn list_directory(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<DirectoryQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let Some(path) = q.path.as_deref() else {
         return Ok(missing_path_response());
@@ -185,7 +185,7 @@ async fn list_directory_post(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<DirectoryQuery>,
     Json(body): Json<DirectoryQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let Some(path) = q.path.as_deref().or(body.path.as_deref()) else {
         return Ok(missing_path_response());
@@ -204,7 +204,7 @@ async fn list_directory_entries(
     path: &str,
     include_files: bool,
     include_dirs: bool,
-) -> AppResult<Response> {
+) -> ApiResult<Response> {
     let mut entries = Vec::new();
     let mut dir = match tokio::fs::read_dir(path).await {
         Ok(directory) => directory,
@@ -215,14 +215,14 @@ async fn list_directory_entries(
             return Ok(directory_not_found_response(path));
         }
         Err(error) => {
-            return Err(AppError::IoError(std::io::Error::new(
+            return Err(ApiError::IoError(std::io::Error::new(
                 error.kind(),
                 format!("Cannot read directory '{path}': {error}"),
             )));
         }
     };
     while let Some(entry) = dir.next_entry().await.map_err(|error| {
-        AppError::IoError(std::io::Error::new(
+        ApiError::IoError(std::io::Error::new(
             error.kind(),
             format!("Cannot enumerate directory '{path}': {error}"),
         ))
@@ -277,7 +277,7 @@ async fn list_directory_entries(
 async fn list_network_shares(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<ParentPathQuery>,
-) -> AppResult<Response> {
+) -> ApiResult<Response> {
     require_admin(&auth)?;
     let Some(path) = q.path.as_deref() else {
         return Ok(object_reference_not_set_response());
@@ -293,7 +293,7 @@ async fn list_network_shares(
     Ok(Json(json!([])).into_response())
 }
 
-async fn list_drives(Extension(auth): Extension<AuthenticatedUser>) -> AppResult<Response> {
+async fn list_drives(Extension(auth): Extension<AuthenticatedUser>) -> ApiResult<Response> {
     require_admin(&auth)?;
     // Return root on Unix, common drives on Windows
     let drives = if cfg!(windows) {
@@ -316,7 +316,7 @@ struct ParentPathQuery {
 async fn get_parent_path(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<ParentPathQuery>,
-) -> AppResult<Response> {
+) -> ApiResult<Response> {
     require_admin(&auth)?;
     let Some(path) = q.path.as_deref() else {
         return Ok(object_reference_not_set_response());
@@ -333,7 +333,7 @@ async fn get_parent_path(
 
 async fn list_network_devices(
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<Response> {
+) -> ApiResult<Response> {
     require_admin(&auth)?;
     Ok(json_text_response("[]"))
 }

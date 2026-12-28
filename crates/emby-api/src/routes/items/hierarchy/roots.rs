@@ -176,7 +176,7 @@ pub(in crate::routes::items) async fn root_items_response(
     requested_user_context: bool,
     root_mode: RootBrowseMode,
     q: &ItemsQuery,
-) -> AppResult<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let is_user_context = match root_mode {
         RootBrowseMode::Default => requested_user_context,
         RootBrowseMode::AggregateFolder => false,
@@ -221,7 +221,7 @@ pub(in crate::routes::items) async fn root_folder_items(
     enable_images: Option<bool>,
     enable_image_types: Option<&str>,
     image_type_limit: Option<i32>,
-) -> AppResult<(Vec<Value>, i32)> {
+) -> ApiResult<(Vec<Value>, i32)> {
     let requested_fields = requested_fields(fields);
     let libraries = load_visible_libraries(state, visibility_user_id).await?;
     let total = libraries.len();
@@ -321,7 +321,7 @@ async fn count_virtual_library_children(
     access: &crate::routes::access::UserAccessContext,
     library: &emby_db::models::LibraryRow,
     config: &emby_core::virtual_library::VirtualLibraryConfig,
-) -> AppResult<i64> {
+) -> ApiResult<i64> {
     if config.mode == emby_core::virtual_library::VirtualLibraryMode::ExternalList {
         return crate::routes::external_lists::external_list_visible_count_for_library(
             state,
@@ -358,7 +358,7 @@ pub(in crate::routes::items) async fn library_root_child_counts(
     state: &ApiState,
     visibility_user_id: Uuid,
     libraries: &[emby_db::models::LibraryRow],
-) -> AppResult<HashMap<i64, i64>> {
+) -> ApiResult<HashMap<i64, i64>> {
     if libraries.is_empty() {
         return Ok(HashMap::new());
     }
@@ -453,7 +453,7 @@ pub(in crate::routes::items) async fn get_user_root(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id_str): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let user_id = authorized_item_path_user_id(&auth, &user_id_str)?;
 
     Ok(Json(user_root_item_value(&state, user_id).await?))
@@ -462,7 +462,7 @@ pub(in crate::routes::items) async fn get_user_root(
 pub(in crate::routes::items) async fn root_library_summary(
     state: &ApiState,
     user_id: Uuid,
-) -> AppResult<(usize, String)> {
+) -> ApiResult<(usize, String)> {
     let libs = load_visible_libraries(state, user_id).await?;
     let date_created = libs
         .iter()
@@ -483,7 +483,7 @@ async fn system_root_item_value(
     item_type: &str,
     presentation_seed: &str,
     display_seed: &str,
-) -> AppResult<Value> {
+) -> ApiResult<Value> {
     let (child_count, date_created) = root_library_summary(state, user_id).await?;
 
     Ok(json!({
@@ -521,7 +521,7 @@ async fn system_root_item_value(
 pub(in crate::routes::items) async fn user_root_item_value(
     state: &ApiState,
     user_id: Uuid,
-) -> AppResult<Value> {
+) -> ApiResult<Value> {
     system_root_item_value(
         state,
         user_id,
@@ -537,7 +537,7 @@ pub(in crate::routes::items) async fn user_root_item_value(
 pub(in crate::routes::items) async fn aggregate_root_item_value(
     state: &ApiState,
     user_id: Uuid,
-) -> AppResult<Value> {
+) -> ApiResult<Value> {
     system_root_item_value(
         state,
         user_id,

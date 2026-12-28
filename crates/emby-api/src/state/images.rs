@@ -753,7 +753,9 @@ impl ApiState {
         self.images.remote_image_download_locks.lock_for(cache_key)
     }
 
-    pub(crate) async fn acquire_image_render_permit(&self) -> AppResult<ImageRenderPermit> {
+    pub(crate) async fn acquire_image_render_permit(
+        &self,
+    ) -> emby_app::AppResult<ImageRenderPermit> {
         self.images
             .image_render_scheduler
             .acquire(Uuid::nil())
@@ -763,18 +765,18 @@ impl ApiState {
     pub(crate) async fn acquire_image_render_permit_for_user(
         &self,
         user_id: Uuid,
-    ) -> AppResult<ImageRenderPermit> {
+    ) -> emby_app::AppResult<ImageRenderPermit> {
         self.images.image_render_scheduler.acquire(user_id).await
     }
 
     pub(crate) async fn acquire_remote_image_download_permit(
         &self,
-    ) -> AppResult<tokio::sync::SemaphorePermit<'_>> {
+    ) -> ApiResult<tokio::sync::SemaphorePermit<'_>> {
         self.images
             .remote_image_download_semaphore
             .acquire()
             .await
-            .map_err(|_| AppError::ServiceUnavailable("远程图片下载并发队列暂不可用".into()))
+            .map_err(|_| ApiError::ServiceUnavailable("远程图片下载并发队列暂不可用".into()))
     }
 
     pub fn set_image_render_concurrency(&self, limit: usize) {
@@ -783,7 +785,7 @@ impl ApiState {
             .set_max_concurrent(limit.clamp(1, MAX_IMAGE_RENDER_CONCURRENCY));
     }
 
-    pub(crate) async fn image_http_client(&self) -> AppResult<reqwest::Client> {
+    pub(crate) async fn image_http_client(&self) -> ApiResult<reqwest::Client> {
         // Redirects are followed by the image route only after every target
         // has passed the same SSRF checks as the original URL.
         self.images
@@ -794,6 +796,7 @@ impl ApiState {
                     .redirect(reqwest::redirect::Policy::none())
             })
             .await
+            .map_err(emby_app::AppError::from)
             .map_err(Into::into)
     }
 }

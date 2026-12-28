@@ -940,13 +940,13 @@ async fn concurrent_probe_and_subtitle_edits_keep_both_stream_lists_in_sync() {
     };
     let (probe, upload, deletion) = tokio::join!(
         items::persist_probed_media(&pool, id, &fields),
-        items::edit_media_streams(&pool, id, |streams| {
+        items::edit_media_streams(&pool, id, |streams| -> emby_db::DbResult<_> {
             streams.push(json!({
                 "Type": "Subtitle", "Index": 2, "IsExternal": true, "Path": "upload.srt"
             }));
             Ok(())
         }),
-        items::edit_media_streams(&pool, id, |streams| {
+        items::edit_media_streams(&pool, id, |streams| -> emby_db::DbResult<_> {
             streams.retain(|stream| stream["Path"] != "sidecar.srt");
             Ok(())
         }),
@@ -1440,7 +1440,7 @@ async fn canonical_redirect_locks_destination_versions_before_primary_edit() -> 
 #[ignore = "requires PostgreSQL 18"]
 async fn ordinary_sibling_insert_pins_library_before_presentation() -> anyhow::Result<()> {
     use crate::common::{insert_test_library, test_pool_with_size, wait_for_blocked_query};
-    use emby_core::error::AppError;
+    use emby_db::error::DbError;
     use emby_db::repo::{items, libraries};
 
     let pool = test_pool_with_size(3).await;
@@ -1485,7 +1485,7 @@ async fn ordinary_sibling_insert_pins_library_before_presentation() -> anyhow::R
     assert!(items::get_by_id(&pool, version).await?.is_none());
     assert!(matches!(
         items::insert(&pool, &row).await,
-        Err(AppError::NotFound(_))
+        Err(DbError::NotFound(_))
     ));
     Ok(())
 }
@@ -1634,7 +1634,7 @@ async fn stale_enqueue_retains_renamed_companions_and_discards_unmatched_paths()
 async fn independent_scan_matches_transactional_insert_and_rolls_back_as_one() -> anyhow::Result<()>
 {
     use crate::common::insert_test_library;
-    use emby_core::error::AppError;
+    use emby_db::error::DbError;
     use emby_db::repo::{items, libraries};
 
     let pool = test_pool().await;
@@ -1706,7 +1706,7 @@ async fn independent_scan_matches_transactional_insert_and_rolls_back_as_one() -
     row.source_group = None;
     assert!(matches!(
         items::insert(&pool, &row).await,
-        Err(AppError::NotFound(message)) if message == format!("Library {library} not found")
+        Err(DbError::NotFound(message)) if message == format!("Library {library} not found")
     ));
     Ok(())
 }

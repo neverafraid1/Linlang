@@ -42,7 +42,7 @@ fn invalid_browse_user_id_matches_emby_plain_text_error() {
         session_id: String::new(),
     };
     match user_id_from_query(&auth, Some("not-an-id")).unwrap_err() {
-        AppError::PlainText { status, message } => {
+        ApiError::PlainText { status, message } => {
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
             assert_eq!(message, "Unrecognized Guid format.");
         }
@@ -63,7 +63,7 @@ fn recommendation_limits_preserve_emby_parse_failures() {
     let error = parse_recommendation_limit(Some("not-a-number")).unwrap_err();
     assert!(matches!(
         error,
-        AppError::PlainText {
+        ApiError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             ..
         }
@@ -108,7 +108,7 @@ fn show_resource_errors_preserve_emby_literals() {
     assert!(!is_well_formed_media_id("not-an-item"));
 
     match requested_show_item_not_found() {
-        AppError::PlainText { status, message } => {
+        ApiError::PlainText { status, message } => {
             assert_eq!(status, StatusCode::NOT_FOUND);
             assert_eq!(message, "找不到所请求的项目。可能已从服务器中删除了。");
         }

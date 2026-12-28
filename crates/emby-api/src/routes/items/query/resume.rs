@@ -15,7 +15,7 @@ pub(crate) async fn resume_item_page(
     user_id: Uuid,
     access: &UserAccessContext,
     page: ResumePage<'_>,
-) -> AppResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
+) -> ApiResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
     let rows = emby_db::repo::playstate::get_resume_item_page_projected(
         &state.db,
         user_id,
@@ -57,7 +57,7 @@ pub(in crate::routes::items) async fn get_resume_items(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id_str): Path<String>,
     Query(q): Query<ItemsQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let user_id = authorized_item_path_user_id(&auth, &user_id_str)?;
     let start = q.start_index.unwrap_or(0).max(0);
     let take = q.limit.unwrap_or(i64::MAX).max(0);
@@ -80,7 +80,7 @@ pub(in crate::routes::items) async fn get_resume_items(
             "CanDownload": access.can_download,
         }))
         .map_err(|error| {
-            AppError::InternalError(format!("Cannot encode resume-items cache key: {error}"))
+            ApiError::InternalError(format!("Cannot encode resume-items cache key: {error}"))
         })?;
         format!(
             "resume-items:{user_id}:{}",

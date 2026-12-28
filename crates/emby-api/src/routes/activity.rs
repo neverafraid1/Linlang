@@ -3,8 +3,8 @@
 //! The public query route remains in `system.rs`, matching Emby's route
 //! placement. This module owns the side effects that make that route useful.
 
+use crate::error::ApiResult;
 use chrono::{Datelike, FixedOffset, Timelike, Weekday};
-use emby_core::error::AppResult;
 use uuid::Uuid;
 
 use crate::{middleware::auth::AuthenticatedUser, state::ApiState};
@@ -14,7 +14,7 @@ struct ActivityContext {
     chinese: bool,
 }
 
-async fn activity_context(state: &ApiState) -> AppResult<ActivityContext> {
+async fn activity_context(state: &ApiState) -> ApiResult<ActivityContext> {
     let server_name = state
         .runtime_config
         .read()
@@ -76,7 +76,7 @@ async fn record_user_event(
     event_type: &str,
     name: impl FnOnce(&ActivityContext) -> String,
     detail: Option<String>,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let context = activity_context(state).await?;
     emby_db::repo::activity::insert(
         &state.db,
@@ -96,7 +96,7 @@ pub async fn record_user_created(
     state: &ApiState,
     user_id: Uuid,
     user_name: &str,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     record_user_event(
         state,
         user_id,
@@ -120,7 +120,7 @@ pub async fn record_user_password_changed(
     state: &ApiState,
     user_id: Uuid,
     user_name: &str,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     record_user_event(
         state,
         user_id,
@@ -144,7 +144,7 @@ pub async fn record_user_policy_updated(
     state: &ApiState,
     user_id: Uuid,
     user_name: &str,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     record_user_event(
         state,
         user_id,
@@ -168,7 +168,7 @@ pub async fn record_user_deleted(
     state: &ApiState,
     user_id: Uuid,
     user_name: &str,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let context = activity_context(state).await?;
     let name = if context.chinese {
         format!("已从 {} 删除了用户 {user_name}", context.server_name)
@@ -195,7 +195,7 @@ pub async fn record_user_authenticated(
     device_name: Option<&str>,
     client_name: Option<&str>,
     remote_end_point: Option<&str>,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let device = device_name
         .filter(|value| !value.trim().is_empty())
         .or(client_name)
@@ -242,7 +242,7 @@ pub async fn record_playback_event(
     user_id: Uuid,
     item_id: i64,
     started: bool,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let Some(user) = emby_db::repo::users::get_by_id(&state.db, user_id).await? else {
         return Ok(());
     };

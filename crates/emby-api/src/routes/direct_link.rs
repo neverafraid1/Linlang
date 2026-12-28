@@ -2,6 +2,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     body::Body,
@@ -15,7 +16,6 @@ use emby_app::direct_link::{
     DirectLinkResolution, ResolvedDirectLink,
 };
 pub use emby_app::direct_link::{DIRECT_LINK_SETTING_KEY, DirectLinkConfig};
-use emby_core::error::{AppError, AppResult};
 use emby_db::models::MediaItemRow;
 use emby_db::repo::{settings, users::get_name_by_id};
 use emby_dto::admin::{
@@ -47,7 +47,7 @@ pub fn router() -> Router<ApiState> {
 // Retry under the same lock as updates. A delayed read must never replace a newer save.
 async fn reload_if_failed_locked(
     state: &ApiState,
-    read: impl Future<Output = AppResult<Option<String>>>,
+    read: impl Future<Output = emby_db::DbResult<Option<String>>>,
 ) -> Result<(), DirectLinkLoadFailure> {
     if state.direct_link.load_failure().is_none() {
         return Ok(());
@@ -67,8 +67,8 @@ async fn reload_if_failed_locked(
 
 async fn ensure_config_loaded(
     state: &ApiState,
-    read: impl Future<Output = AppResult<Option<String>>>,
-) -> AppResult<()> {
+    read: impl Future<Output = emby_db::DbResult<Option<String>>>,
+) -> ApiResult<()> {
     if state.direct_link.load_failure().is_some() {
         let _guard = state.direct_link_config_update_lock.lock().await;
         reload_if_failed_locked(state, read)
@@ -78,15 +78,15 @@ async fn ensure_config_loaded(
     Ok(())
 }
 
-fn config_unavailable(failure: DirectLinkLoadFailure) -> AppError {
+fn config_unavailable(failure: DirectLinkLoadFailure) -> ApiError {
     tracing::error!(?failure, "{CONFIG_UNAVAILABLE}");
-    AppError::ServiceUnavailable(CONFIG_UNAVAILABLE.into())
+    ApiError::ServiceUnavailable(CONFIG_UNAVAILABLE.into())
 }
 
 async fn get_config(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<Json<DirectLinkConfigView>> {
+) -> ApiResult<Json<DirectLinkConfigView>> {
     require_admin(&auth)?;
     ensure_config_loaded(&state, settings::get(&state.db, DIRECT_LINK_SETTING_KEY)).await?;
     Ok(Json(state.direct_link.config_view()))
@@ -96,14 +96,14 @@ async fn update_config(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(patch): Json<UpdateDirectLinkConfigPayload>,
-) -> AppResult<Json<DirectLinkConfigView>> {
+) -> ApiResult<Json<DirectLinkConfigView>> {
     require_admin(&auth)?;
     let _update_guard = state.direct_link_config_update_lock.lock().await;
     let loaded =
         reload_if_failed_locked(&state, settings::get(&state.db, DIRECT_LINK_SETTING_KEY)).await;
     let next = merge_config_update(&state, loaded, patch)?;
     let serialized = serde_json::to_string(&next).map_err(|error| {
-        AppError::InternalError(format!("Failed to serialize direct-link config: {error}"))
+        ApiError::InternalError(format!("Failed to serialize direct-link config: {error}"))
     })?;
     settings::set(&state.db, DIRECT_LINK_SETTING_KEY, &serialized).await?;
     state.direct_link.apply_config(next);
@@ -114,7 +114,7 @@ fn merge_config_update(
     state: &ApiState,
     loaded: Result<(), DirectLinkLoadFailure>,
     patch: UpdateDirectLinkConfigPayload,
-) -> AppResult<DirectLinkConfig> {
+) -> ApiResult<DirectLinkConfig> {
     let replacement = patch.enabled == Some(false)
         || patch
             .resolver_url
@@ -128,43 +128,43 @@ fn merge_config_update(
     };
     let next = current.merge_update(patch)?;
     if next.library_ids.iter().any(|&id| id <= 0) {
-        return Err(AppError::ValidationError("Invalid library ID".into()));
+        return Err(ApiError::ValidationError("Invalid library ID".into()));
     }
     Ok(next)
 }
 
-fn parse_request_type(value: Option<&str>) -> AppResult<DirectLinkRequestType> {
+fn parse_request_type(value: Option<&str>) -> ApiResult<DirectLinkRequestType> {
     match value.unwrap_or_default() {
         "" | "stream" => Ok(DirectLinkRequestType::Stream),
         "download" => Ok(DirectLinkRequestType::Download),
         "test" => Ok(DirectLinkRequestType::Test),
-        _ => Err(AppError::ValidationError("Invalid RequestType".into())),
+        _ => Err(ApiError::ValidationError("Invalid RequestType".into())),
     }
 }
 
 async fn test_source(
     state: &ApiState,
     req: &DirectLinkTestRequest,
-) -> AppResult<(String, Option<MediaItemRow>)> {
+) -> ApiResult<(String, Option<MediaItemRow>)> {
     let Some(item_id) = req.item_id.as_deref() else {
         let path = req
             .path
             .as_deref()
             .map(str::trim)
             .filter(|path| !path.is_empty())
-            .ok_or_else(|| AppError::ValidationError("ItemId or Path is required".into()))?;
+            .ok_or_else(|| ApiError::ValidationError("ItemId or Path is required".into()))?;
         return Ok((path.to_owned(), None));
     };
 
     let id = parse_media_id(item_id)
-        .ok_or_else(|| AppError::ValidationError("Invalid ItemId".into()))?;
+        .ok_or_else(|| ApiError::ValidationError("Invalid ItemId".into()))?;
     let row = emby_db::repo::items::get_by_id(&state.db, id)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
+        .ok_or_else(|| ApiError::NotFound(format!("Item {id} not found")))?;
     let path = row
         .play_path()
         .filter(|path| !path.trim().is_empty())
-        .ok_or_else(|| AppError::ValidationError("Item has no playback path".into()))?;
+        .ok_or_else(|| ApiError::ValidationError("Item has no playback path".into()))?;
     Ok((path.to_owned(), Some(row)))
 }
 
@@ -174,7 +174,7 @@ async fn test_resolve(
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<DirectLinkTestRequest>,
-) -> AppResult<Json<DirectLinkTestResult>> {
+) -> ApiResult<Json<DirectLinkTestResult>> {
     require_admin(&auth)?;
     ensure_config_loaded(&state, settings::get(&state.db, DIRECT_LINK_SETTING_KEY)).await?;
     let request_type = parse_request_type(req.request_type.as_deref())?;
@@ -208,7 +208,7 @@ impl DirectLinkRequest<'_> {
     }
 }
 
-async fn lookup_username(state: &ApiState, auth: &AuthenticatedUser) -> AppResult<Option<String>> {
+async fn lookup_username(state: &ApiState, auth: &AuthenticatedUser) -> ApiResult<Option<String>> {
     if auth.user_id.is_nil() {
         // Server-wide admin API keys have no associated user row.
         Ok(Some("API Key".into()))
@@ -220,12 +220,14 @@ async fn lookup_username(state: &ApiState, auth: &AuthenticatedUser) -> AppResul
     {
         Ok(Some(name.to_owned()))
     } else {
-        get_name_by_id(&state.db, auth.user_id).await
+        get_name_by_id(&state.db, auth.user_id)
+            .await
+            .map_err(Into::into)
     }
 }
 
-fn missing_user() -> AppError {
-    AppError::Unauthorized("User no longer exists".into())
+fn missing_user() -> ApiError {
+    ApiError::Unauthorized("User no longer exists".into())
 }
 
 fn build_context(
@@ -274,7 +276,7 @@ async fn redirect_with_setting(
     item: &MediaItemRow,
     path: &str,
     request: DirectLinkRequest<'_>,
-    read: impl Future<Output = AppResult<Option<String>>>,
+    read: impl Future<Output = emby_db::DbResult<Option<String>>>,
 ) -> Option<Response> {
     let context = |network| build_context(auth, Some(item), path, &request, network);
     if ensure_config_loaded(state, read).await.is_err() {
@@ -316,7 +318,7 @@ async fn redirect_with_setting(
 async fn resolve_in_scope(
     state: &ApiState,
     mut ctx: DirectLinkContext,
-    username: AppResult<Option<String>>,
+    username: ApiResult<Option<String>>,
     allow_fallback: bool,
 ) -> Option<Response> {
     match username {
@@ -377,7 +379,7 @@ fn redirect_response(resolved: ResolvedDirectLink) -> Response {
 async fn get_logs(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<Json<Vec<DirectLinkLogEntry>>> {
+) -> ApiResult<Json<Vec<DirectLinkLogEntry>>> {
     require_admin(&auth)?;
     Ok(Json(state.direct_link.logs()))
 }
@@ -385,7 +387,7 @@ async fn get_logs(
 async fn clear_cache(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<Json<DirectLinkCacheClearResult>> {
+) -> ApiResult<Json<DirectLinkCacheClearResult>> {
     require_admin(&auth)?;
     Ok(Json(DirectLinkCacheClearResult {
         cleared_entries: state.direct_link.clear_cache(),
@@ -430,7 +432,7 @@ mod tests {
         Ok(())
     }
 
-    async fn test_router(is_admin: bool) -> AppResult<(Router, ApiState)> {
+    async fn test_router(is_admin: bool) -> ApiResult<(Router, ApiState)> {
         let config = AppConfig {
             database_url: "postgres://localhost/unused".into(),
             database_max_connections: 1,
@@ -448,7 +450,8 @@ mod tests {
             web_dir: None,
         };
         // A closed pool makes unexpected database access fail immediately.
-        let pool = emby_db::PgPool::connect_lazy(&config.database_url)?;
+        let pool =
+            emby_db::PgPool::connect_lazy(&config.database_url).map_err(emby_db::DbError::from)?;
         pool.close().await;
         let transcode =
             TranscodeManager::new(config.ffmpeg_path.clone(), config.transcode_dir.clone());
@@ -648,7 +651,7 @@ mod tests {
             assert_eq!(error["error_code"], "Unauthorized");
             assert_eq!(
                 error["message"],
-                AppError::Unauthorized("User no longer exists".into()).to_string()
+                ApiError::Unauthorized("User no longer exists".into()).to_string()
             );
         }
         assert_eq!(state.direct_link.logs().len(), 2);
@@ -727,7 +730,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn malformed_policy_requires_explicit_replacement() -> AppResult<()> {
+    async fn malformed_policy_requires_explicit_replacement() -> ApiResult<()> {
         let (_, state) = test_router(true).await?;
         let failure = DirectLinkLoadFailure::MalformedJson;
         state.direct_link.mark_load_failed(failure);
@@ -738,7 +741,7 @@ mod tests {
         };
         assert!(matches!(
             merge(patch.clone()),
-            Err(AppError::ServiceUnavailable(_))
+            Err(ApiError::ServiceUnavailable(_))
         ));
         let fresh = UpdateDirectLinkConfigPayload {
             enabled: Some(true),
@@ -751,7 +754,7 @@ mod tests {
                 expected_resolver_origin: Some("https://old.example".into()),
                 ..fresh.clone()
             }),
-            Err(AppError::Conflict(_))
+            Err(ApiError::Conflict(_))
         ));
         assert!(merge(fresh)?.enabled);
         let disabled = merge(UpdateDirectLinkConfigPayload {
@@ -858,7 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn test_request_types_default_to_stream() -> AppResult<()> {
+    fn test_request_types_default_to_stream() -> ApiResult<()> {
         for value in [None, Some(""), Some("stream")] {
             assert_eq!(parse_request_type(value)?, DirectLinkRequestType::Stream);
         }

@@ -8,9 +8,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::error::{MetadataError, ProviderResult};
 use async_trait::async_trait;
 use emby_core::concurrency::ProviderRateLimiter;
-use emby_core::error::{AppError, AppResult};
 use reqwest::header::{ACCEPT, USER_AGENT};
 use reqwest::{Method, RequestBuilder};
 use serde::Deserialize;
@@ -339,7 +339,7 @@ impl BangumiProvider {
         }
     }
 
-    async fn get_cached<T: DeserializeOwned>(&self, path: &str) -> AppResult<T> {
+    async fn get_cached<T: DeserializeOwned>(&self, path: &str) -> ProviderResult<T> {
         let request = self
             .http
             .send_with_rate_limit_retry(Method::GET, path, |req| self.apply_headers(req));
@@ -348,7 +348,7 @@ impl BangumiProvider {
             .await
     }
 
-    async fn get_optional_list<T: DeserializeOwned>(&self, path: &str) -> AppResult<Vec<T>> {
+    async fn get_optional_list<T: DeserializeOwned>(&self, path: &str) -> ProviderResult<Vec<T>> {
         match self.get_cached::<Vec<T>>(path).await {
             Ok(items) => Ok(items),
             Err(error) if self.is_cancelled() => Err(error),
@@ -363,7 +363,7 @@ impl BangumiProvider {
         &self,
         keyword: &str,
         include_adult: bool,
-    ) -> AppResult<BangumiSearchResponse> {
+    ) -> ProviderResult<BangumiSearchResponse> {
         let body = serde_json::json!({
             "keyword": keyword,
             "sort": "match",
@@ -398,7 +398,7 @@ impl BangumiProvider {
         subject_id: &str,
         ep_type: u8,
         offset: usize,
-    ) -> AppResult<BangumiEpisodesResponse> {
+    ) -> ProviderResult<BangumiEpisodesResponse> {
         let ep_type_str = ep_type.to_string();
         let limit_str = EPISODE_PAGE_LIMIT.to_string();
         let offset_str = offset.to_string();
@@ -434,7 +434,7 @@ impl BangumiProvider {
         &self,
         subject_id: &str,
         ep_type: u8,
-    ) -> AppResult<Vec<BangumiEpisode>> {
+    ) -> ProviderResult<Vec<BangumiEpisode>> {
         let mut all = Vec::new();
         for page in 0..MAX_EPISODE_PAGES {
             let offset = page * EPISODE_PAGE_LIMIT;
@@ -454,11 +454,11 @@ impl BangumiProvider {
     async fn fetch_related_subjects(
         &self,
         subject_id: &str,
-    ) -> AppResult<Vec<BangumiRelatedSubject>> {
+    ) -> ProviderResult<Vec<BangumiRelatedSubject>> {
         let path = format!("/v0/subjects/{subject_id}/subjects");
         match self.get_cached(&path).await {
             Ok(items) => Ok(items),
-            Err(AppError::NotFound(_)) => Ok(Vec::new()),
+            Err(MetadataError::NotFound(_)) => Ok(Vec::new()),
             Err(error) => Err(error),
         }
     }
@@ -468,7 +468,7 @@ impl BangumiProvider {
         current_id: &str,
         season_num: i32,
         visited: &mut HashSet<String>,
-    ) -> AppResult<Option<String>> {
+    ) -> ProviderResult<Option<String>> {
         let relations = match self.fetch_related_subjects(current_id).await {
             Ok(items) => items,
             Err(error) if self.is_cancelled() => return Err(error),
@@ -492,9 +492,9 @@ impl BangumiProvider {
         &self,
         series_subject_id: &str,
         season_num: i32,
-    ) -> AppResult<String> {
+    ) -> ProviderResult<String> {
         let missing = || {
-            AppError::NotFound(format!(
+            MetadataError::NotFound(format!(
                 "Bangumi sequel not found for subject {series_subject_id} season {season_num}"
             ))
         };
@@ -518,7 +518,7 @@ impl BangumiProvider {
         Ok(current)
     }
 
-    async fn subject_metadata(&self, external_id: &str) -> AppResult<MetadataResult> {
+    async fn subject_metadata(&self, external_id: &str) -> ProviderResult<MetadataResult> {
         let subject_id = validate_numeric_external_id(external_id, "Bangumi")?;
         let subject: BangumiSubject = self
             .get_cached(&format!("/v0/subjects/{subject_id}"))
@@ -535,7 +535,7 @@ impl BangumiProvider {
         ))
     }
 
-    async fn season_metadata(&self, external_id: &str) -> AppResult<MetadataResult> {
+    async fn season_metadata(&self, external_id: &str) -> ProviderResult<MetadataResult> {
         if !external_id.contains(':') {
             let subject_id = validate_numeric_external_id(external_id, "Bangumi")?;
             let subject: BangumiSubject = self
@@ -559,7 +559,7 @@ impl BangumiProvider {
         ))
     }
 
-    async fn episode_metadata(&self, external_id: &str) -> AppResult<MetadataResult> {
+    async fn episode_metadata(&self, external_id: &str) -> ProviderResult<MetadataResult> {
         if !external_id.contains(':') {
             let ep_id = validate_numeric_external_id(external_id, "Bangumi")?;
             let ep: BangumiEpisode = self.get_cached(&format!("/v0/episodes/{ep_id}")).await?;
@@ -575,7 +575,7 @@ impl BangumiProvider {
         let ep_type = if season_num == 0 { 1 } else { 0 };
         let episodes = self.fetch_subject_episodes(&subject_id, ep_type).await?;
         let ep = find_matching_episode(&episodes, episode_num).ok_or_else(|| {
-            AppError::NotFound(format!(
+            MetadataError::NotFound(format!(
                 "Bangumi episode S{season_num:02}E{episode_num:02} not found for subject {subject_id}"
             ))
         })?;
@@ -607,7 +607,10 @@ impl MetadataProvider for BangumiProvider {
         )
     }
 
-    async fn search(&self, query: &MetadataSearchQuery) -> AppResult<Vec<MetadataSearchResult>> {
+    async fn search(
+        &self,
+        query: &MetadataSearchQuery,
+    ) -> ProviderResult<Vec<MetadataSearchResult>> {
         let keyword = query.name.trim();
         if keyword.is_empty() {
             return Ok(Vec::new());
@@ -634,12 +637,12 @@ impl MetadataProvider for BangumiProvider {
         external_id: &str,
         media_type: MediaType,
         _language: Option<&str>,
-    ) -> AppResult<MetadataResult> {
+    ) -> ProviderResult<MetadataResult> {
         match media_type {
             MediaType::Movie | MediaType::Series => self.subject_metadata(external_id).await,
             MediaType::Season => self.season_metadata(external_id).await,
             MediaType::Episode => self.episode_metadata(external_id).await,
-            MediaType::Person => Err(AppError::ValidationError(
+            MediaType::Person => Err(MetadataError::ValidationError(
                 "Bangumi does not support direct person metadata lookup".into(),
             )),
         }
@@ -649,7 +652,7 @@ impl MetadataProvider for BangumiProvider {
         &self,
         external_id: &str,
         media_type: MediaType,
-    ) -> AppResult<Vec<RemoteImageResult>> {
+    ) -> ProviderResult<Vec<RemoteImageResult>> {
         let target_id = match media_type {
             MediaType::Movie | MediaType::Series => {
                 validate_numeric_external_id(external_id, "Bangumi")?.to_string()
@@ -692,14 +695,14 @@ impl MetadataProvider for BangumiProvider {
         &self,
         external_id: &str,
         _language: Option<&str>,
-    ) -> AppResult<Vec<EpisodeCatalogEntry>> {
+    ) -> ProviderResult<Vec<EpisodeCatalogEntry>> {
         let subject_id = validate_numeric_external_id(external_id, "Bangumi")?;
         let mut seen = HashSet::new();
         let mut entries = Vec::new();
 
         let sp_eps = match self.fetch_subject_episodes(subject_id, 1).await {
             Ok(eps) => eps,
-            Err(AppError::NotFound(_)) => Vec::new(),
+            Err(MetadataError::NotFound(_)) => Vec::new(),
             Err(error) => return Err(error),
         };
         append_catalog_entries(&mut entries, &mut seen, 0, sp_eps);
@@ -1162,22 +1165,22 @@ fn pick_sequel(relations: &[BangumiRelatedSubject], visited: &HashSet<String>) -
         .map(|rel| rel.id.to_string())
 }
 
-fn parse_non_negative_int(raw: &str, label: &str) -> AppResult<i32> {
+fn parse_non_negative_int(raw: &str, label: &str) -> ProviderResult<i32> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(AppError::ValidationError(format!(
+        return Err(MetadataError::ValidationError(format!(
             "Invalid Bangumi {label}"
         )));
     }
     trimmed
         .parse::<i32>()
-        .map_err(|_| AppError::ValidationError(format!("Invalid Bangumi {label}")))
+        .map_err(|_| MetadataError::ValidationError(format!("Invalid Bangumi {label}")))
 }
 
-fn parse_season_external_id(external_id: &str) -> AppResult<(&str, i32)> {
+fn parse_season_external_id(external_id: &str) -> ProviderResult<(&str, i32)> {
     let parts: Vec<&str> = external_id.split(':').map(str::trim).collect();
     if parts.len() != 2 {
-        return Err(AppError::ValidationError(
+        return Err(MetadataError::ValidationError(
             "Bangumi season id must be subject_id:season_number".into(),
         ));
     }
@@ -1186,10 +1189,10 @@ fn parse_season_external_id(external_id: &str) -> AppResult<(&str, i32)> {
     Ok((series_id, season))
 }
 
-fn parse_episode_external_id(external_id: &str) -> AppResult<(&str, i32, i32)> {
+fn parse_episode_external_id(external_id: &str) -> ProviderResult<(&str, i32, i32)> {
     let parts: Vec<&str> = external_id.split(':').map(str::trim).collect();
     if parts.len() != 3 {
-        return Err(AppError::ValidationError(
+        return Err(MetadataError::ValidationError(
             "Bangumi episode id must be subject_id:season_number:episode_number".into(),
         ));
     }
@@ -1197,7 +1200,7 @@ fn parse_episode_external_id(external_id: &str) -> AppResult<(&str, i32, i32)> {
     let season = parse_non_negative_int(parts[1], "season number")?;
     let episode = parse_non_negative_int(parts[2], "episode number")?;
     if episode <= 0 {
-        return Err(AppError::ValidationError(
+        return Err(MetadataError::ValidationError(
             "Invalid Bangumi episode number".into(),
         ));
     }
@@ -1410,7 +1413,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn search_sends_required_headers_optional_bearer_and_extracts_aliases() -> AppResult<()> {
+    async fn search_sends_required_headers_optional_bearer_and_extracts_aliases()
+    -> ProviderResult<()> {
         let server = MockBangumiServer::start(|req| {
             assert_eq!(req.method, "POST");
             assert_eq!(req.target, "/v0/search/subjects?limit=15&offset=0");
@@ -1530,7 +1534,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subject_detail_maps_credits_studios_rating_genres_and_poster() -> AppResult<()> {
+    async fn subject_detail_maps_credits_studios_rating_genres_and_poster() -> ProviderResult<()> {
         let server = MockBangumiServer::start(|req| match req.target.as_str() {
             "/v0/subjects/400602" => (
                 200,
@@ -1631,24 +1635,24 @@ mod tests {
         );
         assert_eq!(detail.provider_ids["Bangumi"], "400602");
 
-        // 404 maps to AppError::NotFound, bad ID maps to ValidationError
+        // 404 maps to MetadataError::NotFound, bad ID maps to ValidationError
         assert!(matches!(
             provider
                 .get_metadata("999999", MediaType::Series, None)
                 .await,
-            Err(AppError::NotFound(_))
+            Err(MetadataError::NotFound(_))
         ));
         assert!(matches!(
             provider
                 .get_metadata("../evil", MediaType::Movie, None)
                 .await,
-            Err(AppError::ValidationError(_))
+            Err(MetadataError::ValidationError(_))
         ));
         Ok(())
     }
 
     #[tokio::test]
-    async fn multi_season_sequel_chain_resolves_s2_and_rejects_missing_s3() -> AppResult<()> {
+    async fn multi_season_sequel_chain_resolves_s2_and_rejects_missing_s3() -> ProviderResult<()> {
         let server = MockBangumiServer::start(|req| match req.target.as_str() {
             "/v0/subjects/400602" => (
                 200,
@@ -1724,7 +1728,7 @@ mod tests {
         let s3 = provider
             .get_metadata("400602:3", MediaType::Season, None)
             .await;
-        assert!(matches!(s3, Err(AppError::NotFound(_))));
+        assert!(matches!(s3, Err(MetadataError::NotFound(_))));
 
         // Season 2 poster resolves sequel artwork; Season 3 poster returns NotFound
         let s2_imgs = provider.get_images("400602:2", MediaType::Season).await?;
@@ -1738,13 +1742,13 @@ mod tests {
         assert_eq!(s2_imgs[0].provider_name, "Bangumi");
         assert!(matches!(
             provider.get_images("400602:3", MediaType::Season).await,
-            Err(AppError::NotFound(_))
+            Err(MetadataError::NotFound(_))
         ));
         Ok(())
     }
 
     #[tokio::test]
-    async fn episodes_match_sequel_sp_direct_id_and_catalog() -> AppResult<()> {
+    async fn episodes_match_sequel_sp_direct_id_and_catalog() -> ProviderResult<()> {
         let server = MockBangumiServer::start(|req| match req.target.as_str() {
             "/v0/subjects/400602/subjects" => (
                 200,
@@ -1885,7 +1889,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn episode_catalog_follows_sequel_chain_and_stops_on_cycles() -> AppResult<()> {
+    async fn episode_catalog_follows_sequel_chain_and_stops_on_cycles() -> ProviderResult<()> {
         let server = MockBangumiServer::start(|req| match req.target.as_str() {
             "/v0/episodes?subject_id=600001&type=1&limit=100&offset=0" => (
                 200,
@@ -1954,7 +1958,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auth_scope_isolates_cached_subject_and_episode_responses() -> AppResult<()> {
+    async fn auth_scope_isolates_cached_subject_and_episode_responses() -> ProviderResult<()> {
         let server = MockBangumiServer::start(|req| {
             let is_authed = req
                 .headers
@@ -2006,7 +2010,7 @@ mod tests {
         // Unauthenticated 404 is cached under `meta=anon` and must NOT poison `meta=auth`.
         assert!(matches!(
             anon.get_metadata("777001", MediaType::Series, None).await,
-            Err(AppError::NotFound(_))
+            Err(MetadataError::NotFound(_))
         ));
         let detail = authed
             .get_metadata("777001", MediaType::Series, None)
@@ -2016,14 +2020,14 @@ mod tests {
         // Conversely, the cached authenticated 200 must NOT leak to anonymous lookups.
         assert!(matches!(
             anon.get_metadata("777001", MediaType::Series, None).await,
-            Err(AppError::NotFound(_))
+            Err(MetadataError::NotFound(_))
         ));
 
         // Same isolation holds for `get_episodes_page`.
         assert!(matches!(
             anon.get_metadata("777001:1:1", MediaType::Episode, None)
                 .await,
-            Err(AppError::NotFound(_))
+            Err(MetadataError::NotFound(_))
         ));
         let ep = authed
             .get_metadata("777001:1:1", MediaType::Episode, None)
@@ -2032,7 +2036,7 @@ mod tests {
         assert!(matches!(
             anon.get_metadata("777001:1:1", MediaType::Episode, None)
                 .await,
-            Err(AppError::NotFound(_))
+            Err(MetadataError::NotFound(_))
         ));
         let ep_cached = authed
             .get_metadata("777001:1:1", MediaType::Episode, None)

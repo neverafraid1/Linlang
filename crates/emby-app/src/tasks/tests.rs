@@ -1,9 +1,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::error::AppError;
 use anyhow::Context;
 use emby_core::config::AppConfig;
-use emby_core::error::AppError;
 use emby_core::jobs::{CancelReason, JobCancellationRegistry};
 use emby_core::state::AppState;
 use emby_db::repo::tasks::ClaimedTaskRun;
@@ -378,11 +378,7 @@ async fn scheduled_cleanup_has_a_deadline_only_after_shutdown() -> anyhow::Resul
 }
 
 pub(super) fn settlement_sqlstate(code: &str) -> AppError {
-    AppError::OrmDatabaseError {
-        code: Some(code.into()),
-        message: "injected terminal write failure".into(),
-        retryable: false,
-    }
+    emby_db::DbError::test_sqlstate(code).into()
 }
 
 #[tokio::test]

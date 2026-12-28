@@ -1,6 +1,6 @@
 //! TV folder metadata/counts, library root entity counts, and NextUp queries.
 
-use emby_core::error::AppResult;
+use crate::error::DbResult;
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
 use std::collections::HashMap;
@@ -47,7 +47,7 @@ pub async fn get_tv_folder_child_paths(
     pool: &PgPool,
     series_ids: &[i64],
     season_ids: &[i64],
-) -> AppResult<HashMap<i64, Option<String>>> {
+) -> DbResult<HashMap<i64, Option<String>>> {
     if series_ids.is_empty() && season_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -91,7 +91,7 @@ pub async fn get_tv_folder_child_paths(
 pub async fn get_series_backdrop_tags(
     pool: &PgPool,
     series_ids: &[i64],
-) -> AppResult<HashMap<i64, Vec<String>>> {
+) -> DbResult<HashMap<i64, Vec<String>>> {
     use sea_orm::ExprTrait;
     if series_ids.is_empty() {
         return Ok(HashMap::new());
@@ -122,7 +122,7 @@ pub async fn get_series_backdrop_tags(
 pub async fn get_series_child_people(
     pool: &PgPool,
     series_ids: &[i64],
-) -> AppResult<Vec<(i64, JsonValue)>> {
+) -> DbResult<Vec<(i64, JsonValue)>> {
     if series_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -158,7 +158,7 @@ pub async fn get_tv_folder_avg_runtimes(
     pool: &PgPool,
     series_ids: &[i64],
     season_ids: &[i64],
-) -> AppResult<HashMap<i64, Option<i64>>> {
+) -> DbResult<HashMap<i64, Option<i64>>> {
     if series_ids.is_empty() && season_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -200,7 +200,7 @@ pub async fn get_tv_folder_counts(
     season_ids: &[i64],
     user_id: Uuid,
     policy: VisibilityPolicy<'_>,
-) -> AppResult<HashMap<i64, TvFolderCountRow>> {
+) -> DbResult<HashMap<i64, TvFolderCountRow>> {
     let db = orm_db(pool);
     let mut results = HashMap::with_capacity(series_ids.len() + season_ids.len());
     let (normalized_tags, policy_filter) = positional_policy_filter(
@@ -297,7 +297,7 @@ pub async fn get_library_root_entity_counts(
     pool: &PgPool,
     library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
-) -> AppResult<HashMap<i64, (i64, i64, i64)>> {
+) -> DbResult<HashMap<i64, (i64, i64, i64)>> {
     if library_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -332,7 +332,7 @@ pub async fn get_next_up_for_series(
     start_index: i64,
     limit: i64,
     include_total_count: bool,
-) -> AppResult<(Vec<MediaItemRow>, i32)> {
+) -> DbResult<(Vec<MediaItemRow>, i32)> {
     get_next_up_for_series_projected(
         pool,
         user_id,
@@ -362,7 +362,7 @@ pub async fn get_next_up_for_series_projected(
     limit: i64,
     include_total_count: bool,
     lite_projection: bool,
-) -> AppResult<(Vec<MediaItemRow>, i32)> {
+) -> DbResult<(Vec<MediaItemRow>, i32)> {
     if !include_total_count && limit <= 0 {
         return Ok((Vec::new(), 0));
     }
@@ -471,7 +471,7 @@ pub async fn get_next_up_global(
     rating_limit: Option<i32>,
     start_index: i64,
     limit: i64,
-) -> AppResult<(Vec<MediaItemRow>, i32)> {
+) -> DbResult<(Vec<MediaItemRow>, i32)> {
     get_next_up_global_scoped(
         pool,
         user_id,
@@ -501,7 +501,7 @@ pub async fn get_next_up_global_scoped(
     start_index: i64,
     limit: i64,
     include_total_count: bool,
-) -> AppResult<(Vec<MediaItemRow>, i32)> {
+) -> DbResult<(Vec<MediaItemRow>, i32)> {
     get_next_up_global_scoped_projected(
         pool,
         user_id,
@@ -532,7 +532,7 @@ pub async fn get_next_up_global_scoped_projected(
     limit: i64,
     include_total_count: bool,
     lite_projection: bool,
-) -> AppResult<(Vec<MediaItemRow>, i32)> {
+) -> DbResult<(Vec<MediaItemRow>, i32)> {
     if !include_total_count && limit <= 0 {
         return Ok((Vec::new(), 0));
     }
@@ -689,7 +689,7 @@ impl NextUpPage {
         db: &DatabaseConnection,
         rows_sql: String,
         count_sql: impl FnOnce() -> String,
-    ) -> AppResult<(Vec<MediaItemRow>, i32)> {
+    ) -> DbResult<(Vec<MediaItemRow>, i32)> {
         let params = self
             .params
             .iter()

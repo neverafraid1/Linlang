@@ -3,10 +3,10 @@
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
 use emby_app::metadata_scrape::{ScrapeMode, ScrapeRequest};
-use emby_core::error::{AppError, AppResult};
 use emby_db::PgPool;
 use emby_db::models::{EntityScrapeState, ScrapeQueueItem};
 use emby_db::repo::{items, libraries, scrape_tracking as tracking, users};
+use emby_metadata::error::{MetadataError, ProviderResult};
 use emby_metadata::provider::{
     MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
     RemoteImageResult,
@@ -85,8 +85,8 @@ impl MetadataProvider for OfflineProvider {
         true
     }
 
-    async fn search(&self, _: &MetadataSearchQuery) -> AppResult<Vec<MetadataSearchResult>> {
-        Err(AppError::BadGateway(format!(
+    async fn search(&self, _: &MetadataSearchQuery) -> ProviderResult<Vec<MetadataSearchResult>> {
+        Err(MetadataError::BadGateway(format!(
             "offline https://user:private@example.org/?api_\0key=hidden {}",
             "错".repeat(550)
         )))
@@ -97,11 +97,11 @@ impl MetadataProvider for OfflineProvider {
         _: &str,
         _: MediaType,
         _: Option<&str>,
-    ) -> AppResult<MetadataResult> {
-        Err(AppError::NotFound("offline".into()))
+    ) -> ProviderResult<MetadataResult> {
+        Err(MetadataError::NotFound("offline".into()))
     }
 
-    async fn get_images(&self, _: &str, _: MediaType) -> AppResult<Vec<RemoteImageResult>> {
+    async fn get_images(&self, _: &str, _: MediaType) -> ProviderResult<Vec<RemoteImageResult>> {
         Ok(Vec::new())
     }
 }

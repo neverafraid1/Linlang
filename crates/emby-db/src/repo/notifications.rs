@@ -1,7 +1,7 @@
 //! Persistence for Emby-compatible notification / webhook subscriptions.
 
+use crate::error::DbResult;
 use chrono::Utc;
-use emby_core::error::AppResult;
 use sea_orm::{
     ActiveValue::{NotSet, Set},
     ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
@@ -54,7 +54,7 @@ fn model_to_row(m: Model) -> UserNotificationRow {
     }
 }
 
-pub async fn list_all(pool: &PgPool) -> AppResult<Vec<UserNotificationRow>> {
+pub async fn list_all(pool: &PgPool) -> DbResult<Vec<UserNotificationRow>> {
     let rows = UserNotifications::find()
         .order_by_asc(Column::CreatedAt)
         .order_by_asc(Column::Id)
@@ -64,7 +64,7 @@ pub async fn list_all(pool: &PgPool) -> AppResult<Vec<UserNotificationRow>> {
     Ok(rows.into_iter().map(model_to_row).collect())
 }
 
-pub async fn list_by_user(pool: &PgPool, user_id: Uuid) -> AppResult<Vec<UserNotificationRow>> {
+pub async fn list_by_user(pool: &PgPool, user_id: Uuid) -> DbResult<Vec<UserNotificationRow>> {
     let rows = UserNotifications::find()
         .filter(Column::UserId.eq(user_id))
         .order_by_asc(Column::CreatedAt)
@@ -75,7 +75,7 @@ pub async fn list_by_user(pool: &PgPool, user_id: Uuid) -> AppResult<Vec<UserNot
     Ok(rows.into_iter().map(model_to_row).collect())
 }
 
-pub async fn list_enabled_webhooks(pool: &PgPool) -> AppResult<Vec<UserNotificationRow>> {
+pub async fn list_enabled_webhooks(pool: &PgPool) -> DbResult<Vec<UserNotificationRow>> {
     let rows = UserNotifications::find()
         .filter(Column::NotifierKey.eq("webhooks"))
         .filter(Column::Enabled.eq(true))
@@ -87,7 +87,7 @@ pub async fn list_enabled_webhooks(pool: &PgPool) -> AppResult<Vec<UserNotificat
     Ok(rows.into_iter().map(model_to_row).collect())
 }
 
-pub async fn get_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<UserNotificationRow>> {
+pub async fn get_by_id(pool: &PgPool, id: Uuid) -> DbResult<Option<UserNotificationRow>> {
     let row = UserNotifications::find_by_id(id)
         .one(&orm_db(pool))
         .await
@@ -98,7 +98,7 @@ pub async fn get_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<UserNotifica
 pub async fn upsert(
     pool: &PgPool,
     entry: &UpsertUserNotification,
-) -> AppResult<UserNotificationRow> {
+) -> DbResult<UserNotificationRow> {
     let model = ActiveModel {
         id: Set(entry.id),
         notifier_key: Set(entry.notifier_key.clone()),
@@ -142,7 +142,7 @@ pub async fn upsert(
     Ok(model_to_row(saved))
 }
 
-pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<bool> {
+pub async fn delete(pool: &PgPool, id: Uuid) -> DbResult<bool> {
     let res = UserNotifications::delete_many()
         .filter(Column::Id.eq(id))
         .exec(&orm_db(pool))

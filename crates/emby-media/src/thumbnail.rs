@@ -152,10 +152,10 @@ pub(crate) async fn extract<F, Fut>(
     prefix: Option<&str>,
     plain: String,
     mut attempt: F,
-) -> emby_core::error::AppResult<bool>
+) -> crate::error::MediaResult<bool>
 where
     F: FnMut(String, bool, bool) -> Fut,
-    Fut: std::future::Future<Output = emby_core::error::AppResult<bool>>,
+    Fut: std::future::Future<Output = crate::error::MediaResult<bool>>,
 {
     let vulkan = hdr && can_attempt_vulkan_tonemap().await;
     if vulkan && attempt(vulkan_libplacebo_tonemap_filter(width, prefix), true, false).await? {

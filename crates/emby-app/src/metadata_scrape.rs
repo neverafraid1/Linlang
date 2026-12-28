@@ -2,8 +2,8 @@
 
 use std::sync::LazyLock;
 
+use crate::error::{AppError, AppResult};
 use emby_core::concurrency::{KeyedAsyncLocks, until_cancelled};
-use emby_core::error::{AppError, AppResult};
 use emby_core::state::{AppState, RuntimeConfig};
 use emby_db::repo::{items, scrape_tracking};
 use emby_metadata::posterizarr::PosterizarrClientConfig;
@@ -44,6 +44,7 @@ pub fn provider_bundle(
             tvdb_token: state.tvdb_token.clone(),
         },
     )
+    .map_err(Into::into)
 }
 
 // Serialize an automatic attempt with a manual one for the same version,
@@ -72,9 +73,9 @@ async fn eligible(
 ) -> AppResult<bool> {
     match mode {
         ScrapeMode::Manual | ScrapeMode::LocalSidecarOnly => Ok(true),
-        ScrapeMode::Queued => {
-            scrape_tracking::scrape_queue_item_due(&state.db, request.item_id).await
-        }
+        ScrapeMode::Queued => scrape_tracking::scrape_queue_item_due(&state.db, request.item_id)
+            .await
+            .map_err(Into::into),
         ScrapeMode::CatchUp => {
             let Some(id) = items::entity_id_for_version(&state.db, request.item_id).await? else {
                 return Ok(false);

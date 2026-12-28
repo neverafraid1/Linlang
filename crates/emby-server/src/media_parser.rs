@@ -518,7 +518,7 @@ pub(crate) async fn read_resolved_strm_source(
     let read = emby_media::strm::read_strm_file(strm_path);
     let content = match tokio::time::timeout(std::time::Duration::from_secs(15), read).await {
         Ok(Ok(content)) => content,
-        Ok(Err(emby_core::error::AppError::IoError(error))) => {
+        Ok(Err(emby_media::MediaError::IoError(error))) => {
             return Err(ScanReadError::new(strm_path, error));
         }
         Ok(Err(error)) => {

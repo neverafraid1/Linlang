@@ -369,7 +369,7 @@ fn live_stream_id_requires_a_non_empty_query_value() {
     for query in [None, Some("LiveStreamId="), Some("other=value")] {
         let error = require_live_stream_id(query).expect_err("missing ID must fail");
         match error {
-            AppError::PlainText { status, message } => {
+            ApiError::PlainText { status, message } => {
                 assert_eq!(status, StatusCode::BAD_REQUEST);
                 assert_eq!(message, "Value cannot be null. (Parameter 'id')");
             }
@@ -387,7 +387,7 @@ fn bitrate_test_size_matches_emby_query_parsing() {
 
     let negative = parse_bitrate_test_size(Some("Size=-1")).unwrap_err();
     match negative {
-        AppError::PlainText { status, message } => {
+        ApiError::PlainText { status, message } => {
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
             assert_eq!(message, "Arithmetic operation resulted in an overflow.");
         }
@@ -396,7 +396,7 @@ fn bitrate_test_size_matches_emby_query_parsing() {
 
     let malformed = parse_bitrate_test_size(Some("Size=13&size=99")).unwrap_err();
     match malformed {
-        AppError::PlainText { status, message } => {
+        ApiError::PlainText { status, message } => {
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
             assert_eq!(
                 message,

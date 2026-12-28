@@ -1,3 +1,6 @@
+pub mod error;
+pub use error::{DbError, DbResult};
+
 #[allow(dead_code, unused_imports)]
 pub(crate) mod entities;
 #[allow(dead_code)]
@@ -12,3 +15,6 @@ pub mod repo;
 pub use entities_ext::covered_seaorm_table_names;
 pub use orm::{DbTransaction, begin_tx};
 pub use sqlx::PgPool;
+
+#[cfg(any(test, feature = "test-support"))]
+mod test_driver;

@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
+use crate::error::{DbError, DbResult};
 use chrono::{DateTime, Utc};
 use emby_core::concurrency::{KeyedAsyncLocks, lock_unpoisoned};
-use emby_core::error::{AppError, AppResult};
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
@@ -75,7 +75,7 @@ fn model_to_row(m: Model) -> ScheduledTaskRow {
 pub async fn upsert_definitions_tx(
     tx: &DbTransaction,
     definitions: &[TaskDefinition],
-) -> AppResult<()> {
+) -> DbResult<()> {
     if definitions.is_empty() {
         return Ok(());
     }
@@ -110,7 +110,7 @@ pub async fn upsert_definitions_tx(
     Ok(())
 }
 
-pub async fn list(pool: &PgPool, is_hidden: Option<bool>) -> AppResult<Vec<ScheduledTaskRow>> {
+pub async fn list(pool: &PgPool, is_hidden: Option<bool>) -> DbResult<Vec<ScheduledTaskRow>> {
     let mut query = ScheduledTasks::find();
     if let Some(hidden) = is_hidden {
         query = query.filter(Column::IsHidden.eq(hidden));
@@ -124,7 +124,7 @@ pub async fn list(pool: &PgPool, is_hidden: Option<bool>) -> AppResult<Vec<Sched
     Ok(rows.into_iter().map(model_to_row).collect())
 }
 
-pub async fn get_by_id(pool: &PgPool, id: &str) -> AppResult<Option<ScheduledTaskRow>> {
+pub async fn get_by_id(pool: &PgPool, id: &str) -> DbResult<Option<ScheduledTaskRow>> {
     let row = ScheduledTasks::find_by_id(id)
         .one(&orm_db(pool))
         .await
@@ -132,7 +132,7 @@ pub async fn get_by_id(pool: &PgPool, id: &str) -> AppResult<Option<ScheduledTas
     Ok(row.map(model_to_row))
 }
 
-pub async fn get_by_key(pool: &PgPool, key: &str) -> AppResult<Option<ScheduledTaskRow>> {
+pub async fn get_by_key(pool: &PgPool, key: &str) -> DbResult<Option<ScheduledTaskRow>> {
     let row = ScheduledTasks::find()
         .filter(Column::Key.eq(key))
         .one(&orm_db(pool))
@@ -146,7 +146,7 @@ pub async fn set_last_execution_result_for_test(
     pool: &PgPool,
     id: &str,
     result: Value,
-) -> AppResult<()> {
+) -> DbResult<()> {
     ScheduledTasks::update_many()
         .col_expr(Column::LastExecutionResult, Expr::val(Some(result)))
         .filter(Column::Id.eq(id))
@@ -157,7 +157,7 @@ pub async fn set_last_execution_result_for_test(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub async fn lock_task_by_key_tx(tx: &DbTransaction, key: &str) -> AppResult<bool> {
+pub async fn lock_task_by_key_tx(tx: &DbTransaction, key: &str) -> DbResult<bool> {
     Ok(ScheduledTasks::find()
         .filter(Column::Key.eq(key))
         .lock_exclusive()
@@ -168,7 +168,7 @@ pub async fn lock_task_by_key_tx(tx: &DbTransaction, key: &str) -> AppResult<boo
 }
 
 #[cfg(feature = "test-support")]
-pub async fn delete_by_keys(pool: &PgPool, keys: &[&str]) -> AppResult<()> {
+pub async fn delete_by_keys(pool: &PgPool, keys: &[&str]) -> DbResult<()> {
     if keys.is_empty() {
         return Ok(());
     }
@@ -182,13 +182,13 @@ pub async fn delete_by_keys(pool: &PgPool, keys: &[&str]) -> AppResult<()> {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub async fn has_blocked_lock_waiter(pool: &PgPool, blocker_pid: i32) -> AppResult<bool> {
+pub async fn has_blocked_lock_waiter(pool: &PgPool, blocker_pid: i32) -> DbResult<bool> {
     Ok(blocked_lock_waiter_pid(pool, blocker_pid).await?.is_some())
 }
 
 /// Identify the next backend in a row-lock queue without relying on timing.
 #[cfg(any(test, feature = "test-support"))]
-pub async fn blocked_lock_waiter_pid(pool: &PgPool, blocker_pid: i32) -> AppResult<Option<i32>> {
+pub async fn blocked_lock_waiter_pid(pool: &PgPool, blocker_pid: i32) -> DbResult<Option<i32>> {
     use sea_orm::sea_query::Alias;
 
     let select = Query::select()
@@ -235,14 +235,14 @@ static CLAIM_LOCKS: LazyLock<KeyedAsyncLocks<String>> = LazyLock::new(KeyedAsync
 static CLAIM_FLOORS: LazyLock<Mutex<HashMap<String, i64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn min_started_at(id: &str) -> AppResult<DateTime<Utc>> {
+fn min_started_at(id: &str) -> DbResult<DateTime<Utc>> {
     let floor = lock_unpoisoned(&CLAIM_FLOORS)
         .get(id)
         .copied()
         .unwrap_or_default();
     let micros = floor.saturating_add(1).max(Utc::now().timestamp_micros());
     DateTime::from_timestamp_micros(micros).ok_or_else(|| {
-        AppError::InternalError(format!("Claim timestamp out of range for task {id}"))
+        DbError::InternalError(format!("Claim timestamp out of range for task {id}"))
     })
 }
 
@@ -280,7 +280,7 @@ fn start_task_update(floor: DateTime<Utc>) -> UpdateStatement {
         .take()
 }
 
-async fn task_exists(db: &impl ConnectionTrait, id: &str) -> AppResult<bool> {
+async fn task_exists(db: &impl ConnectionTrait, id: &str) -> DbResult<bool> {
     let select = Query::select()
         .column(Column::Id)
         .from(ScheduledTasks)
@@ -289,7 +289,7 @@ async fn task_exists(db: &impl ConnectionTrait, id: &str) -> AppResult<bool> {
     Ok(db.query_one(&select).await.map_err(orm_err)?.is_some())
 }
 
-pub async fn start_returning_key(pool: &PgPool, id: &str) -> AppResult<StartTaskKeyResult> {
+pub async fn start_returning_key(pool: &PgPool, id: &str) -> DbResult<StartTaskKeyResult> {
     Ok(match start_returning_run(pool, id).await? {
         StartTaskRunResult::Started(run) => StartTaskKeyResult::Started(run.key),
         StartTaskRunResult::NotFound => StartTaskKeyResult::NotFound,
@@ -297,18 +297,18 @@ pub async fn start_returning_key(pool: &PgPool, id: &str) -> AppResult<StartTask
     })
 }
 
-pub async fn start_returning_run(pool: &PgPool, id: &str) -> AppResult<StartTaskRunResult> {
+pub async fn start_returning_run(pool: &PgPool, id: &str) -> DbResult<StartTaskRunResult> {
     start_returning_run_conn(&orm_db(pool), id).await
 }
 
-pub async fn start_returning_run_tx(tx: &DbTransaction, id: &str) -> AppResult<StartTaskRunResult> {
+pub async fn start_returning_run_tx(tx: &DbTransaction, id: &str) -> DbResult<StartTaskRunResult> {
     start_returning_run_conn(tx.conn(), id).await
 }
 
 async fn start_returning_run_conn(
     conn: &impl ConnectionTrait,
     id: &str,
-) -> AppResult<StartTaskRunResult> {
+) -> DbResult<StartTaskRunResult> {
     let _guard = CLAIM_LOCKS.lock_owned(id.to_owned()).await;
     let update = start_task_update(min_started_at(id)?)
         .and_where(Column::Id.eq(id))
@@ -346,7 +346,7 @@ pub enum CancelTaskRunResult {
     NotRunning,
 }
 
-pub async fn request_cancel(pool: &PgPool, id: &str) -> AppResult<CancelTaskResult> {
+pub async fn request_cancel(pool: &PgPool, id: &str) -> DbResult<CancelTaskResult> {
     Ok(match request_cancel_returning_run(pool, id).await? {
         CancelTaskRunResult::CancelRequested(run) => CancelTaskResult::CancelRequested(run.key),
         CancelTaskRunResult::AlreadyCancelling(_) | CancelTaskRunResult::NotRunning => {
@@ -359,7 +359,7 @@ pub async fn request_cancel(pool: &PgPool, id: &str) -> AppResult<CancelTaskResu
 pub async fn request_cancel_returning_run(
     pool: &PgPool,
     id: &str,
-) -> AppResult<CancelTaskRunResult> {
+) -> DbResult<CancelTaskRunResult> {
     let db = orm_db(pool);
     let update = Query::update()
         .table(ScheduledTasks)
@@ -405,8 +405,8 @@ pub async fn request_cancel_returning_run(
     Ok(CancelTaskRunResult::NotRunning)
 }
 
-fn missing_run_identity(id: &str, key: &str, state: &str) -> AppError {
-    AppError::InternalError(format!(
+fn missing_run_identity(id: &str, key: &str, state: &str) -> DbError {
+    DbError::InternalError(format!(
         "Scheduled task {id} ({key}) is in state {state} with NULL started_at"
     ))
 }
@@ -416,7 +416,7 @@ pub async fn set_schedule(
     id: &str,
     triggers: Value,
     next_run_at: Option<DateTime<Utc>>,
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     let next_run_at = next_run_at.map(|dt| dt.fixed_offset());
     let updated = ScheduledTasks::update_many()
         .col_expr(Column::Triggers, Expr::val(triggers))
@@ -429,7 +429,7 @@ pub async fn set_schedule(
 }
 
 /// Lock the single definition that owns a managed schedule. Return false if missing.
-pub async fn lock_task_definition_tx(tx: &DbTransaction, id: &str, key: &str) -> AppResult<bool> {
+pub async fn lock_task_definition_tx(tx: &DbTransaction, id: &str, key: &str) -> DbResult<bool> {
     Ok(ScheduledTasks::find_by_id(id)
         .select_only()
         .column(Column::Id)
@@ -450,7 +450,7 @@ pub async fn replace_matching_schedule_tx(
     replacement: &Value,
     next_run_at: Option<DateTime<Utc>>,
     preserve_running_next: bool,
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     let next_run_at = next_run_at.map(|dt| dt.fixed_offset());
     let next_expr = if preserve_running_next {
         Expr::cust_with_values(
@@ -471,7 +471,7 @@ pub async fn replace_matching_schedule_tx(
     Ok(updated.rows_affected == 1)
 }
 
-pub async fn initialize_next_runs_with(pool: &PgPool, initial: InitialRun) -> AppResult<()> {
+pub async fn initialize_next_runs_with(pool: &PgPool, initial: InitialRun) -> DbResult<()> {
     let db = orm_db(pool);
     for task in list(pool, None).await? {
         if task.state != "Idle" {
@@ -494,7 +494,7 @@ pub async fn initialize_next_runs_with(pool: &PgPool, initial: InitialRun) -> Ap
     Ok(())
 }
 
-pub async fn recover_interrupted_tasks_with(pool: &PgPool, next: NextRun) -> AppResult<()> {
+pub async fn recover_interrupted_tasks_with(pool: &PgPool, next: NextRun) -> DbResult<()> {
     let db = orm_db(pool);
     for task in list(pool, None).await? {
         if task.state != "Running" && task.state != "Cancelling" {
@@ -530,7 +530,7 @@ pub async fn recover_interrupted_tasks_with(pool: &PgPool, next: NextRun) -> App
 }
 
 /// Claim in due order up to the reserved capacity. The caller's transaction holds the locks.
-pub async fn claim_due_tasks_tx(tx: &DbTransaction, limit: usize) -> AppResult<Vec<String>> {
+pub async fn claim_due_tasks_tx(tx: &DbTransaction, limit: usize) -> DbResult<Vec<String>> {
     Ok(claim_due_task_runs_tx(tx, limit)
         .await?
         .into_iter()
@@ -542,7 +542,7 @@ pub async fn claim_due_tasks_tx(tx: &DbTransaction, limit: usize) -> AppResult<V
 pub async fn claim_due_task_runs_tx(
     tx: &DbTransaction,
     limit: usize,
-) -> AppResult<Vec<ClaimedTaskRun>> {
+) -> DbResult<Vec<ClaimedTaskRun>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
@@ -622,7 +622,7 @@ fn start_locked_tasks_statement(
 
 /// Returns seconds until the earliest idle scheduled task becomes due according
 /// to PostgreSQL's own clock, avoiding host/database clock-skew spin loops.
-pub async fn next_due_delay_secs(pool: &PgPool) -> AppResult<Option<f64>> {
+pub async fn next_due_delay_secs(pool: &PgPool) -> DbResult<Option<f64>> {
     let select = Query::select()
         .expr(Expr::cust(
             "EXTRACT(EPOCH FROM (MIN(next_run_at) - NOW()))::double precision",
@@ -636,13 +636,13 @@ pub async fn next_due_delay_secs(pool: &PgPool) -> AppResult<Option<f64>> {
         .flatten())
 }
 
-pub async fn is_cancelling(pool: &PgPool, key: &str) -> AppResult<bool> {
+pub async fn is_cancelling(pool: &PgPool, key: &str) -> DbResult<bool> {
     Ok(get_by_key(pool, key)
         .await?
         .is_some_and(|task| task.state == "Cancelling"))
 }
 
-pub async fn set_progress_by_key(pool: &PgPool, key: &str, progress: f32) -> AppResult<()> {
+pub async fn set_progress_by_key(pool: &PgPool, key: &str, progress: f32) -> DbResult<()> {
     ScheduledTasks::update_many()
         .col_expr(
             Column::CurrentProgress,
@@ -692,7 +692,7 @@ pub async fn finish_by_key_for_run(
     expected_started_at: DateTime<Utc>,
     error: Option<&str>,
     next: NextRun,
-) -> AppResult<Option<TaskCompletion>> {
+) -> DbResult<Option<TaskCompletion>> {
     finish_by_key_for_run_with_lock(
         pool,
         key,
@@ -711,7 +711,7 @@ pub async fn finish_by_key_for_run_with_lock(
     error: Option<&str>,
     lock_mode: RowLockMode,
     next: NextRun,
-) -> AppResult<Option<TaskCompletion>> {
+) -> DbResult<Option<TaskCompletion>> {
     finish_task_for_run(
         pool,
         key,
@@ -731,7 +731,7 @@ pub async fn finish_cancelled_by_key_for_run(
     expected_started_at: DateTime<Utc>,
     error_message: Option<&str>,
     next: NextRun,
-) -> AppResult<Option<TaskCompletion>> {
+) -> DbResult<Option<TaskCompletion>> {
     finish_cancelled_by_key_for_run_with_lock(
         pool,
         key,
@@ -750,7 +750,7 @@ pub async fn finish_cancelled_by_key_for_run_with_lock(
     error_message: Option<&str>,
     lock_mode: RowLockMode,
     next: NextRun,
-) -> AppResult<Option<TaskCompletion>> {
+) -> DbResult<Option<TaskCompletion>> {
     finish_task_for_run(
         pool,
         key,
@@ -770,7 +770,7 @@ pub async fn finish_cancelled_preserving_user_stop_for_run(
     expected_started_at: DateTime<Utc>,
     error_message: Option<&str>,
     next: NextRun,
-) -> AppResult<Option<TaskCompletion>> {
+) -> DbResult<Option<TaskCompletion>> {
     finish_cancelled_preserving_user_stop_for_run_with_lock(
         pool,
         key,
@@ -789,7 +789,7 @@ pub async fn finish_cancelled_preserving_user_stop_for_run_with_lock(
     error_message: Option<&str>,
     lock_mode: RowLockMode,
     next: NextRun,
-) -> AppResult<Option<TaskCompletion>> {
+) -> DbResult<Option<TaskCompletion>> {
     finish_task_for_run(
         pool,
         key,
@@ -809,7 +809,7 @@ pub async fn finish_task(
     error: Option<&str>,
     force_cancel: bool,
     next: NextRun,
-) -> AppResult<Option<TaskCompletion>> {
+) -> DbResult<Option<TaskCompletion>> {
     let mode = if force_cancel {
         FinishMode::CancelOverridingUserStop
     } else {
@@ -826,7 +826,7 @@ async fn finish_task_for_run(
     mode: FinishMode,
     lock_mode: RowLockMode,
     next: NextRun,
-) -> AppResult<Option<TaskCompletion>> {
+) -> DbResult<Option<TaskCompletion>> {
     let tx = crate::begin_tx(pool).await?;
     let select = ScheduledTasks::find().filter(Column::Key.eq(key));
     let select = match lock_mode {
@@ -994,7 +994,7 @@ mod tests {
             .ok_or_else(|| format!("missing task {id} in transaction").into())
     }
 
-    async fn assert_started(pool: &PgPool, id: &str, key: &str) -> AppResult<()> {
+    async fn assert_started(pool: &PgPool, id: &str, key: &str) -> DbResult<()> {
         assert!(matches!(
             start_returning_key(pool, id).await?,
             StartTaskKeyResult::Started(k) if k == key
@@ -1285,7 +1285,7 @@ mod tests {
     #[ignore = "requires disposable PostgreSQL 18"]
     async fn finish_nowait_returns_lock_not_available_without_blocking() -> TestResult {
         async fn assert_lock_unavailable(
-            attempt: impl Future<Output = AppResult<Option<TaskCompletion>>>,
+            attempt: impl Future<Output = DbResult<Option<TaskCompletion>>>,
         ) -> TestResult {
             let result = tokio::time::timeout(std::time::Duration::from_secs(3), attempt).await?;
             let Err(error) = result else {
@@ -1384,7 +1384,7 @@ mod tests {
             while !has_blocked_lock_waiter(&pool, blocker_pid).await? {
                 tokio::task::yield_now().await;
             }
-            Ok::<_, AppError>(())
+            Ok::<_, DbError>(())
         })
         .await??;
         assert!(
@@ -1425,7 +1425,7 @@ mod tests {
             delete_tasks(&pool, &[id]).await?;
             assert!(matches!(
                 result,
-                Err(AppError::InternalError(message))
+                Err(DbError::InternalError(message))
                     if message.contains(id) && message.contains(key) && message.contains(state)
                         && message.contains("NULL started_at")
             ));

@@ -11,7 +11,7 @@ pub async fn next_up_episode_rows(
     start_index: i64,
     limit: i64,
     include_total_count: bool,
-) -> AppResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
+) -> ApiResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
     next_up_episode_rows_projected(
         state,
         user_id,
@@ -39,7 +39,7 @@ pub async fn next_up_episode_rows_projected(
     limit: i64,
     include_total_count: bool,
     lite_projection: bool,
-) -> AppResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
+) -> ApiResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
     // Emby only populates this feed for an explicitly selected series. It starts
     // after the most recently played regular episode; timestamps rounded to the
     // same second fall back to the earlier episode in series order.
@@ -57,6 +57,7 @@ pub async fn next_up_episode_rows_projected(
         lite_projection,
     )
     .await
+    .map_err(Into::into)
 }
 
 /// Builds Emby's global Next Up fallback. A nonempty `SeriesId` that does not
@@ -70,7 +71,7 @@ pub async fn next_up_global_episode_rows(
     rating_limit: Option<i32>,
     start_index: i64,
     limit: i64,
-) -> AppResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
+) -> ApiResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
     next_up_global_scoped_episode_rows(
         state,
         user_id,
@@ -96,7 +97,7 @@ pub async fn next_up_global_scoped_episode_rows(
     start_index: i64,
     limit: i64,
     include_total_count: bool,
-) -> AppResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
+) -> ApiResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
     next_up_global_scoped_episode_rows_projected(
         state,
         user_id,
@@ -124,7 +125,7 @@ pub async fn next_up_global_scoped_episode_rows_projected(
     limit: i64,
     include_total_count: bool,
     lite_projection: bool,
-) -> AppResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
+) -> ApiResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
     emby_db::repo::items::get_next_up_global_scoped_projected(
         &state.db,
         user_id,
@@ -139,4 +140,5 @@ pub async fn next_up_global_scoped_episode_rows_projected(
         lite_projection,
     )
     .await
+    .map_err(Into::into)
 }

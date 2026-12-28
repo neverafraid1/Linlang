@@ -216,9 +216,9 @@ pub(super) async fn get_playback_info(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<PlaybackInfoGetQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let item_id =
-        parse_media_id(&id).ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
+        parse_media_id(&id).ok_or_else(|| ApiError::ValidationError("Invalid item ID".into()))?;
     build_playback_info_inner(&state, &auth, &id, item_id, q.into()).await
 }
 
@@ -229,7 +229,7 @@ pub(super) async fn get_playback_info_post(
     Query(q): Query<PlaybackInfoPostQuery>,
     headers: HeaderMap,
     body: Bytes,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let mut q: PlaybackInfoQuery = q.into();
     let (request, request_body) = parse_playback_info_request(&headers, &body);
     q.merge_post_body(request);
@@ -241,7 +241,7 @@ pub(super) async fn get_playback_info_post(
         "PlaybackInfo POST request body"
     );
     let item_id =
-        parse_media_id(&id).ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
+        parse_media_id(&id).ok_or_else(|| ApiError::ValidationError("Invalid item ID".into()))?;
     build_playback_info_inner(&state, &auth, &id, item_id, q).await
 }
 

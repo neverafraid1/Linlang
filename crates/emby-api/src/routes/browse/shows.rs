@@ -4,7 +4,7 @@ pub(super) async fn get_next_up(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<BrowseQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let limit = q.limit.unwrap_or(i64::MAX);
     let start = q.start_index.unwrap_or(0);
     let series_id = q
@@ -97,7 +97,7 @@ pub(super) async fn get_next_up(
             "TagPolicy": tag_policy.map(|policy| (policy.inclusive, &policy.tags)),
         }))
         .map_err(|error| {
-            AppError::InternalError(format!("Cannot encode Next Up cache key: {error}"))
+            ApiError::InternalError(format!("Cannot encode Next Up cache key: {error}"))
         })?;
         format!(
             "next-up:{user_id}:{}",
@@ -163,7 +163,7 @@ async fn next_up_user_id(
     state: &ApiState,
     auth: &AuthenticatedUser,
     requested: Option<&str>,
-) -> AppResult<Uuid> {
+) -> ApiResult<Uuid> {
     // An authenticated user's token is authoritative when UserId is omitted.
     // Yamby uses this form even for administrators; requiring the redundant
     // query value turns a valid home/show request into a 500.
@@ -187,7 +187,7 @@ pub(super) async fn get_missing_episodes(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<BrowseQuery>,
-) -> AppResult<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     virtual_episode_response(&state, &auth, &q, VirtualEpisodeKind::Missing).await
 }
 
@@ -195,7 +195,7 @@ pub(super) async fn get_upcoming(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<BrowseQuery>,
-) -> AppResult<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     virtual_episode_response(&state, &auth, &q, VirtualEpisodeKind::Upcoming).await
 }
 
@@ -204,7 +204,7 @@ async fn virtual_episode_response(
     auth: &AuthenticatedUser,
     q: &BrowseQuery,
     kind: VirtualEpisodeKind,
-) -> AppResult<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let user_id = user_id_from_query(auth, q.user_id.as_deref())?;
     let access = UserAccessContext::load(state, user_id).await?;
     let series_id = if let Some(parent_id) = q
@@ -314,7 +314,7 @@ pub(super) async fn get_seasons(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<BrowseQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let series_row = require_show_series(&state, &id).await?;
     let series_id = series_row.id;
     let user_id = user_id_from_query(&auth, q.user_id.as_deref())?;
@@ -438,7 +438,7 @@ pub(super) async fn get_episodes(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<BrowseQuery>,
-) -> AppResult<Response> {
+) -> ApiResult<Response> {
     let Some(path_item_id) = parse_media_id(&id) else {
         return Err(requested_show_item_not_found());
     };
@@ -478,7 +478,7 @@ async fn compute_show_episodes(
     q: &BrowseQuery,
     access: &UserAccessContext,
     sort_flags: SearchSortFlags,
-) -> AppResult<Value> {
+) -> ApiResult<Value> {
     let lite_parent = access.tag_visibility_policy.is_none();
     let mut show_target = require_show_episodes_target(state, id, lite_parent).await?;
     let preloaded_series = match show_target.access_item_row.take() {
@@ -490,7 +490,7 @@ async fn compute_show_episodes(
         )
         .await?
         .ok_or_else(|| {
-            AppError::NotFound(format!("Item {} not found", show_target.access_item_id))
+            ApiError::NotFound(format!("Item {} not found", show_target.access_item_id))
         })?,
     };
     require_item_row_access_with_context(state, access, &preloaded_series).await?;
@@ -631,7 +631,7 @@ async fn require_show_episodes_target(
     state: &ApiState,
     id: &str,
     lite: bool,
-) -> AppResult<ShowEpisodesTarget> {
+) -> ApiResult<ShowEpisodesTarget> {
     let Some(item_id) = parse_media_id(id) else {
         return Err(requested_show_item_not_found());
     };
@@ -675,7 +675,7 @@ pub(super) fn episode_query_scope(
     }
 }
 
-async fn require_show_series(state: &ApiState, id: &str) -> AppResult<MediaItemRow> {
+async fn require_show_series(state: &ApiState, id: &str) -> ApiResult<MediaItemRow> {
     let Some(item_id) = parse_media_id(id) else {
         return Err(requested_show_item_not_found());
     };
@@ -689,7 +689,7 @@ async fn require_show_season_id(
     state: &ApiState,
     id: &str,
     access: &UserAccessContext,
-) -> AppResult<i64> {
+) -> ApiResult<i64> {
     if !is_well_formed_media_id(id) {
         return Err(emby_guid_format_error());
     }
@@ -706,14 +706,14 @@ async fn require_show_season_id(
     }
 }
 
-pub(super) fn requested_show_item_not_found() -> AppError {
-    AppError::PlainText {
+pub(super) fn requested_show_item_not_found() -> ApiError {
+    ApiError::PlainText {
         status: StatusCode::NOT_FOUND,
         message: "找不到所请求的项目。可能已从服务器中删除了。".into(),
     }
 }
 
-pub(super) fn parse_show_season_number(value: Option<&str>) -> AppResult<Option<i32>> {
+pub(super) fn parse_show_season_number(value: Option<&str>) -> ApiResult<Option<i32>> {
     let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
@@ -724,7 +724,7 @@ pub(super) fn parse_show_season_number(value: Option<&str>) -> AppResult<Option<
             }
             _ => format!("The input string '{value}' was not in a correct format."),
         };
-        AppError::PlainText {
+        ApiError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message,
         }
@@ -819,7 +819,7 @@ impl ShowIdFilter {
     }
 }
 
-fn show_id_filter(query: &BrowseQuery) -> AppResult<ShowIdFilter> {
+fn show_id_filter(query: &BrowseQuery) -> ApiResult<ShowIdFilter> {
     let requested_order = parse_show_item_ids(query.ids.as_deref())?;
     let excluded = parse_show_item_ids(query.exclude_item_ids.as_deref())?;
     let ids_supplied = has_nonempty_csv_value(query.ids.as_deref());
@@ -839,7 +839,7 @@ fn show_id_filter(query: &BrowseQuery) -> AppResult<ShowIdFilter> {
     })
 }
 
-fn parse_show_item_ids(value: Option<&str>) -> AppResult<Vec<i64>> {
+fn parse_show_item_ids(value: Option<&str>) -> ApiResult<Vec<i64>> {
     let mut ids = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for value in value

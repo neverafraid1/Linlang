@@ -384,7 +384,7 @@ async fn native_probe_unavailable_returns_typed_error_before_acquiring_permits()
     )
     .await
     .unwrap();
-    assert!(matches!(result, Err(AppError::NativeProbeUnavailable)));
+    assert!(matches!(result, Err(MediaError::NativeProbeUnavailable)));
 }
 
 #[cfg(not(feature = "native-probe"))]
@@ -485,7 +485,7 @@ async fn no_native_probe_rejects_unsupported_remote_protocol() {
     )
     .await
     .unwrap();
-    assert!(matches!(result, Err(AppError::ValidationError(_))));
+    assert!(matches!(result, Err(MediaError::ValidationError(_))));
 }
 
 #[cfg(feature = "native-probe")]

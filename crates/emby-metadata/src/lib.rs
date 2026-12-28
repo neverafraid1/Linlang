@@ -1,3 +1,6 @@
+pub mod error;
+pub use error::{MetadataError, ProviderResult};
+
 pub mod bangumi;
 pub mod fanart;
 pub mod images;

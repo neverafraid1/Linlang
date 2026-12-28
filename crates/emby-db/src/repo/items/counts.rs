@@ -1,6 +1,6 @@
 //! Item type counts and compact per-library count maintenance.
 
-use emby_core::error::AppResult;
+use crate::error::DbResult;
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DbBackend, ExprTrait, Statement,
     sea_query::{Alias, Expr, Func, Query, SelectStatement},
@@ -40,7 +40,7 @@ pub async fn count_by_type_for_user_in_libraries(
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
-) -> AppResult<Vec<(String, i64)>> {
+) -> DbResult<Vec<(String, i64)>> {
     if (is_favorite == Some(true) && user_id.is_none())
         || parental_rating_limit.is_some_and(|limit| limit < 0)
         || library_ids.is_some_and(<[i64]>::is_empty)
@@ -163,7 +163,7 @@ pub(super) fn compact_library_counts(
 
 /// Refreshes the compact per-library counts after scanner maintenance. This is
 /// deliberately a background operation so `/Items/Counts` stays constant-time.
-pub async fn refresh_library_item_counts(pool: &PgPool, library_id: i64) -> AppResult<()> {
+pub async fn refresh_library_item_counts(pool: &PgPool, library_id: i64) -> DbResult<()> {
     // arch-guard: allow-raw-sql(PG18 stored procedure refresh_library_item_counts)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,

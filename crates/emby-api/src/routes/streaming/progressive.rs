@@ -187,7 +187,7 @@ async fn stream_item_head(
                 .transcode_manager
                 .session_owned_by_other_caller(ps_id, auth.user_id, device_id)
             {
-                return AppError::Forbidden(
+                return ApiError::Forbidden(
                     "PlaySessionId belongs to another active session".into(),
                 )
                 .into_response();
@@ -416,7 +416,7 @@ pub(super) async fn start_transcode_stream_body(
     item_id: String,
     user_id: Option<uuid::Uuid>,
     allow_hw_fallback: bool,
-) -> AppResult<Body> {
+) -> ApiResult<Body> {
     use futures_util::StreamExt;
 
     if !allow_hw_fallback || params.hw_accel.is_none() {

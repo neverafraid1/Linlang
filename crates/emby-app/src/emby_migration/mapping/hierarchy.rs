@@ -335,7 +335,8 @@ async fn match_direct_season(
         (Some(target), Some(number)) if target.index_number.is_none() => target
             .supply_number(pool, series_id, number)
             .await
-            .map(Some),
+            .map(Some)
+            .map_err(Into::into),
         _ => Ok(target),
     }
 }
@@ -774,7 +775,8 @@ mod tests {
         assert_eq!(hierarchy_target(&season, &context), Some(12));
 
         context.source_series_targets.clear();
-        let pool = emby_db::PgPool::connect_lazy("postgres://localhost:1/unused")?;
+        let pool = emby_db::PgPool::connect_lazy("postgres://localhost:1/unused")
+            .map_err(emby_db::DbError::from)?;
         pool.close().await;
         let existing = ExistingPhysicalTarget {
             id: 1,
@@ -815,7 +817,8 @@ mod tests {
 
     #[tokio::test]
     async fn existing_paths_cannot_seed_or_replace_implicit_seasons() -> AppResult<()> {
-        let pool = emby_db::PgPool::connect_lazy("postgres://localhost:1/unused")?;
+        let pool = emby_db::PgPool::connect_lazy("postgres://localhost:1/unused")
+            .map_err(emby_db::DbError::from)?;
         pool.close().await;
         let existing = ExistingPhysicalTarget {
             id: 1,

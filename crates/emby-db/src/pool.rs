@@ -1,4 +1,4 @@
-use emby_core::error::AppResult;
+use crate::error::DbResult;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::str::FromStr;
@@ -10,7 +10,7 @@ use std::time::Duration;
 /// （无需额外 PgBouncer 代理，避免破坏服务端 prepared statement 缓存与增加网络跳数）。
 /// 调大单连接 prepared statement 缓存至 256 并关闭 `test_before_acquire`，避免每次
 /// 借用连接前多做一次 Ping 往返。
-pub async fn create_pool(database_url: &str, max_connections: u32) -> AppResult<PgPool> {
+pub async fn create_pool(database_url: &str, max_connections: u32) -> DbResult<PgPool> {
     let connect_options = PgConnectOptions::from_str(database_url)?
         .application_name("linlang")
         .statement_cache_capacity(256)
@@ -32,7 +32,7 @@ pub async fn create_pool(database_url: &str, max_connections: u32) -> AppResult<
 /// 运行所有待执行的数据库迁移
 /// 迁移文件位于 workspace 根目录的 migrations/ 目录
 /// 注意：此函数在运行时执行，不需要编译时数据库连接
-pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
+pub async fn run_migrations(pool: &PgPool) -> DbResult<()> {
     // Production images place migrations beside the process working directory,
     // while workspace test packages run with their own package directory as cwd.
     let runtime_path = std::path::Path::new("./migrations");
@@ -76,14 +76,14 @@ pub(crate) async fn migrated_test_pool(
 }
 
 #[cfg(feature = "test-support")]
-async fn prepare_scheduled_task_test_db(url: &str) -> AppResult<PgConnectOptions> {
-    use emby_core::error::AppError;
+async fn prepare_scheduled_task_test_db(url: &str) -> DbResult<PgConnectOptions> {
+    use crate::error::DbError;
 
     const SCHEDULED_TASK_TEST_DB: &str = "linlang_ci_app_test";
 
     let connect_options = PgConnectOptions::from_str(url)?;
     if connect_options.get_database() != Some(SCHEDULED_TASK_TEST_DB) {
-        return Err(AppError::ValidationError(format!(
+        return Err(DbError::ValidationError(format!(
             "Scheduled task tests require an explicit connection to {SCHEDULED_TASK_TEST_DB}"
         )));
     }
@@ -100,7 +100,7 @@ async fn prepare_scheduled_task_test_db(url: &str) -> AppResult<PgConnectOptions
             .fetch_one(&prep_pool)
             .await?;
         if database != SCHEDULED_TASK_TEST_DB {
-            return Err(AppError::ValidationError(format!(
+            return Err(DbError::ValidationError(format!(
                 "Refusing to migrate {database}, expected {SCHEDULED_TASK_TEST_DB}"
             )));
         }
@@ -117,7 +117,7 @@ async fn prepare_scheduled_task_test_db(url: &str) -> AppResult<PgConnectOptions
 pub async fn scheduled_task_multi_conn_test_pool(
     url: &str,
     max_connections: u32,
-) -> AppResult<PgPool> {
+) -> DbResult<PgPool> {
     let options = prepare_scheduled_task_test_db(url).await?;
     let pool = PgPoolOptions::new()
         .max_connections(max_connections)
@@ -129,7 +129,7 @@ pub async fn scheduled_task_multi_conn_test_pool(
 
 /// Give task tests private schedules, persisted settings and playback history.
 #[cfg(feature = "test-support")]
-pub async fn scheduled_task_test_pool(url: &str) -> AppResult<PgPool> {
+pub async fn scheduled_task_test_pool(url: &str) -> DbResult<PgPool> {
     let connect_options = prepare_scheduled_task_test_db(url).await?;
 
     // Temporary tables belong to this connection for the life of the test.
@@ -164,7 +164,7 @@ pub async fn scheduled_task_test_pool(url: &str) -> AppResult<PgPool> {
 /// Drops and recreates the `public` schema using a dedicated short-lived
 /// connection so a full backup restore can load dumps from older migrations
 /// without failing on newer tables' foreign keys to `users(id)` etc.
-pub async fn reset_public_schema(database_url: &str) -> AppResult<()> {
+pub async fn reset_public_schema(database_url: &str) -> DbResult<()> {
     use sqlx::{Connection, Executor};
 
     let options = PgConnectOptions::from_str(database_url)?;
@@ -235,7 +235,7 @@ impl LockFreeMaintenanceOp {
 pub(crate) async fn execute_lock_free_maintenance(
     pool: &PgPool,
     op: LockFreeMaintenanceOp,
-) -> AppResult<()> {
+) -> DbResult<()> {
     use sqlx::{ConnectOptions, Connection, Executor};
 
     let options = (*pool.connect_options())
@@ -252,8 +252,8 @@ pub(crate) async fn execute_lock_free_maintenance(
 #[cfg(feature = "test-support")]
 mod tests {
     use super::*;
+    use crate::error::DbError;
     use crate::repo::tasks::{TaskDefinition, get_by_id, upsert_definitions_tx};
-    use emby_core::error::AppError;
     use futures_util::FutureExt;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -262,8 +262,8 @@ mod tests {
     async fn scheduled_task_test_pool_rejects_shared_and_template_databases() {
         async fn assert_rejected(url: &str) {
             match scheduled_task_test_pool(url).await {
-                Err(AppError::ValidationError(_)) => {}
-                Err(AppError::DatabaseError(error)) => {
+                Err(DbError::ValidationError(_)) => {}
+                Err(DbError::Driver(error)) => {
                     let Err(parse_error) = PgConnectOptions::from_str(url) else {
                         panic!("unexpected database error for {url}: {error}");
                     };

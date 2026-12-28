@@ -9,8 +9,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::error::{MediaError, MediaResult};
 use bytes::Bytes;
-use emby_core::error::{AppError, AppResult};
 use emby_dto::enums::MediaProtocol;
 use futures_util::{Stream, TryStreamExt};
 use reqwest::Client;
@@ -20,20 +20,20 @@ use tokio::io::AsyncReadExt;
 /// from turning metadata probing or deletion into an unbounded allocation.
 pub const MAX_STRM_FILE_BYTES: u64 = 1024 * 1024;
 
-pub async fn read_strm_file(path: &Path) -> AppResult<String> {
+pub async fn read_strm_file(path: &Path) -> MediaResult<String> {
     let file = tokio::fs::File::open(path).await?;
     let mut bytes = Vec::new();
     file.take(MAX_STRM_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .await?;
     if bytes.len() as u64 > MAX_STRM_FILE_BYTES {
-        return Err(AppError::ValidationError(format!(
+        return Err(MediaError::ValidationError(format!(
             "STRM file exceeds the {} KiB limit",
             MAX_STRM_FILE_BYTES / 1024
         )));
     }
     String::from_utf8(bytes)
-        .map_err(|_| AppError::ValidationError("STRM file is not valid UTF-8".into()))
+        .map_err(|_| MediaError::ValidationError("STRM file is not valid UTF-8".into()))
 }
 
 /// Unified media source abstraction — hides the difference between local files and remote URLs.
@@ -47,9 +47,9 @@ pub enum MediaSource {
 
 impl MediaSource {
     /// Parse the content of a .strm file and return the appropriate MediaSource.
-    pub fn from_strm_content(content: &str) -> AppResult<Self> {
+    pub fn from_strm_content(content: &str) -> MediaResult<Self> {
         let line = first_target(content)
-            .ok_or_else(|| AppError::ValidationError("STRM file is empty".into()))?;
+            .ok_or_else(|| MediaError::ValidationError("STRM file is empty".into()))?;
 
         if is_remote_media_url(line) {
             Ok(Self::Remote {
@@ -60,7 +60,7 @@ impl MediaSource {
                 path: PathBuf::from(line),
             })
         } else {
-            Err(AppError::ValidationError(format!(
+            Err(MediaError::ValidationError(format!(
                 "Invalid STRM content: '{line}' — expected absolute path or remote media URL"
             )))
         }
@@ -241,14 +241,14 @@ impl StrmRelayHandler {
 
     /// Relay a remote URL, forwarding an optional Range header.
     /// Returns (status_code, content_type, content_length, byte_stream).
-    pub async fn relay(&self, url: &str, range_header: Option<&str>) -> AppResult<RelayResponse> {
+    pub async fn relay(&self, url: &str, range_header: Option<&str>) -> MediaResult<RelayResponse> {
         if !matches!(remote_media_protocol(url), Some(MediaProtocol::Http)) {
-            return Err(AppError::ValidationError(
+            return Err(MediaError::ValidationError(
                 "Direct relay requires an HTTP(S) URL".into(),
             ));
         }
         let client = self.client.as_ref().map_err(|error| {
-            AppError::InternalError(format!("Failed to build STRM HTTP client: {error}"))
+            MediaError::InternalError(format!("Failed to build STRM HTTP client: {error}"))
         })?;
         let safe_url = redact_media_url(url);
 
@@ -272,13 +272,13 @@ impl StrmRelayHandler {
             }
 
             let resp = response.map_err(|err| {
-                AppError::InternalError(format!(
+                MediaError::InternalError(format!(
                     "STRM direct relay request failed for '{safe_url}': {}",
                     err.without_url()
                 ))
             })?;
             if !resp.status().is_success() && resp.status().as_u16() != 206 {
-                return Err(AppError::InternalError(format!(
+                return Err(MediaError::InternalError(format!(
                     "STRM remote returned HTTP {}",
                     resp.status()
                 )));
@@ -536,7 +536,7 @@ mod tests {
             client: Err("simulated HTTP client build failure".to_string()),
         };
         let result = handler.relay("http://127.0.0.1/movie.mkv", None).await;
-        assert!(matches!(result, Err(AppError::InternalError(_))));
+        assert!(matches!(result, Err(MediaError::InternalError(_))));
     }
 
     #[tokio::test(flavor = "current_thread")]

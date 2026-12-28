@@ -5,7 +5,7 @@
 use std::fmt::Write as FmtWrite;
 use std::path::Path;
 
-use emby_core::error::{AppError, AppResult};
+use crate::error::{ScannerError, ScannerResult};
 
 use emby_core::metadata_fields::PROVIDERS;
 
@@ -50,10 +50,10 @@ pub use crate::nfo::NfoActor as NfoWriteActor;
 /// Never overwrites an existing `.nfo` file that has non-whitespace content if
 /// XML patching fails (e.g. URL-only IMDb `.nfo` or hybrid XML + trailing URL)
 /// or if reading the existing file fails with any error other than `NotFound`.
-pub async fn write_nfo(path: &Path, data: &NfoWriteData) -> AppResult<()> {
+pub async fn write_nfo(path: &Path, data: &NfoWriteData) -> ScannerResult<()> {
     let existing = match crate::nfo::read_xml(path).await {
         Ok(xml) => Some(xml),
-        Err(AppError::IoError(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(ScannerError::IoError(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
             tracing::warn!(
                 path = %path.display(),
@@ -74,7 +74,7 @@ pub async fn write_nfo(path: &Path, data: &NfoWriteData) -> AppResult<()> {
         return Ok(());
     }
     if let Err(error) = crate::atomic_write_bytes(path, xml.as_bytes(), "metadata.nfo").await {
-        return Err(emby_core::error::AppError::IoError(std::io::Error::new(
+        return Err(crate::error::ScannerError::IoError(std::io::Error::new(
             error.kind(),
             format!("Cannot atomically write NFO {}: {error}", path.display()),
         )));
@@ -259,7 +259,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repeated_patch_preserves_extensions_comments_and_actor_details() -> AppResult<()> {
+    fn repeated_patch_preserves_extensions_comments_and_actor_details() -> ScannerResult<()> {
         let existing = r#"<?xml version="1.0"?>
 <!--before--><movie custom="keep">
   <title>Old</title><genre>Old</genre><genre>Extra</genre>
@@ -365,7 +365,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn async_writer_patches_existing_xml() -> AppResult<()> {
+    async fn async_writer_patches_existing_xml() -> ScannerResult<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("movie.nfo");
         tokio::fs::write(
@@ -503,7 +503,7 @@ mod tests {
     }
 
     #[test]
-    fn writes_and_patches_bangumi_id_respecting_locks_and_actor_ids() -> AppResult<()> {
+    fn writes_and_patches_bangumi_id_respecting_locks_and_actor_ids() -> ScannerResult<()> {
         let data = NfoWriteData {
             item_type: "tvshow".into(),
             title: Some("葬送的芙莉莲".into()),
@@ -543,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn utf8_bom_nfo_patch_preserves_lockedfields_fileinfo_and_custom_tags() -> AppResult<()> {
+    fn utf8_bom_nfo_patch_preserves_lockedfields_fileinfo_and_custom_tags() -> ScannerResult<()> {
         let bom_existing = "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <movie>\n  \
   <title>Old Windows Title</title>\n  \
@@ -583,7 +583,7 @@ mod tests {
     }
 
     #[test]
-    fn reidentify_removes_stale_managed_uniqueids_and_replaces_old_cast() -> AppResult<()> {
+    fn reidentify_removes_stale_managed_uniqueids_and_replaces_old_cast() -> ScannerResult<()> {
         let movie_a = r#"<?xml version="1.0" encoding="UTF-8"?>
 <movie>
   <title>The Dark Knight</title>
@@ -670,7 +670,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_nfo_preserves_existing_url_only_and_unpatchable_nfos() -> AppResult<()> {
+    async fn write_nfo_preserves_existing_url_only_and_unpatchable_nfos() -> ScannerResult<()> {
         let dir = tempfile::tempdir()?;
         let data = NfoWriteData {
             item_type: "movie".into(),

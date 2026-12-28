@@ -9,16 +9,14 @@ pub(crate) use latest::*;
 mod resume;
 pub(crate) use resume::*;
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json,
     extract::{Extension, OriginalUri, Path, Query, State},
     http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use emby_core::{
-    error::{AppError, AppResult},
-    state::MediaResourceKind,
-};
+use emby_core::state::MediaResourceKind;
 use emby_db::repo::items::ItemQuery;
 use emby_dto::{base_item::BaseItemDto, query::ItemCounts};
 use serde::{Deserialize, Serialize};
@@ -324,7 +322,7 @@ async fn try_execute_box_set_items_query(
     q: &ItemsQuery,
     requested_item_ids: &RequestedItemIds,
     exclude_tokens: &[String],
-) -> AppResult<Option<Value>> {
+) -> ApiResult<Option<Value>> {
     let has_user_context = ctx.is_user_scoped || ctx.requested_user_id.is_some();
     let requested_ids = requested_item_ids.resources.as_slice();
     let parent_is_boxsets =
@@ -419,7 +417,7 @@ async fn execute_items_query(
     ctx: ItemsQueryContext,
     parent: &ResolvedParent<'_>,
     q: &ItemsQuery,
-) -> AppResult<Value> {
+) -> ApiResult<Value> {
     let recursive = q.recursive.unwrap_or(false);
     let has_user_context = ctx.is_user_scoped || ctx.requested_user_id.is_some();
     let root_mode = root_browse_mode(state, parent).await?;
@@ -836,7 +834,7 @@ pub(super) async fn query_items(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(mut q): Query<ItemsQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     // `LibraryId` is accepted by Emby's Items query surface but does not
     // restrict either the root browse or recursive result set. Drop it before
     // every downstream branch so it cannot subtly suppress virtual people or
@@ -847,7 +845,7 @@ pub(super) async fn query_items(
         && !auth.is_admin
         && auth.user_id != user_id
     {
-        return Err(AppError::Forbidden(
+        return Err(ApiError::Forbidden(
             "Cannot access another user's items".into(),
         ));
     }
@@ -870,13 +868,13 @@ pub(super) async fn get_item_counts(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<ItemCountsQuery>,
-) -> AppResult<axum::response::Response> {
+) -> ApiResult<axum::response::Response> {
     let user_id = parse_emby_query_user_id(q.user_id.as_deref())?;
     if let Some(user_id) = user_id
         && !auth.is_admin
         && auth.user_id != user_id
     {
-        return Err(AppError::Forbidden(
+        return Err(ApiError::Forbidden(
             "Cannot access another user's item counts".into(),
         ));
     }
@@ -963,7 +961,7 @@ pub(super) async fn get_item_counts(
             )
             .await?;
             serde_json::to_value(result).map_err(|error| {
-                AppError::InternalError(format!("Cannot encode item counts: {error}"))
+                ApiError::InternalError(format!("Cannot encode item counts: {error}"))
             })
         })
         .await?;
@@ -996,10 +994,10 @@ pub(super) async fn get_item_prefixes(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<ItemsQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let user_id = parse_emby_query_user_id(q.user_id.as_deref())?.unwrap_or(auth.user_id);
     if !auth.is_admin && auth.user_id != user_id {
-        return Err(AppError::Forbidden(
+        return Err(ApiError::Forbidden(
             "Cannot access another user's item prefixes".into(),
         ));
     }
@@ -1097,7 +1095,7 @@ pub(super) async fn get_search_hints(
 pub(super) async fn get_items_intros(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let rows = emby_db::repo::items::list_episode_intros(&state.db).await?;
     Ok(Json(
@@ -1119,7 +1117,7 @@ pub(super) fn intro_debug_info(id: i64, path: &str, start: i64, end: i64) -> Val
 pub(super) async fn update_items_access(
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     if auth.user_id.is_nil() {
         return Err(emby_object_ref_error());
     }
@@ -1148,27 +1146,27 @@ pub(super) async fn leave_shared_item(
     StatusCode::NO_CONTENT
 }
 
-pub(super) async fn require_existing_item_id(state: &ApiState, id: &str) -> AppResult<i64> {
+pub(super) async fn require_existing_item_id(state: &ApiState, id: &str) -> ApiResult<i64> {
     let item_id =
-        parse_media_id(id).ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
+        parse_media_id(id).ok_or_else(|| ApiError::ValidationError("Invalid item ID".into()))?;
     emby_db::repo::items::get_by_id(&state.db, item_id)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
+        .ok_or_else(|| ApiError::NotFound(format!("Item {id} not found")))?;
     Ok(item_id)
 }
 
-pub(super) fn parse_item_resource_id(id: &str) -> AppResult<i64> {
-    parse_media_id(id).ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))
+pub(super) fn parse_item_resource_id(id: &str) -> ApiResult<i64> {
+    parse_media_id(id).ok_or_else(|| ApiError::ValidationError("Invalid item ID".into()))
 }
 
-pub(super) async fn get_critic_reviews(Path(_id): Path<String>) -> AppResult<impl IntoResponse> {
+pub(super) async fn get_critic_reviews(Path(_id): Path<String>) -> ApiResult<impl IntoResponse> {
     // The reference server currently treats critic reviews as an optional
     // provider result: even malformed or unknown item IDs yield this empty
     // envelope rather than an item-resolution error.
     Ok(Json(empty_items_value()))
 }
 
-pub(crate) async fn get_instant_mix(Path(id): Path<String>) -> AppResult<impl IntoResponse> {
+pub(crate) async fn get_instant_mix(Path(id): Path<String>) -> ApiResult<impl IntoResponse> {
     if !is_well_formed_media_id(&id) {
         return Err(emby_guid_format_error());
     }
@@ -1181,7 +1179,7 @@ pub(super) async fn make_item_private(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     set_item_public(&state, &id, false).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -1191,13 +1189,13 @@ pub(super) async fn make_item_public(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     set_item_public(&state, &id, true).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) async fn set_item_public(state: &ApiState, id: &str, is_public: bool) -> AppResult<()> {
+pub(super) async fn set_item_public(state: &ApiState, id: &str, is_public: bool) -> ApiResult<()> {
     let uid = require_existing_item_id(state, id).await?;
     emby_db::repo::items::set_item_public(&state.db, uid, is_public).await?;
     state.invalidate_media_read_cache().await;
@@ -1251,7 +1249,7 @@ pub(super) async fn user_person_only_items(
     state: &ApiState,
     user_id: Uuid,
     q: &ItemsQuery,
-) -> AppResult<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let enable_chinese_search = state.search_sort_flags().await.enable_chinese_search;
     let mut query = ItemQuery {
         start_index: q.start_index.unwrap_or(0),
@@ -1295,7 +1293,7 @@ pub(super) async fn get_user_items(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id_str): Path<String>,
     Query(mut q): Query<ItemsQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     // See the unscoped route: Emby ignores this argument across the user
     // Items endpoint too, including recursive requests.
     q.library_id = None;
@@ -1396,7 +1394,7 @@ async fn get_child_items_by_type(
     user_id_str: &str,
     id_str: &str,
     item_type: &str,
-) -> AppResult<Json<Vec<BaseItemDto>>> {
+) -> ApiResult<Json<Vec<BaseItemDto>>> {
     let user_id = authorized_item_path_user_id(auth, user_id_str)?;
     let item_id = parse_item_resource_id(id_str)?;
     require_item_access(state, user_id, item_id).await?;
@@ -1429,7 +1427,7 @@ pub(super) async fn get_local_trailers(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, id_str)): Path<(String, String)>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     get_child_items_by_type(&state, &auth, &user_id_str, &id_str, "Trailer").await
 }
 
@@ -1437,14 +1435,14 @@ pub(super) async fn get_special_features(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, id_str)): Path<(String, String)>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     get_child_items_by_type(&state, &auth, &user_id_str, &id_str, "Clip").await
 }
 
 pub(super) async fn get_intros(
     Extension(_auth): Extension<AuthenticatedUser>,
     Path((user_id_str, id_str)): Path<(String, String)>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     if Uuid::parse_str(&user_id_str).is_err() || !is_well_formed_media_id(&id_str) {
         return Err(emby_guid_format_error());
     }

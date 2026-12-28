@@ -1,9 +1,9 @@
+use crate::error::ApiResult;
 use axum::{
     Json, Router,
     extract::{Extension, State},
     routing::{get, post},
 };
-use emby_core::error::AppResult;
 use emby_dto::admin::{
     PosterizarrConfigView, PosterizarrLogEntry, PosterizarrTestRequest, PosterizarrTestResult,
     UpdatePosterizarrConfigPayload,
@@ -21,7 +21,7 @@ pub fn router() -> Router<ApiState> {
         .route("/Linlang/Posterizarr/Logs", get(logs))
 }
 
-async fn ensure_loaded(state: &ApiState) -> AppResult<()> {
+async fn ensure_loaded(state: &ApiState) -> ApiResult<()> {
     if state.posterizarr.load_failure() {
         state.posterizarr.load(state).await?;
     }
@@ -31,7 +31,7 @@ async fn ensure_loaded(state: &ApiState) -> AppResult<()> {
 async fn get_config(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<Json<PosterizarrConfigView>> {
+) -> ApiResult<Json<PosterizarrConfigView>> {
     require_admin(&auth)?;
     let _lock = state.posterizarr_config_update_lock.lock().await;
     ensure_loaded(&state).await?;
@@ -42,7 +42,7 @@ async fn update_config(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(patch): Json<UpdatePosterizarrConfigPayload>,
-) -> AppResult<Json<PosterizarrConfigView>> {
+) -> ApiResult<Json<PosterizarrConfigView>> {
     require_admin(&auth)?;
     let _lock = state.posterizarr_config_update_lock.lock().await;
     ensure_loaded(&state).await?;
@@ -54,7 +54,7 @@ async fn test_connection(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(request): Json<PosterizarrTestRequest>,
-) -> AppResult<Json<PosterizarrTestResult>> {
+) -> ApiResult<Json<PosterizarrTestResult>> {
     require_admin(&auth)?;
     {
         let _lock = state.posterizarr_config_update_lock.lock().await;
@@ -66,7 +66,7 @@ async fn test_connection(
 async fn logs(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<Json<Vec<PosterizarrLogEntry>>> {
+) -> ApiResult<Json<Vec<PosterizarrLogEntry>>> {
     require_admin(&auth)?;
     let _lock = state.posterizarr_config_update_lock.lock().await;
     ensure_loaded(&state).await?;

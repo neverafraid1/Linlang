@@ -570,6 +570,19 @@ mod tests {
             "pub use emby_scanner::nfo::*;",
         ))
 
+    def test_w2_error_ownership(self) -> None:
+        self.write_b15_workspace()
+        self.write_b15_baseline()
+        for crate in ("emby-core", "emby-db", "emby-media", "emby-metadata", "emby-scanner"):
+            self.assert_forbidden_rust(f"crates/{crate}/src/error.rs", (
+                "use emby_core::error::AppResult;",
+                "pub enum AppError {}",
+                "impl IntoResponse for MediaError {}",
+            ))
+        self.assert_forbidden_rust("crates/emby-core/src/lib.rs", (
+            "use axum::response::Response;",
+        ))
+
     def test_w2_narrow_inputs(self) -> None:
         self.write_b15_workspace()
         self.write_b15_baseline()
@@ -3615,12 +3628,12 @@ pub enum Public { Tx(sqlx::PgPool), Named { pool: Option<sqlx::PgPool> } }
     def test_emby_db_accepts_pool_and_private_sqlx_errors(self) -> None:
         self.write("crates/emby-db/src/repo/people.rs", """\
 use sqlx::PgPool;
-pub async fn read(pool: &PgPool) -> AppResult<()> { todo!() }
-pub async fn write(pool: &sqlx::PgPool) -> AppResult<()> { todo!() }""")
+pub async fn read(pool: &PgPool) -> DbResult<()> { todo!() }
+pub async fn write(pool: &sqlx::PgPool) -> DbResult<()> { todo!() }""")
         for module in ("orm", "pool"):
             self.write(f"crates/emby-db/src/{module}.rs", """\
 use sqlx::Error;
-pub fn convert() -> AppResult<()> { Err(sqlx::Error::RowNotFound.into()) }
+pub fn convert() -> DbResult<()> { Err(sqlx::Error::RowNotFound.into()) }
 pub(crate) fn private() -> Result<(), Error> { todo!() }""")
         self.assert_clean()
 

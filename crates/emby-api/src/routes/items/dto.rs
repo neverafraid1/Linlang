@@ -1,6 +1,6 @@
 //! Media item projections, version selection, and detail payload caching.
 
-use emby_core::error::{AppError, AppResult};
+use crate::error::{ApiError, ApiResult};
 use emby_dto::{base_item::BaseItemDto, enums::MediaStreamType, media_source::MediaSourceInfo};
 use serde_json::{Map, Value};
 use std::{
@@ -106,7 +106,7 @@ pub(super) async fn rows_to_list_dtos_off_thread(
     server_id: Option<&str>,
     projection: ItemProjection,
     fields: Option<&str>,
-) -> AppResult<Vec<BaseItemDto>> {
+) -> ApiResult<Vec<BaseItemDto>> {
     if rows.len() <= 100 {
         return Ok(rows_to_list_dtos_with_server_id(
             rows, server_id, projection, fields,
@@ -120,7 +120,7 @@ pub(super) async fn rows_to_list_dtos_off_thread(
         rows_to_list_dtos_with_server_id(rows, server_id.as_deref(), projection, fields.as_deref())
     })
     .await
-    .map_err(|error| AppError::InternalError(format!("Item DTO task failed: {error}")))
+    .map_err(|error| ApiError::InternalError(format!("Item DTO task failed: {error}")))
 }
 
 /// List routes project a small subset of a media item's data after building a
@@ -188,7 +188,7 @@ pub(super) async fn dto_with_playable_versions(
     state: &ApiState,
     row: emby_db::models::MediaItemRow,
     server_id: Option<&str>,
-) -> AppResult<BaseItemDto> {
+) -> ApiResult<BaseItemDto> {
     if !matches!(row.r#type.as_str(), "Movie" | "Episode") {
         return Ok(row_to_dto_with_server_id(row, server_id));
     }
@@ -252,7 +252,7 @@ pub(super) async fn item_detail_payload(
     state: &ApiState,
     cache_epoch: u64,
     row: emby_db::models::MediaItemRow,
-) -> AppResult<Value> {
+) -> ApiResult<Value> {
     if !supports_shared_item_detail_cache(&row.r#type) {
         return build_item_detail_payload(state, row).await;
     }
@@ -284,7 +284,7 @@ pub(super) async fn item_detail_payload(
 pub(super) async fn build_item_detail_payload(
     state: &ApiState,
     row: emby_db::models::MediaItemRow,
-) -> AppResult<Value> {
+) -> ApiResult<Value> {
     let mut dto =
         dto_with_playable_versions(state, row, Some(state.config.server_id.as_str())).await?;
     attach_tv_folder_metadata(state, std::slice::from_mut(&mut dto)).await?;
@@ -304,7 +304,7 @@ pub(super) async fn attach_user_data_to_detail_payload(
     user_id: Uuid,
     item_id: i64,
     downloads_allowed: bool,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let runtime_ticks = payload.get("RunTimeTicks").and_then(Value::as_i64);
     let user_data = emby_db::repo::playstate::get(&state.db, user_id, item_id)
         .await?
@@ -312,7 +312,7 @@ pub(super) async fn attach_user_data_to_detail_payload(
         .unwrap_or_else(default_user_data_json);
     let object = payload
         .as_object_mut()
-        .ok_or_else(|| AppError::InternalError("Cached item detail is not an object".into()))?;
+        .ok_or_else(|| ApiError::InternalError("Cached item detail is not an object".into()))?;
     object.insert("UserData".into(), user_data);
     if !downloads_allowed {
         object.insert("CanDownload".into(), Value::Bool(false));

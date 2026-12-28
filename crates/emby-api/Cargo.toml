@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+thiserror.workspace = true
 emby-app = { path = "../emby-app" }
 emby-core = { path = "../emby-core" }
 emby-dto = { path = "../emby-dto" }
@@ -45,5 +46,6 @@ urlencoding = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+emby-db = { path = "../emby-db", features = ["test-support"] }
 serde_urlencoded = "0.7"
 tempfile = { workspace = true }

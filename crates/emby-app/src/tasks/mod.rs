@@ -26,16 +26,20 @@ pub use service::{DEFAULT_TASK_QUEUE_CAPACITY, StartTaskResult, TaskCommand, Tas
 pub use supervisor::TaskSupervisor;
 pub use triggers::{next_run_after, validate_triggers};
 
-pub async fn initialize_scheduled_tasks(pool: &emby_db::PgPool) -> emby_core::error::AppResult<()> {
+pub async fn initialize_scheduled_tasks(pool: &emby_db::PgPool) -> crate::error::AppResult<()> {
     catalog::ensure_builtin_tasks(pool).await?;
     emby_db::repo::tasks::recover_interrupted_tasks_with(pool, triggers::next_run_after).await?;
-    emby_db::repo::tasks::initialize_next_runs_with(pool, triggers::initial_run).await
+    emby_db::repo::tasks::initialize_next_runs_with(pool, triggers::initial_run)
+        .await
+        .map_err(Into::into)
 }
 
 pub async fn finish_by_key(
     pool: &emby_db::PgPool,
     key: &str,
     error: Option<&str>,
-) -> emby_core::error::AppResult<Option<TaskCompletion>> {
-    emby_db::repo::tasks::finish_task(pool, key, error, false, triggers::next_run_after).await
+) -> crate::error::AppResult<Option<TaskCompletion>> {
+    emby_db::repo::tasks::finish_task(pool, key, error, false, triggers::next_run_after)
+        .await
+        .map_err(Into::into)
 }

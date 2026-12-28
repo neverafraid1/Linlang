@@ -10,10 +10,10 @@ impl ApiState {
         cache_key: impl FnOnce() -> String,
         ttl: Duration,
         compute: F,
-    ) -> AppResult<Value>
+    ) -> ApiResult<Value>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = AppResult<Value>>,
+        Fut: std::future::Future<Output = ApiResult<Value>>,
     {
         if self.redis.is_none() {
             return compute().await;
@@ -28,10 +28,10 @@ impl ApiState {
         cache_key: &str,
         ttl: Duration,
         compute: F,
-    ) -> AppResult<Value>
+    ) -> ApiResult<Value>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = AppResult<Value>>,
+        Fut: std::future::Future<Output = ApiResult<Value>>,
     {
         if self.redis.is_none() {
             return compute().await;
@@ -46,10 +46,10 @@ impl ApiState {
         key: &str,
         ttl: Duration,
         compute: F,
-    ) -> AppResult<Value>
+    ) -> ApiResult<Value>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = AppResult<Value>>,
+        Fut: std::future::Future<Output = ApiResult<Value>>,
     {
         let read = || async {
             match user {
@@ -94,10 +94,10 @@ impl ApiState {
         ttl: Duration,
         local_limit: usize,
         compute: F,
-    ) -> AppResult<axum::response::Response>
+    ) -> ApiResult<axum::response::Response>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = AppResult<Value>>,
+        Fut: std::future::Future<Output = ApiResult<Value>>,
     {
         use axum::{http::header, response::IntoResponse};
         use bytes::Bytes;
@@ -132,7 +132,7 @@ impl ApiState {
             return Ok(response);
         }
         let bytes = Bytes::from(serde_json::to_vec(&compute().await?).map_err(|error| {
-            AppError::InternalError(format!("Cannot encode media response: {error}"))
+            ApiError::InternalError(format!("Cannot encode media response: {error}"))
         })?);
         self.cache_user_media_bytes_if_current(user_id, item_id, key, &bytes, ttl, epoch)
             .await;

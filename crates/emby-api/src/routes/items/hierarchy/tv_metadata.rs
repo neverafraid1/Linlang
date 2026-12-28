@@ -3,7 +3,7 @@ use super::*;
 pub async fn attach_tv_folder_metadata(
     state: &ApiState,
     items: &mut [BaseItemDto],
-) -> AppResult<()> {
+) -> ApiResult<()> {
     attach_tv_folder_metadata_opts(state, items, true, true, true, true, None).await
 }
 
@@ -13,7 +13,7 @@ pub async fn attach_tv_folder_metadata_for_projection(
     projection: ItemProjection,
     fields: Option<&str>,
     enable_images: Option<bool>,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     attach_tv_folder_metadata_for_projection_with_parent_series(
         state,
         items,
@@ -32,7 +32,7 @@ pub(super) async fn attach_tv_folder_metadata_for_projection_with_parent_series(
     fields: Option<&str>,
     enable_images: Option<bool>,
     preloaded_series: Option<&emby_db::models::MediaItemRow>,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let mut has_series = false;
     let mut has_season = false;
     let mut has_episode = false;
@@ -104,7 +104,7 @@ async fn attach_tv_folder_metadata_opts(
     need_backdrops: bool,
     need_parent_artwork: bool,
     preloaded_series: Option<&emby_db::models::MediaItemRow>,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     for item in items.iter_mut() {
         if item.item_type.as_deref() == Some("Season") {
             item.people.clear();
@@ -240,7 +240,7 @@ async fn attach_parent_series_artwork(
     state: &ApiState,
     items: &mut [BaseItemDto],
     preloaded_series: Option<&emby_db::models::MediaItemRow>,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let mut series_ids: Vec<i64> = Vec::new();
     for item in items.iter() {
         if !matches!(item.item_type.as_deref(), Some("Season" | "Episode")) {
@@ -416,7 +416,7 @@ fn partition_tv_folder_ids(candidates: &[(i64, &str)]) -> (Vec<i64>, Vec<i64>) {
 pub(in crate::routes::items) async fn attach_folder_runtime_ticks(
     state: &ApiState,
     items: &mut [BaseItemDto],
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let candidates: Vec<(i64, &str)> = items
         .iter()
         .filter(|item| item.run_time_ticks.is_none())
@@ -460,7 +460,7 @@ pub(in crate::routes::items) async fn attach_counts_with_access(
     user_id: Uuid,
     access: Option<&UserAccessContext>,
     preloaded: Option<&ListUserData>,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     if let Some(data) = preloaded {
         apply_tv_counts(items, &data.tv_counts);
         return Ok(());

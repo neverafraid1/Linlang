@@ -117,7 +117,7 @@ fn manual_identification_requires_usable_direct_provider_ids() {
         assert!(
             matches!(
                 normalize_manual_identification_provider_ids(&ids),
-                Err(AppError::ValidationError(_))
+                Err(ApiError::ValidationError(_))
             ),
             "{ids}"
         );
@@ -171,7 +171,7 @@ fn series_search_result_requires_complete_child_numbering() {
     ] {
         assert!(matches!(
             series_search_ids_for_child_fields(kind, season, index, &ids),
-            Err(AppError::ValidationError(_))
+            Err(ApiError::ValidationError(_))
         ));
     }
     assert_eq!(
@@ -185,7 +185,7 @@ fn series_search_result_requires_a_provider_that_can_identify_children() {
     let ids = normalize_manual_identification_provider_ids(&json!({ "Imdb": "tt42" })).unwrap();
     assert!(matches!(
         series_search_ids_for_child_fields("Season", None, Some(1), &ids),
-        Err(AppError::ValidationError(_))
+        Err(ApiError::ValidationError(_))
     ));
     assert_eq!(
         series_search_ids_for_child_fields("Series", None, None, &ids).unwrap(),
@@ -327,14 +327,14 @@ fn remote_image_info_omits_absent_fields_and_reports_the_provider_rating_type() 
 fn metadata_writer_errors_keep_reference_emby_text_and_statuses() {
     assert!(matches!(parse_metadata_read_resource_id("0"), Ok(None)));
     match parse_metadata_read_resource_id("malformed") {
-        Err(AppError::PlainText { status, message }) => {
+        Err(ApiError::PlainText { status, message }) => {
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
             assert_eq!(message, "Unrecognized Guid format.");
         }
         other => panic!("expected plain-text GUID error, got {other:?}"),
     }
     match parse_metadata_apply_resource_id("0") {
-        Err(AppError::PlainText { status, message }) => {
+        Err(ApiError::PlainText { status, message }) => {
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
             assert_eq!(
                 message,
@@ -344,7 +344,7 @@ fn metadata_writer_errors_keep_reference_emby_text_and_statuses() {
         other => panic!("expected plain-text missing-item error, got {other:?}"),
     }
     match parse_metadata_download_resource_id("0") {
-        Err(AppError::PlainText { status, message }) => {
+        Err(ApiError::PlainText { status, message }) => {
             assert_eq!(status, StatusCode::NOT_FOUND);
             assert_eq!(message, "找不到所请求的项目。可能已从服务器中删除了。");
         }
@@ -512,18 +512,18 @@ fn remote_image_provider_ids_resolve_hierarchy_and_movie_tvdb_correctly() {
 fn combine_metadata_search_errors_preserves_single_error_and_avoids_500() {
     let single_auth = combine_metadata_search_errors(vec![(
         "TheMovieDb",
-        AppError::ValidationError("TMDB 认证失败（HTTP 401），请检查 API Key 配置".into()),
+        ApiError::ValidationError("TMDB 认证失败（HTTP 401），请检查 API Key 配置".into()),
     )]);
-    assert!(matches!(single_auth, AppError::ValidationError(_)));
+    assert!(matches!(single_auth, ApiError::ValidationError(_)));
 
     let multi = combine_metadata_search_errors(vec![
         (
             "TheMovieDb",
-            AppError::GatewayTimeout("请求 TMDB 超时".into()),
+            ApiError::GatewayTimeout("请求 TMDB 超时".into()),
         ),
-        ("TheTvDb", AppError::BadGateway("TVDB 返回异常状态".into())),
+        ("TheTvDb", ApiError::BadGateway("TVDB 返回异常状态".into())),
     ]);
-    assert!(matches!(multi, AppError::BadGateway(_)));
+    assert!(matches!(multi, ApiError::BadGateway(_)));
     let msg = multi.to_string();
     assert!(msg.contains("TheMovieDb") && msg.contains("TheTvDb"));
 }
@@ -659,7 +659,7 @@ fn bangumi_manual_identification_and_scrape_options() {
     ] {
         assert!(matches!(
             normalize_manual_identification_provider_ids(&bad),
-            Err(AppError::ValidationError(_))
+            Err(ApiError::ValidationError(_))
         ));
     }
 

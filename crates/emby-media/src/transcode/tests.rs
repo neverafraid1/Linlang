@@ -83,7 +83,7 @@ async fn direct_stream_start_waits_for_the_same_session_lock_as_hls() {
     }
     drop(guard);
     // The deliberately missing executable is reached only after unlock.
-    assert!(matches!(start.await, Err(AppError::TranscodeError(_))));
+    assert!(matches!(start.await, Err(MediaError::TranscodeError(_))));
 }
 
 #[tokio::test]

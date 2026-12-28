@@ -1,5 +1,6 @@
 //! VideosService + HlsSegmentService route handlers.
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Router,
     extract::{Extension, Path, Query, State},
@@ -7,7 +8,6 @@ use axum::{
     response::IntoResponse,
     routing::{delete, post},
 };
-use emby_core::error::{AppError, AppResult};
 use serde::Deserialize;
 use std::collections::HashSet;
 
@@ -44,11 +44,11 @@ async fn merge_versions(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<MergeVersionsQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let ids = parse_media_item_id_list(&state, q.ids.as_deref()).await?;
     if ids.len() < 2 {
-        return Err(AppError::PlainText {
+        return Err(ApiError::PlainText {
             status: StatusCode::BAD_REQUEST,
             message: "Please supply at least two videos to merge.".into(),
         });
@@ -63,12 +63,12 @@ async fn merge_versions(
         {
             emby_db::repo::items::MergeVersionsResult::Merged(paths) => paths,
             emby_db::repo::items::MergeVersionsResult::MissingItem(id) => {
-                return Err(AppError::InternalError(format!(
+                return Err(ApiError::InternalError(format!(
                     "Merged item {id} disappeared"
                 )));
             }
             emby_db::repo::items::MergeVersionsResult::Incompatible => {
-                return Err(AppError::PlainText {
+                return Err(ApiError::PlainText {
                     status: StatusCode::BAD_REQUEST,
                     message: "Versions must have the same library and media type.".into(),
                 });
@@ -87,7 +87,7 @@ async fn remove_alternate_sources(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let Some(item_id) = resolve_media_item_id_or_compat_noop(&state, &id).await? else {
         return Ok(StatusCode::NO_CONTENT);
@@ -98,19 +98,19 @@ async fn remove_alternate_sources(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn parse_media_item_id_list(state: &ApiState, ids: Option<&str>) -> AppResult<Vec<i64>> {
+async fn parse_media_item_id_list(state: &ApiState, ids: Option<&str>) -> ApiResult<Vec<i64>> {
     let parsed = ids
         .unwrap_or_default()
         .split(',')
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(|id| {
-            id.parse::<i64>().map_err(|_| AppError::PlainText {
+            id.parse::<i64>().map_err(|_| ApiError::PlainText {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 message: "Unrecognized Guid format.".into(),
             })
         })
-        .collect::<AppResult<Vec<_>>>()?;
+        .collect::<ApiResult<Vec<_>>>()?;
 
     let existing_ids = emby_db::repo::items::existing_version_ids(&state.db, &parsed)
         .await?
@@ -130,14 +130,16 @@ async fn parse_media_item_id_list(state: &ApiState, ids: Option<&str>) -> AppRes
 async fn resolve_media_item_id_or_compat_noop(
     state: &ApiState,
     id: &str,
-) -> AppResult<Option<i64>> {
+) -> ApiResult<Option<i64>> {
     if !is_well_formed_media_id(id) {
-        return Err(AppError::PlainText {
+        return Err(ApiError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "Unrecognized Guid format.".into(),
         });
     }
-    resolve_media_item_id_cached(&state.inner, id).await
+    resolve_media_item_id_cached(&state.inner, id)
+        .await
+        .map_err(Into::into)
 }
 
 #[cfg(test)]

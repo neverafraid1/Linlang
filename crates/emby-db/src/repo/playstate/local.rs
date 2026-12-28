@@ -1,7 +1,7 @@
 //! Local playback events, explicit edits and resume preferences.
 
+use crate::error::{DbError, DbResult};
 use chrono::{DateTime, Utc};
-use emby_core::error::{AppError, AppResult};
 use sea_orm::{
     ActiveValue::Set,
     ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, FromQueryResult, Statement,
@@ -25,8 +25,8 @@ use crate::{
 async fn with_locked_version_key(
     pool: &PgPool,
     item_id: i64,
-    write: impl AsyncFnOnce(&DatabaseTransaction, String) -> AppResult<()>,
-) -> AppResult<()> {
+    write: impl AsyncFnOnce(&DatabaseTransaction, String) -> DbResult<()>,
+) -> DbResult<()> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     if let Some(data_key) = resolve_single_version_data_key_locked_orm(&tx, item_id).await? {
         write(&tx, data_key).await?;
@@ -57,7 +57,7 @@ pub async fn update_from_user_data(
     position_ticks: i64,
     played: bool,
     play_count: Option<i32>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let position_ticks = Ord::max(position_ticks, 0);
     let play_count = play_count.map(|count| Ord::max(count, 0));
     if is_explicit_reset(played, play_count, position_ticks) {
@@ -103,7 +103,7 @@ pub async fn update_from_user_data(
                 last_played,
                 Expr::current_timestamp(),
             ])
-            .map_err(|err| AppError::InternalError(err.to_string()))?
+            .map_err(|err| DbError::InternalError(err.to_string()))?
             .on_conflict(conflict);
         tx.execute(&insert).await.map_err(orm_err)?;
         Ok(())
@@ -124,7 +124,7 @@ pub async fn record_playback_progress(
     run_time_ticks: Option<i64>,
     played_to_completion: Option<bool>,
     reported_at: DateTime<Utc>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let Some((position_ticks, played)) =
         normalized_playback_state(position_ticks, run_time_ticks, played_to_completion)
     else {
@@ -178,7 +178,7 @@ pub type PlaybackProgressUpdate = (
 pub async fn record_playback_progress_batch(
     pool: &PgPool,
     updates: &[PlaybackProgressUpdate],
-) -> AppResult<Vec<Uuid>> {
+) -> DbResult<Vec<Uuid>> {
     if updates.is_empty() {
         return Ok(Vec::new());
     }
@@ -377,7 +377,7 @@ pub async fn record_playback_started(
     user_id: Uuid,
     item_id: i64,
     started_at: DateTime<Utc>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     with_locked_version_key(pool, item_id, async move |tx, data_key| {
         let started_at = Some(started_at.fixed_offset());
         UserItemData::insert(user_item_data::ActiveModel {
@@ -415,7 +415,7 @@ async fn locked_user_version_keys(
     tx: &DatabaseTransaction,
     user_id: Uuid,
     item_ids: &[i64],
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     let key_map = resolve_version_data_keys_locked_orm(tx, item_ids).await?;
     if key_map.is_empty() || pin_users_ordered(tx, &[user_id]).await?.is_empty() {
         return Ok(Vec::new());
@@ -431,7 +431,7 @@ pub async fn mark_played(
     user_id: Uuid,
     item_id: i64,
     played_date: DateTime<Utc>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     mark_played_many(pool, user_id, &[item_id], played_date).await
 }
 
@@ -440,7 +440,7 @@ pub async fn mark_played_many(
     user_id: Uuid,
     item_ids: &[i64],
     played_date: DateTime<Utc>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     if item_ids.is_empty() {
         return Ok(());
     }
@@ -476,11 +476,11 @@ pub async fn mark_played_many(
     Ok(())
 }
 
-pub async fn mark_unplayed(pool: &PgPool, user_id: Uuid, item_id: i64) -> AppResult<()> {
+pub async fn mark_unplayed(pool: &PgPool, user_id: Uuid, item_id: i64) -> DbResult<()> {
     mark_unplayed_many(pool, user_id, &[item_id]).await
 }
 
-pub async fn mark_unplayed_many(pool: &PgPool, user_id: Uuid, item_ids: &[i64]) -> AppResult<()> {
+pub async fn mark_unplayed_many(pool: &PgPool, user_id: Uuid, item_ids: &[i64]) -> DbResult<()> {
     if item_ids.is_empty() {
         return Ok(());
     }
@@ -519,7 +519,7 @@ pub async fn set_favorite(
     user_id: Uuid,
     item_id: i64,
     is_favorite: bool,
-) -> AppResult<()> {
+) -> DbResult<()> {
     with_locked_version_key(pool, item_id, async move |tx, data_key| {
         UserItemData::insert(user_item_data::ActiveModel {
             user_id: Set(user_id),
@@ -547,7 +547,7 @@ pub async fn set_hide_from_resume(
     user_id: Uuid,
     item_id: i64,
     hide: bool,
-) -> AppResult<()> {
+) -> DbResult<()> {
     with_locked_version_key(pool, item_id, async move |tx, data_key| {
         UserItemData::insert(user_item_data::ActiveModel {
             user_id: Set(user_id),

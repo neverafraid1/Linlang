@@ -25,7 +25,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use emby_core::error::{AppError, AppResult};
+use crate::error::{DbError, DbResult};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr,
     EntityTrait, ExprTrait, FromQueryResult, JoinType, Order, QueryFilter, QueryOrder, QuerySelect,
@@ -147,7 +147,7 @@ impl LockedEntitySnapshot {
 async fn load_locked_entity_snapshots(
     transaction: &DatabaseTransaction,
     entity_ids: &[i64],
-) -> AppResult<HashMap<i64, LockedEntitySnapshot>> {
+) -> DbResult<HashMap<i64, LockedEntitySnapshot>> {
     let mut ids = entity_ids.to_vec();
     ids.sort_unstable();
     ids.dedup();
@@ -172,7 +172,7 @@ async fn load_locked_entity_snapshots(
     Ok(snapshots)
 }
 
-async fn entity_keys(tx: &DatabaseTransaction, ids: &[i64]) -> AppResult<Vec<String>> {
+async fn entity_keys(tx: &DatabaseTransaction, ids: &[i64]) -> DbResult<Vec<String>> {
     MediaEntities::find()
         .select_only()
         .column(EntCol::UserDataKey)
@@ -195,7 +195,7 @@ async fn acquire_udk_scopes_for_entity_in_tx(
     matching_entity_id: Option<i64>,
     item_type: &str,
     provider_ids: Option<&JsonValue>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let mut udk_scopes = provider_ids
         .map(|pids| user_data_key::cross_library_scopes_for_provider_ids(item_type, pids))
         .unwrap_or_default();
@@ -255,7 +255,7 @@ async fn verify_post_lock_target(
     source: &LockedEntitySnapshot,
     target: &LockedEntitySnapshot,
     expected_target: Option<ExpectedTarget>,
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     // The initial provider lookup is only a plan. Series merges can reparent
     // either season while we wait for the two entity locks.
     if item_type == "Season" && source.series_id != target.series_id {
@@ -319,7 +319,7 @@ pub(super) async fn entity_shared_elsewhere(
     tx: &DatabaseTransaction,
     entity_id: i64,
     presentation_id: i64,
-) -> AppResult<bool> {
+) -> DbResult<bool> {
     Ok(MediaVersions::find()
         .select_only()
         .column(VerCol::Id)
@@ -346,7 +346,7 @@ async fn detach_or_clear_source_entity(
     current_entity_id: i64,
     presentation_version_count: usize,
     split_multi_version_on_conflict: bool,
-) -> AppResult<(i64, i64)> {
+) -> DbResult<(i64, i64)> {
     if split_multi_version_on_conflict && presentation_version_count > 1 {
         return locks::split_version_into_singleton_presentation(
             transaction,
@@ -396,7 +396,7 @@ struct CanonicalLocks {
 async fn lock_canonical_rows(
     transaction: &DatabaseTransaction,
     plan: &CanonicalLockPlan<'_>,
-) -> AppResult<Option<CanonicalLocks>> {
+) -> DbResult<Option<CanonicalLocks>> {
     let CanonicalLockPlan {
         library_id,
         version_id,
@@ -575,7 +575,7 @@ pub(super) struct LockedReset {
 pub(super) async fn lock_reset_source(
     db: &DatabaseConnection,
     version_id: i64,
-) -> AppResult<LockedReset> {
+) -> DbResult<LockedReset> {
     for _ in 0..4 {
         let transaction = db.begin().await.map_err(orm_err)?;
         let (presentation_id, library_id, item_type, is_synthetic) =
@@ -602,7 +602,7 @@ pub(super) async fn lock_reset_source(
         }
         transaction.rollback().await.map_err(orm_err)?;
     }
-    Err(AppError::InternalError(
+    Err(DbError::InternalError(
         "Version membership changed repeatedly while resetting provider identity".into(),
     ))
 }
@@ -648,7 +648,7 @@ fn source_has_conflict(
 async fn reset_unlocked_descendants(
     transaction: &DatabaseTransaction,
     version_id: i64,
-) -> AppResult<Vec<i64>> {
+) -> DbResult<Vec<i64>> {
     let unlocked_descendants = MediaEntities::find()
         .select_only()
         .columns([EntCol::Id, EntCol::PrimaryVersionId])
@@ -697,7 +697,7 @@ async fn resolve_without_provider_change(
     provider_ids: Option<&JsonValue>,
     will_sync_key: bool,
     abort_if_source_locked: bool,
-) -> AppResult<CanonicalResolution> {
+) -> DbResult<CanonicalResolution> {
     // When updating Episode/Season coordinates (`index_number` /
     // `parent_index_number`) or `TmdbSeries` without changing normalized
     // `provider_ids`, still acquire Tier 1d cross-library key scopes BEFORE
@@ -728,7 +728,7 @@ async fn resolve_without_provider_change(
         .iter()
         .find(|version| version.id == version_id)
         .map(|version| version.entity_id)
-        .ok_or_else(|| AppError::NotFound(format!("Item {version_id} not found")))?;
+        .ok_or_else(|| DbError::NotFound(format!("Item {version_id} not found")))?;
     if probed_entity.is_some_and(|id| id != entity_id) {
         return Ok(CanonicalResolution::TargetChanged);
     }
@@ -765,7 +765,7 @@ async fn resolve_without_provider_change(
 pub(super) async fn synthetic_version_id(
     tx: &DatabaseTransaction,
     entity_id: i64,
-) -> AppResult<Option<i64>> {
+) -> DbResult<Option<i64>> {
     MediaVersions::find()
         .select_only()
         .column(VerCol::Id)
@@ -783,7 +783,7 @@ pub(super) async fn canonical_entity_for_version_with_options(
     version_id: i64,
     provider_ids: Option<&JsonValue>,
     options: CanonicalResolveOptions,
-) -> AppResult<CanonicalResolution> {
+) -> DbResult<CanonicalResolution> {
     let CanonicalResolveOptions {
         replace_provider_ids,
         write_provider_bindings,
@@ -969,7 +969,7 @@ pub(super) async fn canonical_entity_for_version_with_options(
     {
         if is_synthetic && matches!(item_type.as_str(), "Series" | "Season") {
             let target_version_id = target_synthetic_version_id.ok_or_else(|| {
-                AppError::InternalError(
+                DbError::InternalError(
                     "Synthetic hierarchy metadata target version was not locked".into(),
                 )
             })?;
@@ -1008,7 +1008,7 @@ pub(super) async fn canonical_entity_for_version_with_options(
                     .await?
                     .is_some()
             {
-                return Err(AppError::InternalError(
+                return Err(DbError::InternalError(
                     "Cannot merge two synthetic hierarchy entities with the same provider identity"
                         .into(),
                 ));
@@ -1096,7 +1096,7 @@ pub async fn attach_version_to_existing_entity(
     expected_target_entity_id: i64,
     incoming_provider_ids: &JsonValue,
     expected_episode_coords: Option<(i64, i32, i32)>,
-) -> AppResult<AttachCanonicalOutcome> {
+) -> DbResult<AttachCanonicalOutcome> {
     let incoming_identities =
         user_data_key::trusted_provider_pairs_from_json(incoming_provider_ids);
     if incoming_identities.is_empty() {
@@ -1152,7 +1152,7 @@ pub async fn attach_version_to_existing_entity(
 pub async fn canonical_hierarchy_version_id(
     pool: &PgPool,
     version_id: i64,
-) -> AppResult<Option<i64>> {
+) -> DbResult<Option<i64>> {
     let query = Query::select()
         .column(("canonical", VerCol::Id))
         .from(MediaVersions)
@@ -1188,7 +1188,7 @@ async fn merge_synthetic_hierarchy_references(
     source_version_id: i64,
     target_version_id: i64,
     preserve_target_catalog: bool,
-) -> AppResult<()> {
+) -> DbResult<()> {
     for column in [EntCol::ParentId, EntCol::SeriesId, EntCol::SeasonId] {
         let update = Query::update()
             .table(MediaEntities)
@@ -1220,7 +1220,7 @@ async fn merge_synthetic_hierarchy_references(
             .into_table(Catalog)
             .columns(std::iter::once(CatalogCol::SeriesId).chain(fields))
             .select_from(source)
-            .map_err(|err| AppError::InternalError(err.to_string()))?
+            .map_err(|err| DbError::InternalError(err.to_string()))?
             .on_conflict(
                 OnConflict::columns([
                     CatalogCol::SeriesId,
@@ -1251,7 +1251,7 @@ async fn remove_redundant_synthetic_hierarchy_version(
     source_presentation_id: i64,
     source_entity_id: i64,
     target_version_id: i64,
-) -> AppResult<Option<String>> {
+) -> DbResult<Option<String>> {
     // Both sets must contain exactly the locked source. A second match is
     // sufficient to reject the operation, even for a large presentation.
     let members = MediaVersions::find()
@@ -1268,7 +1268,7 @@ async fn remove_redundant_synthetic_hierarchy_version(
         .await
         .map_err(orm_err)?;
     if members != [(source_version_id, source_presentation_id, source_entity_id)] {
-        return Err(AppError::InternalError(
+        return Err(DbError::InternalError(
             "Refusing to remove a non-singleton synthetic hierarchy presentation".into(),
         ));
     }
@@ -1311,7 +1311,7 @@ pub async fn merge_versions_into_primary(
     pool: &PgPool,
     primary_version_id: i64,
     secondary_version_ids: &[i64],
-) -> AppResult<MergeVersionsResult> {
+) -> DbResult<MergeVersionsResult> {
     let mut requested_ids = Vec::with_capacity(secondary_version_ids.len() + 1);
     requested_ids.push(primary_version_id);
     for &id in secondary_version_ids {
@@ -1429,7 +1429,7 @@ async fn reclaim_merged_entities(
     tx: &DatabaseTransaction,
     primary_entity_id: i64,
     secondary_ids: Vec<i64>,
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     let mut removed = cleanup::delete_empty_entities(tx, secondary_ids).await?;
     if removed.is_empty() {
         return Ok(Vec::new());

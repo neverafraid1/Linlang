@@ -5,9 +5,9 @@ use super::{
     resolved_hardware_acceleration_setting, scan_log_lines_from_reader,
     server_feature_denied_message, stage_bounded_i64,
 };
+use crate::error::ApiError;
 use crate::routes::access::resolve_client_ip;
 use axum::http::{HeaderMap, HeaderValue};
-use emby_core::error::AppError;
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -74,7 +74,7 @@ fn bounded_settings_stage_only_valid_integers() {
         let body = json!({"Limit": value});
         assert!(matches!(
             stage_bounded_i64(&body, &mut updates, "limit", "Limit", 1, 90),
-            Err(AppError::ValidationError(message))
+            Err(ApiError::ValidationError(message))
                 if message == "Limit must be between 1 and 90"
         ));
     }

@@ -1,7 +1,7 @@
 //! Alias-qualified projections of a canonical entity joined to a playable version.
 
+use crate::error::DbResult;
 use chrono::Utc;
-use emby_core::error::AppResult;
 use sea_orm::{
     ConnectionTrait, DbBackend, FromQueryResult, QueryResult, Statement,
     prelude::DateTimeWithTimeZone,
@@ -282,7 +282,7 @@ pub(crate) fn media_item_select_list_sql(
 }
 
 /// Decode the same projection mode passed to [`apply_media_item_projection`].
-pub(crate) fn decode_media_item_row(row: &QueryResult, lite: bool) -> AppResult<MediaItemRow> {
+pub(crate) fn decode_media_item_row(row: &QueryResult, lite: bool) -> DbResult<MediaItemRow> {
     if lite {
         MediaItemLiteQueryRow::from_query_result(row, "").map(Into::into)
     } else {
@@ -291,7 +291,7 @@ pub(crate) fn decode_media_item_row(row: &QueryResult, lite: bool) -> AppResult<
     .map_err(orm_err)
 }
 
-fn decode_media_items(rows: Vec<QueryResult>, lite: bool) -> AppResult<Vec<MediaItemRow>> {
+fn decode_media_items(rows: Vec<QueryResult>, lite: bool) -> DbResult<Vec<MediaItemRow>> {
     rows.into_iter()
         .map(|row| decode_media_item_row(&row, lite))
         .collect()
@@ -301,7 +301,7 @@ pub(crate) async fn fetch_media_items_from_select<C: ConnectionTrait>(
     conn: &C,
     select: &SelectStatement,
     lite: bool,
-) -> AppResult<Vec<MediaItemRow>> {
+) -> DbResult<Vec<MediaItemRow>> {
     fetch_media_items_from_statement(conn, DbBackend::Postgres.build(select), lite).await
 }
 
@@ -309,7 +309,7 @@ pub(crate) async fn fetch_media_items_from_statement<C: ConnectionTrait>(
     conn: &C,
     stmt: Statement,
     lite: bool,
-) -> AppResult<Vec<MediaItemRow>> {
+) -> DbResult<Vec<MediaItemRow>> {
     decode_media_items(conn.query_all_raw(stmt).await.map_err(orm_err)?, lite)
 }
 
@@ -318,7 +318,7 @@ pub(crate) async fn fetch_counted_media_items_from_select<C: ConnectionTrait>(
     select: &SelectStatement,
     count_col: &str,
     lite: bool,
-) -> AppResult<(Vec<MediaItemRow>, Option<i64>)> {
+) -> DbResult<(Vec<MediaItemRow>, Option<i64>)> {
     fetch_counted_media_items_from_statement(
         conn,
         DbBackend::Postgres.build(select),
@@ -335,7 +335,7 @@ pub(crate) async fn fetch_counted_media_items_from_statement<C: ConnectionTrait>
     stmt: Statement,
     count_col: &str,
     lite: bool,
-) -> AppResult<(Vec<MediaItemRow>, Option<i64>)> {
+) -> DbResult<(Vec<MediaItemRow>, Option<i64>)> {
     let rows = conn.query_all_raw(stmt).await.map_err(orm_err)?;
     let count = rows
         .first()

@@ -7,12 +7,12 @@ pub(super) struct DeleteExternalListQuery {
     delete_target: Option<bool>,
 }
 
-fn parse_external_list_id(raw: &str) -> AppResult<i64> {
+fn parse_external_list_id(raw: &str) -> ApiResult<i64> {
     raw.trim()
         .parse::<i64>()
         .ok()
         .filter(|&id| id > 0)
-        .ok_or_else(|| AppError::ValidationError(format!("Invalid external list ID: {raw}")))
+        .ok_or_else(|| ApiError::ValidationError(format!("Invalid external list ID: {raw}")))
 }
 
 pub(super) fn provider_to_str(provider: ExternalListProviderDto) -> &'static str {
@@ -83,7 +83,7 @@ fn row_to_dto(row: ExternalListRow, overview: Option<String>) -> ExternalListDto
 async fn row_to_dto_with_overview(
     state: &ApiState,
     row: ExternalListRow,
-) -> AppResult<ExternalListDto> {
+) -> ApiResult<ExternalListDto> {
     let overview = match row.target_collection_id {
         Some(col_id) => emby_db::repo::collections::get_by_id(&state.db, col_id)
             .await?
@@ -135,10 +135,10 @@ async fn validate_external_list_fields(
     raw_max_items: Option<i32>,
     raw_auto_refresh_hours: i32,
     enabled: bool,
-) -> AppResult<ValidatedExternalListInput> {
+) -> ApiResult<ValidatedExternalListInput> {
     let name = raw_name.trim();
     if name.is_empty() {
-        return Err(AppError::ValidationError("外部片单名称不能为空".into()));
+        return Err(ApiError::ValidationError("外部片单名称不能为空".into()));
     }
     let collection_type = {
         let trimmed = raw_collection_type.trim().to_ascii_lowercase();
@@ -149,7 +149,7 @@ async fn validate_external_list_fields(
         }
     };
     if !VirtualLibraryConfig::is_valid_collection_type(&collection_type) {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "CollectionType 仅支持 movies、tvshows 或 mixed".into(),
         ));
     }
@@ -157,7 +157,7 @@ async fn validate_external_list_fields(
     let (source_url, source_list_id) = match provider {
         ExternalListProviderDto::Mdblist => {
             let normalized = emby_app::external_lists::normalize_mdblist_url(raw_source_url)
-                .map_err(AppError::ValidationError)?;
+                .map_err(ApiError::ValidationError)?;
             (normalized, raw_source_list_id.trim().to_owned())
         }
         ExternalListProviderDto::TmdbList => {
@@ -165,7 +165,7 @@ async fn validate_external_list_fields(
             let trimmed_url = raw_source_url.trim();
             if !trimmed_url.is_empty() {
                 let _ = emby_app::external_lists::normalize_tmdb_list_id(trimmed_url)
-                    .map_err(AppError::ValidationError)?;
+                    .map_err(ApiError::ValidationError)?;
             }
             let candidate = if !trimmed_id.is_empty() {
                 trimmed_id
@@ -173,30 +173,30 @@ async fn validate_external_list_fields(
                 trimmed_url
             };
             let normalized_id = emby_app::external_lists::normalize_tmdb_list_id(candidate)
-                .map_err(AppError::ValidationError)?;
+                .map_err(ApiError::ValidationError)?;
             let stored_url = format!("https://www.themoviedb.org/list/{normalized_id}");
             (stored_url, normalized_id)
         }
         ExternalListProviderDto::TraktList => {
             let (canonical_url, canonical_id) =
                 normalize_trakt_list_source(raw_source_url, raw_source_list_id)
-                    .map_err(AppError::ValidationError)?;
+                    .map_err(ApiError::ValidationError)?;
             validate_trakt_chart_collection_type(&canonical_id, &collection_type)
-                .map_err(AppError::ValidationError)?;
+                .map_err(ApiError::ValidationError)?;
             (canonical_url, canonical_id)
         }
     };
 
     let source_library_ids = dedup_positive_ids(
         parse_positive_ids(raw_source_library_ids, "SourceLibraryIds")
-            .map_err(AppError::ValidationError)?,
+            .map_err(ApiError::ValidationError)?,
         None,
     );
     validate_source_libraries(state, &source_library_ids).await?;
 
     let pinned_item_ids = dedup_positive_ids(
         parse_positive_ids(raw_pinned_item_ids, "PinnedItemIds")
-            .map_err(AppError::ValidationError)?,
+            .map_err(ApiError::ValidationError)?,
         Some(MAX_PINNED_ITEMS),
     );
     let max_items = raw_max_items
@@ -239,7 +239,7 @@ fn build_backing_virtual_library_config(
 pub(super) async fn list_external_lists(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<Json<ExternalListListResponse>> {
+) -> ApiResult<Json<ExternalListListResponse>> {
     require_admin(&auth)?;
     let rows = emby_db::repo::external_lists::get_all(&state.db).await?;
     let col_ids: Vec<i64> = rows
@@ -271,7 +271,7 @@ pub(super) async fn create_external_list(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<CreateExternalListRequest>,
-) -> AppResult<Json<ExternalListDto>> {
+) -> ApiResult<Json<ExternalListDto>> {
     require_admin(&auth)?;
     let input = validate_external_list_fields(
         &state,
@@ -328,7 +328,7 @@ pub(super) async fn create_external_list(
             .await?
             .id;
         let mut created_lib_id = None;
-        let target_result: AppResult<ExternalListRow> = async {
+        let target_result: ApiResult<ExternalListRow> = async {
             let vcfg = build_backing_virtual_library_config(
                 list_id,
                 &input.source_library_ids,
@@ -347,7 +347,9 @@ pub(super) async fn create_external_list(
             .await?;
             state.cache_media_resource_kind(lib_id, MediaResourceKind::Library);
             created_lib_id = Some(lib_id);
-            emby_db::repo::external_lists::set_targets(&state.db, list_id, Some(lib_id), None).await
+            emby_db::repo::external_lists::set_targets(&state.db, list_id, Some(lib_id), None)
+                .await
+                .map_err(Into::into)
         }
         .await;
         match target_result {
@@ -373,7 +375,7 @@ pub(super) async fn create_external_list(
                 emby_db::repo::external_lists::get_by_id(&state.db, list_id)
                     .await?
                     .ok_or_else(|| {
-                        AppError::NotFound(format!("External list {list_id} not found"))
+                        ApiError::NotFound(format!("External list {list_id} not found"))
                     })?
             }
         };
@@ -386,13 +388,13 @@ pub(super) async fn update_external_list(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id_str): Path<String>,
     Json(body): Json<UpdateExternalListRequest>,
-) -> AppResult<Json<ExternalListDto>> {
+) -> ApiResult<Json<ExternalListDto>> {
     require_admin(&auth)?;
     let list_id = parse_external_list_id(&id_str)?;
     let sync_guard = emby_app::external_lists::lock_external_list_sync(list_id).await;
     let existing = emby_db::repo::external_lists::get_by_id(&state.db, list_id)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("External list {id_str} not found")))?;
+        .ok_or_else(|| ApiError::NotFound(format!("External list {id_str} not found")))?;
 
     let input = validate_external_list_fields(
         &state,
@@ -434,7 +436,7 @@ pub(super) async fn update_external_list(
         source_changed,
     )
     .await?
-    .ok_or_else(|| AppError::NotFound(format!("External list {id_str} not found")))?;
+    .ok_or_else(|| ApiError::NotFound(format!("External list {id_str} not found")))?;
 
     if let Some(lib_id) = existing.target_library_id
         && let Some(library) = emby_db::repo::libraries::get_by_id(&state.db, lib_id).await?
@@ -503,7 +505,7 @@ pub(super) async fn delete_external_list(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id_str): Path<String>,
     Query(q): Query<DeleteExternalListQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let list_id = parse_external_list_id(&id_str)?;
     let _sync_guard = emby_app::external_lists::lock_external_list_sync(list_id).await;
@@ -514,7 +516,7 @@ pub(super) async fn delete_external_list(
         delete_target,
     )
     .await?
-    .ok_or_else(|| AppError::NotFound(format!("External list {id_str} not found")))?;
+    .ok_or_else(|| ApiError::NotFound(format!("External list {id_str} not found")))?;
 
     if delete_target && let Some(lib_id) = deleted.target_library_id {
         let removed_images = emby_db::repo::libraries::delete(&state.db, lib_id).await?;
@@ -538,14 +540,14 @@ pub(super) async fn sync_external_list_handler(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id_str): Path<String>,
-) -> AppResult<Json<ExternalListSyncResponse>> {
+) -> ApiResult<Json<ExternalListSyncResponse>> {
     require_admin(&auth)?;
     let list_id = parse_external_list_id(&id_str)?;
     let outcome = emby_app::external_lists::sync_external_list(&state.inner, list_id)
         .await
-        .map_err(|error| match error {
-            AppError::NotFound(_) => {
-                AppError::NotFound(format!("External list {id_str} not found"))
+        .map_err(|error| match ApiError::from(error) {
+            ApiError::NotFound(_) => {
+                ApiError::NotFound(format!("External list {id_str} not found"))
             }
             other => other,
         })?;
@@ -584,7 +586,7 @@ pub(super) fn trakt_builtin_presets() -> Vec<ExternalListPresetDto> {
 
 pub(super) async fn get_external_list_presets(
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<Json<ExternalListPresetsResponse>> {
+) -> ApiResult<Json<ExternalListPresetsResponse>> {
     require_admin(&auth)?;
     let mut items: Vec<ExternalListPresetDto> = emby_app::external_lists::builtin_presets()
         .into_iter()

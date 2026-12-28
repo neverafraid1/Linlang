@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use emby_core::error::AppError;
+use crate::error::AppError;
 use emby_core::jobs::CancelReason;
 use emby_core::state::AppState;
 use emby_core::webhook::{TaskWebhookKind, WebhookEvent};

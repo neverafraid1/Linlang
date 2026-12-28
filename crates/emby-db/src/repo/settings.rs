@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use emby_core::error::AppResult;
+use crate::error::DbResult;
 use sea_orm::{
     ActiveValue::{NotSet, Set},
     ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// Get a single setting value by key.
-pub async fn get(pool: &PgPool, key: &str) -> AppResult<Option<String>> {
+pub async fn get(pool: &PgPool, key: &str) -> DbResult<Option<String>> {
     let db = orm_db(pool);
     ServerSettings::find_by_id(key)
         .select_only()
@@ -30,7 +30,7 @@ pub async fn get(pool: &PgPool, key: &str) -> AppResult<Option<String>> {
 }
 
 /// Lock an existing setting for a read/modify/write transaction.
-pub async fn get_locked_tx(tx: &DbTransaction, key: &str) -> AppResult<Option<String>> {
+pub async fn get_locked_tx(tx: &DbTransaction, key: &str) -> DbResult<Option<String>> {
     get_locked_on(tx.conn(), key).await
 }
 
@@ -39,7 +39,7 @@ pub async fn get_locked_tx(tx: &DbTransaction, key: &str) -> AppResult<Option<St
 pub(crate) async fn get_locked_on(
     tx: &sea_orm::DatabaseTransaction,
     key: &str,
-) -> AppResult<Option<String>> {
+) -> DbResult<Option<String>> {
     ServerSettings::find_by_id(key)
         .select_only()
         .column(Column::Value)
@@ -50,7 +50,7 @@ pub(crate) async fn get_locked_on(
         .map_err(orm_err)
 }
 
-pub(crate) async fn delete_on<C: ConnectionTrait>(conn: &C, key: &str) -> AppResult<()> {
+pub(crate) async fn delete_on<C: ConnectionTrait>(conn: &C, key: &str) -> DbResult<()> {
     ServerSettings::delete_many()
         .filter(Column::Key.eq(key))
         .exec(conn)
@@ -60,12 +60,12 @@ pub(crate) async fn delete_on<C: ConnectionTrait>(conn: &C, key: &str) -> AppRes
 }
 
 /// Get all settings as a HashMap.
-pub async fn get_all(pool: &PgPool) -> AppResult<HashMap<String, String>> {
+pub async fn get_all(pool: &PgPool) -> DbResult<HashMap<String, String>> {
     read_values(pool, ServerSettings::find()).await
 }
 
 /// Fetch just the requested settings in one consistent database snapshot.
-pub async fn get_values(pool: &PgPool, keys: &[&str]) -> AppResult<HashMap<String, String>> {
+pub async fn get_values(pool: &PgPool, keys: &[&str]) -> DbResult<HashMap<String, String>> {
     let query = ServerSettings::find().filter(Column::Key.is_in(keys.iter().copied()));
     read_values(pool, query).await
 }
@@ -73,7 +73,7 @@ pub async fn get_values(pool: &PgPool, keys: &[&str]) -> AppResult<HashMap<Strin
 async fn read_values(
     pool: &PgPool,
     query: sea_orm::Select<ServerSettings>,
-) -> AppResult<HashMap<String, String>> {
+) -> DbResult<HashMap<String, String>> {
     let db = orm_db(pool);
     let rows = query
         .select_only()
@@ -85,7 +85,7 @@ async fn read_values(
     Ok(rows.into_iter().collect())
 }
 
-pub(crate) async fn set_on<C: ConnectionTrait>(conn: &C, key: &str, value: &str) -> AppResult<()> {
+pub(crate) async fn set_on<C: ConnectionTrait>(conn: &C, key: &str, value: &str) -> DbResult<()> {
     let model = ActiveModel {
         key: Set(key.to_owned()),
         value: Set(value.to_owned()),
@@ -106,11 +106,11 @@ pub(crate) async fn set_on<C: ConnectionTrait>(conn: &C, key: &str, value: &str)
 
 /// Lock the current row through validation and write-back. Returning no
 /// replacement leaves the row untouched. Callers serialize first-time inserts.
-pub async fn update_locked<T>(
+pub async fn update_locked<T, E: From<crate::DbError>>(
     pool: &PgPool,
     key: &str,
-    edit: impl FnOnce(Option<&str>) -> AppResult<(Option<String>, T)>,
-) -> AppResult<T> {
+    edit: impl FnOnce(Option<&str>) -> Result<(Option<String>, T), E>,
+) -> Result<T, E> {
     let tx = crate::begin_tx(pool).await?;
     let current = get_locked_tx(&tx, key).await?;
     let (replacement, result) = edit(current.as_deref())?;
@@ -122,18 +122,18 @@ pub async fn update_locked<T>(
 }
 
 /// Upsert a single setting.
-pub async fn set(pool: &PgPool, key: &str, value: &str) -> AppResult<()> {
+pub async fn set(pool: &PgPool, key: &str, value: &str) -> DbResult<()> {
     set_on(&orm_db(pool), key, value).await
 }
 
 /// Upsert a single setting inside an opaque [`DbTransaction`].
-pub async fn set_tx(tx: &DbTransaction, key: &str, value: &str) -> AppResult<()> {
+pub async fn set_tx(tx: &DbTransaction, key: &str, value: &str) -> DbResult<()> {
     set_on(tx.conn(), key, value).await
 }
 
 /// Atomically upsert (`Some(value)`) and/or delete (`None`) settings in a
 /// single database transaction.
-pub async fn apply_batch(pool: &PgPool, updates: &[(&str, Option<&str>)]) -> AppResult<()> {
+pub async fn apply_batch(pool: &PgPool, updates: &[(&str, Option<&str>)]) -> DbResult<()> {
     if updates.is_empty() {
         return Ok(());
     }

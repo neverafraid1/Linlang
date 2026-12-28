@@ -14,6 +14,7 @@ use management::*;
 use provider::*;
 use timing::*;
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     body::Body,
@@ -22,11 +23,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
-use emby_core::{
-    concurrency::lock_unpoisoned,
-    error::{AppError, AppResult},
-    state::non_empty_config_value,
-};
+use emby_core::{concurrency::lock_unpoisoned, state::non_empty_config_value};
 pub(super) use emby_media::subtitle::HlsSubtitleSegment as HlsSubtitleWindow;
 use emby_media::{
     command::HlsClock,
@@ -154,7 +151,7 @@ impl SubtitleRequest {
         window: SubtitleWindow,
         path: &str,
         data: Vec<u8>,
-    ) -> AppResult<(Vec<u8>, &'static str)> {
+    ) -> ApiResult<(Vec<u8>, &'static str)> {
         let data = convert_file(data, path, &format)?;
         let data = apply_subtitle_window(data, &format, window);
         let data = apply_vtt_timestamp_map(data, &format, window);
@@ -251,7 +248,7 @@ async fn serve_subtitle(
         .await
     {
         Ok(row) => row,
-        Err(e) => return e.into_response(),
+        Err(e) => return crate::ApiError::from(e).into_response(),
     };
     let Some(source) = match_media_source(&row.media_sources, row.id, media_source_id) else {
         return empty_subtitle_response(format);
@@ -286,7 +283,7 @@ pub(super) async fn serve_subtitle_file(
 ) -> Response {
     let (data, mime) = match read_subtitle_payload(path, request).await {
         Ok(payload) => payload,
-        Err(AppError::IoError(error)) => {
+        Err(ApiError::IoError(error)) => {
             return subtitle_io_error_response(path, "Subtitle file not found", error);
         }
         Err(error) => return error.into_response(),

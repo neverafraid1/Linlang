@@ -204,7 +204,7 @@ pub(super) async fn refresh_artwork(
         };
         let images = match src.provider.get_images(&ext_id, media_type).await {
             Ok(images) => images,
-            Err(AppError::NotFound(message)) => {
+            Err(MetadataError::NotFound(message)) => {
                 debug!("{} has no images for {ext_id}: {message}", src.name);
                 continue;
             }
@@ -705,7 +705,7 @@ pub(super) async fn upsert_owned_image(
     owner_id: i64,
     index: Option<i32>,
     image: &StagedImage,
-) -> AppResult<()> {
+) -> ProviderResult<()> {
     emby_db::repo::images::upsert_owner_image(
         pool,
         owner_type,

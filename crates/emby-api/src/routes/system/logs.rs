@@ -9,20 +9,20 @@ pub(super) struct LogFilesQuery {
     limit: Option<i64>,
 }
 
-async fn collect_log_files(state: &ApiState) -> AppResult<Vec<Value>> {
+async fn collect_log_files(state: &ApiState) -> ApiResult<Vec<Value>> {
     let log_dir = state.config.data_dir.join("logs");
     let mut files: Vec<Value> = Vec::new();
     let mut entries = match tokio::fs::read_dir(&log_dir).await {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(files),
         Err(error) => {
-            return Err(AppError::InternalError(format!(
+            return Err(ApiError::InternalError(format!(
                 "Cannot read log directory: {error}"
             )));
         }
     };
     while let Some(entry) = entries.next_entry().await.map_err(|error| {
-        AppError::InternalError(format!("Cannot enumerate log directory: {error}"))
+        ApiError::InternalError(format!("Cannot enumerate log directory: {error}"))
     })? {
         if let Some(name) = entry.file_name().to_str()
             && (name.ends_with(".log")
@@ -30,7 +30,7 @@ async fn collect_log_files(state: &ApiState) -> AppResult<Vec<Value>> {
                 || name.starts_with("linlangserver.log."))
         {
             let meta = entry.metadata().await.map_err(|error| {
-                AppError::InternalError(format!("Cannot inspect log file '{name}': {error}"))
+                ApiError::InternalError(format!("Cannot inspect log file '{name}': {error}"))
             })?;
             let size = meta.len();
             let modified = meta
@@ -62,7 +62,7 @@ async fn collect_log_files(state: &ApiState) -> AppResult<Vec<Value>> {
 pub(super) async fn list_log_files(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
     let files = collect_log_files(&state).await?;
     Ok(Json(files))
@@ -72,7 +72,7 @@ pub(super) async fn query_log_files(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<LogFilesQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
     let files = collect_log_files(&state).await?;
     let total = files.len() as i64;
@@ -93,15 +93,15 @@ async fn open_log_file(
     state: &ApiState,
     auth: &AuthenticatedUser,
     name: &str,
-) -> AppResult<tokio::fs::File> {
+) -> ApiResult<tokio::fs::File> {
     require_server_feature(state, auth, "ManageServer").await?;
     let safe_name = validate_log_name(name)?;
     let log_path = state.config.data_dir.join("logs").join(safe_name);
     tokio::fs::File::open(log_path).await.map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            AppError::NotFound(format!("Log file '{safe_name}' not found"))
+            ApiError::NotFound(format!("Log file '{safe_name}' not found"))
         } else {
-            AppError::InternalError(format!("Cannot read log file '{safe_name}': {error}"))
+            ApiError::InternalError(format!("Cannot read log file '{safe_name}': {error}"))
         }
     })
 }
@@ -111,7 +111,7 @@ pub(super) async fn get_log_by_name(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     axum::extract::Path(name): axum::extract::Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let file = open_log_file(&state, &auth, &name).await?;
     Ok((
         StatusCode::OK,
@@ -130,7 +130,7 @@ pub(super) async fn stream_log_lines(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(name): Path<String>,
-) -> AppResult<Response> {
+) -> ApiResult<Response> {
     require_server_feature(&state, &auth, "ManageServer").await?;
     let safe_name = validate_log_name(&name)?.to_owned();
     let logs_dir = state.config.data_dir.join("logs");
@@ -140,12 +140,12 @@ pub(super) async fn stream_log_lines(
     let log_rx = state.log_broadcast_tx.subscribe();
     let initial_offset = match tokio::fs::metadata(&log_path).await {
         Ok(metadata) if metadata.is_file() => metadata.len(),
-        Ok(_) => return Err(AppError::NotFound(format!("Log file '{name}' not found"))),
+        Ok(_) => return Err(ApiError::NotFound(format!("Log file '{name}' not found"))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(AppError::NotFound(format!("Log file '{name}' not found")));
+            return Err(ApiError::NotFound(format!("Log file '{name}' not found")));
         }
         Err(error) => {
-            return Err(AppError::InternalError(format!(
+            return Err(ApiError::InternalError(format!(
                 "Cannot inspect log file '{name}': {error}"
             )));
         }
@@ -302,12 +302,12 @@ async fn stream_log_file(
     }
 }
 
-fn validate_log_name(name: &str) -> AppResult<&str> {
+fn validate_log_name(name: &str) -> ApiResult<&str> {
     let mut components = std::path::Path::new(name).components();
     let valid = matches!(components.next(), Some(std::path::Component::Normal(_)))
         && components.next().is_none();
     if !valid || name.is_empty() {
-        return Err(AppError::ValidationError("Invalid log file name".into()));
+        return Err(ApiError::ValidationError("Invalid log file name".into()));
     }
     Ok(name)
 }
@@ -323,7 +323,7 @@ pub(super) async fn get_log_compat(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<LogCompatQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let name = q.name.unwrap_or_else(|| "linlangserver.log".into());
     get_log_by_name(State(state), Extension(auth), axum::extract::Path(name)).await
 }
@@ -345,7 +345,7 @@ pub(super) async fn scan_log_lines_from_reader<R: tokio::io::AsyncRead + Unpin>(
     log_name: &str,
     start: usize,
     limit: usize,
-) -> AppResult<(Vec<String>, i64)> {
+) -> ApiResult<(Vec<String>, i64)> {
     let mut lines = Vec::with_capacity(limit.min(1_024));
     let mut total = 0_usize;
     let mut reader = BufReader::new(reader);
@@ -353,7 +353,7 @@ pub(super) async fn scan_log_lines_from_reader<R: tokio::io::AsyncRead + Unpin>(
     loop {
         buf.clear();
         let bytes_read = reader.read_until(b'\n', &mut buf).await.map_err(|error| {
-            AppError::InternalError(format!("Cannot read log file '{log_name}': {error}"))
+            ApiError::InternalError(format!("Cannot read log file '{log_name}': {error}"))
         })?;
         if bytes_read == 0 {
             break;
@@ -375,7 +375,7 @@ pub(super) async fn get_log_lines(
     Extension(auth): Extension<AuthenticatedUser>,
     axum::extract::Path(name): axum::extract::Path<String>,
     Query(q): Query<LogLinesQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let file = open_log_file(&state, &auth, &name).await?;
     let start = q.start_index.unwrap_or(0).max(0) as usize;
     // Emby reports the total line count by default but returns no line bodies

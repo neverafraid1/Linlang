@@ -10,7 +10,7 @@ impl TranscodeManager {
         item_id: String,
         user_id: String,
         request_meta: HlsRequestMetadata,
-    ) -> AppResult<HlsSessionHandle> {
+    ) -> MediaResult<HlsSessionHandle> {
         self.start_hls_inner(
             params,
             session_id,
@@ -35,7 +35,7 @@ impl TranscodeManager {
         item_id: String,
         user_id: String,
         request_meta: HlsRequestMetadata,
-    ) -> AppResult<HlsSessionHandle> {
+    ) -> MediaResult<HlsSessionHandle> {
         params.hw_accel = None;
         self.start_hls_inner(
             params,
@@ -59,7 +59,7 @@ impl TranscodeManager {
         user_id: String,
         request_meta: HlsRequestMetadata,
         fell_back_to_software: bool,
-    ) -> AppResult<HlsSessionHandle> {
+    ) -> MediaResult<HlsSessionHandle> {
         self.ensure_hls_reaper();
         let session_lock = self.session_locks.lock_for(session_id.clone());
         let _gate = session_lock.lock().await;
@@ -149,7 +149,7 @@ impl TranscodeManager {
         user_id: String,
         request_meta: HlsRequestMetadata,
         fell_back_to_software: bool,
-    ) -> AppResult<HlsSessionHandle> {
+    ) -> MediaResult<HlsSessionHandle> {
         let parsed_user_id = Uuid::parse_str(&user_id).ok();
         let caller_uid = parsed_user_id.unwrap_or_else(Uuid::nil);
         let non_uuid_user_mismatch = parsed_user_id.is_none()
@@ -166,7 +166,7 @@ impl TranscodeManager {
         if self.session_owned_by_other_caller(&session_id, caller_uid, &device_id)
             || non_uuid_user_mismatch
         {
-            return Err(AppError::Forbidden(
+            return Err(MediaError::Forbidden(
                 "PlaySessionId belongs to another active session".into(),
             ));
         }
@@ -199,7 +199,7 @@ impl TranscodeManager {
         let output_dir = self.transcode_dir.join(&storage_id);
         tokio::fs::create_dir_all(&output_dir)
             .await
-            .map_err(|e| AppError::TranscodeError(format!("Cannot create transcode dir: {e}")))?;
+            .map_err(|e| MediaError::TranscodeError(format!("Cannot create transcode dir: {e}")))?;
 
         let args = build_hls_output_args(&params, &output_dir, &storage_id);
         debug!("FFmpeg HLS args: {:?}", redacted_ffmpeg_args(&args));
@@ -213,7 +213,7 @@ impl TranscodeManager {
             Ok(child) => child,
             Err(error) => {
                 let _ = tokio::fs::remove_dir_all(&output_dir).await;
-                return Err(AppError::TranscodeError(format!(
+                return Err(MediaError::TranscodeError(format!(
                     "Failed to spawn FFmpeg HLS: {error}"
                 )));
             }

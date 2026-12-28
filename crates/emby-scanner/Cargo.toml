@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+thiserror.workspace = true
 emby-core = { path = "../emby-core" }
 tokio = { workspace = true }
 notify = { workspace = true }

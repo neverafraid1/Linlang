@@ -462,7 +462,7 @@ async fn play_session_id_is_bound_to_user_and_device_across_start_and_cancel() {
                 Some(user_b),
             )
             .await,
-        Err(AppError::Forbidden(_))
+        Err(MediaError::Forbidden(_))
     ));
     assert!(matches!(
         manager
@@ -475,7 +475,7 @@ async fn play_session_id_is_bound_to_user_and_device_across_start_and_cancel() {
                 HlsRequestMetadata::default(),
             )
             .await,
-        Err(AppError::Forbidden(_))
+        Err(MediaError::Forbidden(_))
     ));
     // User A from a DIFFERENT device also cannot hijack `ps-direct`.
     assert!(matches!(
@@ -488,7 +488,7 @@ async fn play_session_id_is_bound_to_user_and_device_across_start_and_cancel() {
                 Some(user_a),
             )
             .await,
-        Err(AppError::Forbidden(_))
+        Err(MediaError::Forbidden(_))
     ));
     // User A's original FFmpeg process is still alive and untouched!
     assert_eq!(
@@ -537,7 +537,7 @@ async fn play_session_id_is_bound_to_user_and_device_across_start_and_cancel() {
                 HlsRequestMetadata::default(),
             )
             .await,
-        Err(AppError::Forbidden(_))
+        Err(MediaError::Forbidden(_))
     ));
     manager
         .stop_all_for_caller_device(user_b, "shared-device")

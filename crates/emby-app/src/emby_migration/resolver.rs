@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use emby_core::error::AppResult;
+use crate::error::AppResult;
 use emby_db::repo::{
     items::{self, MigrationMediaCandidate, TvChildMigrationCandidate},
     user_data_key::{

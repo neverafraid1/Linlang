@@ -1,6 +1,7 @@
 //! CloudDrive2 Emby-compatible `/CloudDrive/*` routes and Linlang admin
 //! configuration/diagnostic endpoints.
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -12,10 +13,7 @@ use emby_clouddrive::{
     CloudDriveInfoDto, CloudDriveService, DirectPlaybackResultDto, NotifyFolderResultDto,
     PathMapping, PathMappingsDto, PrefetchStatusDto, ResolveResultDto, TestConnectionResult,
 };
-use emby_core::{
-    error::{AppError, AppResult},
-    linlang_version,
-};
+use emby_core::linlang_version;
 use emby_dto::admin::clouddrive::CloudDrivePathMapping;
 use emby_dto::admin::{CloudDriveConfigView, CloudDriveTestResult, UpdateCloudDriveConfigPayload};
 use serde_json::Value;
@@ -320,7 +318,7 @@ async fn playback_direct(
 async fn get_config(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<Json<CloudDriveConfigView>> {
+) -> ApiResult<Json<CloudDriveConfigView>> {
     require_admin(&auth)?;
     let cfg = update_config(&state, None).await?;
     Ok(Json(config_view(&cfg)))
@@ -330,15 +328,15 @@ async fn post_config(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(patch): Json<UpdateCloudDriveConfigPayload>,
-) -> AppResult<Json<CloudDriveConfigView>> {
+) -> ApiResult<Json<CloudDriveConfigView>> {
     require_admin(&auth)?;
     let next = update_config(&state, Some(patch)).await?;
     Ok(Json(config_view(&next)))
 }
 
-fn persisted_config(raw: Option<&str>) -> AppResult<CloudDriveConfig> {
+fn persisted_config(raw: Option<&str>) -> ApiResult<CloudDriveConfig> {
     CloudDriveConfig::parse_persisted(raw)
-        .map_err(|_| AppError::InternalError("Malformed persisted CloudDrive configuration".into()))
+        .map_err(|_| ApiError::InternalError("Malformed persisted CloudDrive configuration".into()))
 }
 
 /// All admin reads and drafts use the same persisted baseline as a save.
@@ -346,7 +344,7 @@ fn persisted_config(raw: Option<&str>) -> AppResult<CloudDriveConfig> {
 async fn update_config(
     state: &ApiState,
     patch: Option<UpdateCloudDriveConfigPayload>,
-) -> AppResult<CloudDriveConfig> {
+) -> ApiResult<CloudDriveConfig> {
     let pool = &state.db;
     let Some(patch) = patch else {
         let raw = emby_db::repo::settings::get(pool, CLOUDDRIVE_SETTING_KEY).await?;
@@ -354,20 +352,24 @@ async fn update_config(
     };
     let service = &state.clouddrive;
     let _update_guard = service.config_update_lock().lock().await;
-    let next = emby_db::repo::settings::update_locked(pool, CLOUDDRIVE_SETTING_KEY, |raw| {
-        let current = persisted_config(raw)?;
-        let next = merge_config_update(&current, patch).map_err(AppError::ValidationError)?;
-        let serialized = serde_json::to_string(&next).map_err(|error| {
-            AppError::InternalError(format!("Failed to serialize CloudDrive config: {error}"))
-        })?;
-        Ok((Some(serialized), next))
-    })
+    let next = emby_db::repo::settings::update_locked(
+        pool,
+        CLOUDDRIVE_SETTING_KEY,
+        |raw| -> ApiResult<_> {
+            let current = persisted_config(raw)?;
+            let next = merge_config_update(&current, patch).map_err(ApiError::ValidationError)?;
+            let serialized = serde_json::to_string(&next).map_err(|error| {
+                ApiError::InternalError(format!("Failed to serialize CloudDrive config: {error}"))
+            })?;
+            Ok((Some(serialized), next))
+        },
+    )
     .await?;
     service.reconfigure(next.clone());
     Ok(next)
 }
 
-fn test_config_draft(current: CloudDriveConfig, body: &[u8]) -> AppResult<CloudDriveConfig> {
+fn test_config_draft(current: CloudDriveConfig, body: &[u8]) -> ApiResult<CloudDriveConfig> {
     if body.is_empty() {
         return Ok(current);
     }
@@ -382,16 +384,16 @@ fn test_config_draft(current: CloudDriveConfig, body: &[u8]) -> AppResult<CloudD
             }
             None => detail,
         };
-        AppError::ValidationError(format!("Invalid request body: {message}"))
+        ApiError::ValidationError(format!("Invalid request body: {message}"))
     })?;
-    merge_config_update(&current, patch).map_err(AppError::ValidationError)
+    merge_config_update(&current, patch).map_err(ApiError::ValidationError)
 }
 
 async fn test_connection(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     body: Bytes,
-) -> AppResult<Json<CloudDriveTestResult>> {
+) -> ApiResult<Json<CloudDriveTestResult>> {
     require_admin(&auth)?;
     let draft = test_config_draft(update_config(&state, None).await?, &body)?;
     Ok(Json(test_result_dto(
@@ -406,7 +408,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn partial_save_requires_a_decodable_persisted_baseline() -> AppResult<()> {
+    fn partial_save_requires_a_decodable_persisted_baseline() -> ApiResult<()> {
         assert_eq!(persisted_config(None)?, CloudDriveConfig::default());
         let raw = r#"{"CloudDriveUrl":"https://nas/","Username":"user","ApiToken":" token ","Password":"pw"}"#;
         let patch = UpdateCloudDriveConfigPayload {
@@ -414,14 +416,14 @@ mod tests {
             ..Default::default()
         };
         let saved = merge_config_update(&persisted_config(Some(raw))?, patch)
-            .map_err(AppError::ValidationError)?;
+            .map_err(ApiError::ValidationError)?;
         assert_eq!(saved.cloud_drive_url, "https://nas/");
         assert_eq!(saved.api_token, " token ");
         assert_eq!(saved.password, "pw");
         assert!(!saved.enable_library_refresh);
         let corrupt = r#"{"ApiToken":"token","EnableLibraryRefresh":"secret"}"#;
         assert!(
-            matches!(persisted_config(Some(corrupt)), Err(AppError::InternalError(msg)) if !msg.contains("secret"))
+            matches!(persisted_config(Some(corrupt)), Err(ApiError::InternalError(msg)) if !msg.contains("secret"))
         );
         Ok(())
     }
@@ -556,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn connection_test_distinguishes_empty_body_patch_and_invalid_json() -> AppResult<()> {
+    fn connection_test_distinguishes_empty_body_patch_and_invalid_json() -> ApiResult<()> {
         let current = CloudDriveConfig {
             prefetch_head_megabytes: 0,
             ..Default::default()
@@ -566,7 +568,7 @@ mod tests {
         assert_eq!(draft.prefetch_head_megabytes, 12);
         assert!(matches!(
             test_config_draft(current, b"null"),
-            Err(AppError::ValidationError(message))
+            Err(ApiError::ValidationError(message))
                 if message.contains("expected struct UpdateCloudDriveConfigRequest")
         ));
         Ok(())

@@ -276,7 +276,7 @@ pub async fn detect_intro_markers_scoped(
 pub(crate) async fn tasks_is_cancelling(
     pool: &emby_db::PgPool,
     task_key: &str,
-) -> emby_core::error::AppResult<bool> {
+) -> emby_db::DbResult<bool> {
     tasks::is_cancelling(pool, task_key).await
 }
 

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
+use crate::error::DbResult;
 use chrono::{DateTime, Utc};
-use emby_core::error::AppResult;
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DbBackend, EntityTrait, ExprTrait, FromQueryResult,
     JoinType, QueryFilter, QueryOrder, QuerySelect, QueryTrait, RelationTrait, Select, Statement,
@@ -105,7 +105,7 @@ fn filtered_activity(filter: &PlaybackStatsFilter) -> Select<PlaybackActivity> {
 pub async fn query_overview_totals(
     pool: &PgPool,
     filter: &PlaybackStatsFilter,
-) -> AppResult<PlaybackOverviewTotals> {
+) -> DbResult<PlaybackOverviewTotals> {
     let count_method =
         |condition: Expr| -> Expr { Func::count(Expr::col(Asterisk)).filter(condition).into() };
     let method = Column::PlaybackMethod;
@@ -137,7 +137,7 @@ pub async fn query_overview_totals(
 pub async fn query_daily_totals(
     pool: &PgPool,
     filter: &PlaybackStatsFilter,
-) -> AppResult<Vec<DailyTotalRow>> {
+) -> DbResult<Vec<DailyTotalRow>> {
     filtered_activity(filter)
         .column_as(local_time(filter.tz_offset_mins, "YYYY-MM-DD"), "day")
         .column_as(count_rows(), "play_count")
@@ -155,7 +155,7 @@ pub async fn query_daily_user_usage(
     pool: &PgPool,
     filter: &PlaybackStatsFilter,
     count_mode: bool,
-) -> AppResult<Vec<DailyUserUsageRow>> {
+) -> DbResult<Vec<DailyUserUsageRow>> {
     let user = Expr::cust_with_expr(
         "COALESCE(NULLIF($1, ''), 'unknown')",
         Column::UserIdRaw.into_expr(),
@@ -191,7 +191,7 @@ struct HeatmapRow {
 pub async fn accumulate_hourly_heatmap(
     pool: &PgPool,
     filter: &PlaybackStatsFilter,
-) -> AppResult<BTreeMap<String, i64>> {
+) -> DbResult<BTreeMap<String, i64>> {
     let tz = clamp_tz_offset_mins(filter.tz_offset_mins);
     let mut buckets = BTreeMap::new();
     for day in 0..7 {
@@ -257,7 +257,7 @@ pub async fn query_breakdown(
     pool: &PgPool,
     filter: &PlaybackStatsFilter,
     dimension: BreakdownDimension,
-) -> AppResult<Vec<BreakdownRow>> {
+) -> DbResult<Vec<BreakdownRow>> {
     query_breakdown_with_limit(pool, filter, dimension, None).await
 }
 
@@ -266,7 +266,7 @@ pub async fn query_breakdown_with_limit(
     filter: &PlaybackStatsFilter,
     dimension: BreakdownDimension,
     limit: Option<i64>,
-) -> AppResult<Vec<BreakdownRow>> {
+) -> DbResult<Vec<BreakdownRow>> {
     filtered_activity(filter)
         .column_as(dimension.column_expr(), "label")
         .column_as(count_rows(), "count")
@@ -307,7 +307,7 @@ async fn query_top_media_ranking(
     item_type: &str,
     group_id: Column,
     label: Expr,
-) -> AppResult<Vec<MediaRankingRow>> {
+) -> DbResult<Vec<MediaRankingRow>> {
     let group_key = Expr::cust_with_exprs(
         "COALESCE('id:' || $1::text, 'name:' || $2)",
         [group_id.into_expr(), label.clone()],
@@ -344,7 +344,7 @@ pub async fn query_top_movies(
     pool: &PgPool,
     filter: &PlaybackStatsFilter,
     limit: Option<i64>,
-) -> AppResult<Vec<MediaRankingRow>> {
+) -> DbResult<Vec<MediaRankingRow>> {
     query_top_media_ranking(
         pool,
         filter,
@@ -360,7 +360,7 @@ pub async fn query_top_tv_shows(
     pool: &PgPool,
     filter: &PlaybackStatsFilter,
     limit: Option<i64>,
-) -> AppResult<Vec<MediaRankingRow>> {
+) -> DbResult<Vec<MediaRankingRow>> {
     // Strip the episode suffix first to preserve hyphens in the series title.
     let label = Expr::cust_with_exprs(
         r#"COALESCE(
@@ -379,7 +379,7 @@ pub async fn query_top_tv_shows(
 pub async fn query_user_activity_summary(
     pool: &PgPool,
     filter: &PlaybackStatsFilter,
-) -> AppResult<Vec<UserActivitySummaryRow>> {
+) -> DbResult<Vec<UserActivitySummaryRow>> {
     query_user_activity_summary_with_limit(pool, filter, None).await
 }
 
@@ -389,7 +389,7 @@ pub async fn query_user_activity_summary_with_limit(
     pool: &PgPool,
     filter: &PlaybackStatsFilter,
     limit: Option<i64>,
-) -> AppResult<Vec<UserActivitySummaryRow>> {
+) -> DbResult<Vec<UserActivitySummaryRow>> {
     let filtered = filtered_activity(filter)
         .columns([
             Column::Id,
@@ -447,7 +447,7 @@ pub async fn query_user_playlist(
     filter: &PlaybackStatsFilter,
     filter_name: Option<&str>,
     aggregate: bool,
-) -> AppResult<Vec<UserPlaylistRow>> {
+) -> DbResult<Vec<UserPlaylistRow>> {
     let time = local_time(filter.tz_offset_mins, "HH24:MI:SS");
     let mut query = filtered_activity(filter)
         .column_as(local_time(filter.tz_offset_mins, "YYYY-MM-DD"), "play_date")
@@ -528,7 +528,7 @@ fn activity_rows(condition: Condition) -> Select<PlaybackActivity> {
 pub async fn query_user_day_items(
     pool: &PgPool,
     filter: &PlaybackStatsFilter,
-) -> AppResult<Vec<PlaybackActivityRow>> {
+) -> DbResult<Vec<PlaybackActivityRow>> {
     activity_rows(stats_filter_condition(filter))
         .order_by_asc(Column::StartedAt)
         .order_by_asc(Column::Id)
@@ -539,7 +539,7 @@ pub async fn query_user_day_items(
         .map_err(orm_err)
 }
 
-pub async fn query_type_filter_list(pool: &PgPool) -> AppResult<Vec<String>> {
+pub async fn query_type_filter_list(pool: &PgPool) -> DbResult<Vec<String>> {
     let query = PlaybackActivity::find()
         .select_only()
         .column(Column::ItemType)
@@ -585,7 +585,7 @@ fn history_filter_condition(filter: &PlaybackHistoryFilter) -> Condition {
 pub async fn query_history_page(
     pool: &PgPool,
     filter: &PlaybackHistoryFilter,
-) -> AppResult<(Vec<PlaybackActivityRow>, i64)> {
+) -> DbResult<(Vec<PlaybackActivityRow>, i64)> {
     let db = orm_db(pool);
     let query = activity_rows(history_filter_condition(filter));
     let limit = filter.limit.clamp(1, 200);
@@ -654,7 +654,7 @@ fn video_codec_label() -> Expr {
 
 /// Count canonical entities once. Runtime and buckets use primary versions,
 /// while storage covers all non-synthetic local versions.
-pub async fn query_library_asset_stats(pool: &PgPool) -> AppResult<LibraryAssetStats> {
+pub async fn query_library_asset_stats(pool: &PgPool) -> DbResult<LibraryAssetStats> {
     let db = orm_db(pool);
     let playable = VerCol::Id
         .is_not_null()

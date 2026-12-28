@@ -10,8 +10,9 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use emby_app::posterizarr::{dispatcher, ws_sync};
-use emby_core::{error::AppResult, state::AppState};
+use emby_core::state::AppState;
 use emby_db::repo::{images, items, libraries};
+use emby_metadata::error::ProviderResult;
 use emby_metadata::{
     provider::{
         MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
@@ -397,7 +398,7 @@ impl MetadataProvider for MockProvider<'_> {
     fn supports(&self, _: MediaType) -> bool {
         true
     }
-    async fn search(&self, _: &MetadataSearchQuery) -> AppResult<Vec<MetadataSearchResult>> {
+    async fn search(&self, _: &MetadataSearchQuery) -> ProviderResult<Vec<MetadataSearchResult>> {
         Ok(vec![])
     }
     async fn get_metadata(
@@ -405,10 +406,10 @@ impl MetadataProvider for MockProvider<'_> {
         _: &str,
         _: MediaType,
         _: Option<&str>,
-    ) -> AppResult<MetadataResult> {
+    ) -> ProviderResult<MetadataResult> {
         Ok(MetadataResult::default())
     }
-    async fn get_images(&self, _: &str, _: MediaType) -> AppResult<Vec<RemoteImageResult>> {
+    async fn get_images(&self, _: &str, _: MediaType) -> ProviderResult<Vec<RemoteImageResult>> {
         let _ = self.1.send.send(json!(self.0));
         if self.0 == "FanArt" {
             return Ok(vec![]);
@@ -440,8 +441,8 @@ impl MetadataProvider for FailingMetadataProvider {
     fn supports(&self, _: MediaType) -> bool {
         true
     }
-    async fn search(&self, _: &MetadataSearchQuery) -> AppResult<Vec<MetadataSearchResult>> {
-        Err(emby_core::error::AppError::ServiceUnavailable(
+    async fn search(&self, _: &MetadataSearchQuery) -> ProviderResult<Vec<MetadataSearchResult>> {
+        Err(emby_metadata::error::MetadataError::ServiceUnavailable(
             "upstream unavailable".into(),
         ))
     }
@@ -450,12 +451,12 @@ impl MetadataProvider for FailingMetadataProvider {
         _: &str,
         _: MediaType,
         _: Option<&str>,
-    ) -> AppResult<MetadataResult> {
-        Err(emby_core::error::AppError::ServiceUnavailable(
+    ) -> ProviderResult<MetadataResult> {
+        Err(emby_metadata::error::MetadataError::ServiceUnavailable(
             "upstream unavailable".into(),
         ))
     }
-    async fn get_images(&self, _: &str, _: MediaType) -> AppResult<Vec<RemoteImageResult>> {
+    async fn get_images(&self, _: &str, _: MediaType) -> ProviderResult<Vec<RemoteImageResult>> {
         Ok(vec![])
     }
 }

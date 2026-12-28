@@ -8,7 +8,7 @@ use sea_orm::{
     sea_query::{Expr, LikeExpr, LockType},
 };
 
-use super::{AppError, AppResult, JsonValue, PgPool, Uuid};
+use super::{DbError, DbResult, JsonValue, PgPool, Uuid};
 use crate::{
     entities::{
         libraries::{Column as LibCol, Entity as Libraries},
@@ -121,7 +121,7 @@ pub async fn migrate_renamed_file_path(
     library_id: i64,
     old_path: &str,
     new_path: &str,
-) -> AppResult<RenamedPathOutcome> {
+) -> DbResult<RenamedPathOutcome> {
     if old_path == new_path {
         return Ok(RenamedPathOutcome::default());
     }
@@ -138,7 +138,7 @@ pub async fn migrate_renamed_directory_paths(
     library_id: i64,
     old_dir: &str,
     new_dir: &str,
-) -> AppResult<RenamedPathOutcome> {
+) -> DbResult<RenamedPathOutcome> {
     let old = old_dir.trim_end_matches('/');
     let new = new_dir.trim_end_matches('/');
     if old.is_empty() || new.is_empty() || old == new {
@@ -151,7 +151,7 @@ async fn run_rename(
     db: &DatabaseConnection,
     library_id: i64,
     rename: Rename<'_>,
-) -> AppResult<RenamedPathOutcome> {
+) -> DbResult<RenamedPathOutcome> {
     let tx = db.begin().await.map_err(orm_err)?;
     let outcome = apply_rename(&tx, library_id, rename).await?;
     if outcome.conflicted {
@@ -183,7 +183,7 @@ async fn apply_rename(
     tx: &DatabaseTransaction,
     library_id: i64,
     rename: Rename<'_>,
-) -> AppResult<RenamedPathOutcome> {
+) -> DbResult<RenamedPathOutcome> {
     // Pin the library before taking version and presentation locks so a
     // cascading library deletion cannot pass us in the opposite order.
     if !locks::lock_id_exists(tx, Libraries, LibCol::Id, library_id, LockType::KeyShare).await? {
@@ -287,7 +287,7 @@ async fn update_renamed_versions(
     tx: &DatabaseTransaction,
     versions: &[VersionPathQueryRow],
     rename: Rename<'_>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     // Keep the original paths from the lock pass even if staged. Read wide
     // JSON only for files whose paths change, never for group-only matches.
     let mut changes = Vec::with_capacity(versions.len());
@@ -357,7 +357,7 @@ async fn rename_presentations(
     library_id: i64,
     old: &str,
     new: &str,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let presentations = MediaPresentations::find()
         .select_only()
         .columns([PresCol::Id, PresCol::SourceGroup])
@@ -402,7 +402,7 @@ async fn rename_queued_paths(
     library_id: i64,
     ids: &[i64],
     rename: Rename<'_>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let queue = || {
         MetadataScrapeQueue::find()
             .filter(QueueCol::LibraryId.eq(library_id))
@@ -448,7 +448,7 @@ async fn rename_queued_paths(
                 rewrite_queued_paths(row, rename);
             }
             let payload = serde_json::to_value(rows)
-                .map_err(|e| AppError::InternalError(format!("serialize renamed paths: {e}")))?;
+                .map_err(|e| DbError::InternalError(format!("serialize renamed paths: {e}")))?;
             // arch-guard: allow-raw-sql(PostgreSQL UPDATE FROM jsonb_to_recordset rewrites locked scrape queue paths in batches)
             let stmt = Statement::from_sql_and_values(
                 DbBackend::Postgres,
@@ -467,7 +467,7 @@ async fn rename_queued_paths(
         sp.commit().await.map_err(orm_err)?;
         return Ok(());
     }
-    Err(AppError::InternalError(
+    Err(DbError::InternalError(
         "Scrape queue membership changed repeatedly while renaming paths".into(),
     ))
 }
@@ -490,7 +490,7 @@ fn rewrite_queued_paths(row: &mut QueuedPathQueryRow, rename: Rename<'_>) {
 
 /// Update the stored path on a version row (e.g. binding a synthetic Series or
 /// Season container to its canonical library folder path).
-pub async fn update_version_path(pool: &PgPool, id: i64, path: &str) -> AppResult<()> {
+pub async fn update_version_path(pool: &PgPool, id: i64, path: &str) -> DbResult<()> {
     MediaVersions::update_many()
         .col_expr(VerCol::Path, Expr::val(path))
         .col_expr(VerCol::DateModified, Expr::current_timestamp())

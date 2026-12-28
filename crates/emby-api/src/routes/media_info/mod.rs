@@ -12,6 +12,7 @@ use request::*;
 pub(crate) use source::*;
 use urls::*;
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     body::{Body, Bytes},
@@ -20,7 +21,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{any, get, post},
 };
-use emby_core::error::{AppError, AppResult};
 use emby_dto::{
     enums::MediaStreamType,
     media_source::{MediaSourceInfo, MediaStream},
@@ -80,7 +80,7 @@ fn legacy_playback_info_not_found_message(id: &str) -> String {
 async fn open_live_stream(
     Extension(_auth): Extension<AuthenticatedUser>,
     body: Option<Json<Value>>,
-) -> AppResult<Response> {
+) -> ApiResult<Response> {
     // A live source is not a video-library playback source.  Until Linlang
     // implements the real resource lifecycle, do not mint a fake stream ID.
     // The reference returns this literal for absent/invalid open keys, and an
@@ -91,12 +91,12 @@ async fn open_live_stream(
         .and_then(Value::as_str)
         .is_some_and(|token| !token.trim().is_empty())
     {
-        return Err(AppError::PlainText {
+        return Err(ApiError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "Object reference not set to an instance of an object.".into(),
         });
     }
-    Err(AppError::PlainText {
+    Err(ApiError::PlainText {
         status: StatusCode::BAD_REQUEST,
         message: "key".into(),
     })
@@ -107,15 +107,15 @@ async fn open_live_stream(
 async fn live_stream_noop(
     Extension(_auth): Extension<AuthenticatedUser>,
     RawQuery(query): RawQuery,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_live_stream_id(query.as_deref())?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn require_live_stream_id(query: Option<&str>) -> AppResult<()> {
+fn require_live_stream_id(query: Option<&str>) -> ApiResult<()> {
     let live_stream_id = query_parameter_values(query, "LiveStreamId").join(",");
     if live_stream_id.trim().is_empty() {
-        return Err(AppError::PlainText {
+        return Err(ApiError::PlainText {
             status: StatusCode::BAD_REQUEST,
             message: "Value cannot be null. (Parameter 'id')".into(),
         });
@@ -126,7 +126,7 @@ fn require_live_stream_id(query: Option<&str>) -> AppResult<()> {
 async fn bitrate_test(
     Extension(_auth): Extension<AuthenticatedUser>,
     RawQuery(query): RawQuery,
-) -> AppResult<Response> {
+) -> ApiResult<Response> {
     let size = parse_bitrate_test_size(query.as_deref())?;
     let stream = ReaderStream::new(tokio::io::repeat(0).take(size));
     Ok(axum::response::Response::builder()
@@ -137,16 +137,16 @@ async fn bitrate_test(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
 }
 
-fn parse_bitrate_test_size(query: Option<&str>) -> AppResult<u64> {
+fn parse_bitrate_test_size(query: Option<&str>) -> ApiResult<u64> {
     let joined = query_parameter_values(query, "Size").join(",");
     if joined.trim().is_empty() {
         return Ok(102_400);
     }
-    let value = joined.parse::<i64>().map_err(|_| AppError::PlainText {
+    let value = joined.parse::<i64>().map_err(|_| ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: format!("The input string '{joined}' was not in a correct format."),
     })?;
-    u64::try_from(value).map_err(|_| AppError::PlainText {
+    u64::try_from(value).map_err(|_| ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "Arithmetic operation resulted in an overflow.".into(),
     })

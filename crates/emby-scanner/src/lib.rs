@@ -1,3 +1,6 @@
+pub mod error;
+pub use error::{ScannerError, ScannerResult};
+
 pub mod formats;
 pub mod nfo;
 pub mod nfo_writer;

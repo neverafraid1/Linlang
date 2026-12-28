@@ -3,7 +3,7 @@
 use std::io::{self, BufRead, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use emby_core::error::{AppError, AppResult};
+use crate::error::{MetadataError, ProviderResult};
 use image::GenericImageView;
 use reqwest::Client;
 use sha2::{Digest, Sha256};
@@ -230,7 +230,7 @@ pub async fn store_image_blob(
     bytes: &[u8],
     content_type: Option<&str>,
     format_hint: Option<&str>,
-) -> AppResult<StoredImageBlob> {
+) -> ProviderResult<StoredImageBlob> {
     TaggedImage::new(bytes)
         .store(cache_dir, content_type, format_hint)
         .await
@@ -259,14 +259,14 @@ impl<'a> TaggedImage<'a> {
         cache_dir: &Path,
         content_type: Option<&str>,
         format_hint: Option<&str>,
-    ) -> AppResult<StoredImageBlob> {
+    ) -> ProviderResult<StoredImageBlob> {
         let Self { bytes, tag } = self;
         let format = normalized_image_format(content_type, format_hint, bytes).to_string();
         let directory = cache_dir.join("images").join("blobs").join(&tag[..2]);
         tokio::fs::create_dir_all(&directory)
             .await
             .map_err(|error| {
-                AppError::IoError(std::io::Error::new(
+                MetadataError::IoError(std::io::Error::new(
                     error.kind(),
                     format!("Cannot create image blob directory: {error}"),
                 ))
@@ -290,7 +290,7 @@ impl<'a> TaggedImage<'a> {
         } else {
             let temporary = directory.join(format!(".{tag}.{}.tmp", Uuid::new_v4()));
             tokio::fs::write(&temporary, bytes).await.map_err(|error| {
-                AppError::IoError(std::io::Error::new(
+                MetadataError::IoError(std::io::Error::new(
                     error.kind(),
                     format!("Cannot write image blob: {error}"),
                 ))
@@ -302,7 +302,7 @@ impl<'a> TaggedImage<'a> {
                     .await
                     .is_ok_and(|metadata| metadata.is_file())
                 {
-                    return Err(AppError::IoError(std::io::Error::new(
+                    return Err(MetadataError::IoError(std::io::Error::new(
                         error.kind(),
                         format!("Cannot publish image blob: {error}"),
                     )));
@@ -315,7 +315,7 @@ impl<'a> TaggedImage<'a> {
             width: None,
             height: None,
             size: i64::try_from(bytes.len())
-                .map_err(|_| AppError::ValidationError("Image is too large".into()))?,
+                .map_err(|_| MetadataError::ValidationError("Image is too large".into()))?,
             format,
             already_existed,
         })
@@ -329,7 +329,7 @@ pub async fn remove_unreferenced_image_paths(
     pool: &sqlx::PgPool,
     cache_dir: &Path,
     paths: &[String],
-) -> emby_core::error::AppResult<u64> {
+) -> crate::error::ProviderResult<u64> {
     if paths.is_empty() {
         return Ok(0);
     }
@@ -397,10 +397,10 @@ pub async fn download_image(
     client: &Client,
     url: &str,
     cache_dir: &Path,
-) -> AppResult<StoredImageBlob> {
+) -> ProviderResult<StoredImageBlob> {
     let mut resp = crate::provider::get_artwork_response(client, url).await?;
     if !resp.status().is_success() {
-        return Err(AppError::InternalError(format!(
+        return Err(MetadataError::InternalError(format!(
             "Image download returned HTTP {}",
             resp.status()
         )));
@@ -410,7 +410,7 @@ pub async fn download_image(
         .content_length()
         .is_some_and(|size| size > MAX_IMAGE_BYTES as u64)
     {
-        return Err(AppError::ValidationError(format!(
+        return Err(MetadataError::ValidationError(format!(
             "Remote image exceeds the {} MiB limit",
             MAX_IMAGE_BYTES / 1024 / 1024
         )));
@@ -424,14 +424,14 @@ pub async fn download_image(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| AppError::InternalError(format!("Image read failed: {e}")))?
+        .map_err(|e| MetadataError::InternalError(format!("Image read failed: {e}")))?
     {
         if bytes
             .len()
             .checked_add(chunk.len())
             .is_none_or(|size| size > MAX_IMAGE_BYTES)
         {
-            return Err(AppError::ValidationError(format!(
+            return Err(MetadataError::ValidationError(format!(
                 "Remote image exceeds the {} MiB limit",
                 MAX_IMAGE_BYTES / 1024 / 1024
             )));
@@ -441,12 +441,12 @@ pub async fn download_image(
 
     let (bytes, (width, height)) = tokio::task::spawn_blocking(move || {
         let dimensions = decode_image_with_limits(&bytes)
-            .map_err(|_| AppError::ValidationError("Invalid or corrupt remote image".into()))?
+            .map_err(|_| MetadataError::ValidationError("Invalid or corrupt remote image".into()))?
             .dimensions();
-        Ok::<_, AppError>((bytes, dimensions))
+        Ok::<_, MetadataError>((bytes, dimensions))
     })
     .await
-    .map_err(|error| AppError::InternalError(format!("Image validation failed: {error}")))??;
+    .map_err(|error| MetadataError::InternalError(format!("Image validation failed: {error}")))??;
     let format_hint = image_extension(url);
     let mut stored = store_image_blob(
         cache_dir,

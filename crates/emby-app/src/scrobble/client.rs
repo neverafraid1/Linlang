@@ -6,7 +6,7 @@ pub use super::rate_limit::KeyedRateLimiter;
 use super::response::*;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
-use emby_core::{concurrency::KeyedAsyncLocks, error::AppError, state::AppState};
+use emby_core::{concurrency::KeyedAsyncLocks, state::AppState};
 use emby_db::models::UserScrobbleAccountRow;
 use emby_db::repo::scrobble::BindingWriteError;
 pub use emby_dto::admin::ScrobbleDeviceCodeStart as DeviceCodeStartDto;
@@ -51,7 +51,7 @@ pub enum ScrobbleClientError {
         status: Option<u16>,
         message: String,
     },
-    Database(AppError),
+    Database(emby_db::DbError),
 }
 
 impl std::fmt::Display for ScrobbleClientError {
@@ -87,8 +87,8 @@ impl std::fmt::Display for ScrobbleClientError {
     }
 }
 
-impl From<AppError> for ScrobbleClientError {
-    fn from(value: AppError) -> Self {
+impl From<emby_db::DbError> for ScrobbleClientError {
+    fn from(value: emby_db::DbError) -> Self {
         Self::Database(value)
     }
 }
@@ -114,57 +114,6 @@ impl ScrobbleClientError {
         Self::Upstream {
             status: None,
             message: err.without_url().to_string(),
-        }
-    }
-
-    /// Converts an upstream / client error into a safe API error that NEVER
-    /// leaks an upstream HTTP 401 back to the browser (which would clear the
-    /// user's Linlang login session in `admin-ui/src/api.ts`).
-    pub fn into_api_error(self) -> AppError {
-        match self {
-            Self::NotConfigured(provider) => AppError::PlainText {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                message: format!(
-                    "当前构建未内置 {} 客户端凭据（请使用官方发布镜像或在编译期配置 CI Secrets）",
-                    provider.display_name()
-                ),
-            },
-            Self::StaleBinding => AppError::plain_text_status(409, self.to_string()),
-            Self::AccountDisconnected => {
-                AppError::NotFound("Scrobble account is not connected".into())
-            }
-            Self::ReauthRequired(msg) => AppError::PlainText {
-                status: StatusCode::CONFLICT,
-                message: format!("授权已失效，请重新连接: {msg}"),
-            },
-            Self::RateLimited { retry_after } => AppError::PlainText {
-                status: StatusCode::TOO_MANY_REQUESTS,
-                message: format!(
-                    "上游 API 触发限流，请 {} 秒后再试",
-                    retry_after.as_secs().max(1)
-                ),
-            },
-            Self::FavoritesLimitExceeded => AppError::PlainText {
-                status: StatusCode::CONFLICT,
-                message: "收藏数量已达上游上限（100 部）".into(),
-            },
-            Self::Cancelled => AppError::PlainText {
-                status: StatusCode::CONFLICT,
-                message: "同步任务已取消".into(),
-            },
-            Self::Unsupported(msg) => AppError::ValidationError(msg),
-            Self::IncompleteSnapshot(msg) => AppError::PlainText {
-                status: StatusCode::BAD_GATEWAY,
-                message: format!("远端同步快照不完整: {msg}"),
-            },
-            Self::Upstream { status, message } => AppError::PlainText {
-                status: StatusCode::BAD_GATEWAY,
-                message: match status {
-                    Some(code) => format!("上游服务错误 (HTTP {code}): {message}"),
-                    None => format!("上游服务网络错误: {message}"),
-                },
-            },
-            Self::Database(err) => err,
         }
     }
 }
@@ -1364,18 +1313,6 @@ mod tests {
             ensure_success(StatusCode::BAD_GATEWAY, " bad\nresponse "),
             Err(ScrobbleClientError::Upstream { status: Some(502), message })
                 if message == "bad response"
-        ));
-    }
-
-    #[test]
-    fn upstream_auth_error_never_maps_to_http_401() {
-        let api_err = ScrobbleClientError::ReauthRequired("expired".into()).into_api_error();
-        assert!(matches!(
-            api_err,
-            AppError::PlainText {
-                status: StatusCode::CONFLICT,
-                ..
-            }
         ));
     }
 

@@ -6,7 +6,7 @@ pub(super) async fn get_item_ancestors(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<BrowseQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let uid = parse_browse_resource_id(&id, "Invalid item ID")?;
     let item = require_item_access(&state, auth.user_id, uid).await?;
     let rows = emby_db::repo::items::get_ancestors(&state.db, uid).await?;

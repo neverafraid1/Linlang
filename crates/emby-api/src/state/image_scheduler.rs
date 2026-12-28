@@ -97,7 +97,10 @@ impl ImageRenderScheduler {
         None
     }
 
-    pub(super) async fn acquire(self: &Arc<Self>, user_id: Uuid) -> AppResult<ImageRenderPermit> {
+    pub(super) async fn acquire(
+        self: &Arc<Self>,
+        user_id: Uuid,
+    ) -> emby_app::AppResult<ImageRenderPermit> {
         let receiver = {
             let mut queue = self
                 .queue
@@ -127,7 +130,9 @@ impl ImageRenderScheduler {
             // `receiver` automatically drops the queued permit and calls
             // `release()`, preventing permanent lane leaks.
             return receiver.await.map_err(|_| {
-                AppError::InternalError("Image render scheduler stopped unexpectedly".into())
+                emby_app::AppError::InternalError(
+                    "Image render scheduler stopped unexpectedly".into(),
+                )
             });
         }
         Ok(ImageRenderPermit {

@@ -9,14 +9,14 @@ impl ImageStoreContext for ApiState {
         &self.inner
     }
 
-    async fn validate_image(&self, body: bytes::Bytes) -> AppResult<ImageDimensions> {
+    async fn validate_image(&self, body: bytes::Bytes) -> emby_app::AppResult<ImageDimensions> {
         let permit = self.acquire_image_render_permit().await?;
         emby_app::image_store::validate_and_measure_image(body, permit).await
     }
 }
 
-pub(super) async fn resolve_image_owner_result(state: &ApiState, id: i64) -> AppResult<ImageOwner> {
-    let not_found = || AppError::NotFound(format!("Item or library {id} not found"));
+pub(super) async fn resolve_image_owner_result(state: &ApiState, id: i64) -> ApiResult<ImageOwner> {
+    let not_found = || ApiError::NotFound(format!("Item or library {id} not found"));
     match resolve_media_resource_kind_cached(&state.inner, id).await? {
         Some(emby_core::state::MediaResourceKind::MediaVersion) => {
             let entity_id = emby_db::repo::items::entity_id_for_version(&state.db, id)
@@ -50,7 +50,7 @@ pub(super) async fn resolve_image_owner_result(state: &ApiState, id: i64) -> App
 pub(super) async fn resolve_image_owner_from_str(
     state: &ApiState,
     id: &str,
-) -> AppResult<ImageOwner> {
+) -> ApiResult<ImageOwner> {
     if let Some(parsed) = parse_media_id(id) {
         return resolve_image_owner_result(state, parsed).await;
     }
@@ -60,11 +60,11 @@ pub(super) async fn resolve_image_owner_from_str(
             storage_id: person.id,
         });
     }
-    Err(AppError::ValidationError("Invalid item ID".into()))
+    Err(ApiError::ValidationError("Invalid item ID".into()))
 }
 
-pub(super) fn parse_image_owner_id(id: &str) -> AppResult<i64> {
-    parse_media_id(id).ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))
+pub(super) fn parse_image_owner_id(id: &str) -> ApiResult<i64> {
+    parse_media_id(id).ok_or_else(|| ApiError::ValidationError("Invalid item ID".into()))
 }
 
 pub(super) async fn require_image_owner_access(
@@ -72,7 +72,7 @@ pub(super) async fn require_image_owner_access(
     user_id: Uuid,
     is_admin: bool,
     id: i64,
-) -> AppResult<ImageOwner> {
+) -> ApiResult<ImageOwner> {
     let kind = resolve_media_resource_kind_cached(&state.inner, id).await?;
     require_image_owner_access_for_kind(state, user_id, is_admin, id, kind).await
 }
@@ -83,8 +83,8 @@ pub(super) async fn require_image_owner_access_for_kind(
     is_admin: bool,
     id: i64,
     kind: Option<emby_core::state::MediaResourceKind>,
-) -> AppResult<ImageOwner> {
-    let not_found = || AppError::NotFound(format!("Item or library {id} not found"));
+) -> ApiResult<ImageOwner> {
+    let not_found = || ApiError::NotFound(format!("Item or library {id} not found"));
     match kind {
         Some(emby_core::state::MediaResourceKind::MediaVersion) => {
             let item = emby_db::repo::items::get_by_id(&state.db, id)
@@ -97,8 +97,8 @@ pub(super) async fn require_image_owner_access_for_kind(
                     .await
                 {
                     Ok(()) => true,
-                    Err(AppError::NotFound(_)) => false,
-                    Err(error) => return Err(error),
+                    Err(emby_app::AppError::NotFound(_)) => false,
+                    Err(error) => return Err(error.into()),
                 }
             };
             if allowed {

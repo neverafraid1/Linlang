@@ -508,7 +508,7 @@ async fn devices_upsert_session_device_preserves_identity_and_merges_options() {
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn db_transaction_rolls_back_settings_and_tasks_when_library_patch_fails() {
-    use emby_core::error::AppError;
+    use emby_db::error::DbError;
     use emby_db::repo::{libraries, playback_reporting, settings, tasks};
 
     // Isolate global `scheduled_tasks` triggers and `playback_reporting_ignored_users`
@@ -543,12 +543,12 @@ async fn db_transaction_rolls_back_settings_and_tasks_when_library_patch_fails()
         .unwrap();
     let patch_err = libraries::update_locked_with_tx(&tx, vlib_id, |row| {
         if row.is_virtual() {
-            return Err(AppError::ValidationError("reject virtual".into()));
+            return Err(DbError::ValidationError("reject virtual".into()));
         }
         Ok(Some((None, Some(json!({})))))
     })
     .await;
-    assert!(matches!(patch_err, Err(AppError::ValidationError(_))));
+    assert!(matches!(patch_err, Err(DbError::ValidationError(_))));
     tx.rollback().await.unwrap();
 
     assert_eq!(settings::get(&pool, &setting_key).await.unwrap(), None);
@@ -1595,7 +1595,7 @@ async fn scrobble_concurrent_overlapping_batches_do_not_deadlock() {
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn seaorm_sqlstate_visibility_policy_and_udk_locked_orm_contracts() {
-    use emby_core::error::AppError;
+    use emby_db::error::DbError;
     use emby_db::repo::{
         activity, api_keys, items, libraries, scrobble,
         user_data_key::{
@@ -1610,7 +1610,7 @@ async fn seaorm_sqlstate_visibility_policy_and_udk_locked_orm_contracts() {
     let suffix = Uuid::new_v4().simple().to_string();
 
     // 1. Live PG18 SQLSTATE 23505 (unique_violation) and 23503 (foreign_key_violation)
-    //    must unwrap through `orm_err` into `AppError::DatabaseError(sqlx::Error::Database(_))`.
+    //    must survive translation through the repository error boundary.
     let dup_key = format!("sqlstate_dup_{suffix}");
     api_keys::insert(&pool, &dup_key, "App", "1.0", "d1", 1, "Dev", "127.0.0.1")
         .await
@@ -1619,12 +1619,8 @@ async fn seaorm_sqlstate_visibility_policy_and_udk_locked_orm_contracts() {
         .await
         .unwrap_err();
     assert_eq!(dup_err.sqlstate_code().as_deref(), Some("23505"));
-    match &dup_err {
-        AppError::DatabaseError(sqlx::Error::Database(pg_err)) => {
-            assert_eq!(pg_err.code().as_deref(), Some("23505"));
-        }
-        other => panic!("expected SQLSTATE 23505 DatabaseError, got {other:?}"),
-    }
+    assert!(matches!(dup_err, DbError::Driver(_)));
+    assert!(!dup_err.is_retryable_db_error());
     let _ = api_keys::delete_by_key(&pool, &dup_key).await;
 
     let fk_err = activity::insert(
@@ -1640,12 +1636,8 @@ async fn seaorm_sqlstate_visibility_policy_and_udk_locked_orm_contracts() {
     .await
     .unwrap_err();
     assert_eq!(fk_err.sqlstate_code().as_deref(), Some("23503"));
-    match &fk_err {
-        AppError::DatabaseError(sqlx::Error::Database(pg_err)) => {
-            assert_eq!(pg_err.code().as_deref(), Some("23503"));
-        }
-        other => panic!("expected SQLSTATE 23503 DatabaseError, got {other:?}"),
-    }
+    assert!(matches!(fk_err, DbError::Driver(_)));
+    assert!(!fk_err.is_retryable_db_error());
 
     // 2. `seaorm_visibility_condition`: parental_rating_limit (including Series->Episode inheritance)
     //    and `policy_tags` (`inclusive` partial-GIN `?|` & `exclusive` `NOT (... ?|)`).

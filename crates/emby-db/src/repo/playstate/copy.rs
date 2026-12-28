@@ -1,6 +1,6 @@
 //! Copy an existing user's watch state during user creation.
 
-use emby_core::error::{AppError, AppResult};
+use crate::error::{DbError, DbResult};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction,
     sea_query::{Expr, Query},
@@ -16,7 +16,7 @@ pub(in crate::repo) async fn copy_tx(
     tx: &DatabaseTransaction,
     source_user_id: Uuid,
     target_user_id: Uuid,
-) -> AppResult<()> {
+) -> DbResult<()> {
     // Keep the playstate copy server-side, with a single column list for both sides.
     let fields = [
         DataCol::DataKey,
@@ -39,7 +39,7 @@ pub(in crate::repo) async fn copy_tx(
     copy.into_table(UserItemData)
         .columns([DataCol::UserId].into_iter().chain(fields))
         .select_from(source)
-        .map_err(|err| AppError::InternalError(err.to_string()))?;
+        .map_err(|err| DbError::InternalError(err.to_string()))?;
     tx.execute(&copy).await.map_err(orm_err)?;
     Ok(())
 }

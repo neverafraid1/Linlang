@@ -1,7 +1,7 @@
 //! Active playback tracker state machine and background persistence worker.
 
+use crate::error::AppResult;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use emby_core::error::AppResult;
 use emby_core::playback_reporting::{
     PLAYBACK_REPORTING_SETTING_KEY, PlaybackReportingConfig, PlaybackReportingEvent,
     PlaybackReportingQueue, STOPPED_PLAYBACK_TTL_SECS,
@@ -30,7 +30,7 @@ const LIBRARY_ASSETS_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Read the persisted policy independently of the live event tracker.
 pub async fn load_config(pool: &PgPool) -> AppResult<PlaybackReportingConfig> {
     let raw = emby_db::repo::settings::get(pool, PLAYBACK_REPORTING_SETTING_KEY).await?;
-    PlaybackReportingConfig::parse_persisted(raw.as_deref())
+    PlaybackReportingConfig::parse_persisted(raw.as_deref()).map_err(Into::into)
 }
 
 /// Shared runtime configuration and serialized settings persistence handle.
@@ -68,7 +68,10 @@ impl PlaybackReportingState {
 
     /// Returns cached global library asset stats (60s TTL) so filter changes
     /// on the dashboard do not re-run 4 full-library aggregate queries.
-    pub async fn get_or_query_library_assets(&self, pool: &PgPool) -> AppResult<LibraryAssetStats> {
+    pub async fn get_or_query_library_assets(
+        &self,
+        pool: &PgPool,
+    ) -> emby_db::DbResult<LibraryAssetStats> {
         {
             let guard = self.library_assets_cache.read().await;
             if let Some((cached_at, stats)) = guard.as_ref()
@@ -96,7 +99,7 @@ impl PlaybackReportingState {
         let _guard = self.settings_lock.lock().await;
         let sanitized = next_config.sanitized();
         let json = sanitized.to_json_string().map_err(|err| {
-            emby_core::error::AppError::InternalError(format!(
+            crate::error::AppError::InternalError(format!(
                 "Cannot serialize playback reporting config: {err}"
             ))
         })?;
@@ -883,7 +886,7 @@ async fn handle_event(
             }
         }
         PlaybackReportingEvent::Flush(reply) => {
-            let _ = reply.send(flush_snapshots(pool, ws).await);
+            let _ = reply.send(flush_snapshots(pool, ws).await.map_err(Into::into));
         }
         PlaybackReportingEvent::Ping {
             session_id,

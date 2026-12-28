@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::error::{DbError, DbResult};
 use chrono::{DateTime, Duration, Utc};
-use emby_core::error::{AppError, AppResult};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DbBackend, DerivePartialModel, EntityTrait, ExprTrait,
     FromQueryResult, JoinType, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait,
@@ -37,10 +37,10 @@ pub fn sanitize_scrape_error(error: &str) -> String {
         .collect()
 }
 
-fn queue_model_to_item(m: QueueModel) -> AppResult<ScrapeQueueItem> {
+fn queue_model_to_item(m: QueueModel) -> DbResult<ScrapeQueueItem> {
     let item_id = m.item_id;
     let image_paths = serde_json::from_value::<Vec<String>>(m.image_paths).map_err(|e| {
-        AppError::InternalError(format!(
+        DbError::InternalError(format!(
             "decode metadata_scrape_queue.image_paths for item_id={item_id}: {e}"
         ))
     })?;
@@ -68,7 +68,7 @@ pub(crate) async fn record_scrape_outcome_on<C: ConnectionTrait>(
     status: &str,
     error: Option<&str>,
     next_retry_at: Option<DateTime<Utc>>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let sanitized_error = error
         .filter(|_| status == "failed")
         .map(sanitize_scrape_error);
@@ -94,12 +94,12 @@ pub async fn record_scrape_outcome(
     status: &str,
     error: Option<&str>,
     next_retry_at: Option<DateTime<Utc>>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let db = orm_db(pool);
     record_scrape_outcome_on(&db, entity_id, status, error, next_retry_at).await
 }
 
-pub async fn is_scrape_in_backoff(pool: &PgPool, entity_id: i64) -> AppResult<bool> {
+pub async fn is_scrape_in_backoff(pool: &PgPool, entity_id: i64) -> DbResult<bool> {
     let db = orm_db(pool);
     let hit = MediaEntities::find_by_id(entity_id)
         .filter(
@@ -131,7 +131,7 @@ struct EntityScrapePartial {
 pub async fn get_entity_scrape_states(
     pool: &PgPool,
     entity_ids: &[i64],
-) -> AppResult<HashMap<i64, EntityScrapeState>> {
+) -> DbResult<HashMap<i64, EntityScrapeState>> {
     let mut states = HashMap::with_capacity(entity_ids.len());
     if entity_ids.is_empty() {
         return Ok(states);
@@ -159,10 +159,7 @@ pub async fn get_entity_scrape_states(
 
 /// Only persist live versions eligible for automatic scraping. A rescan may
 /// supply newer paths but must retain any retry deadline and attempt count.
-pub async fn enqueue_scrape_queue_items(
-    pool: &PgPool,
-    items: &[ScrapeQueueItem],
-) -> AppResult<u64> {
+pub async fn enqueue_scrape_queue_items(pool: &PgPool, items: &[ScrapeQueueItem]) -> DbResult<u64> {
     if items.is_empty() {
         return Ok(0);
     }
@@ -239,7 +236,7 @@ pub async fn enqueue_scrape_queue_items(
         return Ok(0);
     }
     let payload = serde_json::to_value(batch)
-        .map_err(|e| AppError::InternalError(format!("serialize scrape queue items: {e}")))?;
+        .map_err(|e| DbError::InternalError(format!("serialize scrape queue items: {e}")))?;
     // arch-guard: allow-raw-sql(PG18 ordered jsonb_to_recordset upsert preserves companions for stale scanner snapshots)
     let result = tx
         .execute_raw(Statement::from_sql_and_values(
@@ -286,7 +283,7 @@ fn entity_not_in_backoff_condition() -> Condition {
 pub async fn list_due_scrape_queue_items(
     pool: &PgPool,
     limit: i64,
-) -> AppResult<Vec<ScrapeQueueItem>> {
+) -> DbResult<Vec<ScrapeQueueItem>> {
     list_due_scrapes_excluding_libraries(pool, limit, &[]).await
 }
 
@@ -294,7 +291,7 @@ pub async fn list_due_scrapes_excluding_libraries(
     pool: &PgPool,
     limit: i64,
     busy: &[i64],
-) -> AppResult<Vec<ScrapeQueueItem>> {
+) -> DbResult<Vec<ScrapeQueueItem>> {
     let clamped = u64::try_from(limit.clamp(0, 1000)).unwrap_or(0);
     if clamped == 0 {
         return Ok(Vec::new());
@@ -329,7 +326,7 @@ pub async fn list_due_scrapes_excluding_libraries(
 
 /// Recheck after waiting on the concurrency gate. A manual refresh may
 /// already have completed the queued version or deferred its entity.
-pub async fn scrape_queue_item_due(pool: &PgPool, item_id: i64) -> AppResult<bool> {
+pub async fn scrape_queue_item_due(pool: &PgPool, item_id: i64) -> DbResult<bool> {
     let db = orm_db(pool);
     let hit = MetadataScrapeQueue::find_by_id(item_id)
         .join(JoinType::InnerJoin, QueueRel::MediaVersions.def())
@@ -354,7 +351,7 @@ pub async fn scrape_queue_item_due(pool: &PgPool, item_id: i64) -> AppResult<boo
 pub(crate) async fn complete_scrape_queue_item_on<C: ConnectionTrait>(
     conn: &C,
     item_id: i64,
-) -> AppResult<()> {
+) -> DbResult<()> {
     MetadataScrapeQueue::delete_by_id(item_id)
         .exec(conn)
         .await
@@ -362,7 +359,7 @@ pub(crate) async fn complete_scrape_queue_item_on<C: ConnectionTrait>(
     Ok(())
 }
 
-pub async fn complete_scrape_queue_item(pool: &PgPool, item_id: i64) -> AppResult<()> {
+pub async fn complete_scrape_queue_item(pool: &PgPool, item_id: i64) -> DbResult<()> {
     let db = orm_db(pool);
     complete_scrape_queue_item_on(&db, item_id).await
 }
@@ -373,7 +370,7 @@ pub(crate) async fn defer_scrape_queue_item_on<C: ConnectionTrait>(
     max_attempts: i32,
     next_retry_at: DateTime<Utc>,
     error: &str,
-) -> AppResult<()> {
+) -> DbResult<()> {
     // Decide from the locked attempt count, even after a concurrent defer.
     // arch-guard: allow-raw-sql(PostgreSQL writable CTE routes the locked queue row to either DELETE or UPDATE)
     let stmt = Statement::from_sql_and_values(
@@ -405,11 +402,11 @@ pub async fn defer_scrape_queue_item(
     max_attempts: i32,
     next_retry_at: DateTime<Utc>,
     error: &str,
-) -> AppResult<()> {
+) -> DbResult<()> {
     defer_scrape_queue_item_on(&orm_db(pool), item_id, max_attempts, next_retry_at, error).await
 }
 
-pub async fn count_pending_scrape_queue(pool: &PgPool) -> AppResult<i64> {
+pub async fn count_pending_scrape_queue(pool: &PgPool) -> DbResult<i64> {
     let db = orm_db(pool);
     let count = MetadataScrapeQueue::find()
         .count(&db)
@@ -420,7 +417,7 @@ pub async fn count_pending_scrape_queue(pool: &PgPool) -> AppResult<i64> {
 
 /// Returns seconds until the earliest queued scrape item becomes due according
 /// to PostgreSQL's own clock, or `None` when the queue is empty.
-pub async fn next_due_delay_secs(pool: &PgPool) -> AppResult<Option<f64>> {
+pub async fn next_due_delay_secs(pool: &PgPool) -> DbResult<Option<f64>> {
     // PostgreSQL GREATEST ignores a NULL entity deadline.
     let select = Query::select()
         .expr(Expr::cust(
@@ -476,7 +473,7 @@ pub async fn finish_scrape_attempt(
     pool: &PgPool,
     item_id: i64,
     result: ScrapeResult<'_>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     if matches!(result, ScrapeResult::Locked) {
         return complete_scrape_queue_item(pool, item_id).await;
     }
@@ -563,7 +560,7 @@ fn retry_eligible(status: Option<&str>) -> Condition {
 
 /// Counts use the same library scope as RetryFailed, independent of the page.
 /// Evaluated in a single PostgreSQL SELECT so queue, failed, and no_match share one MVCC snapshot.
-pub async fn scrape_counts(pool: &PgPool, library_id: Option<i64>) -> AppResult<(i64, i64, i64)> {
+pub async fn scrape_counts(pool: &PgPool, library_id: Option<i64>) -> DbResult<(i64, i64, i64)> {
     let mut queue_subquery = Query::select();
     queue_subquery
         .expr(Expr::cust("COUNT(*)"))
@@ -601,7 +598,7 @@ pub async fn retry_failed_scrapes(
     pool: &PgPool,
     library_id: Option<i64>,
     status: Option<&str>,
-) -> AppResult<u64> {
+) -> DbResult<u64> {
     let db = orm_db(pool);
     let tx = db.begin().await.map_err(orm_err)?;
     let libraries = if let Some(id) = library_id {

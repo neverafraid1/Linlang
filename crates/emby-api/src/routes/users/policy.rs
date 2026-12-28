@@ -10,14 +10,14 @@ pub(super) async fn verify_password_off_thread(
     state: &ApiState,
     password: &str,
     hash: &str,
-) -> AppResult<bool> {
+) -> ApiResult<bool> {
     let _permit = state.acquire_password_verification_permit().await?;
     let password = password.to_owned();
     let hash = hash.to_owned();
     tokio::task::spawn_blocking(move || verify_password(&password, &hash))
         .await
         .map_err(|error| {
-            AppError::InternalError(format!("Password verification task failed: {error}"))
+            ApiError::InternalError(format!("Password verification task failed: {error}"))
         })
 }
 
@@ -92,7 +92,7 @@ pub(super) fn user_row_to_emby_json(
 pub(super) async fn user_primary_images(
     state: &ApiState,
     user_ids: &[Uuid],
-) -> AppResult<HashMap<Uuid, UserPrimaryImage>> {
+) -> ApiResult<HashMap<Uuid, UserPrimaryImage>> {
     let rows = emby_db::repo::images::list_user_primary_images(&state.db, user_ids).await?;
     Ok(rows
         .into_iter()
@@ -118,7 +118,7 @@ pub(super) async fn user_rows_to_emby_json(
     state: &ApiState,
     rows: &[emby_db::models::UserRow],
     include_private_fields: bool,
-) -> AppResult<Vec<Value>> {
+) -> ApiResult<Vec<Value>> {
     let user_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
     let primary_images = user_primary_images(state, &user_ids).await?;
     let global_subtitle_mode = if include_private_fields {
@@ -160,7 +160,7 @@ pub(super) async fn user_row_to_emby_json_with_state(
     state: &ApiState,
     row: &emby_db::models::UserRow,
     include_private_fields: bool,
-) -> AppResult<Value> {
+) -> ApiResult<Value> {
     let primary_images = user_primary_images(state, &[row.id]).await?;
     let mut value = user_row_to_emby_json(
         row,

@@ -5,7 +5,7 @@ use emby_core::state::ScanDeleteSettings;
 pub(super) async fn get_configuration(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     // Emby permits authenticated users to call this endpoint but returns an
     // empty configuration object unless the caller can manage the server.
     if !auth.is_admin {
@@ -184,7 +184,7 @@ pub(super) async fn get_configuration(
 pub(super) async fn get_metadata_provider_settings(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<Json<emby_dto::admin::MetadataProviderSettings>> {
+) -> ApiResult<Json<emby_dto::admin::MetadataProviderSettings>> {
     require_server_feature(&state, &auth, "ManageServer").await?;
     let settings = emby_db::repo::settings::get_all(&state.db).await?;
     let tmdb = configured_secret(&settings, "tmdb_api_key");
@@ -221,12 +221,12 @@ pub(super) fn stage_bounded_i64(
     field: &str,
     min: i64,
     max: i64,
-) -> AppResult<Option<i64>> {
+) -> ApiResult<Option<i64>> {
     let Some(value) = body.get(field).and_then(Value::as_i64) else {
         return Ok(None);
     };
     if !(min..=max).contains(&value) {
-        return Err(AppError::ValidationError(format!(
+        return Err(ApiError::ValidationError(format!(
             "{field} must be between {min} and {max}"
         )));
     }
@@ -237,7 +237,7 @@ pub(super) fn stage_bounded_i64(
 fn stage_playback_track_preferences(
     body: &Value,
     db_updates: &mut Vec<(&'static str, Option<String>)>,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let Some(raw) = body.get("PlaybackTrackPreferences") else {
         return Ok(());
     };
@@ -245,13 +245,13 @@ fn stage_playback_track_preferences(
         return Ok(());
     }
     if !raw.is_object() {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "PlaybackTrackPreferences must be a JSON object".into(),
         ));
     }
     let prefs = PlaybackTrackPreferences::from_json_value(raw);
     let encoded = serde_json::to_string(&prefs).map_err(|error| {
-        AppError::InternalError(format!(
+        ApiError::InternalError(format!(
             "Failed to serialize PlaybackTrackPreferences: {error}"
         ))
     })?;
@@ -263,12 +263,12 @@ fn hardware_preference(
     explicit: Option<&str>,
     toggle: Option<bool>,
     current: &str,
-) -> AppResult<Option<&'static str>> {
+) -> ApiResult<Option<&'static str>> {
     use emby_core::config::normalize_hardware_acceleration;
     if let Some(raw) = explicit {
         let normalized = normalize_hardware_acceleration(raw);
         if normalized == "none" && !raw.trim().eq_ignore_ascii_case("none") {
-            return Err(AppError::ValidationError(
+            return Err(ApiError::ValidationError(
                 "Invalid HardwareAcceleration".into(),
             ));
         }
@@ -288,7 +288,7 @@ async fn commit_configuration(
     state: &ApiState,
     mut updates: Vec<(&str, Option<&str>)>,
     explicit: Option<&str>,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let toggle = updates
         .iter()
         .find(|(key, _)| *key == HARDWARE_TOGGLE)
@@ -450,11 +450,11 @@ fn apply_optional_limit(limit: Option<usize>, setting: &'static str, apply: impl
 }
 
 impl StagedConfigurationUpdates {
-    fn apply_live_limits(self, state: &ApiState) -> AppResult<()> {
+    fn apply_live_limits(self, state: &ApiState) -> ApiResult<()> {
         if let Some(level) = self.log_level {
             state
                 .set_log_level(level)
-                .map_err(AppError::ValidationError)?;
+                .map_err(ApiError::ValidationError)?;
             tracing::info!(log_level = level, "Log level updated via admin UI");
         }
         apply_optional_limit(
@@ -487,12 +487,12 @@ impl StagedConfigurationUpdates {
 fn stage_network_url_settings(
     body: &Value,
     db_updates: &mut Vec<(&'static str, Option<String>)>,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     if let Some(proxy) = body.get("HttpProxy").and_then(Value::as_str) {
         let proxy = proxy.trim();
         if !proxy.is_empty() {
             reqwest::Proxy::all(proxy).map_err(|error| {
-                AppError::ValidationError(format!("Invalid HTTP proxy URL: {error}"))
+                ApiError::ValidationError(format!("Invalid HTTP proxy URL: {error}"))
             })?;
         }
         db_updates.push(("http_proxy", Some(proxy.to_owned())));
@@ -500,7 +500,7 @@ fn stage_network_url_settings(
     if let Some(url) = body.get("LanDiscoveryAdvertiseUrl").and_then(Value::as_str) {
         let url = url.trim().trim_end_matches('/');
         if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
-            return Err(AppError::ValidationError(
+            return Err(ApiError::ValidationError(
                 "LanDiscoveryAdvertiseUrl must start with http:// or https://".into(),
             ));
         }
@@ -515,13 +515,13 @@ fn stage_network_url_settings(
 fn stage_configuration_updates(
     state: &ApiState,
     body: &Value,
-) -> AppResult<StagedConfigurationUpdates> {
+) -> ApiResult<StagedConfigurationUpdates> {
     let mut db_updates: Vec<(&'static str, Option<String>)> = Vec::new();
 
     if let Some(name) = body.get("ServerName").and_then(Value::as_str) {
         let name = name.trim();
         if name.is_empty() {
-            return Err(AppError::ValidationError(
+            return Err(ApiError::ValidationError(
                 "ServerName cannot be empty".into(),
             ));
         }
@@ -532,7 +532,7 @@ fn stage_configuration_updates(
         Some(raw) => {
             let level = state
                 .validate_log_level(raw)
-                .map_err(AppError::ValidationError)?;
+                .map_err(ApiError::ValidationError)?;
             db_updates.push(("log_level", Some(level.to_ascii_uppercase())));
             Some(level)
         }
@@ -646,7 +646,7 @@ pub(super) async fn update_configuration(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
     let _config_guard = state.system_config_update_lock.lock().await;
 
@@ -716,8 +716,8 @@ pub(super) fn config_value_matches_default(default: &Value, value: &Value) -> bo
     }
 }
 
-async fn read_config_section(state: &ApiState, key: &str) -> AppResult<Value> {
-    let mut section = config_section_defaults(key).ok_or_else(|| AppError::PlainText {
+async fn read_config_section(state: &ApiState, key: &str) -> ApiResult<Value> {
+    let mut section = config_section_defaults(key).ok_or_else(|| ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "Sequence contains no matching element".into(),
     })?;
@@ -760,7 +760,7 @@ pub(super) async fn get_config_section(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(key): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ReadServerConfiguration").await?;
     Ok(Json(read_config_section(&state, &key).await?))
 }
@@ -770,20 +770,20 @@ pub(super) async fn update_config_section(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(key): Path<String>,
     Json(body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
     let _config_guard = state.system_config_update_lock.lock().await;
 
-    let defaults = config_section_defaults(&key).ok_or_else(|| AppError::PlainText {
+    let defaults = config_section_defaults(&key).ok_or_else(|| ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "Sequence contains no matching element".into(),
     })?;
     let body = body.as_object().ok_or_else(|| {
-        AppError::ValidationError("Configuration section must be a JSON object".into())
+        ApiError::ValidationError("Configuration section must be a JSON object".into())
     })?;
     let default_fields = defaults
         .as_object()
-        .ok_or_else(|| AppError::InternalError("Invalid configuration section defaults".into()))?;
+        .ok_or_else(|| ApiError::InternalError("Invalid configuration section defaults".into()))?;
 
     let mut updates = Vec::new();
     for (field, value) in body {
@@ -791,12 +791,12 @@ pub(super) async fn update_config_section(
             continue;
         };
         if !config_value_matches_default(default, value) {
-            return Err(AppError::ValidationError(format!(
+            return Err(ApiError::ValidationError(format!(
                 "Invalid value for configuration field {field}"
             )));
         }
         let encoded = serde_json::to_string(value)
-            .map_err(|error| AppError::InternalError(error.to_string()))?;
+            .map_err(|error| ApiError::InternalError(error.to_string()))?;
         updates.push((config_section_setting_key(&key, field), encoded));
     }
     let refs: Vec<(&str, Option<&str>)> = updates

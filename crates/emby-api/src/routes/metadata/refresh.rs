@@ -8,7 +8,7 @@ pub(super) async fn refresh_item_metadata(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<RefreshQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let Some(item_id) = parse_metadata_read_resource_id(&id)? else {
         return Ok(StatusCode::NO_CONTENT);
@@ -144,7 +144,7 @@ async fn refresh_one_item_metadata(
     replace_images: bool,
     dir_cache: &DirCompanionCache,
     refresh_media_info: bool,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let pool = &state.db;
     let Some(row) = emby_db::repo::items::get_by_id(pool, item_id).await? else {
         return Ok(());
@@ -239,7 +239,7 @@ async fn refresh_item_media_info(
     row: &emby_db::models::MediaItemRow,
     provider_cfg: &MetadataProviderConfig,
     force_reprobe: bool,
-) -> AppResult<bool> {
+) -> ApiResult<bool> {
     if !matches!(row.r#type.as_str(), "Movie" | "Episode") {
         return Ok(false);
     }
@@ -290,7 +290,7 @@ pub(super) async fn reset_item_metadata(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<ResetMetadataQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let item_ids: Vec<i64> = q
         .item_ids
@@ -300,7 +300,7 @@ pub(super) async fn reset_item_metadata(
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(|id| id.parse::<i64>().map_err(|_| emby_guid_format_error()))
-        .collect::<AppResult<_>>()?;
+        .collect::<ApiResult<_>>()?;
     if item_ids.is_empty() {
         return Ok(StatusCode::NO_CONTENT);
     }
@@ -350,10 +350,10 @@ pub(super) struct MetadataProviderConfig {
 pub(super) async fn refresh_library_config(
     state: &ApiState,
     library_id: i64,
-) -> AppResult<(Value, MetadataProviderConfig)> {
+) -> ApiResult<(Value, MetadataProviderConfig)> {
     let library = emby_db::repo::libraries::get_by_id(&state.db, library_id)
         .await?
-        .ok_or_else(|| AppError::NotFound("Library unavailable".into()))?;
+        .ok_or_else(|| ApiError::NotFound("Library unavailable".into()))?;
     let options =
         crate::routes::system::effective_library_options(&library.options, &library.r#type);
     let mut cfg = metadata_provider_config(state, &options).await?;
@@ -364,7 +364,7 @@ pub(super) async fn refresh_library_config(
 pub(super) async fn metadata_provider_config(
     state: &ApiState,
     lib_opts: &Value,
-) -> AppResult<MetadataProviderConfig> {
+) -> ApiResult<MetadataProviderConfig> {
     let rt = state.runtime_config.read().await;
     let language = lib_opts
         .get("PreferredMetadataLanguage")
@@ -405,7 +405,7 @@ pub(super) fn media_type_from_item_type(item_type: &str) -> MediaType {
 pub(super) async fn item_library_options(
     pool: &emby_db::PgPool,
     item_id: i64,
-) -> AppResult<serde_json::Value> {
+) -> ApiResult<serde_json::Value> {
     let library = emby_db::repo::libraries::get_options_and_type_for_version(pool, item_id).await?;
 
     Ok(library
@@ -426,7 +426,7 @@ pub(super) struct CachedDirCompanions {
 async fn load_dir_companions(
     dir: &FsPath,
     cache: &DirCompanionCache,
-) -> AppResult<Arc<CachedDirCompanions>> {
+) -> ApiResult<Arc<CachedDirCompanions>> {
     if let Some(existing) = cache.lock().await.get(dir).cloned() {
         return Ok(existing);
     }
@@ -448,14 +448,14 @@ async fn load_dir_companions(
             return Ok(empty);
         }
         Err(error) => {
-            return Err(AppError::IoError(std::io::Error::new(
+            return Err(ApiError::IoError(std::io::Error::new(
                 error.kind(),
                 format!("Cannot read metadata directory {}: {error}", dir.display()),
             )));
         }
     };
     while let Some(entry) = entries.next_entry().await.map_err(|error| {
-        AppError::IoError(std::io::Error::new(
+        ApiError::IoError(std::io::Error::new(
             error.kind(),
             format!(
                 "Cannot enumerate metadata directory {}: {error}",
@@ -473,7 +473,7 @@ async fn load_dir_companions(
             Ok(_) => false,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
-                return Err(AppError::IoError(std::io::Error::new(
+                return Err(ApiError::IoError(std::io::Error::new(
                     error.kind(),
                     format!("Cannot inspect metadata file {}: {error}", path.display()),
                 )));
@@ -510,7 +510,7 @@ pub(super) async fn companion_metadata_files_cached(
     media_path: Option<&FsPath>,
     item_type: &str,
     cache: &DirCompanionCache,
-) -> AppResult<(Option<PathBuf>, Vec<PathBuf>)> {
+) -> ApiResult<(Option<PathBuf>, Vec<PathBuf>)> {
     let Some(media_path) = media_path else {
         return Ok((None, Vec::new()));
     };
@@ -571,7 +571,7 @@ pub(super) async fn refresh_collection(
     collection: emby_db::models::CollectionRow,
     replace_images: bool,
     refresh_claim: emby_core::concurrency::InflightGuard<i64>,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     if collection.is_locked {
         return Ok(());
     }
@@ -629,7 +629,7 @@ pub(super) async fn refresh_collection(
                     tracing::warn!(%collection_id, kind, %error, "Keeping existing collection artwork");
                 }
             }
-            Ok::<(), AppError>(())
+            Ok::<(), ApiError>(())
         }
         .await;
 

@@ -1,6 +1,6 @@
 //! Reclaim only parents left empty by a locked version move or deletion.
 
-use emby_core::error::AppResult;
+use crate::error::DbResult;
 use sea_orm::{
     ConnectionTrait, DatabaseTransaction, DbBackend, ExprTrait, FromQueryResult, Statement,
     sea_query::{Expr, Query},
@@ -19,7 +19,7 @@ use crate::{
 pub(super) async fn delete_empty_presentations(
     tx: &DatabaseTransaction,
     ids: Vec<i64>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -42,7 +42,7 @@ pub(super) async fn delete_empty_presentations(
 pub(super) async fn delete_empty_entities(
     tx: &DatabaseTransaction,
     ids: Vec<i64>,
-) -> AppResult<Vec<(i64, String)>> {
+) -> DbResult<Vec<(i64, String)>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -69,7 +69,7 @@ pub(super) async fn delete_empty_entities(
 pub(super) async fn delete_entity_if_unused(
     tx: &DatabaseTransaction,
     entity_id: i64,
-) -> AppResult<Option<String>> {
+) -> DbResult<Option<String>> {
     #[derive(FromQueryResult)]
     struct Removed {
         user_data_key: String,

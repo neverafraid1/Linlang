@@ -1,5 +1,6 @@
 //! CollectionService route handlers.
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     extract::{Extension, Path, Query, RawQuery, State},
@@ -7,7 +8,6 @@ use axum::{
     response::IntoResponse,
     routing::post,
 };
-use emby_core::error::{AppError, AppResult};
 use std::collections::HashSet;
 
 use crate::middleware::auth::AuthenticatedUser;
@@ -44,12 +44,12 @@ async fn require_collection_owner(
     state: &ApiState,
     auth: &AuthenticatedUser,
     id: i64,
-) -> AppResult<emby_db::models::CollectionRow> {
+) -> ApiResult<emby_db::models::CollectionRow> {
     let row = emby_db::repo::collections::get_by_id(&state.db, id)
         .await?
-        .ok_or_else(|| AppError::NotFound("Collection not found".into()))?;
+        .ok_or_else(|| ApiError::NotFound("Collection not found".into()))?;
     if !auth.is_admin && row.user_id != Some(auth.user_id) {
-        return Err(AppError::Forbidden(
+        return Err(ApiError::Forbidden(
             "Cannot manage another user's collection".into(),
         ));
     }
@@ -60,7 +60,7 @@ async fn create_collection(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     RawQuery(raw_query): RawQuery,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let request = parse_create_collection_request(raw_query.as_deref())?;
     let item_ids = resolve_collection_item_ids(&request.ids)?;
     require_items_access(&state, auth.user_id, &item_ids).await?;
@@ -80,10 +80,10 @@ async fn create_collection(
     }))
 }
 
-fn parse_create_collection_request(raw_query: Option<&str>) -> AppResult<CreateCollectionRequest> {
+fn parse_create_collection_request(raw_query: Option<&str>) -> ApiResult<CreateCollectionRequest> {
     let name = crate::query::parse_emby_string_query_parameter(raw_query, "Name")
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| AppError::PlainText {
+        .ok_or_else(|| ApiError::PlainText {
             status: StatusCode::BAD_REQUEST,
             message: "Value cannot be null. (Parameter 'name')".into(),
         })?;
@@ -106,7 +106,7 @@ fn parse_create_collection_request(raw_query: Option<&str>) -> AppResult<CreateC
         Some(value) if value.eq_ignore_ascii_case("true") => true,
         Some(value) if value.eq_ignore_ascii_case("false") => false,
         Some(value) => {
-            return Err(AppError::PlainText {
+            return Err(ApiError::PlainText {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 message: format!("String '{value}' was not recognized as a valid Boolean."),
             });
@@ -120,7 +120,7 @@ fn parse_create_collection_request(raw_query: Option<&str>) -> AppResult<CreateC
     })
 }
 
-fn validate_collection_parent_id(value: Option<&str>) -> AppResult<()> {
+fn validate_collection_parent_id(value: Option<&str>) -> ApiResult<()> {
     let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(());
     };
@@ -130,7 +130,7 @@ fn validate_collection_parent_id(value: Option<&str>) -> AppResult<()> {
     Err(collection_guid_error())
 }
 
-fn resolve_collection_item_ids(values: &[String]) -> AppResult<Vec<i64>> {
+fn resolve_collection_item_ids(values: &[String]) -> ApiResult<Vec<i64>> {
     let mut ids = Vec::with_capacity(values.len());
     let mut seen = HashSet::with_capacity(values.len());
     for value in values {
@@ -158,7 +158,7 @@ async fn add_collection_items(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<BulkMediaIdsQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let uid = parse_collection_id(&id)?;
     require_collection_owner(&state, &auth, uid).await?;
     if let Some(ids_str) = q.ids.as_deref() {
@@ -175,7 +175,7 @@ async fn remove_collection_items(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<BulkMediaIdsQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let uid = parse_collection_id(&id)?;
     require_collection_owner(&state, &auth, uid).await?;
     if let Some(ids_str) = q.ids.as_deref() {
@@ -186,8 +186,8 @@ async fn remove_collection_items(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn parse_collection_id(id: &str) -> AppResult<i64> {
-    parse_media_id(id).ok_or_else(|| AppError::ValidationError("Invalid collection ID".into()))
+fn parse_collection_id(id: &str) -> ApiResult<i64> {
+    parse_media_id(id).ok_or_else(|| ApiError::ValidationError("Invalid collection ID".into()))
 }
 
 #[cfg(test)]
@@ -195,12 +195,12 @@ mod tests {
     use super::{
         collection_guid_error, collection_object_reference_error, parse_create_collection_request,
     };
+    use crate::error::ApiError;
     use axum::http::StatusCode;
-    use emby_core::error::AppError;
 
-    fn assert_plain_error(error: AppError, status: StatusCode, message: &str) {
+    fn assert_plain_error(error: ApiError, status: StatusCode, message: &str) {
         match error {
-            AppError::PlainText {
+            ApiError::PlainText {
                 status: actual_status,
                 message: actual_message,
             } => {

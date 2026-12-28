@@ -12,7 +12,7 @@ impl LocalNfo {
             Ok(metadata) => Ok(Some(metadata)),
             // Opening follows symlinks. Only a missing directory entry is safe
             // to replace with an automatically generated sidecar.
-            Err(AppError::IoError(error))
+            Err(emby_scanner::ScannerError::IoError(error))
                 if error.kind() == std::io::ErrorKind::NotFound
                     && tokio::fs::symlink_metadata(path)
                         .await

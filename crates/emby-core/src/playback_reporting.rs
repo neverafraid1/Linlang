@@ -11,7 +11,7 @@ use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
 
 use crate::concurrency::lock_unpoisoned;
-use crate::error::{AppError, AppResult};
+use crate::error::{DomainError, DomainResult};
 
 pub const PLAYBACK_REPORTING_SETTING_KEY: &str = "playback_reporting_config";
 pub const DEFAULT_PLAYBACK_RETENTION_DAYS: i32 = 90;
@@ -74,12 +74,14 @@ impl PlaybackReportingConfig {
         self
     }
 
-    pub fn parse_persisted(raw: Option<&str>) -> AppResult<Self> {
+    pub fn parse_persisted(raw: Option<&str>) -> DomainResult<Self> {
         let Some(raw) = raw else {
             return Ok(Self::default());
         };
         let invalid = || {
-            AppError::InternalError("Malformed persisted playback reporting configuration".into())
+            DomainError::InvalidConfiguration(
+                "Malformed persisted playback reporting configuration".into(),
+            )
         };
         // Serde also accepts positional arrays for structs, including [] with defaults.
         if !raw.trim_start().starts_with('{') {
@@ -168,7 +170,7 @@ pub enum PlaybackReportingEvent {
     SetEnabled(bool),
     /// Persists in-flight tracker snapshots to PostgreSQL without terminating
     /// active playback sessions (used by deterministic tests and maintenance).
-    Flush(oneshot::Sender<AppResult<()>>),
+    Flush(oneshot::Sender<Result<(), Box<dyn std::error::Error + Send + Sync>>>),
 }
 
 impl PlaybackReportingEvent {
@@ -435,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn persisted_retention_defaults_only_on_absence_and_preserves_zero() -> AppResult<()> {
+    fn persisted_retention_defaults_only_on_absence_and_preserves_zero() -> DomainResult<()> {
         assert_eq!(
             PlaybackReportingConfig::parse_persisted(None)?.retention_days,
             90
@@ -450,7 +452,7 @@ mod tests {
         );
         let saved = disabled
             .to_json_string()
-            .map_err(|e| AppError::InternalError(e.to_string()))?;
+            .map_err(|e| DomainError::InvalidConfiguration(e.to_string()))?;
         assert_eq!(
             PlaybackReportingConfig::parse_persisted(Some(&saved))?,
             disabled

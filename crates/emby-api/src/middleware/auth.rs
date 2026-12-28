@@ -7,6 +7,7 @@
 //!
 //! Public endpoints (no auth required) are whitelisted.
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json,
     body::Body,
@@ -15,10 +16,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use emby_core::{
-    error::{AppError, AppResult},
-    state::AppState,
-};
+use emby_core::state::AppState;
 use serde_json::{Value, json};
 use tracing::debug;
 use uuid::Uuid;
@@ -384,7 +382,7 @@ fn extract_device_info_with_networks(
     }
 }
 
-pub(crate) async fn device_is_disabled(state: &AppState, device_id: &str) -> AppResult<bool> {
+pub(crate) async fn device_is_disabled(state: &AppState, device_id: &str) -> ApiResult<bool> {
     if device_id == "unknown" {
         return Ok(false);
     }
@@ -453,7 +451,7 @@ pub(crate) fn user_policy_allows_device(policy: &Value, device_id: &str) -> bool
 }
 
 fn invalid_or_expired_access_token_response() -> Response {
-    AppError::PlainText {
+    ApiError::PlainText {
         status: StatusCode::UNAUTHORIZED,
         message: "Access token is invalid or expired.".into(),
     }
@@ -465,7 +463,7 @@ async fn upsert_device_info(
     user_id: Uuid,
     user_name: Option<&str>,
     device: &RequestDeviceInfo,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     if device.device_id == "unknown" {
         return Ok(());
     }
@@ -601,7 +599,7 @@ pub async fn auth_middleware(
             authenticate_api_key(&state, req, next, token, key, auth_epoch, parsed).await
         }
         Ok(None) => authenticate_stored_session(&state, req, next, token, auth_epoch, parsed).await,
-        Err(error) => error.into_response(),
+        Err(error) => crate::ApiError::from(error).into_response(),
     }
 }
 
@@ -631,7 +629,7 @@ async fn authenticate_api_key(
                 )
                     .into_response();
             }
-            Err(error) => return error.into_response(),
+            Err(error) => return crate::ApiError::from(error).into_response(),
         }
     };
     if user_row.as_ref().is_some_and(user_is_disabled) {
@@ -702,10 +700,10 @@ async fn authenticate_api_key(
         )
         .await
     {
-        return error.into_response();
+        return crate::ApiError::from(error).into_response();
     }
     if let Err(error) = emby_db::repo::api_keys::touch_last_used(&state.db, &token).await {
-        return error.into_response();
+        return crate::ApiError::from(error).into_response();
     }
 
     let user_name_owned = user_name.map(str::to_owned);
@@ -761,7 +759,7 @@ async fn authenticate_stored_session(
     let session_row = match emby_db::repo::sessions::get_by_token(&state.db, &token).await {
         Ok(Some(session)) if session.is_active => session,
         Ok(_) => return invalid_or_expired_access_token_response(),
-        Err(error) => return error.into_response(),
+        Err(error) => return crate::ApiError::from(error).into_response(),
     };
     let _ = state.activity_tx.try_send(session_row.id.clone());
 
@@ -780,7 +778,7 @@ async fn authenticate_stored_session(
                 )
                     .into_response();
             }
-            Err(error) => return error.into_response(),
+            Err(error) => return crate::ApiError::from(error).into_response(),
         },
         None => None,
     };

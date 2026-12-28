@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use emby_core::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult};
 use emby_dto::admin::{
     DirectLinkConfigView, DirectLinkNetworkPolicy, UpdateDirectLinkConfigPayload,
 };

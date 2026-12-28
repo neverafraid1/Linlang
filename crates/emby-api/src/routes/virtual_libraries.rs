@@ -8,6 +8,7 @@ use emby_app::smart_collections::{
 };
 use std::collections::{HashMap, HashSet};
 
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     extract::{Extension, Path, State},
@@ -16,7 +17,6 @@ use axum::{
     routing::{get, post, put},
 };
 use emby_core::{
-    error::{AppError, AppResult},
     state::MediaResourceKind,
     virtual_library::{
         VirtualHdrFilter, VirtualLibraryConfig, VirtualLibraryMode, VirtualRandomPickEvery,
@@ -298,7 +298,7 @@ pub(crate) fn resolve_overview_update(raw: Option<&str>) -> (Option<&str>, bool)
     }
 }
 
-pub(crate) fn parse_optional_adopt_collection_id(raw: Option<&str>) -> AppResult<Option<i64>> {
+pub(crate) fn parse_optional_adopt_collection_id(raw: Option<&str>) -> ApiResult<Option<i64>> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -307,7 +307,7 @@ pub(crate) fn parse_optional_adopt_collection_id(raw: Option<&str>) -> AppResult
         .ok()
         .filter(|&id| id > 0)
         .ok_or_else(|| {
-            AppError::ValidationError(format!("无效的合集 ID '{trimmed}'：必须为正整数"))
+            ApiError::ValidationError(format!("无效的合集 ID '{trimmed}'：必须为正整数"))
         })?;
     Ok(Some(id))
 }
@@ -315,7 +315,7 @@ pub(crate) fn parse_optional_adopt_collection_id(raw: Option<&str>) -> AppResult
 async fn collection_primary_image_tags(
     state: &ApiState,
     collection_ids: &[i64],
-) -> AppResult<HashMap<i64, String>> {
+) -> ApiResult<HashMap<i64, String>> {
     if collection_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -332,7 +332,7 @@ async fn collection_primary_image_tags(
 pub(crate) async fn validate_source_libraries(
     state: &ApiState,
     source_ids: &[i64],
-) -> AppResult<()> {
+) -> ApiResult<()> {
     if source_ids.is_empty() {
         return Ok(());
     }
@@ -340,12 +340,12 @@ pub(crate) async fn validate_source_libraries(
     let by_id: HashMap<i64, &LibraryRow> = libraries.iter().map(|lib| (lib.id, lib)).collect();
     for &source_id in source_ids {
         let Some(target) = by_id.get(&source_id) else {
-            return Err(AppError::ValidationError(format!(
+            return Err(ApiError::ValidationError(format!(
                 "来源媒体库 {source_id} 不存在"
             )));
         };
         if target.is_virtual() {
-            return Err(AppError::ValidationError(format!(
+            return Err(ApiError::ValidationError(format!(
                 "来源媒体库不能引用虚拟媒体库 ({source_id})"
             )));
         }
@@ -357,27 +357,27 @@ fn validate_upsert_fields(
     raw_name: &str,
     raw_collection_type: &str,
     raw_config: &VirtualLibraryConfigDto,
-) -> AppResult<(String, String, VirtualLibraryConfig)> {
+) -> ApiResult<(String, String, VirtualLibraryConfig)> {
     let name = raw_name.trim();
     if name.is_empty() {
-        return Err(AppError::ValidationError("虚拟媒体库名称不能为空".into()));
+        return Err(ApiError::ValidationError("虚拟媒体库名称不能为空".into()));
     }
     let collection_type = raw_collection_type.trim().to_ascii_lowercase();
     if !VirtualLibraryConfig::is_valid_collection_type(&collection_type) {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "CollectionType 仅支持 movies、tvshows 或 mixed".into(),
         ));
     }
-    let config = dto_to_config(raw_config).map_err(AppError::ValidationError)?;
+    let config = dto_to_config(raw_config).map_err(ApiError::ValidationError)?;
     Ok((name.to_owned(), collection_type, config))
 }
 
 fn validate_output_mode_config(
     output_mode: VirtualOutputModeDto,
     config: &VirtualLibraryConfig,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     if config.mode == VirtualLibraryMode::ExternalList {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "外部榜单驱动的虚拟媒体库请通过 /Linlang/ExternalLists 接口创建与管理".into(),
         ));
     }
@@ -385,7 +385,7 @@ fn validate_output_mode_config(
         && (config.mode == VirtualLibraryMode::TasteRecommend
             || config.watched_filter != VirtualWatchedFilter::Any)
     {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             SMART_COLLECTION_GLOBAL_RULE_ERROR.into(),
         ));
     }
@@ -400,12 +400,12 @@ enum ExistingRuleTarget {
 async fn load_existing_rule_target(
     state: &ApiState,
     raw_id: &str,
-) -> AppResult<ExistingRuleTarget> {
+) -> ApiResult<ExistingRuleTarget> {
     let target_id = parse_media_id(raw_id)
-        .ok_or_else(|| AppError::ValidationError("Invalid virtual library ID".into()))?;
+        .ok_or_else(|| ApiError::ValidationError("Invalid virtual library ID".into()))?;
     if let Some(library) = emby_db::repo::libraries::get_by_id(&state.db, target_id).await? {
         if !library.is_virtual() {
-            return Err(AppError::ValidationError("目标媒体库不是虚拟媒体库".into()));
+            return Err(ApiError::ValidationError("目标媒体库不是虚拟媒体库".into()));
         }
         return Ok(ExistingRuleTarget::VirtualLibrary(library));
     }
@@ -414,7 +414,7 @@ async fn load_existing_rule_target(
     {
         return Ok(ExistingRuleTarget::SmartCollection(smart_col));
     }
-    Err(AppError::NotFound(format!(
+    Err(ApiError::NotFound(format!(
         "Virtual library or smart collection {raw_id} not found"
     )))
 }
@@ -424,7 +424,7 @@ async fn create_virtual_library_target(
     name: &str,
     collection_type: &str,
     config: &VirtualLibraryConfig,
-) -> AppResult<VirtualLibraryDto> {
+) -> ApiResult<VirtualLibraryDto> {
     let mut options = json!({});
     VirtualLibraryConfig::write_into_library_options(&mut options, config);
     let id =
@@ -437,21 +437,21 @@ async fn create_virtual_library_target(
     let library = emby_db::repo::libraries::get_by_id(&state.db, id)
         .await?
         .ok_or_else(|| {
-            AppError::InternalError("Created virtual library could not be reloaded".into())
+            ApiError::InternalError("Created virtual library could not be reloaded".into())
         })?;
     build_virtual_library_dto(&library, None).ok_or_else(|| {
-        AppError::InternalError("Created virtual library configuration missing".into())
+        ApiError::InternalError("Created virtual library configuration missing".into())
     })
 }
 
 async fn reload_created_smart_collection_dto(
     state: &ApiState,
     collection_id: i64,
-) -> AppResult<VirtualLibraryDto> {
+) -> ApiResult<VirtualLibraryDto> {
     let created = emby_db::repo::smart_collections::get_by_collection_id(&state.db, collection_id)
         .await?
         .ok_or_else(|| {
-            AppError::InternalError("Created smart collection could not be reloaded".into())
+            ApiError::InternalError("Created smart collection could not be reloaded".into())
         })?;
     let primary_tag = collection_primary_image_tags(state, &[collection_id])
         .await?
@@ -467,7 +467,7 @@ async fn adopt_existing_smart_collection_target(
     config: &VirtualLibraryConfig,
     config_json: &Value,
     overview: Option<&str>,
-) -> AppResult<VirtualLibraryDto> {
+) -> ApiResult<VirtualLibraryDto> {
     let _sync_guard = lock_smart_collection_sync(adopt_id).await;
     let ordered_version_ids =
         evaluate_smart_collection_matched_ids(&state.inner, adopt_id, collection_type, config)
@@ -497,9 +497,9 @@ async fn create_smart_collection_target(
     config: &VirtualLibraryConfig,
     overview: Option<&str>,
     adopt_collection_id: Option<i64>,
-) -> AppResult<VirtualLibraryDto> {
+) -> ApiResult<VirtualLibraryDto> {
     let config_json = serde_json::to_value(config).map_err(|error| {
-        AppError::InternalError(format!(
+        ApiError::InternalError(format!(
             "Failed to serialize smart collection config: {error}"
         ))
     })?;
@@ -520,7 +520,7 @@ async fn create_smart_collection_target(
     state.cache_media_resource_kind(collection_id, MediaResourceKind::Collection);
     let sync_guard = lock_smart_collection_sync(collection_id).await;
 
-    let init_result: AppResult<()> = async {
+    let init_result: ApiResult<()> = async {
         if let Some(ov) = overview.map(str::trim).filter(|s| !s.is_empty()) {
             emby_db::repo::collections::update_manual_metadata(
                 &state.db,
@@ -564,7 +564,7 @@ async fn create_smart_collection_target(
     reload_created_smart_collection_dto(state, collection_id).await
 }
 
-async fn delete_virtual_library_target(state: &ApiState, library_id: i64) -> AppResult<()> {
+async fn delete_virtual_library_target(state: &ApiState, library_id: i64) -> ApiResult<()> {
     let removed_images = emby_db::repo::libraries::delete(&state.db, library_id).await?;
     state.invalidate_media_resource_kind(library_id);
     crate::routes::images::remove_unreferenced_image_paths(state, &removed_images).await;
@@ -577,7 +577,7 @@ async fn delete_smart_collection_target_locked(
     state: &ApiState,
     collection_id: i64,
     _guard: &tokio::sync::OwnedMutexGuard<()>,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     let removed_images = emby_db::repo::collections::delete(&state.db, collection_id).await?;
     state.invalidate_media_resource_kind(collection_id);
     crate::routes::images::remove_unreferenced_image_paths(state, &removed_images).await;
@@ -592,7 +592,7 @@ async fn update_virtual_library_in_place(
     name: &str,
     collection_type: &str,
     config: &VirtualLibraryConfig,
-) -> AppResult<VirtualLibraryDto> {
+) -> ApiResult<VirtualLibraryDto> {
     let mut options = if existing.options.is_object() {
         existing.options.clone()
     } else {
@@ -608,7 +608,7 @@ async fn update_virtual_library_in_place(
     )
     .await?;
     if !updated {
-        return Err(AppError::NotFound(format!(
+        return Err(ApiError::NotFound(format!(
             "Virtual library {id_str} not found"
         )));
     }
@@ -617,12 +617,12 @@ async fn update_virtual_library_in_place(
 
     let reloaded = emby_db::repo::libraries::get_by_id(&state.db, existing.id)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("Virtual library {id_str} not found")))?;
+        .ok_or_else(|| ApiError::NotFound(format!("Virtual library {id_str} not found")))?;
     let primary_tag = library_primary_image_tags(state, &[reloaded.id])
         .await?
         .remove(&reloaded.id);
     build_virtual_library_dto(&reloaded, primary_tag).ok_or_else(|| {
-        AppError::InternalError("Updated virtual library configuration missing".into())
+        ApiError::InternalError("Updated virtual library configuration missing".into())
     })
 }
 
@@ -634,13 +634,13 @@ async fn update_smart_collection_in_place(
     collection_type: &str,
     config: &VirtualLibraryConfig,
     overview: Option<&str>,
-) -> AppResult<VirtualLibraryDto> {
+) -> ApiResult<VirtualLibraryDto> {
     let sync_guard = lock_smart_collection_sync(collection_id).await;
     let existing = emby_db::repo::smart_collections::get_by_collection_id(&state.db, collection_id)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("Smart collection {id_str} not found")))?;
+        .ok_or_else(|| ApiError::NotFound(format!("Smart collection {id_str} not found")))?;
     let config_json = serde_json::to_value(config).map_err(|error| {
-        AppError::InternalError(format!(
+        ApiError::InternalError(format!(
             "Failed to serialize smart collection config: {error}"
         ))
     })?;
@@ -675,7 +675,7 @@ async fn update_smart_collection_in_place(
 
     let reloaded = emby_db::repo::smart_collections::get_by_collection_id(&state.db, collection_id)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("Smart collection {id_str} not found")))?;
+        .ok_or_else(|| ApiError::NotFound(format!("Smart collection {id_str} not found")))?;
     let primary_tag = collection_primary_image_tags(state, &[collection_id])
         .await?
         .remove(&collection_id);
@@ -685,7 +685,7 @@ async fn update_smart_collection_in_place(
 async fn list_virtual_libraries(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<Json<VirtualLibraryListResponse>> {
+) -> ApiResult<Json<VirtualLibraryListResponse>> {
     require_admin(&auth)?;
     let libs: Vec<LibraryRow> = emby_db::repo::libraries::get_all(&state.db)
         .await?
@@ -742,7 +742,7 @@ async fn create_virtual_library(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<UpsertVirtualLibraryRequest>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let output_mode =
         resolve_create_output_mode(body.output_mode, body.adopt_collection_id.as_deref());
@@ -778,7 +778,7 @@ async fn update_virtual_library(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id_str): Path<String>,
     Json(body): Json<UpsertVirtualLibraryRequest>,
-) -> AppResult<Json<VirtualLibraryDto>> {
+) -> ApiResult<Json<VirtualLibraryDto>> {
     require_admin(&auth)?;
     let existing = load_existing_rule_target(&state, &id_str).await?;
     let output_mode = resolve_update_output_mode(body.output_mode, &existing);
@@ -789,7 +789,7 @@ async fn update_virtual_library(
             .virtual_library_config()
             .is_some_and(|cfg| cfg.mode == VirtualLibraryMode::ExternalList)
     {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "外部榜单驱动的虚拟媒体库请通过 /Linlang/ExternalLists 接口管理".into(),
         ));
     }
@@ -842,7 +842,7 @@ async fn delete_virtual_library(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id_str): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let existing = load_existing_rule_target(&state, &id_str).await?;
     match existing {
@@ -854,7 +854,7 @@ async fn delete_virtual_library(
                     .await?
                     .is_some()
             {
-                return Err(AppError::ValidationError(
+                return Err(ApiError::ValidationError(
                     "外部榜单驱动的虚拟媒体库请通过 /Linlang/ExternalLists 接口管理".into(),
                 ));
             }
@@ -872,12 +872,12 @@ async fn sync_smart_collection_handler(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id_str): Path<String>,
-) -> AppResult<Json<SmartCollectionSyncResponse>> {
+) -> ApiResult<Json<SmartCollectionSyncResponse>> {
     require_admin(&auth)?;
     let existing = load_existing_rule_target(&state, &id_str).await?;
     let sc = match existing {
         ExistingRuleTarget::VirtualLibrary(_) => {
-            return Err(AppError::ValidationError(
+            return Err(ApiError::ValidationError(
                 "虚拟媒体库在读取时实时计算，无需手动同步；仅智能合集（BoxSet）支持手动同步".into(),
             ));
         }
@@ -888,7 +888,7 @@ async fn sync_smart_collection_handler(
     let current =
         emby_db::repo::smart_collections::get_by_collection_id(&state.db, sc.collection_id)
             .await?
-            .ok_or_else(|| AppError::NotFound(format!("Smart collection {id_str} not found")))?;
+            .ok_or_else(|| ApiError::NotFound(format!("Smart collection {id_str} not found")))?;
     let config = parse_smart_collection_config(&current.config);
     let synced_items = sync_smart_collection_members_locked(
         &state,
@@ -902,7 +902,7 @@ async fn sync_smart_collection_handler(
     let updated =
         emby_db::repo::smart_collections::get_by_collection_id(&state.db, sc.collection_id)
             .await?
-            .ok_or_else(|| AppError::NotFound(format!("Smart collection {id_str} not found")))?;
+            .ok_or_else(|| ApiError::NotFound(format!("Smart collection {id_str} not found")))?;
     let primary_tag = collection_primary_image_tags(&state, &[updated.collection_id])
         .await?
         .remove(&updated.collection_id);
@@ -912,7 +912,7 @@ async fn sync_smart_collection_handler(
 
 async fn get_virtual_library_templates(
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<Json<VirtualLibraryTemplatesResponse>> {
+) -> ApiResult<Json<VirtualLibraryTemplatesResponse>> {
     require_admin(&auth)?;
     let items = builtin_templates()
         .into_iter()
@@ -931,7 +931,7 @@ async fn preview_virtual_library(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<VirtualLibraryPreviewRequest>,
-) -> AppResult<Json<VirtualLibraryPreviewResponse>> {
+) -> ApiResult<Json<VirtualLibraryPreviewResponse>> {
     require_admin(&auth)?;
     let raw_type = body.collection_type.trim().to_ascii_lowercase();
     let collection_type = if raw_type.is_empty() {
@@ -940,13 +940,13 @@ async fn preview_virtual_library(
         raw_type
     };
     if !VirtualLibraryConfig::is_valid_collection_type(&collection_type) {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "CollectionType 仅支持 movies、tvshows 或 mixed".into(),
         ));
     }
-    let config = dto_to_config(&body.config).map_err(AppError::ValidationError)?;
+    let config = dto_to_config(&body.config).map_err(ApiError::ValidationError)?;
     if config.mode == VirtualLibraryMode::ExternalList {
-        return Err(AppError::ValidationError(
+        return Err(ApiError::ValidationError(
             "外部榜单驱动的虚拟媒体库请通过 /Linlang/ExternalLists 接口管理".into(),
         ));
     }
@@ -1028,7 +1028,7 @@ pub(crate) async fn apply_virtual_library_to_item_query(
     viewer_user_id: Option<Uuid>,
     query: &mut ItemQuery,
     has_explicit_client_sort: bool,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     apply_virtual_library_config_to_item_query(
         state,
         library.id,
@@ -1041,6 +1041,7 @@ pub(crate) async fn apply_virtual_library_to_item_query(
         true,
     )
     .await
+    .map_err(Into::into)
 }
 
 pub(crate) struct ResolvedVirtualLibraryScope {
@@ -1060,7 +1061,7 @@ pub(crate) async fn resolve_virtual_library_matched_scope(
     access: &UserAccessContext,
     viewer_user_id: Uuid,
     requested_include_types: Option<Vec<String>>,
-) -> AppResult<Option<ResolvedVirtualLibraryScope>> {
+) -> ApiResult<Option<ResolvedVirtualLibraryScope>> {
     let Some(pid) = parent_id else {
         return Ok(None);
     };
@@ -1088,7 +1089,7 @@ pub(crate) async fn matched_scope_for_library(
     access: &UserAccessContext,
     viewer_user_id: Uuid,
     requested_include_types: Option<Vec<String>>,
-) -> AppResult<Option<ResolvedVirtualLibraryScope>> {
+) -> ApiResult<Option<ResolvedVirtualLibraryScope>> {
     if !access.visible_library_ids.contains(&library.id) {
         return Ok(Some(ResolvedVirtualLibraryScope {
             effective_library_ids: Vec::new(),

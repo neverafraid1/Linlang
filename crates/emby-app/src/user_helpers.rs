@@ -1,7 +1,7 @@
 //! User defaults and password operations shared by account management and imports.
 
+use crate::error::{AppError, AppResult};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
-use emby_core::error::{AppError, AppResult};
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 use uuid::Uuid;

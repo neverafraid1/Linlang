@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
+use crate::error::DbResult;
 use chrono::Utc;
-use emby_core::error::AppResult;
 use sea_orm::{
     ColumnTrait, Condition, DbBackend, EntityTrait, ExprTrait, FromQueryResult, JoinType,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, Select, Statement,
@@ -27,7 +27,7 @@ use crate::{
     },
 };
 
-pub async fn get(pool: &PgPool, user_id: Uuid, item_id: i64) -> AppResult<Option<UserItemDataRow>> {
+pub async fn get(pool: &PgPool, user_id: Uuid, item_id: i64) -> DbResult<Option<UserItemDataRow>> {
     Ok(get_for_user_and_ids(pool, user_id, &[item_id])
         .await?
         .remove(&item_id))
@@ -80,7 +80,7 @@ pub async fn get_recently_played_item_ids_for_user(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
     limit: i64,
-) -> AppResult<Vec<i64>> {
+) -> DbResult<Vec<i64>> {
     if visible_library_ids.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
@@ -123,7 +123,7 @@ pub async fn get_for_user_and_ids(
     pool: &PgPool,
     user_id: Uuid,
     item_ids: &[i64],
-) -> AppResult<HashMap<i64, UserItemDataRow>> {
+) -> DbResult<HashMap<i64, UserItemDataRow>> {
     if item_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -202,7 +202,7 @@ pub async fn get_resume_item_page(
     policy_inclusive: bool,
     start_index: i64,
     limit: i64,
-) -> AppResult<Vec<MediaItemRow>> {
+) -> DbResult<Vec<MediaItemRow>> {
     get_resume_item_page_projected(
         pool,
         user_id,
@@ -234,7 +234,7 @@ pub async fn get_resume_item_page_projected(
     start_index: i64,
     limit: i64,
     lite_projection: bool,
-) -> AppResult<Vec<MediaItemRow>> {
+) -> DbResult<Vec<MediaItemRow>> {
     if library_ids.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
@@ -305,7 +305,7 @@ pub async fn count_resume_items(
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
-) -> AppResult<i64> {
+) -> DbResult<i64> {
     if library_ids.is_empty() {
         return Ok(0);
     }

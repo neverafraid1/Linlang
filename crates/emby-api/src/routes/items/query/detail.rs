@@ -11,7 +11,7 @@ pub(in crate::routes::items) async fn get_user_item(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, id_str)): Path<(String, String)>,
     Query(detail_query): Query<UserItemDetailQuery>,
-) -> AppResult<Response> {
+) -> ApiResult<Response> {
     let user_id = authorized_item_path_user_id(&auth, &user_id_str)?;
     let requested_fields = detail_query
         .fields
@@ -27,7 +27,7 @@ pub(in crate::routes::items) async fn get_user_item(
         if !is_well_formed_media_id(&id_str) {
             return Err(emby_guid_format_error());
         }
-        return Err(AppError::NotFound(format!("Item {id_str} not found")));
+        return Err(ApiError::NotFound(format!("Item {id_str} not found")));
     };
     let Some(kind) = resolve_media_resource_kind_cached(&state.inner, resource_id).await? else {
         if let Some(virtual_item) = crate::routes::external_lists::virtual_item_detail_json(
@@ -40,32 +40,32 @@ pub(in crate::routes::items) async fn get_user_item(
         {
             return Ok(Json(virtual_item).into_response());
         }
-        return Err(AppError::NotFound(format!("Item {id_str} not found")));
+        return Err(ApiError::NotFound(format!("Item {id_str} not found")));
     };
     let item_id = match kind {
         MediaResourceKind::MediaVersion => resource_id,
         MediaResourceKind::Collection => {
             let collection = collection_detail_item(&state, user_id, auth.is_admin, resource_id)
                 .await?
-                .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
+                .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
             return Ok(Json(collection).into_response());
         }
         MediaResourceKind::Playlist => {
             let playlist = playlist_detail_item(&state, user_id, auth.is_admin, resource_id)
                 .await?
-                .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
+                .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
             return Ok(Json(playlist).into_response());
         }
         MediaResourceKind::Library => {
             let library = library_detail_item(&state, user_id, resource_id)
                 .await?
-                .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
+                .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
             return Ok(Json(library).into_response());
         }
         MediaResourceKind::Person => {
             let mut dto = find_person_item_dto_for_user(&state, user_id, &id_str)
                 .await?
-                .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
+                .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
             attach_user_data(&state, &mut dto, user_id).await?;
             return Ok(Json(project_item_dto_with_image_options(
                 dto,
@@ -80,7 +80,7 @@ pub(in crate::routes::items) async fn get_user_item(
         MediaResourceKind::Genre => {
             let genre = crate::routes::taxonomy::genre_detail_item_by_id(&state, resource_id, true)
                 .await?
-                .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
+                .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
             return Ok(Json(genre).into_response());
         }
     };
@@ -91,7 +91,7 @@ pub(in crate::routes::items) async fn get_user_item(
     let cache_epoch = user_cache_epoch.0;
     let row = emby_db::repo::items::get_by_id(&state.db, item_id)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
+        .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
     let access = UserAccessContext::load(&state, user_id).await?;
     require_item_row_access_with_context(&state, &access, &row).await?;
     let mut user_cache_key = user_item_detail_cache_key(item_id);

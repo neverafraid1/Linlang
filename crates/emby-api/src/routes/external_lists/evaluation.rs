@@ -275,7 +275,7 @@ async fn load_entries_user_state(
     user_id: Uuid,
     access: &UserAccessContext,
     entries: &[ChartEntry],
-) -> AppResult<(HashMap<i64, EntryUserState>, ListUserData)> {
+) -> ApiResult<(HashMap<i64, EntryUserState>, ListUserData)> {
     let mut local_ids: Vec<i64> = Vec::new();
     let mut series_ids: Vec<i64> = Vec::new();
     for entry in entries {
@@ -610,7 +610,7 @@ pub(crate) async fn evaluate_external_list_page(
     filters: &ExternalListEvalFilters<'_>,
     options: ItemListOptions<'_>,
     visible_physical_ids: &[i64],
-) -> AppResult<(Vec<Value>, i32)> {
+) -> ApiResult<(Vec<Value>, i32)> {
     let mut entries = assemble_chart_entries(state, list, access, visible_physical_ids).await?;
     if entries.is_empty() {
         return Ok((Vec::new(), 0));

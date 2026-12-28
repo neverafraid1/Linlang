@@ -474,8 +474,7 @@ pub(super) async fn enrich_missing_mdblist_items(
         &tmdb_pairs,
         &imdb_pairs,
     )
-    .await
-    .map_err(SyncStepError::Failed)?;
+    .await?;
 
     let candidates: Vec<(usize, String, String)> = items
         .iter()

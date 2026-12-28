@@ -17,7 +17,7 @@ pub(super) async fn get_attachment_stream(
     .await
     {
         Ok(row) => row,
-        Err(e) => return e.into_response(),
+        Err(e) => return crate::ApiError::from(e).into_response(),
     };
 
     let filename = attachment_file_name(&row, index);
@@ -26,7 +26,7 @@ pub(super) async fn get_attachment_stream(
     }
     match extract_attachment_to_cache(&state, &row, index, &filename).await {
         Ok(path) => serve_attachment_file(&path.to_string_lossy(), &filename).await,
-        Err(AppError::NotFound(_)) => {
+        Err(ApiError::NotFound(_)) => {
             (StatusCode::NOT_FOUND, "Attachment stream not found").into_response()
         }
         Err(error) => {
@@ -85,14 +85,14 @@ pub(super) async fn extract_attachment_to_cache(
     row: &emby_db::models::MediaItemRow,
     index: i32,
     filename: &str,
-) -> AppResult<std::path::PathBuf> {
+) -> ApiResult<std::path::PathBuf> {
     if !state
         .runtime_config
         .read()
         .await
         .enable_on_the_fly_attachment_extraction
     {
-        return Err(AppError::NotFound(
+        return Err(ApiError::NotFound(
             "On-the-fly attachment extraction is disabled".into(),
         ));
     }
@@ -122,13 +122,13 @@ pub(super) async fn extract_attachment_to_cache(
                     tokio::time::timeout(std::time::Duration::from_secs(60), command.status())
                         .await
                         .map_err(|_| {
-                            AppError::GatewayTimeout("提取内嵌附件超时（60 秒）".into())
+                            ApiError::GatewayTimeout("提取内嵌附件超时（60 秒）".into())
                         })??;
                 if (dump || status.success()) && has_attachment_data(temp_path).await? {
                     return Ok(());
                 }
             }
-            Err(AppError::NotFound(
+            Err(ApiError::NotFound(
                 "Attachment stream could not be extracted".into(),
             ))
         },

@@ -198,7 +198,7 @@ async fn persist_probe_result(
     state: &ApiState,
     current: &emby_db::models::MediaItemRow,
     probe_result: &emby_media::probe::ProbeResult,
-) -> AppResult<()> {
+) -> ApiResult<()> {
     emby_db::repo::items::persist_probed_media(&state.db, current.id, &probe_result.to_db_fields())
         .await?;
     tracing::info!(item_id = %current.id, name = %current.name, "Probed missing media info on demand");
@@ -210,7 +210,7 @@ async fn probe_media_info_on_demand(
     state: &ApiState,
     item_id: i64,
     checked: Option<(String, String)>,
-) -> AppResult<bool> {
+) -> ApiResult<bool> {
     // PlaybackInfo is commonly requested more than once while a client opens
     // an item.  Serialize probes for this item, then re-read after waiting so
     // followers reuse the first request's persisted result instead of opening

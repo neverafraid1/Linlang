@@ -1,6 +1,6 @@
 //! Decode persisted settings identically at startup and after a committed patch.
 use super::*;
-use crate::error::{AppError, AppResult};
+use crate::error::{DomainError, DomainResult};
 
 /// Serialize read/modify/publish operations separately from access to the live snapshot.
 #[derive(Default)]
@@ -37,14 +37,14 @@ impl ScanDeleteSettings {
     pub const KEYS: [&'static str; 2] = [MIN_ITEMS, MAX_RATIO];
     pub const MIN_ITEMS_LIMIT: usize = 1_000_000;
 
-    pub fn from_settings(settings: &HashMap<String, String>) -> AppResult<Self> {
+    pub fn from_settings(settings: &HashMap<String, String>) -> DomainResult<Self> {
         Ok(Self {
             min_items: Self::parse_min_items(settings.get(MIN_ITEMS).map(String::as_str))?,
             max_ratio_percent: Self::parse_ratio(settings.get(MAX_RATIO).map(String::as_str))?,
         })
     }
 
-    fn parse_min_items(raw: Option<&str>) -> AppResult<usize> {
+    fn parse_min_items(raw: Option<&str>) -> DomainResult<usize> {
         let Some(raw) = raw else {
             return Ok(DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS);
         };
@@ -52,18 +52,20 @@ impl ScanDeleteSettings {
             .ok()
             .filter(|&v| v <= Self::MIN_ITEMS_LIMIT)
             .ok_or_else(|| {
-                AppError::InternalError(format!(
+                DomainError::InvalidConfiguration(format!(
                     "Invalid persisted {MIN_ITEMS}, expected 0..=1000000"
                 ))
             })
     }
 
-    fn parse_ratio(raw: Option<&str>) -> AppResult<u8> {
+    fn parse_ratio(raw: Option<&str>) -> DomainResult<u8> {
         let Some(raw) = raw else {
             return Ok(DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT);
         };
         raw.parse::<u8>().ok().filter(|&v| v <= 100).ok_or_else(|| {
-            AppError::InternalError(format!("Invalid persisted {MAX_RATIO}, expected 0..=100"))
+            DomainError::InvalidConfiguration(format!(
+                "Invalid persisted {MAX_RATIO}, expected 0..=100"
+            ))
         })
     }
 
@@ -99,7 +101,7 @@ impl ClientNetworkConfig {
 }
 
 impl RuntimeConfig {
-    pub fn load_settings(&mut self, settings: &HashMap<String, String>) -> AppResult<()> {
+    pub fn load_settings(&mut self, settings: &HashMap<String, String>) -> DomainResult<()> {
         self.delete_settings_ready = false;
         for (key, value) in settings {
             if !ScanDeleteSettings::KEYS.contains(&key.as_str())
@@ -118,7 +120,7 @@ impl RuntimeConfig {
     }
 
     /// Apply one committed key. None removes a setting, omitted keys stay intact.
-    pub fn apply_setting(&mut self, key: &str, value: Option<&str>) -> AppResult<()> {
+    pub fn apply_setting(&mut self, key: &str, value: Option<&str>) -> DomainResult<()> {
         let text = || {
             value
                 .map(str::trim)
@@ -177,7 +179,9 @@ impl RuntimeConfig {
             }
             ENHANCEMENTS_SETTING_KEY => {
                 self.enhancements = EnhancementConfig::parse_persisted(value).map_err(|_| {
-                    AppError::InternalError("Malformed persisted enhancements configuration".into())
+                    DomainError::InvalidConfiguration(
+                        "Malformed persisted enhancements configuration".into(),
+                    )
                 })?;
             }
             PLAYBACK_TRACK_PREFERENCES_SETTING_KEY => {
@@ -195,7 +199,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn committed_patch_and_restart_agree_on_runtime_values() -> AppResult<()> {
+    fn committed_patch_and_restart_agree_on_runtime_values() -> DomainResult<()> {
         let mut live = RuntimeConfig::default();
         let mut stored = HashMap::new();
         for (key, value) in [
@@ -237,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_deletion_thresholds_suspend_the_whole_policy() -> AppResult<()> {
+    fn malformed_deletion_thresholds_suspend_the_whole_policy() -> DomainResult<()> {
         for (key, raw) in [
             (MIN_ITEMS, "abc"),
             (MIN_ITEMS, "-5"),

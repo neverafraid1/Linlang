@@ -140,7 +140,7 @@ pub(super) async fn get_remote_images(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<RemoteImagesQuery>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let row = match require_metadata_read_resource(&state, &auth, &id).await? {
         MetadataReadResource::Collection(collection) => {
@@ -244,7 +244,7 @@ pub(super) async fn get_collection_remote_images(
     state: &ApiState,
     collection: &emby_db::models::CollectionRow,
     query: &RemoteImagesQuery,
-) -> AppResult<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let provider_ids: std::collections::HashMap<String, String> =
         serde_json::from_value(collection.provider_ids.clone()).unwrap_or_default();
     let Some(tmdb_id) = provider_ids.get("Tmdb") else {
@@ -330,10 +330,10 @@ pub(super) async fn get_remote_image_providers(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     let resource = match require_metadata_read_resource(&state, &auth, &id).await {
         Ok(resource) => resource,
-        Err(AppError::NotFound(_)) => return Err(emby_object_ref_error()),
+        Err(ApiError::NotFound(_)) => return Err(emby_object_ref_error()),
         Err(error) => return Err(error),
     };
     let item_type = resource.item_type();
@@ -462,7 +462,7 @@ pub(super) async fn download_remote_image(
     Path(id): Path<String>,
     Query(query): Query<DownloadRemoteImageQuery>,
     body: Option<Json<Value>>,
-) -> AppResult<impl IntoResponse> {
+) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let item_id = parse_metadata_download_resource_id(&id)?;
 
@@ -491,7 +491,7 @@ pub(super) async fn download_remote_image(
         .or(query.url)
         .filter(|url| !url.trim().is_empty());
     let Some(url) = url else {
-        return Err(AppError::PlainText {
+        return Err(ApiError::PlainText {
             status: StatusCode::BAD_REQUEST,
             message: "Value cannot be null. (Parameter 'url')".into(),
         });
@@ -511,7 +511,7 @@ pub(super) async fn download_remote_image(
     );
     let Some(download_claim) = state.try_claim_remote_image_download(download_key) else {
         if query.wait {
-            return Err(AppError::PlainText {
+            return Err(ApiError::PlainText {
                 status: StatusCode::CONFLICT,
                 message: "该图片正在下载，请稍后重试".into(),
             });
@@ -524,7 +524,7 @@ pub(super) async fn download_remote_image(
         let _download_claim = download_claim;
         save_remote_image(&state, storage_type, storage_id, &image_type, None, &url).await?;
         state.broadcast_image_change(item_id);
-        Ok::<(), AppError>(())
+        Ok::<(), ApiError>(())
     };
     if query.wait {
         download.await?;
@@ -555,7 +555,7 @@ pub(super) async fn collection_for_metadata_access(
     state: &ApiState,
     auth: &AuthenticatedUser,
     collection_id: i64,
-) -> AppResult<Option<emby_db::models::CollectionRow>> {
+) -> ApiResult<Option<emby_db::models::CollectionRow>> {
     let Some(collection) = emby_db::repo::collections::get_by_id(&state.db, collection_id).await?
     else {
         return Ok(None);

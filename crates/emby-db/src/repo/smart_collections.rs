@@ -1,7 +1,7 @@
 //! Repository for `smart_collections` (rule-driven global `BoxSet` collections).
 
+use crate::error::DbResult;
 use chrono::{DateTime, Utc};
-use emby_core::error::AppResult;
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
@@ -47,7 +47,7 @@ fn rules() -> Select<SmartCollections> {
         .columns([CollectionCol::Name, CollectionCol::Overview])
 }
 
-pub async fn list_all(pool: &PgPool) -> AppResult<Vec<SmartCollectionRow>> {
+pub async fn list_all(pool: &PgPool) -> DbResult<Vec<SmartCollectionRow>> {
     rules()
         .order_by_asc(Col::CreatedAt)
         .order_by_asc(Col::CollectionId)
@@ -61,7 +61,7 @@ pub async fn list_all(pool: &PgPool) -> AppResult<Vec<SmartCollectionRow>> {
 pub async fn get_by_collection_id(
     pool: &PgPool,
     collection_id: i64,
-) -> AppResult<Option<SmartCollectionRow>> {
+) -> DbResult<Option<SmartCollectionRow>> {
     rules()
         .filter(Col::CollectionId.eq(collection_id))
         .into_model::<SmartCollectionQueryRow>()
@@ -82,7 +82,7 @@ pub async fn create_adopted_atomic(
     collection_type: &str,
     config: &Value,
     ordered_version_ids: &[i64],
-) -> AppResult<i32> {
+) -> DbResult<i32> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     // Acquire Tier 2a -> Tier 2c shared locks BEFORE Tier 3b collection FOR UPDATE lock.
     let data_keys = collections::resolve_ordered_unique_keys_orm(&tx, ordered_version_ids).await?;
@@ -130,7 +130,7 @@ pub async fn upsert(
     config: &Value,
     matched_count: i32,
     last_synced_at: Option<DateTime<Utc>>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     upsert_on(
         &orm_db(pool),
         collection_id,
@@ -149,7 +149,7 @@ pub async fn upsert_tx(
     config: &Value,
     matched_count: i32,
     last_synced_at: Option<DateTime<Utc>>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     upsert_on(
         tx.conn(),
         collection_id,
@@ -168,7 +168,7 @@ async fn upsert_on<C: ConnectionTrait>(
     config: &Value,
     matched_count: i32,
     last_synced_at: Option<DateTime<Utc>>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     SmartCollections::insert(smart_collections::ActiveModel {
         collection_id: Set(collection_id),
         collection_type: Set(collection_type.to_owned()),
@@ -199,7 +199,7 @@ pub async fn update_sync_stats(
     collection_id: i64,
     matched_count: i32,
     synced_at: DateTime<Utc>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     SmartCollections::update_many()
         .filter(Col::CollectionId.eq(collection_id))
         .col_expr(Col::MatchedCount, Expr::val(matched_count))

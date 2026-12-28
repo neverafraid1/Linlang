@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
+use crate::error::{MetadataError, ProviderResult};
 use emby_core::concurrency::ProviderRateLimiter;
-use emby_core::error::{AppError, AppResult};
 use tokio::sync::{OnceCell, RwLock, watch};
 
 use super::metadata_http_client;
@@ -53,7 +53,7 @@ pub struct ProviderBundle {
 }
 
 impl ProviderBundle {
-    pub fn new(config: ProviderConfig<'_>, resources: ProviderResources) -> AppResult<Self> {
+    pub fn new(config: ProviderConfig<'_>, resources: ProviderResources) -> ProviderResult<Self> {
         let client = metadata_http_client(config.proxy_url)?;
         let tmdb = credential(config.tmdb_api_key).map(|key| {
             Arc::new(
@@ -83,7 +83,7 @@ impl ProviderBundle {
             .map(PosterizarrImageFetcher::new)
             .transpose()
             .map_err(|reason| {
-                AppError::InternalError(format!("Cannot initialize Posterizarr. {reason}"))
+                MetadataError::InternalError(format!("Cannot initialize Posterizarr. {reason}"))
             })?
             .map(Arc::new);
         Ok(Self {
@@ -217,7 +217,7 @@ mod tests {
     }
 
     #[test]
-    fn blank_keys_disable_keyed_sources_but_allow_anonymous_bangumi() -> AppResult<()> {
+    fn blank_keys_disable_keyed_sources_but_allow_anonymous_bangumi() -> ProviderResult<()> {
         let cfg = ProviderConfig {
             tmdb_api_key: Some("   "),
             tvdb_api_key: None,
@@ -247,7 +247,7 @@ mod tests {
             ..config()
         };
         for (cfg, context) in [(bad_proxy, "proxy"), (bad_posterizarr, "Posterizarr")] {
-            let Err(AppError::InternalError(message)) = ProviderBundle::new(cfg, resources())
+            let Err(MetadataError::InternalError(message)) = ProviderBundle::new(cfg, resources())
             else {
                 panic!("invalid {context} must fail initialization");
             };

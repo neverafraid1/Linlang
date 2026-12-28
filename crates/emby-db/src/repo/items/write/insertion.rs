@@ -48,7 +48,7 @@ pub(super) fn series_provider_query(series_id: i64) -> Select<MediaEntities> {
 pub(super) async fn locked_series_providers(
     tx: &DatabaseTransaction,
     row: &MediaItemInsert,
-) -> AppResult<Option<JsonValue>> {
+) -> DbResult<Option<JsonValue>> {
     let Some(series_id) = series_version(row) else {
         return Ok(None);
     };
@@ -80,7 +80,7 @@ pub(super) fn insert_keys(
     keys
 }
 
-pub async fn insert(pool: &PgPool, row: &MediaItemInsert) -> AppResult<i64> {
+pub async fn insert(pool: &PgPool, row: &MediaItemInsert) -> DbResult<i64> {
     let (version_id, _, _) = insert_with_status(pool, row).await?;
     Ok(version_id)
 }
@@ -89,7 +89,7 @@ pub async fn insert(pool: &PgPool, row: &MediaItemInsert) -> AppResult<i64> {
 pub async fn insert_with_status(
     pool: &PgPool,
     row: &MediaItemInsert,
-) -> AppResult<(i64, i64, bool)> {
+) -> DbResult<(i64, i64, bool)> {
     let (id, entity_id, created, _) = insert_or_replace(&orm_db(pool), None, row).await?;
     Ok((id, entity_id, created))
 }
@@ -100,7 +100,7 @@ pub async fn replace_version_with_insert(
     pool: &PgPool,
     replace_id: i64,
     item: &MediaItemInsert,
-) -> AppResult<(i64, i64, bool, DeletedMediaCleanup)> {
+) -> DbResult<(i64, i64, bool, DeletedMediaCleanup)> {
     insert_or_replace(&orm_db(pool), Some(replace_id), item).await
 }
 
@@ -108,7 +108,7 @@ async fn insert_or_replace(
     db: &DatabaseConnection,
     replace_id: Option<i64>,
     row: &MediaItemInsert,
-) -> AppResult<(i64, i64, bool, DeletedMediaCleanup)> {
+) -> DbResult<(i64, i64, bool, DeletedMediaCleanup)> {
     let group = row
         .source_group
         .as_deref()
@@ -143,7 +143,7 @@ async fn insert_or_replace(
         if let Some(id) = replace_id
             && deletion.targets.is_empty()
         {
-            return Err(AppError::NotFound(format!("Item {id} not found")));
+            return Err(DbError::NotFound(format!("Item {id} not found")));
         }
 
         // Lock the union of old and new presentations, then their entities.
@@ -225,7 +225,7 @@ async fn insert_independent(
     db: &DatabaseConnection,
     row: &MediaItemInsert,
     extracted: &ExtractedInsertFields,
-) -> AppResult<InsertedVersion> {
+) -> DbResult<InsertedVersion> {
     let (search_text, pinyin_sort_name) = insert_search_keys(row, extracted);
     // arch-guard: allow-raw-sql(PostgreSQL writable CTE pins the library and publishes the independent scan in one statement)
     let stmt = Statement::from_sql_and_values(
@@ -325,7 +325,7 @@ async fn insert_independent(
     );
     fetch_optional(db, stmt)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("Library {} not found", row.library_id)))
+        .ok_or_else(|| DbError::NotFound(format!("Library {} not found", row.library_id)))
 }
 
 async fn insert_scanned_entity(
@@ -334,7 +334,7 @@ async fn insert_scanned_entity(
     extracted: &ExtractedInsertFields,
     group: Option<&str>,
     series: Option<&JsonValue>,
-) -> AppResult<(i64, i64)> {
+) -> DbResult<(i64, i64)> {
     let key = scanned_key(row, series);
     insert_new_entity(
         tx,
@@ -352,7 +352,7 @@ async fn insert_destination(
     row: &MediaItemInsert,
     group: Option<&str>,
     replace_id: Option<i64>,
-) -> AppResult<Option<(i64, i64)>> {
+) -> DbResult<Option<(i64, i64)>> {
     let Some(group) = group else {
         return Ok(None);
     };
@@ -406,7 +406,7 @@ pub(super) async fn insert_new_entity(
     provider_ids: &JsonValue,
     user_data_key: &str,
     mode: InsertMode<'_>,
-) -> AppResult<(i64, i64)> {
+) -> DbResult<(i64, i64)> {
     let (search_text, pinyin_sort_name) = insert_search_keys(row, extracted);
     let entity_id = MediaEntities::insert(media_entities::ActiveModel {
         name: Set(row.name.clone()),
@@ -462,7 +462,7 @@ pub(super) async fn insert_singleton(
     extracted: &ExtractedInsertFields,
     mode: InsertMode<'_>,
     entity_id: i64,
-) -> AppResult<i64> {
+) -> DbResult<i64> {
     let presentation_id = Presentations::insert(media_presentations::ActiveModel {
         entity_id: Set(entity_id),
         library_id: Set(row.library_id),
@@ -485,7 +485,7 @@ async fn insert_version(
     mode: InsertMode<'_>,
     presentation_id: i64,
     entity_id: i64,
-) -> AppResult<i64> {
+) -> DbResult<i64> {
     let (id, sources) = match mode {
         InsertMode::Scan(_) => (NotSet, row.media_sources.clone()),
         InsertMode::Migration => {
@@ -537,7 +537,7 @@ async fn insert_version(
 
 // Reserve the public ID before inserting a version with imported sources.
 // The row and every embedded source must agree from the first write.
-async fn next_version_id(tx: &DatabaseTransaction) -> AppResult<i64> {
+async fn next_version_id(tx: &DatabaseTransaction) -> DbResult<i64> {
     let query = Query::select()
         .expr(Expr::cust("nextval('public.emby_public_media_id_seq')"))
         .take();

@@ -5,12 +5,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::error::{AppError, AppResult};
 use dashmap::DashMap;
-use emby_core::{
-    error::{AppError, AppResult},
-    posterizarr::PosterizarrDispatchEvent,
-    state::AppState,
-};
+use emby_core::{posterizarr::PosterizarrDispatchEvent, state::AppState};
 use emby_db::{
     models::MediaItemRow,
     repo::{items, libraries},

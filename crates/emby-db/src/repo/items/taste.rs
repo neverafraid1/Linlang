@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use emby_core::error::AppResult;
+use crate::error::DbResult;
 use sea_orm::{
     ExprTrait, JoinType, Order,
     sea_query::{Alias, Asterisk, Expr, Func, NullOrdering, Query, SelectStatement},
@@ -258,7 +258,7 @@ pub async fn load_user_taste_profile(
     user_id: Uuid,
     seed_days: i32,
     allowed_library_ids: &[i64],
-) -> AppResult<UserTasteProfile> {
+) -> DbResult<UserTasteProfile> {
     if allowed_library_ids.is_empty() {
         return Ok(UserTasteProfile::default());
     }

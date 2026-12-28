@@ -2,8 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::error::DbResult;
 use chrono::{DateTime, Utc};
-use emby_core::error::AppResult;
 use sea_orm::{
     ActiveValue::{NotSet, Set},
     ColumnTrait, Condition, ConnectionTrait, DbErr, DerivePartialModel, EntityTrait, ExprTrait,
@@ -172,7 +172,7 @@ fn item_row(model: external_list_items::Model) -> ExternalListItemRow {
     }
 }
 
-pub async fn get_all(pool: &PgPool) -> AppResult<Vec<ExternalListRow>> {
+pub async fn get_all(pool: &PgPool) -> DbResult<Vec<ExternalListRow>> {
     let rows = ExternalLists::find()
         .order_by_asc(Col::CreatedAt)
         .order_by_asc(Col::Id)
@@ -182,7 +182,7 @@ pub async fn get_all(pool: &PgPool) -> AppResult<Vec<ExternalListRow>> {
     Ok(rows.into_iter().map(list_row).collect())
 }
 
-pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<ExternalListRow>> {
+pub async fn get_by_id(pool: &PgPool, id: i64) -> DbResult<Option<ExternalListRow>> {
     let row = ExternalLists::find_by_id(id)
         .one(&orm_db(pool))
         .await
@@ -193,7 +193,7 @@ pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<ExternalListR
 pub async fn get_by_target_library_id(
     pool: &PgPool,
     library_id: i64,
-) -> AppResult<Option<ExternalListRow>> {
+) -> DbResult<Option<ExternalListRow>> {
     let row = ExternalLists::find()
         .filter(Col::TargetLibraryId.eq(library_id))
         .order_by_asc(Col::Id)
@@ -206,7 +206,7 @@ pub async fn get_by_target_library_id(
 pub async fn get_by_target_collection_id(
     pool: &PgPool,
     collection_id: i64,
-) -> AppResult<Option<ExternalListRow>> {
+) -> DbResult<Option<ExternalListRow>> {
     let row = ExternalLists::find()
         .filter(Col::TargetCollectionId.eq(collection_id))
         .order_by_asc(Col::Id)
@@ -216,7 +216,7 @@ pub async fn get_by_target_collection_id(
     Ok(row.map(list_row))
 }
 
-pub async fn insert(pool: &PgPool, input: &NewExternalList<'_>) -> AppResult<ExternalListRow> {
+pub async fn insert(pool: &PgPool, input: &NewExternalList<'_>) -> DbResult<ExternalListRow> {
     insert_on(&orm_db(pool), input).await
 }
 
@@ -227,7 +227,7 @@ pub async fn insert_with_collection(
     adopt_id: Option<i64>,
     overview: Option<&str>,
     update_overview: bool,
-) -> AppResult<(ExternalListRow, i64)> {
+) -> DbResult<(ExternalListRow, i64)> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     let id = if let Some(id) = adopt_id {
         collections::lock_adoptable_global_collection_orm(&tx, id).await?;
@@ -258,7 +258,7 @@ pub async fn insert_with_collection(
 async fn insert_on<C: ConnectionTrait>(
     conn: &C,
     input: &NewExternalList<'_>,
-) -> AppResult<ExternalListRow> {
+) -> DbResult<ExternalListRow> {
     let row = ExternalLists::insert(external_lists::ActiveModel {
         name: Set(input.name.to_owned()),
         provider: Set(input.provider.to_owned()),
@@ -291,7 +291,7 @@ pub async fn update_and_reset_if_source_changed(
     id: i64,
     input: &UpdateExternalList<'_>,
     source_changed: bool,
-) -> AppResult<Option<ExternalListRow>> {
+) -> DbResult<Option<ExternalListRow>> {
     let mut patch = external_lists::ActiveModel {
         name: Set(input.name.to_owned()),
         provider: Set(input.provider.to_owned()),
@@ -332,7 +332,7 @@ async fn update_on<C: ConnectionTrait>(
     conn: &C,
     id: i64,
     patch: external_lists::ActiveModel,
-) -> AppResult<Option<ExternalListRow>> {
+) -> DbResult<Option<ExternalListRow>> {
     let mut rows = ExternalLists::update_many()
         .filter(Col::Id.eq(id))
         .set(patch)
@@ -343,7 +343,7 @@ async fn update_on<C: ConnectionTrait>(
     Ok(rows.pop().map(list_row))
 }
 
-fn missing_list() -> emby_core::error::AppError {
+fn missing_list() -> crate::error::DbError {
     orm_err(DbErr::RecordNotFound("external list".into()))
 }
 
@@ -352,7 +352,7 @@ pub async fn set_targets(
     id: i64,
     target_library_id: Option<i64>,
     target_collection_id: Option<i64>,
-) -> AppResult<ExternalListRow> {
+) -> DbResult<ExternalListRow> {
     let patch = external_lists::ActiveModel {
         target_library_id: Set(target_library_id),
         target_collection_id: Set(target_collection_id),
@@ -367,7 +367,7 @@ pub async fn update_name_by_target_library_id(
     pool: &PgPool,
     library_id: i64,
     name: &str,
-) -> AppResult<u64> {
+) -> DbResult<u64> {
     let result = ExternalLists::update_many()
         .filter(Col::TargetLibraryId.eq(library_id))
         .col_expr(Col::Name, Expr::val(name))
@@ -384,7 +384,7 @@ pub struct DeletedExternalList {
     pub removed_collection_images: Vec<String>,
 }
 
-pub async fn delete(pool: &PgPool, id: i64) -> AppResult<bool> {
+pub async fn delete(pool: &PgPool, id: i64) -> DbResult<bool> {
     let result = ExternalLists::delete_by_id(id)
         .exec(&orm_db(pool))
         .await
@@ -399,7 +399,7 @@ pub async fn delete_with_collection_target(
     pool: &PgPool,
     id: i64,
     delete_target: bool,
-) -> AppResult<Option<DeletedExternalList>> {
+) -> DbResult<Option<DeletedExternalList>> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     let Some((target_library_id, target_collection_id)) = ExternalLists::find_by_id(id)
         .select_only()
@@ -553,7 +553,7 @@ pub async fn replace_items(
     pool: &PgPool,
     list_id: i64,
     items: &[UpsertExternalListItem],
-) -> AppResult<()> {
+) -> DbResult<()> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     if !lock_id_exists(&tx, ExternalLists, Col::Id, list_id, LockType::Update).await? {
         tx.rollback().await.map_err(orm_err)?;
@@ -617,7 +617,7 @@ pub async fn update_sync_status(
     total_entries: i32,
     matched_entries: i32,
     synced_at: Option<DateTime<Utc>>,
-) -> AppResult<ExternalListRow> {
+) -> DbResult<ExternalListRow> {
     let (row, _) = complete_sync_and_replace_collection(
         pool,
         id,
@@ -646,7 +646,7 @@ pub async fn complete_sync_and_replace_collection(
     matched_entries: i32,
     synced_at: Option<DateTime<Utc>>,
     target_collection_items: Option<(i64, &[i64])>,
-) -> AppResult<(ExternalListRow, Option<usize>)> {
+) -> DbResult<(ExternalListRow, Option<usize>)> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     let synced_count = if let Some((collection_id, ordered_ids)) = target_collection_items {
         Some(
@@ -678,7 +678,7 @@ fn ordered_items(list_id: i64) -> Select<ExternalListItems> {
         .order_by_asc(ItemCol::Id)
 }
 
-pub async fn list_items(pool: &PgPool, list_id: i64) -> AppResult<Vec<ExternalListItemRow>> {
+pub async fn list_items(pool: &PgPool, list_id: i64) -> DbResult<Vec<ExternalListItemRow>> {
     let rows = ordered_items(list_id)
         .all(&orm_db(pool))
         .await
@@ -703,7 +703,7 @@ impl FromQueryResult for JoinedExternalListItemRow {
 pub async fn get_item_by_id(
     pool: &PgPool,
     item_id: i64,
-) -> AppResult<Option<(ExternalListItemRow, ExternalListAccess)>> {
+) -> DbResult<Option<(ExternalListItemRow, ExternalListAccess)>> {
     let row = ExternalListItems::find_by_id(item_id)
         .inner_join(ExternalLists)
         .columns([
@@ -741,7 +741,7 @@ query_result! {
     struct ExternalListItemStubQueryRow;
 }
 
-pub async fn list_item_stubs(pool: &PgPool, list_id: i64) -> AppResult<Vec<ExternalListItemStub>> {
+pub async fn list_item_stubs(pool: &PgPool, list_id: i64) -> DbResult<Vec<ExternalListItemStub>> {
     ordered_items(list_id)
         .into_partial_model::<ExternalListItemStubQueryRow>()
         .all(&orm_db(pool))
@@ -771,7 +771,7 @@ pub async fn filter_visible_pinned_targets(
     allowed_library_ids: &[i64],
     collection_type: &str,
     policy: VisibilityPolicy<'_>,
-) -> AppResult<Vec<PinnedMatchTarget>> {
+) -> DbResult<Vec<PinnedMatchTarget>> {
     if pinned_ids.is_empty() || allowed_library_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -819,7 +819,7 @@ async fn query_indexed_provider_targets(
     external_ids_lower: &[String],
     allowed_library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
-) -> AppResult<HashMap<(String, String), LocalMatchTarget>> {
+) -> DbResult<HashMap<(String, String), LocalMatchTarget>> {
     if external_ids_lower.is_empty() || allowed_library_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -851,7 +851,7 @@ async fn query_jsonb_fallback_provider_targets(
     external_ids_lower: &[String],
     allowed_library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
-) -> AppResult<HashMap<(String, String), LocalMatchTarget>> {
+) -> DbResult<HashMap<(String, String), LocalMatchTarget>> {
     if external_ids_lower.is_empty() || allowed_library_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -894,7 +894,7 @@ async fn local_provider_targets(
     external_ids_lower: &[String],
     allowed_library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
-) -> AppResult<HashMap<ProviderKey, LocalMatchTarget>> {
+) -> DbResult<HashMap<ProviderKey, LocalMatchTarget>> {
     let rows = query
         .select_only()
         .column(EntCol::Type)
@@ -957,7 +957,7 @@ async fn provider_targets(
     keys: &HashSet<ProviderKey>,
     libraries: &[i64],
     policy: VisibilityPolicy<'_>,
-) -> AppResult<HashMap<ProviderKey, LocalMatchTarget>> {
+) -> DbResult<HashMap<ProviderKey, LocalMatchTarget>> {
     if keys.is_empty() {
         return Ok(HashMap::new());
     }
@@ -991,7 +991,7 @@ pub async fn match_items_to_local_targets(
     entries: &[impl MatchEntry + Sync],
     allowed_library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
-) -> AppResult<HashMap<i64, LocalMatchTarget>> {
+) -> DbResult<HashMap<i64, LocalMatchTarget>> {
     if allowed_library_ids.is_empty() || entries.is_empty() {
         return Ok(HashMap::new());
     }
@@ -1029,7 +1029,7 @@ pub async fn match_items_to_local_versions(
     entries: &[impl MatchEntry + Sync],
     allowed_library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
-) -> AppResult<HashMap<i64, i64>> {
+) -> DbResult<HashMap<i64, i64>> {
     let targets = match_items_to_local_targets(pool, entries, allowed_library_ids, policy).await?;
     Ok(targets
         .into_iter()
@@ -1046,7 +1046,7 @@ pub async fn find_matched_provider_keys(
     allowed_library_ids: &[i64],
     tmdb_pairs: &[(String, String)],
     imdb_pairs: &[(String, String)],
-) -> AppResult<(HashSet<(String, String)>, HashSet<(String, String)>)> {
+) -> DbResult<(HashSet<(String, String)>, HashSet<(String, String)>)> {
     if allowed_library_ids.is_empty() {
         return Ok((HashSet::new(), HashSet::new()));
     }
@@ -1056,7 +1056,7 @@ pub async fn find_matched_provider_keys(
         libraries: &[i64],
         provider: &'static str,
         pairs: &[ProviderKey],
-    ) -> AppResult<HashSet<ProviderKey>> {
+    ) -> DbResult<HashSet<ProviderKey>> {
         let normalize = |(kind, raw): &ProviderKey| {
             Some((kind.clone(), normalized_non_empty_lower(Some(raw))?))
         };
@@ -1091,7 +1091,7 @@ pub async fn find_matched_provider_keys(
 pub async fn list_due_for_refresh(
     pool: &PgPool,
     now: DateTime<Utc>,
-) -> AppResult<Vec<ExternalListRow>> {
+) -> DbResult<Vec<ExternalListRow>> {
     let rows = ExternalLists::find()
         .filter(Expr::cust("enabled = TRUE"))
         .filter(Col::AutoRefreshHours.gt(0))

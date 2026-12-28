@@ -1,6 +1,6 @@
 //! Direct item lookups, ancestor traversal, version-group reads, and scanner lookups.
 
-use emby_core::error::AppResult;
+use crate::error::DbResult;
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend, ExprTrait,
     FromQueryResult, JoinType, Order, Statement,
@@ -57,7 +57,7 @@ async fn fetch_items(
     db: &DatabaseConnection,
     select: &mut SelectStatement,
     lite: bool,
-) -> AppResult<Vec<MediaItemRow>> {
+) -> DbResult<Vec<MediaItemRow>> {
     apply_media_item_projection(
         select,
         Alias::new("media_entities"),
@@ -71,11 +71,11 @@ async fn fetch_item(
     db: &DatabaseConnection,
     select: &mut SelectStatement,
     lite: bool,
-) -> AppResult<Option<MediaItemRow>> {
+) -> DbResult<Option<MediaItemRow>> {
     Ok(fetch_items(db, select.limit(1), lite).await?.pop())
 }
 
-pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<MediaItemRow>> {
+pub async fn get_by_id(pool: &PgPool, id: i64) -> DbResult<Option<MediaItemRow>> {
     get_by_id_projected(pool, id, false).await
 }
 
@@ -83,11 +83,11 @@ pub async fn get_by_id_projected(
     pool: &PgPool,
     id: i64,
     lite: bool,
-) -> AppResult<Option<MediaItemRow>> {
+) -> DbResult<Option<MediaItemRow>> {
     fetch_item(&orm_db(pool), versions().and_where(VerCol::Id.eq(id)), lite).await
 }
 
-pub async fn entity_ids_for_versions(pool: &PgPool, ids: &[i64]) -> AppResult<HashMap<i64, i64>> {
+pub async fn entity_ids_for_versions(pool: &PgPool, ids: &[i64]) -> DbResult<HashMap<i64, i64>> {
     let query = Query::select()
         .columns([VerCol::Id, VerCol::EntityId])
         .from(MediaVersions)
@@ -112,7 +112,7 @@ query_result! {
     struct CoverCandidateQueryRow;
 }
 
-pub async fn cover_candidates(pool: &PgPool, ids: &[i64]) -> AppResult<Vec<CoverCandidate>> {
+pub async fn cover_candidates(pool: &PgPool, ids: &[i64]) -> DbResult<Vec<CoverCandidate>> {
     let mut query = versions();
     query
         .columns([VerCol::Id, VerCol::EntityId].map(|c| (MediaVersions, c)))
@@ -133,7 +133,7 @@ pub async fn cover_candidates(pool: &PgPool, ids: &[i64]) -> AppResult<Vec<Cover
         .collect())
 }
 
-pub async fn get_by_ids(pool: &PgPool, ids: &[i64]) -> AppResult<Vec<MediaItemRow>> {
+pub async fn get_by_ids(pool: &PgPool, ids: &[i64]) -> DbResult<Vec<MediaItemRow>> {
     get_by_ids_projected(pool, ids, false).await
 }
 
@@ -141,7 +141,7 @@ pub async fn get_by_ids_projected(
     pool: &PgPool,
     ids: &[i64],
     lite: bool,
-) -> AppResult<Vec<MediaItemRow>> {
+) -> DbResult<Vec<MediaItemRow>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -156,7 +156,7 @@ pub async fn get_by_ids_projected(
 /// Returns an item's parent chain from its immediate parent towards the root.
 /// The recursive query preserves the API's bounded traversal semantics without
 /// turning a deep breadcrumb request into one database round trip per level.
-pub async fn get_ancestors(pool: &PgPool, id: i64) -> AppResult<Vec<MediaItemRow>> {
+pub async fn get_ancestors(pool: &PgPool, id: i64) -> DbResult<Vec<MediaItemRow>> {
     let cols = media_item_select_list_sql("media_items", "version", false);
     // arch-guard: allow-raw-sql(Recursive ancestor CTE tracks the visited version IDs and traversal depth)
     let stmt = Statement::from_sql_and_values(
@@ -190,7 +190,7 @@ pub async fn get_ancestors(pool: &PgPool, id: i64) -> AppResult<Vec<MediaItemRow
 
 /// Fetch every physical version for the specified canonical entities. Movie
 /// and episode playback groups both use this canonical boundary.
-pub async fn get_by_entity_ids(pool: &PgPool, entity_ids: &[i64]) -> AppResult<Vec<MediaItemRow>> {
+pub async fn get_by_entity_ids(pool: &PgPool, entity_ids: &[i64]) -> DbResult<Vec<MediaItemRow>> {
     if entity_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -212,7 +212,7 @@ pub async fn get_by_entity_ids(pool: &PgPool, entity_ids: &[i64]) -> AppResult<V
 pub async fn get_by_presentation_ids(
     pool: &PgPool,
     presentation_ids: &[i64],
-) -> AppResult<Vec<MediaItemRow>> {
+) -> DbResult<Vec<MediaItemRow>> {
     if presentation_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -238,7 +238,7 @@ pub async fn get_by_entity_media_source_id(
     pool: &PgPool,
     entity_id: i64,
     media_source_id: &str,
-) -> AppResult<Option<MediaItemRow>> {
+) -> DbResult<Option<MediaItemRow>> {
     let mut query = versions();
     query.and_where(EntCol::Id.eq(entity_id));
     if let Some(id) = media_source_id
@@ -258,7 +258,7 @@ pub async fn get_by_entity_media_source_id(
     fetch_item(&orm_db(pool), &mut query, false).await
 }
 
-pub async fn get_by_path(pool: &PgPool, path: &str) -> AppResult<Option<MediaItemRow>> {
+pub async fn get_by_path(pool: &PgPool, path: &str) -> DbResult<Option<MediaItemRow>> {
     fetch_item(
         &orm_db(pool),
         versions()
@@ -302,7 +302,7 @@ impl MigrationSeasonTarget {
         series_id: i64,
         source_server_id: &str,
         source_season_id: Option<&str>,
-    ) -> AppResult<Option<Self>> {
+    ) -> DbResult<Option<Self>> {
         Self::find_for_import(
             pool,
             library_id,
@@ -323,7 +323,7 @@ impl MigrationSeasonTarget {
         source_server_id: &str,
         source_season_id: Option<&str>,
         number: Option<i32>,
-    ) -> AppResult<Option<Self>> {
+    ) -> DbResult<Option<Self>> {
         let mut query = versions();
         query
             .column((MediaVersions, VerCol::Id))
@@ -408,7 +408,7 @@ struct KeyedCandidateQueryRow {
 async fn keyed_candidates(
     db: &DatabaseConnection,
     query: &mut SelectStatement,
-) -> AppResult<HashMap<String, Vec<MigrationMediaCandidate>>> {
+) -> DbResult<HashMap<String, Vec<MigrationMediaCandidate>>> {
     query
         .expr_as(Expr::col((MediaEntities, EntCol::Id)), "entity_id")
         .expr_as(Expr::col((MediaEntities, EntCol::Type)), "media_type")
@@ -429,7 +429,7 @@ pub async fn version_candidates_by_emby_import(
     pool: &PgPool,
     source_server_id: &str,
     source_item_ids: &[String],
-) -> AppResult<HashMap<String, Vec<MigrationMediaCandidate>>> {
+) -> DbResult<HashMap<String, Vec<MigrationMediaCandidate>>> {
     if source_item_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -458,7 +458,7 @@ pub async fn version_candidates_by_emby_import(
 pub async fn version_candidates_by_paths(
     pool: &PgPool,
     paths: &[String],
-) -> AppResult<HashMap<String, Vec<MigrationMediaCandidate>>> {
+) -> DbResult<HashMap<String, Vec<MigrationMediaCandidate>>> {
     if paths.is_empty() {
         return Ok(HashMap::new());
     }
@@ -481,7 +481,7 @@ pub async fn version_candidates_by_paths(
 pub async fn entity_candidates_by_providers(
     pool: &PgPool,
     queries: &[(String, String, String)],
-) -> AppResult<HashMap<(String, String, String), Vec<MigrationMediaCandidate>>> {
+) -> DbResult<HashMap<(String, String, String), Vec<MigrationMediaCandidate>>> {
     if queries.is_empty() {
         return Ok(HashMap::new());
     }
@@ -538,7 +538,7 @@ pub type TvChildProviderQuery = (String, String, String, Option<i32>, Option<i32
 pub async fn tv_child_candidates_by_series_providers(
     pool: &PgPool,
     queries: &[TvChildProviderQuery],
-) -> AppResult<Vec<TvChildMigrationCandidate>> {
+) -> DbResult<Vec<TvChildMigrationCandidate>> {
     if queries.is_empty() {
         return Ok(Vec::new());
     }
@@ -603,7 +603,7 @@ pub async fn tv_child_candidates_by_series_providers(
 pub async fn playback_history_item_meta_by_versions(
     pool: &PgPool,
     version_ids: &[i64],
-) -> AppResult<HashMap<i64, PlaybackHistoryItemMeta>> {
+) -> DbResult<HashMap<i64, PlaybackHistoryItemMeta>> {
     if version_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -639,7 +639,7 @@ pub async fn get_by_path_in_library(
     pool: &PgPool,
     library_id: i64,
     path: &str,
-) -> AppResult<Option<MediaItemRow>> {
+) -> DbResult<Option<MediaItemRow>> {
     fetch_item(
         &orm_db(pool),
         versions()
@@ -653,7 +653,7 @@ pub async fn get_by_path_in_library(
 
 /// One snapshot per finalization page, so existing episode paths and new
 /// insertions get the same cast/artwork eligibility on every import.
-pub async fn locked_hierarchy_targets(pool: &PgPool, ids: &[i64]) -> AppResult<HashMap<i64, i64>> {
+pub async fn locked_hierarchy_targets(pool: &PgPool, ids: &[i64]) -> DbResult<HashMap<i64, i64>> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -673,7 +673,7 @@ async fn version_value<T: sea_orm::TryGetable>(
     db: &DatabaseConnection,
     id: i64,
     column: EntCol,
-) -> AppResult<Option<T>> {
+) -> DbResult<Option<T>> {
     let mut query = versions();
     query
         .column((MediaEntities, column))
@@ -682,7 +682,7 @@ async fn version_value<T: sea_orm::TryGetable>(
 }
 
 /// Returns whether the canonical entity backing `version_id` has `is_locked = TRUE`.
-pub async fn is_version_locked(pool: &PgPool, version_id: i64) -> AppResult<bool> {
+pub async fn is_version_locked(pool: &PgPool, version_id: i64) -> DbResult<bool> {
     Ok(version_value(&orm_db(pool), version_id, EntCol::IsLocked)
         .await?
         .unwrap_or(false))
@@ -721,7 +721,7 @@ pub async fn get_scanner_items_by_paths(
     pool: &PgPool,
     library_id: i64,
     paths: &[String],
-) -> AppResult<Vec<ScannerMediaItemRow>> {
+) -> DbResult<Vec<ScannerMediaItemRow>> {
     if paths.is_empty() {
         return Ok(Vec::new());
     }
@@ -774,7 +774,7 @@ pub async fn get_scanner_items_by_paths(
 
 /// Resolve the canonical entity currently attached to an externally
 /// addressable version item.
-pub async fn entity_id_for_version(pool: &PgPool, version_id: i64) -> AppResult<Option<i64>> {
+pub async fn entity_id_for_version(pool: &PgPool, version_id: i64) -> DbResult<Option<i64>> {
     let query = Query::select()
         .column(VerCol::EntityId)
         .from(MediaVersions)
@@ -787,7 +787,7 @@ pub async fn entity_id_for_version(pool: &PgPool, version_id: i64) -> AppResult<
 pub async fn user_data_keys_for_versions(
     pool: &PgPool,
     version_ids: &[i64],
-) -> AppResult<HashMap<i64, String>> {
+) -> DbResult<HashMap<i64, String>> {
     if version_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -804,7 +804,7 @@ pub async fn user_data_keys_for_versions(
 
 /// Filter a batch of candidate version IDs down to the ones that currently
 /// exist in `media_versions`.
-pub async fn existing_version_ids(pool: &PgPool, ids: &[i64]) -> AppResult<Vec<i64>> {
+pub async fn existing_version_ids(pool: &PgPool, ids: &[i64]) -> DbResult<Vec<i64>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -820,7 +820,7 @@ pub async fn existing_version_ids(pool: &PgPool, ids: &[i64]) -> AppResult<Vec<i
 pub async fn get_provider_ids_for_version(
     pool: &PgPool,
     version_id: i64,
-) -> AppResult<Option<JsonValue>> {
+) -> DbResult<Option<JsonValue>> {
     version_value(&orm_db(pool), version_id, EntCol::ProviderIds).await
 }
 
@@ -829,7 +829,7 @@ pub async fn get_recursive_refresh_version_ids(
     pool: &PgPool,
     item_id: i64,
     item_type: &str,
-) -> AppResult<Vec<(i64, String)>> {
+) -> DbResult<Vec<(i64, String)>> {
     let relation = match item_type {
         "Series" => "entity.series_id",
         "Season" => "entity.season_id",
@@ -863,7 +863,7 @@ pub async fn get_recursive_refresh_version_ids(
 
 /// List episodes that have detected intro markers (`intro_end_ticks > intro_start_ticks`)
 /// directly from indexed typed skip-marker columns without scanning JSONB chapters.
-pub async fn list_episode_intros(pool: &PgPool) -> AppResult<Vec<(i64, String, i64, i64)>> {
+pub async fn list_episode_intros(pool: &PgPool) -> DbResult<Vec<(i64, String, i64, i64)>> {
     let path: Expr = Func::coalesce([Expr::col(VerCol::Path), Expr::Constant("".into())]).into();
     let start: Expr =
         Func::coalesce([Expr::col(VerCol::IntroStartTicks), Expr::Constant(0.into())]).into();
@@ -899,7 +899,7 @@ fn item_tree(item_id: i64) -> SelectStatement {
 }
 
 /// Collect distinct non-null filesystem paths for a folder item and all descendants.
-pub async fn get_item_tree_paths(pool: &PgPool, item_id: i64) -> AppResult<Vec<String>> {
+pub async fn get_item_tree_paths(pool: &PgPool, item_id: i64) -> DbResult<Vec<String>> {
     let mut query = item_tree(item_id);
     query
         .distinct()
@@ -910,7 +910,7 @@ pub async fn get_item_tree_paths(pool: &PgPool, item_id: i64) -> AppResult<Vec<S
 }
 
 /// Collect all version IDs belonging to a folder item and all its descendants.
-pub async fn get_item_tree_ids(pool: &PgPool, item_id: i64) -> AppResult<Vec<i64>> {
+pub async fn get_item_tree_ids(pool: &PgPool, item_id: i64) -> DbResult<Vec<i64>> {
     let mut query = item_tree(item_id);
     query
         .column((MediaVersions, VerCol::Id))
@@ -925,7 +925,7 @@ pub async fn get_item_tree_ids(pool: &PgPool, item_id: i64) -> AppResult<Vec<i64
 pub async fn get_episode_ids_by_series(
     pool: &PgPool,
     series_ids: &[i64],
-) -> AppResult<HashMap<i64, Vec<i64>>> {
+) -> DbResult<HashMap<i64, Vec<i64>>> {
     ordered_episode_ids(&orm_db(pool), series_ids, EpisodeParent::Series).await
 }
 
@@ -934,7 +934,7 @@ pub async fn get_episode_ids_by_series(
 pub async fn get_episode_ids_by_seasons(
     pool: &PgPool,
     season_ids: &[i64],
-) -> AppResult<HashMap<i64, Vec<i64>>> {
+) -> DbResult<HashMap<i64, Vec<i64>>> {
     ordered_episode_ids(&orm_db(pool), season_ids, EpisodeParent::Season).await
 }
 
@@ -947,7 +947,7 @@ async fn ordered_episode_ids(
     db: &DatabaseConnection,
     parent_ids: &[i64],
     parent: EpisodeParent,
-) -> AppResult<HashMap<i64, Vec<i64>>> {
+) -> DbResult<HashMap<i64, Vec<i64>>> {
     if parent_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -1015,7 +1015,7 @@ query_result! {
 pub async fn playlist_targets(
     pool: &PgPool,
     ids: &[i64],
-) -> AppResult<HashMap<i64, PlaylistTarget>> {
+) -> DbResult<HashMap<i64, PlaylistTarget>> {
     let series = episode_groups_sql(
         EpisodeParent::Series,
         "IN (SELECT id FROM targets WHERE type = 'Series')",
@@ -1057,7 +1057,7 @@ pub async fn get_similar_items(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
     limit: i64,
-) -> AppResult<Vec<MediaItemRow>> {
+) -> DbResult<Vec<MediaItemRow>> {
     get_similar_items_projected(
         pool,
         item_id,
@@ -1085,7 +1085,7 @@ pub async fn get_similar_items_projected(
     policy_inclusive: bool,
     limit: i64,
     lite_projection: bool,
-) -> AppResult<Vec<MediaItemRow>> {
+) -> DbResult<Vec<MediaItemRow>> {
     if visible_libraries.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
@@ -1161,7 +1161,7 @@ fn physical_versions() -> SelectStatement {
         .to_owned()
 }
 
-async fn count_versions(db: &DatabaseConnection, query: &mut SelectStatement) -> AppResult<usize> {
+async fn count_versions(db: &DatabaseConnection, query: &mut SelectStatement) -> DbResult<usize> {
     query.expr(Expr::cust("COUNT(*)"));
     let count: i64 = fetch_optional_value(db, query)
         .await?
@@ -1170,7 +1170,7 @@ async fn count_versions(db: &DatabaseConnection, query: &mut SelectStatement) ->
 }
 
 /// Count non-synthetic physical media versions in a library (used by mount-anomaly guard).
-pub async fn count_library_physical_versions(pool: &PgPool, library_id: i64) -> AppResult<usize> {
+pub async fn count_library_physical_versions(pool: &PgPool, library_id: i64) -> DbResult<usize> {
     count_versions(
         &orm_db(pool),
         physical_versions().and_where(VerCol::LibraryId.eq(library_id)),
@@ -1186,7 +1186,7 @@ pub async fn list_library_video_items_after(
     item_types: &[&str],
     after_id: Option<i64>,
     limit: i64,
-) -> AppResult<Vec<MediaItemRow>> {
+) -> DbResult<Vec<MediaItemRow>> {
     if limit <= 0 || item_types.is_empty() {
         return Ok(Vec::new());
     }
@@ -1232,7 +1232,7 @@ pub async fn list_library_physical_paths_after(
     library_id: i64,
     after_id: Option<i64>,
     limit: i64,
-) -> AppResult<Vec<(i64, String)>> {
+) -> DbResult<Vec<(i64, String)>> {
     let mut query = physical_versions();
     query
         .columns([VerCol::Id, VerCol::Path])
@@ -1254,7 +1254,7 @@ pub async fn find_canonical_entity_row_by_provider(
     item_type: &str,
     provider: &str,
     external_id: &str,
-) -> AppResult<Option<MediaItemRow>> {
+) -> DbResult<Option<MediaItemRow>> {
     let provider = provider.trim().to_ascii_lowercase();
     let external_id = external_id.trim().to_ascii_lowercase();
     if provider.is_empty() || external_id.is_empty() {
@@ -1285,7 +1285,7 @@ pub async fn find_scraped_episode_by_hierarchy(
     series_id: i64,
     season_number: i32,
     episode_number: i32,
-) -> AppResult<Option<MediaItemRow>> {
+) -> DbResult<Option<MediaItemRow>> {
     fetch_item(
         &orm_db(pool),
         primary_versions()
@@ -1320,7 +1320,7 @@ pub async fn find_synthetic_series_by_path(
     pool: &PgPool,
     library_id: i64,
     folder_path: &str,
-) -> AppResult<Option<MediaItemRow>> {
+) -> DbResult<Option<MediaItemRow>> {
     let trimmed = folder_path.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -1366,7 +1366,7 @@ pub async fn find_synthetic_series_by_provider_ids(
     pool: &PgPool,
     library_id: i64,
     provider_ids: &[(String, String)],
-) -> AppResult<Option<MediaItemRow>> {
+) -> DbResult<Option<MediaItemRow>> {
     let normalized: Vec<(String, String)> = provider_ids
         .iter()
         .filter_map(|(provider, external_id)| {
@@ -1417,7 +1417,7 @@ pub async fn find_synthetic_series_by_name_and_year(
     name: &str,
     year: Option<i32>,
     incoming_provider_ids: &[(String, String)],
-) -> AppResult<Option<MediaItemRow>> {
+) -> DbResult<Option<MediaItemRow>> {
     let incoming = incoming_provider_ids
         .iter()
         .map(|(p, id)| {
@@ -1467,7 +1467,7 @@ pub async fn find_synthetic_season_by_number(
     library_id: i64,
     series_id: i64,
     season_number: Option<i32>,
-) -> AppResult<Option<MediaItemRow>> {
+) -> DbResult<Option<MediaItemRow>> {
     let number = match season_number {
         Some(n) => EntCol::IndexNumber.eq(n),
         None => EntCol::IndexNumber.is_null(),
@@ -1512,7 +1512,7 @@ query_result! {
 pub async fn list_marker_series(
     pool: &PgPool,
     library_ids: &[i64],
-) -> AppResult<Vec<MarkerSeriesRow>> {
+) -> DbResult<Vec<MarkerSeriesRow>> {
     if library_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -1536,7 +1536,7 @@ pub async fn list_marker_series(
 pub async fn list_marker_episodes(
     pool: &PgPool,
     series_id: i64,
-) -> AppResult<Vec<MarkerEpisodeRow>> {
+) -> DbResult<Vec<MarkerEpisodeRow>> {
     let mut query = versions();
     query
         .columns(
@@ -1591,7 +1591,7 @@ pub async fn list_recent_episodes_for_catch_up_page(
     lookback_days: i32,
     cursor: Option<(chrono::DateTime<chrono::Utc>, i64)>,
     limit: i64,
-) -> AppResult<Vec<CatchUpEpisodeRow>> {
+) -> DbResult<Vec<CatchUpEpisodeRow>> {
     let days = lookback_days.clamp(1, 365);
     let since = Expr::cust_with_values("NOW() - make_interval(days => $1)", [days]);
     let mut query = primary_versions();
@@ -1668,7 +1668,7 @@ pub async fn count_library_paths_under_prefix(
     pool: &PgPool,
     library_id: i64,
     dir_prefix: &str,
-) -> AppResult<usize> {
+) -> DbResult<usize> {
     count_versions(
         &orm_db(pool),
         &mut paths_under_prefix(library_id, dir_prefix),
@@ -1683,7 +1683,7 @@ pub async fn list_library_paths_under_prefix(
     library_id: i64,
     dir_prefix: &str,
     limit: i64,
-) -> AppResult<Vec<String>> {
+) -> DbResult<Vec<String>> {
     let mut query = paths_under_prefix(library_id, dir_prefix);
     query
         .column((MediaVersions, VerCol::Path))

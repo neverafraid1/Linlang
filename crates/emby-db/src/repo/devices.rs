@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
+use crate::error::DbResult;
 use chrono::Utc;
-use emby_core::error::AppResult;
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, EntityTrait, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
@@ -41,7 +41,7 @@ fn model_to_row(m: Model) -> DeviceRow {
 
 /// Look up a device by its client-reported string ID, falling back to its
 /// numeric `internal_id` when the identifier parses as an integer.
-pub async fn find_by_identifier(pool: &PgPool, identifier: &str) -> AppResult<Option<DeviceRow>> {
+pub async fn find_by_identifier(pool: &PgPool, identifier: &str) -> DbResult<Option<DeviceRow>> {
     let db = orm_db(pool);
     if let Some(reported) = Devices::find_by_id(identifier)
         .one(&db)
@@ -62,7 +62,7 @@ pub async fn find_by_identifier(pool: &PgPool, identifier: &str) -> AppResult<Op
     Ok(row.map(model_to_row))
 }
 
-pub async fn count_all(pool: &PgPool) -> AppResult<i64> {
+pub async fn count_all(pool: &PgPool) -> DbResult<i64> {
     let count = Devices::find()
         .count(&orm_db(pool))
         .await
@@ -70,7 +70,7 @@ pub async fn count_all(pool: &PgPool) -> AppResult<i64> {
     Ok(count as i64)
 }
 
-pub async fn list_page(pool: &PgPool, offset: i64, limit: i64) -> AppResult<Vec<DeviceRow>> {
+pub async fn list_page(pool: &PgPool, offset: i64, limit: i64) -> DbResult<Vec<DeviceRow>> {
     let rows = Devices::find()
         .order_by_with_nulls(Column::DateLastActivity, Order::Desc, NullOrdering::Last)
         .order_by_desc(Column::InternalId)
@@ -82,7 +82,7 @@ pub async fn list_page(pool: &PgPool, offset: i64, limit: i64) -> AppResult<Vec<
     Ok(rows.into_iter().map(model_to_row).collect())
 }
 
-pub async fn delete_with_sessions(pool: &PgPool, reported_device_id: &str) -> AppResult<()> {
+pub async fn delete_with_sessions(pool: &PgPool, reported_device_id: &str) -> DbResult<()> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     sessions::Entity::delete_many()
         .filter(sessions::Column::DeviceId.eq(reported_device_id))
@@ -102,7 +102,7 @@ pub async fn update_custom_name(
     pool: &PgPool,
     reported_device_id: &str,
     custom_name: Option<&str>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     Devices::update_many()
         .col_expr(Column::CustomName, Expr::val(custom_name))
         .filter(Column::Id.eq(reported_device_id))
@@ -115,7 +115,7 @@ pub async fn update_custom_name(
 pub async fn internal_id_by_reported_id(
     pool: &PgPool,
     reported_device_id: &str,
-) -> AppResult<Option<i64>> {
+) -> DbResult<Option<i64>> {
     Devices::find_by_id(reported_device_id)
         .select_only()
         .column(Column::InternalId)
@@ -128,7 +128,7 @@ pub async fn internal_id_by_reported_id(
 pub async fn internal_ids_by_reported_ids(
     pool: &PgPool,
     reported_device_ids: &[String],
-) -> AppResult<HashMap<String, i64>> {
+) -> DbResult<HashMap<String, i64>> {
     if reported_device_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -153,7 +153,7 @@ pub async fn upsert_activity(
     last_user_id: Uuid,
     last_user_name: &str,
     options: &JsonValue,
-) -> AppResult<()> {
+) -> DbResult<()> {
     upsert_session_device(
         pool,
         device_id,
@@ -169,7 +169,7 @@ pub async fn upsert_activity(
     .await
 }
 
-pub async fn is_disabled(pool: &PgPool, device_id: &str) -> AppResult<bool> {
+pub async fn is_disabled(pool: &PgPool, device_id: &str) -> DbResult<bool> {
     let disabled = Devices::find_by_id(device_id)
         .select_only()
         .column(Column::IsDisabled)
@@ -193,7 +193,7 @@ pub async fn upsert_session_device(
     options: &JsonValue,
     update_identity: bool,
     update_options: bool,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let model = ActiveModel {
         id: Set(device_id.to_owned()),
         name: Set(device_name.map(str::to_owned)),

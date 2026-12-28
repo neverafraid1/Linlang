@@ -521,7 +521,7 @@ async fn local_series_provider_ids(
                     }
                 }
             }
-            Err(emby_core::error::AppError::IoError(error)) => {
+            Err(emby_scanner::ScannerError::IoError(error)) => {
                 return Err(ScanReadError::new(path, error));
             }
             Err(error) => {

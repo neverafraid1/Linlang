@@ -828,16 +828,22 @@ async fn claim_handoff_keeps_cancellation_and_active_registration_alive() -> any
 
 const SUPERVISOR_TIMEOUT: Duration = Duration::from_secs(5);
 
-async fn supervisor_test_state() -> anyhow::Result<(
+type SupervisorTestState = (
     AppState,
     TaskService,
     mpsc::Receiver<TaskCommand>,
     mpsc::Receiver<WebhookEvent>,
-)> {
+);
+
+async fn supervisor_test_state() -> anyhow::Result<SupervisorTestState> {
+    supervisor_state_with_capacity(1).await
+}
+
+async fn supervisor_state_with_capacity(capacity: usize) -> anyhow::Result<SupervisorTestState> {
     let (state, _fs_events) = task_app_state().await?;
     let (webhooks, events) = mpsc::channel(8);
     let state = state.with_webhook_sender(webhooks);
-    let (service, commands) = TaskService::channel(state.clone(), 1);
+    let (service, commands) = TaskService::channel(state.clone(), capacity);
     Ok((state, service, commands, events))
 }
 
@@ -1755,6 +1761,155 @@ async fn non_shutdown_undelivered_settlement_preserves_committed_user_cancel() -
         timeout(SUPERVISOR_TIMEOUT, dispatch).await??,
         Err(AppError::InternalError(_))
     ));
+    let result = terminal_result(&state, &service, id).await?;
+    assert_user_cancelled(&result, &mut events, id, key, started_at)?;
+    Ok(())
+}
+
+enum CancelDrain {
+    Pending,
+    TimedOut,
+}
+
+type PendingDispatch = (
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<AppResult<StartTaskResult>>,
+);
+
+async fn start_pending_stop_pair(
+    service: &TaskService,
+    task_ids: [&str; 2],
+    registered: bool,
+) -> anyhow::Result<Vec<PendingDispatch>> {
+    let mut pending = Vec::new();
+    for task_id in task_ids {
+        if registered {
+            dispatch_started(service, task_id).await?;
+            continue;
+        }
+        let (persisted, resume) = service.arm_after_persist_gate();
+        let producer = service.clone();
+        let task_id = task_id.to_owned();
+        let dispatch = tokio::spawn(async move { producer.dispatch_by_id(&task_id).await });
+        timeout(SUPERVISOR_TIMEOUT, persisted).await??;
+        pending.push((resume, dispatch));
+    }
+    assert_eq!(service.claimed_keys().len(), if registered { 2 } else { 0 });
+    Ok(pending)
+}
+
+async fn check_pending_stop_settlement(registered: bool, drain: CancelDrain) -> anyhow::Result<()> {
+    let (state, service, commands, mut events) = supervisor_state_with_capacity(2).await?;
+    let id = library_refresh_id(&service).await?;
+    let key = tasks::REFRESH_LIBRARY_TASK_KEY;
+    let sibling = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    let pending = start_pending_stop_pair(&service, [id.as_str(), sibling], registered).await?;
+    let started_at = assert_running_task(&service, &id).await?;
+    let sibling_start = assert_running_task(&service, sibling).await?;
+    let (committed, resume_stop) = service.arm_after_cancel_persist_gate();
+    let mut stop = Box::pin(service.request_cancel(&id));
+    wait_for_scan_stop_commit(&service, &mut stop, committed).await?;
+
+    match drain {
+        CancelDrain::Pending => service.stop_accepting(),
+        CancelDrain::TimedOut => {
+            service.begin_shutdown(Duration::from_millis(50)).await;
+        }
+    }
+    assert!(service.is_stopping());
+    assert!(!service.wait_for_cancels(Duration::ZERO).await);
+    let broadcast = matches!(drain, CancelDrain::TimedOut);
+    assert_eq!(*state.subscribe_job_shutdown().borrow(), broadcast);
+
+    // Settle both runs while delivery is still paused, through either queue owner.
+    drop(commands);
+    for (resume, dispatch) in pending {
+        assert!(resume.send(()).is_ok());
+        assert!(matches!(
+            timeout(SUPERVISOR_TIMEOUT, dispatch).await??,
+            Err(AppError::ServiceUnavailable(_))
+        ));
+    }
+    TaskSupervisor::settle_queued(&service);
+    let result = terminal_result(&state, &service, &id).await?;
+    let other = terminal_result(&state, &service, sibling).await?;
+    assert_eq!(other["StartTimeUtc"], json!(sibling_start));
+    assert_shutdown_result(&other);
+    assert_user_cancelled(&result, &mut events, &id, key, started_at)?;
+    assert_eq!(*state.subscribe_job_shutdown().borrow(), broadcast);
+    assert!(resume_stop.send(()).is_ok());
+    assert!(matches!(
+        timeout(SUPERVISOR_TIMEOUT, stop).await??,
+        tasks::CancelTaskResult::CancelRequested(cancelled) if cancelled == key
+    ));
+    assert!(service.wait_for_cancels(Duration::ZERO).await);
+    assert!(events.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn committed_user_stop_pending_past_shutdown_timeout_is_preserved() -> anyhow::Result<()> {
+    for registered in [true, false] {
+        check_pending_stop_settlement(registered, CancelDrain::TimedOut).await?;
+    }
+
+    // Also deliver to a live registration that has already received shutdown.
+    let (state, service, commands, mut events) = supervisor_test_state().await?;
+    let server = Arc::new(FakeServer::default());
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let supervisor = server.spawn(&service, commands, shutdown);
+    let id = library_refresh_id(&service).await?;
+    let key = tasks::REFRESH_LIBRARY_TASK_KEY;
+    let started_at = start_scan(&service, &server, &id).await?;
+    let (committed, resume_stop) = service.arm_after_cancel_persist_gate();
+    let mut stop = Box::pin(service.request_cancel(&id));
+    wait_for_scan_stop_commit(&service, &mut stop, committed).await?;
+    assert_eq!(service.begin_shutdown(Duration::from_millis(50)).await, 1);
+    timeout(SUPERVISOR_TIMEOUT, server.scan_cancelled.notified()).await?;
+    assert!(resume_stop.send(()).is_ok());
+    assert!(matches!(
+        timeout(SUPERVISOR_TIMEOUT, stop).await??,
+        tasks::CancelTaskResult::CancelRequested(cancelled) if cancelled == key
+    ));
+    // A second, clean drain must not clear the original timeout.
+    assert_eq!(service.begin_shutdown(SUPERVISOR_TIMEOUT).await, 0);
+    server.finish_scan.notify_one();
+    timeout(SUPERVISOR_TIMEOUT, supervisor).await??;
+    let result = terminal_result(&state, &service, &id).await?;
+    assert_user_cancelled(&result, &mut events, &id, key, started_at)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn undelivered_settlement_during_pre_broadcast_cancel_drain_preserves_user_cancel()
+-> anyhow::Result<()> {
+    for registered in [false, true] {
+        check_pending_stop_settlement(registered, CancelDrain::Pending).await?;
+    }
+
+    // A pre-broadcast queued write must keep its decision even if recovery runs
+    // after a clean drain, when a fresh shutdown snapshot would override the stop.
+    let (state, service, _commands, mut events) = supervisor_test_state().await?;
+    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    dispatch_started(&service, id).await?;
+    let started_at = assert_running_task(&service, id).await?;
+    assert!(matches!(
+        tasks::request_cancel(service.db(), id).await?,
+        tasks::CancelTaskResult::CancelRequested(cancelled) if cancelled == key
+    ));
+    let (retry_ready, resume_retry) = service.arm_retry_worker_gate();
+    for _ in 0..=super::supervisor::TASK_COMPLETION_RETRY_DELAYS.len() {
+        service.fail_next_settlement("terminal write failure");
+    }
+    service.stop_accepting();
+    TaskSupervisor::settle_queued(&service);
+    timeout(SUPERVISOR_TIMEOUT, retry_ready).await??;
+    assert!(!*state.subscribe_job_shutdown().borrow());
+    assert_eq!(service.begin_shutdown(SUPERVISOR_TIMEOUT).await, 1);
+    assert!(resume_retry.send(()).is_ok());
     let result = terminal_result(&state, &service, id).await?;
     assert_user_cancelled(&result, &mut events, id, key, started_at)?;
     Ok(())

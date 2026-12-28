@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 use tracing::{error, warn};
 
 use super::execution::TaskExecution;
-use super::service::ClaimedTask;
+use super::service::{ClaimedTask, should_emit_supervised_webhook};
 use super::{
     ScanHandle, ServerTaskHooks, TaskCommand, TaskCompletion, TaskCompletionStatus, TaskService,
 };
@@ -66,8 +66,7 @@ impl TaskSupervisor {
                         tokio::time::sleep,
                     )
                     .await;
-                    let reason = *claim.cancel_rx.borrow();
-                    finish_scheduled_task(&service, &key, claim, outcome, reason).await;
+                    finish_scheduled_task(&service, &key, claim, outcome, None).await;
                 });
             }
         })
@@ -80,18 +79,17 @@ impl TaskSupervisor {
             };
             let service = service.clone();
             tokio::spawn(async move {
-                let reason = claim
-                    .cancel_rx
-                    .borrow()
-                    .unwrap_or(CancelReason::ServerShutdown);
-                finish_scheduled_task(&service, &key, claim, Ok(()), Some(reason)).await;
+                finish_scheduled_task(
+                    &service,
+                    &key,
+                    claim,
+                    Ok(()),
+                    Some(CancelReason::ServerShutdown),
+                )
+                .await;
             });
         }
     }
-}
-
-pub(super) fn should_emit_supervised_webhook(reason: Option<CancelReason>) -> bool {
-    reason != Some(CancelReason::ServerShutdown)
 }
 
 pub(super) fn emit_task_completion_webhook(state: &AppState, completion: TaskCompletion) {
@@ -200,8 +198,10 @@ async fn finish_scheduled_task(
     key: &str,
     claim: ClaimedTask,
     outcome: Result<(), String>,
-    reason: Option<CancelReason>,
+    fallback_reason: Option<CancelReason>,
 ) {
+    let snapshot = service.shutdown_snapshot();
+    let reason = (*claim.cancel_rx.borrow()).or(fallback_reason);
     if reason.is_none()
         && let Err(error) = &outcome
     {
@@ -211,14 +211,22 @@ async fn finish_scheduled_task(
     let completion = retry_task_completion_write(
         key,
         &TASK_COMPLETION_RETRY_DELAYS,
-        || service.try_persist_supervised_completion(key, started_at, &outcome, reason),
+        || {
+            service.try_persist_supervised_completion(
+                key,
+                started_at,
+                &outcome,
+                reason,
+                snapshot.preserve_user_stop,
+            )
+        },
         tokio::time::sleep,
     )
     .await;
     match completion {
         Ok(completion) => {
             if let Some(completion) = completion
-                && should_emit_supervised_webhook(reason)
+                && should_emit_supervised_webhook(reason, snapshot.preserve_user_stop, &completion)
             {
                 emit_task_completion_webhook(service.app_state(), completion);
             }
@@ -228,7 +236,13 @@ async fn finish_scheduled_task(
         }
         Err(error) => {
             error!(task_key = %key, %started_at, %error, "Deferring scheduled task completion");
-            service.retain_failed_supervised_settlement(key.to_owned(), claim, outcome, reason);
+            service.retain_failed_supervised_settlement(
+                key.to_owned(),
+                claim,
+                outcome,
+                reason,
+                snapshot.preserve_user_stop,
+            );
         }
     }
 }

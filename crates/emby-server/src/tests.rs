@@ -2840,15 +2840,111 @@ async fn full_scan_respects_tripped_realtime_delete_breaker_below_min_items() ->
     Ok(())
 }
 
+fn shutdown_test_state() -> anyhow::Result<AppState> {
+    let url = "postgres://localhost:1/unused";
+    let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy(url)?;
+    let config = server_test_config(Path::new("."), url.into());
+    let (state, _, _) = AppState::new(pool, config, mpsc::channel(1).0, None);
+    Ok(state)
+}
+
+#[tokio::test]
+async fn shutdown_stops_task_admission_before_signalling_producers() -> anyhow::Result<()> {
+    let state = shutdown_test_state()?;
+    let wiring = linlang_server::wiring::build_task_wiring(&state);
+    let service = wiring.service.clone();
+    let (task_shutdown_tx, mut task_shutdown_rx) = watch::channel(false);
+    let (closed, receiver_closed) = tokio::sync::oneshot::channel();
+    let observer = tokio::spawn(async move {
+        task_shutdown_rx.changed().await?;
+        let stopping = service.is_stopping();
+        drop(wiring.commands);
+        let _ = closed.send(());
+        Ok::<_, watch::error::RecvError>(stopping)
+    });
+    // Hold the cancellation future until the receiver has closed. Its own
+    // stop_accepting call must not be what makes this observation succeed.
+    let drain = async {
+        let _ = receiver_closed.await;
+        wiring.service.begin_shutdown(Duration::ZERO).await
+    };
+    let shutdown = begin_server_shutdown(&wiring.service, &task_shutdown_tx, drain, async {});
+    tokio::time::timeout(Duration::from_secs(1), shutdown).await?;
+    let observed_stopping = observer.await??;
+    assert!(observed_stopping);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_cancellation_drain_shares_producer_and_total_shutdown_budgets()
+-> anyhow::Result<()> {
+    assert!(TASK_CANCEL_SHUTDOWN_DRAIN_TIMEOUT <= ACTIVE_JOB_SHUTDOWN_TIMEOUT);
+    assert!(WORKER_SHUTDOWN_FLUSH_TIMEOUT - ACTIVE_JOB_SHUTDOWN_TIMEOUT >= Duration::from_secs(2));
+
+    let state = shutdown_test_state()?;
+    let wiring = linlang_server::wiring::build_task_wiring(&state);
+    let (task_shutdown_tx, _task_shutdown_rx) = watch::channel(false);
+    let (worker_shutdown_tx, mut worker_shutdown_rx) = watch::channel(false);
+    let scheduler = tokio::spawn(std::future::pending());
+    let supervisor = tokio::spawn(std::future::pending());
+    let worker = tokio::spawn(std::future::pending());
+    let abort_worker = worker.abort_handle();
+    let cancel_timeout = Duration::from_millis(150);
+    let producer_timeout = Duration::from_millis(450);
+    let total_timeout = Duration::from_millis(750);
+    let before = tokio::time::Instant::now();
+    let started = begin_server_shutdown(
+        &wiring.service,
+        &task_shutdown_tx,
+        tokio::time::sleep(cancel_timeout),
+        async {},
+    )
+    .await;
+    assert!(before.elapsed() >= cancel_timeout);
+    let budgets = ShutdownBudgets {
+        started,
+        producer_timeout,
+        total_timeout,
+    };
+    let drain = drain_jobs_and_flush_workers_with_budgets(
+        &state,
+        &wiring.service,
+        scheduler,
+        supervisor,
+        worker_shutdown_tx,
+        [("stalled", worker)],
+        &budgets,
+    );
+    let observe_flush = async {
+        worker_shutdown_rx.changed().await?;
+        assert!(budgets.flush_budget() >= total_timeout - producer_timeout);
+        Ok::<_, watch::error::RecvError>(before.elapsed())
+    };
+    let ((), signalled) = tokio::join!(drain, observe_flush);
+    let elapsed = before.elapsed();
+    abort_worker.abort();
+    let signalled = signalled?;
+    // Allow timer jitter, but never an extra cancellation drain.
+    let slack = cancel_timeout / 2;
+    assert!(
+        signalled >= producer_timeout && signalled < producer_timeout + slack,
+        "workers signalled after {signalled:?}"
+    );
+    assert!(
+        elapsed >= total_timeout && elapsed < total_timeout + slack,
+        "shutdown completed after {elapsed:?}"
+    );
+    // Observing the watch notification may lag the start of the flush.
+    assert!(elapsed - signalled + slack >= total_timeout - producer_timeout);
+    Ok(())
+}
+
 #[tokio::test]
 async fn shutdown_waits_for_scheduler_and_final_webhook_before_flushing() -> anyhow::Result<()> {
     use emby_core::webhook::{TaskWebhookKind, WebhookEvent};
     use tokio::sync::oneshot;
 
-    let url = "postgres://localhost:1/unused";
-    let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy(url)?;
-    let config = server_test_config(Path::new("."), url.into());
-    let (state, _, _) = AppState::new(pool, config, mpsc::channel(1).0, None);
+    let state = shutdown_test_state()?;
     let (webhooks, mut events) = mpsc::channel(1);
     let state = state.with_webhook_sender(webhooks);
     let (stop, mut stopping) = watch::channel(false);
@@ -2886,6 +2982,7 @@ async fn shutdown_waits_for_scheduler_and_final_webhook_before_flushing() -> any
         supervisor,
         stop,
         [("webhooks", worker)],
+        tokio::time::Instant::now(),
     );
     tokio::time::timeout(Duration::from_secs(1), shutdown).await?;
     observed_exit.try_recv()?;

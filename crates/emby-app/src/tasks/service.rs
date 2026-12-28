@@ -59,8 +59,14 @@ struct TaskServiceInner {
     settlement_notify: Arc<Notify>,
     claiming: ActiveJobTracker,
     cancelling: ActiveJobTracker,
+    pre_shutdown_cancel_unresolved: AtomicBool,
     stopping_flag: AtomicBool,
     stopping: watch::Sender<bool>,
+}
+
+pub(super) struct ShutdownSnapshot {
+    pub(super) stopping: bool,
+    pub(super) preserve_user_stop: bool,
 }
 
 #[cfg(test)]
@@ -177,42 +183,57 @@ pub(super) enum SettlementKind {
     Supervised {
         outcome: Result<(), String>,
         reason: Option<CancelReason>,
+        preserve_user_stop: bool,
     },
 }
 
-impl SettlementKind {
-    fn should_emit_webhook(
-        &self,
-        cancel_reason: Option<CancelReason>,
-        completion: &tasks::TaskCompletion,
-    ) -> bool {
-        match self {
-            Self::Undelivered { .. } => match cancel_reason {
-                Some(CancelReason::ServerShutdown) => false,
-                Some(CancelReason::UserRequested) => true,
-                // A stop may have committed before its in-memory signal arrived.
-                None => completion.error_message.is_none(),
-            },
-            Self::Supervised { reason, .. } => {
-                super::supervisor::should_emit_supervised_webhook(*reason)
-            }
-        }
-    }
-}
-
+#[derive(Clone, Copy)]
 enum TerminalWrite<'a> {
     WorkerExit(Option<&'a str>),
     CancelPreservingUserStop(Option<&'a str>),
     ServerShutdown,
 }
 
-impl TerminalWrite<'_> {
-    fn cancelled(reason: CancelReason) -> Self {
+impl<'a> TerminalWrite<'a> {
+    fn cancelled(reason: CancelReason, preserve_user_stop: bool) -> Self {
         match reason {
             CancelReason::UserRequested => Self::CancelPreservingUserStop(None),
+            CancelReason::ServerShutdown if preserve_user_stop => {
+                Self::CancelPreservingUserStop(Some(SERVER_SHUTDOWN_SETTLEMENT))
+            }
             CancelReason::ServerShutdown => Self::ServerShutdown,
         }
     }
+
+    fn supervised(
+        outcome: &'a Result<(), String>,
+        reason: Option<CancelReason>,
+        preserve_user_stop: bool,
+    ) -> Self {
+        match reason {
+            Some(reason) => Self::cancelled(reason, preserve_user_stop),
+            None => Self::WorkerExit(outcome.as_ref().err().map(String::as_str)),
+        }
+    }
+
+    fn should_emit_webhook(self, completion: &tasks::TaskCompletion) -> bool {
+        match self {
+            Self::WorkerExit(_) | Self::CancelPreservingUserStop(None) => true,
+            // The locked row decides whether a user stop beat the fallback error.
+            Self::CancelPreservingUserStop(Some(_)) => completion.error_message.is_none(),
+            Self::ServerShutdown => false,
+        }
+    }
+}
+
+pub(super) fn should_emit_supervised_webhook(
+    reason: Option<CancelReason>,
+    preserve_user_stop: bool,
+    completion: &tasks::TaskCompletion,
+) -> bool {
+    reason.is_none_or(|reason| {
+        TerminalWrite::cancelled(reason, preserve_user_stop).should_emit_webhook(completion)
+    })
 }
 
 // Publish the entry before waking the worker, including on a dropped write.
@@ -271,6 +292,7 @@ impl TaskService {
             settlement_notify: Arc::new(Notify::new()),
             claiming: ActiveJobTracker::new(),
             cancelling: ActiveJobTracker::new(),
+            pre_shutdown_cancel_unresolved: AtomicBool::new(false),
             stopping_flag: AtomicBool::new(false),
             stopping,
         });
@@ -297,10 +319,25 @@ impl TaskService {
         self.inner.state.subscribe_job_shutdown()
     }
 
-    pub(crate) fn is_stopping(&self) -> bool {
+    /// Whether shutdown has closed admission for new claims and cancellation requests.
+    pub fn is_stopping(&self) -> bool {
         self.inner.stopping_flag.load(Ordering::SeqCst)
             || *self.inner.stopping.borrow()
             || *self.inner.state.subscribe_job_shutdown().borrow()
+    }
+
+    pub(super) fn shutdown_snapshot(&self) -> ShutdownSnapshot {
+        // Read the broadcast first. A timeout is published before that signal.
+        let shutdown_broadcast = *self.inner.state.subscribe_job_shutdown().borrow();
+        let unresolved = self
+            .inner
+            .pre_shutdown_cancel_unresolved
+            .load(Ordering::SeqCst);
+        let stopping = self.is_stopping();
+        ShutdownSnapshot {
+            stopping,
+            preserve_user_stop: !shutdown_broadcast || unresolved,
+        }
     }
 
     fn ensure_accepting_claims(&self) -> AppResult<()> {
@@ -336,7 +373,13 @@ impl TaskService {
     /// Give accepted stops a bounded chance to deliver their reason before the broadcast.
     pub async fn begin_shutdown(&self, cancel_drain_timeout: Duration) -> usize {
         self.stop_accepting();
-        let _ = self.wait_for_cancels(cancel_drain_timeout).await;
+        let drained = self.wait_for_cancels(cancel_drain_timeout).await;
+        if !drained {
+            // A later successful drain cannot rule out a stop committed before this broadcast.
+            self.inner
+                .pre_shutdown_cancel_unresolved
+                .store(true, Ordering::SeqCst);
+        }
         self.inner
             .state
             .cancel_all_jobs(CancelReason::ServerShutdown)
@@ -600,40 +643,11 @@ impl TaskService {
         started_at: DateTime<Utc>,
         outcome: &Result<(), String>,
         reason: Option<CancelReason>,
+        preserve_user_stop: bool,
     ) -> AppResult<Option<tasks::TaskCompletion>> {
-        let write = match reason {
-            Some(reason) => TerminalWrite::cancelled(reason),
-            None => TerminalWrite::WorkerExit(outcome.as_ref().err().map(String::as_str)),
-        };
+        let write = TerminalWrite::supervised(outcome, reason, preserve_user_stop);
         self.try_persist_terminal_write(key, started_at, write)
             .await
-    }
-
-    async fn try_persist_pending(
-        &self,
-        key: &PendingRunKey,
-        kind: &SettlementKind,
-        cancel_reason: Option<CancelReason>,
-    ) -> AppResult<Option<tasks::TaskCompletion>> {
-        match kind {
-            SettlementKind::Undelivered { default_error } => {
-                let write = match cancel_reason {
-                    Some(reason) => TerminalWrite::cancelled(reason),
-                    None => TerminalWrite::CancelPreservingUserStop(*default_error),
-                };
-                self.try_persist_terminal_write(&key.task_key, key.started_at, write)
-                    .await
-            }
-            SettlementKind::Supervised { outcome, reason } => {
-                self.try_persist_supervised_completion(
-                    &key.task_key,
-                    key.started_at,
-                    outcome,
-                    *reason,
-                )
-                .await
-            }
-        }
     }
 
     fn defer_settlement(&self, key: PendingRunKey, pending: PendingSettlement) {
@@ -647,6 +661,7 @@ impl TaskService {
         claim: ClaimedTask,
         outcome: Result<(), String>,
         reason: Option<CancelReason>,
+        preserve_user_stop: bool,
     ) {
         let key = PendingRunKey {
             task_key,
@@ -654,7 +669,11 @@ impl TaskService {
         };
         let pending = PendingSettlement {
             claim,
-            kind: SettlementKind::Supervised { outcome, reason },
+            kind: SettlementKind::Supervised {
+                outcome,
+                reason,
+                preserve_user_stop,
+            },
             _pending_guard: self.inner.pending_settlement_tracker.track(),
         };
         self.defer_settlement(key, pending);
@@ -677,10 +696,27 @@ impl TaskService {
             return Ok(false);
         };
         // Use the same cancellation snapshot for the write and its webhook decision.
-        let cancel_reason = (*entry.claim.cancel_rx.borrow())
-            .or_else(|| self.is_stopping().then_some(CancelReason::ServerShutdown));
+        let write = match &entry.kind {
+            SettlementKind::Undelivered { default_error } => {
+                // A clean broadcast guarantees that accepted stops have been
+                // delivered. Read the reason after observing that guarantee.
+                let snapshot = self.shutdown_snapshot();
+                let cancel_reason = *entry.claim.cancel_rx.borrow();
+                let effective_reason = cancel_reason
+                    .or_else(|| snapshot.stopping.then_some(CancelReason::ServerShutdown));
+                match effective_reason {
+                    Some(reason) => TerminalWrite::cancelled(reason, snapshot.preserve_user_stop),
+                    None => TerminalWrite::CancelPreservingUserStop(*default_error),
+                }
+            }
+            SettlementKind::Supervised {
+                outcome,
+                reason,
+                preserve_user_stop,
+            } => TerminalWrite::supervised(outcome, *reason, *preserve_user_stop),
+        };
         let completion = self
-            .try_persist_pending(&guard.key, &entry.kind, cancel_reason)
+            .try_persist_terminal_write(&guard.key.task_key, guard.key.started_at, write)
             .await
             .inspect_err(|error| {
                 tracing::error!(
@@ -692,7 +728,7 @@ impl TaskService {
             })?;
         let updated = completion.is_some();
         if let Some(completion) = completion
-            && entry.kind.should_emit_webhook(cancel_reason, &completion)
+            && write.should_emit_webhook(&completion)
         {
             super::supervisor::emit_task_completion_webhook(self.app_state(), completion);
         }
@@ -940,7 +976,12 @@ impl TaskService {
             Arc::as_ptr(&self.inner) as usize,
         )
         .await;
-        if self.record_user_cancel(&run) == CancelDelivery::ShutdownWon {
+        if self.record_user_cancel(&run) == CancelDelivery::ShutdownWon
+            && !self
+                .inner
+                .pre_shutdown_cancel_unresolved
+                .load(Ordering::SeqCst)
+        {
             return Err(stopping_error());
         }
         Ok(if first_request {

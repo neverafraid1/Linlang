@@ -26,6 +26,13 @@
       "environment": "TEST_DATABASE_URL",
       "kind": "pg18",
       "package": "emby-app",
+      "test": "tasks::pg18::committed_user_stop_pending_past_shutdown_timeout_is_preserved"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
       "test": "tasks::pg18::delayed_cancel_ack_does_not_cancel_restarted_run"
     },
     {
@@ -146,6 +153,13 @@
       "kind": "pg18",
       "package": "emby-app",
       "test": "tasks::pg18::task_supervisor_ignores_command_already_settled_by_shutdown"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::undelivered_settlement_during_pre_broadcast_cancel_drain_preserves_user_cancel"
     },
     {
       "ci_group": "app",

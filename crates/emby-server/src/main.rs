@@ -711,13 +711,16 @@ async fn main() {
         shutdown_signal(control).await;
         let _ = shutdown_tx.send(());
     });
-    let (result, ()) = tokio::join!(async { server.await }, async {
+    let (result, started) = tokio::join!(async { server.await }, async {
         let _ = shutdown_rx.await;
-        let _ = task_shutdown_tx.send(true);
-        tokio::join!(
-            task_service.begin_shutdown(TASK_CANCEL_SHUTDOWN_DRAIN_TIMEOUT),
+        let cancel_timeout = TASK_CANCEL_SHUTDOWN_DRAIN_TIMEOUT.min(ACTIVE_JOB_SHUTDOWN_TIMEOUT);
+        begin_server_shutdown(
+            &task_service,
+            &task_shutdown_tx,
+            task_service.begin_shutdown(cancel_timeout),
             transcode_manager.shutdown_all(),
-        );
+        )
+        .await
     });
     if let Err(error) = result {
         error!("Server error: {error}");
@@ -730,6 +733,7 @@ async fn main() {
         supervisor,
         worker_shutdown_tx,
         flush_handles,
+        started,
     )
     .await;
 
@@ -809,6 +813,26 @@ const TASK_CANCEL_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const ACTIVE_JOB_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const WORKER_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
+async fn begin_server_shutdown(
+    tasks: &emby_app::tasks::TaskService,
+    task_shutdown_tx: &watch::Sender<bool>,
+    cancel_drain: impl Future,
+    shutdown_media: impl Future<Output = ()>,
+) -> tokio::time::Instant {
+    let started = tokio::time::Instant::now();
+    // The supervisor can drop the receiver as soon as either stop signal fires.
+    tasks.stop_accepting();
+    let _ = task_shutdown_tx.send(true);
+    tokio::join!(
+        async {
+            cancel_drain.await;
+            TaskSupervisor::settle_queued(tasks);
+        },
+        shutdown_media
+    );
+    started
+}
+
 async fn stop_task_producer(
     name: &'static str,
     mut handle: tokio::task::JoinHandle<()>,
@@ -845,31 +869,64 @@ async fn drain_jobs_and_flush_workers(
     supervisor: tokio::task::JoinHandle<()>,
     worker_shutdown_tx: watch::Sender<bool>,
     flush_handles: impl IntoIterator<Item = (&'static str, tokio::task::JoinHandle<()>)>,
+    started: tokio::time::Instant,
 ) {
-    let started = tokio::time::Instant::now();
-    let deadline = started + ACTIVE_JOB_SHUTDOWN_TIMEOUT;
-    tasks.stop_accepting();
-    TaskSupervisor::settle_queued(tasks);
+    drain_jobs_and_flush_workers_with_budgets(
+        state,
+        tasks,
+        scheduler,
+        supervisor,
+        worker_shutdown_tx,
+        flush_handles,
+        &ShutdownBudgets {
+            started,
+            producer_timeout: ACTIVE_JOB_SHUTDOWN_TIMEOUT,
+            total_timeout: WORKER_SHUTDOWN_FLUSH_TIMEOUT,
+        },
+    )
+    .await;
+}
+
+struct ShutdownBudgets {
+    started: tokio::time::Instant,
+    producer_timeout: Duration,
+    total_timeout: Duration,
+}
+
+impl ShutdownBudgets {
+    fn flush_budget(&self) -> Duration {
+        // Reserve at least two seconds for consumers even when a producer stalls.
+        self.total_timeout - self.started.elapsed().min(self.producer_timeout)
+    }
+}
+
+async fn drain_jobs_and_flush_workers_with_budgets(
+    state: &AppState,
+    tasks: &emby_app::tasks::TaskService,
+    scheduler: tokio::task::JoinHandle<()>,
+    supervisor: tokio::task::JoinHandle<()>,
+    worker_shutdown_tx: watch::Sender<bool>,
+    flush_handles: impl IntoIterator<Item = (&'static str, tokio::task::JoinHandle<()>)>,
+    budgets: &ShutdownBudgets,
+) {
+    let deadline = budgets.started + budgets.producer_timeout;
     tokio::join!(
         stop_task_producer("scheduler", scheduler, deadline),
         stop_task_producer("supervisor", supervisor, deadline),
     );
-    let remaining = ACTIVE_JOB_SHUTDOWN_TIMEOUT.saturating_sub(started.elapsed());
-    drain_task_requests(tasks, remaining).await;
+    let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
+    drain_task_requests(tasks, remaining()).await;
     TaskSupervisor::settle_queued(tasks);
-    let remaining = ACTIVE_JOB_SHUTDOWN_TIMEOUT.saturating_sub(started.elapsed());
-    if !state.wait_for_active_jobs(remaining).await {
+    if !state.wait_for_active_jobs(remaining()).await {
         warn!(
-            timeout_secs = ACTIVE_JOB_SHUTDOWN_TIMEOUT.as_secs(),
+            timeout_secs = budgets.producer_timeout.as_secs(),
             "Timed out waiting for active jobs to persist terminal state during shutdown"
         );
     }
 
-    // Keep consumers alive for final webhooks and activity, reserving at least
-    // two seconds for their flush even when a producer stalls.
+    // Keep consumers alive for final webhooks and activity.
     let _ = worker_shutdown_tx.send(true);
-    let flush_budget =
-        WORKER_SHUTDOWN_FLUSH_TIMEOUT - started.elapsed().min(ACTIVE_JOB_SHUTDOWN_TIMEOUT);
+    let flush_budget = budgets.flush_budget();
     let flush_workers = async {
         let tasks = flush_handles.into_iter().map(|(worker, handle)| async move {
             if let Err(error) = handle.await {

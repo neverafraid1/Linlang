@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::collections::VecDeque;
 #[cfg(test)]
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -59,6 +59,8 @@ struct TaskServiceInner {
     settlement_notify: Arc<Notify>,
     claiming: ActiveJobTracker,
     cancelling: ActiveJobTracker,
+    db_cancels_in_flight: AtomicUsize,
+    cancel_db_closed: AtomicBool,
     pre_shutdown_cancel_unresolved: AtomicBool,
     stopping_flag: AtomicBool,
     stopping: watch::Sender<bool>,
@@ -135,6 +137,23 @@ enum CancelDelivery {
     UserWon,
     ShutdownWon,
     Retired,
+}
+
+struct DbCancelGuard<'a> {
+    count: &'a AtomicUsize,
+}
+
+impl<'a> DbCancelGuard<'a> {
+    fn enter(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self { count }
+    }
+}
+
+impl Drop for DbCancelGuard<'_> {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 struct RunCancellationGuard {
@@ -292,6 +311,8 @@ impl TaskService {
             settlement_notify: Arc::new(Notify::new()),
             claiming: ActiveJobTracker::new(),
             cancelling: ActiveJobTracker::new(),
+            db_cancels_in_flight: AtomicUsize::new(0),
+            cancel_db_closed: AtomicBool::new(false),
             pre_shutdown_cancel_unresolved: AtomicBool::new(false),
             stopping_flag: AtomicBool::new(false),
             stopping,
@@ -375,10 +396,14 @@ impl TaskService {
         self.stop_accepting();
         let drained = self.wait_for_cancels(cancel_drain_timeout).await;
         if !drained {
-            // A later successful drain cannot rule out a stop committed before this broadcast.
-            self.inner
-                .pre_shutdown_cancel_unresolved
-                .store(true, Ordering::SeqCst);
+            // Close the pre-broadcast DB window before checking who already entered it.
+            self.inner.cancel_db_closed.store(true, Ordering::SeqCst);
+            if self.inner.db_cancels_in_flight.load(Ordering::SeqCst) > 0 {
+                // A later successful drain cannot rule out a stop committed before this broadcast.
+                self.inner
+                    .pre_shutdown_cancel_unresolved
+                    .store(true, Ordering::SeqCst);
+            }
         }
         self.inner
             .state
@@ -957,6 +982,16 @@ impl TaskService {
         result_rx.await.map_err(|_| worker_unavailable())?
     }
 
+    fn enter_db_cancel(&self) -> AppResult<DbCancelGuard<'_>> {
+        let guard = DbCancelGuard::enter(&self.inner.db_cancels_in_flight);
+        if self.inner.cancel_db_closed.load(Ordering::SeqCst)
+            || *self.inner.state.subscribe_job_shutdown().borrow()
+        {
+            return Err(stopping_error());
+        }
+        Ok(guard)
+    }
+
     async fn cancel_by_id(&self, id: &str) -> AppResult<tasks::CancelTaskResult> {
         tasks::ensure_builtin_tasks(self.db()).await?;
         if self.is_stopping() {
@@ -964,6 +999,7 @@ impl TaskService {
         }
         #[cfg(test)]
         Self::wait_at_gate(&BEFORE_CANCEL_DB_GATES, Arc::as_ptr(&self.inner) as usize).await;
+        let _db_cancel = self.enter_db_cancel()?;
         let (run, first_request) = match tasks::request_cancel_returning_run(self.db(), id).await? {
             CancelTaskRunResult::CancelRequested(run) => (run, true),
             CancelTaskRunResult::AlreadyCancelling(run) => (run, false),

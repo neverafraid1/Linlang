@@ -1647,7 +1647,7 @@ async fn late_in_flight_stop_after_shutdown_cannot_override_pre_registration_shu
         timeout(SUPERVISOR_TIMEOUT, stop).await??,
         Err(AppError::ServiceUnavailable(_))
     ));
-    assert!(tasks::is_cancelling(service.db(), key).await?);
+    assert!(!tasks::is_cancelling(service.db(), key).await?);
     assert!(service.claimed_keys().is_empty());
     assert!(resume_claim.send(()).is_ok());
     let outcome = timeout(SUPERVISOR_TIMEOUT, dispatch).await??;
@@ -1659,6 +1659,89 @@ async fn late_in_flight_stop_after_shutdown_cannot_override_pre_registration_shu
     assert_eq!(result["StartTimeUtc"], json!(started_at));
     assert_shutdown_result(&result);
     assert!(events.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn pre_db_stop_pending_past_shutdown_timeout_cannot_override_shutdown() -> anyhow::Result<()>
+{
+    for registered in [true, false] {
+        let (state, service, mut commands, events) = supervisor_test_state().await?;
+        let (id, started_at) = if registered {
+            let server = Arc::new(FakeServer::default());
+            let id = library_refresh_id(&service).await?;
+            let key = tasks::REFRESH_LIBRARY_TASK_KEY;
+            let (_shutdown_tx, shutdown) = watch::channel(false);
+            let supervisor = server.spawn(&service, commands, shutdown);
+            let started_at = start_scan(&service, &server, &id).await?;
+            check_pre_db_stop_timeout(&service, &id, key, started_at, Some(&server)).await?;
+            server.finish_scan.notify_one();
+            timeout(SUPERVISOR_TIMEOUT, supervisor).await??;
+            (id, started_at)
+        } else {
+            let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+            let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+            let (persisted, resume_claim) = service.arm_after_persist_gate();
+            let producer = service.clone();
+            let dispatch = tokio::spawn(async move { producer.dispatch_by_id(id).await });
+            timeout(SUPERVISOR_TIMEOUT, persisted).await??;
+            let started_at = assert_running_task(&service, id).await?;
+            assert!(service.claimed_keys().is_empty());
+            assert!(!service.wait_for_claims(Duration::ZERO).await);
+            check_pre_db_stop_timeout(&service, id, key, started_at, None).await?;
+            assert!(resume_claim.send(()).is_ok());
+            let outcome = timeout(SUPERVISOR_TIMEOUT, dispatch).await??;
+            assert_eq!(outcome?, StartTaskResult::Started);
+            assert!(service.wait_for_claims(SUPERVISOR_TIMEOUT).await);
+            TaskSupervisor::settle_queued(&service);
+            assert_eq!(commands.try_recv()?.task_key, key);
+            (id.to_owned(), started_at)
+        };
+
+        let result = terminal_result(&state, &service, &id).await?;
+        assert_eq!(result["StartTimeUtc"], json!(started_at));
+        assert_shutdown_result(&result);
+        assert!(events.is_empty());
+    }
+    Ok(())
+}
+
+async fn check_pre_db_stop_timeout(
+    service: &TaskService,
+    id: &str,
+    key: &str,
+    started_at: DateTime<Utc>,
+    server: Option<&FakeServer>,
+) -> anyhow::Result<()> {
+    let state = service.app_state();
+    let (before_db, resume_stop) = service.arm_before_cancel_db_gate();
+    let canceller = service.clone();
+    let task_id = id.to_owned();
+    let stop = tokio::spawn(async move { canceller.request_cancel(&task_id).await });
+    timeout(SUPERVISOR_TIMEOUT, before_db).await??;
+    assert_eq!(assert_running_task(service, id).await?, started_at);
+
+    service.begin_shutdown(Duration::ZERO).await;
+    assert!(*state.subscribe_job_shutdown().borrow());
+    assert!(!service.wait_for_cancels(Duration::ZERO).await);
+    if let Some(server) = server {
+        timeout(SUPERVISOR_TIMEOUT, server.scan_cancelled.notified()).await?;
+    }
+    assert!(resume_stop.send(()).is_ok());
+    assert!(matches!(
+        timeout(SUPERVISOR_TIMEOUT, stop).await??,
+        Err(AppError::ServiceUnavailable(_))
+    ));
+    assert!(!tasks::is_cancelling(service.db(), key).await?);
+
+    // A write after the broadcast must not count as an unresolved pre-shutdown stop.
+    assert!(matches!(
+        tasks::request_cancel_returning_run(service.db(), id).await?,
+        tasks::CancelTaskRunResult::CancelRequested(run)
+            if run.key == key && run.started_at == started_at
+    ));
+    assert!(tasks::is_cancelling(service.db(), key).await?);
     Ok(())
 }
 

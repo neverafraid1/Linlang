@@ -2875,9 +2875,11 @@ async fn shutdown_stops_task_admission_before_signalling_producers() -> anyhow::
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stalled_cancellation_drain_shares_producer_and_total_shutdown_budgets()
 -> anyhow::Result<()> {
+    use tokio::sync::oneshot;
+
     assert!(TASK_CANCEL_SHUTDOWN_DRAIN_TIMEOUT <= ACTIVE_JOB_SHUTDOWN_TIMEOUT);
     assert!(WORKER_SHUTDOWN_FLUSH_TIMEOUT - ACTIVE_JOB_SHUTDOWN_TIMEOUT >= Duration::from_secs(2));
 
@@ -2892,50 +2894,73 @@ async fn stalled_cancellation_drain_shares_producer_and_total_shutdown_budgets()
     let cancel_timeout = Duration::from_millis(150);
     let producer_timeout = Duration::from_millis(450);
     let total_timeout = Duration::from_millis(750);
+    let tick = Duration::from_millis(1);
+    let (entered_tx, cancel_entered) = oneshot::channel();
+    let (release_cancel, release_rx) = oneshot::channel();
+    let cancel_drain = async {
+        assert!(entered_tx.send(()).is_ok());
+        assert!(release_rx.await.is_ok());
+    };
     let before = tokio::time::Instant::now();
-    let started = begin_server_shutdown(
-        &wiring.service,
-        &task_shutdown_tx,
-        tokio::time::sleep(cancel_timeout),
-        async {},
-    )
-    .await;
-    assert!(before.elapsed() >= cancel_timeout);
+    let begin = begin_server_shutdown(&wiring.service, &task_shutdown_tx, cancel_drain, async {});
+    let (started, ()) = tokio::join!(begin, async {
+        assert!(cancel_entered.await.is_ok());
+        tokio::time::advance(cancel_timeout).await;
+        assert!(release_cancel.send(()).is_ok());
+    });
+    assert_eq!(started, before);
+    assert_eq!(tokio::time::Instant::now(), before + cancel_timeout);
+
     let budgets = ShutdownBudgets {
         started,
         producer_timeout,
         total_timeout,
     };
-    let drain = drain_jobs_and_flush_workers_with_budgets(
-        &state,
-        &wiring.service,
-        scheduler,
-        supervisor,
-        worker_shutdown_tx,
-        [("stalled", worker)],
-        &budgets,
-    );
-    let observe_flush = async {
-        worker_shutdown_rx.changed().await?;
-        assert!(budgets.flush_budget() >= total_timeout - producer_timeout);
-        Ok::<_, watch::error::RecvError>(before.elapsed())
+    let (done_tx, mut done_rx) = oneshot::channel();
+    let drain = async {
+        drain_jobs_and_flush_workers_with_budgets(
+            &state,
+            &wiring.service,
+            scheduler,
+            supervisor,
+            worker_shutdown_tx,
+            [("stalled", worker)],
+            &budgets,
+        )
+        .await;
+        let _ = done_tx.send(tokio::time::Instant::now());
     };
-    let ((), signalled) = tokio::join!(drain, observe_flush);
-    let elapsed = before.elapsed();
+    let drive_clock = async {
+        tokio::time::advance(producer_timeout - cancel_timeout - tick).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            tokio::time::Instant::now(),
+            before + producer_timeout - tick
+        );
+        assert!(!worker_shutdown_rx.has_changed()?);
+
+        tokio::time::advance(tick).await;
+        worker_shutdown_rx.changed().await?;
+        assert!(*worker_shutdown_rx.borrow());
+        assert_eq!(tokio::time::Instant::now(), before + producer_timeout);
+        assert_eq!(budgets.flush_budget(), total_timeout - producer_timeout);
+
+        tokio::time::advance(total_timeout - producer_timeout - tick).await;
+        tokio::task::yield_now().await;
+        assert_eq!(tokio::time::Instant::now(), before + total_timeout - tick);
+        assert!(matches!(
+            done_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        tokio::time::advance(tick).await;
+        assert_eq!(done_rx.await?, before + total_timeout);
+        Ok::<_, anyhow::Error>(())
+    };
+    let ((), observed) = tokio::join!(drain, drive_clock);
     abort_worker.abort();
-    let signalled = signalled?;
-    // Allow timer jitter, but never an extra cancellation drain.
-    let slack = cancel_timeout / 2;
-    assert!(
-        signalled >= producer_timeout && signalled < producer_timeout + slack,
-        "workers signalled after {signalled:?}"
-    );
-    assert!(
-        elapsed >= total_timeout && elapsed < total_timeout + slack,
-        "shutdown completed after {elapsed:?}"
-    );
-    // Observing the watch notification may lag the start of the flush.
-    assert!(elapsed - signalled + slack >= total_timeout - producer_timeout);
+    observed?;
+    assert_eq!(tokio::time::Instant::now(), before + total_timeout);
     Ok(())
 }
 

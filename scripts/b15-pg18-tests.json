@@ -110,6 +110,13 @@
       "environment": "TEST_DATABASE_URL",
       "kind": "pg18",
       "package": "emby-app",
+      "test": "tasks::pg18::pre_db_stop_pending_past_shutdown_timeout_cannot_override_shutdown"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
       "test": "tasks::pg18::receiver_dropped_after_reservation_prevents_claim_before_persistence"
     },
     {

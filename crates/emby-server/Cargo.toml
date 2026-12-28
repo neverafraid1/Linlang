@@ -56,3 +56,4 @@ libc = { workspace = true }
 [dev-dependencies]
 argon2 = { workspace = true }
 sqlx = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

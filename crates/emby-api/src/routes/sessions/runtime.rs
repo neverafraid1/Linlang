@@ -39,16 +39,19 @@ pub(super) fn actor(auth: &AuthenticatedUser) -> SessionActor<'_> {
 }
 
 pub(super) async fn require_session_control(
-    state: &ApiState,
+    state: &SessionRoutes,
     auth: &AuthenticatedUser,
     session_id: &str,
 ) -> ApiResult<()> {
-    actor(auth).require_control(&state.db, session_id).await?;
+    state
+        .sessions
+        .require_control(actor(auth), session_id)
+        .await?;
     Ok(())
 }
 
 pub(super) fn send_session_ws_message(
-    state: &ApiState,
+    state: &SessionRoutes,
     session_id: &str,
     message_type: &str,
     data: Value,
@@ -61,13 +64,13 @@ pub(super) fn send_session_ws_message(
     let Ok(message) = serde_json::to_string(&message) else {
         return;
     };
-    if let Some(connection) = state.session_cache.ws_connections.get(session_id) {
+    if let Some(connection) = state.sessions.session_cache.ws_connections.get(session_id) {
         let _ = connection.tx.send(message);
     }
 }
 
 pub(super) fn broadcast_general_command(
-    state: &ApiState,
+    state: &SessionRoutes,
     session_id: &str,
     controlling_user_id: Uuid,
     name: &str,
@@ -87,7 +90,7 @@ pub(super) fn broadcast_general_command(
 }
 
 pub(super) fn send_direct_general_command(
-    state: &ApiState,
+    state: &SessionRoutes,
     session_id: &str,
     name: &str,
     arguments: Value,
@@ -104,7 +107,7 @@ pub(super) fn send_direct_general_command(
 }
 
 pub(super) fn send_control_general_command(
-    state: &ApiState,
+    state: &SessionRoutes,
     session_id: &str,
     controlling_user_id: Uuid,
     name: &str,
@@ -122,7 +125,7 @@ pub(super) fn send_control_general_command(
 }
 
 pub(super) fn send_playstate_command(
-    state: &ApiState,
+    state: &SessionRoutes,
     session_id: &str,
     controlling_user_id: Uuid,
     command: &str,
@@ -139,7 +142,7 @@ pub(super) fn send_playstate_command(
 }
 
 pub(super) fn send_play_command(
-    state: &ApiState,
+    state: &SessionRoutes,
     session_id: &str,
     controlling_user_id: Uuid,
     mut data: Value,

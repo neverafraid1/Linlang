@@ -142,7 +142,20 @@ fn build_api_routes(state: &ApiState) -> Router<ApiState> {
     Router::new()
         .merge(routes::users::router())
         .merge(routes::setup::router().with_state(state.accounts()))
-        .merge(routes::sessions::router())
+        .merge(
+            routes::sessions::router().with_state(routes::sessions::SessionRoutes {
+                sessions: state.sessions(state.session_updates.clone()),
+                accounts: state.accounts(),
+                resources: state.resources(),
+                playback: emby_app::playback::PlaybackService::new(
+                    &state.inner,
+                    state.playback.clone(),
+                    state.session_updates.clone(),
+                    state.transcode_manager.clone(),
+                    state.clouddrive.clone(),
+                ),
+            }),
+        )
         .merge(routes::items::router())
         .merge(routes::library::router().with_state(libraries.clone()))
         .merge(routes::virtual_libraries::router().with_state(libraries.clone()))
@@ -176,7 +189,10 @@ fn build_api_routes(state: &ApiState) -> Router<ApiState> {
         )))
         .merge(routes::playlists::router())
         .merge(routes::collections::router())
-        .merge(routes::devices::router())
+        .merge(routes::devices::router().with_state(state.devices(
+            state.session_updates.clone(),
+            state.transcode_manager.clone(),
+        )))
         .merge(routes::display::router())
         .merge(routes::views::router())
         .merge(routes::media_info::router())
@@ -188,9 +204,22 @@ fn build_api_routes(state: &ApiState) -> Router<ApiState> {
                 scrobble: state.scrobble.clone(),
             }),
         )
-        .merge(routes::playback_reporting::router())
+        .merge(
+            routes::playback_reporting::router().with_state(state.reports(
+                state.playback_reporting.clone(),
+                state.session_updates.clone(),
+                state.transcode_manager.clone(),
+            )),
+        )
         .merge(routes::misc::router())
-        .merge(routes::websocket::router())
+        .merge(
+            routes::websocket::router().with_state(routes::websocket::Sockets {
+                accounts: state.accounts(),
+                sessions: state.sessions(state.session_updates.clone()),
+                ws_broadcast_tx: state.ws_broadcast_tx.clone(),
+                ws_admin_broadcast_tx: state.ws_admin_broadcast_tx.clone(),
+            }),
+        )
 }
 
 /// Build the full Emby HTTP service including pre-routing case-insensitive and

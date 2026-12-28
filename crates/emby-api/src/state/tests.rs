@@ -163,34 +163,6 @@ async fn inflight_render_cancels_only_when_all_queued_waiters_drop_and_completes
 }
 
 #[test]
-fn session_events_coalesce_and_only_one_publisher_owns_refreshes() {
-    let updates = super::SessionUpdates::default();
-    updates.invalidate();
-    let (first, worker) = updates.subscribe();
-    let mut changes = worker.unwrap();
-    let snapshot = super::ActiveSessionSnapshot {
-        generation: 1,
-        refreshed_at: Some(std::time::Instant::now()),
-        ..Default::default()
-    };
-    assert!(snapshot.is_current(*changes.borrow()));
-    let (second, duplicate) = updates.subscribe();
-    assert!(duplicate.is_none());
-    for _ in 0..100 {
-        updates.invalidate();
-    }
-    assert!(changes.has_changed().unwrap());
-    assert!(!snapshot.is_current(*changes.borrow()));
-    assert_eq!(*changes.borrow_and_update(), 101);
-    assert!(!changes.has_changed().unwrap());
-    drop(first);
-    assert!(!updates.retire_if_idle());
-    drop(second);
-    assert!(updates.retire_if_idle());
-    assert!(updates.subscribe().1.is_some());
-}
-
-#[test]
 fn normalizes_supported_log_levels() {
     assert_eq!(normalize_log_level("debug"), Ok("debug"));
     assert_eq!(normalize_log_level(" WARNING "), Ok("warn"));

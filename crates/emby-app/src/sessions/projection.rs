@@ -1,18 +1,180 @@
-//! Emby session state, queue projection and WebSocket snapshot delivery.
-use crate::{ApiError, ApiResult, state::ApiState};
-use emby_app::runtime::WsMessage;
-use emby_app::sessions::SessionDetails;
-pub(crate) use emby_app::sessions::{
-    CURRENT_PLAYLIST_ITEM_ID_KEY, PLAY_QUEUE_STATE_KEY, PLAYER_STATE_KEY,
-    additional_users_from_capabilities, session_state_object, stable_numeric_id,
+//! Session and play queue projection for HTTP, WebSocket and remote control.
+use super::{
+    CURRENT_PLAYLIST_ITEM_ID_KEY, PLAY_QUEUE_STATE_KEY, SessionAction, SessionActor,
+    SessionDetails, SessionUpdates, additional_users_contains, additional_users_from_capabilities,
+    session_player_state, session_state_object, stable_numeric_id,
 };
-use emby_catalog::{
-    item_dto::row_to_dto_with_server_id,
-    presentation::{emby_date, ensure_json_object},
+use crate::{
+    AppError, AppResult,
+    runtime::{JobRuntime, SessionRegistry, WsMessage},
 };
+use emby_catalog::resource_ids::parse_media_id;
+use std::{collections::HashMap, sync::Arc};
+
+#[derive(Clone)]
+pub struct Sessions {
+    db: emby_db::PgPool,
+    server_id: String,
+    jobs: JobRuntime,
+    pub session_cache: SessionRegistry,
+    session_updates: Arc<SessionUpdates>,
+    ws_admin_broadcast_tx: Arc<tokio::sync::broadcast::Sender<String>>,
+}
+
+impl crate::runtime::AppState {
+    pub fn sessions(&self, session_updates: Arc<SessionUpdates>) -> Sessions {
+        Sessions {
+            db: self.db.clone(),
+            server_id: self.config.server_id.clone(),
+            jobs: self.jobs.clone(),
+            session_cache: self.session_cache.clone(),
+            session_updates,
+            ws_admin_broadcast_tx: self.ws_admin_broadcast_tx.clone(),
+        }
+    }
+}
+
+pub fn canonical_session_id(value: &str) -> String {
+    Uuid::parse_str(value)
+        .map(|id| id.simple().to_string())
+        .unwrap_or_else(|_| value.to_string())
+}
+
+enum Scope<'a> {
+    Active,
+    Queue(&'a str),
+}
+
+impl Sessions {
+    pub async fn require_control(&self, actor: SessionActor<'_>, id: &str) -> AppResult<()> {
+        actor.require_control(&self.db, id).await
+    }
+    pub async fn apply(
+        &self,
+        actor: SessionActor<'_>,
+        id: &str,
+        action: SessionAction,
+    ) -> AppResult<()> {
+        self.session_updates
+            .apply(&self.db, &self.jobs, actor, id, action)
+            .await
+    }
+
+    async fn visible(
+        &self,
+        actor: SessionActor<'_>,
+        id: Option<&str>,
+        device: Option<&str>,
+        scope: Scope<'_>,
+    ) -> AppResult<Vec<emby_db::models::SessionRow>> {
+        use emby_db::repo::sessions;
+        let id = id.map(canonical_session_id);
+        let mut rows = match (id.as_deref(), device, scope) {
+            (Some(id), _, _) => sessions::get_active_by_id(&self.db, id)
+                .await?
+                .into_iter()
+                .collect(),
+            (_, Some(device), _) => sessions::get_active_by_device(&self.db, device).await?,
+            (_, _, Scope::Queue(own)) => {
+                match sessions::get_by_id(&self.db, &canonical_session_id(own)).await? {
+                    Some(row) => vec![row],
+                    None => sessions::get_active(&self.db).await?,
+                }
+            }
+            (_, _, Scope::Active) => sessions::get_active(&self.db).await?,
+        };
+        // Use the most selective index first. A second filter still narrows the result.
+        rows.retain(|row| {
+            actor.can_access(row)
+                && device.is_none_or(|d| row.device_id == d)
+                && id
+                    .as_ref()
+                    .is_none_or(|i| canonical_session_id(&row.id) == *i)
+        });
+        Ok(rows)
+    }
+    pub async fn list(
+        &self,
+        actor: SessionActor<'_>,
+        id: Option<&str>,
+        device: Option<&str>,
+        controllable_by: Option<&str>,
+    ) -> AppResult<Vec<Value>> {
+        let mut rows = self.visible(actor, id, device, Scope::Active).await?;
+
+        if let Some(uid) = controllable_by {
+            let requested_user_id = Uuid::parse_str(uid).ok();
+            rows.retain(|row| {
+                row.user_id
+                    .map(|user_id| user_id.simple().to_string())
+                    .as_deref()
+                    == Some(uid)
+                    || requested_user_id.is_some_and(|user_id| {
+                        additional_users_contains(&row.capabilities, user_id)
+                    })
+            });
+        }
+
+        session_rows_to_emby_json(self, &rows).await
+    }
+    pub async fn queue(
+        &self,
+        actor: SessionActor<'_>,
+        id: Option<&str>,
+        device: Option<&str>,
+    ) -> AppResult<Value> {
+        let scope = Scope::Queue(actor.session_id);
+        let rows = self.visible(actor, id, device, scope).await?;
+
+        let queues: Vec<_> = rows.iter().map(play_queue_runtime).collect();
+        let mut item_ids: Vec<i64> = queues
+            .iter()
+            .flat_map(|queue| queue.item_ids.iter())
+            .filter_map(|item_id| parse_media_id(item_id))
+            .collect();
+        item_ids.sort_unstable();
+        item_ids.dedup();
+
+        let queue_items: HashMap<String, emby_db::models::MediaItemRow> =
+            emby_db::repo::items::get_by_ids(&self.db, &item_ids)
+                .await?
+                .into_iter()
+                .map(|item| (item.id.to_string(), item))
+                .collect();
+
+        let mut items = Vec::new();
+        for queue in queues {
+            for (index, item_id) in queue.item_ids.iter().enumerate() {
+                let Some(item) = queue_items.get(item_id) else {
+                    continue;
+                };
+                let mut item_json = serde_json::to_value(row_to_dto_with_server_id(
+                    item.clone(),
+                    Some(&self.server_id),
+                ))
+                .map_err(|e| AppError::InternalError(e.to_string()))?;
+                if let Some(playlist_item_id) = queue
+                    .playlist_item_ids
+                    .get(index)
+                    .filter(|value| !value.is_empty())
+                {
+                    item_json["PlaylistItemId"] = json!(playlist_item_id);
+                }
+                items.push(item_json);
+            }
+        }
+
+        let total_record_count = items.len();
+        Ok(json!({
+            "Items": items,
+            "TotalRecordCount": total_record_count,
+        }))
+    }
+}
+use emby_catalog::{item_dto::row_to_dto_with_server_id, presentation::emby_date};
 use serde_json::{Value, json};
 use uuid::Uuid;
-pub(crate) fn json_field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+pub fn json_field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
     value
         .as_object()?
         .iter()
@@ -20,7 +182,7 @@ pub(crate) fn json_field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> 
         .map(|(_, value)| value)
 }
 
-pub(crate) fn json_string(value: Option<&Value>) -> Option<String> {
+pub fn json_string(value: Option<&Value>) -> Option<String> {
     match value? {
         Value::String(value) => (!value.is_empty()).then(|| value.clone()),
         Value::Number(value) => Some(value.to_string()),
@@ -29,7 +191,7 @@ pub(crate) fn json_string(value: Option<&Value>) -> Option<String> {
     }
 }
 
-pub(crate) fn json_string_vec(value: Option<&Value>) -> Vec<String> {
+fn json_string_vec(value: Option<&Value>) -> Vec<String> {
     match value {
         Some(Value::Array(values)) => values
             .iter()
@@ -47,7 +209,7 @@ pub(crate) fn json_string_vec(value: Option<&Value>) -> Vec<String> {
 
 /// Unlike capability lists, playlist IDs are positional. Empty slots must
 /// survive parsing, JSON storage and reading the queue back.
-pub(crate) fn playlist_id_slots(value: Option<&Value>) -> Vec<String> {
+pub fn playlist_id_slots(value: Option<&Value>) -> Vec<String> {
     match value {
         Some(Value::Array(ids)) => ids
             .iter()
@@ -58,36 +220,13 @@ pub(crate) fn playlist_id_slots(value: Option<&Value>) -> Vec<String> {
     }
 }
 
-pub(crate) fn session_player_state(row: &emby_db::models::SessionRow) -> Value {
-    let mut player_state = json!({
-        "CanSeek": false,
-        "IsPaused": false,
-        "IsMuted": false,
-        "RepeatMode": "RepeatNone",
-        "SleepTimerMode": "None",
-        "SubtitleOffset": 0,
-        "Shuffle": false,
-        "PlaybackRate": 1,
-    });
-    if let Some(stored) = session_state_object(&row.capabilities)
-        .and_then(|state| state.get(PLAYER_STATE_KEY))
-        .and_then(Value::as_object)
-    {
-        ensure_json_object(&mut player_state).extend(stored.clone());
-    }
-    if let Some(position_ticks) = row.now_playing_position_ticks {
-        ensure_json_object(&mut player_state).insert("PositionTicks".into(), json!(position_ticks));
-    }
-    player_state
-}
-
-pub(crate) fn value_to_i32(value: Option<&Value>) -> Option<i32> {
+fn value_to_i32(value: Option<&Value>) -> Option<i32> {
     value
         .and_then(Value::as_i64)
         .and_then(|value| i32::try_from(value).ok())
 }
 
-pub(crate) fn value_to_string_vec(value: Option<&Value>) -> Vec<String> {
+fn value_to_string_vec(value: Option<&Value>) -> Vec<String> {
     value
         .and_then(Value::as_array)
         .map(|items| {
@@ -104,23 +243,23 @@ pub(crate) fn value_to_string_vec(value: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(crate) fn session_capability_strings(capabilities: &Value, name: &str) -> Vec<String> {
+fn session_capability_strings(capabilities: &Value, name: &str) -> Vec<String> {
     json_string_vec(json_field(capabilities, name))
 }
 
-pub(crate) fn session_capability_icon_url(capabilities: &Value) -> Option<String> {
+fn session_capability_icon_url(capabilities: &Value) -> Option<String> {
     json_string(json_field(capabilities, "IconUrl"))
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PlayQueueRuntime {
-    pub(crate) item_ids: Vec<String>,
-    pub(crate) playlist_item_ids: Vec<String>,
-    pub(crate) playlist_index: i32,
-    pub(crate) playlist_length: i32,
+struct PlayQueueRuntime {
+    item_ids: Vec<String>,
+    playlist_item_ids: Vec<String>,
+    playlist_index: i32,
+    playlist_length: i32,
 }
 
-pub(crate) fn play_queue_runtime(row: &emby_db::models::SessionRow) -> PlayQueueRuntime {
+fn play_queue_runtime(row: &emby_db::models::SessionRow) -> PlayQueueRuntime {
     let stored = session_state_object(&row.capabilities)
         .and_then(|state| state.get(PLAY_QUEUE_STATE_KEY).and_then(Value::as_object));
     let mut item_ids = value_to_string_vec(stored.and_then(|queue| queue.get("ItemIds")));
@@ -150,7 +289,7 @@ pub(crate) fn play_queue_runtime(row: &emby_db::models::SessionRow) -> PlayQueue
     }
 }
 
-pub(crate) fn subscribe_sessions(state: &ApiState) -> tokio::sync::broadcast::Receiver<String> {
+pub fn subscribe_sessions(state: &Sessions) -> tokio::sync::broadcast::Receiver<String> {
     let (receiver, worker) = state.session_updates.subscribe();
     if let Some(changes) = worker {
         tokio::spawn(publish_sessions(state.clone(), changes));
@@ -158,7 +297,7 @@ pub(crate) fn subscribe_sessions(state: &ApiState) -> tokio::sync::broadcast::Re
     receiver
 }
 
-async fn publish_sessions(state: ApiState, mut changes: tokio::sync::watch::Receiver<u64>) {
+async fn publish_sessions(state: Sessions, mut changes: tokio::sync::watch::Receiver<u64>) {
     use tokio::time::{Duration, MissedTickBehavior, interval};
 
     let updates = &state.session_updates;
@@ -192,9 +331,9 @@ async fn publish_sessions(state: ApiState, mut changes: tokio::sync::watch::Rece
     }
 }
 
-async fn send_sessions_snapshot(state: &ApiState) -> ApiResult<()> {
+async fn send_sessions_snapshot(state: &Sessions) -> AppResult<()> {
     let messages = &state.session_updates.messages;
-    let rows = state.active_sessions_snapshot().await?;
+    let rows = state.session_updates.snapshot(&state.db).await?;
     if messages.receiver_count() == 0 {
         return Ok(());
     }
@@ -208,7 +347,7 @@ async fn send_sessions_snapshot(state: &ApiState) -> ApiResult<()> {
         message_id: Uuid::new_v4().simple().to_string(),
     };
     let json = serde_json::to_string(&message)
-        .map_err(|error| ApiError::InternalError(format!("Cannot serialize sessions: {error}")))?;
+        .map_err(|error| AppError::InternalError(format!("Cannot serialize sessions: {error}")))?;
     let _ = messages.send(json);
     Ok(())
 }
@@ -291,13 +430,13 @@ fn session_row_to_emby_json(
     session
 }
 
-pub(crate) async fn session_rows_to_emby_json(
-    state: &ApiState,
+async fn session_rows_to_emby_json(
+    state: &Sessions,
     rows: &[emby_db::models::SessionRow],
-) -> ApiResult<Vec<Value>> {
+) -> AppResult<Vec<Value>> {
     let details = SessionDetails::load(&state.db, rows).await?;
     Ok(rows
         .iter()
-        .map(|row| session_row_to_emby_json(&state.config.server_id, row, &details))
+        .map(|row| session_row_to_emby_json(&state.server_id, row, &details))
         .collect())
 }

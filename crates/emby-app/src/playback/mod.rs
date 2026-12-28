@@ -32,6 +32,7 @@ use std::sync::Arc;
 pub use user_data::UserDataChange;
 use uuid::Uuid;
 
+#[derive(Clone)]
 pub struct PlaybackService {
     db: emby_db::PgPool,
     authorization: emby_catalog::AuthorizationCache,

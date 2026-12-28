@@ -3,19 +3,7 @@ use crate::access::{parse_user_uuid, require_user_scope};
 use axum::routing::MethodRouter;
 
 use chrono::Utc;
-use emby_app::playback::{
-    PlaybackCaller, PlaybackClient, PlaybackReport, PlaybackService, UserDataChange,
-};
-
-fn playback_service(state: &ApiState) -> PlaybackService {
-    PlaybackService::new(
-        &state.inner,
-        state.playback.clone(),
-        state.session_updates.clone(),
-        state.transcode_manager.clone(),
-        state.clouddrive.clone(),
-    )
-}
+use emby_app::playback::{PlaybackCaller, PlaybackClient, PlaybackReport, UserDataChange};
 
 fn caller(auth: &AuthenticatedUser) -> PlaybackCaller {
     PlaybackCaller {
@@ -26,12 +14,12 @@ fn caller(auth: &AuthenticatedUser) -> PlaybackCaller {
     }
 }
 async fn extract_request_ip(
-    state: &ApiState,
+    state: &SessionRoutes,
     headers: &axum::http::HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Option<String> {
     let peer_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
-    crate::access::resolve_request_ip_string(&state.accounts(), headers, peer_ip).await
+    crate::access::resolve_request_ip_string(&state.accounts, headers, peer_ip).await
 }
 
 fn extract_request_device_name(headers: &axum::http::HeaderMap) -> Option<String> {
@@ -57,7 +45,7 @@ pub(super) fn playback_user_id(
 }
 
 async fn playback_client(
-    state: &ApiState,
+    state: &SessionRoutes,
     headers: &HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> PlaybackClient {
@@ -67,7 +55,7 @@ async fn playback_client(
     }
 }
 async fn handle_playback_report(
-    state: &ApiState,
+    state: &SessionRoutes,
     auth: &AuthenticatedUser,
     kind: PlaybackReportKind,
     query: PlaybackReportQuery,
@@ -105,7 +93,9 @@ async fn handle_playback_report(
         return Ok(StatusCode::NO_CONTENT);
     }
 
-    playback_service(state)
+    state
+        .playback
+        .clone()
         .report(
             caller(auth),
             PlaybackReport {
@@ -123,9 +113,9 @@ async fn handle_playback_report(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) fn playback_report(kind: PlaybackReportKind) -> MethodRouter<ApiState> {
+pub(super) fn playback_report(kind: PlaybackReportKind) -> MethodRouter<SessionRoutes> {
     post(
-        move |State(state): State<ApiState>,
+        move |State(state): State<SessionRoutes>,
               Extension(auth): Extension<AuthenticatedUser>,
               headers: HeaderMap,
               connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -138,18 +128,20 @@ pub(super) fn playback_report(kind: PlaybackReportKind) -> MethodRouter<ApiState
 }
 
 pub(super) async fn ping_playback(
-    State(state): State<ApiState>,
+    State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<PlaybackPingQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let play_session_id = required_play_session_id(&query)?;
 
-    playback_service(&state).ping(auth.session_id, play_session_id.to_owned());
+    state
+        .playback
+        .ping(auth.session_id, play_session_id.to_owned());
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub(super) async fn report_playback_stopped(
-    State(state): State<ApiState>,
+    State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<PlaybackReportQuery>,
     body: Bytes,
@@ -167,7 +159,7 @@ pub(super) async fn report_playback_stopped(
 }
 
 async fn set_item_played(
-    state: ApiState,
+    state: SessionRoutes,
     auth: AuthenticatedUser,
     user_id_str: String,
     id_str: String,
@@ -177,7 +169,9 @@ async fn set_item_played(
     let item_id = parse_session_media_id(&state, &id_str).await?;
     require_user_scope(&auth, user_id, "update")?;
 
-    playback_service(&state)
+    state
+        .playback
+        .clone()
         .change_user_data(
             caller(&auth),
             user_id,
@@ -185,13 +179,12 @@ async fn set_item_played(
             UserDataChange::Mark(played),
         )
         .await?;
-    let data =
-        emby_catalog::user_data::build_user_item_data_json(&state.db, user_id, item_id).await?;
+    let data = state.playback.user_data(user_id, item_id).await?;
     Ok(Json(data))
 }
 
 pub(super) async fn mark_played(
-    State(state): State<ApiState>,
+    State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, id_str)): Path<(String, String)>,
 ) -> ApiResult<impl IntoResponse> {
@@ -199,16 +192,16 @@ pub(super) async fn mark_played(
 }
 
 pub(super) async fn mark_unplayed(
-    State(state): State<ApiState>,
+    State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, id_str)): Path<(String, String)>,
 ) -> ApiResult<impl IntoResponse> {
     set_item_played(state, auth, user_id_str, id_str, false).await
 }
 
-pub(super) fn legacy_playback_report(kind: PlaybackReportKind) -> MethodRouter<ApiState> {
+pub(super) fn legacy_playback_report(kind: PlaybackReportKind) -> MethodRouter<SessionRoutes> {
     post(
-        move |State(state): State<ApiState>,
+        move |State(state): State<SessionRoutes>,
               Extension(auth): Extension<AuthenticatedUser>,
               headers: HeaderMap,
               connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -222,7 +215,7 @@ pub(super) fn legacy_playback_report(kind: PlaybackReportKind) -> MethodRouter<A
 }
 
 pub(super) async fn report_user_stopped(
-    State(state): State<ApiState>,
+    State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(path): Path<(String, String)>,
     Query(query): Query<PlaybackReportQuery>,
@@ -241,7 +234,7 @@ pub(super) async fn report_user_stopped(
 }
 
 pub(super) async fn update_user_data(
-    State(state): State<ApiState>,
+    State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, item_id_str)): Path<(String, String)>,
     Json(body): Json<Value>,
@@ -261,7 +254,9 @@ pub(super) async fn update_user_data(
         .and_then(|value| i32::try_from(value).ok())
         .map(|count| count.max(0));
 
-    playback_service(&state)
+    state
+        .playback
+        .clone()
         .change_user_data(
             caller(&auth),
             user_id,

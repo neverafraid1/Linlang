@@ -227,7 +227,7 @@ async fn stream_log_file(
         auth.device_id.clone(),
         &auth.token,
     );
-    let _guard = WsConnectionGuard::new(state.clone(), session_key, connection_id);
+    let _guard = WsConnectionGuard::new(state.session_cache.clone(), session_key, connection_id);
 
     // Flush any bytes appended between the client's history fetch and the WS upgrade once.
     if let Ok(metadata) = tokio::fs::metadata(&log_path).await

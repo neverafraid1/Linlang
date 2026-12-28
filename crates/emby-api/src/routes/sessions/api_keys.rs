@@ -1,32 +1,18 @@
 use super::*;
 use crate::access::require_admin;
+use emby_app::authentication::keys;
 
 pub(super) async fn list_api_keys(
-    State(state): State<ApiState>,
+    State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<ListApiKeysQuery>,
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let start_index = parse_api_key_page_value(query.start_index.as_deref())?;
     let limit = parse_api_key_page_value(query.limit.as_deref())?;
-    let (start, page_limit, reports_total) = admin_page_window(start_index, limit);
-    let total = if reports_total {
-        emby_db::repo::api_keys::count_all(&state.db).await?.max(0) as usize
-    } else {
-        0
-    };
-    let rows =
-        emby_db::repo::api_keys::list_page(&state.db, start as i64, page_limit as i64).await?;
-    let items: Vec<Value> = rows
-        .iter()
-        .map(|row| api_key_to_json(&state, row, true))
-        .collect();
-    let total = if reports_total && start < total {
-        total
-    } else {
-        0
-    };
-    Ok(Json(json!({ "Items": items, "TotalRecordCount": total })))
+    Ok(Json(
+        keys::list(&state.accounts, admin_page_window(start_index, limit)).await?,
+    ))
 }
 
 #[derive(Deserialize, Default)]
@@ -56,88 +42,30 @@ pub(super) struct CreateApiKeyQuery {
 }
 
 pub(super) async fn create_api_key(
-    State(state): State<ApiState>,
+    State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<CreateApiKeyQuery>,
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
-    let key = uuid::Uuid::new_v4().to_string().replace('-', "");
     let name = q.app.unwrap_or_else(|| "API Key".into());
     let peer_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
-    let ip_address = crate::access::resolve_request_ip_string(&state.accounts(), &headers, peer_ip)
+    let ip_address = crate::access::resolve_request_ip_string(&state.accounts, &headers, peer_ip)
         .await
         .unwrap_or_default();
-    let server_name = state
-        .runtime_config
-        .read()
-        .await
-        .server_name
-        .clone()
-        .unwrap_or_else(|| emby_core::config::DEFAULT_SERVER_NAME.to_string());
-    emby_db::repo::api_keys::insert(
-        &state.db,
-        &key,
-        &name,
-        EMBY_COMPAT_VERSION,
-        &state.config.server_id,
-        stable_numeric_id(&state.config.server_id),
-        &server_name,
-        &ip_address,
-    )
-    .await?;
+    keys::create(&state.accounts, name, ip_address).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub(super) async fn delete_api_key(
-    State(state): State<ApiState>,
+    State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(key): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
-    let deleted = emby_db::repo::api_keys::delete_by_key(&state.db, &key).await?;
-    if deleted == 0 {
-        delete_api_key_by_numeric_id(&state, &key).await?;
-    } else {
-        state.session_cache.remove_cached_session(&key).await;
-    }
+    keys::delete(&state.accounts, &key).await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-pub(super) fn api_key_to_json(
-    state: &ApiState,
-    row: &emby_db::models::ApiKeyRow,
-    include_last_activity: bool,
-) -> Value {
-    let mut value = json!({
-        "Id": row.id,
-        "AccessToken": row.key,
-        "ReportedDeviceId": row.reported_device_id.clone().unwrap_or_else(|| state.config.server_id.clone()),
-        "DeviceId": row.device_id.unwrap_or_else(|| stable_numeric_id(&state.config.server_id)),
-        "AppName": row.name.clone(),
-        "AppVersion": row.app_version.clone(),
-        "IpAddress": row.ip_address.clone(),
-        "DeviceName": row.device_name.clone().unwrap_or_else(|| emby_core::config::DEFAULT_SERVER_NAME.to_string()),
-        "UserId": 0,
-        "DateCreated": emby_date(row.created_at),
-        "IsActive": true,
-    });
-    if include_last_activity && let Some(last_used_at) = row.last_used_at {
-        value["DateLastActivity"] = json!(emby_date(last_used_at));
-    }
-    value
-}
-
-pub(super) async fn delete_api_key_by_numeric_id(state: &ApiState, id: &str) -> ApiResult<()> {
-    let Ok(id) = id.parse::<i64>() else {
-        return Ok(());
-    };
-    let deleted_keys = emby_db::repo::api_keys::delete_by_id(&state.db, id).await?;
-    for key in deleted_keys {
-        state.session_cache.remove_cached_session(&key).await;
-    }
-    Ok(())
 }
 
 pub(super) async fn list_auth_providers(

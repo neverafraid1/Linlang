@@ -24,19 +24,22 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::state::{ApiState, WsConnectionGuard};
-use crate::{
-    middleware::auth::{
-        AuthenticatedUser, device_is_disabled, user_is_disabled, user_policy_allows_device,
-    },
-    session::subscribe_sessions,
-};
+use crate::{middleware::auth::AuthenticatedUser, state::WsConnectionGuard};
+use emby_app::{authentication::Accounts, sessions::projection::Sessions};
+use std::sync::Arc;
+#[derive(Clone)]
+pub struct Sockets {
+    pub accounts: Accounts,
+    pub sessions: Sessions,
+    pub ws_broadcast_tx: Arc<broadcast::Sender<String>>,
+    pub ws_admin_broadcast_tx: Arc<broadcast::Sender<String>>,
+}
 use tokio::sync::broadcast;
 
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_CLOSE_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub fn router() -> Router<ApiState> {
+pub fn router() -> Router<Sockets> {
     Router::new()
         // Emby 客户端使用 /socket 或 /embywebsocket
         .route("/socket", get(ws_handler))
@@ -54,7 +57,7 @@ struct WsQuery {
 
 async fn ws_handler(
     ws: WebSocketUpgrade,
-    State(state): State<ApiState>,
+    State(state): State<Sockets>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<WsQuery>,
 ) -> impl IntoResponse {
@@ -73,7 +76,7 @@ async fn ws_handler(
 )]
 async fn handle_socket(
     mut socket: WebSocket,
-    state: ApiState,
+    state: Sockets,
     auth: AuthenticatedUser,
     device_id: String,
 ) {
@@ -94,13 +97,17 @@ async fn handle_socket(
     } else {
         auth.session_id.clone()
     };
-    let (connection_id, mut session_rx) = state.session_cache.register_ws_connection(
+    let (connection_id, mut session_rx) = state.sessions.session_cache.register_ws_connection(
         session_id.clone(),
         auth.user_id,
         device_id.clone(),
         &auth.token,
     );
-    let _connection_guard = WsConnectionGuard::new(state.clone(), session_id, connection_id);
+    let _connection_guard = WsConnectionGuard::new(
+        state.sessions.session_cache.clone(),
+        session_id,
+        connection_id,
+    );
 
     // Re-verify token and device active status after registration so revocations
     // that raced the HTTP 101 WebSocket upgrade window terminate immediately.
@@ -230,77 +237,33 @@ async fn send_ws_close(socket: &mut WebSocket) {
 }
 
 async fn is_ws_auth_still_active(
-    state: &ApiState,
+    state: &Sockets,
     auth: &AuthenticatedUser,
     device_id: &str,
 ) -> bool {
-    if auth.token.is_empty() {
-        return false;
-    }
-    if device_is_disabled(&state.accounts(), device_id)
+    match state
+        .accounts
+        .socket_active(
+            &auth.token,
+            &auth.device_id,
+            device_id,
+            auth.is_api_key,
+            auth.user_id,
+        )
         .await
-        .unwrap_or(true)
     {
-        return false;
-    }
-    if device_id != auth.device_id
-        && device_is_disabled(&state.accounts(), &auth.device_id)
-            .await
-            .unwrap_or(true)
-    {
-        return false;
-    }
-    if state
-        .session_cache
-        .cached_session(&auth.token)
-        .await
-        .is_some_and(|cached| cached.device_id == device_id)
-        || state
-            .session_cache
-            .cached_api_key_session(&auth.token, device_id)
-            .await
-            .is_some()
-    {
-        return true;
-    }
-    if auth.is_api_key {
-        let Ok(Some(_)) = emby_db::repo::api_keys::get_by_key(&state.db, &auth.token).await else {
-            return false;
-        };
-        if auth.user_id.is_nil() {
-            return true;
+        Ok(active) => active,
+        Err(error) => {
+            warn!(%error,"WebSocket authorization check failed");
+            false
         }
-        return match emby_db::repo::users::get_by_id(&state.db, auth.user_id).await {
-            Ok(Some(user)) => {
-                !user_is_disabled(&user) && user_policy_allows_device(&user.policy, device_id)
-            }
-            _ => false,
-        };
-    }
-    let Ok(Some(session)) = emby_db::repo::sessions::get_by_token(&state.db, &auth.token).await
-    else {
-        return false;
-    };
-    if !session.is_active {
-        return false;
-    }
-    match session.user_id {
-        Some(user_id) => match emby_db::repo::users::get_by_id(&state.db, user_id).await {
-            Ok(Some(user)) => {
-                !user_is_disabled(&user)
-                    && user_policy_allows_device(&user.policy, &session.device_id)
-                    && user_policy_allows_device(&user.policy, device_id)
-            }
-            _ => false,
-        },
-        None => true,
     }
 }
 
 /// 处理客户端发来的消息；发送超时或断开时返回 `false` 以便主循环及时退出。
 async fn handle_client_message(
     socket: &mut WebSocket,
-    state: &ApiState,
+    state: &Sockets,
     auth: &AuthenticatedUser,
     sessions_rx: &mut Option<broadcast::Receiver<String>>,
     text: &str,
@@ -329,7 +292,9 @@ async fn handle_client_message(
             true
         }
         Some("SessionsStart") if auth.is_admin => {
-            sessions_rx.get_or_insert_with(|| subscribe_sessions(state));
+            sessions_rx.get_or_insert_with(|| {
+                emby_app::sessions::projection::subscribe_sessions(&state.sessions)
+            });
             true
         }
         Some("SessionsStop") => {
@@ -364,7 +329,7 @@ mod tests {
     use emby_app::runtime::AppState;
     use emby_app::runtime::SessionCache;
     use emby_core::config::AppConfig;
-    use emby_media::transcode::TranscodeManager;
+
     use std::sync::Arc;
 
     #[tokio::test]
@@ -387,10 +352,15 @@ mod tests {
         };
         let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
         pool.close().await;
-        let tm = Arc::new(TranscodeManager::new("ffmpeg", std::env::temp_dir()));
+
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let (app, _, _) = AppState::new(pool, config, tx, None);
-        let state = ApiState::new(app, tm);
+        let state = Sockets {
+            accounts: app.accounts(),
+            sessions: app.sessions(Arc::default()),
+            ws_broadcast_tx: app.ws_broadcast_tx.clone(),
+            ws_admin_broadcast_tx: app.ws_admin_broadcast_tx.clone(),
+        };
 
         let user_id = Uuid::new_v4();
         let auth = AuthenticatedUser {
@@ -405,10 +375,12 @@ mod tests {
         };
 
         state
+            .sessions
             .session_cache
             .cache_device_disabled("tv-1".into(), false)
             .await;
         state
+            .sessions
             .session_cache
             .cache_session(
                 "live-token".into(),
@@ -428,6 +400,7 @@ mod tests {
         // Mismatched query `?deviceId=` must NOT short-circuit on `cached_session`
         // (must verify against DB user device policy instead).
         state
+            .sessions
             .session_cache
             .cache_device_disabled("other-tv".into(), false)
             .await;
@@ -440,6 +413,7 @@ mod tests {
             ..auth.clone()
         };
         state
+            .sessions
             .session_cache
             .cache_api_key_session(
                 "api-key-1".into(),
@@ -457,6 +431,7 @@ mod tests {
             )
             .await;
         state
+            .sessions
             .session_cache
             .cache_device_disabled("script-dev-2".into(), false)
             .await;
@@ -465,17 +440,20 @@ mod tests {
 
         // Device disabled during upgrade window -> rejected immediately.
         state
+            .sessions
             .session_cache
             .cache_device_disabled("tv-1".into(), true)
             .await;
         assert!(!is_ws_auth_still_active(&state, &auth, "tv-1").await);
         state
+            .sessions
             .session_cache
             .cache_device_disabled("tv-1".into(), false)
             .await;
 
         // Session revoked during upgrade window -> cache evicted & DB check rejects.
         state
+            .sessions
             .session_cache
             .remove_cached_session("live-token")
             .await;

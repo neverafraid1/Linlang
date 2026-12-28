@@ -83,7 +83,7 @@ impl SubtitleState {
             .map_err(|_| ApiError::ServiceUnavailable("媒体提取并发队列暂不可用".into()))
     }
 }
-const ACTIVE_SESSION_SNAPSHOT_TTL: Duration = Duration::from_secs(5);
+
 pub(crate) const DEFAULT_IMAGE_DIMENSION_CACHE_LIMIT: usize = 16_384;
 pub(crate) const DEFAULT_IMAGE_TARGET_CACHE_LIMIT: usize = 16_384;
 const IMAGE_TARGET_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -299,7 +299,6 @@ pub struct ApiState {
     pub(crate) server_control_tx: Option<watch::Sender<ServerControl>>,
     /// Runtime-reloadable tracing filter installed by the server binary.
     log_filter: Option<LogFilterHandle>,
-    active_session_snapshot: Arc<Mutex<ActiveSessionSnapshot>>,
     pub(crate) session_updates: Arc<SessionUpdates>,
     /// Coalesces concurrent on-demand probes for the same media item.
     media_info_probe_locks: Arc<KeyedAsyncLocks<String>>,
@@ -375,7 +374,6 @@ impl ApiState {
             ),
             server_control_tx: None,
             log_filter: None,
-            active_session_snapshot: Arc::new(Mutex::new(ActiveSessionSnapshot::default())),
             session_updates: Arc::default(),
             media_info_probe_locks: Arc::new(KeyedAsyncLocks::default()),
             media_info_probe_pending: Arc::new(InflightClaimSet::new()),

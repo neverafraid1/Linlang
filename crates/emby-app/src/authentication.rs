@@ -15,10 +15,13 @@ use emby_db::{
 use serde_json::Value;
 use std::time::Duration;
 use uuid::Uuid;
+pub mod devices;
+pub mod keys;
 mod token;
 pub use token::{RequestDeviceInfo, TokenError, device_is_disabled};
 #[derive(Clone)]
 pub struct Accounts {
+    server_id: String,
     pub(crate) db: emby_db::PgPool,
     pub(crate) runtime_config: std::sync::Arc<RuntimeConfigStore>,
     pub(crate) events: LibraryEvents,
@@ -29,6 +32,7 @@ pub struct Accounts {
 impl crate::runtime::AppState {
     pub fn accounts(&self) -> Accounts {
         Accounts {
+            server_id: self.config.server_id.clone(),
             db: self.db.clone(),
             runtime_config: self.runtime_config.clone(),
             events: self.library_events(),

@@ -16,7 +16,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-pub(crate) use emby_app::authentication::device_is_disabled;
+
 use emby_app::authentication::{Accounts, RequestDeviceInfo, TokenError};
 #[cfg(test)]
 use emby_app::runtime::AppState;
@@ -378,7 +378,9 @@ fn disabled_user_response() -> Response {
         .into_response()
 }
 
-pub(crate) use emby_app::authentication::{user_is_disabled, user_policy_allows_device};
+pub(crate) use emby_app::authentication::user_is_disabled;
+#[cfg(test)]
+use emby_app::authentication::user_policy_allows_device;
 
 pub(crate) const DEVICE_ACCESS_DENIED_MESSAGE: &str = "You've not been granted access to connect from this device. Please ask your server administrator to grant you the appropriate access.";
 

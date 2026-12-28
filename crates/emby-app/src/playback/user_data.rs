@@ -11,6 +11,10 @@ pub enum UserDataChange {
 }
 
 impl PlaybackService {
+    pub async fn user_data(&self, user_id: Uuid, item_id: i64) -> AppResult<serde_json::Value> {
+        Ok(emby_catalog::user_data::build_user_item_data_json(&self.db, user_id, item_id).await?)
+    }
+
     pub async fn change_user_data(
         self,
         auth: PlaybackCaller,

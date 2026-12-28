@@ -15,25 +15,7 @@ use std::num::IntErrorKind;
 
 use crate::access::require_admin;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::state::ApiState;
-use emby_catalog::presentation::emby_date;
-
-fn device_icon_url(app_name: Option<&str>) -> Option<&'static str> {
-    let app = app_name.unwrap_or("").to_ascii_lowercase();
-    if app.contains("emby web") || app.contains("web") {
-        Some("https://github.com/MediaBrowser/Emby.Resources/raw/master/images/devices/html5.png")
-    } else {
-        None
-    }
-}
-
-fn device_ip_address(options: &Value) -> Option<String> {
-    options
-        .get("IpAddress")
-        .and_then(|v| v.as_str())
-        .filter(|v| !v.trim().is_empty())
-        .map(str::to_string)
-}
+use emby_app::authentication::devices::{self, Devices};
 
 fn device_not_found_response() -> Response {
     (
@@ -66,69 +48,7 @@ fn is_unknown_internal_device_id(identifier: &str) -> bool {
         .is_ok_and(|internal_id| internal_id != 0)
 }
 
-fn device_row_json(r: &emby_db::models::DeviceRow) -> Value {
-    let mut item = json!({
-        "Id": r.internal_id.to_string(),
-        "ReportedDeviceId": r.id,
-    });
-    if let Some(obj) = item.as_object_mut() {
-        if let Some(name) = r.custom_name.as_deref().or(r.name.as_deref()) {
-            obj.insert("Name".into(), Value::String(name.into()));
-        }
-        if let Some(app_name) = r.app_name.as_deref() {
-            obj.insert("AppName".into(), Value::String(app_name.into()));
-        }
-        if let Some(app_version) = r.app_version.as_deref() {
-            obj.insert("AppVersion".into(), Value::String(app_version.into()));
-        }
-        if let Some(date) = r.date_last_activity {
-            obj.insert("DateLastActivity".into(), Value::String(emby_date(date)));
-        }
-        if let Some(user_id) = r.last_user_id {
-            obj.insert("LastUserId".into(), Value::String(user_id.to_string()));
-        }
-        if let Some(user_name) = r.last_user_name.as_deref() {
-            obj.insert("LastUserName".into(), Value::String(user_name.into()));
-        }
-        if let Some(icon) = device_icon_url(r.app_name.as_deref()) {
-            obj.insert("IconUrl".into(), Value::String(icon.into()));
-        }
-        if let Some(ip) = device_ip_address(&r.options) {
-            obj.insert("IpAddress".into(), Value::String(ip));
-        }
-    }
-    item
-}
-
-async fn session_device_info(state: &ApiState, device_id: &str) -> ApiResult<Option<Value>> {
-    let row = emby_db::repo::sessions::get_latest_active_by_device(&state.db, device_id).await?;
-
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let mut item = json!({
-        "Id": row.device_id,
-        "ReportedDeviceId": row.device_id,
-        "DateLastActivity": emby_date(row.last_activity_date),
-    });
-    if let Some(obj) = item.as_object_mut() {
-        if let Some(name) = row.device_name.as_deref() {
-            obj.insert("Name".into(), Value::String(name.into()));
-        }
-        if let Some(app_name) = row.client_name.as_deref() {
-            obj.insert("AppName".into(), Value::String(app_name.into()));
-        }
-        if let Some(app_version) = row.app_version.or(row.client_version) {
-            obj.insert("AppVersion".into(), Value::String(app_version));
-        }
-        if let Some(ip) = row.remote_end_point {
-            obj.insert("IpAddress".into(), Value::String(ip));
-        }
-    }
-    Ok(Some(item))
-}
-
-pub fn router() -> Router<ApiState> {
+pub fn router() -> Router<Devices> {
     Router::new()
         .route("/Devices", get(list_devices).delete(delete_device))
         .route("/Devices/Delete", post(delete_device))
@@ -224,7 +144,7 @@ fn page_devices(
 }
 
 async fn list_devices(
-    State(state): State<ApiState>,
+    State(state): State<Devices>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<DevicesQuery>,
 ) -> ApiResult<impl IntoResponse> {
@@ -232,23 +152,8 @@ async fn list_devices(
     validate_legacy_user_id(q.user_id.as_deref())?;
     let start_index = parse_device_page_value(q.start_index.as_deref())?;
     let limit = parse_device_page_value(q.limit.as_deref())?;
-    let (start, page_limit, reports_total) = admin_page_window(start_index, limit);
-    let total_count = if reports_total {
-        emby_db::repo::devices::count_all(&state.db).await?.max(0) as usize
-    } else {
-        0
-    };
-    let rows =
-        emby_db::repo::devices::list_page(&state.db, start as i64, page_limit as i64).await?;
-
-    let items: Vec<Value> = rows.iter().map(device_row_json).collect();
-    let total_record_count = if reports_total && start < total_count {
-        total_count
-    } else {
-        0
-    };
     Ok(Json(
-        json!({ "Items": items, "TotalRecordCount": total_record_count }),
+        devices::list(&state, admin_page_window(start_index, limit)).await?,
     ))
 }
 
@@ -259,28 +164,13 @@ struct DeviceIdQuery {
 }
 
 async fn delete_device(
-    State(state): State<ApiState>,
+    State(state): State<Devices>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<DeviceIdQuery>,
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     if let Some(id) = q.id.as_deref() {
-        let Some(device) = emby_db::repo::devices::find_by_identifier(&state.db, id).await? else {
-            return Ok(StatusCode::NO_CONTENT);
-        };
-        let reported_id = device.id;
-        emby_db::repo::devices::delete_with_sessions(&state.db, &reported_id).await?;
-
-        state
-            .session_cache
-            .remove_cached_device_sessions(&reported_id)
-            .await;
-        state.transcode_manager.cancel_by_device(&reported_id);
-        state
-            .session_cache
-            .remove_cached_device_disabled(&reported_id)
-            .await;
-        state.invalidate_active_sessions_snapshot();
+        devices::delete(&state, id).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -292,7 +182,7 @@ struct DeviceOptions {
 }
 
 async fn get_device_options(
-    State(state): State<ApiState>,
+    State(state): State<Devices>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<DeviceIdQuery>,
 ) -> ApiResult<Response> {
@@ -300,7 +190,7 @@ async fn get_device_options(
     let Some(id) = q.id.as_deref().filter(|id| !id.trim().is_empty()) else {
         return Ok(device_not_found_response());
     };
-    let row = emby_db::repo::devices::find_by_identifier(&state.db, id).await?;
+    let row = devices::options(&state, id).await?;
 
     match row {
         Some(r) => Ok(Json(device_options_json(r.custom_name.as_deref())).into_response()),
@@ -310,7 +200,7 @@ async fn get_device_options(
 }
 
 async fn update_device_options(
-    State(state): State<ApiState>,
+    State(state): State<Devices>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<DeviceIdQuery>,
     Json(body): Json<DeviceOptions>,
@@ -319,21 +209,18 @@ async fn update_device_options(
     let Some(id) = q.id.as_deref().filter(|id| !id.trim().is_empty()) else {
         return Ok(device_not_found_response());
     };
-    let Some(device) = emby_db::repo::devices::find_by_identifier(&state.db, id).await? else {
+    if !devices::rename(&state, id, body.custom_name.as_deref()).await? {
         return if is_unknown_internal_device_id(id) {
             Ok(StatusCode::NO_CONTENT.into_response())
         } else {
             Ok(device_not_found_response())
         };
     };
-    emby_db::repo::devices::update_custom_name(&state.db, &device.id, body.custom_name.as_deref())
-        .await?;
-    state.invalidate_active_sessions_snapshot();
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn get_device_info(
-    State(state): State<ApiState>,
+    State(state): State<Devices>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<DeviceIdQuery>,
 ) -> ApiResult<Response> {
@@ -341,15 +228,12 @@ async fn get_device_info(
     let Some(id) = q.id.as_deref() else {
         return Ok(device_not_found_response());
     };
-    let row = emby_db::repo::devices::find_by_identifier(&state.db, id).await?;
+    let row = devices::info(&state, id).await?;
 
     match row {
-        Some(r) => Ok(Json(device_row_json(&r)).into_response()),
-        None => match session_device_info(&state, id).await? {
-            Some(value) => Ok(Json(value).into_response()),
-            None if is_unknown_internal_device_id(id) => Ok(StatusCode::NO_CONTENT.into_response()),
-            None => Ok(device_not_found_response()),
-        },
+        Some(value) => Ok(Json(value).into_response()),
+        None if is_unknown_internal_device_id(id) => Ok(StatusCode::NO_CONTENT.into_response()),
+        None => Ok(device_not_found_response()),
     }
 }
 

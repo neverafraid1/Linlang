@@ -1,5 +1,6 @@
 //! Batched lookups shared by session snapshots and playback reporting.
 mod control;
+pub mod projection;
 pub use control::{SessionAction, SessionActor, additional_users_contains};
 use dashmap::DashMap;
 use emby_core::concurrency::KeyedAsyncLocks;
@@ -94,6 +95,7 @@ pub fn additional_users_from_capabilities(capabilities: &Value) -> Vec<Value> {
 /// One publisher per server, independent of unrelated administrator events.
 /// A capacity of one keeps only the latest complete list for slow subscribers.
 pub struct SessionUpdates {
+    active_session_snapshot: StdMutex<ActiveSessionSnapshot>,
     /// Serializes updates to a session's capability JSON. Playback reports
     /// carry a partial player state, so concurrent read-modify-write updates
     /// must not discard queue or remote-control fields.
@@ -110,6 +112,7 @@ pub struct SessionUpdates {
 impl Default for SessionUpdates {
     fn default() -> Self {
         Self {
+            active_session_snapshot: StdMutex::default(),
             session_runtime_locks: Arc::default(),
             session_capabilities: Arc::default(),
             changes: watch::channel(0).0,
@@ -120,6 +123,37 @@ impl Default for SessionUpdates {
 }
 
 impl SessionUpdates {
+    fn snapshot_slot(&self) -> Arc<tokio::sync::OnceCell<SnapshotRows>> {
+        let mut slot = self
+            .active_session_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let generation = self.generation();
+        if !slot.is_current(generation) {
+            *slot = ActiveSessionSnapshot {
+                generation,
+                ..Default::default()
+            };
+        }
+        slot.rows.clone()
+    }
+
+    // An invalidation replaces the slot. An older read can finish without
+    // blocking the new generation or publishing stale rows into it.
+    pub(crate) async fn snapshot(&self, db: &PgPool) -> DbResult<Vec<emby_db::models::SessionRow>> {
+        let slot = self.snapshot_slot();
+        let snapshot = slot
+            .get_or_try_init(|| async {
+                let sessions = emby_db::repo::sessions::get_active(db).await?;
+                DbResult::Ok(SnapshotRows {
+                    sessions,
+                    refreshed_at: Instant::now(),
+                })
+            })
+            .await?;
+        Ok(snapshot.sessions.clone())
+    }
+
     pub fn generation(&self) -> u64 {
         *self.changes.borrow()
     }
@@ -187,4 +221,89 @@ pub(crate) fn session_state_object_mut(
     state
         .as_object_mut()
         .ok_or_else(|| crate::AppError::InternalError("Invalid stored session state".into()))
+}
+
+use emby_catalog::presentation::ensure_json_object;
+use serde_json::json;
+use std::time::{Duration, Instant};
+const ACTIVE_SESSION_SNAPSHOT_TTL: Duration = Duration::from_secs(5);
+#[derive(Default)]
+struct ActiveSessionSnapshot {
+    generation: u64,
+    rows: Arc<tokio::sync::OnceCell<SnapshotRows>>,
+}
+struct SnapshotRows {
+    refreshed_at: Instant,
+    sessions: Vec<emby_db::models::SessionRow>,
+}
+
+impl ActiveSessionSnapshot {
+    fn is_current(&self, generation: u64) -> bool {
+        self.generation == generation
+            && self
+                .rows
+                .get()
+                .is_none_or(|rows| rows.refreshed_at.elapsed() < ACTIVE_SESSION_SNAPSHOT_TTL)
+    }
+}
+
+pub fn session_player_state(row: &emby_db::models::SessionRow) -> Value {
+    let mut player_state = json!({
+        "CanSeek": false,
+        "IsPaused": false,
+        "IsMuted": false,
+        "RepeatMode": "RepeatNone",
+        "SleepTimerMode": "None",
+        "SubtitleOffset": 0,
+        "Shuffle": false,
+        "PlaybackRate": 1,
+    });
+    if let Some(stored) = session_state_object(&row.capabilities)
+        .and_then(|state| state.get(PLAYER_STATE_KEY))
+        .and_then(Value::as_object)
+    {
+        ensure_json_object(&mut player_state).extend(stored.clone());
+    }
+    if let Some(position_ticks) = row.now_playing_position_ticks {
+        ensure_json_object(&mut player_state).insert("PositionTicks".into(), json!(position_ticks));
+    }
+    player_state
+}
+#[cfg(test)]
+mod snapshot_tests {
+    #[test]
+    fn session_events_coalesce_and_only_one_publisher_owns_refreshes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let updates = super::SessionUpdates::default();
+        updates.invalidate();
+        let (first, worker) = updates.subscribe();
+        let mut changes = worker.ok_or("expected publisher")?;
+        let snapshot = updates.snapshot_slot();
+        assert!(std::sync::Arc::ptr_eq(&snapshot, &updates.snapshot_slot()));
+        let (second, duplicate) = updates.subscribe();
+        assert!(duplicate.is_none());
+        for _ in 0..100 {
+            updates.invalidate();
+        }
+        assert!(changes.has_changed()?);
+        let next = updates.snapshot_slot();
+        assert!(!std::sync::Arc::ptr_eq(&snapshot, &next));
+        assert!(
+            snapshot
+                .set(super::SnapshotRows {
+                    sessions: vec![],
+                    refreshed_at: std::time::Instant::now()
+                })
+                .is_ok()
+        );
+        assert!(next.get().is_none());
+        assert_eq!(*changes.borrow_and_update(), 101);
+        assert!(!changes.has_changed()?);
+        drop(first);
+        assert!(!updates.retire_if_idle());
+        drop(second);
+        assert!(updates.retire_if_idle());
+        assert!(updates.subscribe().1.is_some());
+        Ok(())
+    }
 }

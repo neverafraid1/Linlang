@@ -16,7 +16,6 @@ mod range;
 mod ratings;
 pub mod router;
 pub mod routes;
-mod session;
 pub mod state;
 mod subtitles;
 
@@ -66,7 +65,7 @@ mod tests {
     #[test]
     fn sessions_and_webhooks_report_the_same_emby_version() {
         assert_eq!(
-            super::routes::sessions::EMBY_COMPAT_VERSION,
+            emby_app::types::EMBY_COMPAT_VERSION,
             super::EMBY_COMPAT_VERSION
         );
     }

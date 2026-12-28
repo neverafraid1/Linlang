@@ -2,6 +2,7 @@
 //! configuration state, and background PostgreSQL persistence worker.
 
 mod queue;
+pub mod reports;
 pub use queue::{PlaybackReportingEvent, PlaybackReportingQueue};
 pub mod tracker;
 

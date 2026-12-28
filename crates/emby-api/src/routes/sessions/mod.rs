@@ -10,10 +10,10 @@ use axum::{
     routing::{delete, get, post},
 };
 use emby_app::runtime::WsMessage;
-use emby_app::sessions::{SessionAction, SessionActor, additional_users_contains};
+use emby_app::sessions::{SessionAction, SessionActor};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+
 use std::net::SocketAddr;
 use uuid::Uuid;
 
@@ -21,13 +21,18 @@ use crate::middleware::auth::AuthenticatedUser;
 use crate::query::admin_page_window;
 use crate::resource_ids::{parse_media_id, resolve_media_item_id_cached};
 use crate::routes::ensure_json_object;
-use crate::state::ApiState;
-use emby_catalog::item_dto::row_to_dto_with_server_id;
-use emby_catalog::presentation::emby_date;
+
+#[derive(Clone)]
+pub struct SessionRoutes {
+    pub sessions: Sessions,
+    pub accounts: emby_app::authentication::Accounts,
+    pub playback: emby_app::playback::PlaybackService,
+    pub resources: emby_app::resource_ids::ResourceLookup,
+}
+
 use emby_dto::session::{PlaybackProgressInfo, QueueItem};
 use emby_playback::PlaybackReportKind;
 
-pub(crate) use emby_app::types::EMBY_COMPAT_VERSION;
 mod api_keys;
 mod control;
 mod playstate;
@@ -41,9 +46,13 @@ use control::*;
 use playstate::*;
 use runtime::*;
 
-use crate::session::*;
+use emby_app::sessions::projection::{
+    Sessions, canonical_session_id, json_field, json_string, playlist_id_slots,
+};
+#[cfg(test)]
+use emby_app::sessions::{PLAY_QUEUE_STATE_KEY, session_state_object};
 
-pub fn router() -> Router<ApiState> {
+pub fn router() -> Router<SessionRoutes> {
     Router::new()
         // Sessions — 符合 openapi.json
         .route("/Sessions", get(get_sessions))
@@ -110,14 +119,8 @@ pub fn router() -> Router<ApiState> {
         )
 }
 
-pub(super) fn canonical_session_id(value: &str) -> String {
-    Uuid::parse_str(value)
-        .map(|id| id.simple().to_string())
-        .unwrap_or_else(|_| value.to_string())
-}
-
-pub(super) async fn parse_session_media_id(state: &ApiState, id: &str) -> ApiResult<i64> {
-    resolve_media_item_id_cached(&state.resources(), id)
+pub(super) async fn parse_session_media_id(state: &SessionRoutes, id: &str) -> ApiResult<i64> {
+    resolve_media_item_id_cached(&state.resources, id)
         .await?
         .ok_or_else(|| ApiError::ValidationError("Invalid item ID".into()))
 }

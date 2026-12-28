@@ -336,69 +336,35 @@ pub(super) fn parse_playback_body(bytes: Bytes) -> Option<PlaybackProgressInfo> 
 }
 
 pub(super) async fn get_sessions(
-    State(state): State<ApiState>,
+    State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<SessionsQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    // openapi.json: GET /Sessions 返回活跃 sessions 数组
-    // Apply exact filters in SQL before assembling session DTOs.  A server
-    // with many concurrent players otherwise reads every active session for a
-    // targeted client-management poll.
-    let mut rows = if let Some(session_id) = q.id.as_deref() {
-        let session_id = canonical_session_id(session_id);
-        emby_db::repo::sessions::get_active_by_id(&state.db, &session_id)
-            .await?
-            .into_iter()
-            .collect()
-    } else if let Some(device_id) = q.device_id.as_deref() {
-        emby_db::repo::sessions::get_active_by_device(&state.db, device_id).await?
-    } else {
-        emby_db::repo::sessions::get_active(&state.db).await?
-    };
-    // Session details contain device and playback information. Match the
-    // access rule used by WebSocket updates and remote-control endpoints
-    // before converting rows (which can require related-item lookups).
-    rows.retain(|row| actor(&auth).can_access(row));
-
-    if let Some(uid) = q.controllable_by_user_id.as_deref() {
-        let requested_user_id = Uuid::parse_str(uid).ok();
-        rows.retain(|row| {
-            row.user_id
-                .map(|user_id| user_id.simple().to_string())
-                .as_deref()
-                == Some(uid)
-                || requested_user_id
-                    .is_some_and(|user_id| additional_users_contains(&row.capabilities, user_id))
-        });
-    }
-    // The SQL branch above selects the most selective exact filter. Keep the
-    // second check so requests carrying both filters retain their intersection
-    // semantics.
-    if let Some(device_id) = q.device_id.as_deref() {
-        rows.retain(|row| row.device_id == device_id);
-    }
-    if let Some(session_id) = q.id.as_deref() {
-        let session_id = canonical_session_id(session_id);
-        rows.retain(|row| canonical_session_id(&row.id) == session_id);
-    }
-    Ok(Json(session_rows_to_emby_json(&state, &rows).await?))
+    Ok(Json(
+        state
+            .sessions
+            .list(
+                actor(&auth),
+                q.id.as_deref(),
+                q.device_id.as_deref(),
+                q.controllable_by_user_id.as_deref(),
+            )
+            .await?,
+    ))
 }
 
 async fn apply_session_action(
-    state: &ApiState,
+    state: &SessionRoutes,
     auth: &AuthenticatedUser,
     id: &str,
     action: SessionAction,
 ) -> ApiResult<StatusCode> {
-    state
-        .session_updates
-        .apply(&state.db, &state.jobs, actor(auth), id, action)
-        .await?;
+    state.sessions.apply(actor(auth), id, action).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub(super) async fn update_capabilities(
-    State(state): State<ApiState>,
+    State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<CapabilitiesQuery>,
 ) -> ApiResult<impl IntoResponse> {
@@ -422,7 +388,7 @@ pub(super) async fn update_capabilities(
 }
 
 pub(super) async fn update_full_capabilities(
-    State(state): State<ApiState>,
+    State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<CapabilitiesQuery>,
     body: Option<Json<Value>>,
@@ -434,87 +400,20 @@ pub(super) async fn update_full_capabilities(
 }
 
 pub(super) async fn get_play_queue(
-    State(state): State<ApiState>,
+    State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<PlayQueueQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    // A remote-control poll normally targets one session or one device.  Do
-    // not materialize every active playback session before applying an exact
-    // filter; retain the second in-memory check below for requests containing
-    // both filters, whose semantics are their intersection.
-    let requested_session_id = q.id.as_deref().map(canonical_session_id);
-    let mut rows = if requested_session_id.is_none() && q.device_id.is_none() {
-        let own_session_id = canonical_session_id(&auth.session_id);
-        match emby_db::repo::sessions::get_by_id(&state.db, &own_session_id).await? {
-            Some(row) => vec![row],
-            None => emby_db::repo::sessions::get_active(&state.db).await?,
-        }
-    } else if let Some(session_id) = requested_session_id.as_deref() {
-        emby_db::repo::sessions::get_active_by_id(&state.db, session_id)
-            .await?
-            .into_iter()
-            .collect()
-    } else if let Some(device_id) = q.device_id.as_deref() {
-        emby_db::repo::sessions::get_active_by_device(&state.db, device_id).await?
-    } else {
-        unreachable!("the branches above cover every filter combination")
-    };
-
-    if let Some(session_id) = requested_session_id.as_deref() {
-        rows.retain(|row| canonical_session_id(&row.id) == session_id);
-    }
-    if let Some(device_id) = q.device_id.as_deref() {
-        rows.retain(|row| row.device_id == device_id);
-    }
-    rows.retain(|row| actor(&auth).can_access(row));
-
-    let queues: Vec<_> = rows.iter().map(play_queue_runtime).collect();
-    let mut item_ids: Vec<i64> = queues
-        .iter()
-        .flat_map(|queue| queue.item_ids.iter())
-        .filter_map(|item_id| parse_media_id(item_id))
-        .collect();
-    item_ids.sort_unstable();
-    item_ids.dedup();
-
-    let queue_items: HashMap<String, emby_db::models::MediaItemRow> =
-        emby_db::repo::items::get_by_ids(&state.db, &item_ids)
-            .await?
-            .into_iter()
-            .map(|item| (item.id.to_string(), item))
-            .collect();
-
-    let mut items = Vec::new();
-    for queue in queues {
-        for (index, item_id) in queue.item_ids.iter().enumerate() {
-            let Some(item) = queue_items.get(item_id) else {
-                continue;
-            };
-            let mut item_json = serde_json::to_value(row_to_dto_with_server_id(
-                item.clone(),
-                Some(&state.config.server_id),
-            ))
-            .unwrap_or_else(|_| json!({}));
-            if let Some(playlist_item_id) = queue
-                .playlist_item_ids
-                .get(index)
-                .filter(|value| !value.is_empty())
-            {
-                item_json["PlaylistItemId"] = json!(playlist_item_id);
-            }
-            items.push(item_json);
-        }
-    }
-
-    let total_record_count = items.len();
-    Ok(Json(json!({
-        "Items": items,
-        "TotalRecordCount": total_record_count,
-    })))
+    Ok(Json(
+        state
+            .sessions
+            .queue(actor(&auth), q.id.as_deref(), q.device_id.as_deref())
+            .await?,
+    ))
 }
 
 pub(super) async fn send_command(
-    State(state): State<ApiState>,
+    State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     body: Option<Json<Value>>,
@@ -536,7 +435,7 @@ pub(super) async fn send_command(
 }
 
 pub(super) async fn send_named_command(
-    State(state): State<ApiState>,
+    State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, command)): Path<(String, String)>,
 ) -> ApiResult<impl IntoResponse> {
@@ -547,7 +446,7 @@ pub(super) async fn send_named_command(
 }
 
 pub(super) async fn instruct_play(
-    State(state): State<ApiState>,
+    State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<PlayInstructionQuery>,
@@ -580,7 +479,7 @@ fn parse_optional_json_object(body: Bytes) -> ApiResult<Value> {
 }
 
 pub(super) async fn playstate_command(
-    State(state): State<ApiState>,
+    State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, command)): Path<(String, String)>,
     body: Bytes,
@@ -593,7 +492,7 @@ pub(super) async fn playstate_command(
 }
 
 pub(super) async fn send_message(
-    State(state): State<ApiState>,
+    State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(query): Query<MessageQuery>,
@@ -634,7 +533,7 @@ pub(super) struct MessageQuery {
 }
 
 pub(super) async fn instruct_viewing(
-    State(state): State<ApiState>,
+    State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<ViewingQuery>,
@@ -659,7 +558,7 @@ pub(super) async fn instruct_viewing(
 }
 
 pub(super) async fn add_session_user(
-    State(state): State<ApiState>,
+    State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, user_id)): Path<(String, String)>,
 ) -> ApiResult<impl IntoResponse> {
@@ -671,7 +570,7 @@ pub(super) async fn add_session_user(
 }
 
 pub(super) async fn remove_session_user(
-    State(state): State<ApiState>,
+    State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, user_id)): Path<(String, String)>,
 ) -> ApiResult<impl IntoResponse> {

@@ -76,8 +76,6 @@ async fn upsert_device_info(
     Ok(())
 }
 
-/// Axum middleware function for authentication.
-
 #[derive(Debug)]
 pub enum TokenError {
     Invalid,
@@ -315,5 +313,65 @@ impl Accounts {
         let config = crate::runtime::ClientNetworkConfig::from_settings(&settings);
         self.runtime_config.write().await.client_network = Some(config.clone());
         Ok(config)
+    }
+}
+
+impl Accounts {
+    /// Revalidate the identity after registering the revocation receiver.
+    pub async fn socket_active(
+        &self,
+        token: &str,
+        auth_device: &str,
+        device_id: &str,
+        is_api_key: bool,
+        user_id: Uuid,
+    ) -> AppResult<bool> {
+        if token.is_empty()
+            || device_is_disabled(self, device_id).await?
+            || (device_id != auth_device && device_is_disabled(self, auth_device).await?)
+        {
+            return Ok(false);
+        }
+        if self
+            .session_cache
+            .cached_session(token)
+            .await
+            .is_some_and(|cached| cached.device_id == device_id)
+            || self
+                .session_cache
+                .cached_api_key_session(token, device_id)
+                .await
+                .is_some()
+        {
+            return Ok(true);
+        }
+        let session;
+        let allowed_device = if is_api_key {
+            let Some(key) = emby_db::repo::api_keys::get_by_key(&self.db, token).await? else {
+                return Ok(false);
+            };
+            if key.user_id.unwrap_or_else(Uuid::nil) != user_id {
+                return Ok(false);
+            }
+            device_id
+        } else {
+            let Some(row) = emby_db::repo::sessions::get_by_token(&self.db, token).await? else {
+                return Ok(false);
+            };
+            if !row.is_active || row.user_id.unwrap_or_else(Uuid::nil) != user_id {
+                return Ok(false);
+            }
+            session = row;
+            &session.device_id
+        };
+        if user_id.is_nil() {
+            return Ok(true);
+        }
+        let user = emby_db::repo::users::get_by_id(&self.db, user_id).await?;
+        Ok(user.is_some_and(|u| {
+            !user_is_disabled(&u)
+                && user_policy_allows_device(&u.policy, allowed_device)
+                && user_policy_allows_device(&u.policy, device_id)
+        }))
     }
 }

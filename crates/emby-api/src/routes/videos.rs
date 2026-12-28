@@ -11,9 +11,9 @@ use axum::{
 use serde::Deserialize;
 use std::collections::HashSet;
 
+use crate::access::require_admin;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, resolve_media_item_id_cached};
-use crate::routes::access::require_admin;
 use crate::state::ApiState;
 
 pub fn router() -> Router<ApiState> {

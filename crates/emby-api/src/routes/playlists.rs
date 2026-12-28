@@ -13,9 +13,9 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
+use crate::access::{emby_guid_format_error, emby_object_ref_error, visible_library_ids};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
-use crate::routes::access::{emby_guid_format_error, emby_object_ref_error, visible_library_ids};
 use crate::routes::items::get_instant_mix;
 use crate::state::ApiState;
 use emby_catalog::{
@@ -183,7 +183,8 @@ async fn get_playlist_items(
     let start = q.start_index.unwrap_or(0).max(0);
     let limit = q.limit.unwrap_or(i64::MAX).max(0);
     let visibility_user_id = requested_user_id.unwrap_or(auth.user_id);
-    let access = crate::routes::access::UserAccessContext::load(&state, visibility_user_id).await?;
+    let access =
+        crate::access::UserAccessContext::load(state.catalog_access(), visibility_user_id).await?;
     let entries = emby_db::repo::playlists::get_visible_items_page(
         pool,
         uid,
@@ -332,7 +333,7 @@ async fn expand_playlist_item_ids(
     if rows_by_id.is_empty() {
         return Ok(Vec::new());
     }
-    let visible_libraries: HashSet<i64> = visible_library_ids(state, user_id)
+    let visible_libraries: HashSet<i64> = visible_library_ids(state.catalog_access(), user_id)
         .await?
         .into_iter()
         .collect();
@@ -480,7 +481,8 @@ async fn move_playlist_item(
     // refilling only visible slots so temporarily offline or restricted entries
     // stay anchored at their original slots.
     let all_items = emby_db::repo::playlists::get_items(&state.db, playlist_id).await?;
-    let access = crate::routes::access::UserAccessContext::load(&state, auth.user_id).await?;
+    let access =
+        crate::access::UserAccessContext::load(state.catalog_access(), auth.user_id).await?;
     let visible_entries = emby_db::repo::playlists::get_visible_items_page(
         &state.db,
         playlist_id,

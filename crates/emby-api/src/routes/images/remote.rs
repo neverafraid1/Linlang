@@ -1,5 +1,5 @@
 use super::*;
-use crate::routes::access::require_admin;
+use crate::access::require_admin;
 
 fn broadcast_owner_image_change(state: &ApiState, id: &str, owner: ImageOwner) {
     if let Some(public_id) = parse_media_id(id).or_else(|| {

@@ -76,7 +76,7 @@ async fn sync_access(
     ctx: ScrobbleRequestContext<'_>,
     account: &UserScrobbleAccountRow,
 ) -> Result<UserAccessContext, ScrobbleClientError> {
-    let mut access = UserAccessContext::load(ctx.state, ctx.user_id).await?;
+    let mut access = UserAccessContext::load(ctx.state.catalog_access(), ctx.user_id).await?;
     let excluded: HashSet<i64> = account.excluded_library_ids.iter().copied().collect();
     access
         .visible_library_ids

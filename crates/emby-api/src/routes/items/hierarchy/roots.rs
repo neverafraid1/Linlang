@@ -318,7 +318,7 @@ pub(in crate::routes::items) async fn root_folder_items(
 async fn count_virtual_library_children(
     state: &ApiState,
     visibility_user_id: Uuid,
-    access: &crate::routes::access::UserAccessContext,
+    access: &crate::access::UserAccessContext,
     library: &emby_db::models::LibraryRow,
     config: &emby_core::virtual_library::VirtualLibraryConfig,
 ) -> ApiResult<i64> {
@@ -362,7 +362,8 @@ pub(in crate::routes::items) async fn library_root_child_counts(
     if libraries.is_empty() {
         return Ok(HashMap::new());
     }
-    let access = crate::routes::access::UserAccessContext::load(state, visibility_user_id).await?;
+    let access =
+        crate::access::UserAccessContext::load(state.catalog_access(), visibility_user_id).await?;
     let mut physical_libraries = Vec::new();
     let mut virtual_libraries = Vec::new();
     let mut boxsets_libraries = Vec::new();

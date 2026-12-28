@@ -19,7 +19,7 @@ use super::query::{ItemsQuery, csv_values};
 use super::update::parse_emby_datetime;
 use super::user_data::default_user_data_with_favorite;
 use crate::state::ApiState;
-pub use emby_app::access::find_person_record_for_user;
+pub use emby_catalog::access::find_person_record_for_user;
 pub use emby_catalog::item_dto::public_person_id;
 #[cfg(test)]
 pub(super) use emby_catalog::item_dto::rewrite_person_public_id;
@@ -33,7 +33,9 @@ pub async fn find_person_item_dto_for_user(
     user_id: Uuid,
     id_or_name: &str,
 ) -> ApiResult<Option<BaseItemDto>> {
-    let Some(record) = find_person_record_for_user(state, user_id, id_or_name).await? else {
+    let Some(record) =
+        find_person_record_for_user(state.catalog_access(), user_id, id_or_name).await?
+    else {
         return Ok(None);
     };
     Ok(Some(person_record_to_dto(
@@ -921,7 +923,7 @@ pub(super) async fn projected_requested_virtual_people(
     if requested_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
+    let access = crate::access::UserAccessContext::load(state.catalog_access(), user_id).await?;
     let server_id = state.config.server_id.as_str();
     Ok(people::get_by_ids_in_libraries(
         &state.db,

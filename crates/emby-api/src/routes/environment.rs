@@ -11,8 +11,8 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::access::require_admin;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::routes::access::require_admin;
 use crate::state::ApiState;
 
 pub fn router() -> Router<ApiState> {

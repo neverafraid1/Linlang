@@ -35,8 +35,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
 
+use crate::access::require_admin;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::routes::access::require_admin;
 use crate::routes::sessions::load_now_playing_items;
 use crate::state::ApiState;
 

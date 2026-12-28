@@ -17,9 +17,9 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use uuid::Uuid;
 
+use crate::access::require_item_access;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{parse_media_id, resolve_media_item_id_cached};
-use crate::routes::access::require_item_access;
 use crate::routes::activity;
 use crate::routes::devices::admin_page_window;
 use crate::routes::ensure_json_object;

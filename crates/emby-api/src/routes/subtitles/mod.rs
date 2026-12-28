@@ -46,11 +46,11 @@ use std::{
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
+use crate::access::{require_admin, require_item_media_source_access};
 use crate::media_io::TempFileGuard;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::opensubtitles::{OpenSubtitlesClient, OpenSubtitlesConfig, OpenSubtitlesSearch};
 use crate::resource_ids::parse_media_id;
-use crate::routes::access::{require_admin, require_item_media_source_access};
 use crate::state::ApiState;
 
 pub fn router() -> Router<ApiState> {
@@ -245,8 +245,13 @@ async fn serve_subtitle(
     };
 
     // Look up subtitle stream from media_streams JSONB
-    let row = match require_item_media_source_access(state, user_id, item_id, Some(media_source_id))
-        .await
+    let row = match require_item_media_source_access(
+        state.catalog_access(),
+        user_id,
+        item_id,
+        Some(media_source_id),
+    )
+    .await
     {
         Ok(row) => row,
         Err(e) => return crate::ApiError::from(e).into_response(),

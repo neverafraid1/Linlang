@@ -23,11 +23,11 @@ use emby_playback::direct_link::{
     CONFIG_UNAVAILABLE, DirectLinkContext, DirectLinkRequestType, ResolvedDirectLink,
 };
 
-use crate::middleware::auth::{AuthenticatedUser, header_value};
-use crate::resource_ids::parse_media_id;
-use crate::routes::access::{
+use crate::access::{
     require_admin, resolve_client_ip, resolve_client_network, resolve_client_network_checked,
 };
+use crate::middleware::auth::{AuthenticatedUser, header_value};
+use crate::resource_ids::parse_media_id;
 use crate::state::ApiState;
 
 const NETWORK_UNAVAILABLE: &str = "Unable to verify client network for direct-link policy";

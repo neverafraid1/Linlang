@@ -27,8 +27,8 @@ use emby_media::process::media_command;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::access::require_admin;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::routes::access::require_admin;
 use crate::state::ApiState;
 
 pub fn router() -> Router<ApiState> {

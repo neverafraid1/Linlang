@@ -9,7 +9,9 @@ pub(super) async fn list_person_images(
     user_id: Uuid,
     person_id: &str,
 ) -> ApiResult<Json<Vec<Value>>> {
-    let Some(record) = find_person_record_for_user(state, user_id, person_id).await? else {
+    let Some(record) =
+        find_person_record_for_user(state.catalog_access(), user_id, person_id).await?
+    else {
         return Err(ApiError::NotFound(format!("Item {person_id} not found")));
     };
     let mut path = record.image_url;
@@ -48,11 +50,12 @@ pub(crate) async fn serve_person_image(
     // A stale download releases its lock before we resolve the current portrait.
     // Bound retries if another writer keeps changing the remote source.
     for _ in 0..2 {
-        let record = match find_person_record_for_user(state, user_id, person_id).await {
-            Ok(Some(record)) => record,
-            Ok(None) => return (StatusCode::NOT_FOUND, "Image not found").into_response(),
-            Err(error) => return crate::ApiError::from(error).into_response(),
-        };
+        let record =
+            match find_person_record_for_user(state.catalog_access(), user_id, person_id).await {
+                Ok(Some(record)) => record,
+                Ok(None) => return (StatusCode::NOT_FOUND, "Image not found").into_response(),
+                Err(error) => return crate::ApiError::from(error).into_response(),
+            };
         if let (Some(path), Some(tag)) = (
             record.image_path.as_deref(),
             record.person.primary_image_tag.as_deref(),

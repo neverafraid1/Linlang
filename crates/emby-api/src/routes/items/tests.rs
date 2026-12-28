@@ -842,7 +842,7 @@ async fn deep_delete_removes_only_a_regular_local_strm_target() {
 
 #[test]
 fn catalog_cache_scope_sorts_without_normalizing_or_deduplicating_tags() {
-    use crate::routes::access::{TagVisibilityPolicy, UserAccessContext};
+    use crate::access::{TagVisibilityPolicy, UserAccessContext};
 
     let access = UserAccessContext {
         is_admin: false,

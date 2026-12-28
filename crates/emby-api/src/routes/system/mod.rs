@@ -38,10 +38,10 @@ use emby_playback::track_selection::PlaybackTrackPreferences;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::middleware::auth::AuthenticatedUser;
-use crate::routes::access::{
+use crate::access::{
     client_network_settings, is_in_endpoint_network, resolve_client_ip_with_networks,
 };
+use crate::middleware::auth::AuthenticatedUser;
 use crate::state::{ApiState, ServerControl, WsConnectionGuard, normalize_log_level};
 use emby_catalog::presentation::emby_date;
 use std::{

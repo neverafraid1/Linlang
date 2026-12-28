@@ -1,5 +1,5 @@
 use super::*;
-use crate::routes::access::require_admin;
+use crate::access::require_admin;
 use crate::routes::ensure_json_object;
 use crate::routes::system::require_server_feature;
 use axum::extract::ConnectInfo;
@@ -227,8 +227,7 @@ async fn resolve_password_reset_rate_limit_ip(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Option<IpAddr> {
     let peer_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
-    let (client_ip, is_lan) =
-        crate::routes::access::resolve_client_network(state, headers, peer_ip).await;
+    let (client_ip, is_lan) = crate::access::resolve_client_network(state, headers, peer_ip).await;
     client_ip.filter(|_| !is_lan)
 }
 

@@ -38,12 +38,12 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::access::{UserAccessContext, can_access_library, require_admin};
 use crate::catalog::ItemListOptions;
 use crate::catalog::rules::{
     parse_optional_adopt_collection_id, parse_positive_ids, resolve_overview_update,
 };
 use crate::middleware::auth::AuthenticatedUser;
-use crate::routes::access::{UserAccessContext, can_access_library, require_admin};
 use crate::state::ApiState;
 use emby_catalog::library_admin::validate_source_libraries;
 use emby_catalog::presentation::{emby_date, stable_tag};

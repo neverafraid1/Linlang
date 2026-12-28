@@ -394,7 +394,9 @@ async fn copy_copy_remux_enforces_enable_playback_remuxing_and_head_hls_never_sp
             }),
         )
         .await;
-    let permissions = MediaPermissions::load(&state, auth.user_id).await.unwrap();
+    let permissions = MediaPermissions::load(state.catalog_access(), auth.user_id)
+        .await
+        .unwrap();
     let denied = transcode_policy_denial(&permissions, &state, &auth, "copy", "copy")
         .await
         .expect("copy/copy remux must be denied when EnablePlaybackRemuxing is false");

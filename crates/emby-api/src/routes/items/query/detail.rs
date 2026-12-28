@@ -107,8 +107,8 @@ pub(in crate::routes::items) async fn get_user_item(
     let row = emby_db::repo::items::get_by_id(pool, item_id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
-    let access = UserAccessContext::load(&state, user_id).await?;
-    require_item_row_access_with_context(&state, &access, &row).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
+    require_item_row_access_with_context(state.catalog_access(), &access, &row).await?;
     let detail = DetailContext {
         db: pool,
         media_cache: &state.media_cache,

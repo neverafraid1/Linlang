@@ -32,7 +32,9 @@ pub async fn accessible_bif_item(
     let Some(item_id) = parse_bif_item_id(id)? else {
         return Ok(None);
     };
-    item_if_accessible(state, user_id, item_id).await
+    item_if_accessible(state.catalog_access(), user_id, item_id)
+        .await
+        .map_err(Into::into)
 }
 
 fn parse_bif_item_id(id: &str) -> AppResult<Option<i64>> {

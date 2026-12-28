@@ -14,7 +14,7 @@ use emby_dto::admin::{
 };
 use uuid::Uuid;
 
-use crate::{middleware::auth::AuthenticatedUser, routes::access::require_admin, state::ApiState};
+use crate::{access::require_admin, middleware::auth::AuthenticatedUser, state::ApiState};
 
 #[cfg(test)]
 mod tests;

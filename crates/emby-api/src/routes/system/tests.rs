@@ -5,8 +5,8 @@ use super::{
     resolved_hardware_acceleration_setting, scan_log_lines_from_reader,
     server_feature_denied_message, stage_bounded_i64,
 };
+use crate::access::resolve_client_ip;
 use crate::error::ApiError;
-use crate::routes::access::resolve_client_ip;
 use axum::http::{HeaderMap, HeaderValue};
 use serde_json::json;
 use std::collections::HashMap;

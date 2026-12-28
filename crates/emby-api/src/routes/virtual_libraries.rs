@@ -45,9 +45,9 @@ use emby_dto::admin::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::access::{UserAccessContext, require_admin};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::parse_media_id;
-use crate::routes::access::{UserAccessContext, require_admin};
 use crate::routes::images::library_primary_image_tags;
 use crate::state::ApiState;
 use emby_catalog::presentation::emby_date;
@@ -925,7 +925,7 @@ async fn preview_virtual_library(
     }
     validate_source_libraries(pool, &config.source_library_ids).await?;
 
-    let access = UserAccessContext::load(&state, auth.user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), auth.user_id).await?;
     let limit = body
         .limit
         .unwrap_or(DEFAULT_PREVIEW_LIMIT)

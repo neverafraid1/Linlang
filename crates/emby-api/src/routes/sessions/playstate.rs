@@ -58,7 +58,7 @@ async fn extract_request_ip(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Option<String> {
     let peer_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
-    crate::routes::access::resolve_request_ip_string(state, headers, peer_ip).await
+    crate::access::resolve_request_ip_string(state, headers, peer_ip).await
 }
 
 fn extract_request_device_name(headers: &axum::http::HeaderMap) -> Option<String> {
@@ -112,7 +112,7 @@ async fn resolve_playback_media_item(
     media_source_id: Option<&str>,
 ) -> ApiResult<Option<emby_db::models::MediaItemRow>> {
     let item = if let Some(user_id) = playback_user {
-        require_item_access(state, user_id, item_id).await?
+        require_item_access(state.catalog_access(), user_id, item_id).await?
     } else {
         match emby_db::repo::items::get_by_id(&state.db, item_id).await? {
             Some(item) => item,
@@ -229,7 +229,7 @@ async fn resolve_runtime(
         runtime.last_audio_stream_index = None;
         runtime.last_subtitle_stream_index = None;
     } else if reauthorize && let Some(user_id) = user_id {
-        require_item_access(state, user_id, item_id).await?;
+        require_item_access(state.catalog_access(), user_id, item_id).await?;
     }
     runtime.play_session_id = runtime
         .play_session_id
@@ -927,7 +927,7 @@ async fn set_item_played(
     let user_id = parse_user_uuid(&user_id_str)?;
     let item_id = parse_session_media_id(&state, &id_str).await?;
     require_user_scope(&auth, user_id, "update")?;
-    let item = require_item_access(&state, user_id, item_id).await?;
+    let item = require_item_access(state.catalog_access(), user_id, item_id).await?;
     let target_ids = if matches!(item.r#type.as_str(), "Series" | "Season") {
         let mut ids = emby_db::repo::items::get_item_tree_ids(pool, item_id).await?;
         if !ids.contains(&item_id) {
@@ -1052,7 +1052,7 @@ pub(super) async fn update_user_data(
     let user_id = parse_user_uuid(&user_id_str)?;
     let item_id = parse_session_media_id(&state, &item_id_str).await?;
     require_user_scope(&auth, user_id, "update")?;
-    let item = require_item_access(&state, user_id, item_id).await?;
+    let item = require_item_access(state.catalog_access(), user_id, item_id).await?;
     let explicit_played = body.get("Played").and_then(|value| value.as_bool());
     let previous_played =
         if explicit_played.is_some() && state.inner.has_active_scrobble_user(user_id) {

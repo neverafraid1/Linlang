@@ -21,14 +21,14 @@ use sha2::Digest;
 use std::{collections::HashMap, sync::OnceLock, time::Duration};
 use uuid::Uuid;
 
+use crate::access::{
+    UserAccessContext, emby_guid_format_error, emby_object_ref_error, parse_emby_query_user_id,
+    require_admin, require_item_access, require_item_row_access_with_context,
+};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{
     NONEXISTENT_MEDIA_ID, is_well_formed_media_id, parse_media_id, parse_optional_parent_id,
     resolve_media_resource_kind_cached,
-};
-use crate::routes::access::{
-    UserAccessContext, emby_guid_format_error, emby_object_ref_error, parse_emby_query_user_id,
-    require_admin, require_item_access, require_item_row_access_with_context,
 };
 use crate::routes::items::{
     ItemListOptions, ItemProjection, catalog_cache_key_fragment, empty_items_value,
@@ -165,7 +165,7 @@ async fn get_video_additional_parts(
     Query(q): Query<BrowseQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let uid = parse_browse_resource_id(&id, "Invalid item ID")?;
-    let item = require_item_access(&state, auth.user_id, uid).await?;
+    let item = require_item_access(state.catalog_access(), auth.user_id, uid).await?;
     let Some(item_path) = item.path.as_deref() else {
         return Ok(Json(empty_items_value()));
     };
@@ -212,7 +212,7 @@ async fn get_video_additional_parts(
         return Ok(Json(empty_items_value()));
     }
 
-    let access = UserAccessContext::load(&state, auth.user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), auth.user_id).await?;
     let mut query = ItemQuery {
         library_id: Some(item.library_id),
         item_type: Some(item.r#type.clone()),
@@ -382,7 +382,7 @@ async fn get_similar_items(
         // Emby exposes people with stable numeric IDs. Its generic Similar
         // endpoint accepts those IDs and returns an empty result set rather
         // than treating them as malformed media-item IDs.
-        None if find_person_record_for_user(&state, auth.user_id, &id)
+        None if find_person_record_for_user(state.catalog_access(), auth.user_id, &id)
             .await?
             .is_some() =>
         {
@@ -395,12 +395,12 @@ async fn get_similar_items(
         }
     };
 
-    let access = UserAccessContext::load(&state, user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let lite_source = access.tag_visibility_policy.is_none();
     let item = emby_db::repo::items::get_by_id_projected(&state.db, uid, lite_source)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Item {uid} not found")))?;
-    require_item_row_access_with_context(&state, &access, &item).await?;
+    require_item_row_access_with_context(state.catalog_access(), &access, &item).await?;
 
     let limit = q.limit.unwrap_or(i64::MAX).max(0);
     let cache_key = if state.redis.is_some() {

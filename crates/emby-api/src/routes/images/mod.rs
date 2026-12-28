@@ -24,13 +24,13 @@ use std::{
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
+use crate::access::can_access_library;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{
     is_well_formed_media_id, parse_media_id, resolve_media_resource_kind_cached,
 };
-use crate::routes::access::can_access_library;
 use crate::state::ApiState;
-use emby_app::access::find_person_record_for_user;
+use emby_catalog::access::find_person_record_for_user;
 
 /// A remote metadata image should be far smaller than a video asset. Bound
 /// administrator URL imports so a bad upstream cannot allocate unbounded RAM.

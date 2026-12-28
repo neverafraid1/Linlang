@@ -164,7 +164,7 @@ pub(in crate::routes::items) async fn get_latest_items(
         is_played: q.is_played,
         ..Default::default()
     };
-    let access = UserAccessContext::load(&state, user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     access.apply_to_item_query(&mut query);
     let mut library_type = None;
     let mut virtual_library = None;

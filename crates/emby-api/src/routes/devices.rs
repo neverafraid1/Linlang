@@ -12,8 +12,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::num::IntErrorKind;
 
+use crate::access::require_admin;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::routes::access::require_admin;
 use crate::state::ApiState;
 use emby_catalog::presentation::emby_date;
 

@@ -8,7 +8,7 @@ pub(super) async fn get_item_ancestors(
     Query(q): Query<BrowseQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let uid = parse_browse_resource_id(&id, "Invalid item ID")?;
-    let item = require_item_access(&state, auth.user_id, uid).await?;
+    let item = require_item_access(state.catalog_access(), auth.user_id, uid).await?;
     let rows = emby_db::repo::items::get_ancestors(&state.db, uid).await?;
     let library = emby_db::repo::libraries::get_by_id(&state.db, item.library_id).await?;
     let anchor = rows.last().unwrap_or(&item).clone();

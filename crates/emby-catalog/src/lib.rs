@@ -1,7 +1,10 @@
-//! Shared authorization and media caches. The application supplies the optional shared store.
+//! Catalog reads, projections, permissions and media caches.
+// The default Emby user policy expands more than 128 nested json! tokens.
+#![recursion_limit = "256"]
 use std::time::Duration;
 
 pub mod access;
+mod authorization_cache;
 pub mod detail;
 pub mod item_dto;
 pub mod library_admin;
@@ -14,8 +17,9 @@ pub mod resource_ids;
 pub mod taxonomy;
 pub mod tv_metadata;
 pub mod user_data;
+pub mod user_policy;
 
-pub use access::AuthorizationCache;
+pub use authorization_cache::AuthorizationCache;
 pub use media::MediaReadCache;
 
 #[derive(Debug, thiserror::Error)]

@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::state::ApiState;
 
-pub use emby_app::access::*;
+pub use emby_catalog::access::*;
 
 pub fn require_admin(auth: &AuthenticatedUser) -> ApiResult<()> {
     if !auth.is_admin {

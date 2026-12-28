@@ -13,9 +13,9 @@ use emby_dto::base_item::BaseItemPerson;
 use serde_json::{Map, Value};
 
 use super::people::normalize_people_for_item;
+use crate::access::{emby_guid_format_error, emby_object_ref_error, require_admin};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
-use crate::routes::access::{emby_guid_format_error, emby_object_ref_error, require_admin};
 use crate::state::ApiState;
 
 // ── POST /Items/{id} — update item metadata ──────────────────

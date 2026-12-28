@@ -24,9 +24,9 @@ use emby_dto::admin::{
 use std::collections::HashSet;
 use uuid::Uuid;
 
+use crate::access::UserAccessContext;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{parse_media_id, resolve_media_resource_kind_cached};
-use crate::routes::access::UserAccessContext;
 use crate::scrobble::{ScrobbleClientError, ScrobbleProvider, export_user, import_user};
 use crate::state::ApiState;
 
@@ -78,7 +78,7 @@ async fn get_status(
 ) -> ApiResult<Json<ScrobbleStatus>> {
     let (provider, user_id) = scrobble_context(&provider_raw, &auth)?;
 
-    let access = UserAccessContext::load(&state, user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let visible_set: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
     let all_libraries = emby_db::repo::libraries::get_all(&state.db).await?;
     let mut available_libraries = Vec::new();
@@ -241,7 +241,7 @@ async fn update_options(
         .await?
         .ok_or_else(|| ApiError::NotFound("Scrobble account is not connected".into()))?;
 
-    let access = UserAccessContext::load(&state, user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let visible_set: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
     let mut resolved_excluded: Vec<i64> = Vec::new();
     for raw_id in &body.excluded_library_ids {

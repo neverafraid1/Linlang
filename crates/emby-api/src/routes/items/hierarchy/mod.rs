@@ -34,8 +34,8 @@ use super::query::{
     external_list_filters_from_items_query, requested_is_folder, root_total_record_count,
 };
 use super::user_data::default_user_data_with_favorite;
+use crate::access::{UserAccessContext, authorized_item_path_user_id, visible_library_ids};
 use crate::middleware::auth::AuthenticatedUser;
-use crate::routes::access::{UserAccessContext, authorized_item_path_user_id, visible_library_ids};
 use crate::routes::images::library_primary_image_tags;
 use crate::routes::library::{emby_date, load_visible_libraries};
 use crate::state::{ApiState, SearchSortFlags};

@@ -55,12 +55,18 @@ async fn revalidate_hls_segment_fallback(
     // A transient database error must not destroy a live session.
     let epoch_before = state.authorization.visible_library_ids_epoch();
     let authorized: ApiResult<bool> = async {
-        if !crate::routes::access::policy_allows(state, auth.user_id, "EnableMediaPlayback").await?
+        if !crate::access::policy_allows(
+            state.catalog_access(),
+            auth.user_id,
+            "EnableMediaPlayback",
+        )
+        .await?
         {
             return Ok(false);
         }
         let owner =
-            crate::routes::access::require_item_access(state, auth.user_id, owner_id).await?;
+            crate::access::require_item_access(state.catalog_access(), auth.user_id, owner_id)
+                .await?;
         Ok(owner.is_playable())
     }
     .await;

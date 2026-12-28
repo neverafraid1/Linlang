@@ -51,15 +51,15 @@ use super::projection::{
     ItemProjection, project_item_dto_with_image_options, project_items_with_image_options,
 };
 use super::user_data::attach_user_data;
+use crate::access::{
+    UserAccessContext, authorized_item_path_user_id, emby_guid_format_error, emby_object_ref_error,
+    parse_emby_query_user_id, require_admin, require_item_access,
+    require_item_row_access_with_context,
+};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{
     NONEXISTENT_MEDIA_ID, is_well_formed_media_id, parse_media_id, parse_optional_parent_id,
     resolve_media_resource_kind_cached,
-};
-use crate::routes::access::{
-    UserAccessContext, authorized_item_path_user_id, emby_guid_format_error, emby_object_ref_error,
-    parse_emby_query_user_id, require_admin, require_item_access,
-    require_item_row_access_with_context,
 };
 use crate::state::{ApiState, SearchSortFlags};
 use emby_catalog::{
@@ -545,7 +545,7 @@ async fn execute_items_query(
     };
     apply_metadata_item_filters(q, &mut query)?;
 
-    let access = UserAccessContext::load(state, ctx.visibility_user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), ctx.visibility_user_id).await?;
     access.apply_to_item_query(&mut query);
 
     if ctx.is_user_scoped {
@@ -886,7 +886,7 @@ pub(super) async fn get_item_counts(
     }
 
     let visibility_user_id = user_id.unwrap_or(auth.user_id);
-    let access = UserAccessContext::load(&state, visibility_user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), visibility_user_id).await?;
     let visible_libraries = access.visible_library_ids.clone();
     let rating_limit = access.parental_rating_limit;
     let policy_tags = access.policy_tags();
@@ -997,7 +997,7 @@ pub(super) async fn get_item_prefixes(
             "Cannot access another user's item prefixes".into(),
         ));
     }
-    let access = UserAccessContext::load(&state, user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let recursive = q.recursive.unwrap_or(true);
     let include_types = q.include_item_types.as_deref().map(|raw| {
@@ -1261,7 +1261,7 @@ pub(super) async fn user_person_only_items(
         ..Default::default()
     };
     apply_metadata_item_filters(q, &mut query)?;
-    let access = UserAccessContext::load(state, user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     access.apply_to_item_query(&mut query);
     let exclude_tokens = csv_values(q.exclude_item_ids.as_deref());
     let (people, total) = virtual_people_page(
@@ -1393,8 +1393,8 @@ async fn get_child_items_by_type(
 ) -> ApiResult<Json<Vec<BaseItemDto>>> {
     let user_id = authorized_item_path_user_id(auth, user_id_str)?;
     let item_id = parse_item_resource_id(id_str)?;
-    require_item_access(state, user_id, item_id).await?;
-    let access = UserAccessContext::load(state, user_id).await?;
+    require_item_access(state.catalog_access(), user_id, item_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let mut query = ItemQuery {
         parent_id: Some(item_id),
         item_type: Some(item_type.into()),

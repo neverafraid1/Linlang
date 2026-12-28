@@ -323,12 +323,14 @@ impl ItemImageRequest<'_> {
             target
         };
         if self.user_id.is_nil() {
-            if !can_access_library(self.state, self.user_id, target.library_id).await? {
+            if !can_access_library(self.state.catalog_access(), self.user_id, target.library_id)
+                .await?
+            {
                 return Err(not_found());
             }
         } else {
             let access =
-                crate::routes::access::UserAccessContext::for_user(&self.state.inner, self.user_id)
+                crate::access::UserAccessContext::load(self.state.catalog_access(), self.user_id)
                     .await?;
             if !access.can_view_item_fields(
                 target.library_id,

@@ -16,7 +16,7 @@ async fn feature_policy_denial(
             .into_response()
     };
     match permissions
-        .denied_user_name(state, auth.user_id, policy_field)
+        .denied_user_name(state.catalog_access(), auth.user_id, policy_field)
         .await
     {
         Ok(Some(user_name)) => Some(denied_response(&user_name)),
@@ -24,7 +24,7 @@ async fn feature_policy_denial(
         Err(error) => {
             if !auth.user_id.is_nil()
                 && let Some(cached) = state.authorization.cached_user_policy(auth.user_id).await
-                && !crate::routes::access::policy_flag_enabled(&cached, policy_field)
+                && !crate::access::policy_flag_enabled(&cached, policy_field)
             {
                 let name = auth
                     .user_name

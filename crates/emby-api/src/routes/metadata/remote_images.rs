@@ -565,7 +565,7 @@ pub(super) async fn collection_for_metadata_access(
     }
     if collection.user_id.is_none() {
         let access =
-            crate::routes::access::UserAccessContext::for_user(&state.inner, auth.user_id).await?;
+            crate::access::UserAccessContext::load(state.catalog_access(), auth.user_id).await?;
         if access.is_admin {
             return Ok(Some(collection));
         }

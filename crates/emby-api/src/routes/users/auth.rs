@@ -335,8 +335,7 @@ async fn resolve_login_client(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> (Option<String>, Option<IpAddr>) {
     let peer_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
-    let (client_ip, is_lan) =
-        crate::routes::access::resolve_client_network(state, headers, peer_ip).await;
+    let (client_ip, is_lan) = crate::access::resolve_client_network(state, headers, peer_ip).await;
     let remote_end_point = client_ip.map(|ip| ip.to_string());
     let rate_limit_ip = client_ip.filter(|_| !is_lan);
     (remote_end_point, rate_limit_ip)

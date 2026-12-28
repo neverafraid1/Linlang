@@ -16,13 +16,13 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use uuid::Uuid;
 
-use super::access::{UserAccessContext, parse_emby_path_user_id};
 use super::items::{
     ItemListOptions, ItemProjection, ResumePage, empty_items_value, favorite_filter,
     item_type_filters, latest_item_types, paged_items_value, played_filter, resumable_filter,
     resume_item_page,
 };
 use super::library::{collection_folder_items, ensure_system_boxsets_library_for_state};
+use crate::access::{UserAccessContext, parse_emby_path_user_id};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::parse_media_id;
 use crate::state::ApiState;
@@ -286,7 +286,7 @@ async fn get_library_display_preferences(
     require_user_view_scope(&auth, user_id)?;
     let _ = ensure_system_boxsets_library_for_state(&state).await?;
     let configuration = user_configuration(&state, user_id).await?;
-    let access = UserAccessContext::load(&state, user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let allowed: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
     let mut libraries = emby_db::repo::libraries::get_all(&state.db).await?;
     if libraries
@@ -361,7 +361,7 @@ async fn update_library_display_preferences(
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     require_user_view_scope(&auth, user_id)?;
     let _ = ensure_system_boxsets_library_for_state(&state).await?;
-    let access = UserAccessContext::load(&state, user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let allowed: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
     let selected = parse_library_display_ids(body.ordered_views, "OrderedViews", &allowed)?;
     let requested_display_order =
@@ -434,7 +434,7 @@ async fn ordered_user_view_libraries(
     UserAccessContext,
 )> {
     let _ = ensure_system_boxsets_library_for_state(state).await?;
-    let access = UserAccessContext::load(state, user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let configuration = user_configuration(state, user_id).await?;
     let allowed: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
     let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
@@ -754,7 +754,7 @@ async fn get_user_suggestions(
     } else {
         (None, Some(include_types), None)
     };
-    let access = UserAccessContext::load(&state, user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let mut query = ItemQuery {
         force_empty,
         user_id: Some(user_id),

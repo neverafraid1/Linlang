@@ -11,8 +11,8 @@ use axum::{
 use emby_playback::direct_link::DirectLinkRequestType;
 
 use super::query::parse_item_resource_id;
+use crate::access::require_item_with_permissions;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::routes::access::require_item_with_permissions;
 use crate::routes::direct_link::{DirectLinkRequest, try_direct_link_redirect};
 use crate::state::ApiState;
 
@@ -52,10 +52,15 @@ pub(super) async fn serve_item_file(
     enforce_download_policy: bool,
 ) -> ApiResult<Response> {
     let uid = parse_item_resource_id(&id)?;
-    let (row, permissions) = require_item_with_permissions(&state, auth.user_id, uid).await?;
+    let (row, permissions) =
+        require_item_with_permissions(state.catalog_access(), auth.user_id, uid).await?;
     if (enforce_download_policy || !permissions.allows("EnableMediaPlayback"))
         && let Some(user_name) = permissions
-            .denied_user_name(&state, auth.user_id, "EnableContentDownloading")
+            .denied_user_name(
+                state.catalog_access(),
+                auth.user_id,
+                "EnableContentDownloading",
+            )
             .await?
     {
         let feature = if enforce_download_policy {

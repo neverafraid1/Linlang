@@ -20,9 +20,9 @@ use std::{
 use uuid::Uuid;
 
 use super::query::{BulkMediaIdsQuery, csv_media_ids, parse_item_resource_id};
+use crate::access::{emby_object_ref_error, policy_allows, require_item_row_access};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::parse_media_id;
-use crate::routes::access::{emby_object_ref_error, policy_allows, require_item_row_access};
 use crate::state::ApiState;
 
 pub(super) async fn require_content_deletion(
@@ -31,7 +31,13 @@ pub(super) async fn require_content_deletion(
 ) -> ApiResult<()> {
     // An unbound API key is administrator-authenticated for most routes, but
     // Emby still requires a real user with content deletion enabled here.
-    if auth.user_id.is_nil() || !policy_allows(state, auth.user_id, "EnableContentDeletion").await?
+    if auth.user_id.is_nil()
+        || !policy_allows(
+            state.catalog_access(),
+            auth.user_id,
+            "EnableContentDeletion",
+        )
+        .await?
     {
         return Err(ApiError::PlainText {
             status: StatusCode::BAD_REQUEST,
@@ -422,7 +428,7 @@ pub(super) async fn delete_media_item_by_id(
     let Some(item) = emby_db::repo::items::get_by_id(&state.db, item_id).await? else {
         return Ok(());
     };
-    require_item_row_access(state, auth.user_id, &item).await?;
+    require_item_row_access(state.catalog_access(), auth.user_id, &item).await?;
     delete_media_item_tree(state, &item).await
 }
 
@@ -501,7 +507,7 @@ pub(super) async fn delete_item_version(
     let Some(item) = emby_db::repo::items::get_by_id(&state.db, item_id).await? else {
         return Ok(StatusCode::NO_CONTENT);
     };
-    require_item_row_access(&state, auth.user_id, &item).await?;
+    require_item_row_access(state.catalog_access(), auth.user_id, &item).await?;
 
     if !q.delete_parent {
         delete_media_item_tree(&state, &item).await?;
@@ -533,7 +539,7 @@ pub(super) async fn get_delete_info(
     let row = emby_db::repo::items::get_by_id(&state.db, uid)
         .await?
         .ok_or_else(emby_object_ref_error)?;
-    require_item_row_access(&state, auth.user_id, &row).await?;
+    require_item_row_access(state.catalog_access(), auth.user_id, &row).await?;
     let paths = item_tree_paths(&state, uid, row.is_folder, row.path.as_deref()).await?;
     Ok(Json(json!({ "Paths": paths })))
 }

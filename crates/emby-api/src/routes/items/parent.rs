@@ -11,10 +11,10 @@ use uuid::Uuid;
 
 use super::hierarchy::{BoxSetParentScope, RootBrowseMode, apply_library_item_type};
 use crate::{
+    access::{emby_guid_format_error, visible_library_ids},
     resource_ids::{
         NONEXISTENT_MEDIA_ID, parse_optional_parent_id, resolve_media_resource_kind_cached,
     },
-    routes::access::{emby_guid_format_error, visible_library_ids},
     state::ApiState,
 };
 
@@ -226,7 +226,7 @@ pub(super) async fn resolve_boxsets_library_parent(
     if !emby_db::repo::libraries::is_boxsets_library(lib) {
         return Ok(None);
     }
-    let visible = visible_library_ids(state, viewer_user_id).await?;
+    let visible = visible_library_ids(state.catalog_access(), viewer_user_id).await?;
     Ok(Some(visible.contains(&lib.id)))
 }
 
@@ -256,7 +256,7 @@ pub(super) async fn resolve_box_set_parent_scope(
     let Some((lib, config)) = parent.library(state).await? else {
         return Ok(BoxSetParentScope::Empty);
     };
-    let visible = visible_library_ids(state, viewer_user_id).await?;
+    let visible = visible_library_ids(state.catalog_access(), viewer_user_id).await?;
     if !visible.contains(&lib.id) {
         return Ok(BoxSetParentScope::Empty);
     }
@@ -264,7 +264,8 @@ pub(super) async fn resolve_box_set_parent_scope(
         return Ok(BoxSetParentScope::AllVisible);
     }
     if let Some(config) = config {
-        let access = crate::routes::access::UserAccessContext::load(state, viewer_user_id).await?;
+        let access =
+            crate::access::UserAccessContext::load(state.catalog_access(), viewer_user_id).await?;
         let Some(vscope) = crate::routes::virtual_libraries::matched_scope_for_library(
             state,
             lib,

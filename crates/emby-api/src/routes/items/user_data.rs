@@ -16,12 +16,12 @@ use uuid::Uuid;
 
 use super::hierarchy::visible_collection_count;
 use super::query::parse_item_resource_id;
+use crate::access::{
+    emby_guid_format_error, emby_object_ref_error, require_item_access, require_item_row_access,
+};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{
     is_well_formed_media_id, parse_media_id, resolve_media_resource_kind_cached,
-};
-use crate::routes::access::{
-    emby_guid_format_error, emby_object_ref_error, require_item_access, require_item_row_access,
 };
 use crate::state::ApiState;
 pub use emby_catalog::user_data::{
@@ -35,7 +35,8 @@ pub async fn attach_user_data(
     user_id: Uuid,
 ) -> ApiResult<()> {
     let downloads_allowed =
-        crate::routes::access::policy_allows(state, user_id, "EnableContentDownloading").await?;
+        crate::access::policy_allows(state.catalog_access(), user_id, "EnableContentDownloading")
+            .await?;
     attach_user_data_with_capabilities(state, dto, user_id, downloads_allowed).await
 }
 
@@ -67,7 +68,8 @@ pub async fn attach_user_data_to_items(
     user_id: Uuid,
 ) -> ApiResult<()> {
     let downloads_allowed =
-        crate::routes::access::policy_allows(state, user_id, "EnableContentDownloading").await?;
+        crate::access::policy_allows(state.catalog_access(), user_id, "EnableContentDownloading")
+            .await?;
 
     attach_user_data_with_access(&state.db, items, user_id, downloads_allowed, None).await?;
     Ok(())
@@ -98,7 +100,8 @@ pub(super) async fn resolve_favorite_resource(
     let item_id = parse_item_resource_id(id)?;
     match resolve_media_resource_kind_cached(&state.inner, item_id).await? {
         Some(MediaResourceKind::Person) => {
-            let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
+            let access =
+                crate::access::UserAccessContext::load(state.catalog_access(), user_id).await?;
             let person = emby_db::repo::people::get_by_id_in_libraries(
                 &state.db,
                 item_id,
@@ -125,7 +128,7 @@ pub(super) async fn resolve_favorite_resource(
             Ok(FavoriteResource::Collection(collection))
         }
         Some(MediaResourceKind::MediaVersion) => {
-            require_item_access(state, user_id, item_id).await?;
+            require_item_access(state.catalog_access(), user_id, item_id).await?;
             Ok(FavoriteResource::Media(item_id))
         }
         _ => Err(ApiError::NotFound(format!("Item {id} not found"))),
@@ -261,7 +264,7 @@ pub(super) async fn hide_from_resume(
     let item = emby_db::repo::items::get_by_id(pool, item_id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
-    require_item_row_access(&state, user_id, &item).await?;
+    require_item_row_access(state.catalog_access(), user_id, &item).await?;
     emby_db::repo::playstate::set_hide_from_resume(pool, user_id, item_id, hide).await?;
     state
         .media_cache
@@ -287,7 +290,7 @@ pub(super) async fn item_rating(
             "Cannot update another user's data".into(),
         ));
     }
-    require_item_access(&state, user_id, item_id).await?;
+    require_item_access(state.catalog_access(), user_id, item_id).await?;
     Ok(Json(
         emby_catalog::user_data::build_user_item_data_json(&state.db, user_id, item_id).await?,
     ))

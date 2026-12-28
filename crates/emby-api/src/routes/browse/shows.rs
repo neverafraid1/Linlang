@@ -33,7 +33,7 @@ pub(super) async fn get_next_up(
         None => None,
     };
 
-    let access = UserAccessContext::load(&state, user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let (effective_library_ids, allowed_series_ids) = if let Some(parent_id) = q
         .parent_id
         .as_deref()
@@ -206,7 +206,7 @@ async fn virtual_episode_response(
     kind: VirtualEpisodeKind,
 ) -> ApiResult<Json<Value>> {
     let user_id = user_id_from_query(auth, q.user_id.as_deref())?;
-    let access = UserAccessContext::load(state, user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let series_id = if let Some(parent_id) = q
         .parent_id
         .as_deref()
@@ -217,7 +217,7 @@ async fn virtual_episode_response(
             return Err(emby_guid_format_error());
         }
         let series_row = require_show_series(state, parent_id).await?;
-        require_item_row_access_with_context(state, &access, &series_row).await?;
+        require_item_row_access_with_context(state.catalog_access(), &access, &series_row).await?;
         Some(series_row.id)
     } else {
         None
@@ -320,8 +320,8 @@ pub(super) async fn get_seasons(
     let series_row = require_show_series(&state, &id).await?;
     let series_id = series_row.id;
     let user_id = user_id_from_query(&auth, q.user_id.as_deref())?;
-    let access = UserAccessContext::load(&state, user_id).await?;
-    require_item_row_access_with_context(&state, &access, &series_row).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
+    require_item_row_access_with_context(state.catalog_access(), &access, &series_row).await?;
     let id_filter = show_id_filter(&q)?;
     let (sort_by, sort_order) = show_sort_options(&q);
     let SearchSortFlags {
@@ -447,7 +447,7 @@ pub(super) async fn get_episodes(
     let user_id = user_id_from_query(&auth, q.user_id.as_deref())?;
     let user_cache_epoch = state.media_cache.user_media_read_cache_epoch(user_id);
     let sort_flags = state.search_sort_flags().await;
-    let access = UserAccessContext::load(&state, user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let cache_key = show_episodes_cache_key(
         user_id,
         path_item_id,
@@ -495,7 +495,7 @@ async fn compute_show_episodes(
             ApiError::NotFound(format!("Item {} not found", show_target.access_item_id))
         })?,
     };
-    require_item_row_access_with_context(state, access, &preloaded_series).await?;
+    require_item_row_access_with_context(state.catalog_access(), access, &preloaded_series).await?;
     if let Some(parent_id) = q
         .parent_id
         .as_deref()

@@ -9,7 +9,7 @@ pub(super) async fn get_attachment_stream(
         return (StatusCode::BAD_REQUEST, "Invalid item ID").into_response();
     };
     let row = match require_item_media_source_access(
-        &state,
+        state.catalog_access(),
         auth.user_id,
         item_id,
         Some(&media_source_id),

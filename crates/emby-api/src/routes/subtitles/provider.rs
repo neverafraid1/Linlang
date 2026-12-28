@@ -10,9 +10,12 @@ pub(super) struct RemoteSubtitleQuery {
 }
 
 async fn require_subtitle_downloading(state: &ApiState, user_id: Uuid) -> ApiResult<()> {
-    if let Some(user_name) =
-        crate::routes::access::policy_denied_user_name(state, user_id, "EnableSubtitleDownloading")
-            .await?
+    if let Some(user_name) = crate::access::policy_denied_user_name(
+        state.catalog_access(),
+        user_id,
+        "EnableSubtitleDownloading",
+    )
+    .await?
     {
         return Err(ApiError::Forbidden(format!(
             "User {user_name} does not have access to SubtitleDownloading feature."
@@ -40,7 +43,7 @@ pub(super) async fn download_remote_subtitle(
         return Err(unavailable_remote_subtitle_error());
     }
     let row = require_item_media_source_access(
-        &state,
+        state.catalog_access(),
         auth.user_id,
         item_id,
         q.media_source_id.as_deref(),
@@ -105,7 +108,7 @@ pub(super) async fn search_remote_subtitles(
     let item_id =
         parse_media_id(&id).ok_or_else(|| ApiError::ValidationError("Invalid item ID".into()))?;
     let row = require_item_media_source_access(
-        &state,
+        state.catalog_access(),
         auth.user_id,
         item_id,
         q.media_source_id.as_deref(),

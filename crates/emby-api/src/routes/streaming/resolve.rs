@@ -18,10 +18,14 @@ pub(super) async fn resolve_streaming_item(
         return Err(streaming_id_error(id));
     };
 
-    let (row, permissions) =
-        require_media_source_with_permissions(state, auth.user_id, item_id, media_source_id)
-            .await
-            .map_err(|error| crate::ApiError::from(error).into_response())?;
+    let (row, permissions) = require_media_source_with_permissions(
+        state.catalog_access(),
+        auth.user_id,
+        item_id,
+        media_source_id,
+    )
+    .await
+    .map_err(|error| crate::ApiError::from(error).into_response())?;
     if !row.is_playable() {
         return Err(plain_streaming_error(NON_MEDIA_SOURCE_CAST));
     }

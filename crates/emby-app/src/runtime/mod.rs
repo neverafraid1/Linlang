@@ -296,6 +296,13 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn catalog_access(&self) -> emby_catalog::access::AccessService<'_> {
+        emby_catalog::access::AccessService {
+            db: &self.db,
+            authorization: &self.authorization,
+        }
+    }
+
     /// Publish deletion only after the catalog transaction has committed.
     pub async fn library_removed(&self, removed: emby_catalog::library_admin::DeletedLibrary) {
         self.media_cache.invalidate_media_resource_kind(removed.id);

@@ -24,10 +24,10 @@ pub use emby_app::types::emby_date;
 pub(crate) use emby_app::types::stable_tag;
 
 use super::images::library_primary_image_tags;
-use crate::middleware::auth::AuthenticatedUser;
-use crate::routes::access::{
+use crate::access::{
     UserAccessContext, emby_guid_format_error, emby_object_ref_error, require_admin,
 };
+use crate::middleware::auth::AuthenticatedUser;
 use crate::state::ApiState;
 
 pub fn router() -> Router<ApiState> {
@@ -246,7 +246,7 @@ pub(crate) async fn load_visible_libraries(
     user_id: uuid::Uuid,
 ) -> ApiResult<Vec<emby_db::models::LibraryRow>> {
     let _ = ensure_system_boxsets_library_for_state(state).await?;
-    let access = UserAccessContext::load(state, user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let visible: std::collections::HashSet<i64> =
         access.visible_library_ids.iter().copied().collect();
     let mut libraries = emby_db::repo::libraries::get_all(&state.db).await?;

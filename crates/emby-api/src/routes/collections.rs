@@ -10,12 +10,12 @@ use axum::{
 };
 use std::collections::HashSet;
 
-use crate::middleware::auth::AuthenticatedUser;
-use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
-use crate::routes::access::{
+use crate::access::{
     emby_guid_format_error as collection_guid_error,
     emby_object_ref_error as collection_object_reference_error, require_items_access,
 };
+use crate::middleware::auth::AuthenticatedUser;
+use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 use crate::routes::items::{BulkMediaIdsQuery, csv_media_ids};
 use crate::state::ApiState;
 use emby_dto::misc::CollectionCreationResult;
@@ -63,7 +63,7 @@ async fn create_collection(
 ) -> ApiResult<impl IntoResponse> {
     let request = parse_create_collection_request(raw_query.as_deref())?;
     let item_ids = resolve_collection_item_ids(&request.ids)?;
-    require_items_access(&state, auth.user_id, &item_ids).await?;
+    require_items_access(state.catalog_access(), auth.user_id, &item_ids).await?;
     let id = emby_db::repo::collections::insert_with_items(
         &state.db,
         &request.name,
@@ -163,7 +163,7 @@ async fn add_collection_items(
     require_collection_owner(&state, &auth, uid).await?;
     if let Some(ids_str) = q.ids.as_deref() {
         let item_ids = csv_media_ids(Some(ids_str))?;
-        require_items_access(&state, auth.user_id, &item_ids).await?;
+        require_items_access(state.catalog_access(), auth.user_id, &item_ids).await?;
         emby_db::repo::collections::add_items(&state.db, uid, &item_ids).await?;
         state.media_cache.invalidate_media_read_cache().await;
     }

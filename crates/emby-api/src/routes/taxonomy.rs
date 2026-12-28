@@ -16,9 +16,9 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
+use crate::access::{emby_object_ref_error, parse_emby_query_user_id};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::parse_optional_parent_id;
-use crate::routes::access::{emby_object_ref_error, parse_emby_query_user_id};
 use crate::routes::images::{
     ImageQuery, StoredImageOutcome, serve_person_image, serve_stored_image_row,
 };
@@ -152,7 +152,7 @@ struct PagedTaxonomyValues {
 }
 
 struct ResolvedTaxonomyScope {
-    access: crate::routes::access::UserAccessContext,
+    access: crate::access::UserAccessContext,
     parent_id: Option<i64>,
     include_types: Option<Vec<String>>,
     scoped_entity_ids: Option<Vec<i64>>,
@@ -161,7 +161,7 @@ struct ResolvedTaxonomyScope {
 
 async fn resolve_taxonomy_scope(
     state: &ApiState,
-    access: crate::routes::access::UserAccessContext,
+    access: crate::access::UserAccessContext,
     viewer_user_id: Uuid,
     parent_id: Option<i64>,
     include_types: Option<Vec<String>>,
@@ -214,7 +214,8 @@ async fn taxonomy_values_for_query(
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let policy_user_id = taxonomy_user_id(auth, q.user_id.as_deref())?;
-    let access = crate::routes::access::UserAccessContext::load(state, policy_user_id).await?;
+    let access =
+        crate::access::UserAccessContext::load(state.catalog_access(), policy_user_id).await?;
     let resolved =
         resolve_taxonomy_scope(state, access, policy_user_id, parent_id, include_types).await?;
     if resolved.force_empty {
@@ -389,7 +390,8 @@ async fn visible_taxonomy_value(
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let viewer_user_id = taxonomy_user_id(auth, q.user_id.as_deref())?;
-    let access = crate::routes::access::UserAccessContext::load(state, viewer_user_id).await?;
+    let access =
+        crate::access::UserAccessContext::load(state.catalog_access(), viewer_user_id).await?;
     let resolved =
         resolve_taxonomy_scope(state, access, viewer_user_id, parent_id, include_types).await?;
     if resolved.force_empty {
@@ -480,7 +482,7 @@ enum PersonTaxonomyPage {
     },
     Names {
         page: PagedTaxonomyValues,
-        access: crate::routes::access::UserAccessContext,
+        access: crate::access::UserAccessContext,
     },
 }
 
@@ -573,7 +575,7 @@ async fn person_taxonomy_page_for_query(
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let user_id = taxonomy_user_id(auth, q.user_id.as_deref())?;
-    let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
+    let access = crate::access::UserAccessContext::load(state.catalog_access(), user_id).await?;
     let resolved = resolve_taxonomy_scope(state, access, user_id, parent_id, include_types).await?;
     if resolved.force_empty {
         return Ok(PersonTaxonomyPage::FastRows {
@@ -796,7 +798,7 @@ async fn list_favorite_persons(
     user_id: Uuid,
     is_favorite: bool,
 ) -> ApiResult<Value> {
-    let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
+    let access = crate::access::UserAccessContext::load(state.catalog_access(), user_id).await?;
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let resolved = resolve_taxonomy_scope(state, access, user_id, parent_id, include_types).await?;
@@ -892,7 +894,7 @@ async fn person_names_to_taxonomy_items(
     q: &TaxonomyQuery,
     user_id: Uuid,
     names: &[String],
-    access: &crate::routes::access::UserAccessContext,
+    access: &crate::access::UserAccessContext,
 ) -> ApiResult<Vec<Value>> {
     if names.is_empty() {
         return Ok(Vec::new());
@@ -1115,7 +1117,8 @@ async fn list_official_ratings(
     if taxonomy_requested_is_favorite(&q) == Some(true) {
         return Ok(Json(empty_items_value()));
     }
-    let access = crate::routes::access::UserAccessContext::load(&state, policy_user_id).await?;
+    let access =
+        crate::access::UserAccessContext::load(state.catalog_access(), policy_user_id).await?;
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let resolved =

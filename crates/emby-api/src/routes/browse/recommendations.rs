@@ -15,7 +15,7 @@ pub(super) async fn get_movie_recommendations(
     let item_limit = parse_recommendation_limit(q.item_limit.as_deref())?
         .filter(|limit| *limit > 0)
         .unwrap_or(20) as i64;
-    let mut access = UserAccessContext::load(&state, user_id).await?;
+    let mut access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let rating_limit = access.parental_rating_limit;
 
     if let Some(parent_id) = q.parent_id.as_deref() {

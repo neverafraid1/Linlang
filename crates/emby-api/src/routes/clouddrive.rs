@@ -18,8 +18,8 @@ use emby_dto::admin::clouddrive::CloudDrivePathMapping;
 use emby_dto::admin::{CloudDriveConfigView, CloudDriveTestResult, UpdateCloudDriveConfigPayload};
 use serde_json::Value;
 
+use crate::access::require_admin;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::routes::access::require_admin;
 use crate::state::ApiState;
 
 #[derive(Clone)]

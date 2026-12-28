@@ -9,7 +9,7 @@ use emby_dto::admin::{
     UpdatePosterizarrConfigPayload,
 };
 
-use crate::{middleware::auth::AuthenticatedUser, routes::access::require_admin, state::ApiState};
+use crate::{access::require_admin, middleware::auth::AuthenticatedUser, state::ApiState};
 
 use std::sync::Arc;
 

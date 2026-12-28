@@ -98,7 +98,8 @@ pub(in crate::routes::items) async fn playlist_detail_item(
     if !is_admin && playlist.user_id != viewer_user_id {
         return Ok(None);
     }
-    let access = crate::routes::access::UserAccessContext::load(state, viewer_user_id).await?;
+    let access =
+        crate::access::UserAccessContext::load(state.catalog_access(), viewer_user_id).await?;
     let child_count = emby_db::repo::playlists::get_visible_item_count(
         &state.db,
         playlist.id,
@@ -147,7 +148,7 @@ pub(in crate::routes::items) async fn library_detail_item(
     viewer_user_id: Uuid,
     library_id: i64,
 ) -> ApiResult<Option<Value>> {
-    let visible = visible_library_ids(state, viewer_user_id).await?;
+    let visible = visible_library_ids(state.catalog_access(), viewer_user_id).await?;
     if !visible.contains(&library_id) {
         return Ok(None);
     }
@@ -205,7 +206,8 @@ pub(in crate::routes::items) async fn collection_box_sets_with_projection(
         enable_chinese_search,
         enable_pinyin_sort,
     } = state.search_sort_flags().await;
-    let access = crate::routes::access::UserAccessContext::load(state, viewer_user_id).await?;
+    let access =
+        crate::access::UserAccessContext::load(state.catalog_access(), viewer_user_id).await?;
     let page = browse_page_in_scope(
         &state.db,
         &CollectionBrowseQuery {

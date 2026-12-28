@@ -69,7 +69,7 @@ pub(crate) async fn can_access_external_list_virtual_item(
             let Some(lib_id) = list.target_library_id else {
                 return Ok(false);
             };
-            can_access_library(state, user_id, lib_id)
+            can_access_library(state.catalog_access(), user_id, lib_id)
                 .await
                 .map_err(Into::into)
         }
@@ -81,7 +81,7 @@ pub(crate) async fn can_access_external_list_virtual_item(
             else {
                 return Ok(false);
             };
-            let access = UserAccessContext::load(state, user_id).await?;
+            let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
             if is_admin || access.is_admin {
                 return Ok(true);
             }

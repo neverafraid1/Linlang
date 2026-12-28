@@ -279,7 +279,7 @@ async fn try_prepare_reusable_hls(
     {
         return Ok(None);
     }
-    let permissions = MediaPermissions::load(state, auth.user_id)
+    let permissions = MediaPermissions::load(state.catalog_access(), auth.user_id)
         .await
         .map_err(|err| Box::new(crate::ApiError::from(err).into_response()))?;
     if let Some(response) = media_playback_denial(state, auth, &permissions).await {

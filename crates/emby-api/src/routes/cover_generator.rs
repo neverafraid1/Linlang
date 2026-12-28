@@ -27,7 +27,7 @@ use emby_dto::admin::cover_generator::{
 use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 
-use crate::{middleware::auth::AuthenticatedUser, routes::access::require_admin, state::ApiState};
+use crate::{access::require_admin, middleware::auth::AuthenticatedUser, state::ApiState};
 
 /// Allow headroom above `MAX_FONT_FILE_BYTES` (25 MiB) for multipart boundaries
 /// or base64 JSON encoding while strictly bounding request memory.

@@ -13,7 +13,8 @@ pub(super) async fn build_playback_info_inner(
             "Cannot request playback info for another user".into(),
         ));
     }
-    let (row, permissions) = require_item_with_permissions(state, user_id, item_id).await?;
+    let (row, permissions) =
+        require_item_with_permissions(state.catalog_access(), user_id, item_id).await?;
     if !permissions.allows("EnableMediaPlayback") {
         return Ok(Json(json!({
             "MediaSources": [],

@@ -2513,6 +2513,8 @@ def cleanup_wave(key: str) -> str:
             or (package == "emby-app" and domain == "tasks")
             or (package == "emby-api" and domain in ("middleware", "state"))):
         return "W2"
+    if parts[:3] == ["emby-app", "runtime", "catalog_access"]:
+        return "W3"
     if domain in CATALOG_PLAYBACK_MODULES:
         return "W3"
     if domain in ("metadata", "metadata_scrape", "opensubtitles", "scraper",

@@ -12,9 +12,9 @@ use emby_dto::admin::{BackgroundTriggerResponse, EnhancementsPayload, LibraryEnh
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::access::require_admin;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::parse_media_id;
-use crate::routes::access::require_admin;
 use crate::state::ApiState;
 
 pub fn router() -> Router<ApiState> {

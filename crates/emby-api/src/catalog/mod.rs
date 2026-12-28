@@ -2,7 +2,7 @@
 pub(crate) mod rules;
 
 use crate::{ApiError, ApiResult, state::ApiState};
-use emby_app::access::UserAccessContext;
+use emby_catalog::access::UserAccessContext;
 use emby_catalog::{
     lists::ListEnrichmentTargets,
     projection::{
@@ -189,7 +189,9 @@ async fn finalize_item_list_with_parent_series(
                         let context = match access {
                             Some(context) => context,
                             None => {
-                                loaded_access = UserAccessContext::load(state, user_id).await?;
+                                loaded_access =
+                                    UserAccessContext::load(state.catalog_access(), user_id)
+                                        .await?;
                                 &loaded_access
                             }
                         };
@@ -206,7 +208,12 @@ async fn finalize_item_list_with_parent_series(
         let downloads_allowed = match access {
             Some(access) => access.can_download,
             None => {
-                emby_app::access::policy_allows(state, user_id, "EnableContentDownloading").await?
+                emby_catalog::access::policy_allows(
+                    state.catalog_access(),
+                    user_id,
+                    "EnableContentDownloading",
+                )
+                .await?
             }
         };
         attach_user_data_with_access(
@@ -256,8 +263,12 @@ pub async fn apply_user_download_policy_to_items(
     items: &mut [BaseItemDto],
     user_id: Uuid,
 ) -> ApiResult<()> {
-    let downloads_allowed =
-        emby_app::access::policy_allows(state, user_id, "EnableContentDownloading").await?;
+    let downloads_allowed = emby_catalog::access::policy_allows(
+        state.catalog_access(),
+        user_id,
+        "EnableContentDownloading",
+    )
+    .await?;
     for item in items {
         apply_download_capability(item, downloads_allowed);
     }

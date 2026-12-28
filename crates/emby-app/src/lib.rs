@@ -5,7 +5,7 @@ pub mod error;
 pub mod runtime;
 pub use error::{AppError, AppResult};
 
-pub mod access;
+pub use emby_catalog::access;
 pub mod backup;
 pub mod bif;
 pub mod clouddrive;

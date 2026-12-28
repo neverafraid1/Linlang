@@ -351,7 +351,7 @@ fn extract_device_info_with_networks(
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|ci| ci.0.ip());
-    let remote_end_point = crate::routes::access::resolve_client_ip_with_networks(
+    let remote_end_point = crate::access::resolve_client_ip_with_networks(
         headers,
         peer_ip,
         is_behind_proxy,
@@ -653,7 +653,7 @@ async fn authenticate_api_key(
             })
             .unwrap_or(false);
     let (is_behind_proxy, local_networks) =
-        crate::routes::access::client_network_settings_for_app_state(state)
+        crate::access::client_network_settings_for_app_state(state)
             .await
             .unwrap_or((false, Vec::new()));
     let mut request_device =
@@ -840,7 +840,7 @@ async fn authenticate_stored_session(
         .await;
 
     let (is_behind_proxy, local_networks) =
-        crate::routes::access::client_network_settings_for_app_state(state)
+        crate::access::client_network_settings_for_app_state(state)
             .await
             .unwrap_or((false, Vec::new()));
     let mut request_device =

@@ -25,7 +25,7 @@ use emby_app::{
 };
 use emby_dto::admin::{BackupListResponse, BackupStatus, UploadedBackup};
 
-use crate::{middleware::auth::AuthenticatedUser, routes::access::require_admin, state::ApiState};
+use crate::{access::require_admin, middleware::auth::AuthenticatedUser, state::ApiState};
 
 const MAX_UPLOAD_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 

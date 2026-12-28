@@ -221,7 +221,8 @@ async fn delete_subtitle_stream(
     let item_id =
         parse_media_id(id).ok_or_else(|| ApiError::ValidationError("Invalid item ID".into()))?;
     let selected =
-        require_item_media_source_access(state, user_id, item_id, media_source_id).await?;
+        require_item_media_source_access(state.catalog_access(), user_id, item_id, media_source_id)
+            .await?;
     let _guard = subtitle_mutation_guard(state, selected.id).await;
     let delete_path = emby_db::repo::items::edit_media_streams(
         &state.db,

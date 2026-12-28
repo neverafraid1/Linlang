@@ -91,13 +91,13 @@ pub(super) async fn require_image_owner_access_for_kind(
                 .await?
                 .ok_or_else(not_found)?;
             let allowed = if user_id.is_nil() {
-                can_access_library(state, user_id, item.library_id).await?
+                can_access_library(state.catalog_access(), user_id, item.library_id).await?
             } else {
-                match crate::routes::access::require_item_row_access(&state.inner, user_id, &item)
+                match crate::access::require_item_row_access(state.catalog_access(), user_id, &item)
                     .await
                 {
                     Ok(()) => true,
-                    Err(emby_app::AppError::NotFound(_)) => false,
+                    Err(emby_db::DbError::NotFound(_)) => false,
                     Err(error) => return Err(error.into()),
                 }
             };
@@ -111,7 +111,7 @@ pub(super) async fn require_image_owner_access_for_kind(
             }
         }
         Some(emby_core::state::MediaResourceKind::Library) => {
-            if can_access_library(state, user_id, id).await? {
+            if can_access_library(state.catalog_access(), user_id, id).await? {
                 Ok(ImageOwner {
                     storage_type: "Library",
                     storage_id: id,
@@ -132,8 +132,7 @@ pub(super) async fn require_image_owner_access_for_kind(
             }
             if collection.user_id.is_none() {
                 let access =
-                    crate::routes::access::UserAccessContext::for_user(&state.inner, user_id)
-                        .await?;
+                    crate::access::UserAccessContext::load(state.catalog_access(), user_id).await?;
                 if access.is_admin {
                     return Ok(ImageOwner {
                         storage_type: "Collection",

@@ -21,11 +21,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::middleware::auth::AuthenticatedUser;
-use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
-use crate::routes::access::{
+use crate::access::{
     emby_guid_format_error, emby_object_ref_error, require_admin, require_item_access,
 };
+use crate::middleware::auth::AuthenticatedUser;
+use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 use crate::routes::images::save_remote_image;
 use crate::state::ApiState;
 
@@ -322,7 +322,7 @@ pub(super) async fn find_metadata_read_resource(
     {
         return Ok(None);
     }
-    let item = require_item_access(state, auth.user_id, item_id).await?;
+    let item = require_item_access(state.catalog_access(), auth.user_id, item_id).await?;
     Ok(Some(MetadataReadResource::Item(Box::new(item))))
 }
 

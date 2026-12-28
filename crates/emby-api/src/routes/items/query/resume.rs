@@ -70,7 +70,7 @@ pub(in crate::routes::items) async fn get_resume_items(
         return Ok(Json(empty_items_value()));
     }
     let include_types_opt = (!include_types.is_empty()).then_some(include_types);
-    let access = UserAccessContext::load(&state, user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let cache_key = if state.redis.is_some() {
         let payload = serde_json::to_vec(&json!({
             "Query": &q,

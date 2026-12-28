@@ -311,7 +311,8 @@ async fn try_prepare_reusable_hls(
         Some(3),
         Some(candidate.session_id.clone()),
     )
-    .await;
+    .await
+    .map_err(|e| Box::new(e.into_response()))?;
     let Some(handle) = state.transcode_manager.try_reuse_hls_session(
         &candidate.session_id,
         &candidate.device_id,
@@ -408,7 +409,7 @@ pub(super) async fn hls_media_playlist(
         return ApiError::Forbidden("PlaySessionId belongs to another active session".into())
             .into_response();
     }
-    let params = build_transcode_params(
+    let params = match build_transcode_params(
         &state,
         &row,
         path,
@@ -419,7 +420,11 @@ pub(super) async fn hls_media_playlist(
         Some(3),
         Some(session_id.clone()),
     )
-    .await;
+    .await
+    {
+        Ok(params) => params,
+        Err(error) => return error.into_response(),
+    };
 
     if method == Method::HEAD {
         let existing_playlist = state.transcode_manager.peek_existing_hls_playlist(

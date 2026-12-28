@@ -1,5 +1,5 @@
 use super::*;
-use crate::routes::users::{parse_user_uuid, require_user_scope};
+use crate::access::{parse_user_uuid, require_user_scope};
 use axum::routing::MethodRouter;
 use chrono::{DateTime, Utc};
 use emby_app::playback_reporting::PlaybackReportingEvent;
@@ -262,7 +262,16 @@ async fn apply_playback_started(
             .media_cache
             .invalidate_user_media_read_cache(user_id)
             .await;
-        activity::record_playback_event(state, auth, user_id, item_id, true).await?;
+        state
+            .activity_log()
+            .record_playback_event(
+                &auth.session_id,
+                auth.client_name.as_deref(),
+                user_id,
+                item_id,
+                true,
+            )
+            .await?;
     }
     let resolved_item_id = runtime.resolved_item_id;
     let item_runtime = runtime.run_time_ticks;
@@ -502,7 +511,16 @@ async fn apply_playback_stopped(
             .await;
     }
     if let Some(user_id) = playback_user {
-        activity::record_playback_event(state, auth, user_id, item_id, false).await?;
+        state
+            .activity_log()
+            .record_playback_event(
+                &auth.session_id,
+                auth.client_name.as_deref(),
+                user_id,
+                item_id,
+                false,
+            )
+            .await?;
     }
     if emby_db::repo::sessions::clear_now_playing_if_matches(
         &state.db,

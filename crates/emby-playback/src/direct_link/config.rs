@@ -296,6 +296,16 @@ impl DirectLinkConfig {
         }
     }
 
+    pub fn manages_subtitle_path(&self, library_id: Option<i64>, path: &str) -> bool {
+        if self.library_ids.is_empty()
+            && self.path_prefixes.is_empty()
+            && self.network_policy == DirectLinkNetworkPolicy::WanOnly
+        {
+            return false;
+        }
+        self.matches_scope(library_id, path, false, false)
+    }
+
     pub fn matches_scope(
         &self,
         library_id: Option<i64>,

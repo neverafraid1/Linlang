@@ -1,6 +1,5 @@
 use emby_catalog::presentation::ensure_json_object;
 
-pub mod activity;
 pub mod backup;
 pub mod browse;
 pub mod clouddrive;
@@ -24,7 +23,6 @@ pub mod notifications;
 pub mod playback_reporting;
 pub mod playlists;
 pub mod posterizarr;
-pub mod range;
 pub mod scrobble;
 pub mod sessions;
 pub mod setup;

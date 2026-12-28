@@ -2,6 +2,8 @@
 
 pub mod access;
 mod catalog;
+mod delivery;
+mod encoder;
 pub mod error;
 pub use error::{ApiError, ApiResult};
 
@@ -9,6 +11,7 @@ pub mod localization_data;
 pub(crate) mod media_io;
 pub mod middleware;
 pub mod query;
+mod range;
 pub mod router;
 pub mod routes;
 pub mod state;

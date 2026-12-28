@@ -1,6 +1,7 @@
 //! SystemService + ConfigurationService + ScheduledTaskService route handlers.
 
 mod logs;
+use crate::access::require_server_feature;
 use logs::*;
 mod configuration;
 use configuration::*;
@@ -643,28 +644,6 @@ fn normalize_mac_address(value: &str) -> Option<String> {
         return None;
     }
     Some(normalized.to_ascii_uppercase())
-}
-
-pub(crate) async fn require_server_feature(
-    state: &ApiState,
-    auth: &AuthenticatedUser,
-    feature: &str,
-) -> ApiResult<()> {
-    if auth.is_admin {
-        return Ok(());
-    }
-    let name = emby_db::repo::users::get_by_id(&state.db, auth.user_id)
-        .await?
-        .map(|user| user.name)
-        .unwrap_or_else(|| "Unknown".into());
-    Err(ApiError::PlainText {
-        status: StatusCode::FORBIDDEN,
-        message: server_feature_denied_message(&name, feature),
-    })
-}
-
-fn server_feature_denied_message(name: &str, feature: &str) -> String {
-    format!("User {name} does not have access to {feature} feature.")
 }
 
 /// GET /System/ReleaseNotes

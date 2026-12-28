@@ -9,19 +9,19 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use emby_core::webhook::{UserWebhookKind, WebhookEvent};
+use emby_core::webhook::UserWebhookKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
+use crate::access::{parse_user_uuid, require_user_scope};
 use crate::middleware::auth::{
     AuthenticatedUser, DEVICE_ACCESS_DENIED_MESSAGE, parse_emby_auth_headers,
     user_policy_allows_device,
 };
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
-use crate::routes::activity;
 use crate::state::ApiState;
 use emby_catalog::presentation::emby_date;
 use emby_dto::user::AuthenticateUserByName;
@@ -39,29 +39,7 @@ use crud::*;
 use images::*;
 use policy::*;
 
-pub(crate) use crud::require_user_scope;
 pub(crate) use policy::{default_user_configuration, default_user_policy, password_hash_for};
-
-pub(crate) fn parse_user_uuid(value: &str) -> ApiResult<Uuid> {
-    Uuid::parse_str(value).map_err(|_| ApiError::ValidationError("Invalid user ID".into()))
-}
-
-pub(crate) fn emit_user_change(
-    state: &ApiState,
-    kind: UserWebhookKind,
-    user_id: Uuid,
-    user_name: String,
-) {
-    state.inner.emit_webhook(WebhookEvent::User {
-        kind,
-        user_id: Some(user_id),
-        user_name,
-        device_name: None,
-        client_name: None,
-        device_id: None,
-        remote_end_point: None,
-    });
-}
 
 pub fn router() -> Router<ApiState> {
     Router::new()

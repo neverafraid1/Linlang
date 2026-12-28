@@ -16,6 +16,7 @@ pub use error::{PlaybackError, PlaybackResult};
 pub mod clock;
 pub mod delivery;
 pub mod direct_link;
+pub mod encoder;
 pub mod progress;
 pub mod track_selection;
 pub use clock::{HeartbeatPositions, PauseTransition, PlaybackClock, PositionObservation};

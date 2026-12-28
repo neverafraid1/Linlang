@@ -32,6 +32,15 @@ async fn admin_settings_reject_corrupt_rows_and_merge_only_persisted_values() ->
             .await;
         check_enhancement_save_with_unrelated_task_locked(&app, &token).await?;
         check_cloud_merge(&app, &token).await?;
+        check_rejected_setting(
+            &app,
+            &token,
+            "encoding_codec_parameters_libx264",
+            "/Encoding/CodecParameters?CodecId=V-E-libx264",
+            r#"{"Preset":"slow","ConstantRateFactor":"bad"}"#,
+            json!({"Preset":"fast"}),
+        )
+        .await?;
         check_corrupt_settings(&app, &token).await
     })
     .await;

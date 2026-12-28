@@ -491,15 +491,16 @@ async fn complete_user_authentication(
     }
 
     emby_db::repo::users::touch_login(&state.db, row.id).await?;
-    activity::record_user_authenticated(
-        state,
-        row.id,
-        &row.name,
-        device.device_name.as_deref(),
-        device.client_name.as_deref(),
-        device.remote_end_point.as_deref(),
-    )
-    .await?;
+    state
+        .activity_log()
+        .record_user_authenticated(
+            row.id,
+            &row.name,
+            device.device_name.as_deref(),
+            device.client_name.as_deref(),
+            device.remote_end_point.as_deref(),
+        )
+        .await?;
     state
         .inner
         .emit_webhook(emby_core::webhook::WebhookEvent::User {
@@ -514,13 +515,11 @@ async fn complete_user_authentication(
     // Emby records the login first, then exposes the one-time default
     // authentication-provider update as a policy change.
     if authentication_provider_updated {
-        activity::record_user_policy_updated(state, row.id, &row.name).await?;
-        emit_user_change(
-            state,
-            UserWebhookKind::PolicyUpdated,
-            row.id,
-            row.name.clone(),
-        );
+        state
+            .activity_log()
+            .record_user_policy_updated(row.id, &row.name)
+            .await?;
+        state.emit_user_change(UserWebhookKind::PolicyUpdated, row.id, row.name.clone());
     }
 
     authentication_result_json(

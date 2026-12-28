@@ -1525,6 +1525,23 @@ fn show() {
             with self.subTest(key=key):
                 self.assert_b15_diagnostic(output, file, line, "b15-route-edge", key)
 
+    def test_b15_counts_scope_import_and_three_calls_until_moved_to_shared_access(self) -> None:
+        self.write_b15_workspace()
+        self.append_fixture(f"{ROUTES}/mod.rs", "mod users;")
+        self.write(f"{ROUTES}/users.rs", "pub fn require_user_scope() {}")
+        path = f"{ROUTES}/sessions/mod.rs"
+        calls = """
+fn report() { require_user_scope(); }
+fn progress() { require_user_scope(); }
+fn stop() { require_user_scope(); }"""
+        self.write(path, "use crate::routes::users::require_user_scope;" + calls)
+        self.assertEqual(
+            self.guard.collect_route_edges(self.root),
+            {"sessions / users / require_user_scope": 4},
+        )
+        self.write(path, "use crate::access::require_user_scope;" + calls)
+        self.assertEqual(self.guard.collect_route_edges(self.root), {})
+
     def test_b15_route_edges_count_unqualified_and_renamed_calls(self) -> None:
         self.write_b15_workspace()
         path = f"{ROUTES}/sessions/mod.rs"
@@ -3046,9 +3063,8 @@ path = "external.rs"
                     self.assertTrue(reason.strip(), site)
                     self.assertIs(type(count), int, site)
                     self.assertGreater(count, 0, site)
-        with self.subTest(check="playstate import and three bare calls"):
-            key = "sessions / users / require_user_scope"
-            self.assertGreaterEqual(snapshot["route_edges"][key]["count"], 4, key)
+        for symbol in ("parse_user_uuid", "require_user_scope"):
+            self.assertNotIn(f"sessions / users / {symbol}", snapshot["route_edges"])
         for section in ("state_uses", "route_edges"):
             self.assertTrue(snapshot[section])
             for key, entry in snapshot[section].items():

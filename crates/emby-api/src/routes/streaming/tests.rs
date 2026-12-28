@@ -1,5 +1,5 @@
 use super::*;
-use crate::routes::range::OUT_OF_RANGE_MESSAGE;
+use crate::range::OUT_OF_RANGE_MESSAGE;
 use emby_media::command::ffmpeg_container_name;
 use serde_json::json;
 

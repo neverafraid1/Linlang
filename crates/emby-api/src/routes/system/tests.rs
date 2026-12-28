@@ -2,8 +2,7 @@ use super::{
     available_type_options_for_content_type, config_section_defaults, config_section_setting_key,
     config_value_matches_default, default_library_options, effective_library_options,
     endpoint_info, normalize_mac_address, resolve_client_ip_with_networks,
-    resolved_hardware_acceleration_setting, scan_log_lines_from_reader,
-    server_feature_denied_message, stage_bounded_i64,
+    resolved_hardware_acceleration_setting, scan_log_lines_from_reader, stage_bounded_i64,
 };
 use crate::access::resolve_client_ip;
 use crate::error::ApiError;
@@ -164,7 +163,7 @@ fn endpoint_info_preserves_address_family() -> Result<(), std::net::AddrParseErr
 #[test]
 fn server_feature_denial_matches_emby_plain_text_wording() {
     assert_eq!(
-        server_feature_denied_message("compat-user", "ManageServer"),
+        crate::access::server_feature_denied_message("compat-user", "ManageServer"),
         "User compat-user does not have access to ManageServer feature."
     );
 }

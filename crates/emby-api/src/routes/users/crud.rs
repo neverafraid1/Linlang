@@ -1,7 +1,7 @@
 use super::*;
 use crate::access::require_admin;
+use crate::access::require_server_feature;
 use crate::routes::ensure_json_object;
-use crate::routes::system::require_server_feature;
 use axum::extract::ConnectInfo;
 use emby_app::user_helpers::{ConfigurationUpdate, update_configuration};
 use std::net::{IpAddr, SocketAddr};
@@ -584,7 +584,10 @@ pub(super) async fn delete_user(
             ));
         }
     };
-    activity::record_user_deleted(&state, row.id, &row.name).await?;
+    state
+        .activity_log()
+        .record_user_deleted(row.id, &row.name)
+        .await?;
     emby_app::image_store::remove_unreferenced_image_paths(&state, &removed_images).await;
     evict_cached_user_sessions(&state, uid).await;
     if let Err(error) = state.webhooks.reload(&state.inner).await {
@@ -594,7 +597,7 @@ pub(super) async fn delete_user(
     if let Err(error) = state.scrobble.reload(&state.inner).await {
         tracing::warn!(%error, "Failed to reload scrobble cache after user deletion");
     }
-    emit_user_change(&state, UserWebhookKind::Deleted, row.id, row.name);
+    state.emit_user_change(UserWebhookKind::Deleted, row.id, row.name);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -647,8 +650,11 @@ async fn finish_user_creation(
         copy_from,
     )
     .await?;
-    activity::record_user_created(state, row.id, &row.name).await?;
-    emit_user_change(state, UserWebhookKind::Created, row.id, row.name.clone());
+    state
+        .activity_log()
+        .record_user_created(row.id, &row.name)
+        .await?;
+    state.emit_user_change(UserWebhookKind::Created, row.id, row.name.clone());
     let user = user_row_to_emby_json_with_state(state, &row, true).await?;
     Ok((StatusCode::OK, Json(user)))
 }
@@ -793,8 +799,11 @@ pub(super) async fn change_password(
         let keep_session = (!auth.session_id.is_empty()).then_some(auth.session_id.as_str());
         revoke_user_sessions(&state, uid, keep_session).await?;
     }
-    activity::record_user_password_changed(&state, row.id, &row.name).await?;
-    emit_user_change(&state, UserWebhookKind::PasswordChanged, row.id, row.name);
+    state
+        .activity_log()
+        .record_user_password_changed(row.id, &row.name)
+        .await?;
+    state.emit_user_change(UserWebhookKind::PasswordChanged, row.id, row.name);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -877,8 +886,11 @@ pub(super) async fn update_user_policy(
     if let Err(error) = state.scrobble.reload(&state.inner).await {
         tracing::warn!(%error, "Failed to reload scrobble cache after user policy update");
     }
-    activity::record_user_policy_updated(&state, row.id, &row.name).await?;
-    emit_user_change(&state, UserWebhookKind::PolicyUpdated, row.id, row.name);
+    state
+        .activity_log()
+        .record_user_policy_updated(row.id, &row.name)
+        .await?;
+    state.emit_user_change(UserWebhookKind::PolicyUpdated, row.id, row.name);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -916,20 +928,6 @@ pub(super) async fn update_user_configuration(
 ) -> ApiResult<impl IntoResponse> {
     save_configuration(&state, &auth, &user_id, ConfigurationUpdate::Replace(&body)).await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-pub(crate) fn require_user_scope(
-    auth: &AuthenticatedUser,
-    uid: Uuid,
-    action: &str,
-) -> ApiResult<()> {
-    if auth.is_admin || auth.user_id == uid {
-        Ok(())
-    } else {
-        Err(ApiError::Forbidden(format!(
-            "Cannot {action} another user's data"
-        )))
-    }
 }
 
 pub(super) async fn user_config_object(

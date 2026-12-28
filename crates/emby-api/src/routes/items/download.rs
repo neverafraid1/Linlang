@@ -12,8 +12,8 @@ use emby_playback::direct_link::DirectLinkRequestType;
 
 use super::query::parse_item_resource_id;
 use crate::access::require_item_with_permissions;
+use crate::delivery::{DirectLinkRequest, try_direct_link_redirect};
 use crate::middleware::auth::AuthenticatedUser;
-use crate::routes::direct_link::{DirectLinkRequest, try_direct_link_redirect};
 use crate::state::ApiState;
 
 // ── 文件下载 ──────────────────────────────────────────────────

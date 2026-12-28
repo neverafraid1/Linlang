@@ -301,8 +301,7 @@ pub struct ApiState {
     /// Cached per-codec software encoder parameters (`V-E-libx264` / `V-E-libx265`)
     /// tagged with `AppState::global_cache_epoch()` so HLS playlist refreshes avoid
     /// hitting PostgreSQL while full cache invalidations (e.g. backup restore) clear them.
-    pub(crate) software_encoder_settings:
-        Arc<DashMap<&'static str, (u64, crate::routes::encoding::SoftwareEncoderSettings)>>,
+    pub(crate) software_encoder_settings: Arc<crate::encoder::EncoderCache>,
     /// A complete Emby migration can scan many files and download many cached
     /// images. Only one request may perform that work at a time.
     emby_migration_semaphore: Arc<tokio::sync::Semaphore>,
@@ -360,7 +359,7 @@ impl ApiState {
             )),
             item_dto_gate: Arc::new(DynamicGate::new(default_item_dto_concurrency())),
             video_codec_info: Arc::new(tokio::sync::OnceCell::new()),
-            software_encoder_settings: Arc::new(DashMap::new()),
+            software_encoder_settings: Arc::default(),
             emby_migration_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
             backup_operation: Arc::new(StdMutex::new(BackupStatus::default())),
             login_rate_limiter: Arc::new(LoginRateLimiter::default()),

@@ -43,12 +43,11 @@ use serde_json::Value;
 use tokio_util::io::ReaderStream;
 
 use crate::access::{MediaPermissions, require_media_source_with_permissions};
+use crate::delivery::{DirectLinkRequest, try_direct_link_redirect};
 use crate::media_io::container_to_mime;
 use crate::middleware::auth::AuthenticatedUser;
+use crate::range::RangePlan;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
-use crate::routes::direct_link::{DirectLinkRequest, try_direct_link_redirect};
-use crate::routes::encoding::configured_software_encoder_settings;
-use crate::routes::range::RangePlan;
 use crate::routes::subtitles::{self, SubtitleRequest};
 use crate::state::ApiState;
 

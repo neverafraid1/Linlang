@@ -11,6 +11,22 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
+pub(crate) fn admin_page_window(
+    raw_start_index: Option<i32>,
+    limit: Option<i32>,
+) -> (usize, usize, bool) {
+    let start = raw_start_index.unwrap_or(0);
+    // Devices and API keys default to 300 entries. Any nonzero StartIndex
+    // without a Limit requests one entry and a total, even if clamped to zero.
+    let page_limit = match limit {
+        Some(limit) => limit.max(0) as usize,
+        None if start != 0 => 1,
+        None => 300,
+    };
+    let reports_total = limit.is_some() || start != 0;
+    (start.max(0) as usize, page_limit, reports_total)
+}
+
 struct BooleanQueryRoute {
     method: &'static str,
     shape: &'static str,

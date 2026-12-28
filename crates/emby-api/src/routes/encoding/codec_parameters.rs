@@ -7,13 +7,11 @@ pub(super) async fn get_codec_parameters(
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let definition = resolve_codec_parameter_definition(&state, &query).await?;
-    let mut object = saved_codec_parameters(&state, &definition)
-        .await?
-        .editor_object();
+    let mut object = editor_object(&definition.load(&state.db).await?);
     object["SupportedPresets"] = json!(definition.supported_presets);
     object["SupportedProfiles"] = json!(definition.supported_profiles);
     object["EditorTitle"] = json!(definition.display_name);
-    let default_object = definition.defaults.editor_object();
+    let default_object = editor_object(&definition.defaults);
     let editor_root = codec_parameter_editor_root(&definition);
     Ok(Json(edit_object_container(
         definition.type_name,
@@ -64,110 +62,10 @@ async fn resolve_codec_parameter_definition(
     Ok(definition)
 }
 
-pub(super) fn codec_parameter_definition(codec_id: &str) -> Option<CodecParameterDefinition> {
-    match codec_id {
-        "V-E-libx264" => Some(CodecParameterDefinition {
-            codec_id: "V-E-libx264",
-            setting_key: "encoding_codec_parameters_libx264",
-            type_name: "EncoderParametersH264LibX",
-            display_name: "x264",
-            defaults: SoftwareEncoderSettings {
-                preset: "veryfast".into(),
-                constant_rate_factor: 23,
-                use_abr_mode: Some(false),
-                x264_options: Some("subme=0:me_range=4:rc_lookahead=10:partitions=none".into()),
-                profile_limit: None,
-                thread_count: None,
-            },
-            supported_presets: &[
-                "ultrafast",
-                "superfast",
-                "veryfast",
-                "faster",
-                "fast",
-                "medium",
-                "slow",
-                "slower",
-                "veryslow",
-            ],
-            supported_profiles: AVC_PROFILES,
-        }),
-        "V-E-libx265" => Some(CodecParameterDefinition {
-            codec_id: "V-E-libx265",
-            setting_key: "encoding_codec_parameters_libx265",
-            type_name: "EncoderParametersH265LibX",
-            display_name: "x265",
-            defaults: SoftwareEncoderSettings {
-                preset: "veryfast".into(),
-                constant_rate_factor: 28,
-                use_abr_mode: None,
-                x264_options: None,
-                profile_limit: None,
-                thread_count: None,
-            },
-            supported_presets: X265_PRESETS,
-            supported_profiles: &["HevcProfileMain", "HevcProfileMain10", "HevcProfileMainSP"],
-        }),
-        _ => None,
-    }
-}
-
 pub(super) fn codec_not_found_error() -> ApiError {
     ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "Object reference not set to an instance of an object.".into(),
-    }
-}
-
-async fn saved_codec_parameters(
-    state: &ApiState,
-    definition: &CodecParameterDefinition,
-) -> ApiResult<SoftwareEncoderSettings> {
-    let Some(saved) = emby_db::repo::settings::get(&state.db, definition.setting_key).await? else {
-        return Ok(definition.defaults.clone());
-    };
-    match serde_json::from_str(&saved) {
-        Ok(fields) => definition.resolve(&fields, ParameterOrigin::Saved),
-        Err(error) => {
-            tracing::warn!(
-                setting_key = definition.setting_key,
-                %error,
-                "Ignoring malformed saved codec parameters JSON; falling back to defaults"
-            );
-            Ok(definition.defaults.clone())
-        }
-    }
-}
-
-pub(in crate::routes) async fn configured_software_encoder_settings(
-    state: &ApiState,
-    video_codec: &str,
-) -> Option<SoftwareEncoderSettings> {
-    let codec_id = match video_codec {
-        "h264" => "V-E-libx264",
-        "hevc" => "V-E-libx265",
-        _ => return None,
-    };
-    let epoch = state.authorization.global_cache_epoch();
-    if let Some(cached) = state.software_encoder_settings.get(codec_id)
-        && cached.0 == epoch
-    {
-        return Some(cached.1.clone());
-    }
-    let definition = codec_parameter_definition(codec_id)?;
-    match saved_codec_parameters(state, &definition).await {
-        Ok(settings) => {
-            if state.authorization.global_cache_epoch() == epoch {
-                state
-                    .software_encoder_settings
-                    .insert(definition.codec_id, (epoch, settings.clone()));
-            }
-            Some(settings)
-        }
-        Err(error) => {
-            tracing::warn!(codec_id, %error, "Failed to load encoder settings; using defaults");
-            Some(definition.defaults)
-        }
     }
 }
 
@@ -185,14 +83,10 @@ async fn save_codec_parameters(
         });
     }
     let object = parse_encoding_json_object(body, definition.type_name)?;
-    let settings = definition.resolve(&object, ParameterOrigin::Update)?;
-    let encoded = serde_json::to_string(&settings)
-        .map_err(|error| ApiError::InternalError(error.to_string()))?;
-    emby_db::repo::settings::set(&state.db, definition.setting_key, &encoded).await?;
-    state.software_encoder_settings.insert(
-        definition.codec_id,
-        (state.authorization.global_cache_epoch(), settings),
-    );
+    state
+        .software_encoder_settings
+        .save(&state.db, definition, &object)
+        .await?;
     Ok(())
 }
 

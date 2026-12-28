@@ -74,21 +74,9 @@ fn embedded_extraction_guard_rejects_clouddrive_mounts_and_302_direct_link_rules
         ..Default::default()
     }
     .sanitized();
-    assert!(path_matches_enabled_direct_link(
-        &dl_cfg,
-        Some(7),
-        "/CloudNAS/115/Movie.mkv"
-    ));
-    assert!(!path_matches_enabled_direct_link(
-        &dl_cfg,
-        Some(8),
-        "/CloudNAS/115/Movie.mkv"
-    ));
-    assert!(!path_matches_enabled_direct_link(
-        &dl_cfg,
-        Some(7),
-        "/local/Movie.mkv"
-    ));
+    assert!(dl_cfg.manages_subtitle_path(Some(7), "/CloudNAS/115/Movie.mkv"));
+    assert!(!dl_cfg.manages_subtitle_path(Some(8), "/CloudNAS/115/Movie.mkv"));
+    assert!(!dl_cfg.manages_subtitle_path(Some(7), "/local/Movie.mkv"));
 
     // Unscoped `WanOnly` 302 rules must NOT treat every local disk path as
     // 302-managed, whereas unscoped `All` or explicitly scoped `WanOnly` does.
@@ -99,20 +87,12 @@ fn embedded_extraction_guard_rejects_clouddrive_mounts_and_302_direct_link_rules
         ..Default::default()
     }
     .sanitized();
-    assert!(!path_matches_enabled_direct_link(
-        &unscoped_wan,
-        Some(1),
-        "/srv/local/Movie.mkv"
-    ));
+    assert!(!unscoped_wan.manages_subtitle_path(Some(1), "/srv/local/Movie.mkv"));
     let unscoped_all = emby_playback::direct_link::DirectLinkConfig {
         network_policy: emby_dto::admin::DirectLinkNetworkPolicy::All,
         ..unscoped_wan
     };
-    assert!(path_matches_enabled_direct_link(
-        &unscoped_all,
-        Some(1),
-        "/srv/local/Movie.mkv"
-    ));
+    assert!(unscoped_all.manages_subtitle_path(Some(1), "/srv/local/Movie.mkv"));
 }
 
 #[test]

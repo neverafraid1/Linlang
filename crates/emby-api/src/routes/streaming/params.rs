@@ -9,8 +9,15 @@ pub(super) async fn build_transcode_params_without_item(
     container: String,
     hls_segment_duration: Option<u32>,
     play_session_id: Option<String>,
-) -> TranscodeParams {
-    let encoder_settings = configured_software_encoder_settings(state, &video_codec).await;
+) -> crate::ApiResult<TranscodeParams> {
+    let encoder_settings = state
+        .software_encoder_settings
+        .load(
+            &state.db,
+            state.authorization.global_cache_epoch(),
+            &video_codec,
+        )
+        .await?;
     let hw_accel = configured_hardware_acceleration(state, &video_codec).await;
     let (start_time_secs, hls_timestamp_map) = if hls_segment_duration.is_some() {
         let clock = q.timing.hls_clock();
@@ -41,9 +48,9 @@ pub(super) async fn build_transcode_params_without_item(
         ..Default::default()
     };
     if let Some(settings) = encoder_settings {
-        settings.apply_to(&mut params);
+        crate::encoder::apply_to(settings, &mut params);
     }
-    params
+    Ok(params)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -57,7 +64,7 @@ pub(super) async fn build_transcode_params(
     container: String,
     hls_segment_duration: Option<u32>,
     play_session_id: Option<String>,
-) -> TranscodeParams {
+) -> crate::ApiResult<TranscodeParams> {
     let mut params = build_transcode_params_without_item(
         state,
         q,
@@ -67,7 +74,7 @@ pub(super) async fn build_transcode_params(
         hls_segment_duration,
         play_session_id,
     )
-    .await;
+    .await?;
     params.tracks = emby_media::playback::plan::TrackInventory::from_probe(
         &input,
         &row.media_sources,
@@ -80,7 +87,7 @@ pub(super) async fn build_transcode_params(
     }
     params.input = input;
     params.source_video_codec = row.video_codec.clone();
-    params
+    Ok(params)
 }
 
 pub(super) fn infer_stream_container(

@@ -17,15 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
 
-use crate::{
-    routes::{
-        activity,
-        users::{
-            default_user_configuration, default_user_policy, emit_user_change, password_hash_for,
-        },
-    },
-    state::ApiState,
-};
+use crate::state::ApiState;
+use emby_app::user_helpers::{default_user_configuration, default_user_policy, password_hash_for};
 
 pub fn router() -> Router<ApiState> {
     Router::new()
@@ -117,15 +110,14 @@ async fn create_initial_administrator(
         }
     };
 
-    if let Err(error) = activity::record_user_created(&state, user_id, username).await {
+    if let Err(error) = state
+        .activity_log()
+        .record_user_created(user_id, username)
+        .await
+    {
         warn!(%error, "Initial administrator was created, but the activity event could not be recorded");
     }
-    emit_user_change(
-        &state,
-        UserWebhookKind::Created,
-        user_id,
-        username.to_string(),
-    );
+    state.emit_user_change(UserWebhookKind::Created, user_id, username.to_string());
     info!(username, "Created initial Linlang administrator");
     Ok(StatusCode::NO_CONTENT)
 }

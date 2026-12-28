@@ -356,7 +356,7 @@ async fn stream_item(
         .unwrap_or(&auth.device_id)
         .to_owned();
 
-    let params = build_transcode_params(
+    let params = match build_transcode_params(
         state,
         &row,
         path,
@@ -367,7 +367,11 @@ async fn stream_item(
         None,
         None,
     )
-    .await;
+    .await
+    {
+        Ok(params) => params,
+        Err(error) => return error.into_response(),
+    };
 
     // Clone Arc to avoid lifetime issues with the stream
     let tm = std::sync::Arc::clone(&state.transcode_manager);

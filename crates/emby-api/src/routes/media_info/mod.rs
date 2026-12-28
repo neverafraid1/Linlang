@@ -9,7 +9,7 @@ mod urls;
 use enrichment::*;
 use playback::*;
 use request::*;
-pub(crate) use source::*;
+use source::*;
 use urls::*;
 
 use crate::error::{ApiError, ApiResult};

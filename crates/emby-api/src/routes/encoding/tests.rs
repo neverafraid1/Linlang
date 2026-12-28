@@ -23,20 +23,18 @@ fn encoder_editor_and_command_use_the_same_effective_parameters() {
     ] {
         let definition = codec_parameter_definition(id).unwrap();
         let update = definition
-            .resolve(supplied.as_object().unwrap(), ParameterOrigin::Update)
+            .resolve_update(supplied.as_object().unwrap())
             .unwrap();
         let stored = serde_json::to_value(&update).unwrap();
-        let settings = definition
-            .resolve(stored.as_object().unwrap(), ParameterOrigin::Saved)
-            .unwrap();
-        let editor = settings.editor_object();
+        let settings = definition.decode_saved(&stored.to_string()).unwrap();
+        let editor = editor_object(&settings);
         assert_eq!(editor["Preset"], preset);
         assert_eq!(editor["ConstantRateFactor"], crf);
         let mut params = TranscodeParams {
             video_codec: Some(codec.into()),
             ..Default::default()
         };
-        settings.apply_to(&mut params);
+        crate::encoder::apply_to(settings, &mut params);
         let args = build_stream_args(&params);
         assert!(args.windows(2).any(|pair| pair == ["-preset", preset]));
         let crf = crf.to_string();
@@ -57,7 +55,7 @@ fn encoder_editor_and_command_use_the_same_effective_parameters() {
 }
 
 #[test]
-fn invalid_codec_updates_are_rejected_and_legacy_damage_is_isolated() {
+fn invalid_codec_updates_and_corrupt_stored_parameters_are_rejected() {
     let definition = codec_parameter_definition("V-E-libx264").unwrap();
     for invalid in [
         json!({"ConstantRateFactor": "23"}),
@@ -73,17 +71,12 @@ fn invalid_codec_updates_are_rejected_and_legacy_damage_is_isolated() {
         json!({"X264Options": []}),
     ] {
         assert!(matches!(
-            definition.resolve(invalid.as_object().unwrap(), ParameterOrigin::Update),
-            Err(ApiError::ValidationError(_))
+            definition.resolve_update(invalid.as_object().unwrap()),
+            Err(emby_playback::PlaybackError::ValidationError(_))
         ));
     }
     let legacy = json!({"Preset":"slow", "ConstantRateFactor":"bad", "ThreadCount":16});
-    let settings = definition
-        .resolve(legacy.as_object().unwrap(), ParameterOrigin::Saved)
-        .unwrap();
-    assert_eq!(settings.preset, "slow");
-    assert_eq!(settings.constant_rate_factor, 23);
-    assert_eq!(settings.thread_count, Some(16));
+    assert!(definition.decode_saved(&legacy.to_string()).is_err());
 }
 
 #[test]

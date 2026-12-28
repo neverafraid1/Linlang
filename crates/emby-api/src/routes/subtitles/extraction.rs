@@ -171,9 +171,7 @@ pub(super) async fn cached_extraction(
         Err(error) => return Err(ApiError::IoError(error)),
     }
 
-    if subtitle
-        && crate::routes::media_info::is_managed_subtitle_path(state, row.library_id, input).await
-    {
+    if subtitle && crate::delivery::is_managed_subtitle_path(state, row.library_id, input).await {
         return Err(ApiError::NotFound(
             "Embedded subtitle extraction is disabled for CloudDrive2 and 302 direct-link mounts"
                 .into(),

@@ -1,21 +1,5 @@
 use super::*;
 
-pub(crate) fn path_matches_enabled_direct_link(
-    config: &emby_playback::direct_link::DirectLinkConfig,
-    library_id: Option<i64>,
-    path: &str,
-) -> bool {
-    use emby_dto::admin::DirectLinkNetworkPolicy;
-
-    if config.library_ids.is_empty()
-        && config.path_prefixes.is_empty()
-        && config.network_policy == DirectLinkNetworkPolicy::WanOnly
-    {
-        return false;
-    }
-    config.matches_scope(library_id, path, false, false)
-}
-
 pub(super) fn needs_embedded_subtitle_check(source: &MediaSourceInfo) -> bool {
     source.media_streams.iter().any(|stream| {
         stream.stream_type == Some(MediaStreamType::Subtitle)
@@ -48,20 +32,7 @@ pub(super) async fn source_allows_embedded_subtitle_extraction(
     else {
         return true;
     };
-    !is_managed_subtitle_path(state, library_id, path).await
-}
-
-pub(crate) async fn is_managed_subtitle_path(
-    state: &ApiState,
-    library_id: i64,
-    path: &str,
-) -> bool {
-    path_matches_enabled_direct_link(&state.direct_link.config(), Some(library_id), path)
-        || is_path_managed_by_clouddrive(state, path).await
-}
-
-pub(crate) async fn is_path_managed_by_clouddrive(state: &ApiState, path: &str) -> bool {
-    state.clouddrive.is_managed_media_path(path).await
+    !crate::delivery::is_managed_subtitle_path(state, library_id, path).await
 }
 
 pub(super) fn configure_media_source_for_playback(

@@ -18,7 +18,7 @@ use emby_catalog::item_dto::media_mime_type;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use crate::routes::range::RangePlan;
+use crate::range::RangePlan;
 use emby_media::strm::{MediaSource, StrmRelayHandler, redact_media_url, resolve_strm_target};
 
 use axum::{

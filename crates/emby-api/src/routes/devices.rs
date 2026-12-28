@@ -1,6 +1,7 @@
 //! DeviceService route handlers.
 
 use crate::error::{ApiError, ApiResult};
+use crate::query::admin_page_window;
 use axum::{
     Json, Router,
     extract::{Extension, OriginalUri, Query, State},
@@ -220,22 +221,6 @@ fn page_devices(
         .take(page_limit)
         .collect();
     (items, total_record_count)
-}
-
-pub(super) fn admin_page_window(
-    raw_start_index: Option<i32>,
-    limit: Option<i32>,
-) -> (usize, usize, bool) {
-    let start = raw_start_index.unwrap_or(0);
-    // Devices and API keys default to 300 entries. Any nonzero StartIndex
-    // without a Limit requests one entry and a total, even if clamped to zero.
-    let page_limit = match limit {
-        Some(limit) => limit.max(0) as usize,
-        None if start != 0 => 1,
-        None => 300,
-    };
-    let reports_total = limit.is_some() || start != 0;
-    (start.max(0) as usize, page_limit, reports_total)
 }
 
 async fn list_devices(

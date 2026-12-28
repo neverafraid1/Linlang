@@ -12,6 +12,46 @@ use crate::state::ApiState;
 
 pub use emby_catalog::access::*;
 
+pub(crate) fn parse_user_uuid(value: &str) -> ApiResult<Uuid> {
+    Uuid::parse_str(value).map_err(|_| ApiError::ValidationError("Invalid user ID".into()))
+}
+
+pub(crate) fn require_user_scope(
+    auth: &AuthenticatedUser,
+    uid: Uuid,
+    action: &str,
+) -> ApiResult<()> {
+    if auth.is_admin || auth.user_id == uid {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden(format!(
+            "Cannot {action} another user's data"
+        )))
+    }
+}
+
+pub(crate) async fn require_server_feature(
+    state: &ApiState,
+    auth: &AuthenticatedUser,
+    feature: &str,
+) -> ApiResult<()> {
+    if auth.is_admin {
+        return Ok(());
+    }
+    let name = emby_db::repo::users::get_by_id(&state.db, auth.user_id)
+        .await?
+        .map(|user| user.name)
+        .unwrap_or_else(|| "Unknown".into());
+    Err(ApiError::PlainText {
+        status: StatusCode::FORBIDDEN,
+        message: server_feature_denied_message(&name, feature),
+    })
+}
+
+pub(crate) fn server_feature_denied_message(name: &str, feature: &str) -> String {
+    format!("User {name} does not have access to {feature} feature.")
+}
+
 pub fn require_admin(auth: &AuthenticatedUser) -> ApiResult<()> {
     if !auth.is_admin {
         return Err(ApiError::Forbidden("Admin access required".into()));

@@ -6,7 +6,6 @@
 
 mod artwork;
 mod batch;
-mod boxsets;
 mod candidates;
 mod config;
 mod dto;
@@ -18,7 +17,6 @@ mod validation;
 
 use artwork::*;
 pub use batch::*;
-use boxsets::*;
 pub use candidates::*;
 pub use config::*;
 pub use dto::*;
@@ -33,7 +31,6 @@ pub use validation::*;
 
 use std::collections::{HashMap, HashSet};
 
-use emby_catalog::virtual_libraries::{physical_library_ids, virtual_library_allowed_types};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -42,16 +39,14 @@ use crate::error::{AppError, AppResult};
 use crate::runtime::AppState;
 use chrono::Utc;
 use emby_core::concurrency::KeyedAsyncLocks;
-use emby_core::virtual_library::{VirtualLibraryConfig, VirtualLibraryMode};
+use emby_core::virtual_library::VirtualLibraryConfig;
 pub use emby_cover_render::MAX_FONT_FILE_BYTES;
 use emby_cover_render::{
     CoverAspectRatio, CoverColorMode, CoverFontScale, CoverImageFormat, CoverPosterInput,
     CoverRenderSpec, CoverTemplate, RenderedCover, artwork_requirements, normalize_hex_color,
     render_cover,
 };
-use emby_db::models::{CollectionRow, LibraryRow, MediaItemRow};
-use emby_db::repo::VisibilityPolicy;
-use emby_db::repo::items::{CoverCandidate, ItemQuery};
+use emby_db::models::{CollectionRow, LibraryRow};
 use emby_dto::admin::cover_generator::{
     CoverAspectRatioDto, CoverBatchGenerateResponse, CoverBatchItemResultDto,
     CoverBatchItemStatusDto, CoverColorModeDto, CoverFontInfoDto, CoverFontScaleDto,
@@ -66,10 +61,6 @@ use uuid::Uuid;
 
 const MAX_POSTER_FILE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CONCURRENT_COVER_RENDERS: usize = 2;
-const MIN_CANDIDATE_POOL: usize = 24;
-const MAX_CANDIDATE_POOL: usize = 128;
-const MAX_BOXSET_SAMPLE_COLLECTIONS: usize = 30;
-
 static CONFIG_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
 static BATCH_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
 static TARGET_COVER_LOCKS: OnceLock<KeyedAsyncLocks<String>> = OnceLock::new();

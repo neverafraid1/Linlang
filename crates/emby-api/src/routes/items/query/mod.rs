@@ -29,12 +29,12 @@ use uuid::Uuid;
 use super::dto::{row_to_dto_with_server_id, rows_to_list_dtos_off_thread};
 use super::hierarchy::{
     BoxSetBrowseFilters, BoxSetParentScope, ItemListOptions, aggregate_root_item_value,
-    collection_box_sets_with_projection, collection_child_items, collection_detail_item,
-    collection_type_is_allowed, collections_requested_by_id, is_box_set_only_request,
-    is_playlist_only_request, is_root_items_request, is_user_root_items_request,
-    library_detail_item, merge_requested_items_with_virtual_entries, playlist_detail_item,
-    playlist_folder_items, requested_item_positions_with_virtual_entries, root_items_response,
-    selected_system_root_items, user_root_item_value, visible_collection_count,
+    collection_child_items, collection_detail_item, collection_type_is_allowed,
+    collections_requested_by_id, is_box_set_only_request, is_playlist_only_request,
+    is_root_items_request, is_user_root_items_request, library_detail_item,
+    merge_requested_items_with_virtual_entries, requested_item_positions_with_virtual_entries,
+    root_items_response, selected_system_root_items, user_root_item_value,
+    visible_collection_count,
 };
 use super::people::{
     apply_person_filters, remove_person_aspect_ratio, remove_series_runtime_ticks,
@@ -374,25 +374,29 @@ async fn try_execute_box_set_items_query(
         scope_library_ids: scoped_library_ids.as_deref(),
         scope_entity_ids: scoped_entity_ids.as_deref(),
     };
-    let (items, total) = collection_box_sets_with_projection(
-        state,
-        ctx.visibility_user_id,
-        ctx.admin_collection_bypass,
-        has_user_context && q.enable_user_data != Some(false),
-        requested_is_favorite(q),
-        q.start_index.unwrap_or(0),
-        q.limit,
-        &csv_media_ids(q.list_item_ids.as_deref())?,
-        requested_ids,
-        &filters,
-        q.search_term.as_deref(),
-        q.sort_by.as_deref(),
-        q.sort_order.as_deref(),
-        ItemProjection::Browse,
-        q.fields.as_deref(),
-        q.enable_images,
-        q.enable_image_types.as_deref(),
-        q.image_type_limit,
+    let (items, total) = emby_catalog::collections::browse(
+        state.catalog_access(),
+        &state.config.server_id,
+        state.search_sort_flags().await,
+        emby_catalog::collections::CollectionQuery {
+            viewer_user_id: ctx.visibility_user_id,
+            is_admin: ctx.admin_collection_bypass,
+            include_user_data: has_user_context && q.enable_user_data != Some(false),
+            is_favorite: requested_is_favorite(q),
+            start_index: q.start_index.unwrap_or(0),
+            limit: q.limit,
+            list_item_ids: &csv_media_ids(q.list_item_ids.as_deref())?,
+            collection_ids: requested_ids,
+            extra: &filters,
+            search_term: q.search_term.as_deref(),
+            sort_by: q.sort_by.as_deref(),
+            sort_order: q.sort_order.as_deref(),
+            projection: ItemProjection::Browse,
+            fields: q.fields.as_deref(),
+            enable_images: q.enable_images,
+            enable_image_types: q.enable_image_types.as_deref(),
+            image_type_limit: q.image_type_limit,
+        },
     )
     .await?;
     Ok(Some(q.paged_items(items, total)))
@@ -451,23 +455,43 @@ async fn execute_items_query(
         scope_entity_ids: None,
     };
     if parent_collection.is_none() && is_playlist_only_request(q) {
-        let (items, total) = playlist_folder_items(
-            state,
-            ctx.visibility_user_id,
-            q.start_index.unwrap_or(0),
-            q.limit,
-            &requested_ids,
-            !requested_item_ids.entries.is_empty(),
-            &exclude_tokens,
-            q.search_term.as_deref(),
-            q.sort_by.as_deref(),
-            q.sort_order.as_deref(),
-            requested_is_folder(q),
+        let (rows, total) = emby_catalog::playlists::folders(
+            &state.db,
+            state.search_sort_flags().await,
+            emby_catalog::playlists::FolderQuery {
+                owner_user_id: ctx.visibility_user_id,
+                start_index: q.start_index.unwrap_or(0),
+                limit: q.limit,
+                requested_ids: &requested_ids,
+                restrict_to_requested_ids: !requested_item_ids.entries.is_empty(),
+                excluded_tokens: &exclude_tokens,
+                search_term: q.search_term.as_deref(),
+                sort_by: q.sort_by.as_deref(),
+                sort_order: q.sort_order.as_deref(),
+                is_folder: requested_is_folder(q),
+            },
+        )
+        .await?;
+        let mut items = rows
+            .into_iter()
+            .map(|row| {
+                json!({
+                    "Name": row.name,
+                    "ServerId": state.config.server_id,
+                    "Id": row.id.to_string(),
+                    "IsFolder": true,
+                    "Type": "Playlist",
+                    "ImageTags": {},
+                    "BackdropImageTags": [],
+                })
+            })
+            .collect::<Vec<_>>();
+        emby_catalog::projection::apply_image_options_to_values(
+            &mut items,
             q.enable_images,
             q.enable_image_types.as_deref(),
             q.image_type_limit,
-        )
-        .await?;
+        );
         return Ok(q.paged_items(items, total));
     }
     if parent_collection.is_none()
@@ -785,25 +809,29 @@ async fn execute_items_query(
             ));
         }
         let (collections, _) = if include_requested_collections {
-            collection_box_sets_with_projection(
-                state,
-                ctx.visibility_user_id,
-                ctx.admin_collection_bypass,
-                has_user_context && q.enable_user_data != Some(false),
-                requested_is_favorite(q),
-                0,
-                None,
-                &csv_media_ids(q.list_item_ids.as_deref())?,
-                &requested_collection_ids,
-                &box_set_filters,
-                q.search_term.as_deref(),
-                None,
-                None,
-                ItemProjection::Browse,
-                q.fields.as_deref(),
-                q.enable_images,
-                q.enable_image_types.as_deref(),
-                q.image_type_limit,
+            emby_catalog::collections::browse(
+                state.catalog_access(),
+                &state.config.server_id,
+                state.search_sort_flags().await,
+                emby_catalog::collections::CollectionQuery {
+                    viewer_user_id: ctx.visibility_user_id,
+                    is_admin: ctx.admin_collection_bypass,
+                    include_user_data: has_user_context && q.enable_user_data != Some(false),
+                    is_favorite: requested_is_favorite(q),
+                    start_index: 0,
+                    limit: None,
+                    list_item_ids: &csv_media_ids(q.list_item_ids.as_deref())?,
+                    collection_ids: &requested_collection_ids,
+                    extra: &box_set_filters,
+                    search_term: q.search_term.as_deref(),
+                    sort_by: None,
+                    sort_order: None,
+                    projection: ItemProjection::Browse,
+                    fields: q.fields.as_deref(),
+                    enable_images: q.enable_images,
+                    enable_image_types: q.enable_image_types.as_deref(),
+                    image_type_limit: q.image_type_limit,
+                },
             )
             .await?
         } else {

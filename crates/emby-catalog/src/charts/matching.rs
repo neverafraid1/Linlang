@@ -205,12 +205,12 @@ struct ExternalListVisibleSummary {
 async fn summarize_external_list_visible_targets(
     pool: &emby_db::PgPool,
     list: &ExternalListRow,
-    access: &UserAccessContext,
-    check_target_library_acl: bool,
+    viewer: Option<&UserAccessContext>,
 ) -> emby_db::DbResult<ExternalListVisibleSummary> {
-    if check_target_library_acl
-        && let Some(target_lib_id) = list.target_library_id
-        && !access.visible_library_ids.contains(&target_lib_id)
+    if let Some(access) = viewer
+        && list
+            .target_library_id
+            .is_none_or(|id| !access.visible_library_ids.contains(&id))
     {
         return Ok(ExternalListVisibleSummary {
             visible_physical_ids: Vec::new(),
@@ -218,21 +218,18 @@ async fn summarize_external_list_visible_targets(
             matched_local_targets: Vec::new(),
         });
     }
-
-    let visible_physical_ids = crate::virtual_libraries::visible_physical_library_ids(
+    let visible_physical_ids = crate::virtual_libraries::physical_library_ids(
         pool,
         &list.source_library_ids,
-        access,
+        viewer,
+        None,
     )
     .await?;
-    let policy = access.visibility_policy();
+    let policy = viewer
+        .map(UserAccessContext::visibility_policy)
+        .unwrap_or_default();
 
-    let mut seen_local_ids = HashSet::new();
-    let mut seen_entity_ids = HashSet::new();
-    let mut matched_local_targets = Vec::new();
-    let mut total_entries = 0usize;
-    let cap = list.max_items.filter(|&n| n > 0).map(|n| n as usize);
-
+    let mut ranks = ChartRanks::new(list.max_items);
     let pinned_targets = emby_db::repo::external_lists::filter_visible_pinned_targets(
         pool,
         &list.pinned_item_ids,
@@ -242,16 +239,18 @@ async fn summarize_external_list_visible_targets(
     )
     .await?;
     for target in pinned_targets {
-        if cap.is_some_and(|limit| total_entries >= limit) {
+        ranks.push(Some((
+            target.entity_id,
+            target.version_id,
+            canonical_external_media_type(&target.media_type),
+        )));
+        if ranks.full() {
             break;
         }
-        if seen_entity_ids.insert(target.entity_id) && seen_local_ids.insert(target.version_id) {
-            let item_type = canonical_external_media_type(&target.media_type);
-            matched_local_targets.push((target.entity_id, target.version_id, item_type));
-            total_entries += 1;
-        }
     }
-
+    if ranks.full() || (visible_physical_ids.is_empty() && !list.show_missing_items) {
+        return Ok(ranks.summary(visible_physical_ids));
+    }
     let stubs = emby_db::repo::external_lists::list_item_stubs(pool, list.id).await?;
     let matches = if visible_physical_ids.is_empty() || stubs.is_empty() {
         HashMap::new()
@@ -266,43 +265,113 @@ async fn summarize_external_list_visible_targets(
     };
 
     for stub in stubs {
-        if cap.is_some_and(|limit| total_entries >= limit) {
-            break;
-        }
         let item_type = canonical_external_media_type(&stub.media_type);
         if !collection_type_allows(&list.collection_type, item_type) {
             continue;
         }
-        if let Some(&target) = matches.get(&stub.id) {
-            if seen_entity_ids.insert(target.entity_id) && seen_local_ids.insert(target.version_id)
-            {
-                matched_local_targets.push((target.entity_id, target.version_id, item_type));
-                total_entries += 1;
-            }
-            continue;
+        let local = matches
+            .get(&stub.id)
+            .map(|target| (target.entity_id, target.version_id, item_type));
+        if local.is_some() || list.show_missing_items {
+            ranks.push(local);
         }
-        if list.show_missing_items {
-            total_entries += 1;
+        if ranks.full() {
+            break;
         }
     }
-
-    Ok(ExternalListVisibleSummary {
-        visible_physical_ids,
-        total_entries: total_entries as i64,
-        matched_local_targets,
-    })
+    Ok(ranks.summary(visible_physical_ids))
 }
 
-async fn external_list_visible_count(
+/// Pinned entries and ranked results share one budget. A visible missing
+/// title consumes a rank without contributing artwork.
+struct ChartRanks {
+    cap: i64,
+    count: i64,
+    entities: HashSet<i64>,
+    versions: HashSet<i64>,
+    local: Vec<(i64, i64, &'static str)>,
+}
+impl ChartRanks {
+    fn new(max_items: Option<i32>) -> Self {
+        Self {
+            cap: max_items
+                .filter(|&n| n > 0)
+                .map(i64::from)
+                .unwrap_or(i64::MAX),
+            count: 0,
+            entities: HashSet::new(),
+            versions: HashSet::new(),
+            local: Vec::new(),
+        }
+    }
+    fn full(&self) -> bool {
+        self.count >= self.cap
+    }
+    fn push(&mut self, target: Option<(i64, i64, &'static str)>) {
+        if self.full() {
+            return;
+        }
+        if let Some((entity, version, kind)) = target {
+            if self.entities.contains(&entity) || self.versions.contains(&version) {
+                return;
+            }
+            self.entities.insert(entity);
+            self.versions.insert(version);
+            self.local.push((entity, version, kind));
+        }
+        self.count += 1;
+    }
+    fn summary(self, visible_physical_ids: Vec<i64>) -> ExternalListVisibleSummary {
+        ExternalListVisibleSummary {
+            visible_physical_ids,
+            total_entries: self.count,
+            matched_local_targets: self.local,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn chart_covers_share_ranks_with_pins_duplicates_and_missing_entries() {
+    let mut ranks = ChartRanks::new(Some(3));
+    for entry in [
+        Some((1, 11, "Movie")),
+        Some((1, 12, "Movie")),
+        None,
+        Some((2, 22, "Movie")),
+        Some((3, 33, "Movie")),
+    ] {
+        ranks.push(entry);
+    }
+    let summary = ranks.summary(vec![4]);
+    assert_eq!(summary.total_entries, 3);
+    assert_eq!(summary.cover_versions(&HashSet::from([11]), 8), [22]);
+}
+
+/// Artwork may only use local titles within the actual capped chart. Missing
+/// entries still occupy their rank and excluded posters do not expand the chart.
+pub(crate) async fn cover_versions(
     pool: &emby_db::PgPool,
-    list: &ExternalListRow,
-    access: &UserAccessContext,
-    check_target_library_acl: bool,
-) -> emby_db::DbResult<i64> {
-    let summary =
-        summarize_external_list_visible_targets(pool, list, access, check_target_library_acl)
-            .await?;
-    Ok(summary.total_entries)
+    library_id: i64,
+    list_id: Option<i64>,
+    excluded: &HashSet<i64>,
+    limit: usize,
+) -> emby_db::DbResult<Vec<i64>> {
+    let Some(list) = resolve_external_list_for_library(pool, library_id, list_id).await? else {
+        return Ok(vec![]);
+    };
+    let summary = summarize_external_list_visible_targets(pool, &list, None).await?;
+    Ok(summary.cover_versions(excluded, limit))
+}
+impl ExternalListVisibleSummary {
+    fn cover_versions(self, excluded: &HashSet<i64>, limit: usize) -> Vec<i64> {
+        self.matched_local_targets
+            .into_iter()
+            .map(|(_, id, _)| id)
+            .filter(|id| !excluded.contains(id))
+            .take(limit)
+            .collect()
+    }
 }
 
 pub async fn external_list_visible_count_for_library(
@@ -315,7 +384,11 @@ pub async fn external_list_visible_count_for_library(
     else {
         return Ok(0);
     };
-    external_list_visible_count(pool, &list, access, true).await
+    Ok(
+        summarize_external_list_visible_targets(pool, &list, Some(access))
+            .await?
+            .total_entries,
+    )
 }
 
 /// Returns `(effective_physical_library_ids, matched_local_targets)` where each
@@ -333,7 +406,7 @@ pub(crate) async fn matched_local_targets_for_library(
     else {
         return Ok((Vec::new(), Vec::new()));
     };
-    let summary = summarize_external_list_visible_targets(pool, &list, access, true).await?;
+    let summary = summarize_external_list_visible_targets(pool, &list, Some(access)).await?;
     let filtered = summary
         .matched_local_targets
         .into_iter()

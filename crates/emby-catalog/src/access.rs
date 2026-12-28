@@ -211,7 +211,7 @@ fn matches_sql_parental_rating_limit(official_rating: Option<&str>, limit: Optio
     emby_db::repo::items::matches_parental_rating_limit(official_rating, Some(limit))
 }
 
-fn extract_tag_visibility_policy(policy: &Value) -> Option<TagVisibilityPolicy> {
+pub(crate) fn extract_tag_visibility_policy(policy: &Value) -> Option<TagVisibilityPolicy> {
     if policy
         .get("IsAdministrator")
         .and_then(Value::as_bool)
@@ -244,7 +244,7 @@ fn extract_tag_visibility_policy(policy: &Value) -> Option<TagVisibilityPolicy> 
     })
 }
 
-fn policy_ids(policy: &Value, key: &str) -> Vec<i64> {
+pub(crate) fn policy_ids(policy: &Value, key: &str) -> Vec<i64> {
     policy
         .get(key)
         .and_then(Value::as_array)
@@ -351,7 +351,7 @@ pub async fn can_access_library(
         .any(|id| id == library_id))
 }
 
-fn policy_parental_rating_limit(policy: &Value) -> Option<i32> {
+pub(crate) fn policy_parental_rating_limit(policy: &Value) -> Option<i32> {
     if policy
         .get("IsAdministrator")
         .and_then(Value::as_bool)
@@ -535,9 +535,17 @@ pub async fn require_items_access(
     if item_ids.is_empty() {
         return Ok(());
     }
-    let items = emby_db::repo::items::get_by_ids(service.db, item_ids).await?;
-    let items_by_id: HashMap<i64, _> = items.into_iter().map(|item| (item.id, item)).collect();
     let ctx = UserAccessContext::load(service, user_id).await?;
+    require_items_access_with_context(service.db, &ctx, item_ids).await
+}
+
+pub(crate) async fn require_items_access_with_context(
+    pool: &PgPool,
+    ctx: &UserAccessContext,
+    item_ids: &[i64],
+) -> DbResult<()> {
+    let items = emby_db::repo::items::get_by_ids(pool, item_ids).await?;
+    let items_by_id: HashMap<i64, _> = items.into_iter().map(|item| (item.id, item)).collect();
     let inherited_series_ratings: HashMap<i64, Option<String>> =
         if ctx.parental_rating_limit.is_some() {
             let mut series_ids: Vec<i64> = items_by_id
@@ -550,7 +558,7 @@ pub async fn require_items_access(
             if series_ids.is_empty() {
                 HashMap::new()
             } else {
-                emby_db::repo::items::get_by_ids(service.db, &series_ids)
+                emby_db::repo::items::get_by_ids(pool, &series_ids)
                     .await?
                     .into_iter()
                     .filter(|row| row.r#type == "Series")

@@ -63,9 +63,15 @@ pub(in crate::routes::items) async fn get_user_item(
             return Ok(Json(collection).into_response());
         }
         MediaResourceKind::Playlist => {
-            let playlist = playlist_detail_item(&state, user_id, auth.is_admin, resource_id)
-                .await?
-                .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
+            let playlist = emby_catalog::playlists::playlist_detail_item(
+                state.catalog_access(),
+                &state.config.server_id,
+                user_id,
+                auth.is_admin,
+                resource_id,
+            )
+            .await?
+            .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
             return Ok(Json(playlist).into_response());
         }
         MediaResourceKind::Library => {

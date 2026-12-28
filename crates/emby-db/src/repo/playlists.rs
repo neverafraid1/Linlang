@@ -420,19 +420,12 @@ pub async fn get_visible_items_page(
     Ok(rows.into_iter().map(Into::into).collect())
 }
 
-pub async fn get_visible_item_count(
-    pool: &PgPool,
-    playlist_id: i64,
+fn visible_entry_select(
     visible_library_ids: &[i64],
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-) -> DbResult<i64> {
-    if visible_library_ids.is_empty() {
-        return Ok(0);
-    }
+    policy: VisibilityPolicy<'_>,
+) -> sea_orm::sea_query::SelectStatement {
     let entity = Alias::new("entity");
-    let visible = Query::select()
+    Query::select()
         .column((entity.clone(), EntCol::PrimaryVersionId))
         .from_as(MediaEntities, entity.clone())
         .and_where(
@@ -445,15 +438,29 @@ pub async fn get_visible_item_count(
             EntCol::LibraryId,
             visible_library_ids.to_vec(),
         ))
-        .cond_where(seaorm_visibility_condition(
-            "entity",
-            VisibilityPolicy {
-                parental_rating_limit,
-                blocked_tags: policy_tags,
-                tag_blocking_mode_inclusive: policy_inclusive,
-            },
-        ))
-        .to_owned();
+        .cond_where(seaorm_visibility_condition("entity", policy))
+        .to_owned()
+}
+
+pub async fn get_visible_item_count(
+    pool: &PgPool,
+    playlist_id: i64,
+    visible_library_ids: &[i64],
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
+) -> DbResult<i64> {
+    if visible_library_ids.is_empty() {
+        return Ok(0);
+    }
+    let visible = visible_entry_select(
+        visible_library_ids,
+        VisibilityPolicy {
+            parental_rating_limit,
+            blocked_tags: policy_tags,
+            tag_blocking_mode_inclusive: policy_inclusive,
+        },
+    );
     let count = PlaylistItems::find()
         .filter(ItemCol::PlaylistId.eq(playlist_id))
         .filter(Expr::exists(visible))
@@ -524,11 +531,57 @@ pub async fn reorder_entries(
     if ordered_entry_ids.is_empty() {
         return Ok(());
     }
+
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    lock_playlist_orm(&tx, playlist_id).await?;
+    reorder_entries_on(&tx, playlist_id, ordered_entry_ids).await?;
+    tx.commit().await.map_err(orm_err)
+}
+
+/// Serialize with add/remove/import on the parent row. Resolve both the
+/// persisted slots and their visibility in one statement after taking the lock.
+pub async fn reorder_visible_with(
+    pool: &PgPool,
+    playlist_id: i64,
+    libraries: &[i64],
+    policy: VisibilityPolicy<'_>,
+    reorder: impl FnOnce(&[(i64, bool)]) -> Option<Vec<i64>>,
+) -> DbResult<bool> {
+    if libraries.is_empty() {
+        return Ok(false);
+    }
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    lock_playlist_orm(&tx, playlist_id).await?;
+    let slots = PlaylistItems::find()
+        .select_only()
+        .column(ItemCol::EntryId)
+        .column_as(
+            Expr::exists(visible_entry_select(libraries, policy)),
+            "visible",
+        )
+        .filter(ItemCol::PlaylistId.eq(playlist_id))
+        .order_by_asc(ItemCol::SortOrder)
+        .order_by_asc(ItemCol::EntryId)
+        .into_tuple::<(i64, bool)>()
+        .all(&tx)
+        .await
+        .map_err(orm_err)?;
+    let order = reorder(&slots);
+    if let Some(ids) = &order {
+        reorder_entries_on(&tx, playlist_id, ids).await?;
+    }
+    tx.commit().await.map_err(orm_err)?;
+    Ok(order.is_some())
+}
+
+async fn reorder_entries_on(
+    tx: &DatabaseTransaction,
+    playlist_id: i64,
+    ordered_entry_ids: &[i64],
+) -> DbResult<()> {
     let sort_orders: Vec<i32> = (0..ordered_entry_ids.len())
         .map(|index| i32::try_from(index).unwrap_or(i32::MAX))
         .collect();
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    lock_playlist_orm(&tx, playlist_id).await?;
     // arch-guard: allow-raw-sql(UNNEST WITH ORDINALITY and DISTINCT ON apply the last position of each repeated ID in one UPDATE FROM)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
@@ -553,5 +606,5 @@ pub async fn reorder_entries(
         ],
     );
     tx.execute_raw(stmt).await.map_err(orm_err)?;
-    tx.commit().await.map_err(orm_err)
+    Ok(())
 }

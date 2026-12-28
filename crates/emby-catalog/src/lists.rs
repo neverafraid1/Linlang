@@ -5,6 +5,24 @@ use emby_dto::base_item::BaseItemDto;
 use std::collections::HashMap;
 use uuid::Uuid;
 
+/// Identity of the caller, independent of any requested data owner.
+#[derive(Clone, Copy)]
+pub struct ListActor<'a> {
+    pub service: crate::access::AccessService<'a>,
+    pub user_id: Uuid,
+    pub is_admin: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ListAccessError {
+    #[error("Playlist not found")]
+    MissingPlaylist,
+    #[error("{0}")]
+    Forbidden(&'static str),
+    #[error(transparent)]
+    Database(#[from] emby_db::DbError),
+}
+
 pub struct ListEnrichmentTargets {
     media_ids: Vec<i64>,
     series_ids: Vec<i64>,

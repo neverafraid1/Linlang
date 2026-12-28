@@ -849,6 +849,26 @@ async fn parental_rating_and_tag_policies_enforced_across_counts_persons_playlis
         Some(safe_movie_pub.to_string().as_str())
     );
 
+    // A write must enforce the same policy as playback and visible paging.
+    for blocked in [tag_blocked_id, rating_blocked_id] {
+        let response = app
+            .post(&format!(
+                "/Playlists/{playlist_pub}/Items?Ids={safe_movie_id},{blocked}"
+            ))
+            .header("X-Emby-Token", &restricted_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404);
+    }
+    assert_eq!(
+        emby_db::repo::playlists::get_items(&pool, playlist_id)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+
     // 4. Browse hides fully blocked collections. Among visible collections,
     // only the viewer's own collection allows membership changes.
     let mut visible_collections = Vec::new();

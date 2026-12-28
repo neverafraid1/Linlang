@@ -741,15 +741,7 @@
       "count": 1,
       "wave": "W5"
     },
-    "emby-api / routes::collections / add_collection_items / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / routes::collections / add_collection_items / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::collections / create_collection / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
@@ -757,15 +749,7 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::collections / remove_collection_items / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / routes::collections / remove_collection_items / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::collections / require_collection_owner / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
@@ -1209,27 +1193,11 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::items::hierarchy / playlist_folder_items / AppState / config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::hierarchy / playlist_folder_items / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::hierarchy::boxsets / collection_box_sets_with_projection / AppState / config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::hierarchy::boxsets / collection_box_sets_with_projection / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / routes::items::hierarchy::boxsets / collection_child_items / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::items::hierarchy::boxsets / collection_image_tags_for_ids / AppState / db": {
+    "emby-api / routes::items::hierarchy::boxsets / collection_detail_item / AppState / config": {
       "count": 1,
       "wave": "W3"
     },
@@ -1241,12 +1209,8 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::items::hierarchy::boxsets / playlist_detail_item / AppState / config": {
+    "emby-api / routes::items::hierarchy::boxsets / visible_collection_count / AppState / config": {
       "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::hierarchy::boxsets / playlist_detail_item / AppState / db": {
-      "count": 2,
       "wave": "W3"
     },
     "emby-api / routes::items::hierarchy::roots / count_virtual_library_children / AppState / db": {
@@ -1278,11 +1242,11 @@
       "wave": "W3"
     },
     "emby-api / routes::items::query / execute_items_query / AppState / config": {
-      "count": 1,
+      "count": 3,
       "wave": "W3"
     },
     "emby-api / routes::items::query / execute_items_query / AppState / db": {
-      "count": 1,
+      "count": 2,
       "wave": "W3"
     },
     "emby-api / routes::items::query / get_child_items_by_type / AppState / config": {
@@ -1325,12 +1289,16 @@
       "count": 1,
       "wave": "W3"
     },
+    "emby-api / routes::items::query / try_execute_box_set_items_query / AppState / config": {
+      "count": 1,
+      "wave": "W3"
+    },
     "emby-api / routes::items::query::detail / get_user_item / ApiState / inner": {
       "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::items::query::detail / get_user_item / AppState / config": {
-      "count": 1,
+      "count": 2,
       "wave": "W3"
     },
     "emby-api / routes::items::query::detail / get_user_item / AppState / db": {
@@ -1809,15 +1777,7 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::playlists / add_playlist_items / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / routes::playlists / add_playlist_items / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::playlists / create_playlist / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
@@ -1825,39 +1785,15 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::playlists / expand_playlist_item_ids / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::playlists / get_add_to_playlist_info / AppState / db": {
-      "count": 2,
-      "wave": "W3"
-    },
     "emby-api / routes::playlists / get_playlist_items / AppState / config": {
       "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::playlists / get_playlist_items / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::playlists / move_playlist_item / AppState / db": {
-      "count": 3,
       "wave": "W3"
     },
     "emby-api / routes::playlists / move_playlist_item / AppState / media_cache": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::playlists / remove_playlist_items / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / routes::playlists / remove_playlist_items / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::playlists / require_playlist_access / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
@@ -3197,31 +3133,7 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-app / cover_generator::boxsets / collect_boxsets_library_candidates / AppState / db": {
-      "count": 4,
-      "wave": "W3"
-    },
-    "emby-app / cover_generator::candidates / collect_collection_candidates / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / cover_generator::candidates / collect_external_list_library_candidates / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / cover_generator::candidates / collect_physical_library_candidates / AppState / db": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-app / cover_generator::candidates / collect_virtual_library_candidates / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / cover_generator::candidates / order_hydrated_versions / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / cover_generator::candidates / resolve_pinned_entities / AppState / db": {
+    "emby-app / cover_generator::candidates / collect_target_posters / AppState / db": {
       "count": 1,
       "wave": "W3"
     },

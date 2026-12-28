@@ -12,7 +12,7 @@ use std::collections::HashSet;
 
 use crate::access::{
     emby_guid_format_error as collection_guid_error,
-    emby_object_ref_error as collection_object_reference_error, require_items_access,
+    emby_object_ref_error as collection_object_reference_error,
 };
 use crate::catalog::params::{BulkMediaIdsQuery, csv_media_ids};
 use crate::middleware::auth::AuthenticatedUser;
@@ -40,22 +40,6 @@ struct CreateCollectionRequest {
     is_locked: bool,
 }
 
-async fn require_collection_owner(
-    state: &ApiState,
-    auth: &AuthenticatedUser,
-    id: i64,
-) -> ApiResult<emby_db::models::CollectionRow> {
-    let row = emby_db::repo::collections::get_by_id(&state.db, id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound("Collection not found".into()))?;
-    if !auth.is_admin && row.user_id != Some(auth.user_id) {
-        return Err(ApiError::Forbidden(
-            "Cannot manage another user's collection".into(),
-        ));
-    }
-    Ok(row)
-}
-
 async fn create_collection(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
@@ -63,15 +47,9 @@ async fn create_collection(
 ) -> ApiResult<impl IntoResponse> {
     let request = parse_create_collection_request(raw_query.as_deref())?;
     let item_ids = resolve_collection_item_ids(&request.ids)?;
-    require_items_access(state.catalog_access(), auth.user_id, &item_ids).await?;
-    let id = emby_db::repo::collections::insert_with_items(
-        &state.db,
-        &request.name,
-        (!auth.user_id.is_nil()).then_some(auth.user_id),
-        &item_ids,
-        request.is_locked,
-    )
-    .await?;
+    let id = crate::catalog::list_actor(&state, &auth)
+        .create_collection(&request.name, &item_ids, request.is_locked)
+        .await?;
     state.media_cache.invalidate_media_read_cache().await;
 
     Ok(Json(CollectionCreationResult {
@@ -160,11 +138,12 @@ async fn add_collection_items(
     Query(q): Query<BulkMediaIdsQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let uid = parse_collection_id(&id)?;
-    require_collection_owner(&state, &auth, uid).await?;
+    let collection = crate::catalog::list_actor(&state, &auth)
+        .collection(uid)
+        .await?;
     if let Some(ids_str) = q.ids.as_deref() {
         let item_ids = csv_media_ids(Some(ids_str))?;
-        require_items_access(state.catalog_access(), auth.user_id, &item_ids).await?;
-        emby_db::repo::collections::add_items(&state.db, uid, &item_ids).await?;
+        collection.add(&item_ids).await?;
         state.media_cache.invalidate_media_read_cache().await;
     }
     Ok(StatusCode::NO_CONTENT)
@@ -177,10 +156,12 @@ async fn remove_collection_items(
     Query(q): Query<BulkMediaIdsQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let uid = parse_collection_id(&id)?;
-    require_collection_owner(&state, &auth, uid).await?;
+    let collection = crate::catalog::list_actor(&state, &auth)
+        .collection(uid)
+        .await?;
     if let Some(ids_str) = q.ids.as_deref() {
         let item_ids = csv_media_ids(Some(ids_str))?;
-        emby_db::repo::collections::remove_items(&state.db, uid, &item_ids).await?;
+        collection.remove(&item_ids).await?;
         state.media_cache.invalidate_media_read_cache().await;
     }
     Ok(StatusCode::NO_CONTENT)

@@ -284,3 +284,25 @@ pub async fn apply_user_download_policy_to_items(
     }
     Ok(())
 }
+
+pub(crate) fn list_actor<'a>(
+    state: &'a ApiState,
+    auth: &crate::middleware::auth::AuthenticatedUser,
+) -> emby_catalog::lists::ListActor<'a> {
+    emby_catalog::lists::ListActor {
+        service: state.catalog_access(),
+        user_id: auth.user_id,
+        is_admin: auth.is_admin,
+    }
+}
+
+impl From<emby_catalog::lists::ListAccessError> for ApiError {
+    fn from(value: emby_catalog::lists::ListAccessError) -> Self {
+        use emby_catalog::lists::ListAccessError;
+        match value {
+            ListAccessError::MissingPlaylist => crate::access::emby_object_ref_error(),
+            ListAccessError::Forbidden(reason) => ApiError::Forbidden(reason.into()),
+            ListAccessError::Database(error) => error.into(),
+        }
+    }
+}

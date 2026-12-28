@@ -20,14 +20,7 @@ const MAX_ITEM_OVERRIDE_IDS: usize = 64;
 const MAX_TITLE_LEN: usize = 80;
 const MAX_SUBTITLE_LEN: usize = 80;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CoverSelectionMode {
-    #[default]
-    TopRated,
-    RecentlyAdded,
-    Random,
-}
+pub use emby_catalog::covers::CoverSelectionMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

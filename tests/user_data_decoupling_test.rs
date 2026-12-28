@@ -4162,6 +4162,40 @@ async fn http_playlist_move_pins_middle_offline_slot() {
         "HTTP Move route must produce [Visible B, Offline X, Visible A] with middle offline slot pinned"
     );
 
+    // A concurrent writer moves X to the first slot while the HTTP move
+    // waits for the parent lock. The client move must use the committed slots.
+    let mut barrier = pool.begin().await.unwrap();
+    let pid: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM playlists WHERE id=$1 FOR UPDATE")
+            .bind(pl_id)
+            .fetch_one(&mut *barrier)
+            .await
+            .unwrap();
+    let request = app
+        .post(&format!("/Playlists/{pl_id}/Items/{entry_a}/Move/0"))
+        .header("X-Emby-Token", &token)
+        .send();
+    let (response, ()) = tokio::join!(request, async {
+        let (_, query) = crate::common::wait_for_blocked_query(&mut barrier, pid)
+            .await
+            .unwrap();
+        assert!(
+            query.contains("playlists") && query.contains("FOR UPDATE"),
+            "{query}"
+        );
+        sqlx::query("UPDATE playlist_items SET sort_order=CASE WHEN entry_id=$2 THEN 0 WHEN entry_id=$3 THEN 1 ELSE 2 END WHERE playlist_id=$1")
+            .bind(pl_id).bind(entry_x).bind(entry_b).execute(&mut *barrier).await.unwrap();
+        barrier.commit().await.unwrap();
+    });
+    assert_eq!(response.unwrap().status(), 204);
+    let fresh = emby_db::repo::playlists::get_items(&pool, pl_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        fresh.iter().map(|r| r.entry_id).collect::<Vec<_>>(),
+        [entry_x, entry_a, entry_b]
+    );
+
     let _ = emby_db::repo::playlists::delete(&pool, pl_id).await;
     let _ = emby_db::repo::libraries::delete(&pool, lib_id).await;
     let _ = emby_db::repo::users::delete(&pool, user_id).await;

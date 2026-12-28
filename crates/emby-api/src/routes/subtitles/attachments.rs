@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) async fn get_attachment_stream(
-    State(state): State<ApiState>,
+    State(state): State<crate::state::SubtitleState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, media_source_id, index)): Path<(String, String, i32)>,
 ) -> Response {
@@ -81,7 +81,7 @@ pub(super) async fn serve_attachment_file(path: &str, filename: &str) -> Respons
 }
 
 pub(super) async fn extract_attachment_to_cache(
-    state: &ApiState,
+    state: &crate::state::SubtitleState,
     row: &emby_db::models::MediaItemRow,
     index: i32,
     filename: &str,
@@ -96,17 +96,20 @@ pub(super) async fn extract_attachment_to_cache(
             "On-the-fly attachment extraction is disabled".into(),
         ));
     }
+    let ffmpeg_path = state.config.ffmpeg_path.clone();
     cached_extraction(
         state,
         row,
         "attachments",
         attachment_cache_name(index, filename),
         format!("attachment:{}:{index}", row.id),
-        async |input, temp_path| {
+        move |input, temp_path| async move {
+            let input = input.as_str();
+            let temp_path = temp_path.as_path();
             // FFmpeg dumps attachments while opening the input. With no normal
             // output specified it can then exit nonzero despite a complete dump.
             for dump in [true, false] {
-                let mut command = extraction_command(state);
+                let mut command = emby_media::process::extraction_command(&ffmpeg_path);
                 if dump {
                     command
                         .arg(format!("-dump_attachment:{index}"))

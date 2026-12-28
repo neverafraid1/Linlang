@@ -41,13 +41,14 @@ struct CreateCollectionRequest {
 }
 
 async fn create_collection(
-    State(state): State<ApiState>,
+    State(state): State<crate::catalog::ListState>,
     Extension(auth): Extension<AuthenticatedUser>,
     RawQuery(raw_query): RawQuery,
 ) -> ApiResult<impl IntoResponse> {
     let request = parse_create_collection_request(raw_query.as_deref())?;
     let item_ids = resolve_collection_item_ids(&request.ids)?;
-    let id = crate::catalog::list_actor(&state, &auth)
+    let id = state
+        .actor(&auth)
         .create_collection(&request.name, &item_ids, request.is_locked)
         .await?;
     state.media_cache.invalidate_media_read_cache().await;
@@ -132,15 +133,13 @@ fn resolve_collection_item_ids(values: &[String]) -> ApiResult<Vec<i64>> {
 }
 
 async fn add_collection_items(
-    State(state): State<ApiState>,
+    State(state): State<crate::catalog::ListState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<BulkMediaIdsQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let uid = parse_collection_id(&id)?;
-    let collection = crate::catalog::list_actor(&state, &auth)
-        .collection(uid)
-        .await?;
+    let collection = state.actor(&auth).collection(uid).await?;
     if let Some(ids_str) = q.ids.as_deref() {
         let item_ids = csv_media_ids(Some(ids_str))?;
         collection.add(&item_ids).await?;
@@ -150,15 +149,13 @@ async fn add_collection_items(
 }
 
 async fn remove_collection_items(
-    State(state): State<ApiState>,
+    State(state): State<crate::catalog::ListState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<BulkMediaIdsQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let uid = parse_collection_id(&id)?;
-    let collection = crate::catalog::list_actor(&state, &auth)
-        .collection(uid)
-        .await?;
+    let collection = state.actor(&auth).collection(uid).await?;
     if let Some(ids_str) = q.ids.as_deref() {
         let item_ids = csv_media_ids(Some(ids_str))?;
         collection.remove(&item_ids).await?;

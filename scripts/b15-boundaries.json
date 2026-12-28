@@ -1,10 +1,84 @@
 {
   "manual_audit": {
     "candidates": {
+      "emby-api / delivery / preparation_error": {
+        "unresolved state.direct_link": 1
+      },
+      "emby-api / delivery / redirect_with_setting": {
+        "unresolved state.db": 2,
+        "unresolved state.direct_link": 1,
+        "unresolved state.runtime_config": 1
+      },
+      "emby-api / delivery / resolve_in_scope": {
+        "unresolved state.clouddrive": 1,
+        "unresolved state.direct_link": 1
+      },
+      "emby-api / delivery / try_direct_link_redirect": {
+        "unresolved state.db": 1,
+        "unresolved state.direct_link": 1
+      },
+      "emby-api / routes::collections / add_collection_items": {
+        "unresolved state.media_cache": 1
+      },
+      "emby-api / routes::collections / create_collection": {
+        "unresolved state.media_cache": 1
+      },
+      "emby-api / routes::collections / remove_collection_items": {
+        "unresolved state.media_cache": 1
+      },
+      "emby-api / routes::encoding::codec_parameters / get_codec_parameters": {
+        "unresolved state.software_encoder_settings": 1
+      },
+      "emby-api / routes::encoding::codec_parameters / save_codec_parameters": {
+        "unresolved state.software_encoder_settings": 1
+      },
+      "emby-api / routes::encoding::inventory / video_codec_info": {
+        "unresolved state.video_codec_info": 1
+      },
+      "emby-api / routes::playlists / add_playlist_items": {
+        "unresolved state.media_cache": 1
+      },
+      "emby-api / routes::playlists / create_playlist": {
+        "unresolved state.media_cache": 1
+      },
+      "emby-api / routes::playlists / move_playlist_item": {
+        "unresolved state.media_cache": 1
+      },
+      "emby-api / routes::playlists / remove_playlist_items": {
+        "unresolved state.media_cache": 1
+      },
       "emby-api / routes::setup / get_setup_status": {
         "unresolved state.db": 1
       },
+      "emby-api / routes::streaming::hls_playlist / hls_media_playlist": {
+        "call result .authorization": 1,
+        "unresolved state.media_cache": 1
+      },
+      "emby-api / routes::streaming::params / build_transcode_params_without_item": {
+        "call result .authorization": 1,
+        "unresolved state.software_encoder_settings": 1
+      },
+      "emby-api / routes::streaming::params / try_prepare_reusable_hls": {
+        "call result .authorization": 1,
+        "unresolved state.media_cache": 1
+      },
+      "emby-api / routes::streaming::progressive / stream_item": {
+        "unresolved state.strm_relay": 1
+      },
+      "emby-api / routes::subtitles::attachments / extract_attachment_to_cache": {
+        "unresolved state.config": 1,
+        "unresolved state.runtime_config": 1
+      },
       "emby-api / routes::system / get_public_system_info": {
+        "unresolved state.runtime_config": 1
+      },
+      "emby-api / subtitles::extraction / cached_extraction": {
+        "unresolved state.clouddrive": 1,
+        "unresolved state.config": 1,
+        "unresolved state.direct_link": 1
+      },
+      "emby-api / subtitles::extraction / extract_embedded_subtitle_to_cache": {
+        "unresolved state.config": 1,
         "unresolved state.runtime_config": 1
       },
       "emby-app / backup / run_restore": {
@@ -21,8 +95,24 @@
         "unresolved state.config": 1,
         "unresolved state.db": 2
       },
+      "emby-app / media_cleanup / delete": {
+        "unresolved state.db": 4,
+        "unresolved state.media_cache": 4
+      },
+      "emby-app / media_cleanup / paths": {
+        "unresolved state.db": 2
+      },
+      "emby-app / media_cleanup / version": {
+        "unresolved state.db": 3
+      },
       "emby-app / posterizarr / config": {
         "call result .config": 1
+      },
+      "emby-app / streaming::segments / resolve": {
+        "call result .authorization": 1
+      },
+      "emby-app / streaming::segments / revalidate": {
+        "call result .authorization": 2
       },
       "emby-app / tasks::service / try_settle_guarded": {
         "app_state() return type": 1
@@ -317,10 +407,18 @@
       "wave": "W3"
     },
     "emby-api / access / client_network_settings_for_app_state / AppState / runtime_config": {
-      "count": 2,
+      "count": 1,
       "wave": "W3"
     },
     "emby-api / access / require_server_feature / AppState / db": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / access / resolve_client_network / AppState / db": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / access / resolve_client_network / AppState / runtime_config": {
       "count": 1,
       "wave": "W3"
     },
@@ -440,6 +538,22 @@
       "count": 1,
       "wave": "W3"
     },
+    "emby-api / catalog / from_ref / AppState / authorization": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / catalog / from_ref / AppState / config": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / catalog / from_ref / AppState / db": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / catalog / from_ref / AppState / media_cache": {
+      "count": 1,
+      "wave": "W3"
+    },
     "emby-api / catalog / people_context / AppState / config": {
       "count": 1,
       "wave": "W3"
@@ -488,39 +602,23 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / delivery / is_managed_subtitle_path / ApiState / clouddrive": {
+    "emby-api / delivery / diagnostic_context / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / delivery / is_managed_subtitle_path / ApiState / direct_link": {
+    "emby-api / delivery / from / ApiState / clouddrive": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / delivery / lookup_username / AppState / db": {
+    "emby-api / delivery / from / ApiState / direct_link": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / delivery / preparation_error / ApiState / direct_link": {
+    "emby-api / delivery / from / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / delivery / redirect_with_setting / ApiState / direct_link": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / delivery / resolve_in_scope / ApiState / clouddrive": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / delivery / resolve_in_scope / ApiState / direct_link": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / delivery / try_direct_link_redirect / ApiState / direct_link": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / delivery / try_direct_link_redirect / AppState / db": {
+    "emby-api / delivery / from / AppState / runtime_config": {
       "count": 1,
       "wave": "W3"
     },
@@ -696,18 +794,6 @@
       "count": 1,
       "wave": "W5"
     },
-    "emby-api / routes::collections / add_collection_items / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::collections / create_collection / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::collections / remove_collection_items / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / routes::cover_generator / delete_font / AppState / config": {
       "count": 1,
       "wave": "W3"
@@ -840,15 +926,15 @@
       "count": 1,
       "wave": "W5"
     },
-    "emby-api / routes::encoding::codec_parameters / get_codec_parameters / AppState / db": {
+    "emby-api / routes::encoding / from_ref / ApiState / software_encoder_settings": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::encoding::codec_parameters / save_codec_parameters / ApiState / software_encoder_settings": {
+    "emby-api / routes::encoding / from_ref / ApiState / video_codec_info": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::encoding::codec_parameters / save_codec_parameters / AppState / db": {
+    "emby-api / routes::encoding / from_ref / AppState / config": {
       "count": 1,
       "wave": "W3"
     },
@@ -862,14 +948,6 @@
     },
     "emby-api / routes::encoding::ffmpeg_options / get_ffmpeg_options / AppState / config": {
       "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::encoding::inventory / video_codec_info / ApiState / video_codec_info": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::encoding::inventory / video_codec_info / AppState / config": {
-      "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::enhancements / get_enhancements / ApiState / inner": {
@@ -932,63 +1010,7 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::items::delete / delete_item_by_id / AppState / db": {
-      "count": 4,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::delete / delete_item_by_id / AppState / media_cache": {
-      "count": 4,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::delete / delete_item_version / AppState / db": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::delete / delete_media_item_by_id / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::delete / delete_media_versions_and_files / ApiState / inner": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::delete / delete_media_versions_and_files / AppState / config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::delete / delete_media_versions_and_files / AppState / db": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::delete / delete_media_versions_and_files / AppState / indexing": {
-      "count": 6,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::delete / delete_media_versions_and_files / AppState / media_cache": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::delete / get_delete_info / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::delete / item_tree_ids / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::delete / item_tree_paths / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::delete / library_deep_delete_enabled / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::delete / path_is_within_library / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::delete / prune_empty_item_parent_dirs / AppState / db": {
+    "emby-api / routes::items::delete / from_ref / ApiState / inner": {
       "count": 1,
       "wave": "W3"
     },
@@ -1320,6 +1342,14 @@
       "count": 1,
       "wave": "W3"
     },
+    "emby-api / routes::media_info::source / source_allows_embedded_subtitle_extraction / ApiState / clouddrive": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / routes::media_info::source / source_allows_embedded_subtitle_extraction / ApiState / direct_link": {
+      "count": 1,
+      "wave": "W3"
+    },
     "emby-api / routes::metadata / find_metadata_read_resource / AppState / db": {
       "count": 1,
       "wave": "W4"
@@ -1533,26 +1563,6 @@
       "wave": "W3"
     },
     "emby-api / routes::playback_reporting / from_ref / AppState / playback_reporting_queue": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::playlists / add_playlist_items / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::playlists / create_playlist / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::playlists / get_playlist_items / AppState / config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::playlists / move_playlist_item / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::playlists / remove_playlist_items / AppState / media_cache": {
       "count": 1,
       "wave": "W3"
     },
@@ -1868,95 +1878,47 @@
       "count": 1,
       "wave": "W5"
     },
-    "emby-api / routes::streaming / configured_hardware_acceleration / ApiState / transcode_manager": {
+    "emby-api / routes::streaming::active_encodings / from_ref / ApiState / transcode_manager": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::streaming::active_encodings / cancel_active_encodings_handler / ApiState / transcode_manager": {
-      "count": 5,
-      "wave": "W3"
-    },
-    "emby-api / routes::streaming::hls_playlist / hls_media_playlist / ApiState / transcode_manager": {
-      "count": 4,
-      "wave": "W3"
-    },
-    "emby-api / routes::streaming::hls_playlist / hls_media_playlist / AppState / authorization": {
+    "emby-api / routes::streaming::hls_segment / from_ref / ApiState / transcode_manager": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::streaming::hls_playlist / hls_media_playlist / AppState / media_cache": {
+    "emby-api / routes::streaming::hls_segment / from_ref / AppState / authorization": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::streaming::hls_playlist / hls_media_playlist / AppState / runtime_config": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::streaming::hls_playlist / try_prepare_reusable_hls / ApiState / transcode_manager": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::streaming::hls_playlist / try_prepare_reusable_hls / AppState / authorization": {
+    "emby-api / routes::streaming::hls_segment / from_ref / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::streaming::hls_playlist / try_prepare_reusable_hls / AppState / media_cache": {
+    "emby-api / routes::streaming::params / from_ref / ApiState / software_encoder_settings": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::streaming::hls_segment / deny_hls_output / ApiState / transcode_manager": {
+    "emby-api / routes::streaming::params / from_ref / ApiState / strm_relay": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::streaming::hls_segment / revalidate_hls_segment_fallback / ApiState / transcode_manager": {
+    "emby-api / routes::streaming::params / from_ref / ApiState / transcode_manager": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::streaming::hls_segment / revalidate_hls_segment_fallback / AppState / authorization": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::streaming::hls_segment / serve_hls_segment / ApiState / transcode_manager": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "emby-api / routes::streaming::hls_segment / serve_hls_segment / AppState / authorization": {
+    "emby-api / routes::streaming::params / from_ref / AppState / authorization": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::streaming::params / build_transcode_params_without_item / ApiState / software_encoder_settings": {
+    "emby-api / routes::streaming::params / from_ref / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::streaming::params / build_transcode_params_without_item / AppState / authorization": {
+    "emby-api / routes::streaming::params / from_ref / AppState / media_cache": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::streaming::params / build_transcode_params_without_item / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::streaming::policy / feature_policy_denial / AppState / authorization": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::streaming::progressive / stream_item / ApiState / strm_relay": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::streaming::progressive / stream_item / ApiState / transcode_manager": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::streaming::progressive / stream_item / AppState / runtime_config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::streaming::progressive / stream_item_head / ApiState / transcode_manager": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::subtitles::attachments / extract_attachment_to_cache / AppState / runtime_config": {
+    "emby-api / routes::streaming::params / from_ref / AppState / runtime_config": {
       "count": 1,
       "wave": "W3"
     },
@@ -2616,10 +2578,6 @@
       "count": 1,
       "wave": "W2"
     },
-    "emby-api / state / acquire_media_extraction_permit / ApiState / media_extraction_semaphore": {
-      "count": 1,
-      "wave": "W2"
-    },
     "emby-api / state / acquire_metadata_refresh_permit / ApiState / metadata_refresh_semaphore": {
       "count": 1,
       "wave": "W2"
@@ -2636,11 +2594,47 @@
       "count": 1,
       "wave": "W2"
     },
+    "emby-api / state / from_ref / ApiState / clouddrive": {
+      "count": 1,
+      "wave": "W2"
+    },
+    "emby-api / state / from_ref / ApiState / direct_link": {
+      "count": 1,
+      "wave": "W2"
+    },
+    "emby-api / state / from_ref / ApiState / media_extraction_locks": {
+      "count": 1,
+      "wave": "W2"
+    },
+    "emby-api / state / from_ref / ApiState / media_extraction_semaphore": {
+      "count": 1,
+      "wave": "W2"
+    },
+    "emby-api / state / from_ref / AppState / authorization": {
+      "count": 1,
+      "wave": "W2"
+    },
+    "emby-api / state / from_ref / AppState / config": {
+      "count": 1,
+      "wave": "W2"
+    },
+    "emby-api / state / from_ref / AppState / db": {
+      "count": 1,
+      "wave": "W2"
+    },
+    "emby-api / state / from_ref / AppState / runtime_config": {
+      "count": 1,
+      "wave": "W2"
+    },
     "emby-api / state / media_extraction_lock / ApiState / media_extraction_locks": {
       "count": 1,
       "wave": "W2"
     },
     "emby-api / state / media_info_probe_lock / ApiState / media_info_probe_locks": {
+      "count": 1,
+      "wave": "W2"
+    },
+    "emby-api / state / new / AppState / db": {
       "count": 1,
       "wave": "W2"
     },
@@ -2875,18 +2869,6 @@
     "emby-api / state::sessions / session_runtime_lock / ApiState / session_runtime_locks": {
       "count": 1,
       "wave": "W2"
-    },
-    "emby-api / subtitles::extraction / cached_extraction / AppState / config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / subtitles::extraction / extract_embedded_subtitle_to_cache / AppState / runtime_config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / subtitles::extraction / extraction_command / AppState / config": {
-      "count": 1,
-      "wave": "W3"
     },
     "emby-app / activity / activity_log / AppState / db": {
       "count": 1,
@@ -3279,6 +3261,38 @@
     "emby-app / library_helpers / ensure_system_boxsets_library_for_state / AppState / media_cache": {
       "count": 1,
       "wave": "W3"
+    },
+    "emby-app / media_cleanup / apply_removal / AppState / indexing": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / media_cleanup / commit_removal / AppState / config": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / media_cleanup / commit_removal / AppState / db": {
+      "count": 3,
+      "wave": "W5"
+    },
+    "emby-app / media_cleanup / commit_removal / AppState / indexing": {
+      "count": 2,
+      "wave": "W5"
+    },
+    "emby-app / media_cleanup / commit_removal / AppState / media_cache": {
+      "count": 2,
+      "wave": "W5"
+    },
+    "emby-app / media_cleanup / library_deep_delete_enabled / AppState / db": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / media_cleanup / path_is_within_library / AppState / db": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / media_cleanup / prune_empty_item_parent_dirs / AppState / db": {
+      "count": 1,
+      "wave": "W5"
     },
     "emby-app / metadata_scrape / eligible / AppState / db": {
       "count": 3,

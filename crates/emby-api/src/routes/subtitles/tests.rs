@@ -3,6 +3,7 @@ use crate::subtitles::{
     extract_embedded_subtitle_to_cache, is_text_subtitle_stream, read_subtitle_payload,
     subtitle_output_format,
 };
+use axum::extract::FromRef;
 use emby_media::subtitle::{HlsSubtitleSegment as HlsSubtitleWindow, apply_subtitle_window};
 use std::time::Duration;
 
@@ -502,11 +503,11 @@ async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remot
 
     // 1. Default off blocks even local embedded extraction without touching cache/ffmpeg.
     assert!(matches!(
-        extract_embedded_subtitle_to_cache(&state, &local_row, 2, "srt").await,
+        extract_embedded_subtitle_to_cache(&crate::state::SubtitleState::from_ref(&state), &local_row, 2, "srt").await,
         Err(ApiError::NotFound(msg)) if msg.contains("disabled")
     ));
     assert!(matches!(
-        extract_attachment_to_cache(&state, &local_row, 3, "font.ttf").await,
+        extract_attachment_to_cache(&crate::state::SubtitleState::from_ref(&state), &local_row, 3, "font.ttf").await,
         Err(ApiError::NotFound(msg)) if msg.contains("disabled")
     ));
     assert!(!dir.path().join("subtitles").exists());
@@ -519,11 +520,11 @@ async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remot
         rt.enable_on_the_fly_attachment_extraction = true;
     }
     assert!(matches!(
-        extract_embedded_subtitle_to_cache(&state, &remote_row, 2, "srt").await,
+        extract_embedded_subtitle_to_cache(&crate::state::SubtitleState::from_ref(&state), &remote_row, 2, "srt").await,
         Err(ApiError::NotFound(msg)) if msg.contains("remote")
     ));
     assert!(matches!(
-        extract_attachment_to_cache(&state, &remote_row, 3, "font.ttf").await,
+        extract_attachment_to_cache(&crate::state::SubtitleState::from_ref(&state), &remote_row, 3, "font.ttf").await,
         Err(ApiError::NotFound(msg)) if msg.contains("remote")
     ));
     assert!(!dir.path().join("subtitles").exists());
@@ -541,7 +542,7 @@ async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remot
         });
     let cd_row = test_media_row("/mnt/cd2/115/Movie.mkv", None);
     assert!(matches!(
-        extract_embedded_subtitle_to_cache(&state, &cd_row, 2, "vtt").await,
+        extract_embedded_subtitle_to_cache(&crate::state::SubtitleState::from_ref(&state), &cd_row, 2, "vtt").await,
         Err(ApiError::NotFound(msg)) if msg.contains("CloudDrive2")
     ));
     assert!(!dir.path().join("subtitles").exists());
@@ -552,9 +553,53 @@ async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remot
         .unwrap();
     tokio::fs::write(&pre_cached, b"WEBVTT\n\n").await.unwrap();
     assert_eq!(
-        extract_embedded_subtitle_to_cache(&state, &cd_row, 2, "vtt")
-            .await
-            .unwrap(),
+        extract_embedded_subtitle_to_cache(
+            &crate::state::SubtitleState::from_ref(&state),
+            &cd_row,
+            2,
+            "vtt"
+        )
+        .await
+        .unwrap(),
         pre_cached
     );
+}
+
+#[tokio::test]
+async fn cancelled_extraction_keeps_cache_lock_until_publish() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_api_state_for_subtitles(dir.path().to_path_buf());
+    let row = test_media_row("/media/local.mkv", None);
+    let path = dir
+        .path()
+        .join("attachments")
+        .join(row.id.to_string())
+        .join("font.ttf");
+    let lock = state.media_extraction_lock("attachment-test".into());
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    let caller = tokio::spawn(async move {
+        cached_extraction(
+            &crate::state::SubtitleState::from_ref(&state),
+            &row,
+            "attachments",
+            "font.ttf".into(),
+            "attachment-test".into(),
+            move |_, temp| async move {
+                tokio::fs::write(&temp, b"font").await?;
+                started.send(()).unwrap();
+                resume.await.unwrap();
+                Ok(())
+            },
+        )
+        .await
+    });
+    ready.await.unwrap();
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    assert!(lock.try_lock().is_err());
+    assert!(!tokio::fs::try_exists(&path).await.unwrap());
+    release.send(()).unwrap();
+    let _done = lock.lock().await;
+    assert_eq!(tokio::fs::read(path).await.unwrap(), b"font");
 }

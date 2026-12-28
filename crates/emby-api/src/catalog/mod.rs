@@ -285,14 +285,33 @@ pub async fn apply_user_download_policy_to_items(
     Ok(())
 }
 
-pub(crate) fn list_actor<'a>(
-    state: &'a ApiState,
-    auth: &crate::middleware::auth::AuthenticatedUser,
-) -> emby_catalog::lists::ListActor<'a> {
-    emby_catalog::lists::ListActor {
-        service: state.catalog_access(),
-        user_id: auth.user_id,
-        is_admin: auth.is_admin,
+pub(crate) struct ListState {
+    access: emby_catalog::access::CatalogAccess,
+    pub media_cache: emby_catalog::MediaReadCache,
+    pub server_id: String,
+}
+impl axum::extract::FromRef<ApiState> for ListState {
+    fn from_ref(state: &ApiState) -> Self {
+        Self {
+            access: emby_catalog::access::CatalogAccess::new(
+                state.db.clone(),
+                state.authorization.clone(),
+            ),
+            media_cache: state.media_cache.clone(),
+            server_id: state.config.server_id.clone(),
+        }
+    }
+}
+impl ListState {
+    pub fn actor(
+        &self,
+        auth: &crate::middleware::auth::AuthenticatedUser,
+    ) -> emby_catalog::lists::ListActor<'_> {
+        emby_catalog::lists::ListActor {
+            service: self.access.service(),
+            user_id: auth.user_id,
+            is_admin: auth.is_admin,
+        }
     }
 }
 

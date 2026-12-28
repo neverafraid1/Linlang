@@ -32,7 +32,13 @@ pub(super) async fn source_allows_embedded_subtitle_extraction(
     else {
         return true;
     };
-    !crate::delivery::is_managed_subtitle_path(state, library_id, path).await
+    !crate::delivery::is_managed_subtitle_path(
+        &state.direct_link,
+        &state.clouddrive,
+        library_id,
+        path,
+    )
+    .await
 }
 
 pub(super) fn configure_media_source_for_playback(

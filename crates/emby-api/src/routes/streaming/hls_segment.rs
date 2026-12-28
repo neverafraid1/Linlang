@@ -1,10 +1,18 @@
 use super::*;
-use emby_media::transcode::HlsSegmentOwnerMeta;
+use emby_app::streaming::{HlsSegments, SegmentLookup};
+impl axum::extract::FromRef<ApiState> for HlsSegments {
+    fn from_ref(state: &ApiState) -> Self {
+        Self::new(
+            emby_catalog::access::CatalogAccess::new(state.db.clone(), state.authorization.clone()),
+            state.transcode_manager.clone(),
+        )
+    }
+}
 
 /// Preserve Emby's ID and policy errors for requests without a tracked output.
 #[allow(clippy::result_large_err)]
 async fn validate_untracked_hls_request(
-    state: &ApiState,
+    state: &HlsSegments,
     auth: &AuthenticatedUser,
     id: &str,
     query: &StreamQuery,
@@ -14,104 +22,16 @@ async fn validate_untracked_hls_request(
         return Ok(None);
     }
     let (version_id, _, permissions) =
-        resolve_streaming_item(state, auth, id, source.as_deref()).await?;
-    if let Some(denial) = media_playback_denial(state, auth, &permissions).await {
+        resolve_streaming_item(state.catalog_access(), auth, id, source.as_deref()).await?;
+    if let Some(denial) = media_playback_denial(state.catalog_access(), auth, &permissions).await {
         return Err(denial);
     }
     Ok(Some(version_id))
 }
 
-#[allow(clippy::result_large_err)]
-async fn revalidate_hls_segment_fallback(
-    state: &ApiState,
-    auth: &AuthenticatedUser,
-    id: &str,
-    explicit_source: Option<&str>,
-    meta: &HlsSegmentOwnerMeta,
-) -> Result<Option<i64>, Response> {
-    // Numeric IDs must be valid media IDs (`> 3`) matching the output binding;
-    // non-numeric aliases are only valid when an explicit `MediaSourceId` is supplied
-    // and matches the output's bound `media_source_id`.
-    let requested_id = match parse_media_id(id) {
-        Some(parsed_id) => Some(parsed_id.to_string()),
-        None if id
-            .trim()
-            .parse::<i64>()
-            .is_err_and(|e| matches!(e.kind(), std::num::IntErrorKind::InvalidDigit))
-            && explicit_source.is_some() =>
-        {
-            None
-        }
-        None => return Ok(None),
-    };
-    if !meta.matches_request(requested_id.as_deref(), explicit_source) {
-        return Ok(None);
-    }
-    let Some(owner_id) = parse_media_id(&meta.item_id) else {
-        return Ok(None);
-    };
-
-    // Only an authorization failure on this output warrants retiring it.
-    // A transient database error must not destroy a live session.
-    let epoch_before = state.authorization.visible_library_ids_epoch();
-    let authorized: ApiResult<bool> = async {
-        if !crate::access::policy_allows(
-            state.catalog_access(),
-            auth.user_id,
-            "EnableMediaPlayback",
-        )
-        .await?
-        {
-            return Ok(false);
-        }
-        let owner =
-            crate::access::require_item_access(state.catalog_access(), auth.user_id, owner_id)
-                .await?;
-        Ok(owner.is_playable())
-    }
-    .await;
-    match authorized {
-        Ok(true) => {}
-        Ok(false) | Err(ApiError::NotFound(_) | ApiError::Forbidden(_)) => {
-            return Err(deny_hls_output(state, &meta.session_id).await);
-        }
-        Err(error) => return Err(error.into_response()),
-    }
-
-    // Before caching the new epoch, verify that the original catalog entry
-    // is still accessible and selects the same physical version.
-    let original = &meta.request_meta.requested_item_id;
-    if !original.is_empty() && original != &meta.item_id {
-        let (version_id, _, _) = resolve_streaming_item(
-            state,
-            auth,
-            original,
-            meta.request_meta.media_source_id.as_deref(),
-        )
-        .await?;
-        if version_id != owner_id {
-            return Ok(None);
-        }
-    }
-
-    if state.authorization.visible_library_ids_epoch() == epoch_before {
-        state.transcode_manager.refresh_hls_output_access_epoch(
-            &meta.storage_id,
-            &auth.user_id.to_string(),
-            epoch_before,
-        );
-    }
-    Ok(Some(owner_id))
-}
-
-async fn deny_hls_output(state: &ApiState, session_id: &str) -> Response {
-    state.transcode_manager.cleanup_hls(session_id).await;
-    ApiError::Forbidden("Access to this media item is denied".into()).into_response()
-}
-
 pub(super) async fn fixed_hls_segment(
     method: Method,
-    State(state): State<ApiState>,
+    State(state): State<HlsSegments>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, segment_id)): Path<(String, String)>,
     Query(q): Query<StreamQuery>,
@@ -133,15 +53,16 @@ pub(super) async fn fixed_hls_segment(
 
 pub(super) async fn hls_segment_dynamic(
     method: Method,
-    State(state): State<ApiState>,
+    State(state): State<HlsSegments>,
     Extension(auth): Extension<AuthenticatedUser>,
+    State(subtitles): State<crate::state::SubtitleState>,
     OriginalUri(uri): OriginalUri,
     Path((id, playlist_id, segment_file)): Path<(String, String, String)>,
     Query(q): Query<StreamQuery>,
 ) -> Response {
     let include_body = method != Method::HEAD;
     if playlist_id.eq_ignore_ascii_case("subs") {
-        return serve_hls_subtitle_segment(&state, &auth, &id, &segment_file, &q, include_body)
+        return serve_hls_subtitle_segment(&subtitles, &auth, &id, &segment_file, &q, include_body)
             .await;
     }
     let (_, segment_container) = match split_hls_segment_file(&segment_file) {
@@ -232,7 +153,7 @@ async fn serve_hls_segment_file(
 
 #[allow(clippy::too_many_arguments)]
 async fn serve_hls_segment(
-    state: &ApiState,
+    state: &HlsSegments,
     auth: &AuthenticatedUser,
     id: &str,
     q: &StreamQuery,
@@ -241,60 +162,26 @@ async fn serve_hls_segment(
     dynamic_hls: bool,
     include_body: bool,
 ) -> Response {
-    let user_id = auth.user_id.to_string();
-
-    // Fast path: verify opaque 32-hex storage_id + user + requested item/source
-    // + permission epoch purely in memory (0 PG queries per 3-second segment).
-    let media_source_id = normalized_media_source_id(q);
-    if let Some(parsed_id) = parse_media_id(id) {
-        match state
-            .transcode_manager
-            .resolve_hls_segment_for_request(
-                &parsed_id.to_string(),
-                media_source_id.as_deref(),
-                &user_id,
-                state.authorization.visible_library_ids_epoch(),
-                segment_name,
-            )
-            .await
-        {
-            Ok(Some(path)) => {
-                return serve_hls_segment_file(&path, content_type, dynamic_hls, include_body)
-                    .await;
-            }
-            Ok(None) => {}
-            Err(error) => return crate::ApiError::from(error).into_response(),
-        }
-    }
-
-    let Some(meta) = state
-        .transcode_manager
-        .hls_segment_owner_meta(&user_id, segment_name)
-    else {
-        return match validate_untracked_hls_request(state, auth, id, q).await {
-            Err(response) => response,
-            Ok(None) if !dynamic_hls => streaming_id_error(id),
-            Ok(_) => hls_segment_not_found_response(dynamic_hls, include_body),
-        };
-    };
-    let item_id =
-        match revalidate_hls_segment_fallback(state, auth, id, media_source_id.as_deref(), &meta)
-            .await
-        {
-            Ok(Some(item_id)) => item_id,
-            Ok(None) => return hls_segment_not_found_response(false, include_body),
-            Err(response) => return response,
-        };
+    let source = normalized_media_source_id(q);
     match state
-        .transcode_manager
-        .resolve_hls_segment(&item_id.to_string(), &user_id, segment_name)
+        .resolve(auth.user_id, id, source.as_deref(), segment_name)
         .await
     {
-        Ok(Some(path)) => {
+        Ok(SegmentLookup::Tracked(Some(path))) => {
             serve_hls_segment_file(&path, content_type, dynamic_hls, include_body).await
         }
-        Ok(None) => hls_segment_not_found_response(dynamic_hls, include_body),
-        Err(error) => crate::ApiError::from(error).into_response(),
+        Ok(SegmentLookup::Tracked(None)) => {
+            hls_segment_not_found_response(dynamic_hls, include_body)
+        }
+        Ok(SegmentLookup::Mismatched) => hls_segment_not_found_response(false, include_body),
+        Ok(SegmentLookup::Untracked) => {
+            match validate_untracked_hls_request(state, auth, id, q).await {
+                Err(response) => response,
+                Ok(None) if !dynamic_hls => streaming_id_error(id),
+                Ok(_) => hls_segment_not_found_response(dynamic_hls, include_body),
+            }
+        }
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 

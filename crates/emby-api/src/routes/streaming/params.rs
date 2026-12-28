@@ -1,8 +1,44 @@
 use super::*;
+use emby_app::streaming::StreamExecution;
+pub(super) use emby_app::streaming::StreamTarget;
+use emby_media::transcode::HlsSessionHandle;
+use std::sync::Arc;
 
+pub(super) struct StreamState {
+    access: emby_catalog::access::CatalogAccess,
+    pub(super) media_cache: emby_catalog::MediaReadCache,
+    pub(super) delivery: crate::delivery::DeliveryState,
+    pub(super) strm_relay: emby_media::strm::StrmRelayHandler,
+    pub(super) execution: StreamExecution,
+    software_encoder_settings: Arc<crate::encoder::EncoderCache>,
+}
+impl axum::extract::FromRef<ApiState> for StreamState {
+    fn from_ref(state: &ApiState) -> Self {
+        Self {
+            access: emby_catalog::access::CatalogAccess::new(
+                state.db.clone(),
+                state.authorization.clone(),
+            ),
+            media_cache: state.media_cache.clone(),
+            delivery: state.into(),
+            strm_relay: state.strm_relay.clone(),
+            execution: StreamExecution::new(
+                state.transcode_manager.clone(),
+                state.runtime_config.clone(),
+            ),
+            software_encoder_settings: state.software_encoder_settings.clone(),
+        }
+    }
+}
+
+impl StreamState {
+    pub(super) fn catalog_access(&self) -> emby_catalog::access::AccessService<'_> {
+        self.access.service()
+    }
+}
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn build_transcode_params_without_item(
-    state: &ApiState,
+    state: &StreamState,
     q: &StreamQuery,
     video_codec: String,
     audio_codec: String,
@@ -13,12 +49,14 @@ pub(super) async fn build_transcode_params_without_item(
     let encoder_settings = state
         .software_encoder_settings
         .load(
-            &state.db,
-            state.authorization.global_cache_epoch(),
+            state.catalog_access().authorization.global_cache_epoch(),
             &video_codec,
         )
         .await?;
-    let hw_accel = configured_hardware_acceleration(state, &video_codec).await;
+    let hw_accel = state
+        .execution
+        .configured_hardware_acceleration(&video_codec)
+        .await;
     let (start_time_secs, hls_timestamp_map) = if hls_segment_duration.is_some() {
         let clock = q.timing.hls_clock();
         (clock.start_time_secs(), Some(clock.mpegts))
@@ -55,7 +93,7 @@ pub(super) async fn build_transcode_params_without_item(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn build_transcode_params(
-    state: &ApiState,
+    state: &StreamState,
     row: &emby_db::models::MediaItemRow,
     input: String,
     q: &StreamQuery,
@@ -150,4 +188,66 @@ fn normalize_requested_codec(raw: Option<&str>, default: &str, supported: &[&str
         }
     }
     first_valid.unwrap_or_else(|| default.to_string())
+}
+
+pub(super) async fn try_prepare_reusable_hls(
+    state: &StreamState,
+    auth: &AuthenticatedUser,
+    q: &StreamQuery,
+    parsed_id: i64,
+    media_source_id: &Option<String>,
+    user_id_str: &str,
+) -> Result<Option<(HlsSessionHandle, bool)>, Box<Response>> {
+    let candidate = hls_playback(q, auth, parsed_id);
+    if !state.execution.has_hls_session(&candidate.session_id) {
+        return Ok(None);
+    }
+    let permissions = MediaPermissions::load(state.catalog_access(), auth.user_id)
+        .await
+        .map_err(|err| Box::new(crate::ApiError::from(err).into_response()))?;
+    if let Some(response) = media_playback_denial(state.catalog_access(), auth, &permissions).await
+    {
+        return Err(Box::new(response));
+    }
+    if let Some(response) = transcode_policy_denial(
+        &permissions,
+        state.catalog_access(),
+        auth,
+        &candidate.video_codec,
+        &candidate.audio_codec,
+    )
+    .await
+    {
+        return Err(Box::new(response));
+    }
+    let request_meta = emby_media::transcode::HlsRequestMetadata {
+        requested_item_id: parsed_id.to_string(),
+        media_source_id: media_source_id.clone(),
+        access_epoch: state
+            .catalog_access()
+            .authorization
+            .visible_library_ids_epoch(),
+        catalog_epoch: state.media_cache.media_read_cache_epoch(),
+    };
+    let candidate_params = build_transcode_params_without_item(
+        state,
+        q,
+        candidate.video_codec,
+        candidate.audio_codec,
+        "hls".into(),
+        Some(3),
+        Some(candidate.session_id.clone()),
+    )
+    .await
+    .map_err(|e| Box::new(e.into_response()))?;
+    let Some(handle) = state.execution.try_reuse_hls_session(
+        &candidate.session_id,
+        &candidate.device_id,
+        user_id_str,
+        &request_meta,
+        &candidate_params,
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some((handle, candidate_params.hw_accel.is_some())))
 }

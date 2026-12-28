@@ -1,11 +1,11 @@
 use super::*;
 
 pub(super) async fn get_video_codec_info(
-    State(state): State<ApiState>,
+    State(state): State<CodecState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
-    let codecs = video_codec_info(&state).await;
+    let codecs = video_codec_info(&state).await?;
     Ok(Json(Value::Array(codecs.to_vec())))
 }
 
@@ -19,40 +19,15 @@ pub(super) async fn get_default_codec_config(
     Ok(Json(json!([])))
 }
 
-pub(super) async fn video_codec_info(state: &ApiState) -> &[Value] {
-    // Use `get_or_try_init` so a transient FFmpeg probe failure logs a warning
-    // without permanently poisoning the OnceCell cache with an empty list.
-    match state
+pub(super) async fn video_codec_info(state: &CodecState) -> ApiResult<&[Value]> {
+    let codecs = state
         .video_codec_info
         .get_or_try_init(|| async {
-            let ffmpeg_path = &state.config.ffmpeg_path;
-            let mut command = media_command(ffmpeg_path);
-            command.args(["-hide_banner", "-encoders"]);
-            let output = command.output().await.map_err(|error| {
-                format!(
-                    "Cannot execute FFmpeg at '{}' to list encoders: {error}",
-                    ffmpeg_path.display()
-                )
-            })?;
-            if !output.status.success() {
-                return Err(format!(
-                    "FFmpeg encoder probe at '{}' exited with {}",
-                    ffmpeg_path.display(),
-                    output.status
-                ));
-            }
-            Ok::<Vec<Value>, String>(video_codec_info_from_encoder_listing(
-                &String::from_utf8_lossy(&output.stdout),
-            ))
+            let listing = emby_media::process::video_encoders(&state.ffmpeg_path).await?;
+            Ok::<_, ApiError>(video_codec_info_from_encoder_listing(&listing))
         })
-        .await
-    {
-        Ok(codecs) => codecs.as_slice(),
-        Err(error) => {
-            tracing::warn!(%error, "FFmpeg video codec inventory probe failed");
-            &[]
-        }
-    }
+        .await?;
+    Ok(codecs.as_slice())
 }
 
 pub(super) fn video_codec_info_from_encoder_listing(available: &str) -> Vec<Value> {
@@ -64,7 +39,9 @@ pub(super) fn video_codec_info_from_encoder_listing(available: &str) -> Vec<Valu
         ("libvpx", libvpx_codec_info as fn() -> Value),
     ]
     .into_iter()
-    .filter_map(|(encoder, build)| encoder_is_available(available, encoder).then(build))
+    .filter_map(|(encoder, build)| {
+        emby_media::process::encoder_is_available(available, encoder).then(build)
+    })
     .collect()
 }
 
@@ -382,13 +359,6 @@ fn hevc_profile(profile: &str) -> Value {
         }),
         _ => unreachable!("unsupported HEVC profile"),
     }
-}
-
-fn encoder_is_available(encoders: &str, name: &str) -> bool {
-    encoders.lines().any(|line| {
-        let mut parts = line.split_whitespace();
-        matches!(parts.next(), Some(flags) if flags.starts_with('V')) && parts.next() == Some(name)
-    })
 }
 
 fn software_codec_device() -> Value {

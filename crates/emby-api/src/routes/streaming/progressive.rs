@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) async fn video_stream(
-    State(state): State<ApiState>,
+    State(state): State<StreamState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<StreamQuery>,
@@ -23,7 +23,7 @@ pub(super) async fn video_stream(
 }
 
 pub(super) async fn video_stream_head(
-    State(state): State<ApiState>,
+    State(state): State<StreamState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<StreamQuery>,
@@ -32,7 +32,7 @@ pub(super) async fn video_stream_head(
 }
 
 pub(super) async fn stream_container(
-    State(state): State<ApiState>,
+    State(state): State<StreamState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, container)): Path<(String, String)>,
     Query(q): Query<StreamQuery>,
@@ -55,7 +55,7 @@ pub(super) async fn stream_container(
 }
 
 pub(super) async fn stream_container_head(
-    State(state): State<ApiState>,
+    State(state): State<StreamState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, container)): Path<(String, String)>,
     Query(q): Query<StreamQuery>,
@@ -75,7 +75,7 @@ fn is_direct_stream_request(q: &StreamQuery) -> bool {
 }
 
 pub(super) async fn video_stream_file(
-    state: State<ApiState>,
+    state: State<StreamState>,
     auth: Extension<AuthenticatedUser>,
     Path((id, stream_file_name)): Path<(String, String)>,
     Query(mut q): Query<StreamQuery>,
@@ -98,7 +98,7 @@ pub(super) async fn video_stream_file(
 }
 
 pub(super) async fn video_stream_file_head(
-    state: State<ApiState>,
+    state: State<StreamState>,
     auth: Extension<AuthenticatedUser>,
     Path((id, stream_file_name)): Path<(String, String)>,
     Query(mut q): Query<StreamQuery>,
@@ -111,7 +111,7 @@ pub(super) async fn video_stream_file_head(
 }
 
 pub(super) async fn audio_stream(
-    State(state): State<ApiState>,
+    State(state): State<StreamState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<StreamQuery>,
@@ -133,7 +133,7 @@ pub(super) async fn audio_stream(
 }
 
 pub(super) async fn audio_stream_head(
-    State(state): State<ApiState>,
+    State(state): State<StreamState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<StreamQuery>,
@@ -142,19 +142,26 @@ pub(super) async fn audio_stream_head(
 }
 
 async fn stream_item_head(
-    state: &ApiState,
+    state: &StreamState,
     auth: &AuthenticatedUser,
     id: &str,
     q: &StreamQuery,
     content_type: &str,
     explicit_container: bool,
 ) -> Response {
-    let (_item_id, row, permissions) =
-        match resolve_streaming_item(state, auth, id, q.media_source_id.as_deref()).await {
-            Ok(item) => item,
-            Err(response) => return response,
-        };
-    if let Some(response) = media_playback_denial(state, auth, &permissions).await {
+    let (_item_id, row, permissions) = match resolve_streaming_item(
+        state.catalog_access(),
+        auth,
+        id,
+        q.media_source_id.as_deref(),
+    )
+    .await
+    {
+        Ok(item) => item,
+        Err(response) => return response,
+    };
+    if let Some(response) = media_playback_denial(state.catalog_access(), auth, &permissions).await
+    {
         return response;
     }
 
@@ -166,8 +173,14 @@ async fn stream_item_head(
     if !is_direct_stream_request(q) {
         let video_codec = normalize_requested_video_codec(q.video_codec.as_deref(), "copy");
         let audio_codec = normalize_requested_audio_codec(q.audio_codec.as_deref(), "copy");
-        if let Some(response) =
-            transcode_policy_denial(&permissions, state, auth, &video_codec, &audio_codec).await
+        if let Some(response) = transcode_policy_denial(
+            &permissions,
+            state.catalog_access(),
+            auth,
+            &video_codec,
+            &audio_codec,
+        )
+        .await
         {
             return response;
         }
@@ -183,14 +196,8 @@ async fn stream_item_head(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&auth.device_id);
-            if state
-                .transcode_manager
-                .session_owned_by_other_caller(ps_id, auth.user_id, device_id)
-            {
-                return ApiError::Forbidden(
-                    "PlaySessionId belongs to another active session".into(),
-                )
-                .into_response();
+            if let Err(error) = state.execution.check_owner(ps_id, auth.user_id, device_id) {
+                return ApiError::from(error).into_response();
             }
         }
         return Response::builder()
@@ -276,7 +283,7 @@ fn direct_stream_content_type(
 
 #[allow(clippy::too_many_arguments)]
 async fn stream_item(
-    state: &ApiState,
+    state: &StreamState,
     auth: &AuthenticatedUser,
     id: &str,
     q: StreamQuery,
@@ -286,24 +293,31 @@ async fn stream_item(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     explicit_container: bool,
 ) -> Response {
-    let (item_id, row, permissions) =
-        match resolve_streaming_item(state, auth, id, q.media_source_id.as_deref()).await {
-            Ok(item) => item,
-            Err(response) => return response,
-        };
+    let (item_id, row, permissions) = match resolve_streaming_item(
+        state.catalog_access(),
+        auth,
+        id,
+        q.media_source_id.as_deref(),
+    )
+    .await
+    {
+        Ok(item) => item,
+        Err(response) => return response,
+    };
     let path = match row.play_path().map(str::to_owned) {
         Some(p) => p,
         None => return (StatusCode::NOT_FOUND, "Item has no file path").into_response(),
     };
 
-    if let Some(response) = media_playback_denial(state, auth, &permissions).await {
+    if let Some(response) = media_playback_denial(state.catalog_access(), auth, &permissions).await
+    {
         return response;
     }
 
     // Check if direct play (static=true)
     if is_direct_stream_request(&q) {
         if let Some(response) = try_direct_link_redirect(
-            state,
+            &state.delivery,
             auth,
             &row,
             &path,
@@ -335,8 +349,14 @@ async fn stream_item(
 
     let video_codec = normalize_requested_video_codec(q.video_codec.as_deref(), "copy");
     let audio_codec = normalize_requested_audio_codec(q.audio_codec.as_deref(), "copy");
-    if let Some(response) =
-        transcode_policy_denial(&permissions, state, auth, &video_codec, &audio_codec).await
+    if let Some(response) = transcode_policy_denial(
+        &permissions,
+        state.catalog_access(),
+        auth,
+        &video_codec,
+        &audio_codec,
+    )
+    .await
     {
         return response;
     }
@@ -373,131 +393,20 @@ async fn stream_item(
         Err(error) => return error.into_response(),
     };
 
-    // Clone Arc to avoid lifetime issues with the stream
-    let tm = std::sync::Arc::clone(&state.transcode_manager);
-    let content_type_owned = content_type.to_string();
-    let id_owned = item_id.to_string();
-    let allow_hw_fallback = params.hw_accel.is_some()
-        && state
-            .runtime_config
-            .read()
-            .await
-            .allow_hw_transcode_software_fallback;
-
-    match start_transcode_stream_body(
-        &tm,
-        params,
+    let target = StreamTarget {
         session_id,
         device_id,
-        id_owned,
-        Some(auth.user_id),
-        allow_hw_fallback,
-    )
-    .await
-    {
-        Ok(body) => Response::builder()
+        item_id,
+        user_id: auth.user_id,
+    };
+    match state.execution.progressive(target, params).await {
+        Ok(stream) => Response::builder()
             .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, content_type_owned)
+            .header(header::CONTENT_TYPE, content_type)
             .header(header::TRANSFER_ENCODING, "chunked")
-            .body(body)
+            .body(Body::from_stream(stream))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        Err(e) => e.into_response(),
-    }
-}
-
-pub(super) async fn start_transcode_stream_body(
-    tm: &emby_media::transcode::TranscodeManager,
-    params: TranscodeParams,
-    session_id: String,
-    device_id: String,
-    item_id: String,
-    user_id: Option<uuid::Uuid>,
-    allow_hw_fallback: bool,
-) -> ApiResult<Body> {
-    use futures_util::StreamExt;
-
-    if !allow_hw_fallback || params.hw_accel.is_none() {
-        let stream = tm
-            .start_stream(params, session_id, device_id, item_id, user_id)
-            .await?;
-        return Ok(Body::from_stream(stream));
-    }
-
-    let hw_accel = params.hw_accel;
-    let mut sw_params = params.clone();
-    sw_params.hw_accel = None;
-    let mut stream = tm
-        .start_stream(
-            params,
-            session_id.clone(),
-            device_id.clone(),
-            item_id.clone(),
-            user_id,
-        )
-        .await?;
-
-    let mut first_chunk: Option<Result<bytes::Bytes, std::io::Error>> = None;
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(bytes) if bytes.is_empty() => continue,
-            other => {
-                first_chunk = Some(other);
-                break;
-            }
-        }
-    }
-
-    match first_chunk {
-        Some(Ok(bytes)) => {
-            let combined =
-                futures_util::stream::once(async move { Ok::<_, std::io::Error>(bytes) })
-                    .chain(stream);
-            Ok(Body::from_stream(combined))
-        }
-        None => {
-            if stream
-                .wait_for_unexpected_failure(std::time::Duration::from_millis(500))
-                .await
-            {
-                tracing::warn!(
-                    session_id = %session_id,
-                    item_id = %item_id,
-                    ?hw_accel,
-                    "Hardware direct transcode exited before producing output; retrying once with software encoding"
-                );
-                let fallback = tm
-                    .start_stream(sw_params, session_id, device_id, item_id, user_id)
-                    .await?;
-                Ok(Body::from_stream(fallback))
-            } else {
-                Ok(Body::from_stream(stream))
-            }
-        }
-        Some(Err(err)) => {
-            if stream
-                .wait_for_unexpected_failure(std::time::Duration::from_millis(500))
-                .await
-            {
-                tracing::warn!(
-                    session_id = %session_id,
-                    item_id = %item_id,
-                    ?hw_accel,
-                    %err,
-                    "Hardware direct transcode errored before producing output; retrying once with software encoding"
-                );
-                let fallback = tm
-                    .start_stream(sw_params, session_id, device_id, item_id, user_id)
-                    .await?;
-                Ok(Body::from_stream(fallback))
-            } else {
-                let failed =
-                    futures_util::stream::once(
-                        async move { Err::<bytes::Bytes, std::io::Error>(err) },
-                    )
-                    .chain(stream);
-                Ok(Body::from_stream(failed))
-            }
-        }
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 

@@ -84,7 +84,7 @@ pub(super) async fn serve_item_file(
 
     if method == Method::GET
         && let Some(response) = try_direct_link_redirect(
-            &state,
+            &crate::delivery::DeliveryState::from(&state),
             &auth,
             &row,
             path,

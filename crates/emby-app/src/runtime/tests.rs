@@ -126,7 +126,7 @@ fn recently_deleted_path_is_library_scoped_and_expires_after_ttl() {
     ));
 }
 
-fn test_state() -> super::AppState {
+pub(crate) fn test_state() -> super::AppState {
     let pool =
         emby_db::PgPool::connect_lazy("postgres://postgres:postgres@127.0.0.1:1/unused").unwrap();
     let config = emby_core::config::AppConfig {

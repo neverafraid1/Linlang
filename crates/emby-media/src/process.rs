@@ -35,6 +35,37 @@ pub fn media_command(path: impl AsRef<OsStr>) -> tokio::process::Command {
     command
 }
 
+pub fn extraction_command(ffmpeg_path: &std::path::Path) -> tokio::process::Command {
+    let mut command = media_command(ffmpeg_path);
+    command
+        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"])
+        .stdout(std::process::Stdio::null());
+    command
+}
+
+pub fn encoder_is_available(encoders: &str, name: &str) -> bool {
+    encoders.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        matches!(parts.next(), Some(flags) if flags.starts_with('V')) && parts.next() == Some(name)
+    })
+}
+
+pub async fn video_encoders(path: &std::path::Path) -> crate::MediaResult<String> {
+    use crate::MediaError;
+    let mut command = media_command(path);
+    command.args(["-hide_banner", "-encoders"]);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+        .await
+        .map_err(|_| MediaError::GatewayTimeout("FFmpeg encoder probe timed out".into()))??;
+    if !output.status.success() {
+        return Err(MediaError::InternalError(format!(
+            "FFmpeg encoder probe exited with {}",
+            output.status
+        )));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|_| MediaError::InternalError("Invalid FFmpeg encoder listing".into()))
+}
 #[cfg(test)]
 mod tests {
     use super::*;

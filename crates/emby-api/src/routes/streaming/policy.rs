@@ -1,7 +1,7 @@
 use super::*;
 
 async fn feature_policy_denial(
-    state: &ApiState,
+    access: emby_catalog::access::AccessService<'_>,
     auth: &AuthenticatedUser,
     permissions: &MediaPermissions,
     policy_field: &str,
@@ -16,14 +16,14 @@ async fn feature_policy_denial(
             .into_response()
     };
     match permissions
-        .denied_user_name(state.catalog_access(), auth.user_id, policy_field)
+        .denied_user_name(access, auth.user_id, policy_field)
         .await
     {
         Ok(Some(user_name)) => Some(denied_response(&user_name)),
         Ok(None) => None,
         Err(error) => {
             if !auth.user_id.is_nil()
-                && let Some(cached) = state.authorization.cached_user_policy(auth.user_id).await
+                && let Some(cached) = access.authorization.cached_user_policy(auth.user_id).await
                 && !crate::access::policy_flag_enabled(&cached, policy_field)
             {
                 let name = auth
@@ -40,12 +40,12 @@ async fn feature_policy_denial(
 }
 
 pub(super) async fn media_playback_denial(
-    state: &ApiState,
+    access: emby_catalog::access::AccessService<'_>,
     auth: &AuthenticatedUser,
     permissions: &MediaPermissions,
 ) -> Option<Response> {
     feature_policy_denial(
-        state,
+        access,
         auth,
         permissions,
         "EnableMediaPlayback",
@@ -56,7 +56,7 @@ pub(super) async fn media_playback_denial(
 
 pub(super) async fn transcode_policy_denial(
     permissions: &MediaPermissions,
-    state: &ApiState,
+    access: emby_catalog::access::AccessService<'_>,
     auth: &AuthenticatedUser,
     video_codec: &str,
     audio_codec: &str,
@@ -65,7 +65,7 @@ pub(super) async fn transcode_policy_denial(
     let needs_audio_transcode = !audio_codec.eq_ignore_ascii_case("copy");
     if needs_video_transcode
         && let Some(response) = feature_policy_denial(
-            state,
+            access,
             auth,
             permissions,
             "EnableVideoPlaybackTranscoding",
@@ -77,7 +77,7 @@ pub(super) async fn transcode_policy_denial(
     }
     if needs_audio_transcode
         && let Some(response) = feature_policy_denial(
-            state,
+            access,
             auth,
             permissions,
             "EnableAudioPlaybackTranscoding",
@@ -90,7 +90,7 @@ pub(super) async fn transcode_policy_denial(
     if !needs_video_transcode
         && !needs_audio_transcode
         && let Some(response) = feature_policy_denial(
-            state,
+            access,
             auth,
             permissions,
             "EnablePlaybackRemuxing",

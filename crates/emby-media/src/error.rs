@@ -4,6 +4,8 @@ pub type MediaResult<T> = Result<T, MediaError>;
 
 #[derive(Debug, Error)]
 pub enum MediaError {
+    #[error("{0}")]
+    GatewayTimeout(String),
     #[error("资源未找到: {0}")]
     NotFound(String),
 

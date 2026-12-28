@@ -4,6 +4,10 @@ pub type AppResult<T> = Result<T, AppError>;
 
 #[derive(Debug, Error)]
 pub enum AppError {
+    #[error("Item cannot be deleted")]
+    DeletionDenied,
+    #[error("{0}")]
+    Forbidden(String),
     #[error("资源未找到: {0}")]
     NotFound(String),
 

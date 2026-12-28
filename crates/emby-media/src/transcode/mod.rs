@@ -7,10 +7,13 @@
 
 mod hls;
 mod lifecycle;
+mod playlist;
+pub use playlist::PlaylistOutcome;
 mod process;
 mod reaper;
 mod segment;
 mod stream;
+pub use stream::TranscodeControl;
 
 use process::*;
 use reaper::*;
@@ -200,6 +203,7 @@ struct HlsOutputInfo {
 /// callers detect an early non-zero exit (excluding cancellation) before
 /// returning HTTP 200 headers.
 pub struct DirectTranscodeStream {
+    first: Option<std::io::Result<Bytes>>,
     inner: CancelOnDropStream<ReaderStream<tokio::process::ChildStdout>>,
     exit_rx: watch::Receiver<bool>,
     exit_failed: Arc<AtomicBool>,
@@ -219,6 +223,9 @@ impl Stream for DirectTranscodeStream {
     type Item = Result<Bytes, std::io::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(first) = self.first.take() {
+            return Poll::Ready(Some(first));
+        }
         Pin::new(&mut self.inner).poll_next(cx)
     }
 }

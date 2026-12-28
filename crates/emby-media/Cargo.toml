@@ -12,6 +12,7 @@ emby-core = { path = "../emby-core" }
 emby-dto = { path = "../emby-dto" }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
+notify = { workspace = true }
 dashmap = { workspace = true }
 reqwest = { workspace = true }
 bytes = { workspace = true }

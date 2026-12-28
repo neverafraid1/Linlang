@@ -59,20 +59,6 @@ fn bitrate_kbps(bits_per_second: Option<u32>) -> Option<u32> {
     bits_per_second.map(|value| value.div_ceil(1_000))
 }
 
-async fn configured_hardware_acceleration(
-    state: &ApiState,
-    video_codec: &str,
-) -> Option<emby_media::hardware::HardwareAcceleration> {
-    if !matches!(video_codec, "h264" | "hevc" | "av1") {
-        return None;
-    }
-
-    state
-        .transcode_manager
-        .hardware_backend_for_codec(video_codec)
-        .await
-}
-
 pub fn router() -> Router<ApiState> {
     Router::new()
         // Video streams (pre-routing NormalizeEmbyPath canonicalizes casing)

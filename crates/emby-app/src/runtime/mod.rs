@@ -189,6 +189,7 @@ pub struct ResourceBudget {
 }
 #[derive(Clone)]
 pub struct IndexingState {
+    pub(crate) deletion_locks: Arc<emby_core::concurrency::KeyedAsyncLocks<std::path::PathBuf>>,
     /// A migration invokes its own index-only scan and then writes source
     /// metadata. Normal enrichment must not race those writes.
     active_library_imports: Arc<DashMap<i64, ()>>,
@@ -364,6 +365,7 @@ impl AppState {
                 video_preview_semaphore: Arc::new(Semaphore::new(1)),
             },
             indexing: IndexingState {
+                deletion_locks: Arc::default(),
                 active_library_imports: Arc::new(DashMap::new()),
                 recently_deleted_paths: Arc::new(DashMap::new()),
                 library_scan_locks: Arc::new(DashMap::new()),
@@ -398,4 +400,4 @@ impl AppState {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

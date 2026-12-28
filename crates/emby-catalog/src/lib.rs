@@ -20,6 +20,7 @@ pub mod people;
 pub mod playlists;
 pub mod presentation;
 pub mod projection;
+pub mod removal;
 pub mod resource_ids;
 pub mod taxonomy;
 pub mod tv_metadata;

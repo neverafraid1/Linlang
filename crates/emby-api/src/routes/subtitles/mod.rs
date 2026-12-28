@@ -10,8 +10,8 @@ use provider::*;
 
 use crate::error::{ApiError, ApiResult};
 use crate::subtitles::{
-    SubtitleRequest, cached_extraction, extraction_command, match_media_source,
-    serve_resolved_subtitle, subtitle_io_error_response,
+    SubtitleRequest, cached_extraction, match_media_source, serve_resolved_subtitle,
+    subtitle_io_error_response,
 };
 use axum::{
     Json, Router,
@@ -133,7 +133,7 @@ impl SubtitleStreamQuery {
 
 async fn get_subtitle_stream(
     method: Method,
-    State(state): State<ApiState>,
+    State(state): State<crate::state::SubtitleState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, media_source_id, index, format)): Path<(String, String, i32, String)>,
     Query(q): Query<SubtitleStreamQuery>,
@@ -153,7 +153,7 @@ async fn get_subtitle_stream(
 
 async fn get_subtitle_stream_with_offset(
     method: Method,
-    State(state): State<ApiState>,
+    State(state): State<crate::state::SubtitleState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, media_source_id, index, start_ticks, format)): Path<(
         String,
@@ -179,7 +179,7 @@ async fn get_subtitle_stream_with_offset(
 
 #[allow(clippy::too_many_arguments)]
 async fn serve_subtitle(
-    state: &ApiState,
+    state: &crate::state::SubtitleState,
     user_id: Uuid,
     id: &str,
     media_source_id: &str,

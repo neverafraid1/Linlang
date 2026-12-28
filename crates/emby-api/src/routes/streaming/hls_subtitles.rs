@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) async fn hls_subtitles_playlist(
-    State(state): State<ApiState>,
+    State(state): State<crate::state::SubtitleState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(timing): Query<StreamTiming>,
@@ -27,11 +27,17 @@ pub(super) async fn hls_subtitles_playlist(
     else {
         return plain_streaming_error(OBJECT_REFERENCE_NOT_SET);
     };
-    let (_, row, _) =
-        match resolve_streaming_item(&state, &auth, &id, Some(media_source_id.as_str())).await {
-            Ok(item) => item,
-            Err(response) => return response,
-        };
+    let (_, row, _) = match resolve_streaming_item(
+        state.catalog_access(),
+        &auth,
+        &id,
+        Some(media_source_id.as_str()),
+    )
+    .await
+    {
+        Ok(item) => item,
+        Err(response) => return response,
+    };
     let Some(source) = subtitles::match_media_source(&row.media_sources, row.id, &media_source_id)
     else {
         return plain_streaming_error(OBJECT_REFERENCE_NOT_SET);
@@ -192,7 +198,7 @@ pub(super) fn subtitle_segment_window(
 }
 
 pub(super) async fn serve_hls_subtitle_segment(
-    state: &ApiState,
+    state: &crate::state::SubtitleState,
     auth: &AuthenticatedUser,
     id: &str,
     segment_file: &str,
@@ -204,11 +210,13 @@ pub(super) async fn serve_hls_subtitle_segment(
             .into_response();
     };
     let source = q.media_source_id.as_deref();
-    let (_, row, permissions) = match resolve_streaming_item(state, auth, id, source).await {
-        Ok(item) => item,
-        Err(response) => return response,
-    };
-    if let Some(response) = media_playback_denial(state, auth, &permissions).await {
+    let (_, row, permissions) =
+        match resolve_streaming_item(state.catalog_access(), auth, id, source).await {
+            Ok(item) => item,
+            Err(response) => return response,
+        };
+    if let Some(response) = media_playback_denial(state.catalog_access(), auth, &permissions).await
+    {
         return response;
     }
     let primary = format!("mediasource_{}", row.id);

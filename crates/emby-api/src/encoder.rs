@@ -7,20 +7,33 @@ use emby_playback::{
     encoder::{CodecParameterDefinition, SoftwareEncoderSettings, codec_parameter_definition},
 };
 
-#[derive(Default)]
 pub(crate) struct EncoderCache {
+    pool: PgPool,
     entries: DashMap<&'static str, (u64, SoftwareEncoderSettings)>,
     loads: KeyedAsyncLocks<&'static str>,
 }
 
 impl EncoderCache {
+    pub(crate) fn new(pool: PgPool) -> Self {
+        Self {
+            pool,
+            entries: DashMap::new(),
+            loads: KeyedAsyncLocks::default(),
+        }
+    }
+    pub(crate) async fn read(
+        &self,
+        definition: &CodecParameterDefinition,
+    ) -> PlaybackResult<SoftwareEncoderSettings> {
+        definition.load(&self.pool).await
+    }
+
     fn cached(&self, id: &str, epoch: u64) -> Option<SoftwareEncoderSettings> {
         let entry = self.entries.get(id)?;
         (entry.0 == epoch).then(|| entry.1.clone())
     }
     pub(crate) async fn load(
         &self,
-        pool: &PgPool,
         epoch: u64,
         video_codec: &str,
     ) -> PlaybackResult<Option<SoftwareEncoderSettings>> {
@@ -42,13 +55,12 @@ impl EncoderCache {
                 "Missing encoder definition for {id}"
             ))
         })?;
-        let settings = definition.load(pool).await?;
+        let settings = definition.load(&self.pool).await?;
         self.entries.insert(id, (epoch, settings.clone()));
         Ok(Some(settings))
     }
     pub(crate) async fn save(
         &self,
-        pool: &PgPool,
         definition: &CodecParameterDefinition,
         fields: &serde_json::Map<String, serde_json::Value>,
     ) -> PlaybackResult<()> {
@@ -57,7 +69,7 @@ impl EncoderCache {
         let lock = self.loads.lock_for(definition.codec_id);
         let _guard = lock.lock().await;
         self.entries.remove(definition.codec_id);
-        definition.save(pool, fields).await
+        definition.save(&self.pool, fields).await
     }
     #[cfg(test)]
     pub(crate) fn seed_defaults(&self, id: &str, epoch: u64) -> SoftwareEncoderSettings {
@@ -87,12 +99,12 @@ mod tests {
     async fn unavailable_settings_fail_only_requests_that_need_the_encoder() {
         let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
         pool.close().await;
-        let cache = EncoderCache::default();
-        assert!(cache.load(&pool, 0, "copy").await.unwrap().is_none());
-        assert!(cache.load(&pool, 0, "h264").await.is_err());
+        let cache = EncoderCache::new(pool);
+        assert!(cache.load(0, "copy").await.unwrap().is_none());
+        assert!(cache.load(0, "h264").await.is_err());
         assert!(cache.entries.is_empty());
         cache.seed_defaults("V-E-libx264", 0);
-        assert!(cache.load(&pool, 0, "h264").await.unwrap().is_some());
-        assert!(cache.load(&pool, 1, "h264").await.is_err());
+        assert!(cache.load(0, "h264").await.unwrap().is_some());
+        assert!(cache.load(1, "h264").await.is_err());
     }
 }

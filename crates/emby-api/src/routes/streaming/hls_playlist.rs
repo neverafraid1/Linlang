@@ -1,21 +1,29 @@
 use super::*;
+use emby_media::transcode::PlaylistOutcome;
 
 pub(super) async fn hls_master(
     method: Method,
-    State(state): State<ApiState>,
+    State(state): State<StreamState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<StreamQuery>,
 ) -> Response {
-    let (_, row, permissions) =
-        match resolve_streaming_item(&state, &auth, &id, q.media_source_id.as_deref()).await {
-            Ok(item) => item,
-            Err(response) => return response,
-        };
+    let (_, row, permissions) = match resolve_streaming_item(
+        state.catalog_access(),
+        &auth,
+        &id,
+        q.media_source_id.as_deref(),
+    )
+    .await
+    {
+        Ok(item) => item,
+        Err(response) => return response,
+    };
     if method != Method::HEAD && row.play_path().is_none_or(|path| path.trim().is_empty()) {
         return (StatusCode::NOT_FOUND, "Item has no file path").into_response();
     }
-    if let Some(response) = media_playback_denial(&state, &auth, &permissions).await {
+    if let Some(response) = media_playback_denial(state.catalog_access(), &auth, &permissions).await
+    {
         return response;
     }
     let video_transcoding_enabled = permissions.allows("EnableVideoPlaybackTranscoding");
@@ -158,176 +166,27 @@ async fn hls_playlist_head_ok_response(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-enum PlaylistOutcome {
-    Ready(String),
-    HardwareFailed,
-    NotReady,
-}
-
-async fn await_hls_playlist(
-    handle: emby_media::transcode::HlsSessionHandle,
-    retry_hw: bool,
-) -> PlaylistOutcome {
-    match wait_for_playlist(
-        &handle.playlist_path,
-        handle.exit_rx,
-        std::time::Duration::from_secs(12),
-    )
-    .await
-    {
-        Ok(content) => PlaylistOutcome::Ready(content),
-        Err(error) => {
-            tracing::warn!(playlist = %handle.playlist_path.display(), %error, "HLS playlist did not become ready");
-            if retry_hw
-                && handle
-                    .exit_failed
-                    .load(std::sync::atomic::Ordering::Acquire)
-            {
-                PlaylistOutcome::HardwareFailed
-            } else {
-                PlaylistOutcome::NotReady
-            }
-        }
-    }
-}
-
 fn playlist_not_ready() -> Response {
     (StatusCode::SERVICE_UNAVAILABLE, "Playlist not ready yet").into_response()
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn start_hls_playlist_with_optional_fallback(
-    tm: &emby_media::transcode::TranscodeManager,
-    params: TranscodeParams,
-    session_id: String,
-    device_id: String,
-    item_id: String,
-    user_id: String,
-    request_meta: emby_media::transcode::HlsRequestMetadata,
-    auth: &AuthenticatedUser,
-    media_source_id: Option<&str>,
-    allow_hw_fallback: bool,
-) -> Response {
-    let fallback_params = (allow_hw_fallback && params.hw_accel.is_some()).then(|| params.clone());
-    let handle = match tm
-        .start_hls(
-            params,
-            session_id.clone(),
-            device_id.clone(),
-            item_id.clone(),
-            user_id.clone(),
-            request_meta.clone(),
-        )
-        .await
-    {
-        Ok(handle) => handle,
-        Err(e) => return crate::ApiError::from(e).into_response(),
-    };
-    match await_hls_playlist(handle, fallback_params.is_some()).await {
-        PlaylistOutcome::Ready(content) => {
-            hls_playlist_ok_response(&content, auth, media_source_id)
-        }
-        PlaylistOutcome::NotReady => playlist_not_ready(),
-        PlaylistOutcome::HardwareFailed => {
-            let Some(params) = fallback_params else {
-                return playlist_not_ready();
-            };
-            let fallback = tm
-                .start_hls_software_fallback(
-                    params,
-                    session_id,
-                    device_id,
-                    item_id,
-                    user_id,
-                    request_meta,
-                )
-                .await;
-            software_playlist_response(fallback, auth, media_source_id).await
-        }
-    }
-}
-
-async fn software_playlist_response(
-    fallback: emby_media::MediaResult<emby_media::transcode::HlsSessionHandle>,
+pub(super) fn playlist_response(
+    result: emby_media::MediaResult<PlaylistOutcome>,
     auth: &AuthenticatedUser,
     media_source_id: Option<&str>,
 ) -> Response {
-    let handle = match fallback {
-        Ok(handle) => handle,
-        Err(error) => return crate::ApiError::from(error).into_response(),
-    };
-    match await_hls_playlist(handle, false).await {
-        PlaylistOutcome::Ready(content) => {
+    match result {
+        Ok(PlaylistOutcome::Ready(content)) => {
             hls_playlist_ok_response(&content, auth, media_source_id)
         }
-        _ => playlist_not_ready(),
+        Ok(PlaylistOutcome::NotReady | PlaylistOutcome::HardwareFailed) => playlist_not_ready(),
+        Err(error) => ApiError::from(error).into_response(),
     }
-}
-
-async fn try_prepare_reusable_hls(
-    state: &ApiState,
-    auth: &AuthenticatedUser,
-    q: &StreamQuery,
-    parsed_id: i64,
-    media_source_id: &Option<String>,
-    user_id_str: &str,
-) -> Result<Option<(emby_media::transcode::HlsSessionHandle, bool)>, Box<Response>> {
-    let candidate = hls_playback(q, auth, parsed_id);
-    if !state
-        .transcode_manager
-        .has_hls_session(&candidate.session_id)
-    {
-        return Ok(None);
-    }
-    let permissions = MediaPermissions::load(state.catalog_access(), auth.user_id)
-        .await
-        .map_err(|err| Box::new(crate::ApiError::from(err).into_response()))?;
-    if let Some(response) = media_playback_denial(state, auth, &permissions).await {
-        return Err(Box::new(response));
-    }
-    if let Some(response) = transcode_policy_denial(
-        &permissions,
-        state,
-        auth,
-        &candidate.video_codec,
-        &candidate.audio_codec,
-    )
-    .await
-    {
-        return Err(Box::new(response));
-    }
-    let request_meta = emby_media::transcode::HlsRequestMetadata {
-        requested_item_id: parsed_id.to_string(),
-        media_source_id: media_source_id.clone(),
-        access_epoch: state.authorization.visible_library_ids_epoch(),
-        catalog_epoch: state.media_cache.media_read_cache_epoch(),
-    };
-    let candidate_params = build_transcode_params_without_item(
-        state,
-        q,
-        candidate.video_codec,
-        candidate.audio_codec,
-        "hls".into(),
-        Some(3),
-        Some(candidate.session_id.clone()),
-    )
-    .await
-    .map_err(|e| Box::new(e.into_response()))?;
-    let Some(handle) = state.transcode_manager.try_reuse_hls_session(
-        &candidate.session_id,
-        &candidate.device_id,
-        user_id_str,
-        &request_meta,
-        &candidate_params,
-    ) else {
-        return Ok(None);
-    };
-    Ok(Some((handle, candidate_params.hw_accel.is_some())))
 }
 
 pub(super) async fn hls_media_playlist(
     method: Method,
-    State(state): State<ApiState>,
+    State(state): State<StreamState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<StreamQuery>,
@@ -350,13 +209,8 @@ pub(super) async fn hls_media_playlist(
                     )
                     .await;
                 }
-                let retry = hardware
-                    && state
-                        .runtime_config
-                        .read()
-                        .await
-                        .allow_hw_transcode_software_fallback;
-                match await_hls_playlist(handle, retry).await {
+                let retry = state.execution.retry_hardware(hardware).await;
+                match handle.playlist(retry).await {
                     PlaylistOutcome::Ready(content) => {
                         return hls_playlist_ok_response(
                             &content,
@@ -371,19 +225,29 @@ pub(super) async fn hls_media_playlist(
         }
     }
 
-    let access_epoch = state.authorization.visible_library_ids_epoch();
+    let access_epoch = state
+        .catalog_access()
+        .authorization
+        .visible_library_ids_epoch();
     let catalog_epoch = state.media_cache.media_read_cache_epoch();
-    let (item_id, row, permissions) =
-        match resolve_streaming_item(&state, &auth, &id, q.media_source_id.as_deref()).await {
-            Ok(item) => item,
-            Err(response) => return response,
-        };
+    let (item_id, row, permissions) = match resolve_streaming_item(
+        state.catalog_access(),
+        &auth,
+        &id,
+        q.media_source_id.as_deref(),
+    )
+    .await
+    {
+        Ok(item) => item,
+        Err(response) => return response,
+    };
     let path = match row.play_path().map(str::to_owned) {
         Some(p) => p,
         None => return (StatusCode::NOT_FOUND, "Item has no file path").into_response(),
     };
 
-    if let Some(response) = media_playback_denial(&state, &auth, &permissions).await {
+    if let Some(response) = media_playback_denial(state.catalog_access(), &auth, &permissions).await
+    {
         return response;
     }
 
@@ -393,21 +257,24 @@ pub(super) async fn hls_media_playlist(
         video_codec,
         audio_codec,
     } = hls_playback(&q, &auth, item_id);
-    if let Some(response) =
-        transcode_policy_denial(&permissions, &state, &auth, &video_codec, &audio_codec).await
+    if let Some(response) = transcode_policy_denial(
+        &permissions,
+        state.catalog_access(),
+        &auth,
+        &video_codec,
+        &audio_codec,
+    )
+    .await
     {
         return response;
     }
 
     if method == Method::HEAD
-        && state.transcode_manager.session_owned_by_other_caller(
-            &session_id,
-            auth.user_id,
-            &device_id,
-        )
+        && let Err(error) = state
+            .execution
+            .check_owner(&session_id, auth.user_id, &device_id)
     {
-        return ApiError::Forbidden("PlaySessionId belongs to another active session".into())
-            .into_response();
+        return ApiError::from(error).into_response();
     }
     let params = match build_transcode_params(
         &state,
@@ -426,14 +293,14 @@ pub(super) async fn hls_media_playlist(
         Err(error) => return error.into_response(),
     };
 
+    let target = StreamTarget {
+        session_id,
+        device_id,
+        item_id,
+        user_id: auth.user_id,
+    };
     if method == Method::HEAD {
-        let existing_playlist = state.transcode_manager.peek_existing_hls_playlist(
-            &params,
-            &session_id,
-            &device_id,
-            &item_id.to_string(),
-            &user_id_str,
-        );
+        let existing_playlist = state.execution.preview(&target, &params);
         return hls_playlist_head_ok_response(
             existing_playlist.as_deref(),
             &auth,
@@ -449,146 +316,9 @@ pub(super) async fn hls_media_playlist(
         catalog_epoch,
     };
 
-    if force_software_fallback {
-        let fallback = state
-            .transcode_manager
-            .start_hls_software_fallback(
-                params,
-                session_id,
-                device_id,
-                item_id.to_string(),
-                user_id_str,
-                request_meta,
-            )
-            .await;
-        return software_playlist_response(fallback, &auth, q.media_source_id.as_deref()).await;
-    }
-    let retry = params.hw_accel.is_some()
-        && state
-            .runtime_config
-            .read()
-            .await
-            .allow_hw_transcode_software_fallback;
-    start_hls_playlist_with_optional_fallback(
-        &state.transcode_manager,
-        params,
-        session_id,
-        device_id,
-        item_id.to_string(),
-        user_id_str,
-        request_meta,
-        &auth,
-        q.media_source_id.as_deref(),
-        retry,
-    )
-    .await
-}
-
-pub(super) async fn wait_for_playlist(
-    playlist_path: &std::path::Path,
-    mut exit_rx: tokio::sync::watch::Receiver<bool>,
-    timeout: std::time::Duration,
-) -> std::io::Result<String> {
-    let deadline = tokio::time::Instant::now() + timeout;
-
-    // Fast path: playlist is already written and contains the HLS header.
-    if let Ok(content) = tokio::fs::read_to_string(playlist_path).await
-        && content.contains("#EXTM3U")
-    {
-        return Ok(content);
-    }
-
-    // Watch the HLS output directory for atomic create/rename/modify events
-    // (`-hls_flags ...+temp_file` renames `<storage_id>.m3u8.tmp` into place).
-    let fs_notify = std::sync::Arc::new(tokio::sync::Notify::new());
-    let watcher = playlist_path.parent().and_then(|parent| {
-        use notify::Watcher;
-        let notify_tx = std::sync::Arc::clone(&fs_notify);
-        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            if res.is_ok() {
-                notify_tx.notify_one();
-            }
-        })
-        .ok()?;
-        watcher
-            .watch(parent, notify::RecursiveMode::NonRecursive)
-            .ok()?;
-        Some(watcher)
-    });
-
-    // Re-check once after attaching the watcher so a write racing with watcher
-    // setup cannot cause a lost notification.
-    if let Ok(content) = tokio::fs::read_to_string(playlist_path).await
-        && content.contains("#EXTM3U")
-    {
-        return Ok(content);
-    }
-
-    loop {
-        if *exit_rx.borrow() {
-            return match tokio::fs::read_to_string(playlist_path).await {
-                Ok(content) if content.contains("#EXTM3U") => Ok(content),
-                Ok(_) => Err(std::io::Error::other(
-                    "FFmpeg exited before HLS playlist header was written",
-                )),
-                Err(err) => Err(std::io::Error::new(
-                    err.kind(),
-                    format!("FFmpeg exited before HLS playlist became ready: {err}"),
-                )),
-            };
-        }
-
-        if tokio::time::Instant::now() >= deadline {
-            return match tokio::fs::read_to_string(playlist_path).await {
-                Ok(content) if content.contains("#EXTM3U") => Ok(content),
-                Ok(_) => Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "Timed out waiting for valid HLS playlist header (#EXTM3U)",
-                )),
-                Err(err) => Err(err),
-            };
-        }
-
-        let notified = fs_notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-
-        if let Ok(content) = tokio::fs::read_to_string(playlist_path).await
-            && content.contains("#EXTM3U")
-        {
-            return Ok(content);
-        }
-
-        // If the OS watcher could not be attached (e.g., inotify limit), fall
-        // back to a bounded safety wake while preserving strict deadline/header checks.
-        let wake_at = if watcher.is_some() {
-            deadline
-        } else {
-            (tokio::time::Instant::now() + std::time::Duration::from_millis(100)).min(deadline)
-        };
-
-        tokio::select! {
-            _ = notified => {}
-            changed = exit_rx.changed() => {
-                // Re-check once after process exit so a short clip that
-                // finished cleanly still serves its completed playlist.
-                match tokio::fs::read_to_string(playlist_path).await {
-                    Ok(content) if content.contains("#EXTM3U") => return Ok(content),
-                    Ok(_) => {
-                        return Err(std::io::Error::other(
-                            "FFmpeg exited before HLS playlist header was written",
-                        ));
-                    }
-                    Err(err) if changed.is_err() || *exit_rx.borrow() => {
-                        return Err(std::io::Error::new(
-                            err.kind(),
-                            format!("FFmpeg exited before HLS playlist became ready: {err}"),
-                        ));
-                    }
-                    Err(_) => {}
-                }
-            }
-            _ = tokio::time::sleep_until(wake_at) => {}
-        }
-    }
+    let result = state
+        .execution
+        .playlist(target, params, request_meta, force_software_fallback)
+        .await;
+    playlist_response(result, &auth, q.media_source_id.as_deref())
 }

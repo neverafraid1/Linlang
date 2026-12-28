@@ -216,34 +216,39 @@ esac
         hw_accel: Some(emby_media::hardware::HardwareAcceleration::Vaapi),
         ..Default::default()
     };
-    let body_disabled = start_transcode_stream_body(
-        &tm,
-        direct_hw.clone(),
-        "direct-off".into(),
-        "dev".into(),
-        "1".into(),
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let body_disabled = tm
+        .start_progressive(
+            direct_hw.clone(),
+            "direct-off".into(),
+            "dev".into(),
+            "1".into(),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
     assert!(
-        to_bytes(body_disabled, 4096).await.unwrap().is_empty(),
+        to_bytes(Body::from_stream(body_disabled), 4096)
+            .await
+            .unwrap()
+            .is_empty(),
         "disabled fallback must not retry software transcode"
     );
-    let body_enabled = start_transcode_stream_body(
-        &tm,
-        direct_hw,
-        "direct-on".into(),
-        "dev".into(),
-        "1".into(),
-        None,
-        true,
-    )
-    .await
-    .unwrap();
+    let body_enabled = tm
+        .start_progressive(
+            direct_hw,
+            "direct-on".into(),
+            "dev".into(),
+            "1".into(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
     assert_eq!(
-        &to_bytes(body_enabled, 4096).await.unwrap()[..],
+        &to_bytes(Body::from_stream(body_enabled), 4096)
+            .await
+            .unwrap()[..],
         b"software-stream-ok"
     );
 
@@ -263,34 +268,36 @@ esac
         access_epoch: 0,
         catalog_epoch: 0,
     };
-    let resp_disabled = start_hls_playlist_with_optional_fallback(
-        &tm,
-        hls_hw.clone(),
-        "hls-off".into(),
-        "dev".into(),
-        "1".into(),
-        auth.user_id.to_string(),
-        meta.clone(),
+    let resp_disabled = playlist_response(
+        tm.start_hls_playlist(
+            hls_hw.clone(),
+            "hls-off".into(),
+            "dev".into(),
+            "1".into(),
+            auth.user_id.to_string(),
+            meta.clone(),
+            false,
+        )
+        .await,
         &auth,
         None,
-        false,
-    )
-    .await;
+    );
     assert_eq!(resp_disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-    let resp_enabled = start_hls_playlist_with_optional_fallback(
-        &tm,
-        hls_hw,
-        "hls-on".into(),
-        "dev".into(),
-        "1".into(),
-        auth.user_id.to_string(),
-        meta,
+    let resp_enabled = playlist_response(
+        tm.start_hls_playlist(
+            hls_hw,
+            "hls-on".into(),
+            "dev".into(),
+            "1".into(),
+            auth.user_id.to_string(),
+            meta,
+            true,
+        )
+        .await,
         &auth,
         None,
-        true,
-    )
-    .await;
+    );
     assert_eq!(resp_enabled.status(), StatusCode::OK);
     let playlist = String::from_utf8(
         to_bytes(resp_enabled.into_body(), 4096)
@@ -389,9 +396,10 @@ async fn copy_copy_remux_enforces_enable_playback_remuxing_and_head_hls_never_sp
     let permissions = MediaPermissions::load(state.catalog_access(), auth.user_id)
         .await
         .unwrap();
-    let denied = transcode_policy_denial(&permissions, &state, &auth, "copy", "copy")
-        .await
-        .expect("copy/copy remux must be denied when EnablePlaybackRemuxing is false");
+    let denied =
+        transcode_policy_denial(&permissions, state.catalog_access(), &auth, "copy", "copy")
+            .await
+            .expect("copy/copy remux must be denied when EnablePlaybackRemuxing is false");
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     let msg =
         String::from_utf8(to_bytes(denied.into_body(), 1024).await.unwrap().to_vec()).unwrap();
@@ -402,7 +410,7 @@ async fn copy_copy_remux_enforces_enable_playback_remuxing_and_head_hls_never_sp
 
     // Video transcoding (`h264/copy`) remains allowed when `EnableVideoPlaybackTranscoding` is true.
     assert!(
-        transcode_policy_denial(&permissions, &state, &auth, "h264", "copy")
+        transcode_policy_denial(&permissions, state.catalog_access(), &auth, "h264", "copy")
             .await
             .is_none()
     );

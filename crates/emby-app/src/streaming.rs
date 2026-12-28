@@ -1,0 +1,153 @@
+//! Apply live playback policy consistently to HEAD, new and reused media sessions.
+mod segments;
+use crate::runtime::RuntimeConfigStore;
+use emby_media::{
+    MediaError, MediaResult,
+    command::TranscodeParams,
+    transcode::{HlsRequestMetadata, HlsSessionHandle, PlaylistOutcome, TranscodeManager},
+};
+pub use segments::{HlsSegments, SegmentLookup};
+use std::sync::Arc;
+pub struct StreamTarget {
+    pub session_id: String,
+    pub device_id: String,
+    pub item_id: i64,
+    pub user_id: uuid::Uuid,
+}
+
+pub struct StreamExecution {
+    transcode_manager: Arc<TranscodeManager>,
+    runtime_config: Arc<RuntimeConfigStore>,
+}
+impl StreamExecution {
+    pub fn new(
+        transcode_manager: Arc<TranscodeManager>,
+        runtime_config: Arc<RuntimeConfigStore>,
+    ) -> Self {
+        Self {
+            transcode_manager,
+            runtime_config,
+        }
+    }
+    pub fn has_hls_session(&self, session_id: &str) -> bool {
+        self.transcode_manager.has_hls_session(session_id)
+    }
+    pub fn try_reuse_hls_session(
+        &self,
+        session_id: &str,
+        device_id: &str,
+        user_id: &str,
+        meta: &HlsRequestMetadata,
+        params: &TranscodeParams,
+    ) -> Option<HlsSessionHandle> {
+        self.transcode_manager
+            .try_reuse_hls_session(session_id, device_id, user_id, meta, params)
+    }
+    pub async fn configured_hardware_acceleration(
+        &self,
+        video_codec: &str,
+    ) -> Option<emby_media::hardware::HardwareAcceleration> {
+        if !matches!(video_codec, "h264" | "hevc" | "av1") {
+            return None;
+        }
+
+        self.transcode_manager
+            .hardware_backend_for_codec(video_codec)
+            .await
+    }
+
+    pub fn check_owner(
+        &self,
+        session_id: &str,
+        user_id: uuid::Uuid,
+        device_id: &str,
+    ) -> MediaResult<()> {
+        if self
+            .transcode_manager
+            .session_owned_by_other_caller(session_id, user_id, device_id)
+        {
+            return Err(MediaError::Forbidden(
+                "PlaySessionId belongs to another active session".into(),
+            ));
+        }
+        Ok(())
+    }
+    pub async fn retry_hardware(&self, hardware: bool) -> bool {
+        hardware
+            && self
+                .runtime_config
+                .read()
+                .await
+                .allow_hw_transcode_software_fallback
+    }
+    pub async fn progressive(
+        &self,
+        target: StreamTarget,
+        params: TranscodeParams,
+    ) -> emby_media::MediaResult<emby_media::transcode::DirectTranscodeStream> {
+        let retry = self.retry_hardware(params.hw_accel.is_some()).await;
+        self.transcode_manager
+            .start_progressive(
+                params,
+                target.session_id,
+                target.device_id,
+                target.item_id.to_string(),
+                Some(target.user_id),
+                retry,
+            )
+            .await
+    }
+    pub fn preview(
+        &self,
+        target: &StreamTarget,
+        params: &TranscodeParams,
+    ) -> Option<std::path::PathBuf> {
+        self.transcode_manager.peek_existing_hls_playlist(
+            params,
+            &target.session_id,
+            &target.device_id,
+            &target.item_id.to_string(),
+            &target.user_id.to_string(),
+        )
+    }
+    pub async fn playlist(
+        &self,
+        target: StreamTarget,
+        params: TranscodeParams,
+        meta: HlsRequestMetadata,
+        force_software: bool,
+    ) -> emby_media::MediaResult<PlaylistOutcome> {
+        let StreamTarget {
+            session_id,
+            device_id,
+            item_id,
+            user_id,
+        } = target;
+        if force_software {
+            let handle = self
+                .transcode_manager
+                .start_hls_software_fallback(
+                    params,
+                    session_id,
+                    device_id,
+                    item_id.to_string(),
+                    user_id.to_string(),
+                    meta,
+                )
+                .await?;
+            return Ok(handle.playlist(false).await);
+        }
+        let retry = self.retry_hardware(params.hw_accel.is_some()).await;
+        self.transcode_manager
+            .start_hls_playlist(
+                params,
+                session_id,
+                device_id,
+                item_id.to_string(),
+                user_id.to_string(),
+                meta,
+                retry,
+            )
+            .await
+    }
+}

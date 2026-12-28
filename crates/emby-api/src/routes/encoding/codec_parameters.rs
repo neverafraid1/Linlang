@@ -1,13 +1,13 @@
 use super::*;
 
 pub(super) async fn get_codec_parameters(
-    State(state): State<ApiState>,
+    State(state): State<CodecState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<CodecParametersQuery>,
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let definition = resolve_codec_parameter_definition(&state, &query).await?;
-    let mut object = editor_object(&definition.load(&state.db).await?);
+    let mut object = editor_object(&state.software_encoder_settings.read(&definition).await?);
     object["SupportedPresets"] = json!(definition.supported_presets);
     object["SupportedProfiles"] = json!(definition.supported_profiles);
     object["EditorTitle"] = json!(definition.display_name);
@@ -22,18 +22,19 @@ pub(super) async fn get_codec_parameters(
 }
 
 pub(super) async fn update_codec_parameters(
-    State(state): State<ApiState>,
+    State(state): State<CodecState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<CodecParametersQuery>,
     body: Bytes,
 ) -> ApiResult<impl IntoResponse> {
+    require_admin(&auth)?;
     let definition = resolve_codec_parameter_definition(&state, &query).await?;
-    save_codec_parameters(&state, &auth, &definition, &body).await?;
+    save_codec_parameters(&state, &definition, &body).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn resolve_codec_parameter_definition(
-    state: &ApiState,
+    state: &CodecState,
     query: &CodecParametersQuery,
 ) -> ApiResult<CodecParameterDefinition> {
     if let Some(context) = query.parameter_context.as_deref()
@@ -52,7 +53,7 @@ async fn resolve_codec_parameter_definition(
             message: "Value cannot be null. (Parameter 'key')".into(),
         })?;
     let definition = codec_parameter_definition(codec_id).ok_or_else(codec_not_found_error)?;
-    let available = video_codec_info(state).await;
+    let available = video_codec_info(state).await?;
     if !available
         .iter()
         .any(|codec| codec.get("Id").and_then(Value::as_str) == Some(codec_id))
@@ -70,12 +71,10 @@ pub(super) fn codec_not_found_error() -> ApiError {
 }
 
 async fn save_codec_parameters(
-    state: &ApiState,
-    auth: &AuthenticatedUser,
+    state: &CodecState,
     definition: &CodecParameterDefinition,
     body: &[u8],
 ) -> ApiResult<()> {
-    require_admin(auth)?;
     if body.is_empty() {
         return Err(ApiError::PlainText {
             status: StatusCode::BAD_REQUEST,
@@ -85,7 +84,7 @@ async fn save_codec_parameters(
     let object = parse_encoding_json_object(body, definition.type_name)?;
     state
         .software_encoder_settings
-        .save(&state.db, definition, &object)
+        .save(definition, &object)
         .await?;
     Ok(())
 }

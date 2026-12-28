@@ -2,7 +2,7 @@
 mod cache;
 mod extraction;
 
-use crate::{ApiError, ApiResult, media_io::TempFileGuard, state::ApiState};
+use crate::{ApiError, ApiResult, media_io::TempFileGuard, state::SubtitleState};
 use axum::{
     body::Body,
     http::{StatusCode, header},
@@ -10,17 +10,13 @@ use axum::{
 };
 pub(crate) use cache::read_subtitle_payload;
 use emby_core::concurrency::lock_unpoisoned;
-use emby_media::{
-    process::media_command,
-    strm::redact_media_urls_in_text,
-    subtitle::{
-        HlsSubtitleSegment as HlsSubtitleWindow, IndexedSubtitleCues, SubtitleFormat,
-        SubtitleWindow, apply_subtitle_window, apply_vtt_timestamp_map, convert_file,
-        embedded_delivery_extension, subtitle_mime,
-    },
+use emby_media::subtitle::{
+    HlsSubtitleSegment as HlsSubtitleWindow, IndexedSubtitleCues, SubtitleFormat, SubtitleWindow,
+    apply_subtitle_window, apply_vtt_timestamp_map, convert_file, embedded_delivery_extension,
+    subtitle_mime,
 };
 use extraction::resolve_subtitle_path;
-pub(crate) use extraction::{cached_extraction, extraction_command, subtitle_io_error_response};
+pub(crate) use extraction::{cached_extraction, subtitle_io_error_response};
 #[cfg(test)]
 pub(crate) use extraction::{
     extract_embedded_subtitle_to_cache, is_text_subtitle_stream, subtitle_output_format,
@@ -63,7 +59,7 @@ impl SubtitleRequest {
 }
 
 pub(crate) async fn serve_resolved_subtitle(
-    state: &ApiState,
+    state: &SubtitleState,
     row: &emby_db::models::MediaItemRow,
     source: Option<&Value>,
     index: i32,

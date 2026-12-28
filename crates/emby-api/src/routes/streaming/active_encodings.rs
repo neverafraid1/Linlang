@@ -20,54 +20,23 @@ pub(crate) struct CancelEncodingsQuery {
 }
 
 pub(crate) async fn cancel_active_encodings_handler(
-    State(state): State<ApiState>,
+    State(state): State<emby_media::transcode::TranscodeControl>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<CancelEncodingsQuery>,
 ) -> ApiResult<StatusCode> {
-    if let Some(session_id) = q
-        .play_session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if !auth.is_admin
-            && state.transcode_manager.session_owned_by_other_caller(
-                session_id,
-                auth.user_id,
-                &auth.device_id,
-            )
-        {
-            return Err(ApiError::Forbidden(
-                "Cannot cancel another session's transcode".into(),
-            ));
-        }
-        if auth.is_admin {
-            state.transcode_manager.cleanup_hls(session_id).await;
-        } else {
-            state
-                .transcode_manager
-                .stop_for_caller(session_id, auth.user_id, &auth.device_id)
-                .await;
-        }
-    } else if let Some(device_id) = q
-        .device_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if !auth.is_admin && device_id != auth.device_id {
-            return Err(ApiError::Forbidden(
-                "Cannot cancel another device's transcodes".into(),
-            ));
-        }
-        if auth.is_admin {
-            state.transcode_manager.stop_all_for_device(device_id).await;
-        } else {
-            state
-                .transcode_manager
-                .stop_all_for_caller_device(auth.user_id, device_id)
-                .await;
-        }
-    }
+    state
+        .cancel(
+            auth.user_id,
+            &auth.device_id,
+            auth.is_admin,
+            q.play_session_id.as_deref(),
+            q.device_id.as_deref(),
+        )
+        .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+impl axum::extract::FromRef<ApiState> for emby_media::transcode::TranscodeControl {
+    fn from_ref(state: &ApiState) -> Self {
+        Self::new(state.transcode_manager.clone())
+    }
 }

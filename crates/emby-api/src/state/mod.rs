@@ -40,6 +40,49 @@ use tokio::sync::{Mutex, broadcast, oneshot, watch};
 use tracing_subscriber::{EnvFilter, Registry, reload};
 use uuid::Uuid;
 
+pub(crate) struct SubtitleState {
+    access: emby_catalog::access::CatalogAccess,
+    pub config: Arc<emby_core::config::AppConfig>,
+    pub runtime_config: Arc<emby_app::runtime::RuntimeConfigStore>,
+    pub direct_link: Arc<emby_playback::direct_link::DirectLinkService>,
+    pub clouddrive: Arc<CloudDriveService>,
+    media_extraction_locks: Arc<KeyedAsyncLocks<String>>,
+    media_extraction_semaphore: Arc<tokio::sync::Semaphore>,
+}
+
+impl axum::extract::FromRef<ApiState> for SubtitleState {
+    fn from_ref(state: &ApiState) -> Self {
+        Self {
+            access: emby_catalog::access::CatalogAccess::new(
+                state.db.clone(),
+                state.authorization.clone(),
+            ),
+            config: state.config.clone(),
+            runtime_config: state.runtime_config.clone(),
+            direct_link: state.direct_link.clone(),
+            clouddrive: state.clouddrive.clone(),
+            media_extraction_locks: state.media_extraction_locks.clone(),
+            media_extraction_semaphore: state.media_extraction_semaphore.clone(),
+        }
+    }
+}
+impl SubtitleState {
+    pub fn catalog_access(&self) -> emby_catalog::access::AccessService<'_> {
+        self.access.service()
+    }
+    pub fn media_extraction_lock(&self, key: String) -> Arc<Mutex<()>> {
+        self.media_extraction_locks.lock_for(key)
+    }
+    pub(crate) async fn acquire_media_extraction_permit(
+        &self,
+    ) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
+        self.media_extraction_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ApiError::ServiceUnavailable("媒体提取并发队列暂不可用".into()))
+    }
+}
 const ACTIVE_SESSION_SNAPSHOT_TTL: Duration = Duration::from_secs(5);
 const SESSION_CAPABILITY_CACHE_LIMIT: usize = 4096;
 pub(crate) const DEFAULT_IMAGE_DIMENSION_CACHE_LIMIT: usize = 16_384;
@@ -324,6 +367,9 @@ impl ApiState {
 
     pub fn new(inner: AppState, transcode_manager: Arc<TranscodeManager>) -> Self {
         Self {
+            software_encoder_settings: Arc::new(crate::encoder::EncoderCache::new(
+                inner.db.clone(),
+            )),
             inner,
             tasks: None,
             transcode_manager,
@@ -360,7 +406,7 @@ impl ApiState {
             )),
             item_dto_gate: Arc::new(DynamicGate::new(default_item_dto_concurrency())),
             video_codec_info: Arc::new(tokio::sync::OnceCell::new()),
-            software_encoder_settings: Arc::default(),
+
             emby_migration_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
             backup_operation: Arc::new(StdMutex::new(BackupStatus::default())),
             login_rate_limiter: Arc::new(LoginRateLimiter::default()),
@@ -477,15 +523,6 @@ impl ApiState {
             .acquire_owned()
             .await
             .map_err(|_| ApiError::ServiceUnavailable("元数据刷新队列暂不可用".into()))
-    }
-
-    pub(crate) async fn acquire_media_extraction_permit(
-        &self,
-    ) -> ApiResult<tokio::sync::SemaphorePermit<'_>> {
-        self.media_extraction_semaphore
-            .acquire()
-            .await
-            .map_err(|_| ApiError::ServiceUnavailable("媒体提取并发队列暂不可用".into()))
     }
 
     pub fn set_item_dto_concurrency(&self, limit: usize) {

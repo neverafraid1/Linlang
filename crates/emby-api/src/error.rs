@@ -179,6 +179,7 @@ impl From<emby_media::MediaError> for ApiError {
     fn from(error: emby_media::MediaError) -> Self {
         use emby_media::MediaError;
         match error {
+            MediaError::GatewayTimeout(inner) => Self::GatewayTimeout(inner),
             MediaError::NotFound(inner) => Self::NotFound(inner),
             MediaError::Forbidden(inner) => Self::Forbidden(inner),
             MediaError::ValidationError(inner) => Self::ValidationError(inner),
@@ -258,6 +259,11 @@ impl From<emby_app::AppError> for ApiError {
             AppError::ServiceUnavailable(inner) => Self::ServiceUnavailable(inner),
             AppError::InternalError(inner) => Self::InternalError(inner),
             AppError::IoError(inner) => Self::IoError(inner),
+            AppError::Forbidden(reason) => Self::Forbidden(reason),
+            AppError::DeletionDenied => Self::PlainText {
+                status: StatusCode::BAD_REQUEST,
+                message: "Item cannot be deleted".into(),
+            },
             AppError::InvalidBifId => {
                 Self::plain_text_status(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
             }

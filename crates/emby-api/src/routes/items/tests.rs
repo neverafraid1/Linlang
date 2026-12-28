@@ -1,4 +1,3 @@
-use super::delete::*;
 use super::download::*;
 use super::dto::*;
 use super::hierarchy::*;
@@ -808,26 +807,6 @@ fn server_collections_are_visible_but_other_users_private_collections_are_not() 
     assert!(visible_to_user(None));
     assert!(visible_to_user(Some(viewer)));
     assert!(!visible_to_user(Some(other_user)));
-}
-
-#[tokio::test]
-async fn deep_delete_removes_only_a_regular_local_strm_target() {
-    let root = std::env::temp_dir().join(format!("linlang-deep-delete-{}", Uuid::new_v4()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
-    let target = root.join("movie.mkv");
-    let strm = root.join("movie.strm");
-    tokio::fs::write(&target, b"media").await.unwrap();
-    tokio::fs::write(&strm, format!("{}\n", target.display()))
-        .await
-        .unwrap();
-
-    remove_deep_strm_target_file(strm.to_string_lossy().as_ref())
-        .await
-        .unwrap();
-
-    assert!(!target.exists());
-    assert!(strm.exists());
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[test]

@@ -14,6 +14,24 @@ use uuid::Uuid;
 
 use crate::resource_ids::parse_media_id;
 
+/// Owned catalog resources for read and list endpoints.
+#[derive(Clone)]
+pub struct CatalogAccess {
+    db: PgPool,
+    authorization: AuthorizationCache,
+}
+impl CatalogAccess {
+    pub fn new(db: PgPool, authorization: AuthorizationCache) -> Self {
+        Self { db, authorization }
+    }
+    pub fn service(&self) -> AccessService<'_> {
+        AccessService {
+            db: &self.db,
+            authorization: &self.authorization,
+        }
+    }
+}
+
 /// Borrows only the resources required for evaluating catalog permissions.
 #[derive(Clone, Copy)]
 pub struct AccessService<'a> {

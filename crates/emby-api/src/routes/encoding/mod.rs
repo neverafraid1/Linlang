@@ -23,7 +23,7 @@ use axum::{
     response::IntoResponse,
     routing::get,
 };
-use emby_media::process::media_command;
+
 use emby_playback::encoder::{
     AVC_PROFILES, CodecParameterDefinition, MAX_CRF, MAX_ENCODER_THREADS, MIN_CRF,
     SoftwareEncoderSettings, X265_PRESETS, codec_parameter_definition,
@@ -34,6 +34,21 @@ use serde_json::{Value, json};
 use crate::access::require_admin;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::state::ApiState;
+
+pub(super) struct CodecState {
+    ffmpeg_path: std::path::PathBuf,
+    video_codec_info: std::sync::Arc<tokio::sync::OnceCell<Vec<Value>>>,
+    software_encoder_settings: std::sync::Arc<crate::encoder::EncoderCache>,
+}
+impl axum::extract::FromRef<ApiState> for CodecState {
+    fn from_ref(state: &ApiState) -> Self {
+        Self {
+            ffmpeg_path: state.config.ffmpeg_path.clone(),
+            video_codec_info: state.video_codec_info.clone(),
+            software_encoder_settings: state.software_encoder_settings.clone(),
+        }
+    }
+}
 
 pub fn router() -> Router<ApiState> {
     Router::new()

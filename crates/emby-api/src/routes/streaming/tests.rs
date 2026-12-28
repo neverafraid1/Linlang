@@ -426,46 +426,6 @@ fn hls_direct_stream_attributes_only_emit_complete_supported_codec_sets() {
     );
 }
 
-#[tokio::test]
-async fn wait_for_playlist_fails_fast_when_ffmpeg_exits_early() {
-    let missing = std::env::temp_dir().join(format!(
-        "linlang-missing-playlist-{}.m3u8",
-        uuid::Uuid::new_v4()
-    ));
-    let (exit_tx, exit_rx) = tokio::sync::watch::channel(false);
-    let started = std::time::Instant::now();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-        let _ = exit_tx.send(true);
-    });
-
-    let result = wait_for_playlist(&missing, exit_rx, std::time::Duration::from_secs(12)).await;
-    assert!(result.is_err());
-    assert!(started.elapsed() < std::time::Duration::from_secs(2));
-}
-
-#[tokio::test]
-async fn wait_for_playlist_serves_completed_playlist_after_fast_exit() {
-    let playlist = std::env::temp_dir().join(format!(
-        "linlang-ready-playlist-{}.m3u8",
-        uuid::Uuid::new_v4()
-    ));
-    let (exit_tx, exit_rx) = tokio::sync::watch::channel(false);
-    let playlist_writer = playlist.clone();
-    tokio::spawn(async move {
-        tokio::fs::write(&playlist_writer, "#EXTM3U\n#EXT-X-ENDLIST\n")
-            .await
-            .unwrap();
-        let _ = exit_tx.send(true);
-    });
-
-    let content = wait_for_playlist(&playlist, exit_rx, std::time::Duration::from_secs(5))
-        .await
-        .unwrap();
-    assert!(content.contains("#EXTM3U"));
-    let _ = tokio::fs::remove_file(&playlist).await;
-}
-
 #[test]
 fn ffmpeg_container_and_codec_normalization_handles_extensions_lists_and_casing() {
     assert_eq!(ffmpeg_container_name("mkv"), "matroska");

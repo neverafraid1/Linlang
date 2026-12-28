@@ -1,6 +1,5 @@
 //! PlaylistService route handlers.
 
-use crate::catalog::list_actor;
 use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
@@ -75,7 +74,7 @@ struct CreatePlaylistBody {
 }
 
 async fn create_playlist(
-    State(state): State<ApiState>,
+    State(state): State<crate::catalog::ListState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<CreatePlaylistQuery>,
     body: Option<Json<CreatePlaylistBody>>,
@@ -93,7 +92,8 @@ async fn create_playlist(
     };
     let ids = query.ids.or_else(|| body.ids.map(|vals| vals.join(",")));
     let media_type = query.media_type.or(body.media_type);
-    let (id, item_added_count) = list_actor(&state, &auth)
+    let (id, item_added_count) = state
+        .actor(&auth)
         .create_playlist(
             &name,
             user_id,
@@ -127,14 +127,12 @@ struct PlaylistItemsQuery {
 }
 
 async fn get_playlist_items(
-    State(state): State<ApiState>,
+    State(state): State<crate::catalog::ListState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<PlaylistItemsQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    let playlist = list_actor(&state, &auth)
-        .playlist(parse_playlist_id(&id)?)
-        .await?;
+    let playlist = state.actor(&auth).playlist(parse_playlist_id(&id)?).await?;
     let user_id = q
         .user_id
         .as_deref()
@@ -146,7 +144,7 @@ async fn get_playlist_items(
             user_id,
             start: q.start_index.unwrap_or(0).max(0),
             limit: q.limit.unwrap_or(i64::MAX).max(0),
-            server_id: &state.config.server_id,
+            server_id: &state.server_id,
             fields: q.fields.as_deref(),
             enable_images: q.enable_images,
             include_user_data: q.enable_user_data != Some(false),
@@ -193,13 +191,13 @@ struct AddItemsQuery {
 }
 
 async fn add_playlist_items(
-    State(state): State<ApiState>,
+    State(state): State<crate::catalog::ListState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<AddItemsQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let uid = parse_playlist_id(&id)?;
-    let playlist = list_actor(&state, &auth).playlist(uid).await?;
+    let playlist = state.actor(&auth).playlist(uid).await?;
     let item_added_count = if let Some(ids_str) = q.ids.as_deref() {
         let added = playlist
             .add(&parse_playlist_item_ids(Some(ids_str))?)
@@ -222,13 +220,13 @@ struct RemoveItemsQuery {
 }
 
 async fn remove_playlist_items(
-    State(state): State<ApiState>,
+    State(state): State<crate::catalog::ListState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<RemoveItemsQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let uid = parse_playlist_id(&id)?;
-    let playlist = list_actor(&state, &auth).playlist(uid).await?;
+    let playlist = state.actor(&auth).playlist(uid).await?;
     if let Some(ids_str) = q.entry_ids.as_deref() {
         let entry_ids = parse_entry_id_list(Some(ids_str))?;
         playlist.remove(&entry_ids).await?;
@@ -238,7 +236,7 @@ async fn remove_playlist_items(
 }
 
 async fn remove_playlist_items_post(
-    State(state): State<ApiState>,
+    State(state): State<crate::catalog::ListState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<RemoveItemsQuery>,
@@ -290,7 +288,7 @@ async fn remove_playlist_items_post(
 }
 
 async fn move_playlist_item(
-    State(state): State<ApiState>,
+    State(state): State<crate::catalog::ListState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, item_id, new_index)): Path<(String, String, i32)>,
 ) -> ApiResult<impl IntoResponse> {
@@ -298,7 +296,7 @@ async fn move_playlist_item(
     let entry_id = item_id
         .parse::<i64>()
         .map_err(|_| ApiError::ValidationError("Invalid playlist item ID".into()))?;
-    let playlist = list_actor(&state, &auth).playlist(playlist_id).await?;
+    let playlist = state.actor(&auth).playlist(playlist_id).await?;
     if playlist.move_entry(entry_id, new_index).await? {
         state.media_cache.invalidate_media_read_cache().await;
     }
@@ -338,13 +336,13 @@ fn parse_entry_id_list(value: Option<&str>) -> ApiResult<Vec<i64>> {
 }
 
 async fn get_add_to_playlist_info(
-    State(state): State<ApiState>,
+    State(state): State<crate::catalog::ListState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(query): Query<AddToPlaylistInfoQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let playlist_id = parse_playlist_id(&id)?;
-    let playlist = list_actor(&state, &auth).playlist(playlist_id).await?;
+    let playlist = state.actor(&auth).playlist(playlist_id).await?;
     let (expanded_keys, existing_keys) = playlist
         .addition_keys(&parse_playlist_item_ids(query.ids.as_deref())?)
         .await?;

@@ -1,22 +1,22 @@
 //! PostgreSQL repository for Trakt & DuckLog per-user bindings and sync state.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use emby_core::error::{AppError, AppResult};
 use sea_orm::{
     ActiveValue::Set,
-    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, DerivePartialModel,
-    EntityTrait, ExprTrait, FromQueryResult, JoinType, QueryFilter, QueryOrder, QuerySelect,
-    QueryTrait, RelationTrait, Statement, TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DerivePartialModel, EntityTrait,
+    ExprTrait, FromQueryResult, JoinType, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
+    RelationTrait, TransactionTrait,
     prelude::DateTimeWithTimeZone,
     sea_query::{Alias, Expr, LockType, OnConflict, Query},
 };
-use serde::Serialize;
 use serde_json::{Value as JsonValue, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+pub use super::playstate::{RemoteResumeUpdate, RemoteUnwatchedUpdate, RemoteWatchedUpdate};
 use crate::{
     entities::{
         media_entities::{Column as EntCol, Entity as MediaEntities, Relation as EntRel},
@@ -29,7 +29,7 @@ use crate::{
         users::{Column as UserCol, Entity as Users},
     },
     models::UserScrobbleAccountRow,
-    orm::{col_eq_any, col_in_scope, fetch_values, orm_db, orm_err, truncate_to_micros},
+    orm::{col_eq_any, col_in_scope, fetch_values, orm_db, orm_err},
     repo::{
         VisibilityPolicy,
         locks::{lock_id_exists, pin_libraries_ordered},
@@ -181,30 +181,6 @@ fn require_binding(affected: u64) -> Result<(), BindingWriteError> {
         0 => Err(BindingWriteError::StaleBinding),
         _ => Ok(()),
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct RemoteWatchedUpdate {
-    pub version_id: i64,
-    pub expected_user_data_key: String,
-    pub watched_at: Option<DateTime<Utc>>,
-    pub plays: i32,
-}
-
-#[derive(Debug, Clone)]
-pub struct RemoteResumeUpdate {
-    pub version_id: i64,
-    pub expected_user_data_key: String,
-    pub position_ticks: i64,
-    pub paused_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone)]
-pub struct RemoteUnwatchedUpdate {
-    pub version_id: i64,
-    pub expected_user_data_key: String,
-    pub observed_updated_at: Option<DateTime<Utc>>,
-    pub observed_last_played_at: Option<DateTime<Utc>>,
 }
 
 const EPISODE_END_NUMBER_SQL: &str = "CASE \
@@ -1083,13 +1059,6 @@ async fn lock_matching_updates<'a, T>(
         .collect())
 }
 
-#[derive(Serialize)]
-struct WatchedBatchItem {
-    data_key: String,
-    watched_at: Option<DateTime<Utc>>,
-    plays: i32,
-}
-
 /// Dated watches can contribute historical play counts during a rewatch.
 /// Undated watches may only fill an empty playback state.
 pub async fn apply_remote_watched_batch(
@@ -1113,101 +1082,9 @@ pub async fn apply_remote_watched_batch(
         |u| (u.version_id, u.expected_user_data_key.as_str()),
     )
     .await?;
-
-    // Collapse by ascending `data_key` (UTF-8 byte order == PostgreSQL COLLATE "C").
-    let mut by_key: BTreeMap<String, (Option<DateTime<Utc>>, i32)> = BTreeMap::new();
-    for update in updates {
-        let plays = std::cmp::Ord::max(update.plays, 1);
-        by_key
-            .entry(update.expected_user_data_key.clone())
-            .and_modify(|(existing_at, existing_plays)| {
-                if update.watched_at > *existing_at {
-                    *existing_at = update.watched_at;
-                }
-                *existing_plays = std::cmp::Ord::max(*existing_plays, plays);
-            })
-            .or_insert((update.watched_at, plays));
-    }
-    if by_key.is_empty() {
-        tx.commit().await.map_err(orm_err)?;
-        return Ok(0);
-    }
-
-    let items: Vec<WatchedBatchItem> = by_key
-        .into_iter()
-        .map(|(data_key, (watched_at, plays))| WatchedBatchItem {
-            data_key,
-            watched_at: watched_at.map(truncate_to_micros),
-            plays,
-        })
-        .collect();
-    let payload = serde_json::to_value(&items)
-        .map_err(|e| AppError::InternalError(format!("serialize remote watched batch: {e}")))?;
-
-    // A direct zero-count edit may retain a last_played_date. Both local
-    // timestamps are lower bounds for a watch that could supersede a reset.
-    // arch-guard: allow-raw-sql(PG18 jsonb_to_recordset batch upsert with COLLATE "C" lock ordering and conditional GREATEST state merge on user_item_data)
-    let result = tx
-        .execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            r#"INSERT INTO user_item_data AS u (
-                    user_id, data_key, playback_position_ticks, played, play_count,
-                    last_played_date, playback_position_updated_at, hide_from_resume
-               )
-               SELECT $1, d.data_key, 0, TRUE, d.plays, d.watched_at, d.watched_at, FALSE
-               FROM jsonb_to_recordset($2::jsonb)
-                    AS d(data_key text, watched_at timestamptz, plays int4)
-               ORDER BY d.data_key COLLATE "C"
-               ON CONFLICT (user_id, data_key) DO UPDATE SET
-                   played = CASE
-                       WHEN u.playback_position_ticks > 0
-                        AND GREATEST(u.playback_position_updated_at, u.last_played_date)
-                            > EXCLUDED.last_played_date
-                       THEN u.played
-                       ELSE TRUE
-                   END,
-                   play_count = GREATEST(u.play_count, EXCLUDED.play_count),
-                   last_played_date = GREATEST(u.last_played_date, EXCLUDED.last_played_date),
-                   playback_position_ticks = CASE
-                       WHEN GREATEST(u.playback_position_updated_at, u.last_played_date)
-                            > EXCLUDED.last_played_date
-                       THEN u.playback_position_ticks
-                       ELSE 0
-                   END,
-                   playback_position_updated_at =
-                       GREATEST(u.playback_position_updated_at, EXCLUDED.last_played_date)
-               WHERE CASE
-                   WHEN EXCLUDED.last_played_date IS NULL THEN
-                       NOT u.played AND u.playback_position_ticks = 0 AND u.play_count = 0
-                       AND u.playback_position_updated_at IS NULL AND u.last_played_date IS NULL
-                   WHEN NOT u.played AND u.playback_position_ticks = 0
-                        AND (u.play_count = 0 OR u.last_played_date IS NULL) THEN
-                       (u.playback_position_updated_at IS NULL
-                        OR EXCLUDED.last_played_date > u.playback_position_updated_at)
-                       AND (u.last_played_date IS NULL
-                        OR EXCLUDED.last_played_date > u.last_played_date)
-                   ELSE
-                       (NOT u.played AND (u.playback_position_ticks = 0
-                           OR EXCLUDED.last_played_date >=
-                              GREATEST(u.playback_position_updated_at, u.last_played_date)))
-                       OR u.last_played_date IS NULL
-                       OR EXCLUDED.last_played_date > u.last_played_date
-                       OR u.play_count < EXCLUDED.play_count
-               END"#,
-            [user_id.into(), payload.into()],
-        ))
-        .await
-        .map_err(orm_err)?;
-
+    let affected = super::playstate::remote::watched_tx(&tx, user_id, updates).await?;
     tx.commit().await.map_err(orm_err)?;
-    Ok(result.rows_affected() as usize)
-}
-
-#[derive(Serialize)]
-struct UnwatchedBatchItem<'a> {
-    data_key: &'a str,
-    observed_updated_at: Option<DateTime<Utc>>,
-    observed_last_played_at: Option<DateTime<Utc>>,
+    Ok(affected)
 }
 
 /// Reverses `played` to `FALSE` only for rows that are currently `played = TRUE`,
@@ -1224,7 +1101,7 @@ pub async fn apply_remote_unwatched_batch(
     }
     let db = orm_db(pool);
     let tx = db.begin().await.map_err(orm_err)?;
-    let mut updates = lock_matching_updates(
+    let updates = lock_matching_updates(
         &tx,
         user_id,
         provider,
@@ -1233,64 +1110,9 @@ pub async fn apply_remote_unwatched_batch(
         |u| (u.version_id, u.expected_user_data_key.as_str()),
     )
     .await?;
-
-    if updates.is_empty() {
-        tx.commit().await.map_err(orm_err)?;
-        return Ok(0);
-    }
-
-    updates.sort_by(|a, b| {
-        a.expected_user_data_key
-            .as_bytes()
-            .cmp(b.expected_user_data_key.as_bytes())
-    });
-    let items: Vec<UnwatchedBatchItem<'_>> = updates
-        .into_iter()
-        .map(|u| UnwatchedBatchItem {
-            data_key: u.expected_user_data_key.as_str(),
-            observed_updated_at: u.observed_updated_at.map(truncate_to_micros),
-            observed_last_played_at: u.observed_last_played_at.map(truncate_to_micros),
-        })
-        .collect();
-    let payload = serde_json::to_value(&items)
-        .map_err(|e| AppError::InternalError(format!("serialize remote unwatched batch: {e}")))?;
-
-    // Lock in canonical key order, then compare against the pre-fetch snapshot.
-    // A local rewatch can advance either timestamp independently.
-    // arch-guard: allow-raw-sql(PG18 jsonb_to_recordset FOR UPDATE OF u lock-ordered CTE conditional unwatched reversal)
-    let result = tx
-        .execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            r#"WITH locked AS (
-                   SELECT u.user_id, u.data_key, d.observed_updated_at, d.observed_last_played_at
-                     FROM user_item_data u
-                     JOIN jsonb_to_recordset($2::jsonb)
-                        AS d(data_key text, observed_updated_at timestamptz, observed_last_played_at timestamptz)
-                       ON d.data_key = u.data_key
-                    WHERE u.user_id = $1 AND u.played
-                    ORDER BY u.data_key COLLATE "C"
-                      FOR UPDATE OF u
-               )
-               UPDATE user_item_data u
-                  SET played = FALSE
-                 FROM locked
-                WHERE u.user_id = locked.user_id AND u.data_key = locked.data_key AND u.played
-                  AND u.playback_position_updated_at IS NOT DISTINCT FROM locked.observed_updated_at
-                  AND u.last_played_date IS NOT DISTINCT FROM locked.observed_last_played_at"#,
-            [user_id.into(), payload.into()],
-        ))
-        .await
-        .map_err(orm_err)?;
-
+    let affected = super::playstate::remote::unwatched_tx(&tx, user_id, updates).await?;
     tx.commit().await.map_err(orm_err)?;
-    Ok(result.rows_affected() as usize)
-}
-
-#[derive(Serialize)]
-struct ResumeBatchItem {
-    data_key: String,
-    position_ticks: i64,
-    paused_at: DateTime<Utc>,
+    Ok(affected)
 }
 
 /// Applies remote paused playback positions ONLY when the local item is not
@@ -1319,68 +1141,7 @@ pub async fn apply_remote_resume_batch(
         |u| (u.version_id, u.expected_user_data_key.as_str()),
     )
     .await?;
-
-    let mut by_key: BTreeMap<String, (i64, DateTime<Utc>)> = BTreeMap::new();
-    for update in updates {
-        if update.position_ticks <= 0 {
-            continue;
-        }
-        by_key
-            .entry(update.expected_user_data_key.clone())
-            .and_modify(|(pos, paused_at)| {
-                if update.paused_at > *paused_at {
-                    *pos = update.position_ticks;
-                    *paused_at = update.paused_at;
-                }
-            })
-            .or_insert((update.position_ticks, update.paused_at));
-    }
-    if by_key.is_empty() {
-        tx.commit().await.map_err(orm_err)?;
-        return Ok(0);
-    }
-
-    let items: Vec<ResumeBatchItem> = by_key
-        .into_iter()
-        .map(|(data_key, (position_ticks, paused_at))| ResumeBatchItem {
-            data_key,
-            position_ticks,
-            paused_at: truncate_to_micros(paused_at),
-        })
-        .collect();
-    let payload = serde_json::to_value(&items)
-        .map_err(|e| AppError::InternalError(format!("serialize remote resume batch: {e}")))?;
-
-    // arch-guard: allow-raw-sql(PG18 jsonb_to_recordset batch upsert with COLLATE "C" lock ordering and conditional resume merge on user_item_data)
-    let result = tx
-        .execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            r#"INSERT INTO user_item_data (
-                    user_id, data_key, playback_position_ticks, played, play_count,
-                    last_played_date, playback_position_updated_at, hide_from_resume
-               )
-               SELECT $1, d.data_key, d.position_ticks, FALSE, 0, d.paused_at, d.paused_at, FALSE
-               FROM jsonb_to_recordset($2::jsonb)
-                    AS d(data_key text, position_ticks int8, paused_at timestamptz)
-               ORDER BY d.data_key COLLATE "C"
-               ON CONFLICT (user_id, data_key) DO UPDATE SET
-                   playback_position_ticks = EXCLUDED.playback_position_ticks,
-                   playback_position_updated_at = EXCLUDED.playback_position_updated_at,
-                   last_played_date = CASE
-                       WHEN user_item_data.last_played_date IS NULL THEN EXCLUDED.last_played_date
-                       ELSE GREATEST(user_item_data.last_played_date, EXCLUDED.last_played_date)
-                   END,
-                   hide_from_resume = FALSE
-               WHERE user_item_data.played = FALSE
-                 AND (
-                     user_item_data.playback_position_updated_at IS NULL
-                     OR EXCLUDED.playback_position_updated_at > user_item_data.playback_position_updated_at
-                 )"#,
-            [user_id.into(), payload.into()],
-        ))
-        .await
-        .map_err(orm_err)?;
-
+    let affected = super::playstate::remote::resume_tx(&tx, user_id, updates).await?;
     tx.commit().await.map_err(orm_err)?;
-    Ok(result.rows_affected() as usize)
+    Ok(affected)
 }

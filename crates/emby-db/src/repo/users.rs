@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 
 use chrono::Utc;
-use emby_core::error::{AppError, AppResult};
+use emby_core::error::AppResult;
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, DerivePartialModel, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
-    sea_query::{Expr, LockType, Query},
+    sea_query::{Expr, LockType},
 };
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
@@ -17,7 +17,6 @@ use uuid::Uuid;
 use crate::{
     entities::{
         collections,
-        user_item_data::{Column as DataCol, Entity as UserItemData},
         users::{ActiveModel, Column, Entity as Users, Model},
     },
     models::UserRow,
@@ -250,30 +249,7 @@ pub async fn create_with_optional_playstate_copy(
     };
     let tx = db.begin().await.map_err(orm_err)?;
     let row = insert.exec_with_returning(&tx).await.map_err(orm_err)?;
-    // Keep the playstate copy server-side, with a single column list for both sides.
-    let fields = [
-        DataCol::DataKey,
-        DataCol::PlaybackPositionTicks,
-        DataCol::PlayCount,
-        DataCol::IsFavorite,
-        DataCol::Played,
-        DataCol::LastPlayedDate,
-        DataCol::Rating,
-        DataCol::HideFromResume,
-        DataCol::PlaybackPositionUpdatedAt,
-    ];
-    let source = Query::select()
-        .expr(Expr::val(row.id))
-        .columns(fields)
-        .from(UserItemData)
-        .and_where(DataCol::UserId.eq(source_user_id))
-        .take();
-    let mut copy = Query::insert();
-    copy.into_table(UserItemData)
-        .columns([DataCol::UserId].into_iter().chain(fields))
-        .select_from(source)
-        .map_err(|err| AppError::InternalError(err.to_string()))?;
-    tx.execute(&copy).await.map_err(orm_err)?;
+    super::playstate::copy::copy_tx(&tx, source_user_id, row.id).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok(model_to_row(row))
 }

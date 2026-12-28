@@ -490,6 +490,66 @@ mod tests {
                     )
         self.write(path, original)
 
+    def test_w2_playstate_owns_explicit_writes(self) -> None:
+        path = "crates/emby-db/src/repo/users.rs"
+        for source in (
+            'const SQL: &str = "INSERT INTO user_item_data (user_id) VALUES ($1)";',
+            'const SQL: &str = r#"UPDATE ONLY "public"."user_item_data" SET played = true"#;',
+            'const SQL: &str = "WITH gone AS (delete FROM public.user_item_data returning *)";',
+            'const SQL: &str = "MERGE INTO user_item_data AS u USING incoming";',
+            'const SQL: &str = "TRUNCATE TABLE user_item_data";',
+            'const SQL: &str = "insert /* batch */ into user_item_data";',
+            'const SQL: &str = concat!("UPDATE ", "user_item_data SET played = false");',
+            "use crate::entities::user_item_data::{Entity as Data}; Data::insert_many(rows);",
+            "use crate::entities::user_item_data as data; data::Entity::delete_many();",
+            "crate::entities::user_item_data::Entity::update_many();",
+            "use crate::entities::user_item_data::ActiveModel as Row; Row { ..Default::default() }.save(tx);",
+            "use crate::entities::user_item_data::Entity as Data; copy.into_table(Data);",
+            "Query::update().table(user_item_data::Entity);",
+            "Query::delete().from_table(UserItemData);",
+            'Query::insert().into_table(Alias::new("user_item_data"));',
+        ):
+            with self.subTest(source=source):
+                self.write(path, source)
+                self.assert_violation(path, 1, "b15-playstate-write")
+
+    def test_w2_playstate_writes_through_reexports_and_type_aliases(self) -> None:
+        self.write("crates/emby-db/src/repo/names.rs", """
+            pub(crate) use crate::entities::user_item_data::{Entity as Data, ActiveModel as Row};
+            pub(crate) type History = Data;
+        """)
+        path = "crates/emby-db/src/repo/playstate/read.rs"
+        for source in (
+            "use super::super::names::History as Log; Log::update_many();",
+            "crate::repo::names::Data::delete_by_id(id);",
+            "Query::insert().into_table(crate::repo::names::History);",
+            "use crate::repo::names::Row as Watch; Watch::default().insert(tx);",
+            "use crate::entities::user_item_data::*; Entity::delete_many();",
+        ):
+            with self.subTest(source=source):
+                self.write(path, source)
+                self.assert_violation(path, 1, "b15-playstate-write")
+
+    def test_w2_playstate_forbids_raw_writes_above_db(self) -> None:
+        path = f"{APP}/src/history.rs"
+        self.write(path, 'const SQL: &str = "INSERT INTO user_item_data VALUES ($1)";')
+        self.assert_violation(path, 1, "b15-playstate-write")
+
+    def test_w2_playstate_allows_reads_and_table_owned_mutations(self) -> None:
+        self.write("crates/emby-db/src/repo/users.rs", """
+            use crate::entities::user_item_data::Entity as Data;
+            let rows = Data::find().all(tx);
+            Query::select().from(Data);
+            Query::insert().into_table(Users);
+            let sql = "SELECT * FROM user_item_data FOR UPDATE";
+            let sql = "DELETE FROM user_item_data_history";
+            // UserItemData::delete_many();
+        """)
+        self.write("crates/emby-db/src/repo/playstate/remote.rs",
+                   'const SQL: &str = "UPDATE user_item_data SET played = true";')
+        self.write("crates/emby-db/src/repo/playstate/local.rs", "UserItemData::insert(row);")
+        self.assert_clean()
+
     def test_w2_merge_does_not_depend_on_scanner(self) -> None:
         self.write_b15_workspace()
         self.write_b15_baseline()

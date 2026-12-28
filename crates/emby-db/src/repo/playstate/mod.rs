@@ -1,0 +1,25 @@
+//! Repository for `user_item_data` keyed by content-addressed `data_key`.
+//! Cross-table coordinators retain transaction ownership. The write helpers
+//! below accept an existing transaction after the coordinator locks parents.
+
+pub(super) mod copy;
+mod import;
+mod local;
+mod read;
+pub(super) mod rekey;
+pub(super) mod remote;
+
+pub use import::{
+    ImportedUserItemData, MergeImportedUserDataStats, WatchStateSnapshot,
+    merge_imported_user_data_batch, merge_watch_snapshot,
+};
+pub use local::{
+    PlaybackProgressUpdate, is_played_to_completion, mark_played, mark_played_many, mark_unplayed,
+    mark_unplayed_many, record_playback_progress, record_playback_progress_batch,
+    record_playback_started, set_favorite, set_hide_from_resume, update_from_user_data,
+};
+pub use read::{
+    count_resume_items, get, get_for_user_and_ids, get_recently_played_item_ids_for_user,
+    get_resume_item_page, get_resume_item_page_projected,
+};
+pub use remote::{RemoteResumeUpdate, RemoteUnwatchedUpdate, RemoteWatchedUpdate};

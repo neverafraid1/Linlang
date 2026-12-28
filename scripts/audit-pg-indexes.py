@@ -623,7 +623,7 @@ CORPUS: list[CorpusEntry] = [
     ),
     CorpusEntry(
         name="resume_page",
-        source_file="crates/emby-db/src/repo/playstate.rs",
+        source_file="crates/emby-db/src/repo/playstate/read.rs",
         sql_anchor="hide_from_resume = FALSE",
         sql="""
             SELECT version.id, media_items.name, ud.last_played_date

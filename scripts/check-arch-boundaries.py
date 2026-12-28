@@ -1013,6 +1013,8 @@ def source_violations(root: Path, ceiling: int):
             words, lines = lex(path.read_text(encoding="utf-8"))
             pairs = delimiter_pairs(words)
             files[path] = RustFile(words, lines, pairs)
+            for line in sorted(set(playstate_sql_lines(words, lines, pairs))):
+                yield path, line, "b15-playstate-write", "user_item_data mutations belong to repo::playstate"
             findings[path] = scan_source(words, lines, pairs, crate)
             if crate in ("emby-api", "emby-media", "emby-app", "emby-server"):
                 directory = path.parent
@@ -1135,7 +1137,7 @@ def rust_path(words: list[str], start: int) -> tuple[str, ...]:
     return tuple(words[start:end:2])
 
 
-def sqlx_path(module, full, aliases):
+def imported_path(module, full, aliases):
     """Resolve a path against crate-qualified imports without tainting unrelated names."""
     if not full:
         return None
@@ -1146,12 +1148,17 @@ def sqlx_path(module, full, aliases):
         full = full[1:]
     while full and full[0] == "super":
         base, full = base[:-1], full[1:]
-    if full[:1] == ("sqlx",):
-        return full
     for end in range(1, len(full) + 1):
         if target := aliases.get(base + full[:end]):
             return target + full[end:]
     return None
+
+
+def sqlx_path(module, full, aliases):
+    stripped = strip_local_module_prefix(full)
+    if stripped[:1] == ("sqlx",):
+        return stripped
+    return imported_path(module, full, aliases)
 
 
 def sqlx_reference(words, pos, module, aliases, start):
@@ -1169,7 +1176,7 @@ def sqlx_reference(words, pos, module, aliases, start):
     return resolved
 
 
-def sqlx_aliases(src, files):
+def db_aliases(src, files, resolve, *, excluded=()):
     """Index imports and type aliases before checking signatures, independent of file order."""
     candidates = []
     for path, (words, _, _, _, bindings) in files.items():
@@ -1184,10 +1191,8 @@ def sqlx_aliases(src, files):
     while True:
         before = len(aliases)
         for module, local, full in candidates:
-            resolved = sqlx_path(module, full, aliases)
-            # The allowed pool is a type, not a module alias. Its inherent
-            # methods (e.g. PgPool::connect_lazy) import no other SQLx symbols.
-            if resolved and resolved != ("sqlx", "PgPool"):
+            resolved = resolve(module, full, aliases)
+            if resolved and resolved not in excluded:
                 aliases.setdefault(module + (local,), resolved)
         if len(aliases) == before:
             return aliases
@@ -1246,6 +1251,77 @@ def public_payload_types(words, pairs, kind, start):
                 yield field + (2 if words[payload] == "{" else 0), end
 
 
+# Limit mutations to the five transaction entry modules. Reads (including
+# FOR UPDATE), ownership locks and foreign-key cascades remain independent.
+PLAYSTATE_WRITERS = {"local", "import", "remote", "copy", "rekey"}
+PLAYSTATE_DML = re.compile(
+    r'\b(?:insert\s+into|merge\s+into|update|delete\s+from|truncate(?:\s+table)?)'
+    r'\s+(?:only\s+)?(?:\w+\s*\.\s*)?user_item_data\b', re.I,
+)
+ENTITY_MUTATIONS = {
+    "insert", "insert_many", "insert_active_model", "update", "update_many",
+    "delete", "delete_by_id", "delete_many", "save",
+}
+
+
+def playstate_sql_lines(words, lines, pairs):
+    for i, word in enumerate(words):
+        if word == "concat" and words[i + 1:i + 3] == ["!", "("] and i + 2 in pairs:
+            sql = "".join(cfg_string(s) or "" for s in words[i + 3:pairs[i + 2]])
+        elif "user_item_data" in word.lower():
+            sql = cfg_string(word)
+        else:
+            continue
+        if sql:
+            sql = re.sub(r"/\*.*?\*/|--[^\n]*", " ", sql, flags=re.S)
+            if PLAYSTATE_DML.search(sql.replace('"', "")):
+                yield lines[i]
+
+
+def playstate_path(module, full, aliases):
+    if "user_item_data" in full:
+        return full[full.index("user_item_data"):]
+    if "UserItemData" in full:
+        return ("user_item_data", "Entity", *full[full.index("UserItemData") + 1:])
+    return imported_path(module, full, aliases)
+
+
+def playstate_write_violations(path, module, words, lines, pairs, bindings, aliases):
+    violations = set(playstate_sql_lines(words, lines, pairs))
+    glob = any(local == "*" and playstate_path(module, full, aliases) == ("user_item_data", "*")
+               for full, local, _, _ in bindings)
+
+    def resolve(i):
+        full = rust_path(words, i)
+        if glob and full[0] in ("Entity", "ActiveModel"):
+            return ("user_item_data", *full)
+        return playstate_path(module, full, aliases)
+
+    for i, word in enumerate(words):
+        if not word.isidentifier() or (i >= 2 and words[i - 1] == "::" and words[i - 2].isidentifier()):
+            continue
+        if word in ("into_table", "from_table", "table") and i + 1 in pairs:
+            for pos in range(i + 2, pairs[i + 1]):
+                if (cfg_string(words[pos]) == "user_item_data"
+                        or (words[pos].isidentifier() and resolve(pos) == ("user_item_data", "Entity"))):
+                    violations.add(lines[i])
+                    break
+        if words[i + 1:i + 2] not in (["::"], ["{"]):
+            continue
+        target = resolve(i)
+        if not target or len(target) < 2:
+            continue
+        if target[1] == "Entity" and len(target) > 2 and target[2] in ENTITY_MUTATIONS:
+            violations.add(lines[i])
+        if target[1] == "ActiveModel":
+            end = i + len(rust_path(words, i)) * 2 - 1
+            if len(target) > 2 or words[end:end + 1] == ["{"]:
+                violations.add(lines[i])
+
+    for line in sorted(violations):
+        yield path, line, "b15-playstate-write", "user_item_data mutations belong to repo::playstate"
+
+
 def emby_db_violations(root: Path):
     src = root / "crates" / "emby-db" / "src"
     files = {}
@@ -1264,9 +1340,13 @@ def emby_db_violations(root: Path):
         yield from raw_sql_violations(path, words, lines, guards)
         yield from db_boundary_errors(src, path, words, lines, pairs)
 
-    sqlx = sqlx_aliases(src, files)
+    # PgPool is an allowed type. Its methods import no other SQLx symbols.
+    sqlx = db_aliases(src, files, sqlx_path, excluded={("sqlx", "PgPool")})
+    playstate = db_aliases(src, files, playstate_path)
     for path, (words, lines, pairs, aliases, bindings) in files.items():
         module = module_name(src, path)
+        if not (len(module) == 3 and module[:2] == ("repo", "playstate") and module[2] in PLAYSTATE_WRITERS):
+            yield from playstate_write_violations(path, module, words, lines, pairs, bindings, playstate)
         if module and module[0] in ("models", "repo", "projections"):
             yield from migrated_repo_violations(path, module, words, lines, pairs, bindings, sqlx)
         if module and module[0] in ("entities", "entities_ext", "projections"):

@@ -2468,10 +2468,11 @@ mod inline { mod nested; }""")
         self.assert_pg18_errors()
         for package, valid, invalid, count in (
             ("linlang-server", ("--bin linlang-server", "--bin=linlang-server", "--bins",
-                                "--all-targets", "--lib --bins"),
-             ("--lib", "--bin wrong", "--bin=wrong", "--tests", "--test linlang-server",
-              "--doc", "--examples", "--example linlang-server", "--benches", "--bench=linlang-server"), 24),
-            ("emby-app", ("--lib", "--all-targets"), ("--bins", "--bin emby-app", "--tests"), 5),
+                                "--tests", "--benches", "--all-targets", "--lib --bins"),
+             ("--lib", "--bin wrong", "--bin=wrong", "--test linlang-server",
+              "--doc", "--examples", "--example linlang-server", "--bench=linlang-server"), 24),
+            ("emby-app", ("--lib", "--tests", "--benches", "--all-targets"),
+             ("--bins", "--bin emby-app"), 5),
         ):
             command = f"cargo test --package {package}"
             self.assertEqual(workflow.count(command), 1)
@@ -2484,6 +2485,114 @@ mod inline { mod nested; }""")
                         errors = list(self.guard.pg18_ledger_violations(self.root))
                         self.assertEqual(len(errors), count, errors)
                         self.assertTrue(all("CI filters do not run" in msg for *_, msg in errors))
+
+    def test_pg18_ci_plural_selectors_catch_excluded_library_tests(self) -> None:
+        self.write_pg18_workspace()
+        self.write_excluded_ignored_tests()
+        workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
+        workflow = workflow.replace("for db in ", "for db in linlang_ci_extra_test ")
+        self.assert_pg18_errors()
+        for package in ("emby-clouddrive", "emby-app"):
+            errors = [f"{package}: CI must filter out ignored backup/live-service tests"]
+            if package == "emby-app":
+                errors.append("emby-app: ignored CI tests must be scoped to 'tasks::pg18::'")
+            for flag in ("--tests", "--benches"):
+                with self.subTest(package=package, flag=flag):
+                    self.write(CI_WORKFLOW, workflow + f"""
+      - name: Additional ignored tests
+        env:
+          TEST_DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/linlang_ci_extra_test
+        run: cargo test -p {package} {flag} -- --ignored""")
+                    self.assert_pg18_errors(*errors)
+
+    def test_pg18_cargo_selectors_respect_target_defaults_and_overrides(self) -> None:
+        self.write_pg18_workspace()
+        self.append_fixture(f"{APP}/Cargo.toml", """[[bin]]
+name = "disabled"
+test = false
+bench = false
+[[test]]
+name = "bench_only"
+test = false
+bench = true
+[[example]]
+name = "both"
+test = true
+bench = true
+[[bench]]
+name = "test_only"
+test = true
+bench = false""")
+        for path in ("src/bin/tool", "src/bin/disabled", "tests/integration", "tests/bench_only",
+                     "examples/demo", "examples/both", "benches/speed", "benches/test_only"):
+            self.write(f"{APP}/{path}.rs", "fn main() {}")
+        targets = self.guard.cargo_test_targets(self.root / APP)
+        tests = {"emby_app", "tool", "integration", "both", "test_only"}
+        benches = {"emby_app", "tool", "bench_only", "both", "speed"}
+        for flags, expected in (
+            ("", tests), ("--tests", tests), ("--benches", benches),
+            ("--all-targets", tests | benches | {"disabled", "demo"}),
+            ("--tests --benches", tests | benches),
+            ("--tests --bin disabled", tests | {"disabled"}),
+            ("--lib", {"emby_app"}), ("--bins", {"tool", "disabled"}),
+            ("--test bench_only", {"bench_only"}), ("--bench test_only", {"test_only"}),
+            ("--examples", {"demo", "both"}), ("--example=demo", {"demo"}), ("--doc", set()),
+        ):
+            with self.subTest(flags=flags):
+                args = ["-p", "emby-app", *flags.split(), "--", "--ignored"]
+                command, = self.guard.cargo_ignored_tests(args, {}, {"emby-app": "0.1.0"})
+                self.assertEqual({t.name for t in targets if command.selects_target({t})}, expected)
+
+    def test_pg18_ci_disabled_library_requires_explicit_selection(self) -> None:
+        self.write_pg18_workspace()
+        workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
+        command = "cargo test --package emby-app"
+        self.append_fixture(f"{APP}/Cargo.toml", "[lib]\ntest = false")
+        self.assert_ignored_pg_tests("emby-app", set())
+        for flags in ("", "--tests", "--lib", "--benches", "--all-targets"):
+            with self.subTest(flags=flags):
+                self.write(CI_WORKFLOW, workflow.replace(command, f"{command} {flags}"))
+                if flags in ("", "--tests"):
+                    errors = list(self.guard.pg18_ledger_violations(self.root))
+                    self.assertEqual(len(errors), len(W1_APP_TESTS))
+                    for test in W1_APP_TESTS:
+                        self.assertTrue(any(test in msg for *_, msg in errors), test)
+                else:
+                    self.assert_pg18_errors()
+
+    def test_pg18_ci_explicit_targets_still_check_disabled_exclusions(self) -> None:
+        self.write_pg18_workspace()
+        workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
+        command = "cargo test --package linlang-server"
+        manifest = (self.root / SERVER / "Cargo.toml").read_text(encoding="utf-8")
+        disabled = manifest.replace("[lib]", "[lib]\ntest = false\nbench = false") + """
+[[bin]]
+name = "offline"
+test = false
+bench = false"""
+        self.write(f"{SERVER}/Cargo.toml", disabled)
+        self.append_fixture(f"{SERVER}/src/lib.rs", '#[test] #[ignore = "pg_dump"] fn backup() {}')
+        self.write(f"{SERVER}/src/bin/offline.rs", 'fn main() {}\n#[test] #[ignore = "live local"] fn live() {}')
+        self.write(f"{SERVER}/examples/demo.rs", "fn main() {}\n" + pg18_test("non_default"))
+        for possible in (False, True):
+            with self.subTest(possible=possible):
+                pg, excluded = self.guard.ignored_test_inventory(self.root / SERVER, possible=possible)
+                self.assertEqual(len(pg), 24)
+                self.assertEqual(excluded, set())
+        for flags in ("", "--tests", "--benches", "--bin linlang-server"):
+            with self.subTest(flags=flags):
+                self.write(CI_WORKFLOW, workflow.replace(command, f"{command} {flags}"))
+                self.assert_pg18_errors()
+        for flags in ("--tests --lib", "--bin linlang-server --bin offline", "--bins", "--all-targets"):
+            with self.subTest(flags=flags):
+                self.write(CI_WORKFLOW, workflow.replace(command, f"{command} {flags}"))
+                errors = ["linlang-server: CI must filter out ignored backup/live-service tests"]
+                if flags == "--all-targets":
+                    errors.append("unregistered ignored server PG18 test non_default")
+                self.assert_pg18_errors(*errors)
+        self.write(f"{SERVER}/Cargo.toml", disabled.replace("bench = false", "bench = true", 1))
+        self.write(CI_WORKFLOW, workflow.replace(command, f"{command} --benches"))
+        self.assert_pg18_errors("linlang-server: CI must filter out ignored backup/live-service tests")
 
     def test_pg18_ci_requires_each_destination_in_a_selected_target(self) -> None:
         self.write_pg18_workspace()

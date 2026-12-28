@@ -2558,8 +2558,18 @@ class CargoTestTarget(NamedTuple):
     kind: str
     name: str
     path: Path
+    test_enabled: bool
+    bench_enabled: bool
     proc_macro: bool = False
-    by_default: bool = True
+
+    def matches_selector(self, kind: str, name: str | None) -> bool:
+        if kind == "tests":
+            return self.test_enabled
+        if kind == "benches":
+            return self.bench_enabled
+        if kind == "all-targets":
+            return True
+        return kind == self.kind and (name is None or name == self.name)
 
 
 def cargo_test_targets(member: Path) -> list[CargoTestTarget]:
@@ -2570,17 +2580,24 @@ def cargo_test_targets(member: Path) -> list[CargoTestTarget]:
     package, lib = data.get("package", {}), data.get("lib", {})
     package_name = package.get("name", member.name)
     targets = set()
-    if lib.get("test", True) and ("lib" in data or package.get("autolib", True)):
+
+    def add(kind: str, name: str, path: Path, config: dict) -> None:
+        # Explicit selectors can run a target even when both eligibility flags are false.
         targets.add(CargoTestTarget(
-            "lib", lib.get("name", package_name.replace("-", "_")),
-            member / lib.get("path", "src/lib.rs"), bool(lib.get("proc-macro", False)),
+            kind, name, path,
+            test_enabled=config.get("test", kind in ("lib", "bin", "test")),
+            bench_enabled=config.get("bench", kind in ("lib", "bin", "bench")),
+            proc_macro=kind == "lib" and config.get("proc-macro", False),
         ))
+
+    if "lib" in data or package.get("autolib", True):
+        lib_name = lib.get("name", package_name.replace("-", "_"))
+        add("lib", lib_name, member / lib.get("path", "src/lib.rs"), lib)
 
     for kind, plural, base in (
         ("bin", "bins", src / "bin"), ("test", "tests", member / "tests"),
         ("example", "examples", member / "examples"), ("bench", "benches", member / "benches"),
     ):
-        by_default = kind in ("bin", "test")
         defaults = {p.parent.name: p for p in base.glob("*/main.rs")}
         defaults.update((p.stem, p) for p in base.glob("*.rs"))
         if kind == "bin" and (src / "main.rs").is_file():
@@ -2591,12 +2608,11 @@ def cargo_test_targets(member: Path) -> list[CargoTestTarget]:
             path = member / target["path"] if "path" in target else default
             if path is not None:
                 explicit.add(path)
-                if target.get("test", True):
-                    targets.add(CargoTestTarget(kind, target.get("name", path.stem), path,
-                                                by_default=target.get("test", by_default)))
+                add(kind, target.get("name", path.stem), path, target)
         if package.get(f"auto{plural}", True):
-            targets.update(CargoTestTarget(kind, name, path, by_default=by_default)
-                           for name, path in defaults.items() if path not in explicit)
+            for name, path in defaults.items():
+                if path not in explicit:
+                    add(kind, name, path, {})
     return sorted(target for target in targets if target.path.is_file())
 
 
@@ -2816,11 +2832,13 @@ def ignored_test_items(
     yield from items(module, directory or path.parent, path.parent, 0)
 
 
-def ignored_test_targets(member: Path | None, *, possible: bool = False):
-    """Index libtest names within their Cargo targets, including possible exclusions."""
+def ignored_test_targets(member: Path | None, *, possible: bool = False, commands=()):
+    """Audit default test targets plus any additional targets explicitly selected by CI."""
     pg, excluded = defaultdict(set), defaultdict(set)
     if member is not None:
         for target in cargo_test_targets(member):
+            if not target.test_enabled and not any(c.selects_target({target}) for c in commands):
+                continue
             for name, skip in ignored_test_items(target.path, possible=possible, proc_macro=target.proc_macro):
                 (excluded if skip else pg)[name].add(target)
     for name in pg.keys() & excluded.keys():
@@ -3055,13 +3073,8 @@ class Pg18Command(NamedTuple):
         return (not self.filters or self.matches(name, self.filters)) and not self.matches(name, self.skips)
 
     def selects_target(self, targets: set[CargoTestTarget]) -> bool:
-        if not self.target_selectors:
-            return any(target.by_default for target in targets)
-        return any(
-            kind == "all-targets" or (kind == target.kind and
-                                      (pattern is None or fnmatch.fnmatchcase(target.name, pattern)))
-            for target in targets for kind, pattern in self.target_selectors
-        )
+        selectors = self.target_selectors or (("tests", None),)
+        return any(target.matches_selector(kind, name) for target in targets for kind, name in selectors)
 
 
 SEMVER_NUMBER = r"0|[1-9][0-9]*"
@@ -3117,8 +3130,8 @@ def cargo_ignored_tests(args, env, packages, *, unconditional=True):
     specs, excluded = [], []
     whole_workspace = False
     filters, skips, selectors = [], [], []
-    target_flags = {"--lib": "lib", "--bins": "bin", "--tests": "test", "--examples": "example",
-                    "--benches": "bench", "--doc": "doc", "--all-targets": "all-targets"}
+    target_flags = {"--lib": "lib", "--bins": "bin", "--tests": "tests", "--examples": "example",
+                    "--benches": "benches", "--doc": "doc", "--all-targets": "all-targets"}
     values = {"-j", "--jobs", "--features", "-F", "--manifest-path", "--target", "--target-dir",
               "--profile", "--color", "--config", "--test-threads", "--format", "--logfile", "-Z"}
     for flags, is_cargo in ((cargo, True), (harness, False)):
@@ -3385,20 +3398,23 @@ def pg18_ledger_violations(root: Path):
         members = list(workspace_manifests(root))
         packages = {name: path.parent for name, path, *_ in members if name}
         versions = package_versions(root, members)
+        workflow = root / ".github/workflows/ci.yml"
+        condition, databases, commands = pg18_ci(workflow.read_text(encoding="utf-8"), versions)
+        package_commands = defaultdict(list)
+        for command in commands:
+            package_commands[command.package].append(command)
 
         @cache
         def definite_inventory(package):
-            return ignored_test_targets(packages.get(package), possible=False)
+            return ignored_test_targets(packages.get(package), commands=package_commands[package])
 
         @cache
         def possible_inventory(package):
-            return ignored_test_targets(packages.get(package), possible=True)
+            return ignored_test_targets(packages.get(package), possible=True, commands=package_commands[package])
 
         destinations = defaultdict(list)
         for error in pg18_registration_errors(data, definite_inventory, possible_inventory, destinations):
             yield path, 1, PG18_RULE, error
-        workflow = root / ".github/workflows/ci.yml"
-        condition, databases, commands = pg18_ci(workflow.read_text(encoding="utf-8"), versions)
         if condition != "unconditional":
             yield workflow, 1, PG18_RULE, f"pg18-integration job is {condition}, must be unconditional"
         for error in pg18_group_errors(data["ci_groups"], destinations, possible_inventory, databases, commands):

@@ -1,22 +1,16 @@
 //! Item listing, search hints, counts, prefixes, Latest, Resume, item detail, and misc item reads.
 
-pub(in crate::routes::items) use crate::catalog::params::*;
+pub(in crate::browse::items) use crate::browse::params::*;
 mod filters;
-pub(in crate::routes::items) use filters::*;
+pub(in crate::browse::items) use filters::*;
 mod detail;
-pub(in crate::routes::items) use detail::*;
+pub use detail::*;
 mod latest;
-pub(in crate::routes::items) use latest::*;
+pub use latest::*;
 mod resume;
-pub(in crate::routes::items) use resume::*;
+pub use resume::*;
 
-use crate::error::{ApiError, ApiResult};
-use axum::{
-    Json,
-    extract::{Extension, OriginalUri, Path, Query, State},
-    http::{Method, StatusCode, header},
-    response::{IntoResponse, Response},
-};
+use crate::error::{AppError, AppResult};
 use emby_core::state::MediaResourceKind;
 use emby_db::repo::items::ItemQuery;
 use emby_dto::{base_item::BaseItemDto, query::ItemCounts};
@@ -44,22 +38,22 @@ use super::people::{
 use super::projection::{
     ItemProjection, project_item_dto_with_image_options, project_items_with_image_options,
 };
-use crate::access::{
-    UserAccessContext, authorized_item_path_user_id, emby_guid_format_error, emby_object_ref_error,
-    parse_emby_query_user_id, require_admin, require_item_access,
-    require_item_row_access_with_context,
+use crate::authentication::AuthenticatedUser;
+use crate::browse::Browse;
+use crate::browse::access::{
+    UserAccessContext, authorized_item_path_user_id, parse_emby_query_user_id, require_admin,
+    require_item_access, require_item_row_access_with_context,
 };
-use crate::catalog::parent::{
+use crate::browse::parent::{
     ResolvedParent, apply_parent_or_library_filter_detailed, resolve_box_set_parent_scope,
     resolve_boxsets_library_parent, root_browse_mode,
 };
-use crate::catalog::people_context;
-use crate::middleware::auth::AuthenticatedUser;
+use crate::browse::people_context;
 use crate::resource_ids::{
     NONEXISTENT_MEDIA_ID, is_well_formed_media_id, parse_media_id, parse_optional_parent_id,
     resolve_media_resource_kind_cached,
 };
-use crate::state::{ApiState, SearchSortFlags};
+use emby_catalog::SearchSortFlags;
 use emby_catalog::feeds::{
     ResumePage, latest_item_types, resume_item_page, sort_media_rows_by_requested_ids,
 };
@@ -81,7 +75,7 @@ use emby_catalog::{
 
 #[derive(Deserialize, Serialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
-pub(super) struct ItemsQuery {
+pub struct ItemsQuery {
     #[serde(alias = "userId", alias = "userid", alias = "UserID")]
     pub(super) user_id: Option<String>,
     #[serde(alias = "parentId", alias = "parentid", alias = "ParentID")]
@@ -97,10 +91,10 @@ pub(super) struct ItemsQuery {
     #[serde(alias = "sortOrder", alias = "sortorder")]
     pub(super) sort_order: Option<String>,
     #[serde(alias = "startIndex", alias = "startindex")]
-    #[serde(deserialize_with = "crate::query::empty_i64_as_none")]
+    #[serde(deserialize_with = "emby_dto::paging::empty_i64_as_none")]
     pub(super) start_index: Option<i64>,
     #[serde(alias = "limit")]
-    #[serde(deserialize_with = "crate::query::empty_i64_as_none")]
+    #[serde(deserialize_with = "emby_dto::paging::empty_i64_as_none")]
     pub(super) limit: Option<i64>,
     #[serde(alias = "filters")]
     pub(super) filters: Option<String>,
@@ -113,7 +107,7 @@ pub(super) struct ItemsQuery {
     #[serde(alias = "enableImageTypes", alias = "enableimagetypes")]
     pub(super) enable_image_types: Option<String>,
     #[serde(alias = "imageTypeLimit", alias = "imagetypelimit")]
-    #[serde(deserialize_with = "crate::query::empty_i32_as_none")]
+    #[serde(deserialize_with = "emby_dto::paging::empty_i32_as_none")]
     pub(super) image_type_limit: Option<i32>,
     #[serde(alias = "enableUserData", alias = "enableuserdata")]
     pub(super) enable_user_data: Option<bool>,
@@ -138,7 +132,7 @@ pub(super) struct ItemsQuery {
     #[serde(alias = "maxPremiereDate", alias = "maxpremieredate")]
     pub(super) max_premiere_date: Option<String>,
     #[serde(alias = "parentIndexNumber", alias = "parentindexnumber")]
-    #[serde(deserialize_with = "crate::query::empty_i32_as_none")]
+    #[serde(deserialize_with = "emby_dto::paging::empty_i32_as_none")]
     pub(super) parent_index_number: Option<i32>,
     #[serde(alias = "minCommunityRating", alias = "mincommunityrating")]
     pub(super) min_community_rating: Option<f32>,
@@ -263,7 +257,7 @@ pub(super) fn paged_total_record_count(
     total: i32,
     returned_items: usize,
 ) -> i32 {
-    crate::query::emby_paged_total_record_count(
+    emby_dto::paging::emby_paged_total_record_count(
         query.enable_total_record_count,
         query.start_index,
         query.limit,
@@ -290,7 +284,7 @@ pub(super) fn root_total_record_count(
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
-pub(super) struct ItemCountsQuery {
+pub struct ItemCountsQuery {
     #[serde(alias = "userId", alias = "userid", alias = "UserID")]
     pub(super) user_id: Option<String>,
     #[serde(alias = "isFavorite", alias = "isfavorite")]
@@ -306,13 +300,13 @@ struct ItemsQueryContext {
 }
 
 async fn try_execute_box_set_items_query(
-    state: &ApiState,
+    state: &Browse,
     ctx: ItemsQueryContext,
     parent: &ResolvedParent<'_>,
     q: &ItemsQuery,
     requested_item_ids: &RequestedItemIds,
     exclude_tokens: &[String],
-) -> ApiResult<Option<Value>> {
+) -> AppResult<Option<Value>> {
     let has_user_context = ctx.is_user_scoped || ctx.requested_user_id.is_some();
     let requested_ids = requested_item_ids.resources.as_slice();
     let parent_is_boxsets =
@@ -376,7 +370,7 @@ async fn try_execute_box_set_items_query(
     };
     let (items, total) = emby_catalog::collections::browse(
         state.catalog_access(),
-        &state.config.server_id,
+        &state.server_id,
         state.search_sort_flags().await,
         emby_catalog::collections::CollectionQuery {
             viewer_user_id: ctx.visibility_user_id,
@@ -407,11 +401,11 @@ async fn try_execute_box_set_items_query(
     reason = "subproject-3: decompose into emby-app"
 )]
 async fn execute_items_query(
-    state: &ApiState,
+    state: &Browse,
     ctx: ItemsQueryContext,
     parent: &ResolvedParent<'_>,
     q: &ItemsQuery,
-) -> ApiResult<Value> {
+) -> AppResult<Value> {
     let pool = &state.db;
     let recursive = q.recursive.unwrap_or(false);
     let has_user_context = ctx.is_user_scoped || ctx.requested_user_id.is_some();
@@ -423,24 +417,21 @@ async fn execute_items_query(
             is_root_items_request(q, recursive)
         }
     }) {
-        return Ok(root_items_response(
+        return root_items_response(
             state,
             ctx.visibility_user_id,
             has_user_context,
             root_mode,
             q,
         )
-        .await?
-        .0);
+        .await;
     }
     let parent_collection = parent.collection(state).await?;
     if parent_collection.is_none()
         && ctx.is_user_scoped
         && is_recursive_person_only_items_request(q, recursive)
     {
-        return Ok(user_person_only_items(state, ctx.visibility_user_id, q)
-            .await?
-            .0);
+        return user_person_only_items(state, ctx.visibility_user_id, q).await;
     }
     let requested_item_ids = parse_requested_item_ids(q.ids.as_deref())?;
     let requested_ids = requested_item_ids.resources.clone();
@@ -477,7 +468,7 @@ async fn execute_items_query(
             .map(|row| {
                 json!({
                     "Name": row.name,
-                    "ServerId": state.config.server_id,
+                    "ServerId": state.server_id,
                     "Id": row.id.to_string(),
                     "IsFolder": true,
                     "Type": "Playlist",
@@ -595,7 +586,7 @@ async fn execute_items_query(
             } else {
                 ItemProjection::Browse
             };
-            let (items, total) = crate::catalog::charts::evaluate_external_list_for_library(
+            let (items, total) = crate::browse::charts::evaluate_external_list_for_library(
                 state,
                 vlib.id,
                 vcfg.external_list_id,
@@ -681,10 +672,10 @@ async fn execute_items_query(
         ItemProjection::Browse
     };
     query.lite_projection =
-        crate::catalog::can_use_lite_projection_for(projection, q.fields.as_deref());
+        crate::browse::can_use_lite_projection_for(projection, q.fields.as_deref());
 
     let result = emby_db::repo::items::query_items(pool, &query).await?;
-    let server_id = state.config.server_id.as_str();
+    let server_id = state.server_id.as_str();
     let mut rows = result.items;
     sort_media_rows_by_requested_ids(&mut rows, &requested_ids);
     let mut items = rows_to_list_dtos_off_thread(
@@ -811,7 +802,7 @@ async fn execute_items_query(
         let (collections, _) = if include_requested_collections {
             emby_catalog::collections::browse(
                 state.catalog_access(),
-                &state.config.server_id,
+                &state.server_id,
                 state.search_sort_flags().await,
                 emby_catalog::collections::CollectionQuery {
                     viewer_user_id: ctx.visibility_user_id,
@@ -854,11 +845,11 @@ async fn execute_items_query(
     Ok(q.paged_items(items, result.total_count as i32))
 }
 
-pub(super) async fn query_items(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Query(mut q): Query<ItemsQuery>,
-) -> ApiResult<impl IntoResponse> {
+pub async fn query_items(
+    state: Browse,
+    auth: AuthenticatedUser,
+    mut q: ItemsQuery,
+) -> AppResult<Value> {
     // `LibraryId` is accepted by Emby's Items query surface but does not
     // restrict either the root browse or recursive result set. Drop it before
     // every downstream branch so it cannot subtly suppress virtual people or
@@ -869,7 +860,7 @@ pub(super) async fn query_items(
         && !auth.is_admin
         && auth.user_id != user_id
     {
-        return Err(ApiError::Forbidden(
+        return Err(AppError::Forbidden(
             "Cannot access another user's items".into(),
         ));
     }
@@ -885,32 +876,25 @@ pub(super) async fn query_items(
         &q,
     )
     .await?;
-    Ok(Json(value))
+    Ok(value)
 }
 
-pub(super) async fn get_item_counts(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Query(q): Query<ItemCountsQuery>,
-) -> ApiResult<axum::response::Response> {
+pub async fn get_item_counts(
+    state: Browse,
+    auth: AuthenticatedUser,
+    q: ItemCountsQuery,
+) -> AppResult<Value> {
     let user_id = parse_emby_query_user_id(q.user_id.as_deref())?;
     if let Some(user_id) = user_id
         && !auth.is_admin
         && auth.user_id != user_id
     {
-        return Err(ApiError::Forbidden(
+        return Err(AppError::Forbidden(
             "Cannot access another user's item counts".into(),
         ));
     }
     if q.is_favorite.is_some() && user_id.is_none() {
-        // The reference server reaches its SQLite layer without a user context and
-        // exposes this exact status, media type, and message.
-        return Ok((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            [(header::CONTENT_TYPE, "text/plain")],
-            "Exception of type 'SQLitePCL.pretty.SQLiteException' was thrown.",
-        )
-            .into_response());
+        return Err(AppError::FavoriteCountsWithoutUser);
     }
 
     let visibility_user_id = user_id.unwrap_or(auth.user_id);
@@ -920,7 +904,7 @@ pub(super) async fn get_item_counts(
     let policy_tags = access.policy_tags();
     let policy_inclusive = access.policy_inclusive();
     let admin_bypass = auth.is_admin && user_id.is_none();
-    let cache_key = if state.redis.is_some() {
+    let cache_key = if state.media_cache.has_store() {
         let favorite_scope = match q.is_favorite {
             Some(true) => "true",
             Some(false) => "false",
@@ -936,7 +920,7 @@ pub(super) async fn get_item_counts(
         cache_tags.dedup();
         format!(
             "item-counts:v2:{visibility_user_id}:admin={admin_bypass}:favorite={favorite_scope}:libraries={}:rating={:?}:tags={}:inc={policy_inclusive}",
-            crate::state::hash_sorted_id_list(&visible_libraries),
+            crate::browse::hash_sorted_id_list(&visible_libraries),
             rating_limit,
             serde_json::json!(cache_tags),
         )
@@ -948,59 +932,65 @@ pub(super) async fn get_item_counts(
     // per-key lock turns a cold Redis miss into one aggregate query instead
     // of making every concurrent login scan the same visible libraries.
     let value = state
-        .get_or_compute_user_media_read_json(visibility_user_id, &cache_key, ttl, || async {
-            let counts = emby_db::repo::items::count_by_type_for_user_in_libraries(
-                &state.db,
-                None,
-                Some(&visible_libraries),
-                user_id,
-                q.is_favorite,
-                rating_limit,
-                policy_tags,
-                policy_inclusive,
-            )
-            .await?;
-            let mut result = ItemCounts::default();
-            for (t, c) in counts {
-                match t.as_str() {
-                    "Movie" => result.movie_count = c as i32,
-                    "Series" => result.series_count = c as i32,
-                    "Episode" => result.episode_count = c as i32,
-                    "Audio" => result.song_count = c as i32,
-                    "MusicAlbum" => result.album_count = c as i32,
-                    "MusicArtist" => result.artist_count = c as i32,
-                    "MusicVideo" => result.music_video_count = c as i32,
-                    "Trailer" => result.trailer_count = c as i32,
-                    "BoxSet" => result.box_set_count = c as i32,
-                    "Book" => result.book_count = c as i32,
-                    _ => result.item_count += c as i32,
+        .media_cache
+        .get_or_compute_user_media_read_json::<_, _, AppError>(
+            visibility_user_id,
+            &cache_key,
+            ttl,
+            || async {
+                let counts = emby_db::repo::items::count_by_type_for_user_in_libraries(
+                    &state.db,
+                    None,
+                    Some(&visible_libraries),
+                    user_id,
+                    q.is_favorite,
+                    rating_limit,
+                    policy_tags,
+                    policy_inclusive,
+                )
+                .await?;
+                let mut result = ItemCounts::default();
+                for (t, c) in counts {
+                    match t.as_str() {
+                        "Movie" => result.movie_count = c as i32,
+                        "Series" => result.series_count = c as i32,
+                        "Episode" => result.episode_count = c as i32,
+                        "Audio" => result.song_count = c as i32,
+                        "MusicAlbum" => result.album_count = c as i32,
+                        "MusicArtist" => result.artist_count = c as i32,
+                        "MusicVideo" => result.music_video_count = c as i32,
+                        "Trailer" => result.trailer_count = c as i32,
+                        "BoxSet" => result.box_set_count = c as i32,
+                        "Book" => result.book_count = c as i32,
+                        _ => result.item_count += c as i32,
+                    }
                 }
-            }
-            result.box_set_count += visible_collection_count(
-                &state,
-                visibility_user_id,
-                admin_bypass,
-                q.is_favorite,
-                &[],
-            )
-            .await?;
-            serde_json::to_value(result).map_err(|error| {
-                ApiError::InternalError(format!("Cannot encode item counts: {error}"))
-            })
-        })
+                result.box_set_count += visible_collection_count(
+                    &state,
+                    visibility_user_id,
+                    admin_bypass,
+                    q.is_favorite,
+                    &[],
+                )
+                .await?;
+                serde_json::to_value(result).map_err(|error| {
+                    AppError::InternalError(format!("Cannot encode item counts: {error}"))
+                })
+            },
+        )
         .await?;
-    Ok(Json(value).into_response())
+    Ok(value)
 }
 
-pub(super) async fn get_item_prefixes(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Query(q): Query<ItemsQuery>,
-) -> ApiResult<impl IntoResponse> {
+pub async fn get_item_prefixes(
+    state: Browse,
+    auth: AuthenticatedUser,
+    q: ItemsQuery,
+) -> AppResult<Value> {
     let pool = &state.db;
     let user_id = parse_emby_query_user_id(q.user_id.as_deref())?.unwrap_or(auth.user_id);
     if !auth.is_admin && auth.user_id != user_id {
-        return Err(ApiError::Forbidden(
+        return Err(AppError::Forbidden(
             "Cannot access another user's item prefixes".into(),
         ));
     }
@@ -1026,7 +1016,7 @@ pub(super) async fn get_item_prefixes(
     .await?
     {
         ResolvedScope::Physical => {}
-        ResolvedScope::Empty => return Ok(Json(Value::Array(Vec::new())).into_response()),
+        ResolvedScope::Empty => return Ok(Value::Array(Vec::new())),
         ResolvedScope::Matched(vscope) => {
             let rows = emby_db::repo::taxonomy::list_name_prefixes_scoped(
                 pool,
@@ -1046,7 +1036,7 @@ pub(super) async fn get_item_prefixes(
                 .filter(|prefix| !prefix.is_empty())
                 .map(|prefix| json!({ "Name": prefix }))
                 .collect();
-            return Ok(Json(Value::Array(items)).into_response());
+            return Ok(Value::Array(items));
         }
     }
     let cache_key = || {
@@ -1055,56 +1045,46 @@ pub(super) async fn get_item_prefixes(
         format!("item-prefixes:{scope}:pinyin={use_pinyin_sort}")
     };
     let value = state
-        .get_or_compute_media_read_json(cache_key, Duration::from_secs(60), || async {
-            let rows = emby_db::repo::taxonomy::list_name_prefixes(
-                pool,
-                &access.visible_library_ids,
-                include_types.as_deref(),
-                parent_id,
-                recursive,
-                use_pinyin_sort,
-                access.parental_rating_limit,
-                access.policy_tags(),
-                access.policy_inclusive(),
-            )
-            .await?;
-            let items: Vec<Value> = rows
-                .into_iter()
-                .filter(|prefix| !prefix.is_empty())
-                .map(|prefix| json!({ "Name": prefix }))
-                .collect();
-            Ok(Value::Array(items))
-        })
+        .media_cache
+        .get_or_compute_media_read_json::<_, _, AppError>(
+            cache_key,
+            Duration::from_secs(60),
+            || async {
+                let rows = emby_db::repo::taxonomy::list_name_prefixes(
+                    pool,
+                    &access.visible_library_ids,
+                    include_types.as_deref(),
+                    parent_id,
+                    recursive,
+                    use_pinyin_sort,
+                    access.parental_rating_limit,
+                    access.policy_tags(),
+                    access.policy_inclusive(),
+                )
+                .await?;
+                let items: Vec<Value> = rows
+                    .into_iter()
+                    .filter(|prefix| !prefix.is_empty())
+                    .map(|prefix| json!({ "Name": prefix }))
+                    .collect();
+                Ok(Value::Array(items))
+            },
+        )
         .await?;
-    Ok(Json(value).into_response())
+    Ok(value)
 }
 
 /// Legacy Emby exposes this route but the current reference server always
 /// returns an empty JSON array, regardless of the optional query parameters.
 /// It is a GET-only endpoint; non-GET methods use the normal file-not-found
 /// response rather than Axum's automatic HEAD or 405 behavior.
-pub(super) async fn get_search_hints(
-    method: Method,
-    Extension(_auth): Extension<AuthenticatedUser>,
-    uri: OriginalUri,
-) -> Response {
-    if method == Method::GET {
-        return Json(Vec::<Value>::new()).into_response();
-    }
-    crate::router::fallback_handler(uri, method).await
-}
-
-pub(super) async fn get_items_intros(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-) -> ApiResult<impl IntoResponse> {
+pub async fn get_items_intros(state: Browse, auth: AuthenticatedUser) -> AppResult<Vec<Value>> {
     require_admin(&auth)?;
     let rows = emby_db::repo::items::list_episode_intros(&state.db).await?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|(id, path, start, end)| intro_debug_info(id, &path, start, end))
-            .collect::<Vec<_>>(),
-    ))
+    Ok(rows
+        .into_iter()
+        .map(|(id, path, start, end)| intro_debug_info(id, &path, start, end))
+        .collect::<Vec<_>>())
 }
 
 pub(super) fn intro_debug_info(id: i64, path: &str, start: i64, end: i64) -> Value {
@@ -1116,79 +1096,36 @@ pub(super) fn intro_debug_info(id: i64, path: &str, start: i64, end: i64) -> Val
     })
 }
 
-pub(super) async fn update_items_access(
-    Extension(auth): Extension<AuthenticatedUser>,
-    Json(body): Json<Value>,
-) -> ApiResult<impl IntoResponse> {
-    if auth.user_id.is_nil() {
-        return Err(emby_object_ref_error());
-    }
-
-    let user_id_values = body
-        .get("UserIds")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str);
-    for user_id in user_id_values {
-        Uuid::parse_str(user_id).map_err(|_| emby_guid_format_error())?;
-    }
-
-    // Emby keeps item-level share grants separate from library policy. Plain
-    // video-library items have no share state to update, so this route is a
-    // successful compatibility operation rather than a library-wide policy
-    // mutation. Library visibility remains exclusively controlled by the
-    // user policy endpoints.
-    Ok(StatusCode::NO_CONTENT)
-}
-
-pub(super) async fn leave_shared_item(
-    Extension(_auth): Extension<AuthenticatedUser>,
-) -> impl IntoResponse {
-    StatusCode::NO_CONTENT
-}
-
-pub(super) async fn require_existing_item_id(state: &ApiState, id: &str) -> ApiResult<i64> {
+pub(super) async fn require_existing_item_id(state: &Browse, id: &str) -> AppResult<i64> {
     let item_id =
-        parse_media_id(id).ok_or_else(|| ApiError::ValidationError("Invalid item ID".into()))?;
+        parse_media_id(id).ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
     emby_db::repo::items::get_by_id(&state.db, item_id)
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Item {id} not found")))?;
+        .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
     Ok(item_id)
 }
 
-pub(super) fn parse_item_resource_id(id: &str) -> ApiResult<i64> {
-    parse_media_id(id).ok_or_else(|| ApiError::ValidationError("Invalid item ID".into()))
+pub fn parse_item_resource_id(id: &str) -> AppResult<i64> {
+    parse_media_id(id).ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))
 }
 
-pub(super) async fn get_critic_reviews(Path(_id): Path<String>) -> ApiResult<impl IntoResponse> {
-    // The reference server currently treats critic reviews as an optional
-    // provider result: even malformed or unknown item IDs yield this empty
-    // envelope rather than an item-resolution error.
-    Ok(Json(empty_items_value()))
-}
-
-pub(super) async fn make_item_private(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path(id): Path<String>,
-) -> ApiResult<impl IntoResponse> {
+pub async fn make_item_private(
+    state: Browse,
+    auth: AuthenticatedUser,
+    id: String,
+) -> AppResult<()> {
     require_admin(&auth)?;
     set_item_public(&state, &id, false).await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
-pub(super) async fn make_item_public(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path(id): Path<String>,
-) -> ApiResult<impl IntoResponse> {
+pub async fn make_item_public(state: Browse, auth: AuthenticatedUser, id: String) -> AppResult<()> {
     require_admin(&auth)?;
     set_item_public(&state, &id, true).await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
-pub(super) async fn set_item_public(state: &ApiState, id: &str, is_public: bool) -> ApiResult<()> {
+pub(super) async fn set_item_public(state: &Browse, id: &str, is_public: bool) -> AppResult<()> {
     let uid = require_existing_item_id(state, id).await?;
     emby_db::repo::items::set_item_public(&state.db, uid, is_public).await?;
     state.media_cache.invalidate_media_read_cache().await;
@@ -1209,7 +1146,7 @@ pub(super) fn is_recursive_person_only_items_request(q: &ItemsQuery, recursive: 
 pub(super) fn sorted_projected_page(
     items: impl IntoIterator<Item = MixedItem>,
     q: &ItemsQuery,
-) -> ApiResult<Vec<Value>> {
+) -> AppResult<Vec<Value>> {
     let page = sorted_page(
         items,
         q.sort_by.as_deref(),
@@ -1219,7 +1156,7 @@ pub(super) fn sorted_projected_page(
     )
     .map(|(item, projection)| serde_json::to_value(item).map(|value| (value, projection)))
     .collect::<Result<Vec<_>, _>>()
-    .map_err(|error| ApiError::InternalError(format!("Item serialization failed: {error}")))?;
+    .map_err(|error| AppError::InternalError(format!("Item serialization failed: {error}")))?;
     Ok(super::projection::project_values(
         page.into_iter(),
         q.fields.as_deref(),
@@ -1230,10 +1167,10 @@ pub(super) fn sorted_projected_page(
 }
 
 pub(super) async fn user_person_only_items(
-    state: &ApiState,
+    state: &Browse,
     user_id: Uuid,
     q: &ItemsQuery,
-) -> ApiResult<Json<Value>> {
+) -> AppResult<Value> {
     let enable_chinese_search = state.search_sort_flags().await.enable_chinese_search;
     let mut query = ItemQuery {
         start_index: q.start_index.unwrap_or(0),
@@ -1268,21 +1205,21 @@ pub(super) async fn user_person_only_items(
         q.enable_image_types.as_deref(),
         q.image_type_limit,
     );
-    Ok(Json(q.paged_items(items, total as i32)))
+    Ok(q.paged_items(items, total as i32))
 }
 
-pub(super) async fn get_user_items(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path(user_id_str): Path<String>,
-    Query(mut q): Query<ItemsQuery>,
-) -> ApiResult<impl IntoResponse> {
+pub async fn get_user_items(
+    state: Browse,
+    auth: AuthenticatedUser,
+    user_id_str: String,
+    mut q: ItemsQuery,
+) -> AppResult<Value> {
     // See the unscoped route: Emby ignores this argument across the user
     // Items endpoint too, including recursive requests.
     q.library_id = None;
     let user_id = authorized_item_path_user_id(&auth, &user_id_str)?;
     let parent = ResolvedParent::new(q.parent_id.as_deref());
-    let mut cache_key = if state.redis.is_some() {
+    let mut cache_key = if state.media_cache.has_store() {
         let flags = state.search_sort_flags().await;
         user_items_page_cache_key(
             user_id,
@@ -1313,7 +1250,8 @@ pub(super) async fn get_user_items(
     let value = match cache_key.as_deref() {
         Some(cache_key) => {
             state
-                .get_or_compute_user_media_read_json(
+                .media_cache
+                .get_or_compute_user_media_read_json::<_, _, AppError>(
                     user_id,
                     cache_key,
                     Duration::from_secs(30),
@@ -1323,7 +1261,7 @@ pub(super) async fn get_user_items(
         }
         None => compute().await?,
     };
-    Ok(Json(value))
+    Ok(value)
 }
 
 pub(super) fn user_items_page_cache_key(
@@ -1372,12 +1310,12 @@ pub(super) fn user_items_page_cache_key(
 }
 
 async fn get_child_items_by_type(
-    state: &ApiState,
+    state: &Browse,
     auth: &AuthenticatedUser,
     user_id_str: &str,
     id_str: &str,
     item_type: &str,
-) -> ApiResult<Json<Vec<BaseItemDto>>> {
+) -> AppResult<Vec<BaseItemDto>> {
     let user_id = authorized_item_path_user_id(auth, user_id_str)?;
     let item_id = parse_item_resource_id(id_str)?;
     require_item_access(state.catalog_access(), user_id, item_id).await?;
@@ -1391,7 +1329,7 @@ async fn get_child_items_by_type(
     access.apply_to_item_query(&mut query);
     query.library_ids = None;
     let result = emby_db::repo::items::query_items(&state.db, &query).await?;
-    let server_id = state.config.server_id.as_str();
+    let server_id = state.server_id.as_str();
     let items: Vec<BaseItemDto> = result
         .items
         .into_iter()
@@ -1403,31 +1341,21 @@ async fn get_child_items_by_type(
             dto
         })
         .collect();
-    Ok(Json(items))
+    Ok(items)
 }
 
-pub(super) async fn get_local_trailers(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path((user_id_str, id_str)): Path<(String, String)>,
-) -> ApiResult<impl IntoResponse> {
+pub async fn get_local_trailers(
+    state: Browse,
+    auth: AuthenticatedUser,
+    (user_id_str, id_str): (String, String),
+) -> AppResult<Vec<BaseItemDto>> {
     get_child_items_by_type(&state, &auth, &user_id_str, &id_str, "Trailer").await
 }
 
-pub(super) async fn get_special_features(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path((user_id_str, id_str)): Path<(String, String)>,
-) -> ApiResult<impl IntoResponse> {
+pub async fn get_special_features(
+    state: Browse,
+    auth: AuthenticatedUser,
+    (user_id_str, id_str): (String, String),
+) -> AppResult<Vec<BaseItemDto>> {
     get_child_items_by_type(&state, &auth, &user_id_str, &id_str, "Clip").await
-}
-
-pub(super) async fn get_intros(
-    Extension(_auth): Extension<AuthenticatedUser>,
-    Path((user_id_str, id_str)): Path<(String, String)>,
-) -> ApiResult<impl IntoResponse> {
-    if Uuid::parse_str(&user_id_str).is_err() || !is_well_formed_media_id(&id_str) {
-        return Err(emby_guid_format_error());
-    }
-    Ok(Json(empty_items_value()))
 }

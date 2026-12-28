@@ -13,6 +13,7 @@ pub mod artwork;
 pub mod authentication;
 pub mod backup;
 pub mod bif;
+pub mod browse;
 pub mod clouddrive;
 pub mod cover_generator;
 pub mod discovery;

@@ -1,12 +1,10 @@
 //! MediaInfoService + LiveStreamsService route handlers.
 
-mod enrichment;
 mod playback;
 mod request;
 mod source;
 mod urls;
 
-use enrichment::*;
 use playback::*;
 use request::*;
 use source::*;
@@ -33,9 +31,8 @@ use crate::access::{parse_emby_query_user_id, require_item_with_permissions};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::parse_media_id;
 use crate::state::ApiState;
-use emby_app::media_probe::media_source_for_probe;
+
 use emby_catalog::item_dto::playback_media_sources_for_row;
-use emby_media::probe::media_info_facts_are_complete;
 
 pub fn router() -> Router<ApiState> {
     Router::new()

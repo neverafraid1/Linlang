@@ -16,12 +16,12 @@ use crate::access::{emby_guid_format_error, emby_object_ref_error};
 use crate::catalog::params::get_instant_mix;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
-use crate::state::ApiState;
+use emby_app::browse::lists::ListState;
 use emby_catalog::playlists::PlaylistEdit;
 use emby_catalog::projection::{ItemProjection, project_item_dto_with_image_options};
 use emby_dto::misc::{AddToPlaylistResult, PlaylistCreationResult};
 
-pub fn router() -> Router<ApiState> {
+pub fn router() -> Router<ListState> {
     Router::new()
         .route("/Playlists", post(create_playlist))
         .route("/Playlists/{id}/InstantMix", get(get_instant_mix))
@@ -75,7 +75,7 @@ struct CreatePlaylistBody {
 }
 
 async fn create_playlist(
-    State(state): State<crate::catalog::ListState>,
+    State(state): State<ListState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<CreatePlaylistQuery>,
     body: Option<Json<CreatePlaylistBody>>,
@@ -127,7 +127,7 @@ struct PlaylistItemsQuery {
 }
 
 async fn get_playlist_items(
-    State(state): State<crate::catalog::ListState>,
+    State(state): State<ListState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<PlaylistItemsQuery>,
@@ -191,7 +191,7 @@ struct AddItemsQuery {
 }
 
 async fn add_playlist_items(
-    State(state): State<crate::catalog::ListState>,
+    State(state): State<ListState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<AddItemsQuery>,
@@ -213,7 +213,7 @@ struct RemoveItemsQuery {
 }
 
 async fn remove_playlist_items(
-    State(state): State<crate::catalog::ListState>,
+    State(state): State<ListState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<RemoveItemsQuery>,
@@ -226,7 +226,7 @@ async fn remove_playlist_items(
 }
 
 async fn remove_playlist_items_post(
-    State(state): State<crate::catalog::ListState>,
+    State(state): State<ListState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<RemoveItemsQuery>,
@@ -278,7 +278,7 @@ async fn remove_playlist_items_post(
 }
 
 async fn move_playlist_item(
-    State(state): State<crate::catalog::ListState>,
+    State(state): State<ListState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, item_id, new_index)): Path<(String, String, i32)>,
 ) -> ApiResult<impl IntoResponse> {
@@ -329,7 +329,7 @@ fn parse_entry_id_list(value: Option<&str>) -> ApiResult<Vec<i64>> {
 }
 
 async fn get_add_to_playlist_info(
-    State(state): State<crate::catalog::ListState>,
+    State(state): State<ListState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(query): Query<AddToPlaylistInfoQuery>,

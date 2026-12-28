@@ -1,20 +1,16 @@
 //! TV folder counts/metadata, root library browsing, collections, playlists, and NextUp.
 
-pub use crate::catalog::{ItemListOptions, finalize_item_list};
+pub use crate::browse::ItemListOptions;
 mod roots;
-pub(in crate::routes::items) use roots::*;
+pub use roots::get_user_root;
+pub(in crate::browse::items) use roots::*;
 mod boxsets;
 #[cfg(test)]
-pub(super) use crate::catalog::parent::apply_library_item_type;
-pub(super) use crate::catalog::parent::{BoxSetParentScope, RootBrowseMode};
-pub(in crate::routes::items) use boxsets::*;
+pub(super) use crate::browse::parent::apply_library_item_type;
+pub(super) use crate::browse::parent::{BoxSetParentScope, RootBrowseMode};
+pub(in crate::browse::items) use boxsets::*;
 
-use crate::error::ApiResult;
-use axum::{
-    Json,
-    extract::{Extension, Path, State},
-    response::IntoResponse,
-};
+use crate::error::{AppError, AppResult};
 use emby_db::repo::items::ItemQuery;
 use serde_json::{Map, Value, json};
 use std::{
@@ -29,10 +25,10 @@ use super::query::{
     ItemsQuery, RequestedItemId, SystemRootItem, csv_values,
     external_list_filters_from_items_query, requested_is_folder, root_total_record_count,
 };
-use crate::access::{UserAccessContext, authorized_item_path_user_id, visible_library_ids};
-use crate::middleware::auth::AuthenticatedUser;
-use crate::state::ApiState;
-use emby_app::library_helpers::load_visible_libraries;
+use crate::authentication::AuthenticatedUser;
+use crate::browse::Browse;
+use crate::browse::access::{UserAccessContext, authorized_item_path_user_id, visible_library_ids};
+use crate::library_helpers::load_visible_libraries;
 use emby_catalog::libraries::library_primary_image_tags;
 
 pub(super) fn is_box_set_only_request(query: &ItemsQuery) -> bool {
@@ -58,9 +54,9 @@ pub(super) fn collection_type_is_allowed(query: &ItemsQuery) -> bool {
 }
 
 pub(super) async fn collections_requested_by_id(
-    state: &ApiState,
+    state: &Browse,
     requested_ids: &[i64],
-) -> ApiResult<Vec<emby_db::models::CollectionRow>> {
+) -> AppResult<Vec<emby_db::models::CollectionRow>> {
     if requested_ids.is_empty() {
         return Ok(Vec::new());
     }

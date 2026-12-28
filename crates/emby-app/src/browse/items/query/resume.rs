@@ -1,11 +1,11 @@
 use super::*;
 
-pub(in crate::routes::items) async fn get_resume_items(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path(user_id_str): Path<String>,
-    Query(q): Query<ItemsQuery>,
-) -> ApiResult<impl IntoResponse> {
+pub async fn get_resume_items(
+    state: Browse,
+    auth: AuthenticatedUser,
+    user_id_str: String,
+    q: ItemsQuery,
+) -> AppResult<Value> {
     let user_id = authorized_item_path_user_id(&auth, &user_id_str)?;
     let start = q.start_index.unwrap_or(0).max(0);
     let take = q.limit.unwrap_or(i64::MAX).max(0);
@@ -15,20 +15,20 @@ pub(in crate::routes::items) async fn get_resume_items(
         .map(|value| value.to_ascii_lowercase())
         .collect();
     if intersect_media_types(&mut include_types, q.media_types.as_deref(), true) {
-        return Ok(Json(empty_items_value()));
+        return Ok(empty_items_value());
     }
     let include_types_opt = (!include_types.is_empty()).then_some(include_types);
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
-    let cache_key = if state.redis.is_some() {
+    let cache_key = if state.media_cache.has_store() {
         let payload = serde_json::to_vec(&json!({
             "Query": &q,
-            "Libraries": crate::state::hash_sorted_id_list(&access.visible_library_ids),
+            "Libraries": crate::browse::hash_sorted_id_list(&access.visible_library_ids),
             "RatingLimit": access.parental_rating_limit,
             "TagPolicy": access.tag_visibility_policy.as_ref().map(|p| (p.inclusive, &p.tags)),
             "CanDownload": access.can_download,
         }))
         .map_err(|error| {
-            ApiError::InternalError(format!("Cannot encode resume-items cache key: {error}"))
+            AppError::InternalError(format!("Cannot encode resume-items cache key: {error}"))
         })?;
         format!(
             "resume-items:{user_id}:{}",
@@ -38,7 +38,8 @@ pub(in crate::routes::items) async fn get_resume_items(
         String::new()
     };
     let value = state
-        .get_or_compute_user_media_read_json(
+        .media_cache
+        .get_or_compute_user_media_read_json::<_, _, AppError>(
             user_id,
             &cache_key,
             Duration::from_secs(30),
@@ -77,5 +78,5 @@ pub(in crate::routes::items) async fn get_resume_items(
             },
         )
         .await?;
-    Ok(Json(value))
+    Ok(value)
 }

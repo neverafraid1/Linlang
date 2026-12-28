@@ -259,6 +259,16 @@ impl From<emby_app::AppError> for ApiError {
     fn from(error: emby_app::AppError) -> Self {
         use emby_app::AppError;
         match error {
+            AppError::MissingShow => {
+                Self::plain_text_status(StatusCode::NOT_FOUND, error.to_string())
+            }
+            AppError::FavoriteCountsWithoutUser => Self::plain_text_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Exception of type 'SQLitePCL.pretty.SQLiteException' was thrown.",
+            ),
+            AppError::InvalidBrowseFilter(message) => {
+                Self::plain_text_status(StatusCode::INTERNAL_SERVER_ERROR, message)
+            }
             AppError::NotFound(inner) => Self::NotFound(inner),
             AppError::Conflict(inner) => Self::Conflict(inner),
             AppError::StaleScrobbleBinding => ScrobbleClientError::StaleBinding.into(),

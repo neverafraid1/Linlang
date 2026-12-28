@@ -1,6 +1,5 @@
 //! Item deletion, version deletion, bulk deletion, DeleteInfo, and STRM deep delete.
 
-use super::query::{BulkMediaIdsQuery, csv_media_ids, parse_item_resource_id};
 use crate::access::emby_object_ref_error;
 use crate::error::{ApiError, ApiResult};
 use crate::middleware::auth::AuthenticatedUser;
@@ -12,6 +11,10 @@ use axum::{
     extract::{Extension, Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
+};
+use emby_app::browse::{
+    items::query::parse_item_resource_id,
+    params::{BulkMediaIdsQuery, csv_media_ids},
 };
 use emby_app::media_cleanup::{ContentDeletion, DeletionAction};
 impl axum::extract::FromRef<ApiState> for ContentDeletion {

@@ -1,12 +1,12 @@
 use super::*;
 
 /// GET /Items/{id}/Ancestors — 返回面包屑导航路径
-pub(super) async fn get_item_ancestors(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path(id): Path<String>,
-    Query(q): Query<BrowseQuery>,
-) -> ApiResult<impl IntoResponse> {
+pub async fn get_item_ancestors(
+    state: Browse,
+    auth: AuthenticatedUser,
+    id: String,
+    q: BrowseQuery,
+) -> AppResult<Vec<Value>> {
     let uid = parse_browse_resource_id(&id, "Invalid item ID")?;
     let item = require_item_access(state.catalog_access(), auth.user_id, uid).await?;
     let rows = emby_db::repo::items::get_ancestors(&state.db, uid).await?;
@@ -15,7 +15,7 @@ pub(super) async fn get_item_ancestors(
 
     let items = rows_to_list_dtos_with_server_id(
         rows,
-        Some(state.config.server_id.as_str()),
+        Some(state.server_id.as_str()),
         ItemProjection::Ancestor,
         q.fields.as_deref(),
     );
@@ -33,10 +33,10 @@ pub(super) async fn get_item_ancestors(
             anchor.path.as_deref(),
             anchor.is_folder,
             lib,
-            state.config.server_id.as_str(),
+            state.server_id.as_str(),
         );
     }
-    Ok(Json(items))
+    Ok(items)
 }
 
 fn trim_trailing_sep(path: &str) -> &str {

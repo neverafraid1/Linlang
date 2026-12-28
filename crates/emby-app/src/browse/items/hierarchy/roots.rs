@@ -1,6 +1,6 @@
 use super::*;
 
-pub(in crate::routes::items) fn is_root_items_request(query: &ItemsQuery, recursive: bool) -> bool {
+pub(in crate::browse::items) fn is_root_items_request(query: &ItemsQuery, recursive: bool) -> bool {
     !recursive
         && query.ids.is_none()
         && query
@@ -35,7 +35,7 @@ pub(in crate::routes::items) fn is_root_items_request(query: &ItemsQuery, recurs
 /// A user-scoped non-recursive request is a browse of the user's library
 /// roots. Emby ignores regular item filters in this shape; only an explicit
 /// child scope or `Ids` item selection turns it into an item query.
-pub(in crate::routes::items) fn is_user_root_items_request(
+pub(in crate::browse::items) fn is_user_root_items_request(
     query: &ItemsQuery,
     recursive: bool,
 ) -> bool {
@@ -45,7 +45,7 @@ pub(in crate::routes::items) fn is_user_root_items_request(
 /// The unscoped `/Items` root is made of `Folder` entries. `IncludeItemTypes`
 /// and `IsFolder` are evaluated against those synthetic roots after they have
 /// been built; an explicit include list takes precedence over excludes.
-pub(in crate::routes::items) fn filter_global_root_items(
+pub(in crate::browse::items) fn filter_global_root_items(
     items: &mut Vec<Value>,
     query: &ItemsQuery,
 ) {
@@ -80,7 +80,7 @@ pub(in crate::routes::items) fn filter_global_root_items(
     }
 }
 
-pub(in crate::routes::items) fn root_folder_total(total: i32, query: &ItemsQuery) -> i32 {
+pub(in crate::browse::items) fn root_folder_total(total: i32, query: &ItemsQuery) -> i32 {
     let mut representative_items = vec![json!({ "Type": "Folder" })];
     filter_global_root_items(&mut representative_items, query);
     if representative_items.is_empty() {
@@ -93,8 +93,8 @@ pub(in crate::routes::items) fn root_folder_total(total: i32, query: &ItemsQuery
 /// Projects the minimal DTO that Emby returns when a virtual root is selected
 /// through the unscoped `Ids` query. It is intentionally not the richer
 /// user-root detail DTO used by `/Users/{UserId}/Items/{Id}`.
-pub(in crate::routes::items) fn selected_system_root_items(
-    state: &ApiState,
+pub(in crate::browse::items) fn selected_system_root_items(
+    state: &Browse,
     requested_ids: &[RequestedItemId],
     query: &ItemsQuery,
 ) -> Vec<Value> {
@@ -108,7 +108,7 @@ pub(in crate::routes::items) fn selected_system_root_items(
             {
                 let mut item = Map::new();
                 item.insert("Name".into(), json!(root.name()));
-                item.insert("ServerId".into(), json!(state.config.server_id));
+                item.insert("ServerId".into(), json!(state.server_id));
                 item.insert("Id".into(), json!(root.id()));
                 item.insert("IsFolder".into(), json!(true));
                 item.insert("Type".into(), json!(root.item_type()));
@@ -131,7 +131,7 @@ pub(in crate::routes::items) fn selected_system_root_items(
     items
 }
 
-pub(in crate::routes::items) fn system_root_matches_items_query(
+pub(in crate::browse::items) fn system_root_matches_items_query(
     root: SystemRootItem,
     query: &ItemsQuery,
 ) -> bool {
@@ -158,13 +158,13 @@ pub(in crate::routes::items) fn system_root_matches_items_query(
         .any(|item_type| item_type.eq_ignore_ascii_case(root.item_type()))
 }
 
-pub(in crate::routes::items) async fn root_items_response(
-    state: &ApiState,
+pub(in crate::browse::items) async fn root_items_response(
+    state: &Browse,
     visibility_user_id: Uuid,
     requested_user_context: bool,
     root_mode: RootBrowseMode,
     q: &ItemsQuery,
-) -> ApiResult<Json<Value>> {
+) -> AppResult<Value> {
     let is_user_context = match root_mode {
         RootBrowseMode::Default => requested_user_context,
         RootBrowseMode::AggregateFolder => false,
@@ -191,15 +191,15 @@ pub(in crate::routes::items) async fn root_items_response(
         root_folder_total(total, q)
     };
     let total = root_total_record_count(q, total, items.len(), is_user_context);
-    Ok(Json(json!({
+    Ok(json!({
         "Items": items,
         "TotalRecordCount": total,
-    })))
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::routes::items) async fn root_folder_items(
-    state: &ApiState,
+pub(in crate::browse::items) async fn root_folder_items(
+    state: &Browse,
     visibility_user_id: Uuid,
     is_user_context: bool,
     include_user_data: bool,
@@ -209,9 +209,9 @@ pub(in crate::routes::items) async fn root_folder_items(
     enable_images: Option<bool>,
     enable_image_types: Option<&str>,
     image_type_limit: Option<i32>,
-) -> ApiResult<(Vec<Value>, i32)> {
+) -> AppResult<(Vec<Value>, i32)> {
     let requested_fields = requested_fields(fields);
-    let libraries = load_visible_libraries(&state.library_admin(), visibility_user_id).await?;
+    let libraries = load_visible_libraries(&state.libraries, visibility_user_id).await?;
     let total = libraries.len();
     let start = start_index.max(0) as usize;
     let take = limit
@@ -240,7 +240,7 @@ pub(in crate::routes::items) async fn root_folder_items(
     for library in page_libraries {
         let mut item = Map::new();
         item.insert("Name".into(), json!(library.name));
-        item.insert("ServerId".into(), json!(state.config.server_id));
+        item.insert("ServerId".into(), json!(state.server_id));
         item.insert("Id".into(), json!(library.id.to_string()));
         item.insert("IsFolder".into(), json!(true));
         item.insert(
@@ -304,12 +304,12 @@ pub(in crate::routes::items) async fn root_folder_items(
 }
 
 async fn count_virtual_library_children(
-    state: &ApiState,
+    state: &Browse,
     visibility_user_id: Uuid,
-    access: &crate::access::UserAccessContext,
+    access: &emby_catalog::access::UserAccessContext,
     library: &emby_db::models::LibraryRow,
     config: &emby_core::virtual_library::VirtualLibraryConfig,
-) -> ApiResult<i64> {
+) -> AppResult<i64> {
     let pool = &state.db;
     if config.mode == emby_core::virtual_library::VirtualLibraryMode::ExternalList {
         return Ok(
@@ -345,16 +345,17 @@ async fn count_virtual_library_children(
         .total_count)
 }
 
-pub(in crate::routes::items) async fn library_root_child_counts(
-    state: &ApiState,
+pub(in crate::browse::items) async fn library_root_child_counts(
+    state: &Browse,
     visibility_user_id: Uuid,
     libraries: &[emby_db::models::LibraryRow],
-) -> ApiResult<HashMap<i64, i64>> {
+) -> AppResult<HashMap<i64, i64>> {
     if libraries.is_empty() {
         return Ok(HashMap::new());
     }
     let access =
-        crate::access::UserAccessContext::load(state.catalog_access(), visibility_user_id).await?;
+        emby_catalog::access::UserAccessContext::load(state.catalog_access(), visibility_user_id)
+            .await?;
     let mut physical_libraries = Vec::new();
     let mut virtual_libraries = Vec::new();
     let mut boxsets_libraries = Vec::new();
@@ -381,36 +382,41 @@ pub(in crate::routes::items) async fn library_root_child_counts(
             cache_tags.sort();
             format!(
                 "library-root-child-counts:v2:{}:rating={:?}:tags={}:inc={}",
-                crate::state::hash_sorted_id_list(&library_ids),
+                crate::browse::hash_sorted_id_list(&library_ids),
                 policy.parental_rating_limit,
                 serde_json::json!(cache_tags),
                 policy.tag_blocking_mode_inclusive,
             )
         };
         let cached = state
-            .get_or_compute_media_read_json(cache_key, Duration::from_secs(60), || async {
-                let counts = emby_db::repo::items::get_library_root_entity_counts(
-                    &state.db,
-                    &library_ids,
-                    policy,
-                )
-                .await?;
-                Ok(Value::Object(
-                    physical_libraries
-                        .iter()
-                        .map(|library| {
-                            let (movies, series, roots) =
-                                counts.get(&library.id).copied().unwrap_or_default();
-                            let count = match library.r#type.as_str() {
-                                "movies" => movies,
-                                "tvshows" => series,
-                                _ => roots,
-                            };
-                            (library.id.to_string(), json!(count))
-                        })
-                        .collect(),
-                ))
-            })
+            .media_cache
+            .get_or_compute_media_read_json::<_, _, AppError>(
+                cache_key,
+                Duration::from_secs(60),
+                || async {
+                    let counts = emby_db::repo::items::get_library_root_entity_counts(
+                        &state.db,
+                        &library_ids,
+                        policy,
+                    )
+                    .await?;
+                    Ok(Value::Object(
+                        physical_libraries
+                            .iter()
+                            .map(|library| {
+                                let (movies, series, roots) =
+                                    counts.get(&library.id).copied().unwrap_or_default();
+                                let count = match library.r#type.as_str() {
+                                    "movies" => movies,
+                                    "tvshows" => series,
+                                    _ => roots,
+                                };
+                                (library.id.to_string(), json!(count))
+                            })
+                            .collect(),
+                    ))
+                },
+            )
             .await?;
         cached
             .as_object()
@@ -441,21 +447,21 @@ pub(in crate::routes::items) async fn library_root_child_counts(
 
 // ── 用户根目录 ────────────────────────────────────────────────
 
-pub(in crate::routes::items) async fn get_user_root(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path(user_id_str): Path<String>,
-) -> ApiResult<impl IntoResponse> {
+pub async fn get_user_root(
+    state: Browse,
+    auth: AuthenticatedUser,
+    user_id_str: String,
+) -> AppResult<Value> {
     let user_id = authorized_item_path_user_id(&auth, &user_id_str)?;
 
-    Ok(Json(user_root_item_value(&state, user_id).await?))
+    user_root_item_value(&state, user_id).await
 }
 
-pub(in crate::routes::items) async fn root_library_summary(
-    state: &ApiState,
+pub(in crate::browse::items) async fn root_library_summary(
+    state: &Browse,
     user_id: Uuid,
-) -> ApiResult<(usize, String)> {
-    let libs = load_visible_libraries(&state.library_admin(), user_id).await?;
+) -> AppResult<(usize, String)> {
+    let libs = load_visible_libraries(&state.libraries, user_id).await?;
     let date_created = libs
         .iter()
         .map(|lib| lib.created_at)
@@ -468,19 +474,19 @@ pub(in crate::routes::items) async fn root_library_summary(
 }
 
 async fn system_root_item_value(
-    state: &ApiState,
+    state: &Browse,
     user_id: Uuid,
     id: &str,
     name: &str,
     item_type: &str,
     presentation_seed: &str,
     display_seed: &str,
-) -> ApiResult<Value> {
+) -> AppResult<Value> {
     let (child_count, date_created) = root_library_summary(state, user_id).await?;
 
     Ok(json!({
         "Name": name,
-        "ServerId": state.config.server_id,
+        "ServerId": state.server_id,
         "Id": id,
         "Etag": stable_tag("root:etag"),
         "DateCreated": date_created,
@@ -510,10 +516,10 @@ async fn system_root_item_value(
     }))
 }
 
-pub(in crate::routes::items) async fn user_root_item_value(
-    state: &ApiState,
+pub(in crate::browse::items) async fn user_root_item_value(
+    state: &Browse,
     user_id: Uuid,
-) -> ApiResult<Value> {
+) -> AppResult<Value> {
     system_root_item_value(
         state,
         user_id,
@@ -526,10 +532,10 @@ pub(in crate::routes::items) async fn user_root_item_value(
     .await
 }
 
-pub(in crate::routes::items) async fn aggregate_root_item_value(
-    state: &ApiState,
+pub(in crate::browse::items) async fn aggregate_root_item_value(
+    state: &Browse,
     user_id: Uuid,
-) -> ApiResult<Value> {
+) -> AppResult<Value> {
     system_root_item_value(
         state,
         user_id,

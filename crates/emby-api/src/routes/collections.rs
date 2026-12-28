@@ -14,14 +14,14 @@ use crate::access::{
     emby_guid_format_error as collection_guid_error,
     emby_object_ref_error as collection_object_reference_error,
 };
-use crate::catalog::params::{BulkMediaIdsQuery, csv_media_ids};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
-use crate::state::ApiState;
+use emby_app::browse::lists::ListState;
+use emby_app::browse::params::{BulkMediaIdsQuery, csv_media_ids};
 use emby_catalog::collections::CollectionEdit;
 use emby_dto::misc::CollectionCreationResult;
 
-pub fn router() -> Router<ApiState> {
+pub fn router() -> Router<ListState> {
     Router::new()
         .route("/Collections", post(create_collection))
         .route(
@@ -42,7 +42,7 @@ struct CreateCollectionRequest {
 }
 
 async fn create_collection(
-    State(state): State<crate::catalog::ListState>,
+    State(state): State<ListState>,
     Extension(auth): Extension<AuthenticatedUser>,
     RawQuery(raw_query): RawQuery,
 ) -> ApiResult<impl IntoResponse> {
@@ -133,7 +133,7 @@ fn resolve_collection_item_ids(values: &[String]) -> ApiResult<Vec<i64>> {
 }
 
 async fn add_collection_items(
-    State(state): State<crate::catalog::ListState>,
+    State(state): State<ListState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<BulkMediaIdsQuery>,
@@ -146,7 +146,7 @@ async fn add_collection_items(
 }
 
 async fn remove_collection_items(
-    State(state): State<crate::catalog::ListState>,
+    State(state): State<ListState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<BulkMediaIdsQuery>,

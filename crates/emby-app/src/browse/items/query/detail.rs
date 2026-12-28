@@ -11,18 +11,18 @@ use emby_catalog::{
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
-pub(in crate::routes::items) struct UserItemDetailQuery {
-    pub(in crate::routes::items) fields: Option<String>,
+pub struct UserItemDetailQuery {
+    pub(in crate::browse::items) fields: Option<String>,
 }
 
-pub(in crate::routes::items) async fn get_user_item(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path((user_id_str, id_str)): Path<(String, String)>,
-    Query(detail_query): Query<UserItemDetailQuery>,
-) -> ApiResult<Response> {
+pub async fn get_user_item(
+    state: Browse,
+    auth: AuthenticatedUser,
+    (user_id_str, id_str): (String, String),
+    detail_query: UserItemDetailQuery,
+) -> AppResult<bytes::Bytes> {
     let pool = &state.db;
-    let server_id = state.config.server_id.as_str();
+    let server_id = state.server_id.as_str();
     let user_id = authorized_item_path_user_id(&auth, &user_id_str)?;
     let requested_fields = detail_query
         .fields
@@ -30,17 +30,17 @@ pub(in crate::routes::items) async fn get_user_item(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     match id_str.as_str() {
-        "1" => return Ok(Json(aggregate_root_item_value(&state, user_id).await?).into_response()),
-        "2" => return Ok(Json(user_root_item_value(&state, user_id).await?).into_response()),
+        "1" => return crate::browse::encode(aggregate_root_item_value(&state, user_id).await?),
+        "2" => return crate::browse::encode(user_root_item_value(&state, user_id).await?),
         _ => {}
     }
     let Some(resource_id) = parse_media_id(&id_str) else {
         if !is_well_formed_media_id(&id_str) {
-            return Err(emby_guid_format_error());
+            return Err(AppError::InvalidMediaId);
         }
-        return Err(ApiError::NotFound(format!("Item {id_str} not found")));
+        return Err(AppError::NotFound(format!("Item {id_str} not found")));
     };
-    let Some(kind) = resolve_media_resource_kind_cached(&state.resources(), resource_id).await?
+    let Some(kind) = resolve_media_resource_kind_cached(&state.resources, resource_id).await?
     else {
         if let Some(virtual_item) = emby_catalog::charts::virtual_item_detail_json(
             state.catalog_access(),
@@ -51,57 +51,56 @@ pub(in crate::routes::items) async fn get_user_item(
         )
         .await?
         {
-            return Ok(Json(virtual_item).into_response());
+            return crate::browse::encode(virtual_item);
         }
-        return Err(ApiError::NotFound(format!("Item {id_str} not found")));
+        return Err(AppError::NotFound(format!("Item {id_str} not found")));
     };
     let item_id = match kind {
         MediaResourceKind::MediaVersion => resource_id,
         MediaResourceKind::Collection => {
             let collection = collection_detail_item(&state, user_id, auth.is_admin, resource_id)
                 .await?
-                .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
-            return Ok(Json(collection).into_response());
+                .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
+            return crate::browse::encode(collection);
         }
         MediaResourceKind::Playlist => {
             let playlist = emby_catalog::playlists::playlist_detail_item(
                 state.catalog_access(),
-                &state.config.server_id,
+                &state.server_id,
                 user_id,
                 auth.is_admin,
                 resource_id,
             )
             .await?
-            .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
-            return Ok(Json(playlist).into_response());
+            .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
+            return crate::browse::encode(playlist);
         }
         MediaResourceKind::Library => {
             let library = library_detail_item(&state, user_id, resource_id)
                 .await?
-                .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
-            return Ok(Json(library).into_response());
+                .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
+            return crate::browse::encode(library);
         }
         MediaResourceKind::Person => {
             let mut dto = find_person_item_dto_for_user(people_context(&state), user_id, &id_str)
                 .await?
-                .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
+                .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
             attach_user_data(state.catalog_access(), &mut dto, user_id).await?;
-            return Ok(Json(project_item_dto_with_image_options(
+            return crate::browse::encode(project_item_dto_with_image_options(
                 dto,
                 ItemProjection::Detail,
                 requested_fields,
                 None,
                 None,
                 None,
-            ))
-            .into_response());
+            ));
         }
         MediaResourceKind::Genre => {
             let genre =
                 emby_catalog::taxonomy::genre_detail_item_by_id(pool, server_id, resource_id, true)
                     .await?
-                    .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
-            return Ok(Json(genre).into_response());
+                    .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
+            return crate::browse::encode(genre);
         }
     };
     // The shared DTO also uses this row. Carry both the global catalog epoch
@@ -111,14 +110,14 @@ pub(in crate::routes::items) async fn get_user_item(
     let cache_epoch = user_cache_epoch.0;
     let row = emby_db::repo::items::get_by_id(pool, item_id)
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
+        .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     require_item_row_access_with_context(state.catalog_access(), &access, &row).await?;
     let detail = DetailContext {
         db: pool,
         media_cache: &state.media_cache,
         server_id,
-        probes: &state,
+        probes: &state.probes,
     };
     let mut user_cache_key = user_item_detail_cache_key(item_id);
     let mut local_user_cache_key = local_user_item_detail_cache_key(user_id, item_id);
@@ -131,7 +130,8 @@ pub(in crate::routes::items) async fn get_user_item(
         local_user_cache_key.push_str(&suffix);
     }
     state
-        .user_media_response(
+        .media_cache
+        .user_media_bytes(
             user_id,
             Some(item_id),
             &user_cache_key,
@@ -139,6 +139,7 @@ pub(in crate::routes::items) async fn get_user_item(
             user_cache_epoch,
             ITEM_DETAIL_USER_CACHE_TTL,
             usize::MAX,
+            |error| AppError::InternalError(format!("Cannot encode media response: {error}")),
             || async {
                 let downloads_allowed = access.can_download;
                 let payload = if requested_fields.is_none()

@@ -1,10 +1,9 @@
-use super::download::*;
 use super::dto::*;
 use super::hierarchy::*;
 use super::people::*;
 use super::projection::*;
 use super::query::*;
-use emby_app::library_admin::edits::restore_item_credits;
+use crate::library_admin::edits::restore_item_credits;
 use emby_catalog::feeds::{latest_item_types, requested_resource_positions};
 use emby_catalog::item_dto::{
     normalize_people_for_item, public_person_id, rewrite_person_public_id,
@@ -194,17 +193,6 @@ fn tag_query_values_preserve_whitespace_but_not_empty_segments() {
     assert_eq!(
         csv_tag_values(Some("  noir ,drama,,  ")),
         vec!["  noir ", "drama", "  "]
-    );
-}
-
-#[test]
-fn download_disposition_matches_emby_path_encoding() {
-    let value = attachment_header("电影\n\"test\".mkv");
-    assert!(value.is_ascii());
-    assert!(!value.contains('\n'));
-    assert_eq!(
-        value,
-        "attachment; filename=\"%E7%94%B5%E5%BD%B1%0A%22test%22.mkv\""
     );
 }
 
@@ -811,7 +799,7 @@ fn server_collections_are_visible_but_other_users_private_collections_are_not() 
 
 #[test]
 fn catalog_cache_scope_sorts_without_normalizing_or_deduplicating_tags() {
-    use crate::access::{TagVisibilityPolicy, UserAccessContext};
+    use crate::browse::access::{TagVisibilityPolicy, UserAccessContext};
 
     let access = UserAccessContext {
         is_admin: false,
@@ -825,7 +813,7 @@ fn catalog_cache_scope_sorts_without_normalizing_or_deduplicating_tags() {
     };
     let types = ["series".into(), "movie".into(), "movie".into()];
     let scope = catalog_cache_key_fragment(&access, None, false, Some(&types));
-    let libraries = crate::state::hash_id_list(&[10, 30, 30]);
+    let libraries = crate::browse::hash_id_list(&[10, 30, 30]);
     assert_eq!(
         scope,
         format!(

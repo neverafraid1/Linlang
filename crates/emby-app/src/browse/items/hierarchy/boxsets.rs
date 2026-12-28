@@ -2,16 +2,16 @@ use super::*;
 
 /// Count through the same visibility and favorite filters as BoxSet browsing.
 /// A zero limit skips sorting, artwork and DTO projection.
-pub(in crate::routes::items) async fn visible_collection_count(
-    state: &ApiState,
+pub(in crate::browse::items) async fn visible_collection_count(
+    state: &Browse,
     viewer_user_id: Uuid,
     is_admin: bool,
     is_favorite: Option<bool>,
     collection_ids: &[i64],
-) -> ApiResult<i32> {
+) -> AppResult<i32> {
     let (_, total) = emby_catalog::collections::browse(
         state.catalog_access(),
-        &state.config.server_id,
+        &state.server_id,
         state.search_sort_flags().await,
         emby_catalog::collections::CollectionQuery {
             viewer_user_id,
@@ -37,15 +37,15 @@ pub(in crate::routes::items) async fn visible_collection_count(
     Ok(total)
 }
 
-pub(in crate::routes::items) async fn collection_detail_item(
-    state: &ApiState,
+pub(in crate::browse::items) async fn collection_detail_item(
+    state: &Browse,
     viewer_user_id: Uuid,
     is_admin: bool,
     collection_id: i64,
-) -> ApiResult<Option<Value>> {
+) -> AppResult<Option<Value>> {
     let (collections, _) = emby_catalog::collections::browse(
         state.catalog_access(),
-        &state.config.server_id,
+        &state.server_id,
         state.search_sort_flags().await,
         emby_catalog::collections::CollectionQuery {
             viewer_user_id,
@@ -71,11 +71,11 @@ pub(in crate::routes::items) async fn collection_detail_item(
     Ok(collections.into_iter().next())
 }
 
-pub(in crate::routes::items) async fn library_detail_item(
-    state: &ApiState,
+pub(in crate::browse::items) async fn library_detail_item(
+    state: &Browse,
     viewer_user_id: Uuid,
     library_id: i64,
-) -> ApiResult<Option<Value>> {
+) -> AppResult<Option<Value>> {
     let pool = &state.db;
     let visible = visible_library_ids(state.catalog_access(), viewer_user_id).await?;
     if !visible.contains(&library_id) {
@@ -93,7 +93,7 @@ pub(in crate::routes::items) async fn library_detail_item(
             .remove(&library.id)
             .unwrap_or(0);
     let mut item = emby_catalog::libraries::collection_folder_base_item(
-        &state.config.server_id,
+        &state.server_id,
         &library,
         primary_tag,
         true,
@@ -104,15 +104,15 @@ pub(in crate::routes::items) async fn library_detail_item(
     Ok(Some(item))
 }
 
-pub(in crate::routes::items) async fn collection_child_items(
-    state: &ApiState,
+pub(in crate::browse::items) async fn collection_child_items(
+    state: &Browse,
     collection: &emby_db::models::CollectionRow,
     access: &UserAccessContext,
     viewer_user_id: Uuid,
     is_admin: bool,
     q: &ItemsQuery,
     mut query: ItemQuery,
-) -> ApiResult<(Vec<Value>, i32)> {
+) -> AppResult<(Vec<Value>, i32)> {
     let pool = &state.db;
     let options = ItemListOptions {
         projection: ItemProjection::Browse,
@@ -140,7 +140,7 @@ pub(in crate::routes::items) async fn collection_child_items(
         if force_empty {
             return Ok((Vec::new(), 0));
         }
-        return crate::catalog::charts::evaluate_external_list_page(
+        return crate::browse::charts::evaluate_external_list_page(
             state,
             &ext_list,
             access,
@@ -161,4 +161,4 @@ pub(in crate::routes::items) async fn collection_child_items(
     Ok((items, result.total_count as i32))
 }
 
-pub(in crate::routes::items) use emby_catalog::collections::BoxSetBrowseFilters;
+pub(in crate::browse::items) use emby_catalog::collections::BoxSetBrowseFilters;

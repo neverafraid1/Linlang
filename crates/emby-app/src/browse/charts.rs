@@ -1,6 +1,6 @@
 //! Emby list options and HTTP projection for external charts.
 use super::ItemListOptions;
-use crate::{ApiResult, state::ApiState};
+use crate::{AppResult, browse::Browse};
 use emby_catalog::{
     access::UserAccessContext,
     charts::{
@@ -14,14 +14,14 @@ use emby_db::models::ExternalListRow;
 use serde_json::Value;
 use uuid::Uuid;
 pub(crate) async fn evaluate_external_list_for_library(
-    state: &ApiState,
+    state: &Browse,
     library_id: i64,
     external_list_id: Option<i64>,
     access: &UserAccessContext,
     user_id: Uuid,
     filters: &ExternalListEvalFilters<'_>,
     options: ItemListOptions<'_>,
-) -> ApiResult<(Vec<Value>, i32)> {
+) -> AppResult<(Vec<Value>, i32)> {
     let pool = &state.db;
     let Some(list) = resolve_external_list_for_library(pool, library_id, external_list_id).await?
     else {
@@ -43,14 +43,14 @@ pub(crate) async fn evaluate_external_list_for_library(
 }
 
 pub(crate) async fn evaluate_external_list_page(
-    state: &ApiState,
+    state: &Browse,
     list: &ExternalListRow,
     access: &UserAccessContext,
     user_id: Uuid,
     filters: &ExternalListEvalFilters<'_>,
     options: ItemListOptions<'_>,
     visible_physical_ids: &[i64],
-) -> ApiResult<(Vec<Value>, i32)> {
+) -> AppResult<(Vec<Value>, i32)> {
     let (entries, total, preloaded) = select_chart_page(
         &state.db,
         list,
@@ -67,17 +67,17 @@ pub(crate) async fn evaluate_external_list_page(
 }
 
 async fn project_chart_page(
-    state: &ApiState,
+    state: &Browse,
     user_id: Uuid,
     access: &UserAccessContext,
     preloaded: Option<&ListUserData>,
     page_entries: Vec<ChartEntry>,
     options: ItemListOptions<'_>,
-) -> ApiResult<Vec<Value>> {
+) -> AppResult<Vec<Value>> {
     let mut local_indices = Vec::new();
     let mut local_rows = Vec::new();
     let mut slots: Vec<Option<Value>> = vec![None; page_entries.len()];
-    let server_id = state.config.server_id.as_str();
+    let server_id = state.server_id.as_str();
     let include_user_data = options.enable_user_data != Some(false);
     for (slot_idx, entry) in page_entries.into_iter().enumerate() {
         if let ChartEntry::Virtual(item) = entry {

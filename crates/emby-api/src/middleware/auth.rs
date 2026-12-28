@@ -23,19 +23,7 @@ use emby_app::runtime::AppState;
 use serde_json::json;
 use tracing::debug;
 
-/// Information about the authenticated user, injected into request extensions.
-#[derive(Debug, Clone)]
-pub struct AuthenticatedUser {
-    pub user_id: uuid::Uuid,
-    pub user_name: Option<String>,
-    pub is_admin: bool,
-    pub is_api_key: bool,
-    pub device_id: String,
-    pub client_name: Option<String>,
-    pub token: String,
-    pub session_id: String,
-}
-
+pub use emby_app::authentication::AuthenticatedUser;
 /// Parsed Emby authorization header fields.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct EmbyAuthHeader {

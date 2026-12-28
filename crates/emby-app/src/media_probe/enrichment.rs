@@ -1,10 +1,48 @@
-use super::*;
+use crate::{
+    AppResult,
+    media_probe::media_source_for_probe,
+    runtime::{JobRuntime, RuntimeConfigStore},
+};
+use emby_core::concurrency::{InflightClaimSet, KeyedAsyncLocks};
+use emby_media::probe::media_info_facts_are_complete;
+use serde_json::Value;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct PlaybackProbes {
+    db: emby_db::PgPool,
+    runtime_config: Arc<RuntimeConfigStore>,
+    data_dir: std::path::PathBuf,
+    media_cache: emby_catalog::MediaReadCache,
+    pending: Arc<InflightClaimSet<i64>>,
+    locks: Arc<KeyedAsyncLocks<i64>>,
+    probe_semaphore: Arc<tokio::sync::Semaphore>,
+    jobs: JobRuntime,
+}
+impl PlaybackProbes {
+    pub(crate) fn new(app: &crate::runtime::AppState) -> Self {
+        Self {
+            db: app.db.clone(),
+            runtime_config: app.runtime_config.clone(),
+            data_dir: app.config.data_dir.clone(),
+            media_cache: app.media_cache.clone(),
+            pending: Arc::new(InflightClaimSet::new()),
+            locks: Arc::new(KeyedAsyncLocks::default()),
+            probe_semaphore: app.budget.probe_semaphore.clone(),
+            jobs: app.jobs.clone(),
+        }
+    }
+    pub async fn hydrate(&self, rows: &mut [emby_db::models::MediaItemRow]) {
+        let checked = hydrate_strm_mediainfo_sidecars_inline(self, rows).await;
+        queue_probes(self, rows, checked);
+    }
+}
 
 /// Queue missing media-info probes without holding the caller open. Emby
 /// returns the current item immediately and fills technical facts in the
 /// background; this is important for remote STRM files where ffprobe may wait
 /// on a cloud drive.
-impl emby_catalog::detail::MediaProbeQueue for ApiState {
+impl emby_catalog::detail::MediaProbeQueue for PlaybackProbes {
     fn queue_missing(&self, rows: &[emby_db::models::MediaItemRow]) {
         queue_probes(self, rows, Default::default());
     }
@@ -12,19 +50,18 @@ impl emby_catalog::detail::MediaProbeQueue for ApiState {
 
 type CheckedSidecars = std::collections::HashMap<i64, String>;
 
-pub(super) fn queue_probes(
-    state: &ApiState,
+fn queue_probes(
+    state: &PlaybackProbes,
     rows: &[emby_db::models::MediaItemRow],
     mut checked: CheckedSidecars,
 ) {
-    use std::sync::Arc;
     let affected_ids = std::cell::OnceCell::<Arc<[i64]>>::new();
     for row in rows {
         let item_id = row.id;
         if !media_info_is_missing(row) {
             continue;
         }
-        let Some(probe_claim) = state.try_claim_media_info_probe(item_id) else {
+        let Some(probe_claim) = state.pending.try_claim(item_id) else {
             continue;
         };
         let state = state.clone();
@@ -33,7 +70,8 @@ pub(super) fn queue_probes(
             .and_then(|target| Some((row.path.as_deref()?.trim().to_owned(), target)));
         let affected_ids =
             Arc::clone(affected_ids.get_or_init(|| rows.iter().map(|row| row.id).collect()));
-        tokio::spawn(async move {
+        let jobs = state.jobs.clone();
+        if let Err(error)=jobs.spawn_owned(async move {
             let _probe_claim = probe_claim;
             match probe_media_info_on_demand(&state, item_id, checked).await {
                 Ok(true) => {
@@ -50,7 +88,7 @@ pub(super) fn queue_probes(
                     tracing::warn!(item_id = %item_id, error = %error, "Background media probe failed")
                 }
             }
-        });
+        }) {tracing::debug!(%error, "Skipping media probes during shutdown");break;}
     }
 }
 
@@ -118,11 +156,11 @@ fn media_info_is_missing(row: &emby_db::models::MediaItemRow) -> bool {
 /// for items with missing technical metadata. Because the sidecar is a tiny
 /// local JSON file, this returns complete MediaStreams/RunTimeTicks on the very
 /// first `PlaybackInfo` call without opening the media file or remote stream.
-pub(super) async fn hydrate_strm_mediainfo_sidecars_inline(
-    state: &ApiState,
+async fn hydrate_strm_mediainfo_sidecars_inline(
+    state: &PlaybackProbes,
     rows: &mut [emby_db::models::MediaItemRow],
 ) -> CheckedSidecars {
-    use emby_app::media_probe::SidecarLookup;
+    use crate::media_probe::SidecarLookup;
     let mut checked = CheckedSidecars::new();
     let prefer_sidecar = state
         .runtime_config
@@ -133,7 +171,7 @@ pub(super) async fn hydrate_strm_mediainfo_sidecars_inline(
     if !prefer_sidecar {
         return checked;
     }
-    let data_dir = state.config.data_dir.clone();
+    let data_dir = state.data_dir.clone();
     let mut hydrated_any = false;
     for row in rows.iter_mut() {
         if !media_info_is_missing(row) {
@@ -151,7 +189,7 @@ pub(super) async fn hydrate_strm_mediainfo_sidecars_inline(
             Ok(Some(source)) => source.as_ffmpeg_input(),
             _ => continue,
         };
-        let probe_result = match emby_app::media_probe::lookup_sidecar(
+        let probe_result = match crate::media_probe::lookup_sidecar(
             std::path::Path::new(media_path),
             &target,
             Some(&data_dir),
@@ -167,7 +205,7 @@ pub(super) async fn hydrate_strm_mediainfo_sidecars_inline(
             }
             SidecarLookup::Retry => continue,
         };
-        let item_lock = state.media_info_probe_lock(row.id);
+        let item_lock = state.locks.lock_for(row.id);
         let _item_guard = item_lock.lock().await;
         match persist_probe_result(state, row, &probe_result).await {
             Ok(()) => {
@@ -200,10 +238,10 @@ pub(super) async fn hydrate_strm_mediainfo_sidecars_inline(
 }
 
 async fn persist_probe_result(
-    state: &ApiState,
+    state: &PlaybackProbes,
     current: &emby_db::models::MediaItemRow,
-    probe_result: &emby_app::media_probe::ProbeResult,
-) -> ApiResult<()> {
+    probe_result: &crate::media_probe::ProbeResult,
+) -> AppResult<()> {
     probe_result.persist(&state.db, current.id).await?;
     tracing::info!(item_id = %current.id, name = %current.name, "Probed missing media info on demand");
 
@@ -211,15 +249,15 @@ async fn persist_probe_result(
 }
 
 async fn probe_media_info_on_demand(
-    state: &ApiState,
+    state: &PlaybackProbes,
     item_id: i64,
     checked: Option<(String, String)>,
-) -> ApiResult<bool> {
+) -> AppResult<bool> {
     // PlaybackInfo is commonly requested more than once while a client opens
     // an item.  Serialize probes for this item, then re-read after waiting so
     // followers reuse the first request's persisted result instead of opening
     // the same local file or remote STRM target again.
-    let item_lock = state.media_info_probe_lock(item_id);
+    let item_lock = state.locks.lock_for(item_id);
     let _item_guard = item_lock.lock().await;
 
     let Some(current) = emby_db::repo::items::get_by_id(&state.db, item_id).await? else {
@@ -240,11 +278,11 @@ async fn probe_media_info_on_demand(
         )
     };
     let Some(resolved) =
-        emby_app::media_probe::resolve_media_probe(emby_app::media_probe::MediaProbeRequest {
-            intent: emby_app::media_probe::ProbeIntent::Playback,
+        crate::media_probe::resolve_media_probe(crate::media_probe::MediaProbeRequest {
+            intent: crate::media_probe::ProbeIntent::Playback,
             source: &source,
             media_path: current.path.as_deref().map(std::path::Path::new),
-            data_dir: &state.config.data_dir,
+            data_dir: &state.data_dir,
             prefer_sidecar: prefer_sidecar
                 && !checked.is_some_and(|(path, target)| {
                     current.path.as_deref().map(str::trim) == Some(path.as_str())
@@ -254,7 +292,7 @@ async fn probe_media_info_on_demand(
             allow_live_probe: true,
             allow_remote_strm_probe: true,
             remote_strm_interval_ms: 0,
-            probe_semaphore: &state.budget.probe_semaphore,
+            probe_semaphore: &state.probe_semaphore,
             background_cpu_budget: None,
             background_probe_gate: None,
             remote_strm_throttle: None,
@@ -271,4 +309,13 @@ async fn probe_media_info_on_demand(
     }
     persist_probe_result(state, &current, &resolved).await?;
     Ok(true)
+}
+
+#[test]
+fn media_info_completeness_allows_remote_av_without_size() {
+    assert!(media_info_facts_are_complete(false, 1024, true));
+    assert!(!media_info_facts_are_complete(false, 0, true));
+    assert!(!media_info_facts_are_complete(false, 1024, false));
+    assert!(media_info_facts_are_complete(true, 0, true));
+    assert!(!media_info_facts_are_complete(true, 0, false));
 }

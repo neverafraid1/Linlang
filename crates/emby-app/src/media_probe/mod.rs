@@ -161,3 +161,6 @@ fn generate_source_id(input: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+mod enrichment;
+pub use enrichment::PlaybackProbes;

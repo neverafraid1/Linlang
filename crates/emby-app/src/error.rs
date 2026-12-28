@@ -4,6 +4,12 @@ pub type AppResult<T> = Result<T, AppError>;
 
 #[derive(Debug, Error)]
 pub enum AppError {
+    #[error("{0}")]
+    InvalidBrowseFilter(String),
+    #[error("Favorite counts require a user")]
+    FavoriteCountsWithoutUser,
+    #[error("找不到所请求的项目。可能已从服务器中删除了。")]
+    MissingShow,
     #[error("远程图片下载超时")]
     RemoteImageTimeout,
     #[error("{0}")]

@@ -1,6 +1,6 @@
 //! Request-scoped parent dispatch and browse scope.
 
-use crate::error::{ApiError, ApiResult};
+use crate::error::{AppError, AppResult};
 use emby_core::{state::MediaResourceKind, virtual_library::VirtualLibraryConfig};
 use emby_db::{
     models::{CollectionRow, LibraryRow},
@@ -40,11 +40,11 @@ pub(crate) fn apply_library_item_type(query: &mut ItemQuery, library_type: &str,
 }
 
 use crate::{
-    access::{emby_guid_format_error, visible_library_ids},
+    browse::Browse,
+    browse::access::visible_library_ids,
     resource_ids::{
         NONEXISTENT_MEDIA_ID, parse_optional_parent_id, resolve_media_resource_kind_cached,
     },
-    state::ApiState,
 };
 
 /// Keep the resource kind and library lookup (including confirmed misses)
@@ -64,18 +64,18 @@ impl<'a> ResolvedParent<'a> {
         }
     }
 
-    fn cached_kind(&self, state: &ApiState, id: i64) -> Option<MediaResourceKind> {
+    fn cached_kind(&self, state: &Browse, id: i64) -> Option<MediaResourceKind> {
         self.kind
             .get()
             .copied()
             .unwrap_or_else(|| state.media_cache.cached_media_resource_kind(id))
     }
 
-    async fn kind(&self, state: &ApiState, id: i64) -> ApiResult<Option<MediaResourceKind>> {
+    async fn kind(&self, state: &Browse, id: i64) -> AppResult<Option<MediaResourceKind>> {
         let kind = self
             .kind
             .get_or_try_init(|| async {
-                resolve_media_resource_kind_cached(&state.resources(), id).await
+                resolve_media_resource_kind_cached(&state.resources, id).await
             })
             .await?;
         Ok(*kind)
@@ -83,13 +83,13 @@ impl<'a> ResolvedParent<'a> {
 
     pub(crate) async fn library(
         &self,
-        state: &ApiState,
-    ) -> ApiResult<Option<&(LibraryRow, Option<VirtualLibraryConfig>)>> {
+        state: &Browse,
+    ) -> AppResult<Option<&(LibraryRow, Option<VirtualLibraryConfig>)>> {
         let value = self
             .library
             .get_or_try_init(|| async {
                 let Some(id) = parse_optional_parent_id(self.raw)? else {
-                    return Ok::<_, ApiError>(None);
+                    return Ok::<_, AppError>(None);
                 };
                 if id == NONEXISTENT_MEDIA_ID
                     || self
@@ -111,7 +111,7 @@ impl<'a> ResolvedParent<'a> {
         Ok(value.as_ref())
     }
 
-    pub(crate) async fn collection(&self, state: &ApiState) -> ApiResult<Option<CollectionRow>> {
+    pub(crate) async fn collection(&self, state: &Browse) -> AppResult<Option<CollectionRow>> {
         let Some(id) = parse_optional_parent_id(self.raw)? else {
             return Ok(None);
         };
@@ -127,11 +127,11 @@ impl<'a> ResolvedParent<'a> {
 }
 
 pub(crate) async fn apply_parent_or_library_filter_detailed<'a>(
-    state: &ApiState,
+    state: &Browse,
     query: &mut ItemQuery,
     parent: &'a ResolvedParent<'_>,
     recursive: bool,
-) -> ApiResult<Option<(&'a LibraryRow, Option<&'a VirtualLibraryConfig>)>> {
+) -> AppResult<Option<(&'a LibraryRow, Option<&'a VirtualLibraryConfig>)>> {
     let Some(parsed) = parse_optional_parent_id(parent.raw)? else {
         return Ok(None);
     };
@@ -155,7 +155,6 @@ pub(crate) async fn apply_parent_or_library_filter_detailed<'a>(
     ) && let Some(parent) = emby_db::repo::items::get_by_id(&state.db, parsed).await?
     {
         state
-            .inner
             .media_cache
             .cache_media_resource_kind(parsed, MediaResourceKind::MediaVersion);
         if recursive {
@@ -188,28 +187,14 @@ pub(crate) async fn apply_parent_or_library_filter_detailed<'a>(
     Ok(None)
 }
 
-pub async fn apply_parent_or_library_filter(
-    state: &ApiState,
-    query: &mut ItemQuery,
-    id: &str,
-    recursive: bool,
-) -> ApiResult<Option<String>> {
-    let parent = ResolvedParent::new(Some(id));
-    Ok(
-        apply_parent_or_library_filter_detailed(state, query, &parent, recursive)
-            .await?
-            .map(|(lib, _)| lib.r#type.clone()),
-    )
-}
-
 /// Resolves the root-browse behavior of a non-recursive `ParentId` without
 /// confusing Emby's virtual root IDs with a persisted media ID. An unknown
 /// numeric or UUID parent is a root browse on Emby; a non-resource token is a
 /// GUID parse failure. Existing persisted parents remain normal child scopes.
 pub(crate) async fn root_browse_mode(
-    state: &ApiState,
+    state: &Browse,
     parent: &ResolvedParent<'_>,
-) -> ApiResult<Option<RootBrowseMode>> {
+) -> AppResult<Option<RootBrowseMode>> {
     let Some(raw_parent_id) = parent.raw else {
         return Ok(Some(RootBrowseMode::Default));
     };
@@ -227,7 +212,7 @@ pub(crate) async fn root_browse_mode(
     }
     let parsed = parent_id
         .parse::<i64>()
-        .map_err(|_| emby_guid_format_error())?;
+        .map_err(|_| AppError::InvalidMediaId)?;
     if parsed <= 0 {
         return Ok(Some(RootBrowseMode::Default));
     }
@@ -247,10 +232,10 @@ pub(crate) async fn root_browse_mode(
 /// library. Returns `Ok(Some(accessible))` when it IS a `boxsets` library, or
 /// `Ok(None)` otherwise.
 pub(crate) async fn resolve_boxsets_library_parent(
-    state: &ApiState,
+    state: &Browse,
     parent: &ResolvedParent<'_>,
     viewer_user_id: Uuid,
-) -> ApiResult<Option<bool>> {
+) -> AppResult<Option<bool>> {
     let Some((lib, _)) = parent.library(state).await? else {
         return Ok(None);
     };
@@ -265,10 +250,10 @@ pub(crate) async fn resolve_boxsets_library_parent(
 /// browsing the Collections tab inside a specific media library returns only
 /// collections that contain at least one visible item from that library.
 pub(crate) async fn resolve_box_set_parent_scope(
-    state: &ApiState,
+    state: &Browse,
     parent: &ResolvedParent<'_>,
     viewer_user_id: Uuid,
-) -> ApiResult<BoxSetParentScope> {
+) -> AppResult<BoxSetParentScope> {
     let Some(raw) = parent.raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(BoxSetParentScope::AllVisible);
     };
@@ -296,7 +281,8 @@ pub(crate) async fn resolve_box_set_parent_scope(
     }
     if let Some(config) = config {
         let access =
-            crate::access::UserAccessContext::load(state.catalog_access(), viewer_user_id).await?;
+            emby_catalog::access::UserAccessContext::load(state.catalog_access(), viewer_user_id)
+                .await?;
         use emby_catalog::virtual_libraries::ResolvedScope;
         let ResolvedScope::Matched(vscope) =
             emby_catalog::virtual_libraries::matched_scope_for_library(

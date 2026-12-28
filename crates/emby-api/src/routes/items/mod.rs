@@ -2,16 +2,9 @@
 
 mod delete;
 mod download;
-mod dto;
-mod hierarchy;
-mod people;
-use emby_catalog::projection;
 mod query;
 mod update;
 mod user_data;
-
-#[cfg(test)]
-mod tests;
 
 use axum::{
     Router,
@@ -22,25 +15,11 @@ use crate::router::fallback_handler;
 use crate::state::ApiState;
 
 use crate::catalog::params::get_instant_mix;
-pub use crate::catalog::parent::apply_parent_or_library_filter;
-pub use dto::{
-    display_media_source_name, normalize_media_streams, row_to_dto, row_to_dto_with_server_id,
-};
-pub use hierarchy::{ItemListOptions, finalize_item_list};
-pub use projection::{
-    ItemProjection, apply_image_options_to_values, project_item_dto,
-    project_item_dto_with_image_options, project_items_with_image_options,
-};
-pub use user_data::{
-    apply_user_download_policy_to_items, attach_user_data_to_items, default_user_data_json,
-    default_user_data_with_favorite, played_percentage, user_data_json,
-};
-
 use delete::{
     bulk_delete_items, bulk_delete_items_post, delete_item, delete_item_version, get_delete_info,
 };
 use download::{download_item, file_item};
-use hierarchy::get_user_root;
+use query::get_user_root;
 use query::{
     get_critic_reviews, get_intros, get_item_counts, get_item_prefixes, get_items_intros,
     get_latest_items, get_local_trailers, get_resume_items, get_search_hints, get_special_features,

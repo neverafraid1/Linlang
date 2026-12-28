@@ -193,14 +193,14 @@ fn build_api_routes(state: &ApiState) -> Router<ApiState> {
             state.backup_operation.clone(),
             state.server_control_tx.clone(),
         )))
-        .merge(routes::playlists::router())
-        .merge(routes::collections::router())
+        .merge(routes::playlists::router().with_state(state.lists()))
+        .merge(routes::collections::router().with_state(state.lists()))
         .merge(routes::devices::router().with_state(state.devices(
             state.session_updates.clone(),
             state.transcode_manager.clone(),
         )))
         .merge(routes::display::router().with_state(state.accounts()))
-        .merge(routes::views::router())
+        .merge(routes::views::router().with_state(state.browse.clone()))
         .merge(routes::media_info::router())
         .merge(routes::environment::router())
         .merge(routes::notifications::router().with_state(state.webhooks.clone()))

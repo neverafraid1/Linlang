@@ -55,10 +55,7 @@ pub(crate) fn server_feature_denied_message(name: &str, feature: &str) -> String
 }
 
 pub fn require_admin(auth: &AuthenticatedUser) -> ApiResult<()> {
-    if !auth.is_admin {
-        return Err(ApiError::Forbidden("Admin access required".into()));
-    }
-    Ok(())
+    emby_app::authentication::require_admin(auth).map_err(Into::into)
 }
 
 fn parse_forwarded_ip_list<'a>(
@@ -302,28 +299,19 @@ pub fn emby_object_ref_error() -> ApiError {
 /// value that is not a GUID reaches Emby's GUID parser and produces its plain
 /// text 500 rather than the API validation envelope.
 pub fn parse_emby_query_user_id(requested: Option<&str>) -> ApiResult<Option<Uuid>> {
-    requested
-        .filter(|value| !value.is_empty())
-        .map(parse_emby_path_user_id)
-        .transpose()
+    emby_app::browse::access::parse_emby_query_user_id(requested).map_err(Into::into)
 }
 
 /// Parses a required user identifier from an Emby URL path.
 pub fn parse_emby_path_user_id(value: &str) -> ApiResult<Uuid> {
-    Uuid::parse_str(value).map_err(|_| emby_guid_format_error())
+    emby_app::browse::access::parse_emby_path_user_id(value).map_err(Into::into)
 }
 
 pub fn authorized_item_path_user_id(
     auth: &AuthenticatedUser,
     raw_user_id: &str,
 ) -> ApiResult<Uuid> {
-    let user_id = parse_emby_path_user_id(raw_user_id)?;
-    if !auth.is_admin && auth.user_id != user_id {
-        return Err(ApiError::Forbidden(
-            "Cannot access another user's items".into(),
-        ));
-    }
-    Ok(user_id)
+    emby_app::browse::access::authorized_item_path_user_id(auth, raw_user_id).map_err(Into::into)
 }
 
 #[cfg(test)]

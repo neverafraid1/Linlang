@@ -3,7 +3,7 @@ use super::*;
 /// Emby compares tag values case-insensitively but preserves leading and
 /// trailing whitespace. Do not reuse the general CSV parser here: it trims
 /// values intended for identifier and genre filters.
-pub(in crate::routes::items) fn csv_tag_values(value: Option<&str>) -> Vec<String> {
+pub(in crate::browse::items) fn csv_tag_values(value: Option<&str>) -> Vec<String> {
     value
         .unwrap_or_default()
         .split(',')
@@ -12,9 +12,9 @@ pub(in crate::routes::items) fn csv_tag_values(value: Option<&str>) -> Vec<Strin
         .collect()
 }
 
-pub(in crate::routes::items) fn parse_item_years(
+pub(in crate::browse::items) fn parse_item_years(
     value: Option<&str>,
-) -> ApiResult<Option<Vec<i32>>> {
+) -> AppResult<Option<Vec<i32>>> {
     let Some(value) = value else {
         return Ok(None);
     };
@@ -31,17 +31,14 @@ pub(in crate::routes::items) fn parse_item_years(
                 }
                 _ => format!("The input string '{raw}' was not in a correct format."),
             };
-            ApiError::PlainText {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                message,
-            }
+            AppError::InvalidBrowseFilter(message)
         })?;
         years.push(year);
     }
     Ok(Some(years))
 }
 
-pub(in crate::routes::items) fn parse_any_provider_id_equals(
+pub(in crate::browse::items) fn parse_any_provider_id_equals(
     value: Option<&str>,
 ) -> Option<Vec<(String, String)>> {
     value.map(|value| {
@@ -58,7 +55,7 @@ pub(in crate::routes::items) fn parse_any_provider_id_equals(
     })
 }
 
-pub(in crate::routes::items) fn provider_id_presence_filters(
+pub(in crate::browse::items) fn provider_id_presence_filters(
     query: &ItemsQuery,
 ) -> Vec<(String, bool)> {
     [
@@ -73,10 +70,10 @@ pub(in crate::routes::items) fn provider_id_presence_filters(
     .collect()
 }
 
-pub(in crate::routes::items) fn parse_emby_date_bound(
+pub(in crate::browse::items) fn parse_emby_date_bound(
     value: Option<&str>,
     end_of_day: bool,
-) -> ApiResult<Option<chrono::DateTime<chrono::Utc>>> {
+) -> AppResult<Option<chrono::DateTime<chrono::Utc>>> {
     let Some(raw) = value.map(str::trim).filter(|raw| !raw.is_empty()) else {
         return Ok(None);
     };
@@ -102,16 +99,15 @@ pub(in crate::routes::items) fn parse_emby_date_bound(
             }
         }
     }
-    Err(ApiError::PlainText {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: format!("String '{raw}' was not recognized as a valid DateTime."),
-    })
+    Err(AppError::InvalidBrowseFilter(format!(
+        "String '{raw}' was not recognized as a valid DateTime."
+    )))
 }
 
-pub(in crate::routes::items) fn apply_metadata_item_filters(
+pub(in crate::browse::items) fn apply_metadata_item_filters(
     query: &ItemsQuery,
     item_query: &mut ItemQuery,
-) -> ApiResult<()> {
+) -> AppResult<()> {
     item_query.production_years = parse_item_years(query.years.as_deref())?;
     item_query.any_provider_id_equals =
         parse_any_provider_id_equals(query.any_provider_id_equals.as_deref());
@@ -201,7 +197,7 @@ pub(in crate::routes::items) fn apply_metadata_item_filters(
     Ok(())
 }
 
-pub(in crate::routes::items) fn requested_is_favorite(q: &ItemsQuery) -> Option<bool> {
+pub(in crate::browse::items) fn requested_is_favorite(q: &ItemsQuery) -> Option<bool> {
     favorite_filter(q.is_favorite, q.filters.as_deref())
 }
 
@@ -219,11 +215,11 @@ fn csv_or_pipe_values(value: Option<&str>) -> Vec<String> {
 /// Centralizes type, person, genre/GenreIds, studio/StudioIds, tag, media-type,
 /// and ExcludeItemIds filtering so the two routes never drift apart.
 pub(super) async fn apply_shared_items_query_filters(
-    state: &ApiState,
+    state: &Browse,
     q: &ItemsQuery,
     query: &mut ItemQuery,
     visible_libraries: &[i64],
-) -> ApiResult<()> {
+) -> AppResult<()> {
     let (include_types, exclude_types, force_empty) = item_type_filters(
         q.include_item_types.as_deref(),
         q.exclude_item_types.as_deref(),
@@ -344,7 +340,7 @@ pub(super) async fn apply_shared_items_query_filters(
     Ok(())
 }
 
-pub(in crate::routes::items) fn requested_is_folder(q: &ItemsQuery) -> Option<bool> {
+pub(in crate::browse::items) fn requested_is_folder(q: &ItemsQuery) -> Option<bool> {
     q.is_folder.or_else(|| {
         if has_item_filter(q.filters.as_deref(), "IsFolder") {
             Some(true)
@@ -357,7 +353,7 @@ pub(in crate::routes::items) fn requested_is_folder(q: &ItemsQuery) -> Option<bo
 }
 
 #[derive(Clone, Debug)]
-pub(in crate::routes::items) enum RequestedItemId {
+pub(in crate::browse::items) enum RequestedItemId {
     Resource(i64),
     SystemRoot(SystemRootItem),
 }
@@ -366,13 +362,13 @@ pub(in crate::routes::items) enum RequestedItemId {
 /// persisted library or media entry. The user-scoped list route deliberately
 /// does not return them; only the unscoped item query projects them here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::routes::items) enum SystemRootItem {
+pub(in crate::browse::items) enum SystemRootItem {
     Aggregate,
     User,
 }
 
 impl SystemRootItem {
-    pub(in crate::routes::items) fn from_id(value: &str) -> Option<Self> {
+    pub(in crate::browse::items) fn from_id(value: &str) -> Option<Self> {
         match value {
             "1" => Some(Self::Aggregate),
             "2" => Some(Self::User),
@@ -380,21 +376,21 @@ impl SystemRootItem {
         }
     }
 
-    pub(in crate::routes::items) fn id(self) -> &'static str {
+    pub(in crate::browse::items) fn id(self) -> &'static str {
         match self {
             Self::Aggregate => "1",
             Self::User => "2",
         }
     }
 
-    pub(in crate::routes::items) fn item_type(self) -> &'static str {
+    pub(in crate::browse::items) fn item_type(self) -> &'static str {
         match self {
             Self::Aggregate => "AggregateFolder",
             Self::User => "UserRootFolder",
         }
     }
 
-    pub(in crate::routes::items) fn name(self) -> &'static str {
+    pub(in crate::browse::items) fn name(self) -> &'static str {
         match self {
             Self::Aggregate => "root",
             Self::User => "Media Folders",
@@ -403,22 +399,22 @@ impl SystemRootItem {
 }
 
 #[derive(Default)]
-pub(in crate::routes::items) struct RequestedItemIds {
-    pub(in crate::routes::items) entries: Vec<RequestedItemId>,
-    pub(in crate::routes::items) resources: Vec<i64>,
+pub(in crate::browse::items) struct RequestedItemIds {
+    pub(in crate::browse::items) entries: Vec<RequestedItemId>,
+    pub(in crate::browse::items) resources: Vec<i64>,
 }
 
 impl RequestedItemIds {
-    pub(in crate::routes::items) fn has_system_roots(&self) -> bool {
+    pub(in crate::browse::items) fn has_system_roots(&self) -> bool {
         self.entries
             .iter()
             .any(|entry| matches!(entry, RequestedItemId::SystemRoot(_)))
     }
 }
 
-pub(in crate::routes::items) fn parse_requested_item_ids(
+pub(in crate::browse::items) fn parse_requested_item_ids(
     value: Option<&str>,
-) -> ApiResult<RequestedItemIds> {
+) -> AppResult<RequestedItemIds> {
     let mut requested = RequestedItemIds::default();
     for id in csv_values(value) {
         if let Some(root) = SystemRootItem::from_id(&id) {
@@ -429,16 +425,16 @@ pub(in crate::routes::items) fn parse_requested_item_ids(
                 .push(RequestedItemId::Resource(resource_id));
             requested.resources.push(resource_id);
         } else {
-            return Err(emby_guid_format_error());
+            return Err(AppError::InvalidMediaId);
         }
     }
     Ok(requested)
 }
 
-pub(in crate::routes::items) fn external_list_filters_from_items_query<'a>(
+pub(in crate::browse::items) fn external_list_filters_from_items_query<'a>(
     q: &'a ItemsQuery,
     resolved_query: &ItemQuery,
-) -> ApiResult<(emby_catalog::charts::ExternalListEvalFilters<'a>, bool)> {
+) -> AppResult<(emby_catalog::charts::ExternalListEvalFilters<'a>, bool)> {
     let (include_item_types, exclude_item_types, force_empty) = item_type_filters(
         q.include_item_types.as_deref(),
         q.exclude_item_types.as_deref(),

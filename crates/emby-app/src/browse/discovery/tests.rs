@@ -42,9 +42,8 @@ fn invalid_browse_user_id_matches_emby_plain_text_error() {
         session_id: String::new(),
     };
     match user_id_from_query(&auth, Some("not-an-id")).unwrap_err() {
-        ApiError::PlainText { status, message } => {
-            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-            assert_eq!(message, "Unrecognized Guid format.");
+        error @ AppError::InvalidMediaId => {
+            assert_eq!(error.to_string(), "Unrecognized Guid format.");
         }
         error => panic!("expected plain-text Emby error, got {error:?}"),
     }
@@ -61,13 +60,7 @@ fn recommendation_limits_preserve_emby_parse_failures() {
     assert_eq!(parse_recommendation_limit(Some("0")).unwrap(), Some(0));
     assert_eq!(parse_recommendation_limit(Some("-1")).unwrap(), Some(-1));
     let error = parse_recommendation_limit(Some("not-a-number")).unwrap_err();
-    assert!(matches!(
-        error,
-        ApiError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            ..
-        }
-    ));
+    assert!(matches!(error, AppError::InvalidBrowseFilter(_)));
     assert_eq!(
         error.to_string(),
         "The input string 'not-a-number' was not in a correct format."
@@ -108,9 +101,11 @@ fn show_resource_errors_preserve_emby_literals() {
     assert!(!is_well_formed_media_id("not-an-item"));
 
     match requested_show_item_not_found() {
-        ApiError::PlainText { status, message } => {
-            assert_eq!(status, StatusCode::NOT_FOUND);
-            assert_eq!(message, "找不到所请求的项目。可能已从服务器中删除了。");
+        error @ AppError::MissingShow => {
+            assert_eq!(
+                error.to_string(),
+                "找不到所请求的项目。可能已从服务器中删除了。"
+            );
         }
         other => panic!("expected plain-text Emby error, got {other:?}"),
     }

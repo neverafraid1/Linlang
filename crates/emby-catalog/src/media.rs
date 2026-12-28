@@ -1,3 +1,4 @@
+mod reads;
 use crate::CatalogCacheStore;
 use bytes::Bytes;
 use dashmap::DashMap;

@@ -239,15 +239,6 @@ fn legacy_playback_info_not_found_message_matches_emby() {
 }
 
 #[test]
-fn media_info_completeness_allows_remote_av_without_size() {
-    assert!(media_info_facts_are_complete(false, 1024, true));
-    assert!(!media_info_facts_are_complete(false, 0, true));
-    assert!(!media_info_facts_are_complete(false, 1024, false));
-    assert!(media_info_facts_are_complete(true, 0, true));
-    assert!(!media_info_facts_are_complete(true, 0, false));
-}
-
-#[test]
 fn playback_info_get_ignores_post_only_capability_query_values() {
     let query: PlaybackInfoGetQuery = serde_urlencoded::from_str(
         "MediaSourceId=source&EnableDirectPlay=wat&EnableDirectStream=wat&EnableTranscoding=wat",

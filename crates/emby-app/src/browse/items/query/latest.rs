@@ -2,19 +2,19 @@ use super::*;
 
 #[derive(Deserialize, Serialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
-pub(in crate::routes::items) struct LatestQuery {
-    pub(in crate::routes::items) parent_id: Option<String>,
-    pub(in crate::routes::items) include_item_types: Option<String>,
-    #[serde(deserialize_with = "crate::query::empty_i64_as_none")]
-    pub(in crate::routes::items) limit: Option<i64>,
-    pub(in crate::routes::items) fields: Option<String>,
-    pub(in crate::routes::items) enable_images: Option<bool>,
-    pub(in crate::routes::items) enable_image_types: Option<String>,
-    #[serde(deserialize_with = "crate::query::empty_i32_as_none")]
-    pub(in crate::routes::items) image_type_limit: Option<i32>,
-    pub(in crate::routes::items) enable_user_data: Option<bool>,
-    pub(in crate::routes::items) group_items: Option<bool>,
-    pub(in crate::routes::items) is_played: Option<bool>,
+pub struct LatestQuery {
+    pub(in crate::browse::items) parent_id: Option<String>,
+    pub(in crate::browse::items) include_item_types: Option<String>,
+    #[serde(deserialize_with = "emby_dto::paging::empty_i64_as_none")]
+    pub(in crate::browse::items) limit: Option<i64>,
+    pub(in crate::browse::items) fields: Option<String>,
+    pub(in crate::browse::items) enable_images: Option<bool>,
+    pub(in crate::browse::items) enable_image_types: Option<String>,
+    #[serde(deserialize_with = "emby_dto::paging::empty_i32_as_none")]
+    pub(in crate::browse::items) image_type_limit: Option<i32>,
+    pub(in crate::browse::items) enable_user_data: Option<bool>,
+    pub(in crate::browse::items) group_items: Option<bool>,
+    pub(in crate::browse::items) is_played: Option<bool>,
 }
 
 fn latest_virtual_types(include_item_types: Option<&str>, group_items: bool) -> Vec<String> {
@@ -110,14 +110,14 @@ fn configure_latest_physical_query(
 }
 
 async fn latest_external_list_items(
-    state: &ApiState,
+    state: &Browse,
     library_id: i64,
     external_list_id: Option<i64>,
     access: &UserAccessContext,
     user_id: Uuid,
     q: &LatestQuery,
     group_items: bool,
-) -> ApiResult<Vec<Value>> {
+) -> AppResult<Vec<Value>> {
     let mapped_types = latest_virtual_types(q.include_item_types.as_deref(), group_items);
     let filters = emby_catalog::charts::ExternalListEvalFilters {
         include_item_types: mapped_types,
@@ -126,7 +126,7 @@ async fn latest_external_list_items(
         limit: q.limit,
         ..Default::default()
     };
-    let (items, _) = crate::catalog::charts::evaluate_external_list_for_library(
+    let (items, _) = crate::browse::charts::evaluate_external_list_for_library(
         state,
         library_id,
         external_list_id,
@@ -147,12 +147,12 @@ async fn latest_external_list_items(
     Ok(items)
 }
 
-pub(in crate::routes::items) async fn get_latest_items(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path(user_id_str): Path<String>,
-    Query(q): Query<LatestQuery>,
-) -> ApiResult<impl IntoResponse> {
+pub async fn get_latest_items(
+    state: Browse,
+    auth: AuthenticatedUser,
+    user_id_str: String,
+    q: LatestQuery,
+) -> AppResult<Value> {
     let pool = &state.db;
     let user_id = authorized_item_path_user_id(&auth, &user_id_str)?;
     let mut query = ItemQuery {
@@ -175,7 +175,7 @@ pub(in crate::routes::items) async fn get_latest_items(
     if let Some(parent_id) = parse_optional_parent_id(q.parent_id.as_deref())? {
         if let Some(library) = emby_db::repo::libraries::get_by_id(pool, parent_id).await? {
             if emby_db::repo::libraries::is_boxsets_library(&library) {
-                return Ok(Json(Vec::<Value>::new()).into_response());
+                return Ok(Value::Array(Vec::new()));
             }
             if let Some(config) = library.virtual_library_config()? {
                 virtual_library = Some((library, config));
@@ -207,7 +207,7 @@ pub(in crate::routes::items) async fn get_latest_items(
                 group_items,
             )
             .await?;
-            return Ok(Json(items).into_response());
+            return Ok(Value::Array(items));
         }
         configure_latest_virtual_library_query(
             pool,
@@ -229,23 +229,23 @@ pub(in crate::routes::items) async fn get_latest_items(
         group_items,
         &mut query,
     ) {
-        return Ok(Json(Vec::<Value>::new()).into_response());
+        return Ok(Value::Array(Vec::new()));
     }
     query.lite_projection =
-        crate::catalog::can_use_lite_projection_for(ItemProjection::Latest, q.fields.as_deref());
+        crate::browse::can_use_lite_projection_for(ItemProjection::Latest, q.fields.as_deref());
     // `get_or_compute_user_media_read_json` scopes entries by `(catalog_epoch, user_epoch)`
     // and is invalidated on every library mutation and per-user playstate/favorite update,
     // so only dynamic virtual libraries (which may use time-seeded randomness) bypass caching.
-    let cache_key = if state.redis.is_some() && !is_virtual {
+    let cache_key = if state.media_cache.has_store() && !is_virtual {
         let cache_payload = serde_json::to_vec(&json!({
             "Query": &q,
-            "Libraries": crate::state::hash_sorted_id_list(&access.visible_library_ids),
+            "Libraries": crate::browse::hash_sorted_id_list(&access.visible_library_ids),
             "RatingLimit": access.parental_rating_limit,
             "TagPolicy": access.tag_visibility_policy.as_ref().map(|p| (p.inclusive, &p.tags)),
             "CanDownload": access.can_download,
         }))
         .map_err(|error| {
-            ApiError::InternalError(format!("Cannot encode latest-items cache key: {error}"))
+            AppError::InternalError(format!("Cannot encode latest-items cache key: {error}"))
         })?;
         Some(format!(
             "latest-items:{user_id}:{}",
@@ -267,12 +267,13 @@ pub(in crate::routes::items) async fn get_latest_items(
         }
         .finalize_rows(&state, result.items, user_id, None, &access, None)
         .await?;
-        Ok::<_, ApiError>(Value::Array(items))
+        Ok::<_, AppError>(Value::Array(items))
     };
     let value = match cache_key.as_deref() {
         Some(cache_key) => {
             state
-                .get_or_compute_user_media_read_json(
+                .media_cache
+                .get_or_compute_user_media_read_json::<_, _, AppError>(
                     user_id,
                     cache_key,
                     Duration::from_secs(30),
@@ -282,5 +283,5 @@ pub(in crate::routes::items) async fn get_latest_items(
         }
         None => compute().await?,
     };
-    Ok(Json(value).into_response())
+    Ok(value)
 }

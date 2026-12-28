@@ -15,6 +15,26 @@ use emby_db::{
 use serde_json::Value;
 use std::time::Duration;
 use uuid::Uuid;
+/// Information about the authenticated user, injected into request extensions.
+#[derive(Debug, Clone)]
+pub struct AuthenticatedUser {
+    pub user_id: uuid::Uuid,
+    pub user_name: Option<String>,
+    pub is_admin: bool,
+    pub is_api_key: bool,
+    pub device_id: String,
+    pub client_name: Option<String>,
+    pub token: String,
+    pub session_id: String,
+}
+
+pub fn require_admin(auth: &AuthenticatedUser) -> crate::AppResult<()> {
+    if !auth.is_admin {
+        return Err(crate::AppError::Forbidden("Admin access required".into()));
+    }
+    Ok(())
+}
+
 pub mod devices;
 pub mod keys;
 pub mod limits;

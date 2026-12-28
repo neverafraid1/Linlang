@@ -37,8 +37,7 @@ pub(super) async fn build_playback_info_inner(
         }
         _ => vec![row.clone()],
     };
-    let checked = hydrate_strm_mediainfo_sidecars_inline(state, &mut version_rows).await;
-    queue_probes(state, &version_rows, checked);
+    state.browse.probes.hydrate(&mut version_rows).await;
     let mut media_sources = version_rows
         .iter()
         .flat_map(playback_media_sources_for_row)

@@ -5,7 +5,7 @@ pub(crate) mod branding;
 mod sessions;
 pub(crate) use sessions::*;
 mod images;
-mod media_read;
+
 pub(crate) use images::*;
 
 use crate::error::{ApiError, ApiResult};
@@ -15,13 +15,9 @@ pub use emby_app::types::{BackupStatus, EMBY_COMPAT_VERSION, ServerControl, emby
 use emby_app::{runtime::AppState, sessions::SessionUpdates};
 use emby_clouddrive::{CloudDriveConfig, CloudDriveService};
 use emby_core::{
-    concurrency::{
-        DynamicGate, DynamicGatePermit, InflightClaimSet, InflightGuard, KeyedAsyncLocks,
-        lock_unpoisoned,
-    },
+    concurrency::{DynamicGate, KeyedAsyncLocks, lock_unpoisoned},
     config::{
-        MAX_ITEM_DTO_CONCURRENCY, MAX_PASSWORD_VERIFICATION_CONCURRENCY,
-        MAX_RENDERED_IMAGE_MEM_ENTRY_BYTES, default_item_dto_concurrency,
+        MAX_PASSWORD_VERIFICATION_CONCURRENCY, MAX_RENDERED_IMAGE_MEM_ENTRY_BYTES,
         default_password_verification_concurrency, rendered_image_memory_cache_bytes,
     },
 };
@@ -36,7 +32,6 @@ use std::{
 };
 use tokio::sync::{Mutex, watch};
 use tracing_subscriber::{EnvFilter, Registry, reload};
-use uuid::Uuid;
 
 pub(crate) struct SubtitleState {
     access: emby_catalog::access::CatalogAccess,
@@ -103,23 +98,6 @@ pub fn normalize_log_level(value: &str) -> Result<&'static str, &'static str> {
     }
 }
 
-pub(crate) fn hash_id_list(ids: &[i64]) -> String {
-    use sha2::Digest;
-    let mut digest = sha2::Sha256::new();
-    for id in ids {
-        digest.update(id.to_be_bytes());
-    }
-    hex::encode(digest.finalize())
-}
-
-pub(crate) fn hash_sorted_id_list(ids: &[i64]) -> String {
-    let mut sorted = ids.to_vec();
-    sorted.sort_unstable();
-    hash_id_list(&sorted)
-}
-
-pub(crate) use emby_catalog::SearchSortFlags;
-
 /// Extended state used by all emby-api route handlers.
 /// Wraps the core AppState and adds the TranscodeManager.
 #[derive(Clone)]
@@ -154,13 +132,7 @@ pub struct ApiState {
     /// Runtime-reloadable tracing filter installed by the server binary.
     log_filter: Option<LogFilterHandle>,
     pub(crate) session_updates: Arc<SessionUpdates>,
-    /// Coalesces concurrent on-demand probes for the same media item.
-    media_info_probe_locks: Arc<KeyedAsyncLocks<String>>,
-    /// Items that have already been handed to the background probe queue.
-    /// RAII guards automatically release claims on cancellation or panic.
-    media_info_probe_pending: Arc<InflightClaimSet<i64>>,
-    /// Administrator actions acknowledge before their scraper/download worker
-    /// completes. RAII guards keep one worker per target without leaking claims.
+    pub(crate) browse: emby_app::browse::Browse,
     pub(crate) images: Arc<ImageState>,
     /// Collapses concurrent extraction requests for the same cached subtitle
     /// or attachment. This avoids launching multiple FFmpeg processes for a
@@ -170,16 +142,9 @@ pub struct ApiState {
     /// Limits auxiliary FFmpeg work (subtitle and attachment extraction) so
     /// bursts of metadata requests cannot compete with active playback.
     media_extraction_semaphore: Arc<tokio::sync::Semaphore>,
-    /// Manual refresh is an asynchronous administrative operation. Keep the
-    /// number of whole refresh trees bounded across requests, not just the
-    /// per-series fan-out within one request.
     /// Bounds CPU-bound Argon2 work so authentication bursts do not occupy
     /// every Tokio worker that serves media APIs. Dynamically resizable live.
     pub(crate) password_verification_gate: Arc<DynamicGate>,
-    /// Bounds CPU-heavy JSON decoding used to materialize large item pages.
-    /// Wide `Fields=MediaStreams` queries can otherwise keep every async
-    /// worker busy during a concurrent library browse. Dynamically resizable live.
-    item_dto_gate: Arc<DynamicGate>,
     /// FFmpeg's encoder inventory is fixed for the lifetime of the container.
     /// Cache it after the first administrator opens the encoding page instead
     /// of spawning FFmpeg for each codec definition request.
@@ -188,8 +153,6 @@ pub struct ApiState {
     /// tagged with `AppState::global_cache_epoch()` so HLS playlist refreshes avoid
     /// hitting PostgreSQL while full cache invalidations (e.g. backup restore) clear them.
     pub(crate) software_encoder_settings: Arc<crate::encoder::EncoderCache>,
-    /// A complete Emby migration can scan many files and download many cached
-    /// images. Only one request may perform that work at a time.
     /// Full archive generation and recovery are filesystem and database-wide
     /// operations and therefore run one at a time.
     pub(crate) backup_operation: Arc<StdMutex<BackupStatus>>,
@@ -197,15 +160,12 @@ pub struct ApiState {
     pub(crate) login_rate_limiter: Arc<LoginRateLimiter>,
 }
 
-impl ApiState {
-    pub(crate) async fn search_sort_flags(&self) -> SearchSortFlags {
-        let config = self.runtime_config.read().await;
-        SearchSortFlags {
-            enable_chinese_search: config.enhancements.enable_chinese_search,
-            enable_pinyin_sort: config.enhancements.enable_pinyin_sort,
-        }
+impl axum::extract::FromRef<ApiState> for emby_app::browse::Browse {
+    fn from_ref(state: &ApiState) -> Self {
+        state.browse.clone()
     }
-
+}
+impl ApiState {
     pub fn new(inner: AppState, transcode_manager: Arc<TranscodeManager>) -> Self {
         Self {
             software_encoder_settings: Arc::new(crate::encoder::EncoderCache::new(
@@ -213,6 +173,7 @@ impl ApiState {
             )),
             webhooks: Arc::new(crate::webhooks::WebhookService::new(&inner)),
             images: Arc::new(ImageState::new(inner.remote_images())),
+            browse: inner.browse(),
             inner,
             tasks: None,
             transcode_manager,
@@ -228,9 +189,6 @@ impl ApiState {
             server_control_tx: None,
             log_filter: None,
             session_updates: Arc::default(),
-            media_info_probe_locks: Arc::new(KeyedAsyncLocks::default()),
-            media_info_probe_pending: Arc::new(InflightClaimSet::new()),
-
             media_extraction_locks: Arc::new(KeyedAsyncLocks::default()),
             playback: Arc::default(),
             media_extraction_semaphore: Arc::new(tokio::sync::Semaphore::new(
@@ -241,7 +199,7 @@ impl ApiState {
             password_verification_gate: Arc::new(DynamicGate::new(
                 default_password_verification_concurrency(),
             )),
-            item_dto_gate: Arc::new(DynamicGate::new(default_item_dto_concurrency())),
+
             video_codec_info: Arc::new(tokio::sync::OnceCell::new()),
 
             backup_operation: Arc::new(StdMutex::new(BackupStatus::default())),
@@ -324,30 +282,17 @@ impl ApiState {
         true
     }
 
-    pub(crate) fn media_info_probe_lock(&self, item_id: i64) -> Arc<Mutex<()>> {
-        self.media_info_probe_locks.lock_for(item_id.to_string())
-    }
-
-    pub(crate) fn try_claim_media_info_probe(&self, item_id: i64) -> Option<InflightGuard<i64>> {
-        self.media_info_probe_pending.try_claim(item_id)
-    }
-
     pub(crate) fn media_extraction_lock(&self, cache_key: String) -> Arc<Mutex<()>> {
         self.media_extraction_locks.lock_for(cache_key)
     }
 
     pub fn set_item_dto_concurrency(&self, limit: usize) {
-        self.item_dto_gate
-            .set_limit(limit.clamp(1, MAX_ITEM_DTO_CONCURRENCY));
+        self.browse.set_item_dto_concurrency(limit);
     }
 
     pub fn set_password_verification_concurrency(&self, limit: usize) {
         self.password_verification_gate
             .set_limit(limit.clamp(1, MAX_PASSWORD_VERIFICATION_CONCURRENCY));
-    }
-
-    pub(crate) async fn acquire_item_dto_permit(&self) -> ApiResult<DynamicGatePermit> {
-        Ok(self.item_dto_gate.acquire().await)
     }
 }
 

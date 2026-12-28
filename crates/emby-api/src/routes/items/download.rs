@@ -10,11 +10,11 @@ use axum::{
 };
 use emby_playback::direct_link::DirectLinkRequestType;
 
-use super::query::parse_item_resource_id;
 use crate::access::require_item_with_permissions;
 use crate::delivery::{DirectLinkRequest, try_direct_link_redirect};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::state::ApiState;
+use emby_app::browse::items::query::parse_item_resource_id;
 
 // ── 文件下载 ──────────────────────────────────────────────────
 
@@ -189,5 +189,20 @@ pub(super) fn safe_remote_download_filename(row: &emby_db::models::MediaItemRow)
         format!("{sanitized}.{container}")
     } else {
         sanitized
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn download_disposition_matches_emby_path_encoding() {
+        let value = attachment_header("电影\n\"test\".mkv");
+        assert!(value.is_ascii());
+        assert!(!value.contains('\n'));
+        assert_eq!(
+            value,
+            "attachment; filename=\"%E7%94%B5%E5%BD%B1%0A%22test%22.mkv\""
+        );
     }
 }

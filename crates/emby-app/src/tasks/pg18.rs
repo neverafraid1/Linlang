@@ -1368,6 +1368,12 @@ async fn task_supervisor_ignores_command_already_settled_by_shutdown() -> anyhow
     Ok(())
 }
 
+fn assert_user_cancelled_result(result: &Value, started_at: DateTime<Utc>) {
+    assert_eq!(result["StartTimeUtc"], json!(started_at));
+    assert_eq!(result["Status"], "Cancelled");
+    assert!(result.get("ErrorMessage").is_none());
+}
+
 fn assert_user_cancelled(
     result: &Value,
     events: &mut mpsc::Receiver<WebhookEvent>,
@@ -1375,9 +1381,7 @@ fn assert_user_cancelled(
     key: &str,
     started_at: DateTime<Utc>,
 ) -> anyhow::Result<()> {
-    assert_eq!(result["StartTimeUtc"], json!(started_at));
-    assert_eq!(result["Status"], "Cancelled");
-    assert!(result.get("ErrorMessage").is_none());
+    assert_user_cancelled_result(result, started_at);
     assert!(matches!(
         events.try_recv()?,
         WebhookEvent::ScheduledTask {
@@ -1530,11 +1534,39 @@ async fn ambiguous_claim_commit_rollback_and_deferred_retry_never_affect_newer_r
     assert_user_cancelled(&result, &mut events, id, key, t3)
 }
 
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn rolled_back_future_claim_never_cancels_subsequent_claim() -> anyhow::Result<()> {
+    let (_state, service, _commands, events) = supervisor_test_state().await?;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
+    super::ensure_builtin_tasks(service.db()).await?;
+    let future = (Utc::now() + chrono::Duration::hours(1)).trunc_subsecs(6);
+    tasks::set_last_execution_result_for_test(service.db(), id, json!({ "StartTimeUtc": future }))
+        .await?;
+
+    service.fail_next_claim_commit_rollback();
+    let resume = defer_claim_recovery(&service, id, "defer future rollback recovery").await?;
+    dispatch_started(&service, id).await?;
+    let run2_started_at = assert_running_task(&service, id).await?;
+    assert!(
+        run2_started_at > future + chrono::Duration::microseconds(1),
+        "{key} attempt 1 received future + 1us, so attempt 2 must advance strictly past it \
+         (future = {future}, attempt 2 = {run2_started_at})"
+    );
+
+    resume_and_drain_settlements(&service, resume).await;
+    assert_eq!(assert_running_task(&service, id).await?, run2_started_at);
+    assert!(events.is_empty());
+    Ok(())
+}
+
 async fn with_lock_test_tasks(
+    max_connections: u32,
     check: impl AsyncFnOnce(AppState, &str, &str) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let url = std::env::var("TEST_DATABASE_URL")?;
-    let pool = emby_db::pool::scheduled_task_multi_conn_test_pool(&url, 6).await?;
+    let pool = emby_db::pool::scheduled_task_multi_conn_test_pool(&url, max_connections).await?;
     let (fs_tx, _fs_events) = mpsc::channel(1);
     let (state, _, _) = AppState::new(pool.clone(), task_test_config(url), fs_tx, None);
     // TaskDefinition requires static IDs and keys. The prefix fixes the retry order.
@@ -1554,18 +1586,6 @@ async fn with_lock_test_tasks(
         Ok(result) => result,
         Err(panic) => std::panic::resume_unwind(panic),
     }
-}
-
-async fn wait_for_lock_waiter(pool: &emby_db::PgPool, blocker_pid: i32) -> anyhow::Result<()> {
-    timeout(Duration::from_secs(3), async {
-        while !tasks::has_blocked_lock_waiter(pool, blocker_pid).await? {
-            tokio::task::yield_now().await;
-        }
-        Ok::<_, AppError>(())
-    })
-    .await
-    .context("no settlement waited on the locked task")??;
-    Ok(())
 }
 
 async fn wait_for_unblocked_run(
@@ -1596,24 +1616,58 @@ async fn wait_for_unblocked_run(
     Ok(())
 }
 
-async fn defer_queued_pair(service: &TaskService) -> anyhow::Result<oneshot::Sender<()>> {
-    let (ready, resume) = service.arm_retry_worker_gate();
-    // Each supervised completion exhausts its own initial attempt and local retries.
-    for _ in 0..2 {
-        for _ in 0..=super::supervisor::TASK_COMPLETION_RETRY_DELAYS.len() {
-            service.fail_next_settlement("defer queued completion");
-        }
+async fn defer_queued_cancellation(
+    service: &TaskService,
+    key: &str,
+    expected_pending: usize,
+) -> anyhow::Result<DateTime<Utc>> {
+    dispatch_started(service, key).await?;
+    let started_at = assert_running_task(service, key).await?;
+    assert!(matches!(
+        tasks::request_cancel(service.db(), key).await?,
+        tasks::CancelTaskResult::CancelRequested(cancelled) if cancelled == key
+    ));
+    assert!(tasks::is_cancelling(service.db(), key).await?);
+
+    for _ in 0..=super::supervisor::TASK_COMPLETION_RETRY_DELAYS.len() {
+        service.fail_next_settlement("defer queued completion");
     }
     TaskSupervisor::settle_queued(service);
-    timeout(SUPERVISOR_TIMEOUT, ready).await??;
     timeout(SUPERVISOR_TIMEOUT, async {
-        while service.pending_undelivered_count() != 2 {
+        while service.pending_undelivered_count() != expected_pending
+            || !service.has_pending_run(key, started_at)
+        {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .context("both queued runs must reach the retry worker")?;
-    Ok(resume)
+    .with_context(|| format!("queued cancellation for {key} did not reach the retry worker"))?;
+    Ok(started_at)
+}
+
+async fn assert_locked_retry(
+    service: &TaskService,
+    blocker_pid: i32,
+    key: &str,
+    started_at: DateTime<Utc>,
+    round: usize,
+) -> anyhow::Result<()> {
+    let outcome = timeout(SUPERVISOR_TIMEOUT, service.settle_pending_undelivered())
+        .await
+        .with_context(|| format!("round {round} timed out retrying {key}"))?;
+    match outcome {
+        Err(err) if err.sqlstate_code().as_deref() == Some("55P03") => {}
+        other => anyhow::bail!("round {round} expected SQLSTATE 55P03 for {key}, got {other:?}"),
+    }
+    assert!(!tasks::has_blocked_lock_waiter(service.db(), blocker_pid).await?);
+    let row = tasks::get_by_key(service.db(), key)
+        .await?
+        .context("missing blocked task")?;
+    assert_eq!(row.state, "Cancelling");
+    assert_eq!(row.started_at, Some(started_at));
+    assert_eq!(service.pending_undelivered_count(), 1);
+    assert!(service.has_pending_run(key, started_at));
+    Ok(())
 }
 
 fn assert_cancelled_pair(
@@ -1642,47 +1696,33 @@ fn assert_cancelled_pair(
 #[tokio::test]
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn blocked_settlement_does_not_starve_unrelated_pending_run() -> anyhow::Result<()> {
-    with_lock_test_tasks(async |state, key_a, key_b| {
+    with_lock_test_tasks(2, async |state, key_a, key_b| {
         let (state, service, _commands, mut events) = supervisor_channels(state, 2);
-        service.set_settlement_attempt_timeout(Duration::from_millis(400));
-        dispatch_started(&service, key_a).await?;
-        dispatch_started(&service, key_b).await?;
-        let started_a = assert_running_task(&service, key_a).await?;
-        let started_b = assert_running_task(&service, key_b).await?;
-        let resume_retry_1 = defer_queued_pair(&service).await?;
-        assert!(service.has_pending_run(key_a, started_a));
-        assert!(service.has_pending_run(key_b, started_b));
-        for key in [key_a, key_b] {
-            assert!(matches!(
-                tasks::request_cancel(service.db(), key).await?,
-                tasks::CancelTaskResult::CancelRequested(cancelled) if cancelled == key
-            ));
-        }
+        let (retry_ready, resume_retry) = service.arm_retry_worker_gate();
+        let started_a = defer_queued_cancellation(&service, key_a, 1).await?;
+        timeout(SUPERVISOR_TIMEOUT, retry_ready).await??;
 
+        // Hold one connection throughout all six rounds, leaving just one for retries and probes.
         let blocker = emby_db::begin_tx(service.db()).await?;
         assert!(tasks::lock_task_by_key_tx(&blocker, key_a).await?);
         let blocker_pid = blocker.backend_pid().await?;
-        let (retry_ready_2, resume_retry_2) = service.arm_retry_worker_gate();
-        assert!(resume_retry_1.send(()).is_ok());
-        wait_for_lock_waiter(service.db(), blocker_pid).await?;
-        wait_for_unblocked_run(&service, key_b, started_b).await?;
+        for round in 1..=5 {
+            assert_locked_retry(&service, blocker_pid, key_a, started_a, round).await?;
+        }
 
-        timeout(SUPERVISOR_TIMEOUT, retry_ready_2)
-            .await
-            .context("blocked settlement did not time out and requeue")??;
-        let row = tasks::get_by_key(service.db(), key_a)
+        let started_b = defer_queued_cancellation(&service, key_b, 2).await?;
+        assert_locked_retry(&service, blocker_pid, key_a, started_a, 6).await?;
+        let result = idle_task(&service, key_b)
             .await?
-            .context("missing blocked task")?;
-        assert_eq!(row.state, "Cancelling");
-        assert_eq!(row.started_at, Some(started_a));
-        assert_eq!(service.pending_undelivered_count(), 1);
-        assert!(service.has_pending_run(key_a, started_a));
+            .last_execution_result
+            .context("missing cancellation result for the unblocked task")?;
+        assert_user_cancelled_result(&result, started_b);
+        assert!(!service.has_pending_run(key_b, started_b));
+
         blocker.rollback().await?;
-        resume_and_drain_settlements(&service, resume_retry_2).await;
+        resume_and_drain_settlements(&service, resume_retry).await;
         let result = terminal_result(&state, &service, key_a).await?;
-        assert_eq!(result["StartTimeUtc"], json!(started_a));
-        assert_eq!(result["Status"], "Cancelled");
-        assert!(result.get("ErrorMessage").is_none());
+        assert_user_cancelled_result(&result, started_a);
         assert_cancelled_pair(&mut events, key_a, key_b)
     })
     .await
@@ -1755,14 +1795,18 @@ async fn check_closed_receiver_batch(
     assert!(service.has_pending_run(key_a, started_a));
     assert!(service.has_pending_run(key_b, started_b));
 
-    wait_for_lock_waiter(service.db(), blocker_pid).await?;
     wait_for_unblocked_run(&service, key_b, started_b).await?;
+    // A retry temporarily removes its guard from the map. Pause the next pass
+    // so the pending-run check observes the retained entry between attempts.
+    let (retry_ready, resume_retry) = service.arm_retry_worker_gate();
+    timeout(SUPERVISOR_TIMEOUT, retry_ready).await??;
+    assert!(!tasks::has_blocked_lock_waiter(service.db(), blocker_pid).await?);
+    assert_eq!(assert_running_task(&service, key_a).await?, started_a);
+    assert_eq!(service.pending_undelivered_count(), 1);
+    assert!(service.has_pending_run(key_a, started_a));
+
     blocker.rollback().await?;
-    assert!(
-        service
-            .wait_for_pending_settlements(SUPERVISOR_TIMEOUT)
-            .await
-    );
+    resume_and_drain_settlements(&service, resume_retry).await;
     let result = terminal_result(&state, &service, key_a).await?;
     assert_eq!(result["StartTimeUtc"], json!(started_a));
     assert_eq!(result["Status"], "Cancelled");
@@ -1774,7 +1818,7 @@ async fn check_closed_receiver_batch(
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn closed_receiver_batch_registers_all_runs_before_first_settlement_await()
 -> anyhow::Result<()> {
-    with_lock_test_tasks(async |state, key_a, key_b| {
+    with_lock_test_tasks(6, async |state, key_a, key_b| {
         check_closed_receiver_batch(state.clone(), key_a, key_b, false).await?;
         check_closed_receiver_batch(state, key_a, key_b, true).await
     })

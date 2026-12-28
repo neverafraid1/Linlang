@@ -1,6 +1,7 @@
 //! Persistent scheduled-task definitions and execution state.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use chrono::{DateTime, Utc};
 use emby_core::error::{AppError, AppResult};
@@ -139,6 +140,21 @@ pub async fn get_by_key(pool: &PgPool, key: &str) -> AppResult<Option<ScheduledT
 }
 
 #[cfg(feature = "test-support")]
+pub async fn set_last_execution_result_for_test(
+    pool: &PgPool,
+    id: &str,
+    result: Value,
+) -> AppResult<()> {
+    ScheduledTasks::update_many()
+        .col_expr(Column::LastExecutionResult, Expr::val(Some(result)))
+        .filter(Column::Id.eq(id))
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(())
+}
+
+#[cfg(any(test, feature = "test-support"))]
 pub async fn lock_task_by_key_tx(tx: &DbTransaction, key: &str) -> AppResult<bool> {
     Ok(ScheduledTasks::find()
         .filter(Column::Key.eq(key))
@@ -202,12 +218,39 @@ fn idle_task() -> Expr {
     Expr::cust("state = 'Idle'")
 }
 
+// A failed commit can leave a deferred settlement for a run that never became
+// visible in PostgreSQL. Keep its identity reserved across transaction rollbacks.
+static CLAIM_STARTED_AT_FLOOR_US: AtomicI64 = AtomicI64::new(0);
+
+fn reserve_claim_floor() -> DateTime<Utc> {
+    let now_us = Utc::now().timestamp_micros();
+    let mut prev = CLAIM_STARTED_AT_FLOOR_US.load(Ordering::SeqCst);
+    let reserved_us = loop {
+        let next = prev.saturating_add(1).max(now_us);
+        match CLAIM_STARTED_AT_FLOOR_US.compare_exchange_weak(
+            prev,
+            next,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => break next,
+            Err(current) => prev = current,
+        }
+    };
+    DateTime::from_timestamp_micros(reserved_us).unwrap_or_else(Utc::now)
+}
+
+fn advance_claim_floor(started_at: DateTime<Utc>) {
+    CLAIM_STARTED_AT_FLOOR_US.fetch_max(started_at.timestamp_micros(), Ordering::SeqCst);
+}
+
 // Finishing a run moves its timestamp into the result and clears started_at.
 // Advance by at least one PostgreSQL timestamp tick even if the clock steps back.
-fn monotonic_started_at_expr() -> Expr {
-    Expr::cust(
+fn monotonic_started_at_expr(floor: DateTime<Utc>) -> Expr {
+    Expr::cust_with_values(
         r"GREATEST(
             clock_timestamp(),
+            $1::timestamptz,
             COALESCE(started_at + INTERVAL '1 microsecond', '-infinity'::timestamptz),
             CASE
                 WHEN jsonb_typeof(last_execution_result->'StartTimeUtc') = 'string'
@@ -217,15 +260,16 @@ fn monotonic_started_at_expr() -> Expr {
                 ELSE '-infinity'::timestamptz
             END
         )",
+        [floor.fixed_offset()],
     )
 }
 
-fn start_task_update() -> UpdateStatement {
+fn start_task_update(floor: DateTime<Utc>) -> UpdateStatement {
     Query::update()
         .table(ScheduledTasks)
         .value(Column::State, "Running")
         .value(Column::CurrentProgress, 0.0_f32)
-        .value(Column::StartedAt, monotonic_started_at_expr())
+        .value(Column::StartedAt, monotonic_started_at_expr(floor))
         .value(Column::NextRunAt, Option::<DateTime<Utc>>::None)
         .take()
 }
@@ -259,7 +303,7 @@ async fn start_returning_run_conn(
     conn: &impl ConnectionTrait,
     id: &str,
 ) -> AppResult<StartTaskRunResult> {
-    let update = start_task_update()
+    let update = start_task_update(reserve_claim_floor())
         .and_where(Column::Id.eq(id))
         .and_where(idle_task())
         .returning(Query::returning().columns([Column::Key, Column::StartedAt]))
@@ -267,9 +311,11 @@ async fn start_returning_run_conn(
     if let Some(row) = conn.query_one(&update).await.map_err(orm_err)? {
         let (key, started_at): (String, DateTimeWithTimeZone) =
             row.try_get_many_by_index().map_err(orm_err)?;
+        let started_at = started_at.with_timezone(&Utc);
+        advance_claim_floor(started_at);
         return Ok(StartTaskRunResult::Started(ClaimedTaskRun {
             key,
-            started_at: started_at.with_timezone(&Utc),
+            started_at,
         }));
     }
     Ok(if task_exists(conn, id).await? {
@@ -492,7 +538,7 @@ pub async fn claim_due_task_runs_tx(
     // UPDATE RETURNING has no ordering guarantee. Match each timestamp back
     // to the locked row before handing the batch to the queue.
     let ids: Vec<_> = claimed.iter().map(|(id, _)| id.clone()).collect();
-    let update = start_task_update()
+    let update = start_task_update(reserve_claim_floor())
         .and_where(col_eq_any(Column::Id, ids))
         .returning(Query::returning().columns([Column::Id, Column::StartedAt]))
         .take();
@@ -500,7 +546,9 @@ pub async fn claim_due_task_runs_tx(
     for row in conn.query_all(&update).await.map_err(orm_err)? {
         let (id, started_at): (String, DateTimeWithTimeZone) =
             row.try_get_many_by_index().map_err(orm_err)?;
-        starts.insert(id, started_at.with_timezone(&Utc));
+        let started_at = started_at.with_timezone(&Utc);
+        advance_claim_floor(started_at);
+        starts.insert(id, started_at);
     }
     claimed
         .into_iter()
@@ -566,6 +614,12 @@ pub struct TaskCompletion {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowLockMode {
+    Wait,
+    Nowait,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FinishMode {
     WorkerExit,
     CancelPreservingUserStop,
@@ -580,12 +634,32 @@ pub async fn finish_by_key_for_run(
     error: Option<&str>,
     next: NextRun,
 ) -> AppResult<Option<TaskCompletion>> {
+    finish_by_key_for_run_with_lock(
+        pool,
+        key,
+        expected_started_at,
+        error,
+        RowLockMode::Wait,
+        next,
+    )
+    .await
+}
+
+pub async fn finish_by_key_for_run_with_lock(
+    pool: &PgPool,
+    key: &str,
+    expected_started_at: DateTime<Utc>,
+    error: Option<&str>,
+    lock_mode: RowLockMode,
+    next: NextRun,
+) -> AppResult<Option<TaskCompletion>> {
     finish_task_for_run(
         pool,
         key,
         Some(expected_started_at),
         error,
         FinishMode::WorkerExit,
+        lock_mode,
         next,
     )
     .await
@@ -599,12 +673,32 @@ pub async fn finish_cancelled_by_key_for_run(
     error_message: Option<&str>,
     next: NextRun,
 ) -> AppResult<Option<TaskCompletion>> {
+    finish_cancelled_by_key_for_run_with_lock(
+        pool,
+        key,
+        expected_started_at,
+        error_message,
+        RowLockMode::Wait,
+        next,
+    )
+    .await
+}
+
+pub async fn finish_cancelled_by_key_for_run_with_lock(
+    pool: &PgPool,
+    key: &str,
+    expected_started_at: DateTime<Utc>,
+    error_message: Option<&str>,
+    lock_mode: RowLockMode,
+    next: NextRun,
+) -> AppResult<Option<TaskCompletion>> {
     finish_task_for_run(
         pool,
         key,
         Some(expected_started_at),
         error_message,
         FinishMode::CancelOverridingUserStop,
+        lock_mode,
         next,
     )
     .await
@@ -618,12 +712,32 @@ pub async fn finish_cancelled_preserving_user_stop_for_run(
     error_message: Option<&str>,
     next: NextRun,
 ) -> AppResult<Option<TaskCompletion>> {
+    finish_cancelled_preserving_user_stop_for_run_with_lock(
+        pool,
+        key,
+        expected_started_at,
+        error_message,
+        RowLockMode::Wait,
+        next,
+    )
+    .await
+}
+
+pub async fn finish_cancelled_preserving_user_stop_for_run_with_lock(
+    pool: &PgPool,
+    key: &str,
+    expected_started_at: DateTime<Utc>,
+    error_message: Option<&str>,
+    lock_mode: RowLockMode,
+    next: NextRun,
+) -> AppResult<Option<TaskCompletion>> {
     finish_task_for_run(
         pool,
         key,
         Some(expected_started_at),
         error_message,
         FinishMode::CancelPreservingUserStop,
+        lock_mode,
         next,
     )
     .await
@@ -642,7 +756,7 @@ pub async fn finish_task(
     } else {
         FinishMode::WorkerExit
     };
-    finish_task_for_run(pool, key, None, error, mode, next).await
+    finish_task_for_run(pool, key, None, error, mode, RowLockMode::Wait, next).await
 }
 
 async fn finish_task_for_run(
@@ -651,20 +765,26 @@ async fn finish_task_for_run(
     expected_started_at: Option<DateTime<Utc>>,
     error: Option<&str>,
     mode: FinishMode,
+    lock_mode: RowLockMode,
     next: NextRun,
 ) -> AppResult<Option<TaskCompletion>> {
     let tx = crate::begin_tx(pool).await?;
-    let Some(model) = ScheduledTasks::find()
-        .filter(Column::Key.eq(key))
-        .lock_exclusive()
-        .one(tx.conn())
-        .await
-        .map_err(orm_err)?
-    else {
-        tx.rollback().await?;
-        return Ok(None);
+    let select = ScheduledTasks::find().filter(Column::Key.eq(key));
+    let select = match lock_mode {
+        RowLockMode::Wait => select.lock_exclusive(),
+        RowLockMode::Nowait => select.lock_with_behavior(LockType::Update, LockBehavior::Nowait),
     };
-    let task = model_to_row(model);
+    let task = match select.one(tx.conn()).await.map_err(orm_err) {
+        Ok(Some(model)) => model_to_row(model),
+        Ok(None) => {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            return Err(error);
+        }
+    };
     if task.state != "Running" && task.state != "Cancelling" {
         tx.rollback().await?;
         return Ok(None);
@@ -1063,6 +1183,71 @@ mod tests {
             }
         }
         delete_tasks(&pool, &[id, other.0, first.0]).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL 18"]
+    async fn finish_nowait_returns_lock_not_available_without_blocking() -> TestResult {
+        async fn assert_lock_unavailable(
+            attempt: impl Future<Output = AppResult<Option<TaskCompletion>>>,
+        ) -> TestResult {
+            let result = tokio::time::timeout(std::time::Duration::from_secs(3), attempt).await?;
+            let Err(error) = result else {
+                return Err("expected NOWAIT to report a locked task".into());
+            };
+            assert_eq!(error.sqlstate_code().as_deref(), Some("55P03"));
+            Ok(())
+        }
+
+        let _guard = TASK_TESTS.read().await;
+        // The blocker leaves one connection for all attempts and the state check.
+        let pool = crate::pool::migrated_test_pool(2).await?;
+        let (id, key) = insert_task(&pool, empty_schedule(), None).await?;
+        let StartTaskRunResult::Started(run) = start_returning_run(&pool, id).await? else {
+            return Err("task did not start".into());
+        };
+        let blocker = crate::begin_tx(&pool).await?;
+        assert!(lock_task_by_key_tx(&blocker, key).await?);
+        let preserve_stop = || {
+            finish_cancelled_preserving_user_stop_for_run_with_lock(
+                &pool,
+                key,
+                run.started_at,
+                None,
+                RowLockMode::Nowait,
+                test_next_run,
+            )
+        };
+        assert_lock_unavailable(finish_by_key_for_run_with_lock(
+            &pool,
+            key,
+            run.started_at,
+            None,
+            RowLockMode::Nowait,
+            test_next_run,
+        ))
+        .await?;
+        assert_lock_unavailable(finish_cancelled_by_key_for_run_with_lock(
+            &pool,
+            key,
+            run.started_at,
+            None,
+            RowLockMode::Nowait,
+            test_next_run,
+        ))
+        .await?;
+        assert_lock_unavailable(preserve_stop()).await?;
+        let row = task_row(&pool, id).await?;
+        assert_eq!(row.state, "Running");
+        assert_eq!(row.started_at, Some(run.started_at));
+
+        blocker.rollback().await?;
+        let completion = tokio::time::timeout(std::time::Duration::from_secs(3), preserve_stop())
+            .await??
+            .ok_or("missing cancellation after releasing the lock")?;
+        assert_eq!(completion.status, TaskCompletionStatus::Cancelled);
+        assert_idle(&task_row(&pool, id).await?);
+        delete_tasks(&pool, &[id]).await
     }
 
     #[tokio::test]

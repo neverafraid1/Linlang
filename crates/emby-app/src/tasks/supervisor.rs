@@ -6,12 +6,13 @@ use std::time::Duration;
 use emby_core::jobs::CancelReason;
 use emby_core::state::AppState;
 use emby_core::webhook::{TaskWebhookKind, WebhookEvent};
+use emby_db::repo::tasks::RowLockMode;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{error, warn};
 
 use super::execution::TaskExecution;
-use super::service::{ClaimedTask, should_emit_supervised_webhook};
+use super::service::{ClaimedTask, deadline_after, should_emit_supervised_webhook};
 use super::{
     ScanHandle, ServerTaskHooks, TaskCommand, TaskCompletion, TaskCompletionStatus, TaskService,
 };
@@ -63,10 +64,11 @@ impl TaskSupervisor {
                         worker,
                         &mut claim.cancel_rx,
                         &mut shutdown_rx,
-                        tokio::time::sleep,
+                        deadline_after,
                     )
                     .await;
-                    finish_scheduled_task(&service, &key, claim, outcome, None).await;
+                    finish_scheduled_task(&service, &key, claim, outcome, None, RowLockMode::Wait)
+                        .await;
                 });
             }
         })
@@ -85,6 +87,7 @@ impl TaskSupervisor {
                     claim,
                     Ok(()),
                     Some(CancelReason::ServerShutdown),
+                    RowLockMode::Nowait,
                 )
                 .await;
             });
@@ -114,7 +117,7 @@ pub(super) async fn run_scheduled_worker<F, S>(
     task_fut: F,
     cancel_rx: &mut watch::Receiver<Option<CancelReason>>,
     shutdown_rx: &mut watch::Receiver<bool>,
-    sleep: impl FnOnce(Duration) -> S,
+    grace_timer: impl FnOnce(Duration) -> S,
 ) -> Result<(), String>
 where
     F: std::future::Future<Output = Result<(), String>> + Send + 'static,
@@ -131,7 +134,7 @@ where
         if *cancel_rx.borrow() == Some(CancelReason::UserRequested) {
             let _ = shutdown_rx.wait_for(|&stopping| stopping).await;
         }
-        sleep(SCHEDULED_TASK_SHUTDOWN_GRACE).await;
+        grace_timer(SCHEDULED_TASK_SHUTDOWN_GRACE).await;
     };
     let result = tokio::select! {
         biased;
@@ -159,18 +162,18 @@ pub(super) const TASK_COMPLETION_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_millis(1000),
 ];
 
-pub(super) async fn retry_task_completion_write<T, E, F, Fut, S, SleepFut>(
+pub(super) async fn retry_task_completion_write<T, E, F, Fut, S, DelayFut>(
     key: &str,
     delays: &[Duration],
     mut write_op: F,
-    mut sleep_fn: S,
+    mut backoff: S,
 ) -> Result<T, E>
 where
     E: std::fmt::Display,
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, E>>,
-    S: FnMut(Duration) -> SleepFut,
-    SleepFut: std::future::Future<Output = ()>,
+    S: FnMut(Duration) -> DelayFut,
+    DelayFut: std::future::Future<Output = ()>,
 {
     let mut attempt = 0usize;
     loop {
@@ -187,7 +190,7 @@ where
                     ?delay,
                     "Transient failure recording scheduled task completion; retrying: {error}"
                 );
-                sleep_fn(delay).await;
+                backoff(delay).await;
             }
         }
     }
@@ -199,6 +202,7 @@ async fn finish_scheduled_task(
     claim: ClaimedTask,
     outcome: Result<(), String>,
     fallback_reason: Option<CancelReason>,
+    lock_mode: RowLockMode,
 ) {
     let snapshot = service.shutdown_snapshot();
     let reason = (*claim.cancel_rx.borrow()).or(fallback_reason);
@@ -218,9 +222,10 @@ async fn finish_scheduled_task(
                 &outcome,
                 reason,
                 snapshot.preserve_user_stop,
+                lock_mode,
             )
         },
-        tokio::time::sleep,
+        deadline_after,
     )
     .await;
     match completion {

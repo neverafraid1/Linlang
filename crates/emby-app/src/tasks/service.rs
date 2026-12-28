@@ -17,7 +17,7 @@ use emby_core::jobs::{
 };
 use emby_core::state::AppState;
 use emby_db::repo::tasks::{self, CancelTaskRunResult, ClaimedTaskRun, StartTaskRunResult};
-use futures_util::{FutureExt, StreamExt};
+use futures_util::FutureExt;
 use serde_json::Value;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -29,8 +29,6 @@ pub(super) const SERVER_SHUTDOWN_SETTLEMENT: &str =
 pub(super) const CLAIM_COMMIT_ACK_LOST_SETTLEMENT: &str =
     "Scheduled task claim commit acknowledgement was lost";
 const WORKER_UNAVAILABLE_SETTLEMENT: &str = "Scheduled task worker is unavailable";
-const SETTLEMENT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_CONCURRENT_SETTLEMENTS: usize = 16;
 const SETTLEMENT_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(50);
 const SETTLEMENT_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 
@@ -114,10 +112,6 @@ enum ClaimCommitFault {
 static CLAIM_COMMIT_FAULTS: LazyLock<DashMap<usize, VecDeque<ClaimCommitFault>>> =
     LazyLock::new(DashMap::new);
 
-#[cfg(test)]
-static SETTLEMENT_ATTEMPT_TIMEOUT_OVERRIDES: LazyLock<DashMap<usize, Duration>> =
-    LazyLock::new(DashMap::new);
-
 impl Drop for TaskServiceInner {
     fn drop(&mut self) {
         self.settlement_notify.notify_waiters();
@@ -132,7 +126,6 @@ impl Drop for TaskServiceInner {
             FAIL_NEXT_SETTLEMENTS.remove(&id);
             RETRY_WORKER_GATES.remove(&id);
             CLAIM_COMMIT_FAULTS.remove(&id);
-            SETTLEMENT_ATTEMPT_TIMEOUT_OVERRIDES.remove(&id);
         }
     }
 }
@@ -302,6 +295,10 @@ fn stopping_error() -> AppError {
 
 fn worker_unavailable() -> AppError {
     AppError::InternalError(WORKER_UNAVAILABLE_SETTLEMENT.into())
+}
+
+pub(super) fn deadline_after(delay: Duration) -> impl Future<Output = ()> {
+    tokio::time::sleep_until(tokio::time::Instant::now() + delay)
 }
 
 pub(super) async fn wait_for_stop(
@@ -518,7 +515,7 @@ impl TaskService {
             let notify = Arc::clone(&service.inner.settlement_notify);
             {
                 // Register before dropping the strong reference so the last
-                // owner's drop always wakes a sleeping worker.
+                // owner's drop always wakes a waiting worker.
                 let notified = notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
@@ -527,7 +524,7 @@ impl TaskService {
                 if !retry_now {
                     tokio::select! {
                         _ = notified => {}
-                        _ = tokio::time::sleep(delay) => {}
+                        _ = deadline_after(delay) => {}
                     }
                 }
             }
@@ -641,6 +638,7 @@ impl TaskService {
         key: &str,
         started_at: DateTime<Utc>,
         write: TerminalWrite<'_>,
+        lock_mode: tasks::RowLockMode,
     ) -> AppResult<Option<tasks::TaskCompletion>> {
         #[cfg(test)]
         if let Some(error) = self.take_injected_settlement_error() {
@@ -648,31 +646,34 @@ impl TaskService {
         }
         let completion = match write {
             TerminalWrite::WorkerExit(error) => {
-                tasks::finish_by_key_for_run(
+                tasks::finish_by_key_for_run_with_lock(
                     self.db(),
                     key,
                     started_at,
                     error,
+                    lock_mode,
                     super::next_run_after,
                 )
                 .await?
             }
             TerminalWrite::CancelPreservingUserStop(error) => {
-                tasks::finish_cancelled_preserving_user_stop_for_run(
+                tasks::finish_cancelled_preserving_user_stop_for_run_with_lock(
                     self.db(),
                     key,
                     started_at,
                     error,
+                    lock_mode,
                     super::next_run_after,
                 )
                 .await?
             }
             TerminalWrite::ServerShutdown => {
-                tasks::finish_cancelled_by_key_for_run(
+                tasks::finish_cancelled_by_key_for_run_with_lock(
                     self.db(),
                     key,
                     started_at,
                     Some(SERVER_SHUTDOWN_SETTLEMENT),
+                    lock_mode,
                     super::next_run_after,
                 )
                 .await?
@@ -696,9 +697,10 @@ impl TaskService {
         outcome: &Result<(), String>,
         reason: Option<CancelReason>,
         preserve_user_stop: bool,
+        lock_mode: tasks::RowLockMode,
     ) -> AppResult<Option<tasks::TaskCompletion>> {
         let write = TerminalWrite::supervised(outcome, reason, preserve_user_stop);
-        self.try_persist_terminal_write(key, started_at, write)
+        self.try_persist_terminal_write(key, started_at, write, lock_mode)
             .await
     }
 
@@ -743,17 +745,6 @@ impl TaskService {
         }
     }
 
-    fn settlement_attempt_timeout(&self) -> Duration {
-        #[cfg(test)]
-        {
-            let id = Arc::as_ptr(&self.inner) as usize;
-            if let Some(timeout) = SETTLEMENT_ATTEMPT_TIMEOUT_OVERRIDES.get(&id) {
-                return *timeout;
-            }
-        }
-        SETTLEMENT_ATTEMPT_TIMEOUT
-    }
-
     async fn try_settle_guarded(&self, mut guard: PendingSettlementGuard<'_>) -> AppResult<bool> {
         let Some(entry) = guard.pending.as_ref() else {
             return Ok(false);
@@ -778,27 +769,31 @@ impl TaskService {
                 preserve_user_stop,
             } => TerminalWrite::supervised(outcome, *reason, *preserve_user_stop),
         };
-        let timeout = self.settlement_attempt_timeout();
-        let completion = tokio::time::timeout(
-            timeout,
-            self.try_persist_terminal_write(&guard.key.task_key, guard.key.started_at, write),
-        )
-        .await
-        .map_err(|_| {
-            AppError::InternalError(format!(
-                "Scheduled task settlement timed out for {} after {:?}",
-                guard.key.task_key, timeout
-            ))
-        })
-        .flatten()
-        .inspect_err(|error| {
-            tracing::error!(
-                task_key = %guard.key.task_key,
-                started_at = %guard.key.started_at,
-                %error,
-                "Cannot record scheduled task completion; retaining ownership"
-            );
-        })?;
+        let completion = self
+            .try_persist_terminal_write(
+                &guard.key.task_key,
+                guard.key.started_at,
+                write,
+                tasks::RowLockMode::Nowait,
+            )
+            .await
+            .inspect_err(|error| {
+                if error.sqlstate_code().as_deref() == Some("55P03") {
+                    tracing::warn!(
+                        task_key = %guard.key.task_key,
+                        started_at = %guard.key.started_at,
+                        %error,
+                        "Scheduled task row is locked, deferring completion"
+                    );
+                } else {
+                    tracing::error!(
+                        task_key = %guard.key.task_key,
+                        started_at = %guard.key.started_at,
+                        %error,
+                        "Cannot record scheduled task completion, retaining ownership"
+                    );
+                }
+            })?;
         let updated = completion.is_some();
         if let Some(completion) = completion
             && write.should_emit_webhook(&completion)
@@ -859,16 +854,10 @@ impl TaskService {
         &self,
         guards: Vec<PendingSettlementGuard<'_>>,
     ) -> (usize, Option<AppError>) {
-        // Dropping the stream requeues both in-flight and not-yet-polled guards.
-        let mut attempts = futures_util::stream::iter(guards)
-            .map(|guard| self.try_settle_guarded(guard))
-            .buffer_unordered(MAX_CONCURRENT_SETTLEMENTS)
-            // Resolve Send here, while the guard lifetimes are known.
-            .boxed();
         let mut settled = 0;
         let mut last_error = None;
-        while let Some(result) = attempts.next().await {
-            match result {
+        for guard in guards {
+            match self.try_settle_guarded(guard).await {
                 Ok(updated) => settled += usize::from(updated),
                 Err(error) => last_error = Some(error),
             }
@@ -1019,11 +1008,6 @@ impl TaskService {
             .entry(Arc::as_ptr(&self.inner) as usize)
             .or_default()
             .push_back(ClaimCommitFault::Rollback);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_settlement_attempt_timeout(&self, timeout: Duration) {
-        SETTLEMENT_ATTEMPT_TIMEOUT_OVERRIDES.insert(Arc::as_ptr(&self.inner) as usize, timeout);
     }
 
     #[cfg(test)]

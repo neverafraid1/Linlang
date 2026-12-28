@@ -447,18 +447,17 @@ def dockerfile_violations(root: Path, workspace: dict):
             if target not in stubs:
                 yield path, 1, rule, f"missing placeholder for {target} before first cargo build"
 
-    if B15_PRODUCTION_MEMBERS["linlang-server"] in members:
-        yield from server_build_violations(path, docker=True)
-
 
 def option_values(args, *flags):
     for i, arg in enumerate(args):
         key, equals, value = arg.partition("=")
         if key in flags:
             yield value if equals else (args[i + 1] if i + 1 < len(args) else "")
+        elif len(arg) > 2 and arg[:2] in flags:  # Attached short option, e.g. -Fffmpeg-static.
+            yield arg[2:]
 
 
-def server_build_violations(path: Path, *, docker=False):
+def server_build_violations(path: Path, *, docker=False, selections=None):
     """Check each shell invocation independently, including both BUILD_MODE arms."""
     rule = "b15-native-build"
     source = path.read_text(encoding="utf-8")
@@ -490,11 +489,19 @@ def server_build_violations(path: Path, *, docker=False):
                 continue
             if "linlang-server" not in option_values(args, "-p", "--package"):
                 continue
-            seen.add((stage, "--release" in args))
-            features = {f for value in option_values(args, "-F", "--features")
-                        for f in value.replace(",", " ").split()}
-            if "native-probe" not in features or "--no-default-features" in args:
-                yield path, number, rule, f"{stage} server build must enable --features native-probe"
+            release = "--release" in args
+            seen.add((stage, release))
+            features = frozenset(f for value in option_values(args, "-F", "--features")
+                                 for f in value.replace(",", " ").split())
+            switches = frozenset(args).intersection({"--all-features", "--no-default-features"})
+            if selections is not None:
+                selections.add((features, switches))
+            if features != {"native-probe"} or switches:
+                build = f"{stage} {'release' if release else 'debug'}" if docker else stage
+                actual = ", ".join(sorted(features | switches)) or "none"
+                yield path, number, rule, (
+                    f"{build} server build requires only --features native-probe with defaults (got {actual})"
+                )
     if docker:
         for layer in ("cache", "final"):
             for release in (False, True):
@@ -2547,24 +2554,37 @@ def excluded_ignored_test(reason: str, body: list[str]) -> bool:
     return any(marker in evidence for marker in markers)
 
 
-def cargo_test_targets(member: Path) -> list[tuple[Path, bool]]:
-    """Pair each test root with its target's proc_macro cfg. Explicit targets override defaults."""
+class CargoTestTarget(NamedTuple):
+    kind: str
+    name: str
+    path: Path
+    proc_macro: bool = False
+    by_default: bool = True
+
+
+def cargo_test_targets(member: Path) -> list[CargoTestTarget]:
+    """Keep each harness's identity, even when targets share a source file."""
     manifest = member / "Cargo.toml"
     src = member / "src"
-    if not manifest.is_file():
-        return [(path, False) for path in (src / "lib.rs", src / "main.rs") if path.is_file()]
-
-    data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    data = tomllib.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else {}
     package, lib = data.get("package", {}), data.get("lib", {})
+    package_name = package.get("name", member.name)
     targets = set()
-    if lib.get("test", True) and ("path" in lib or package.get("autolib", True)):
-        targets.add((member / lib.get("path", "src/lib.rs"), bool(lib.get("proc-macro", False))))
+    if lib.get("test", True) and ("lib" in data or package.get("autolib", True)):
+        targets.add(CargoTestTarget(
+            "lib", lib.get("name", package_name.replace("-", "_")),
+            member / lib.get("path", "src/lib.rs"), bool(lib.get("proc-macro", False)),
+        ))
 
-    for kind, base in (("bin", src / "bin"), ("test", member / "tests")):
+    for kind, plural, base in (
+        ("bin", "bins", src / "bin"), ("test", "tests", member / "tests"),
+        ("example", "examples", member / "examples"), ("bench", "benches", member / "benches"),
+    ):
+        by_default = kind in ("bin", "test")
         defaults = {p.parent.name: p for p in base.glob("*/main.rs")}
         defaults.update((p.stem, p) for p in base.glob("*.rs"))
         if kind == "bin" and (src / "main.rs").is_file():
-            defaults[package.get("name")] = src / "main.rs"
+            defaults[package_name] = src / "main.rs"
         explicit = set()
         for target in data.get(kind, []):
             default = defaults.pop(target.get("name"), None)
@@ -2572,14 +2592,16 @@ def cargo_test_targets(member: Path) -> list[tuple[Path, bool]]:
             if path is not None:
                 explicit.add(path)
                 if target.get("test", True):
-                    targets.add((path, False))
-        if package.get(f"auto{kind}s", True):
-            targets.update((path, False) for path in set(defaults.values()) - explicit)
-    return sorted((path, proc_macro) for path, proc_macro in targets if path.is_file())
+                    targets.add(CargoTestTarget(kind, target.get("name", path.stem), path,
+                                                by_default=target.get("test", by_default)))
+        if package.get(f"auto{plural}", True):
+            targets.update(CargoTestTarget(kind, name, path, by_default=by_default)
+                           for name, path in defaults.items() if path not in explicit)
+    return sorted(target for target in targets if target.path.is_file())
 
 
 def cargo_test_roots(member: Path) -> set[Path]:
-    return {path for path, _ in cargo_test_targets(member)}
+    return {target.path for target in cargo_test_targets(member)}
 
 
 # rustc 1.100.1 --test --print cfg on x86_64-unknown-linux-gnu.
@@ -2794,13 +2816,23 @@ def ignored_test_items(
     yield from items(module, directory or path.parent, path.parent, 0)
 
 
-def ignored_test_inventory(member: Path | None, *, possible: bool = False) -> tuple[set[str], set[str]]:
-    pg, excluded = set(), set()
+def ignored_test_targets(member: Path | None, *, possible: bool = False):
+    """Index libtest names within their Cargo targets, including possible exclusions."""
+    pg, excluded = defaultdict(set), defaultdict(set)
     if member is not None:
-        for root, proc_macro in cargo_test_targets(member):
-            for name, skip in ignored_test_items(root, possible=possible, proc_macro=proc_macro):
-                (excluded if skip else pg).add(name)
-    return pg - excluded, excluded
+        for target in cargo_test_targets(member):
+            for name, skip in ignored_test_items(target.path, possible=possible, proc_macro=target.proc_macro):
+                (excluded if skip else pg)[name].add(target)
+    for name in pg.keys() & excluded.keys():
+        pg[name] -= excluded[name]
+        if not pg[name]:
+            del pg[name]
+    return pg, excluded
+
+
+def ignored_test_inventory(member: Path | None, *, possible: bool = False) -> tuple[set[str], set[str]]:
+    pg, excluded = ignored_test_targets(member, possible=possible)
+    return set(pg), set(excluded)
 
 
 def collect_ignored_pg_tests(root: Path, package: str) -> set[str]:
@@ -2952,11 +2984,18 @@ def standalone_job(job):
 
 
 def delivery_violations(root):
+    docker = root / "docker/Dockerfile"
     release = root / ".github/workflows/release.yml"
+    selections = set()
+    server = root / B15_PRODUCTION_MEMBERS["linlang-server"]
+    if docker.is_file() and (release.is_file() or server.is_dir()):
+        yield from server_build_violations(docker, docker=True, selections=selections)
     if release.is_file():
-        yield from server_build_violations(release)
+        yield from server_build_violations(release, selections=selections)
     elif root.resolve() == ROOT.resolve():
         yield release, 1, "b15-native-build", "missing release workflow"
+    if release.is_file() and docker.is_file() and len(selections) > 1:
+        yield release, 1, "b15-native-build", "Docker and Release server builds must select identical features"
     ci = root / ".github/workflows/ci.yml"
     if not ci.is_file():
         if root.resolve() == ROOT.resolve():
@@ -3007,12 +3046,22 @@ class Pg18Command(NamedTuple):
     skips: tuple[str, ...]
     unconditional: bool
     workspace_wide: bool
+    target_selectors: tuple[tuple[str, str | None], ...]
 
     def matches(self, name: str, patterns: tuple[str, ...]) -> bool:
         return any(name == pattern if self.exact else pattern in name for pattern in patterns)
 
     def selects(self, name: str) -> bool:
         return (not self.filters or self.matches(name, self.filters)) and not self.matches(name, self.skips)
+
+    def selects_target(self, targets: set[CargoTestTarget]) -> bool:
+        if not self.target_selectors:
+            return any(target.by_default for target in targets)
+        return any(
+            kind == "all-targets" or (kind == target.kind and
+                                      (pattern is None or fnmatch.fnmatchcase(target.name, pattern)))
+            for target in targets for kind, pattern in self.target_selectors
+        )
 
 
 SEMVER_NUMBER = r"0|[1-9][0-9]*"
@@ -3067,10 +3116,11 @@ def cargo_ignored_tests(args, env, packages, *, unconditional=True):
         return
     specs, excluded = [], []
     whole_workspace = False
-    filters, skips = [], []
+    filters, skips, selectors = [], [], []
+    target_flags = {"--lib": "lib", "--bins": "bin", "--tests": "test", "--examples": "example",
+                    "--benches": "bench", "--doc": "doc", "--all-targets": "all-targets"}
     values = {"-j", "--jobs", "--features", "-F", "--manifest-path", "--target", "--target-dir",
-              "--profile", "--color", "--bin", "--test", "--example", "--bench", "--config",
-              "--test-threads", "--format", "--logfile", "-Z"}
+              "--profile", "--color", "--config", "--test-threads", "--format", "--logfile", "-Z"}
     for flags, is_cargo in ((cargo, True), (harness, False)):
         words = iter(flags)
         for word in words:
@@ -3082,6 +3132,10 @@ def cargo_ignored_tests(args, env, packages, *, unconditional=True):
                 target.append(value if eq else next(words, ""))
             elif is_cargo and word.startswith("-p"):
                 specs.append(word[2:])
+            elif is_cargo and flag in target_flags:
+                selectors.append((target_flags[flag], None))
+            elif is_cargo and flag in ("--bin", "--test", "--example", "--bench"):
+                selectors.append((flag[2:], value if eq else next(words, "")))
             elif not is_cargo and flag == "--skip":
                 skips.append(value if eq else next(words, ""))
             elif flag in values and not eq:
@@ -3104,7 +3158,7 @@ def cargo_ignored_tests(args, env, packages, *, unconditional=True):
     fallback = postgres_database(env["DATABASE_URL"]) if "DATABASE_URL" in env else None
     for package in sorted(selected):
         yield Pg18Command(package, test_db, fallback, tuple(filters), "--exact" in harness,
-                          tuple(skips), unconditional, workspace_wide)
+                          tuple(skips), unconditional, workspace_wide, tuple(selectors))
 
 
 def pg18_ci(source, packages):
@@ -3176,12 +3230,12 @@ def pg18_group_errors(groups, destinations, possible_inventory, databases, comma
                 and (selector is None or selector in c.filters)]
         if not runs:
             yield f"{name}: no unconditional ignored CI tests for {package} on {database} (filter {selector!r})"
-        for owner, test in destinations[name]:
+        for owner, test, targets in destinations[name]:
             if owner != package:
                 yield f"{name}: expected package {package}, found {owner} for {test}"
             if selector and selector not in test:
                 yield f"{name}: filter {selector!r} misses {test}"
-            if runs and not any(c.selects(test) for c in runs):
+            if runs and targets and not any(c.selects_target(targets) and c.selects(test) for c in runs):
                 yield f"{name}: CI filters do not run {test}"
 
     # Conditional and additional steps can still run, including suites outside the ledger.
@@ -3201,8 +3255,8 @@ def pg18_group_errors(groups, destinations, possible_inventory, databases, comma
             if database:
                 owners[database].add(command.package)
         _, excluded = possible_inventory(command.package)
-        if excluded and (not command.filters
-                         or any(command.matches(t, command.filters) for t in excluded)):
+        if any(command.selects_target(targets) and command.selects(test)
+               for test, targets in excluded.items()):
             yield f"{command.package}: CI must filter out ignored backup/live-service tests"
 
     for database, packages in sorted(owners.items()):
@@ -3232,10 +3286,13 @@ def pg18_registration_errors(data, definite_inventory, possible_inventory, desti
             yield f"{label}: expected a test under {APP_PG18_FILTER}"
         if group not in data["ci_groups"]:
             yield f"{label}: unknown ci_group {group!r}"
-        destinations[group].append((owner, test))
-        if test in possible_inventory(owner)[1]:
+        # A possible exclusion disqualifies only the harness in which it occurs.
+        excluded = possible_inventory(owner)[1].get(test, set())
+        targets = definite_inventory(owner)[0].get(test, set()) - excluded
+        destinations[group].append((owner, test, targets))
+        if not targets and excluded:
             yield f"{owner} {test}: backup/live-service tests must not be registered as PG18"
-        elif test not in definite_inventory(owner)[0]:
+        elif not targets:
             yield f"{label}: missing ignored PG18 test {owner} {test}"
 
     for index, entry in enumerate(data["tests"]):
@@ -3331,11 +3388,11 @@ def pg18_ledger_violations(root: Path):
 
         @cache
         def definite_inventory(package):
-            return ignored_test_inventory(packages.get(package), possible=False)
+            return ignored_test_targets(packages.get(package), possible=False)
 
         @cache
         def possible_inventory(package):
-            return ignored_test_inventory(packages.get(package), possible=True)
+            return ignored_test_targets(packages.get(package), possible=True)
 
         destinations = defaultdict(list)
         for error in pg18_registration_errors(data, definite_inventory, possible_inventory, destinations):

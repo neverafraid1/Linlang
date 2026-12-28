@@ -891,6 +891,52 @@ jobs:
             ))
         self.assert_rejected_edits(CI_WORKFLOW, edits)
 
+    def test_w1_server_builds_reject_single_arm_feature_drift(self) -> None:
+        self.write_w1_delivery()
+        flag = "--features native-probe"
+        for path, count in ((DOCKERFILE, 4), (RELEASE_WORKFLOW, 1)):
+            source = (self.root / path).read_text(encoding="utf-8")
+            builds = [line for line in source.splitlines() if "cargo build " in line]
+            self.assertEqual(len(builds), count)
+            for index, line in enumerate(builds):
+                self.assertEqual(source.count(line), 1)
+                self.assertEqual(line.count(flag), 1)
+                for replacement in (
+                    "--features native-probe,ffmpeg-static",
+                    '--features "native-probe ffmpeg-static"',
+                    "--features native-probe --features ffmpeg-static",
+                    "--features native-probe,emby-media/ffmpeg-static",
+                    "--features native-probe --features emby-media/ffmpeg-static",
+                    "--features=native-probe,ffmpeg-sys-next/static",
+                    "--features native-probe -F unexpected",
+                    "--features native-probe -Fffmpeg-static",
+                    "--all-features",
+                    "--features native-probe --all-features",
+                ):
+                    with self.subTest(path=path, arm=index, features=replacement):
+                        self.write(path, source.replace(line, line.replace(flag, replacement)))
+                        errors = list(self.guard.delivery_violations(self.root))
+                        self.assertTrue(any(p == self.root / path and rule == "b15-native-build"
+                                            for p, _, rule, _ in errors), errors)
+                        self.assertTrue(any("Docker and Release" in msg for *_, msg in errors), errors)
+            self.write(path, source)
+
+    def test_w1_server_builds_require_exact_production_features_even_when_aligned(self) -> None:
+        self.write_w1_delivery()
+        flag = "--features native-probe"
+        for path, equivalent in ((DOCKERFILE, "-F native-probe"), (RELEASE_WORKFLOW, "--features=native-probe")):
+            source = (self.root / path).read_text(encoding="utf-8")
+            self.write(path, source.replace(flag, equivalent))
+        self.assert_clean()
+        for path in (DOCKERFILE, RELEASE_WORKFLOW):
+            source = (self.root / path).read_text(encoding="utf-8")
+            self.write(path, source.replace("native-probe", "native-probe,ffmpeg-static"))
+        errors = list(self.guard.delivery_violations(self.root))
+        self.assertCountEqual(
+            [p for p, _, rule, _ in errors if rule == "b15-native-build"],
+            [self.root / DOCKERFILE] * 4 + [self.root / RELEASE_WORKFLOW],
+        )
+
     def write_w1_pg18_destinations(self, ledger: dict) -> None:
         """Keep Rust registration, the ledger and CI in sync even for invalid migrations."""
         destinations = [dest for test in ledger["tests"] for dest in test["destinations"]]
@@ -2415,6 +2461,67 @@ mod inline { mod nested; }""")
                         f"linlang-server {test}: backup/live-service tests must not be registered as PG18",
                         "linlang-server: CI must filter out ignored backup/live-service tests",
                     )
+
+    def test_pg18_ci_selects_registered_cargo_targets(self) -> None:
+        self.write_pg18_workspace()
+        workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
+        self.assert_pg18_errors()
+        for package, valid, invalid, count in (
+            ("linlang-server", ("--bin linlang-server", "--bin=linlang-server", "--bins",
+                                "--all-targets", "--lib --bins"),
+             ("--lib", "--bin wrong", "--bin=wrong", "--tests", "--test linlang-server",
+              "--doc", "--examples", "--example linlang-server", "--benches", "--bench=linlang-server"), 24),
+            ("emby-app", ("--lib", "--all-targets"), ("--bins", "--bin emby-app", "--tests"), 5),
+        ):
+            command = f"cargo test --package {package}"
+            self.assertEqual(workflow.count(command), 1)
+            for flags in (*valid, *invalid):
+                with self.subTest(package=package, flags=flags):
+                    self.write(CI_WORKFLOW, workflow.replace(command, f"{command} {flags}"))
+                    if flags in valid:
+                        self.assert_pg18_errors()
+                    else:
+                        errors = list(self.guard.pg18_ledger_violations(self.root))
+                        self.assertEqual(len(errors), count, errors)
+                        self.assertTrue(all("CI filters do not run" in msg for *_, msg in errors))
+
+    def test_pg18_ci_requires_each_destination_in_a_selected_target(self) -> None:
+        self.write_pg18_workspace()
+        workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
+        command = "cargo test --package linlang-server"
+        source = (self.root / SERVER_TESTS).read_text(encoding="utf-8")
+        moved = pg18_test(RETAINED_ORIGIN)
+        self.assertEqual(source.count(moved), 1)
+        self.write(SERVER_TESTS, source.replace(moved, ""))
+        self.append_fixture(f"{SERVER}/Cargo.toml", '[[test]]\nname = "retained"\npath = "checks.rs"')
+        self.write(f"{SERVER}/checks.rs", f"mod tests {{\n{moved}\n}}")
+        self.assert_pg18_errors()
+        for flags in ("--bins --test retained", "--bin linlang-server --test=retained", "--bins --tests"):
+            with self.subTest(flags=flags):
+                self.write(CI_WORKFLOW, workflow.replace(command, f"{command} {flags}"))
+                self.assert_pg18_errors()
+        for flags in ("--bins", "--bins --test wrong", "--bins --example retained"):
+            with self.subTest(flags=flags):
+                self.write(CI_WORKFLOW, workflow.replace(command, f"{command} {flags}"))
+                self.assert_pg18_errors(f"server: CI filters do not run tests::{RETAINED_ORIGIN}")
+
+    def test_pg18_ci_checks_exclusions_only_in_selected_targets(self) -> None:
+        self.write_pg18_workspace()
+        workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
+        command = "cargo test --package linlang-server"
+        # The library's excluded test has the same libtest name as a retained binary test.
+        self.append_fixture(f"{SERVER}/src/lib.rs", f"""mod tests {{
+    #[test] #[ignore = "pg_dump"] fn {RETAINED_ORIGIN}() {{}}
+}}""")
+        self.write(f"{SERVER}/tests/live.rs", '#[test] #[ignore = "live local"] fn live() {{}}')
+        for flags in ("--bin linlang-server", "--bins", "--bins --test other"):
+            with self.subTest(flags=flags):
+                self.write(CI_WORKFLOW, workflow.replace(command, f"{command} {flags}"))
+                self.assert_pg18_errors()
+        for flags in ("", "--all-targets", "--bins --lib", "--bins --test live", "--bins --tests"):
+            with self.subTest(flags=flags):
+                self.write(CI_WORKFLOW, workflow.replace(command, f"{command} {flags}"))
+                self.assert_pg18_errors("linlang-server: CI must filter out ignored backup/live-service tests")
 
     def test_b15_pg18_proc_macro_cfg_is_target_specific(self) -> None:
         self.write_pg18_workspace()

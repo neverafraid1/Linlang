@@ -7,8 +7,8 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use super::Analysis;
 use anyhow::{Result, anyhow, bail};
-use emby_app::runtime::AppState;
 use emby_core::concurrency::lock_unpoisoned;
 use emby_db::{
     models::MediaItemRow,
@@ -19,9 +19,9 @@ use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use tracing::{debug, warn};
 
-use crate::mount_guard::library_option_bool;
-use crate::workers::{MAX_LIBRARY_CHANGED_ITEM_IDS, broadcast_library_changed};
+use crate::runtime::MAX_LIBRARY_CHANGED_ITEM_IDS;
 use emby_core::concurrency::ProgressThrottle;
+use emby_core::library_options::library_option_bool;
 
 const VIDEO_ITEM_TYPES: [&str; 3] = ["Movie", "Episode", "Video"];
 const PREVIEW_QUERY_PAGE_SIZE: i64 = 100;
@@ -79,7 +79,7 @@ impl ChapterFlushAccumulator {
         }
     }
 
-    async fn flush_remaining(&self, state: &AppState) {
+    async fn flush_remaining(&self, analysis: &Analysis) {
         let pending = {
             let mut guard = lock_unpoisoned(&self.inner);
             if !guard.dirty {
@@ -92,46 +92,46 @@ impl ChapterFlushAccumulator {
             }
         };
         if let Some(updated_ids) = pending {
-            flush_chapter_cache_and_broadcast(state, self.library_id, &updated_ids).await;
+            flush_chapter_cache_and_broadcast(analysis, self.library_id, &updated_ids).await;
         }
     }
 }
 
 async fn flush_chapter_cache_and_broadcast(
-    state: &AppState,
+    analysis: &Analysis,
     library_id: i64,
     updated_ids: &[String],
 ) {
-    state.media_cache.invalidate_media_read_cache().await;
-    broadcast_library_changed(state, &[], &[], updated_ids, &[library_id.to_string()]);
+    analysis.media_cache.invalidate_media_read_cache().await;
+    analysis.broadcast(updated_ids, &[library_id.to_string()]);
 }
 
 /// Run the built-in `RefreshChapterImages` task for libraries that explicitly
 /// opt into video preview extraction. This mirrors the native library-options
 /// editor: ten-second previews produce BIF files; chapter-marker previews are
 /// stored as individual chapter images.
-pub async fn extract_video_preview_thumbnails(state: &AppState, task_key: &str) -> Result<()> {
-    let _run_permit = state
+pub async fn extract_video_preview_thumbnails(analysis: &Analysis, task_key: &str) -> Result<()> {
+    let _run_permit = analysis
         .budget
         .video_preview_semaphore
         .acquire()
         .await
         .map_err(|_| anyhow!("video preview worker is unavailable"))?;
-    let libraries = libraries::get_all(&state.db)
+    let libraries = libraries::get_all(&analysis.db)
         .await?
         .into_iter()
         .filter(|library| !library.is_virtual())
         .filter_map(|library| preview_mode(&library.options).map(|mode| (library.id, mode)))
         .collect::<Vec<_>>();
     if libraries.is_empty() {
-        tasks::set_progress_by_key(&state.db, task_key, 100.0).await?;
+        tasks::set_progress_by_key(&analysis.db, task_key, 100.0).await?;
         return Ok(());
     }
 
     let mut total = 0i64;
     for &(library_id, _) in &libraries {
         let count = items::query_items(
-            &state.db,
+            &analysis.db,
             &items::ItemQuery {
                 library_id: Some(library_id),
                 item_types: Some(VIDEO_ITEM_TYPES.into_iter().map(str::to_owned).collect()),
@@ -146,16 +146,16 @@ pub async fn extract_video_preview_thumbnails(state: &AppState, task_key: &str) 
     }
 
     if total == 0 {
-        tasks::set_progress_by_key(&state.db, task_key, 100.0).await?;
+        tasks::set_progress_by_key(&analysis.db, task_key, 100.0).await?;
         return Ok(());
     }
 
-    let (cancel_rx, _cancel_guard) = state.jobs.register_task_cancellation(task_key);
-    if tasks::is_cancelling(&state.db, task_key).await? {
+    let (cancel_rx, _cancel_guard) = analysis.jobs.register_task_cancellation(task_key);
+    if tasks::is_cancelling(&analysis.db, task_key).await? {
         return Ok(());
     }
 
-    let concurrency = state.budget.analysis_gate.limit().clamp(1, 4);
+    let concurrency = analysis.budget.analysis_gate.limit().clamp(1, 4);
     let processed = Arc::new(AtomicI64::new(0));
     let succeeded = Arc::new(AtomicI64::new(0));
     let failed = Arc::new(AtomicI64::new(0));
@@ -170,7 +170,7 @@ pub async fn extract_video_preview_thumbnails(state: &AppState, task_key: &str) 
                 break;
             }
             let page = match items::list_library_video_items_after(
-                &state.db,
+                &analysis.db,
                 library_id,
                 &VIDEO_ITEM_TYPES,
                 cursor,
@@ -204,14 +204,14 @@ pub async fn extract_video_preview_thumbnails(state: &AppState, task_key: &str) 
                         if *cancel_rx.borrow() {
                             return;
                         }
-                        match extract_item_preview(state, &row, mode, Some(&cancel_rx)).await {
+                        match extract_item_preview(analysis, &row, mode, Some(&cancel_rx)).await {
                             Ok(chapters_changed) => {
                                 succeeded.fetch_add(1, Ordering::Relaxed);
                                 if chapters_changed
                                     && let Some(due_ids) =
                                         chapter_flush_ref.record_and_take_if_due(row.id)
                                 {
-                                    flush_chapter_cache_and_broadcast(state, library_id, &due_ids)
+                                    flush_chapter_cache_and_broadcast(analysis, library_id, &due_ids)
                                         .await;
                                 }
                             }
@@ -221,8 +221,8 @@ pub async fn extract_video_preview_thumbnails(state: &AppState, task_key: &str) 
                             }
                         }
                         let done = processed.fetch_add(1, Ordering::Relaxed) + 1;
-                        crate::media_analysis::report_progress(
-                            &state.db, task_key, done, total, Some(progress_throttle),
+                        super::report_progress(
+                            &analysis.db, task_key, done, total, Some(progress_throttle),
                         ).await;
                     }
                 })
@@ -231,7 +231,7 @@ pub async fn extract_video_preview_thumbnails(state: &AppState, task_key: &str) 
                 break;
             }
         }
-        chapter_flush.flush_remaining(state).await;
+        chapter_flush.flush_remaining(analysis).await;
         if let Some(error) = loop_error {
             return Err(error);
         }
@@ -247,7 +247,7 @@ pub async fn extract_video_preview_thumbnails(state: &AppState, task_key: &str) 
     if failed_count > 0 && succeeded_count == 0 {
         bail!("Video preview extraction failed for all {failed_count} attempted items");
     }
-    tasks::set_progress_by_key(&state.db, task_key, 100.0).await?;
+    tasks::set_progress_by_key(&analysis.db, task_key, 100.0).await?;
     Ok(())
 }
 
@@ -256,12 +256,12 @@ pub async fn extract_video_preview_thumbnails(state: &AppState, task_key: &str) 
 /// depend on metadata scraping: preview extraction is media work, not a
 /// metadata-provider side effect.
 pub async fn extract_new_video_previews(
-    state: &AppState,
+    analysis: &Analysis,
     library_id: i64,
     item_ids: &[i64],
     cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<()> {
-    let _run_permit = state
+    let _run_permit = analysis
         .budget
         .video_preview_semaphore
         .acquire()
@@ -270,7 +270,7 @@ pub async fn extract_new_video_previews(
     if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
         return Ok(());
     }
-    let Some(library) = libraries::get_by_id(&state.db, library_id).await? else {
+    let Some(library) = libraries::get_by_id(&analysis.db, library_id).await? else {
         return Ok(());
     };
     if library.is_virtual() {
@@ -283,14 +283,14 @@ pub async fn extract_new_video_previews(
     let Some(mode) = preview_mode(options) else {
         return Ok(());
     };
-    let concurrency = state.budget.analysis_gate.limit().clamp(1, 4);
+    let concurrency = analysis.budget.analysis_gate.limit().clamp(1, 4);
     let chapter_flush = ChapterFlushAccumulator::new(library_id);
     let mut chunk_error: Option<anyhow::Error> = None;
     for ids in item_ids.chunks(256) {
         if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
             break;
         }
-        let rows: Vec<MediaItemRow> = match items::get_by_ids(&state.db, ids).await {
+        let rows: Vec<MediaItemRow> = match items::get_by_ids(&analysis.db, ids).await {
             Ok(fetched) => fetched
                 .into_iter()
                 .filter(|row| {
@@ -314,11 +314,11 @@ pub async fn extract_new_video_previews(
                     if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
                         return;
                     }
-                    match extract_item_preview(state, &row, mode, cancel_rx.as_ref()).await {
+                    match extract_item_preview(analysis, &row, mode, cancel_rx.as_ref()).await {
                         Ok(true) => {
                             if let Some(due_ids) = chapter_flush_ref.record_and_take_if_due(row.id)
                             {
-                                flush_chapter_cache_and_broadcast(state, library_id, &due_ids)
+                                flush_chapter_cache_and_broadcast(analysis, library_id, &due_ids)
                                     .await;
                             }
                         }
@@ -331,7 +331,7 @@ pub async fn extract_new_video_previews(
             })
             .await;
     }
-    chapter_flush.flush_remaining(state).await;
+    chapter_flush.flush_remaining(analysis).await;
     if let Some(error) = chunk_error {
         return Err(error);
     }
@@ -339,7 +339,7 @@ pub async fn extract_new_video_previews(
 }
 
 async fn extract_item_preview(
-    state: &AppState,
+    analysis: &Analysis,
     row: &MediaItemRow,
     mode: PreviewMode,
     cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
@@ -353,7 +353,7 @@ async fn extract_item_preview(
     }
     let is_remote = emby_media::strm::is_remote_target(&input);
     let (allow_remote_strm, remote_strm_interval_ms) = {
-        let rt = state.runtime_config.read().await;
+        let rt = analysis.runtime_config.read().await;
         (
             rt.enhancements.extract_remote_strm_media_info,
             rt.enhancements.remote_strm_probe_interval_ms,
@@ -367,18 +367,18 @@ async fn extract_item_preview(
         return Ok(false);
     }
     if mode == PreviewMode::Bif
-        && emby_media::bif::cached_bif_asset_for_item(&state.config.cache_dir, row.id, None)
+        && emby_media::bif::cached_bif_asset_for_item(&analysis.config.cache_dir, row.id, None)
             .await
             .is_some()
     {
         return Ok(false);
     }
 
-    let Some(permits) = crate::media_analysis::acquire(
-        &state.budget.analysis_gate,
-        &state.budget.io_semaphore,
-        &state.budget.background_cpu_budget,
-        &state.budget.remote_strm_throttle,
+    let Some(permits) = emby_media::analysis::acquire(
+        &analysis.budget.analysis_gate,
+        &analysis.budget.io_semaphore,
+        &analysis.budget.background_cpu_budget,
+        &analysis.budget.remote_strm_throttle,
         is_remote.then_some(remote_strm_interval_ms),
         cancel_rx,
     )
@@ -390,9 +390,9 @@ async fn extract_item_preview(
     let result = async {
         match mode {
             PreviewMode::Bif => emby_media::bif::ensure_bif_asset_for_item(BifGenerateParams {
-                cache_dir: &state.config.cache_dir,
-                ffmpeg_path: &state.config.ffmpeg_path,
-                ffprobe_path: &state.config.ffprobe_path,
+                cache_dir: &analysis.config.cache_dir,
+                ffmpeg_path: &analysis.config.ffmpeg_path,
+                ffprobe_path: &analysis.config.ffprobe_path,
                 item_id: row.id,
                 media_input: &input,
                 run_time_ticks: row.run_time_ticks,
@@ -405,7 +405,7 @@ async fn extract_item_preview(
             .map(|_| false)
             .map_err(|error| anyhow!(error.to_string())),
             PreviewMode::ChapterMarkers => {
-                extract_chapter_marker_images(state, row, &input, cancel_rx).await
+                extract_chapter_marker_images(analysis, row, &input, cancel_rx).await
             }
         }
     }
@@ -450,16 +450,16 @@ fn chapters_already_extracted(row: &MediaItemRow) -> bool {
 }
 
 async fn extract_chapter_marker_images(
-    state: &AppState,
+    analysis: &Analysis,
     row: &MediaItemRow,
     input: &str,
     cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> Result<bool> {
     let chapters = emby_media::chapters::extract_chapter_images(
-        &state.config.ffmpeg_path,
+        &analysis.config.ffmpeg_path,
         Path::new(input),
-        &state.config.ffprobe_path,
-        &state.config.cache_dir,
+        &analysis.config.ffprobe_path,
+        &analysis.config.cache_dir,
         row.id,
         cancel_rx,
     )
@@ -468,7 +468,7 @@ async fn extract_chapter_marker_images(
         return Ok(false);
     }
     if chapters.is_empty() {
-        emby_db::repo::items::mark_chapters_probed_empty(&state.db, row.id).await?;
+        emby_db::repo::items::mark_chapters_probed_empty(&analysis.db, row.id).await?;
         return Ok(false);
     }
     let chapters = chapters
@@ -485,7 +485,7 @@ async fn extract_chapter_marker_images(
         })
         .collect::<Vec<_>>();
     // Preserve IntroStart/IntroEnd/CreditsStart skip markers while replacing ordinary chapters.
-    Ok(emby_db::repo::items::merge_chapter_images(&state.db, row.id, &chapters).await?)
+    Ok(emby_db::repo::items::merge_chapter_images(&analysis.db, row.id, &chapters).await?)
 }
 
 fn media_input(row: &MediaItemRow) -> Option<String> {

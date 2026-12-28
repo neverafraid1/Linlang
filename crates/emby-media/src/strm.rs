@@ -11,7 +11,12 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{MediaError, MediaResult};
 use bytes::Bytes;
-use emby_dto::enums::MediaProtocol;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteProtocol {
+    Http,
+    Rtmp,
+    Rtsp,
+}
 use futures_util::{Stream, TryStreamExt};
 use reqwest::Client;
 use tokio::io::AsyncReadExt;
@@ -151,14 +156,14 @@ pub fn is_remote_media_url(s: &str) -> bool {
 
 /// Protocols accepted for remote playback and probing. The catalog also
 /// describes legacy FTP/MMS sources which must not broaden this set.
-pub fn remote_media_protocol(input: &str) -> Option<MediaProtocol> {
+pub fn remote_media_protocol(input: &str) -> Option<RemoteProtocol> {
     let (scheme, _) = input.split_once("://")?;
     if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-        Some(MediaProtocol::Http)
+        Some(RemoteProtocol::Http)
     } else if scheme.eq_ignore_ascii_case("rtmp") {
-        Some(MediaProtocol::Rtmp)
+        Some(RemoteProtocol::Rtmp)
     } else if scheme.eq_ignore_ascii_case("rtsp") {
-        Some(MediaProtocol::Rtsp)
+        Some(RemoteProtocol::Rtsp)
     } else {
         None
     }
@@ -242,7 +247,7 @@ impl StrmRelayHandler {
     /// Relay a remote URL, forwarding an optional Range header.
     /// Returns (status_code, content_type, content_length, byte_stream).
     pub async fn relay(&self, url: &str, range_header: Option<&str>) -> MediaResult<RelayResponse> {
-        if !matches!(remote_media_protocol(url), Some(MediaProtocol::Http)) {
+        if !matches!(remote_media_protocol(url), Some(RemoteProtocol::Http)) {
             return Err(MediaError::ValidationError(
                 "Direct relay requires an HTTP(S) URL".into(),
             ));
@@ -339,34 +344,6 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     static PROXY_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    #[test]
-    fn catalog_classification_does_not_expand_live_protocols() {
-        for (path, protocol) in [
-            ("file:///mnt/media/movie.mkv", MediaProtocol::Http),
-            ("FTP://server/movie", MediaProtocol::Ftp),
-            ("mms://server/movie", MediaProtocol::Mms),
-            ("s3://bucket/movie", MediaProtocol::Http),
-        ] {
-            assert_eq!(MediaProtocol::for_path(path), protocol);
-            assert!(MediaSource::from_resolved_strm_target(path).is_remote());
-            assert!(!is_remote_media_url(path));
-        }
-        for (path, expected) in [
-            ("http://origin/item", MediaProtocol::Http),
-            ("rtsp://camera/stream", MediaProtocol::Rtsp),
-            ("/mnt/movie", MediaProtocol::File),
-        ] {
-            assert_eq!(MediaProtocol::for_path(path), expected);
-            assert_eq!(
-                MediaSource::from_resolved_strm_target(path).is_remote(),
-                expected.is_remote()
-            );
-        }
-        let source =
-            resolve_strm_target(Path::new("/shows/link.strm"), "\u{feff} \n movie.mkv").unwrap();
-        assert_eq!(source.as_ffmpeg_input(), "/shows/movie.mkv");
-    }
 
     #[test]
     fn parse_https_url() {

@@ -340,7 +340,6 @@ fn ffprobe_sidecar_derives_hdr_sdr_video_range_and_remote_probe_without_size_is_
     );
 }
 
-#[cfg(not(feature = "native-probe"))]
 fn playback_request<'a>(
     source: &'a MediaSource,
     probe_semaphore: &'a Arc<Semaphore>,
@@ -365,9 +364,11 @@ fn playback_request<'a>(
     }
 }
 
-#[cfg(not(feature = "native-probe"))]
 #[tokio::test]
 async fn native_probe_unavailable_returns_typed_error_before_acquiring_permits() {
+    if emby_media::probe::NATIVE_PROBE_AVAILABLE {
+        return;
+    }
     let source = MediaSource::local("/media/movie.mkv");
     let probe_semaphore = Arc::new(Semaphore::new(0));
     let gate = Arc::new(emby_core::concurrency::DynamicGate::new(1));
@@ -387,7 +388,6 @@ async fn native_probe_unavailable_returns_typed_error_before_acquiring_permits()
     assert!(matches!(result, Err(MediaError::NativeProbeUnavailable)));
 }
 
-#[cfg(not(feature = "native-probe"))]
 #[tokio::test]
 async fn no_native_probe_still_accepts_complete_playback_sidecar() {
     let dir = std::env::temp_dir().join(format!(
@@ -440,7 +440,6 @@ async fn no_native_probe_still_accepts_complete_playback_sidecar() {
     assert_eq!(audio.codec.as_deref(), Some("aac"));
 }
 
-#[cfg(not(feature = "native-probe"))]
 #[tokio::test]
 async fn no_native_probe_respects_live_probe_and_remote_scan_policy() {
     let probe_semaphore = Arc::new(Semaphore::new(0));
@@ -472,7 +471,6 @@ async fn no_native_probe_respects_live_probe_and_remote_scan_policy() {
     assert!(matches!(result, Ok(None)));
 }
 
-#[cfg(not(feature = "native-probe"))]
 #[tokio::test]
 async fn no_native_probe_rejects_unsupported_remote_protocol() {
     let source = MediaSource::from_resolved_strm_target("ftp://cdn.example.invalid/movie.mkv");
@@ -488,5 +486,170 @@ async fn no_native_probe_rejects_unsupported_remote_protocol() {
     assert!(matches!(result, Err(MediaError::ValidationError(_))));
 }
 
-#[cfg(feature = "native-probe")]
-mod native_probe;
+#[tokio::test]
+async fn scan_probe_respects_background_cpu_budget_while_playback_bypasses_it() {
+    if !emby_media::probe::NATIVE_PROBE_AVAILABLE {
+        return;
+    }
+    let missing = std::env::temp_dir().join(format!(
+        "linlang-cpu-budget-probe-{}.mkv",
+        uuid::Uuid::new_v4()
+    ));
+    let data_dir = std::env::temp_dir();
+    let source = MediaSource::local(missing.as_path());
+    let probe_semaphore = Arc::new(Semaphore::new(2));
+    let cpu_budget = Arc::new(Semaphore::new(1));
+
+    let held_permit = Arc::clone(&cpu_budget).acquire_owned().await.unwrap();
+
+    let playback_res = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        resolve_media_probe(MediaProbeRequest {
+            intent: ProbeIntent::Playback,
+            source: &source,
+            media_path: Some(missing.as_path()),
+            data_dir: data_dir.as_path(),
+            prefer_sidecar: false,
+            persist_mode: emby_core::settings::MediaInfoPersistMode::Off,
+            allow_live_probe: true,
+            allow_remote_strm_probe: false,
+            remote_strm_interval_ms: 0,
+            probe_semaphore: &probe_semaphore,
+            background_cpu_budget: Some(&cpu_budget),
+            background_probe_gate: None,
+            remote_strm_throttle: None,
+            known_sibling_sidecar: None,
+            check_central_sidecar: false,
+            known_local_file_size: None,
+        }),
+    )
+    .await
+    .expect("playback probe must bypass exhausted background_cpu_budget");
+    assert!(playback_res.is_err());
+    assert_eq!(cpu_budget.available_permits(), 0);
+
+    let scan_fut = resolve_media_probe(MediaProbeRequest {
+        intent: ProbeIntent::Scan,
+        source: &source,
+        media_path: Some(missing.as_path()),
+        data_dir: data_dir.as_path(),
+        prefer_sidecar: false,
+        persist_mode: emby_core::settings::MediaInfoPersistMode::Off,
+        allow_live_probe: true,
+        allow_remote_strm_probe: false,
+        remote_strm_interval_ms: 0,
+        probe_semaphore: &probe_semaphore,
+        background_cpu_budget: Some(&cpu_budget),
+        background_probe_gate: None,
+        remote_strm_throttle: None,
+        known_sibling_sidecar: None,
+        check_central_sidecar: false,
+        known_local_file_size: None,
+    });
+    tokio::pin!(scan_fut);
+    assert!(
+        futures_util::poll!(&mut scan_fut).is_pending(),
+        "scan probe should wait while background_cpu_budget is exhausted"
+    );
+
+    drop(held_permit);
+    let scan_res = tokio::time::timeout(std::time::Duration::from_secs(5), scan_fut)
+        .await
+        .expect("scan probe should resume after background_cpu_budget permit is released");
+    assert!(scan_res.is_err());
+    assert_eq!(cpu_budget.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn blocked_scan_probes_do_not_starve_foreground_playback_probe_semaphore() {
+    if !emby_media::probe::NATIVE_PROBE_AVAILABLE {
+        return;
+    }
+    let missing = std::env::temp_dir().join(format!(
+        "linlang-probe-starvation-{}.mkv",
+        uuid::Uuid::new_v4()
+    ));
+    let data_dir = std::env::temp_dir();
+    let source = MediaSource::local(missing.as_path());
+    // Simulate a 2-core NAS: 2 probe slots, 1 background CPU slot currently held
+    // by another background job (e.g. preview extraction).
+    let probe_semaphore = Arc::new(Semaphore::new(2));
+    let cpu_budget = Arc::new(Semaphore::new(1));
+    let held_cpu = Arc::clone(&cpu_budget).acquire_owned().await.unwrap();
+
+    let probe = |intent| {
+        resolve_media_probe(MediaProbeRequest {
+            intent,
+            source: &source,
+            media_path: Some(missing.as_path()),
+            data_dir: data_dir.as_path(),
+            prefer_sidecar: false,
+            persist_mode: emby_core::settings::MediaInfoPersistMode::Off,
+            allow_live_probe: true,
+            allow_remote_strm_probe: false,
+            remote_strm_interval_ms: 0,
+            probe_semaphore: &probe_semaphore,
+            background_cpu_budget: Some(&cpu_budget),
+            background_probe_gate: None,
+            remote_strm_throttle: None,
+            known_sibling_sidecar: None,
+            check_central_sidecar: false,
+            known_local_file_size: None,
+        })
+    };
+
+    // For a local scan with no sidecar, gate or throttle, the first wait is
+    // acquisition of the exhausted CPU budget. Poll both into that queue.
+    let scan1 = probe(ProbeIntent::Scan);
+    let scan2 = probe(ProbeIntent::Scan);
+    tokio::pin!(scan1, scan2);
+    assert!(futures_util::poll!(&mut scan1).is_pending());
+    assert!(futures_util::poll!(&mut scan2).is_pending());
+
+    // Even with 2 Scan probes queued behind `cpu_budget`, neither should hold
+    // a `probe_semaphore` permit, so foreground `Playback` proceeds immediately.
+    assert_eq!(probe_semaphore.available_permits(), 2);
+    let playback_res = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        probe(ProbeIntent::Playback),
+    )
+    .await
+    .expect("queued scan probes must not starve foreground PlaybackInfo probes");
+    assert!(playback_res.is_err());
+
+    drop(held_cpu);
+    let (first, second) = tokio::join!(scan1, scan2);
+    assert!(first.is_err() && second.is_err());
+    assert_eq!(cpu_budget.available_permits(), 1);
+}
+
+#[test]
+fn catalog_classification_does_not_expand_live_protocols() {
+    for (path, protocol) in [
+        ("file:///mnt/media/movie.mkv", MediaProtocol::Http),
+        ("FTP://server/movie", MediaProtocol::Ftp),
+        ("mms://server/movie", MediaProtocol::Mms),
+        ("s3://bucket/movie", MediaProtocol::Http),
+    ] {
+        assert_eq!(MediaProtocol::for_path(path), protocol);
+        assert!(MediaSource::from_resolved_strm_target(path).is_remote());
+        assert!(!emby_media::strm::is_remote_media_url(path));
+    }
+    for (path, expected) in [
+        ("http://origin/item", MediaProtocol::Http),
+        ("rtsp://camera/stream", MediaProtocol::Rtsp),
+        ("/mnt/movie", MediaProtocol::File),
+    ] {
+        assert_eq!(MediaProtocol::for_path(path), expected);
+        assert_eq!(
+            MediaSource::from_resolved_strm_target(path).is_remote(),
+            expected.is_remote()
+        );
+    }
+    let source = emby_media::strm::resolve_strm_target(
+        Path::new("/shows/link.strm"),
+        "\u{feff} \n movie.mkv",
+    )
+    .unwrap();
+    assert_eq!(source.as_ffmpeg_input(), "/shows/movie.mkv");
+}

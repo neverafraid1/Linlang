@@ -68,7 +68,7 @@ fn reserve(
 // Called once by the outer dispatcher after enrichment has released all scan
 // and provider locks. The second pass cannot schedule another recovery.
 pub(super) async fn rescan_missing(
-    state: &AppState,
+    state: &IndexingService,
     library_id: i64,
     missing: HashSet<PathBuf>,
     protection: &SharedMountProtection,
@@ -81,7 +81,7 @@ pub(super) async fn rescan_missing(
         return Ok(());
     }
     let roots = configured_library_root_paths(&lib.paths);
-    let cloud = with_mount_protection(protection, |guard| guard.clouddrive.clone());
+    let cloud = state.indexing.cloud.clone();
     let mut paths = HashSet::new();
     for parent in missing.into_iter().take(MAX_RECOVERY_DIRS) {
         if scan_is_cancelled(cancel_rx) {

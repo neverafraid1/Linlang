@@ -79,6 +79,7 @@ B15_PRODUCTION_MEMBERS = {
     "emby-media": "crates/emby-media",
     "emby-cover-render": "crates/emby-cover-render",
     "emby-metadata": "crates/emby-metadata",
+    "emby-library": "crates/emby-library",
     "emby-scraping": "crates/emby-scraping",
     "emby-clouddrive": "crates/emby-clouddrive",
     "emby-playback": "crates/emby-playback",
@@ -92,15 +93,16 @@ B15_ALLOWED_INTERNAL = {
     "emby-core": set(),
     "emby-db": {"emby-core"},
     "emby-scanner": {"emby-core"},
-    "emby-media": {"emby-core", "emby-dto"},
+    "emby-media": {"emby-core"},
     "emby-cover-render": set(),
     "emby-metadata": {"emby-core",},
+    "emby-library": {"emby-core", "emby-db", "emby-scanner"},
     "emby-scraping": {"emby-core", "emby-db", "emby-scanner", "emby-metadata"},
     "emby-clouddrive": frozenset(),
     "emby-playback": {"emby-core", "emby-db", "emby-dto"},
     "emby-catalog": {"emby-core", "emby-db", "emby-dto"},
     "emby-app": {
-        "emby-scraping",
+        "emby-library", "emby-scraping",
         "emby-catalog",
         "emby-clouddrive",
         "emby-playback",
@@ -115,7 +117,7 @@ B15_ALLOWED_INTERNAL = {
         "emby-metadata", "emby-clouddrive",
     },
     "linlang-server": {
-        "emby-scraping",
+        "emby-library", "emby-scraping",
         "emby-playback",
         "emby-app", "emby-core", "emby-db", "emby-media", "emby-scanner", "emby-metadata",
         "emby-clouddrive", "emby-api",
@@ -139,7 +141,7 @@ LOWER_CRATES = (
     "emby-catalog",
     "emby-playback",
     "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner",
-    "emby-metadata", "emby-scraping", "emby-clouddrive", "emby-cover-render",
+    "emby-metadata", "emby-library", "emby-scraping", "emby-clouddrive", "emby-cover-render",
 )
 NON_DB_LOWER_CRATES = tuple(crate for crate in LOWER_CRATES if crate != "emby-db")
 DEPENDENCY_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
@@ -1009,11 +1011,11 @@ def w2_source_violations(crate, src, files):
         "emby-media": {"AppConfig", "AppState", "RuntimeConfig"},
         "emby-metadata": {"AppConfig", "AppState", "RuntimeConfig", "from_app_state"},
     }.get(crate, set())
-    if crate in {"emby-catalog", "emby-playback","emby-scraping", "emby-core", "emby-db", "emby-media", "emby-metadata", "emby-scanner"}:
+    if crate in {"emby-catalog", "emby-playback", "emby-library", "emby-scraping", "emby-core", "emby-db", "emby-media", "emby-metadata", "emby-scanner"}:
         forbidden.update({"AppError", "AppResult", "ApiError", "ApiResult", "IntoResponse"})
     if crate == "emby-core":
         forbidden.update({"axum", "sqlx", "redis", "emby_dto", "AppState", "RuntimeConfig"})
-    if crate in {"emby-catalog", "emby-playback", "emby-scraping"}:
+    if crate in {"emby-catalog", "emby-playback", "emby-library", "emby-scraping"}:
         forbidden.update({"AppState", "ApiState", "RuntimeConfig", "RedisCache", "redis", "axum", "sqlx"})
     if crate == "emby-playback":
         forbidden.update({"scrobble", "ScrobbleEvent", "ScrobblePlaybackKind", "last_scrobble_report",
@@ -2537,7 +2539,7 @@ def b15_snapshot(edges, fields, uses, routes, candidates):
 
     return {
         "schema_version": 1,
-        "wave": "W4",
+        "wave": "W5",
         "production_packages": sorted(B15_PRODUCTION_MEMBERS),
         "production_edges": sorted([a, b] for a, b in edges if a in B15_PRODUCTION_MEMBERS),
         "test_packages": {
@@ -2567,7 +2569,7 @@ def valid_b15_snapshot(data) -> bool:
     def strings(value):
         return isinstance(value, list) and all(isinstance(s, str) and s for s in value)
 
-    if not isinstance(data, dict) or data.get("wave") != "W4":
+    if not isinstance(data, dict) or data.get("wave") != "W5":
         return False
     if type(data.get("schema_version")) is not int or data["schema_version"] != 1:
         return False
@@ -2652,7 +2654,7 @@ def b15_violations(root: Path, *, write_baseline: bool = False):
         edges = {edge for edge, _, _ in declarations}
         snapshot = b15_snapshot(edges, fields, uses, routes, candidates)
         if not valid_b15_snapshot(snapshot):
-            yield baseline, 1, "b15-baseline", "cannot register retired W1 debt in the W4 baseline"
+            yield baseline, 1, "b15-baseline", "cannot register retired W1 debt in the W5 baseline"
             return
         baseline.parent.mkdir(parents=True, exist_ok=True)
         baseline.write_text(
@@ -3535,7 +3537,7 @@ def pg19_ledger_violations(root: Path):
         yield path, getattr(error, "lineno", 1), PG19_RULE, f"cannot read ledger: {error}"
         return
     if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
-            or data["schema_version"] != 1 or data.get("wave") != "W4"
+            or data["schema_version"] != 1 or data.get("wave") != "W5"
             or not isinstance(data.get("tests"), list) or not isinstance(data.get("ci_groups"), dict)
             or not isinstance(data.get("additional_tests", []), list)
             or not data["ci_groups"] or not isinstance(data.get("excluded_tests", []), list)):

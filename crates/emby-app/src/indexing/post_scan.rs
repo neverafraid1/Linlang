@@ -18,10 +18,10 @@ use tokio::io::{AsyncBufReadExt, AsyncSeekExt, BufReader};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
+use super::source::media_info_requires_background_probe;
 use super::{LibraryScan, ScanChanges, scan_is_cancelled};
-use crate::mount_guard::library_option_bool;
-use crate::scan_source::media_info_requires_background_probe;
-use crate::{intro_detection, video_previews};
+use crate::analysis::{intro as intro_detection, previews as video_previews};
+use emby_core::library_options::library_option_bool;
 use emby_scraping::queue::{MetadataPlan, MetadataWork, ProbePlan, QueuedMetadataItem};
 
 const POST_SCAN_LOAD_CHUNK: usize = 256;
@@ -296,8 +296,11 @@ impl LibraryScan {
         if scan_is_cancelled(&self.cancel_rx) {
             return;
         }
-        if let Err(error) =
-            emby_app::smart_collections::refresh_all_smart_collections(&self.state).await
+        if let Err(error) = crate::smart_collections::refresh_all_smart_collections(
+            &self.state.db,
+            &self.state.media_cache,
+        )
+        .await
         {
             warn!(%error, "Failed to refresh smart collections after library scan");
         }
@@ -309,7 +312,7 @@ impl LibraryScan {
         }
         let series_scope = self.is_incremental_scan.then_some(touched_series_ids);
         if let Err(error) = intro_detection::detect_intro_markers_scoped(
-            &self.state,
+            &self.state.analysis,
             Some(self.lib.id),
             series_scope,
             self.cancel_rx.clone(),
@@ -408,7 +411,7 @@ impl PostScan {
         if !scan_is_cancelled(cancel_rx)
             && let Some(ids) = work.captured_ids
             && let Err(error) = video_previews::extract_new_video_previews(
-                state,
+                &state.analysis,
                 self.scan.lib.id,
                 &ids,
                 cancel_rx.clone(),
@@ -558,8 +561,7 @@ impl PostScan {
         let known_sibling_sidecar = queued
             .sibling_sidecar_checked
             .then_some(queued.mediainfo_sidecar_path.as_deref());
-        let cloud =
-            super::with_mount_protection(&self.scan.protection, |guard| guard.clouddrive.clone());
+        let cloud = self.scan.state.indexing.cloud.clone();
         let isolate = !source.is_remote()
             && self.scan.extract_media_info
             && Path::new(path).is_absolute()
@@ -568,11 +570,11 @@ impl PostScan {
                 None => false,
             };
         let outcome =
-            emby_media::probe::resolve_media_probe(emby_media::probe::MediaProbeRequest {
+            crate::media_probe::resolve_media_probe(crate::media_probe::MediaProbeRequest {
                 intent: if isolate {
-                    emby_media::probe::ProbeIntent::IsolatedScan
+                    crate::media_probe::ProbeIntent::IsolatedScan
                 } else {
-                    emby_media::probe::ProbeIntent::Scan
+                    crate::media_probe::ProbeIntent::Scan
                 },
                 source: &source,
                 media_path: stored_row.path.as_deref().map(Path::new),
@@ -613,17 +615,11 @@ impl PostScan {
         name: &str,
         path: &str,
         is_remote: bool,
-        outcome: emby_media::MediaResult<Option<emby_media::probe::ProbeResult>>,
+        outcome: emby_media::MediaResult<Option<crate::media_probe::ProbeResult>>,
     ) {
         match outcome {
             Ok(Some(resolved)) => {
-                if let Err(e) = items::persist_probed_media(
-                    &self.scan.state.db,
-                    item_id,
-                    &resolved.to_db_fields(),
-                )
-                .await
-                {
+                if let Err(e) = resolved.persist(&self.scan.state.db, item_id).await {
                     warn!("Failed to update media info for {item_id}: {e}");
                 } else {
                     info!("Probed media info for '{name}'");
@@ -706,7 +702,7 @@ impl PostScan {
             options: &scrape_opts,
         };
         match state
-            .scraping()
+            .scraping
             .run(request, scrape_mode, self.scan.cancel_rx.as_ref())
             .await
         {
@@ -748,8 +744,8 @@ impl PostScan {
     async fn notify_new_item(&self, item_id: i64, item_type: &str) {
         let state = &self.scan.state;
         let library_id = self.scan.lib.id;
-        let want_webhook = state.webhook_tx.is_some();
-        let want_scrobble = state.has_any_active_scrobble_users();
+        let want_webhook = state.events.webhook_tx.is_some();
+        let want_scrobble = state.events.has_any_active_scrobble_users();
         if !matches!(item_type, "Movie" | "Episode")
             || (!want_webhook && !want_scrobble)
             || state.indexing.is_library_import_active(library_id)
@@ -770,13 +766,17 @@ impl PostScan {
         };
         if lock_unpoisoned(&self.tracking).claim_notification(final_entity_id) {
             if want_webhook {
-                state.emit_webhook(emby_core::webhook::WebhookEvent::LibraryNew {
-                    library_id,
-                    item_ids: vec![item_id],
-                });
+                state
+                    .events
+                    .emit_webhook(emby_core::webhook::WebhookEvent::LibraryNew {
+                        library_id,
+                        item_ids: vec![item_id],
+                    });
             }
             if want_scrobble {
-                state.emit_scrobble_library_items(library_id, vec![item_id]);
+                state
+                    .events
+                    .emit_scrobble_library_items(library_id, vec![item_id]);
             }
         }
     }

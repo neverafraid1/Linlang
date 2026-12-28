@@ -1,6 +1,6 @@
 #![cfg(feature = "native-probe")]
 
-use emby_media::probe::ProbeResult;
+use emby_media::probe::MediaFacts;
 use tokio::process::Command;
 
 #[tokio::test]
@@ -30,13 +30,8 @@ async fn probe_worker_reads_local_audio_without_server_configuration() -> anyhow
     wav.extend(1600_u32.to_le_bytes());
     wav.resize(1644, 0);
     tokio::fs::write(&path, wav).await?;
-    let result = ProbeResult {
-        source_info: serde_json::from_value(probe().await?["Probed"].take())?,
-    };
-    assert_eq!(result.source_info.media_streams.len(), 1);
-    assert_eq!(
-        result.source_info.media_streams[0].codec.as_deref(),
-        Some("pcm_s16le")
-    );
+    let result: MediaFacts = serde_json::from_value(probe().await?["Probed"].take())?;
+    assert_eq!(result.tracks.len(), 1);
+    assert_eq!(result.tracks[0].codec.as_deref(), Some("pcm_s16le"));
     Ok(())
 }

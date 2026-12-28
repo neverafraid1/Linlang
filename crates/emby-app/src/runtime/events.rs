@@ -20,7 +20,60 @@ pub(crate) struct PlaybackEvents {
     playback_reporting_queue: Option<crate::playback_reporting::PlaybackReportingQueue>,
 }
 
+#[derive(Clone)]
+pub struct LibraryEvents {
+    pub(crate) webhook_tx: Option<mpsc::Sender<emby_core::webhook::WebhookEvent>>,
+    webhook_has_deleted_subscribers: Arc<std::sync::atomic::AtomicBool>,
+    scrobble_tx: Option<mpsc::Sender<emby_core::scrobble::ScrobbleEvent>>,
+    scrobble_active_users: Arc<DashMap<Uuid, crate::scrobble::PlaybackObserver>>,
+}
+impl LibraryEvents {
+    pub fn has_any_active_scrobble_users(&self) -> bool {
+        self.scrobble_tx.is_some() && !self.scrobble_active_users.is_empty()
+    }
+
+    pub fn emit_scrobble(&self, event: emby_core::scrobble::ScrobbleEvent) {
+        send_scrobble(
+            self.scrobble_tx.as_ref(),
+            &self.scrobble_active_users,
+            event,
+        );
+    }
+
+    pub fn emit_scrobble_library_items(&self, library_id: i64, item_ids: Vec<i64>) {
+        if item_ids.is_empty()
+            || self.scrobble_tx.is_none()
+            || self.scrobble_active_users.is_empty()
+        {
+            return;
+        }
+        self.emit_scrobble(emby_core::scrobble::ScrobbleEvent::LibraryItemsIdentified {
+            library_id,
+            item_ids,
+        });
+    }
+
+    pub fn has_deleted_webhook_subscribers(&self) -> bool {
+        self.webhook_tx.is_some()
+            && self
+                .webhook_has_deleted_subscribers
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn emit_webhook(&self, event: emby_core::webhook::WebhookEvent) {
+        send_webhook(self.webhook_tx.as_ref(), event);
+    }
+}
 impl AppState {
+    pub fn library_events(&self) -> LibraryEvents {
+        LibraryEvents {
+            webhook_tx: self.webhook_tx.clone(),
+            webhook_has_deleted_subscribers: self.webhook_has_deleted_subscribers.clone(),
+            scrobble_tx: self.scrobble_tx.clone(),
+            scrobble_active_users: self.scrobble_active_users.clone(),
+        }
+    }
+
     pub(crate) fn playback_events(&self) -> PlaybackEvents {
         PlaybackEvents {
             webhook_tx: self.webhook_tx.clone(),
@@ -91,29 +144,12 @@ impl AppState {
         self.scrobble_tx.is_some() && self.scrobble_active_users.contains_key(&user_id)
     }
 
-    pub fn has_any_active_scrobble_users(&self) -> bool {
-        self.scrobble_tx.is_some() && !self.scrobble_active_users.is_empty()
-    }
-
     pub fn emit_scrobble(&self, event: emby_core::scrobble::ScrobbleEvent) {
         send_scrobble(
             self.scrobble_tx.as_ref(),
             &self.scrobble_active_users,
             event,
         );
-    }
-
-    pub fn emit_scrobble_library_items(&self, library_id: i64, item_ids: Vec<i64>) {
-        if item_ids.is_empty()
-            || self.scrobble_tx.is_none()
-            || self.scrobble_active_users.is_empty()
-        {
-            return;
-        }
-        self.emit_scrobble(emby_core::scrobble::ScrobbleEvent::LibraryItemsIdentified {
-            library_id,
-            item_ids,
-        });
     }
 
     pub fn has_deleted_webhook_subscribers(&self) -> bool {

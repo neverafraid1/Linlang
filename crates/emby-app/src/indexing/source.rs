@@ -1,26 +1,11 @@
 //! STRM target resolution, redaction and probe scheduling for ingestion.
+use emby_library::source::media_streams_are_missing;
 use tracing::warn;
-
-pub(crate) fn strm_display_file_stem(raw_stem: &str, is_strm: bool) -> String {
-    if !is_strm {
-        return raw_stem.to_string();
-    }
-    decode_percent_encoded_display_text(raw_stem).unwrap_or_else(|| raw_stem.to_string())
-}
-
-pub(crate) fn decode_percent_encoded_display_text(value: &str) -> Option<String> {
-    if !value.contains('%') {
-        return None;
-    }
-
-    let decoded = urlencoding::decode(value).ok()?.into_owned();
-    (decoded != value && !decoded.contains('\0')).then_some(decoded)
-}
 
 pub(crate) async fn read_resolved_strm_source(
     strm_path: &std::path::Path,
-) -> Result<Option<emby_media::strm::MediaSource>, crate::mount_guard::ScanReadError> {
-    use crate::mount_guard::ScanReadError;
+) -> Result<Option<emby_media::strm::MediaSource>, emby_library::mount::ScanReadError> {
+    use emby_library::mount::ScanReadError;
 
     let read = emby_media::strm::read_strm_file(strm_path);
     let content = match tokio::time::timeout(std::time::Duration::from_secs(15), read).await {
@@ -54,45 +39,8 @@ pub(crate) fn media_target_for_log(target: &str) -> String {
     }
 }
 
-/// Rotating a URL signature must not invalidate codecs and preview caches.
-/// Local filenames may contain literal '?' and '#' characters.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub(crate) enum SourceChange {
-    Unchanged,
-    Updated,
-    Replaced,
-}
-
-impl SourceChange {
-    pub(crate) fn for_strm(old: Option<&str>, target: &str) -> Self {
-        fn asset(path: &str) -> &str {
-            if emby_media::strm::is_remote_target(path) {
-                path.split(['?', '#']).next().unwrap_or(path)
-            } else {
-                path
-            }
-        }
-        match old.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(previous) if previous == target => Self::Unchanged,
-            Some(previous) if asset(previous) != asset(target) => Self::Replaced,
-            _ => Self::Updated,
-        }
-    }
-}
-
 pub(crate) fn is_remote_strm_target(strm_target: Option<&str>) -> bool {
     strm_target.is_some_and(emby_media::strm::is_remote_target)
-}
-
-pub(crate) fn media_streams_are_missing(media_streams: &serde_json::Value) -> bool {
-    !media_streams.as_array().is_some_and(|streams| {
-        streams.iter().any(|stream| {
-            matches!(
-                stream.get("Type").and_then(serde_json::Value::as_str),
-                Some("Video" | "Audio")
-            )
-        })
-    })
 }
 
 /// Determine whether an item should enter background media-info resolution
@@ -101,7 +49,7 @@ pub(crate) fn media_streams_are_missing(media_streams: &serde_json::Value) -> bo
 /// - Remote STRM items qualify when either remote STRM background probing is
 ///   explicitly enabled (`allow_remote_strm_probe`) OR a pre-computed
 ///   `-mediainfo.json` sidecar candidate is available (`has_sidecar_candidate`).
-pub(crate) fn media_info_requires_background_probe(
+pub fn media_info_requires_background_probe(
     media_streams: &serde_json::Value,
     strm_target: Option<&str>,
     allow_remote_strm_probe: bool,

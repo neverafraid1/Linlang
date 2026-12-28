@@ -35,7 +35,7 @@ pub struct ScanDeleteSettings {
 
 impl ScanDeleteSettings {
     pub const KEYS: [&'static str; 2] = [MIN_ITEMS, MAX_RATIO];
-    pub const MIN_ITEMS_LIMIT: usize = 1_000_000;
+    pub const MIN_ITEMS_LIMIT: usize = emby_core::config::MAX_SCAN_DELETE_PROTECT_MIN_ITEMS;
 
     pub fn from_settings(settings: &HashMap<String, String>) -> DomainResult<Self> {
         Ok(Self {
@@ -198,6 +198,16 @@ impl RuntimeConfig {
             _ => {}
         }
         Ok(())
+    }
+}
+
+impl RuntimeConfig {
+    pub fn delete_limits(&self) -> Option<emby_library::mount::DeleteLimits> {
+        self.delete_settings_ready
+            .then_some(emby_library::mount::DeleteLimits {
+                min_items: self.scan_delete_protect_min_items,
+                max_ratio_percent: self.scan_delete_protect_max_ratio_percent,
+            })
     }
 }
 

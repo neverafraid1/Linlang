@@ -1,50 +1,100 @@
-//! Resolve media metadata from sidecars and optional native FFmpeg probes.
-//!
-//! All FFI calls are wrapped in `tokio::task::spawn_blocking` to avoid blocking
-//! the async runtime. Concurrent probes are limited by a Semaphore.
-
+//! Codec and container facts shared by native probing and ffprobe import.
 mod codec;
+use codec::*;
+mod ffprobe;
+pub use ffprobe::parse_ffprobe;
 #[cfg(feature = "native-probe")]
 mod native;
 #[cfg(feature = "native-probe")]
 mod native_codec;
-mod parse;
-mod pipeline;
 #[cfg(feature = "native-probe")]
 mod worker;
+use crate::{MediaError, MediaResult};
 #[cfg(feature = "native-probe")]
-pub use worker::run_local_probe_worker;
-mod sidecar;
-
-use codec::*;
+use crate::{
+    command::{REMOTE_IO_TIMEOUT_MICROS, supports_rw_timeout},
+    strm::{RemoteProtocol, redact_media_url},
+};
 #[cfg(feature = "native-probe")]
+pub use native::probe_sync;
+#[cfg(all(test, feature = "native-probe"))]
 use native::*;
 #[cfg(feature = "native-probe")]
 use native_codec::*;
-pub use parse::*;
-pub use pipeline::*;
-pub use sidecar::*;
-
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use serde::{Deserialize, Serialize};
 #[cfg(feature = "native-probe")]
 use std::sync::OnceLock;
-
-use crate::error::{MediaError, MediaResult};
-use emby_dto::enums::{MediaProtocol, MediaSourceType, MediaStreamType, SubtitleDeliveryMethod};
-use emby_dto::media_source::{MediaSourceInfo, MediaStream};
-use serde_json::{Map, Value};
-use tokio::sync::Semaphore;
-
 #[cfg(feature = "native-probe")]
-use crate::command::{REMOTE_IO_TIMEOUT_MICROS, supports_rw_timeout};
-use crate::strm::MediaSource;
-#[cfg(feature = "native-probe")]
-use crate::strm::redact_media_url;
-
-const MAX_MEDIAINFO_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
-/// Maximum wall-clock duration allowed for an in-process libavformat probe
-/// (covers both local/FUSE/SMB mounts and remote URLs via `AVIOInterruptCB`).
+pub use worker::{probe_local, run_local_probe_worker};
+pub const NATIVE_PROBE_AVAILABLE: bool = cfg!(feature = "native-probe");
+#[cfg(not(feature = "native-probe"))]
+pub async fn probe_local(_path: &str) -> MediaResult<MediaFacts> {
+    Err(MediaError::NativeProbeUnavailable)
+}
+#[cfg(not(feature = "native-probe"))]
+pub fn probe_sync(_input: &str, _remote: bool) -> MediaResult<MediaFacts> {
+    Err(MediaError::NativeProbeUnavailable)
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaFacts {
+    pub container: Option<String>,
+    pub size: Option<i64>,
+    pub run_time_ticks: Option<i64>,
+    pub bitrate: Option<i32>,
+    pub tracks: Vec<Track>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum TrackKind {
+    Video,
+    Audio,
+    Subtitle,
+    Data,
+    Attachment,
+    #[default]
+    Unknown,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DynamicRange {
+    DolbyVision,
+    Hdr10,
+    HyperLogGamma,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Track {
+    pub kind: TrackKind,
+    pub dynamic_range: Option<DynamicRange>,
+    pub index: i32,
+    pub codec: Option<String>,
+    pub is_default: bool,
+    pub is_forced: bool,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub display_title: Option<String>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub profile: Option<String>,
+    pub level: Option<f64>,
+    pub bit_depth: Option<i32>,
+    pub color_transfer: Option<String>,
+    pub color_primaries: Option<String>,
+    pub color_space: Option<String>,
+    pub color_range: Option<String>,
+    pub average_frame_rate: Option<f32>,
+    pub real_frame_rate: Option<f32>,
+    pub channels: Option<i32>,
+    pub sample_rate: Option<i32>,
+    pub channel_layout: Option<String>,
+    pub bit_rate: Option<i32>,
+    pub video_range: Option<String>,
+    pub video_range_type: Option<String>,
+    pub is_text_subtitle_stream: bool,
+    pub supports_external_stream: bool,
+}
+pub fn contains_av_stream(streams: &[Track]) -> bool {
+    streams
+        .iter()
+        .any(|s| matches!(s.kind, TrackKind::Video | TrackKind::Audio))
+}
 pub const MEDIA_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Only an expired worker deadline or FFmpeg interrupt is a probe timeout.
@@ -52,143 +102,23 @@ pub fn is_probe_timeout_error(error: &MediaError) -> bool {
     matches!(error, MediaError::ProbeTimeout { .. })
 }
 
-/// Extracted media information from a probe operation.
-#[derive(Debug, Clone)]
-pub struct ProbeResult {
-    pub source_info: MediaSourceInfo,
-}
-
-/// Both scan and playback now return the underlying result directly.
-pub type ResolvedProbe = ProbeResult;
-
 pub fn media_info_facts_are_complete(is_remote: bool, size: i64, has_audio_or_video: bool) -> bool {
     has_audio_or_video && (is_remote || size > 0)
 }
 
-fn contains_av_stream(streams: &[MediaStream]) -> bool {
-    streams.iter().any(|stream| {
-        matches!(
-            stream.stream_type,
-            Some(MediaStreamType::Video | MediaStreamType::Audio)
-        )
-    })
-}
-
-impl ProbeResult {
-    pub fn has_av_stream(&self) -> bool {
-        contains_av_stream(&self.source_info.media_streams)
+pub fn estimate_bitrate_from_size_and_ticks(size_bytes: i64, run_time_ticks: i64) -> Option<i32> {
+    if size_bytes <= 0 || run_time_ticks <= 0 {
+        return None;
     }
-
-    /// True when the probe result has at least one usable video or audio stream
-    /// (and, for local files, a positive byte size). Remote STRM origins may
-    /// legitimately omit `Content-Length` or container bitrate, so requiring
-    /// them would cause an infinite live re-probe loop.
-    pub fn is_complete_for_playback(&self) -> bool {
-        media_info_facts_are_complete(
-            self.source_info.is_remote,
-            self.source_info.size.unwrap_or(0),
-            self.has_av_stream(),
-        )
-    }
-
-    /// Convert this technical probe result into database-ready column values
-    /// shared by scan ingestion, playback probing, and manual refreshes.
-    pub fn to_db_fields(&self) -> emby_core::media_info::ProbedMediaFields {
-        let source_info = &self.source_info;
-        let video_stream = source_info
-            .media_streams
-            .iter()
-            .find(|stream| stream.stream_type == Some(MediaStreamType::Video));
-        let video_codec = video_stream.and_then(|stream| stream.codec.clone());
-        let audio_codec = source_info
-            .media_streams
-            .iter()
-            .find(|stream| stream.stream_type == Some(MediaStreamType::Audio))
-            .and_then(|stream| stream.codec.clone());
-        let has_av_stream = self.has_av_stream();
-        let media_streams = serde_json::to_value(&source_info.media_streams)
-            .unwrap_or_else(|_| serde_json::json!([]));
-        let media_sources = Value::Array(vec![
-            serde_json::to_value(source_info).unwrap_or_else(|_| serde_json::json!({})),
-        ]);
-
-        emby_core::media_info::ProbedMediaFields {
-            media_sources,
-            media_streams,
-            video_codec,
-            audio_codec,
-            width: video_stream.and_then(|stream| stream.width),
-            height: video_stream.and_then(|stream| stream.height),
-            frame_rate: video_stream.and_then(|stream| stream.average_frame_rate),
-            container: source_info.container.clone(),
-            size: source_info.size,
-            bitrate: source_info.bitrate,
-            run_time_ticks: self.source_info.run_time_ticks,
-            has_av_stream,
-        }
-    }
+    // 1 second = 10_000_000 ticks; bits/sec = size_bytes * 8 * 10_000_000 / run_time_ticks
+    let bits_per_sec = (size_bytes as i128)
+        .checked_mul(80_000_000)?
+        .checked_div(run_time_ticks as i128)?;
+    (bits_per_sec > 0)
+        .then(|| i32::try_from(bits_per_sec).ok())
+        .flatten()
 }
 
-/// Caller intent driving unified sidecar lookup, gating, remote throttling,
-/// probing, and optional sidecar persistence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProbeIntent {
-    /// Background library scan (respects remote STRM opt-in, global probe gate,
-    /// and shared remote STRM interval pacer).
-    Scan,
-    /// Local cloud mount. Run only the blocking read in a killable worker.
-    IsolatedScan,
-    /// Interactive client playback (never delayed by background scan gates or
-    /// remote STRM batch pacing).
-    Playback,
-    /// Administrator manual refresh (reads sidecar if enabled, respects global
-    /// probe gate).
-    ManualRefresh,
-    /// Administrator forced refresh (bypasses sidecar cache and always re-probes
-    /// live media, then updates persisted sidecar if configured).
-    ForceRefresh,
-}
-
-impl ProbeIntent {
-    fn is_scan(self) -> bool {
-        matches!(self, Self::Scan | Self::IsolatedScan)
-    }
-}
-
-/// Strategy & resource parameters for [`resolve_media_probe`].
-pub struct MediaProbeRequest<'a> {
-    pub intent: ProbeIntent,
-    pub source: &'a MediaSource,
-    pub media_path: Option<&'a Path>,
-    pub data_dir: &'a Path,
-    pub prefer_sidecar: bool,
-    pub persist_mode: emby_core::settings::MediaInfoPersistMode,
-    pub allow_live_probe: bool,
-    pub allow_remote_strm_probe: bool,
-    pub remote_strm_interval_ms: u64,
-    pub probe_semaphore: &'a Arc<Semaphore>,
-    pub background_cpu_budget: Option<&'a Arc<Semaphore>>,
-    pub background_probe_gate: Option<&'a Arc<emby_core::concurrency::DynamicGate>>,
-    pub remote_strm_throttle: Option<&'a Arc<emby_core::concurrency::RemoteStrmThrottle>>,
-    /// Optional scanner-discovered sibling sidecar hint:
-    /// - `None`: caller did not pre-scan the directory; probe standard sibling paths.
-    /// - `Some(None)`: directory scan proved no sibling sidecar exists (avoids redundant FUSE `stat`s).
-    /// - `Some(Some(path))`: exact sibling sidecar discovered during directory walk.
-    pub known_sibling_sidecar: Option<Option<&'a Path>>,
-    /// Whether to check the central `{data_dir}/mediainfo/...` mirror.
-    pub check_central_sidecar: bool,
-    /// Pre-known local disk file size (when caller already stat'd the file).
-    pub known_local_file_size: Option<i64>,
-}
-
-/// Generate a deterministic source ID from the input path/URL.
-fn generate_source_id(input: &str) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    input.hash(&mut h);
-    format!("{:016x}", h.finish())
-}
-
-#[cfg(test)]
-mod tests;
+#[cfg(all(test, feature = "native-probe"))]
+#[path = "tests/native_probe.rs"]
+mod native_tests;

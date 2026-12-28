@@ -1,58 +1,36 @@
 //! TV series and season hierarchy resolution.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::mount_guard::{ScanReadError, probe_path_exists};
+use crate::mount::{ScanReadError, probe_path_exists};
 use emby_db::repo::items::MediaItemInsert;
-use emby_scraping::queue::item_needs_image_scrape_with_backdrops;
 
 #[derive(Debug, Clone)]
-pub(crate) struct HierarchyItem {
-    pub(crate) id: i64,
-    pub(crate) version_path: Option<String>,
-    pub(crate) needs_scrape: bool,
-    pub(crate) force_title_search: bool,
-    pub(crate) display_name: Option<String>,
-    pub(crate) image_tags: serde_json::Value,
-    pub(crate) backdrop_image_tags: serde_json::Value,
-    pub(crate) has_provider_ids: bool,
+pub struct HierarchyItem {
+    pub id: i64,
+    pub version_path: Option<String>,
+    pub needs_scrape: bool,
+    pub force_title_search: bool,
+    pub display_name: Option<String>,
+    pub image_tags: serde_json::Value,
+    pub backdrop_image_tags: serde_json::Value,
+    pub has_provider_ids: bool,
 }
 
-impl HierarchyItem {
-    pub(crate) fn needs_metadata_or_artwork(
-        &self,
-        item_type: &str,
-        lib_opts: &serde_json::Value,
-        local_images: &[PathBuf],
-        is_incremental_scan: bool,
-    ) -> bool {
-        self.needs_scrape
-            || ((!is_incremental_scan || !local_images.is_empty())
-                && item_needs_image_scrape_with_backdrops(
-                    item_type,
-                    None,
-                    &self.image_tags,
-                    &self.backdrop_image_tags,
-                    lib_opts,
-                    local_images,
-                ))
-    }
-}
-
-pub(crate) fn season_display_name(season_number: Option<i32>) -> String {
+pub fn season_display_name(season_number: Option<i32>) -> String {
     season_number
         .map(|n| format!("Season {n}"))
         .unwrap_or_else(|| "Season Unknown".into())
 }
 
-pub(crate) fn tv_display_names(series_name: &str, season_name: &str) -> serde_json::Value {
+pub fn tv_display_names(series_name: &str, season_name: &str) -> serde_json::Value {
     serde_json::json!({
         "SeriesName": series_name,
         "SeasonName": season_name,
     })
 }
 
-pub(crate) const SERIES_SEARCH_IDENTITY_VERSION: i64 = 1;
+pub const SERIES_SEARCH_IDENTITY_VERSION: i64 = 1;
 
 async fn local_series_provider_ids(
     folder_path: Option<&Path>,
@@ -182,7 +160,7 @@ async fn resolve_hierarchy_version_path(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn ensure_series_item(
+pub async fn ensure_series_item(
     pool: &emby_db::PgPool,
     library_id: i64,
     name: &str,
@@ -332,7 +310,7 @@ pub(crate) async fn ensure_series_item(
     })
 }
 
-pub(crate) async fn ensure_season_item(
+pub async fn ensure_season_item(
     pool: &emby_db::PgPool,
     library_id: i64,
     series_id: i64,

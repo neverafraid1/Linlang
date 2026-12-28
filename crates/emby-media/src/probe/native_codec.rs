@@ -183,7 +183,7 @@ unsafe fn known_color_label(ptr: *const std::ffi::c_char) -> Option<String> {
 }
 
 pub(super) unsafe fn populate_video_stream_params(
-    ms: &mut MediaStream,
+    ms: &mut Track,
     params: *const ffmpeg_sys_next::AVCodecParameters,
 ) {
     if params.is_null() {
@@ -229,7 +229,7 @@ pub(super) unsafe fn populate_video_stream_params(
 }
 
 pub(super) unsafe fn populate_audio_stream_params(
-    ms: &mut MediaStream,
+    ms: &mut Track,
     params: *const ffmpeg_sys_next::AVCodecParameters,
 ) {
     if params.is_null() {
@@ -251,20 +251,4 @@ pub(super) unsafe fn populate_audio_stream_params(
         ms.bit_depth = audio_bit_depth_raw(codec_id, profile)
             .or_else(|| (bits_per_raw_sample > 0).then_some(bits_per_raw_sample));
     }
-}
-
-pub(super) fn estimate_bitrate_from_size_and_ticks(
-    size_bytes: i64,
-    run_time_ticks: i64,
-) -> Option<i32> {
-    if size_bytes <= 0 || run_time_ticks <= 0 {
-        return None;
-    }
-    // 1 second = 10_000_000 ticks; bits/sec = size_bytes * 8 * 10_000_000 / run_time_ticks
-    let bits_per_sec = (size_bytes as i128)
-        .checked_mul(80_000_000)?
-        .checked_div(run_time_ticks as i128)?;
-    (bits_per_sec > 0)
-        .then(|| i32::try_from(bits_per_sec).ok())
-        .flatten()
 }

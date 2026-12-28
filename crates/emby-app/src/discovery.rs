@@ -5,9 +5,10 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use emby_app::runtime::AppState;
+use crate::runtime::RuntimeConfigStore;
 use emby_core::config::{DEFAULT_DISCOVERY_BIND_ADDR, DEFAULT_SERVER_NAME};
 use serde_json::json;
+use std::sync::Arc;
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -25,8 +26,9 @@ const MAX_DISCOVERY_DATAGRAM_BYTES: usize = 512;
 /// without restarting the server. Binding failure (for example `EADDRINUSE` when
 /// coexisting with another Emby server on host networking) logs a warning and
 /// leaves the HTTP server running.
-pub(crate) async fn start_lan_discovery(
-    state: AppState,
+pub async fn start_lan_discovery(
+    config: Arc<emby_core::config::AppConfig>,
+    runtime: Arc<RuntimeConfigStore>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Option<JoinHandle<()>> {
     let bind_addr = DEFAULT_DISCOVERY_BIND_ADDR;
@@ -53,12 +55,18 @@ pub(crate) async fn start_lan_discovery(
         "LAN UDP auto-discovery started"
     );
 
-    Some(tokio::spawn(run_discovery_loop(socket, state, shutdown_rx)))
+    Some(tokio::spawn(run_discovery_loop(
+        socket,
+        config,
+        runtime,
+        shutdown_rx,
+    )))
 }
 
 async fn run_discovery_loop(
     socket: UdpSocket,
-    state: AppState,
+    config: Arc<emby_core::config::AppConfig>,
+    runtime: Arc<RuntimeConfigStore>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut buf = [0u8; MAX_DISCOVERY_DATAGRAM_BYTES];
@@ -82,7 +90,7 @@ async fn run_discovery_loop(
         }
 
         let (enabled, server_name, advertise_url) = {
-            let rt = state.runtime_config.read().await;
+            let rt = runtime.read().await;
             (
                 rt.discovery_enabled,
                 rt.server_name
@@ -96,9 +104,8 @@ async fn run_discovery_loop(
             continue;
         }
         let address =
-            resolve_advertise_address(advertise_url.as_deref(), peer, state.config.server_port)
-                .await;
-        let payload = build_discovery_payload(&address, &state.config.server_id, &server_name);
+            resolve_advertise_address(advertise_url.as_deref(), peer, config.server_port).await;
+        let payload = build_discovery_payload(&address, &config.server_id, &server_name);
         if let Err(error) = socket.send_to(payload.as_bytes(), peer).await {
             debug!(%peer, %error, "Failed to send LAN UDP discovery reply");
         }

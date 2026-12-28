@@ -4,18 +4,18 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use emby_app::runtime::AppState;
-use emby_app::runtime::WsMessage;
+use crate::indexing::IndexingService;
+
 use emby_core::concurrency::wait_for_shutdown;
 use emby_playback::progress::PlaybackProgressUpdate;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::scanner_service::library_changed_item_ids;
+use crate::indexing::library_changed_item_ids;
 
-pub(crate) const DEFAULT_LOG_RETENTION_DAYS: i64 = 3;
-pub(crate) const MAX_LOG_RETENTION_DAYS: i64 = 90;
+pub const DEFAULT_LOG_RETENTION_DAYS: i64 = 3;
+pub const MAX_LOG_RETENTION_DAYS: i64 = 90;
 // Keep the retry buffers bounded as well as their input channels. If
 // PostgreSQL is unavailable for an extended period, accepting new unique
 // heartbeats into these collections would otherwise grow memory indefinitely.
@@ -35,7 +35,7 @@ pub(crate) const DAILY_MAINTENANCE_INITIAL_DELAY: Duration = Duration::from_secs
 /// A `LibraryChanged` notification is replicated to every connected client.
 /// Keep normal incremental changes precise, but do not turn an initial large
 /// scan into a multi-megabyte WebSocket payload per connection.
-pub(crate) const MAX_LIBRARY_CHANGED_ITEM_IDS: usize = 1_000;
+pub use crate::runtime::MAX_LIBRARY_CHANGED_ITEM_IDS;
 pub(crate) const DELETED_MEDIA_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 // A full reconciliation can remove hundreds of thousands of missing paths.
 
@@ -43,7 +43,7 @@ pub(crate) const DELETED_MEDIA_REFRESH_INTERVAL: Duration = Duration::from_milli
 /// absent setting falls back to `DEFAULT_LOG_RETENTION_DAYS`. Database errors
 /// or unparseable values skip pruning instead of silently deleting logs using
 /// the short default retention.
-pub(crate) fn resolve_log_retention_days<E: std::fmt::Display>(
+pub fn resolve_log_retention_days<E: std::fmt::Display>(
     setting: Result<Option<String>, E>,
 ) -> Option<i64> {
     match setting {
@@ -117,11 +117,97 @@ async fn next_maintenance_tick(
     }
 }
 
-pub(crate) fn start_log_retention_worker(
+pub fn spawn_session_maintenance_worker(
+    clean_pool: emby_db::PgPool,
+    sessions: crate::runtime::SessionRegistry,
+    active: impl Fn() -> bool + Send + 'static,
+    mut session_shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut tick_count: u64 = 0;
+        let mut had_active_or_stale_playback = true;
+        loop {
+            tokio::select! {
+                _ = wait_for_shutdown(&mut session_shutdown_rx) => break,
+                _ = interval.tick() => {}
+            }
+            let is_full_maintenance_tick = tick_count.is_multiple_of(15);
+            let has_active_playback = active();
+            if is_full_maintenance_tick || has_active_playback || had_active_or_stale_playback {
+                let playback_cutoff = chrono::Utc::now() - chrono::Duration::minutes(2);
+                match emby_db::repo::sessions::clear_stale_now_playing(&clean_pool, playback_cutoff)
+                    .await
+                {
+                    Ok(cleared_count) => {
+                        if cleared_count > 0 {
+                            info!("Cleared {cleared_count} stale now-playing sessions");
+                        }
+                        had_active_or_stale_playback = has_active_playback || cleared_count > 0;
+                    }
+                    Err(e) => {
+                        warn!("Now-playing cleanup failed: {e}");
+                        had_active_or_stale_playback = true;
+                    }
+                }
+            }
+            if is_full_maintenance_tick {
+                // 超时：活跃 session 超过 24 小时未活跃 → 标记为非活跃并驱逐内存/WS 缓存
+                let timeout_cutoff = chrono::Utc::now() - chrono::Duration::hours(24);
+                match emby_db::repo::sessions::timeout_inactive(&clean_pool, timeout_cutoff).await {
+                    Ok(ids) if !ids.is_empty() => {
+                        let n = ids.len();
+                        sessions.evict_cached_sessions_by_ids(&ids).await;
+                        info!("Timed out {n} inactive sessions");
+                    }
+                    Err(e) => warn!("Session timeout failed: {e}"),
+                    _ => {}
+                }
+                // 清理：非活跃 session 超过 30 天 → 物理删除
+                let delete_cutoff = chrono::Utc::now() - chrono::Duration::days(30);
+                match emby_db::repo::sessions::delete_old(&clean_pool, delete_cutoff).await {
+                    Ok(n) if n > 0 => info!("Deleted {n} old sessions"),
+                    Err(e) => warn!("Session cleanup failed: {e}"),
+                    _ => {}
+                }
+            }
+            tick_count = tick_count.wrapping_add(1);
+        }
+    })
+}
+
+pub fn start_search_backfill(
+    pool_for_search: emby_db::PgPool,
+    cache: emby_catalog::MediaReadCache,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        match emby_db::repo::search_index::backfill_search_indexes(&pool_for_search, false).await {
+            Ok(stats)
+                if stats.entities_updated > 0
+                    || stats.people_updated > 0
+                    || stats.collections_updated > 0 =>
+            {
+                info!(
+                    entities = stats.entities_updated,
+                    people = stats.people_updated,
+                    collections = stats.collections_updated,
+                    "Backfilled Chinese pinyin search and sort indexes"
+                );
+                cache.invalidate_media_read_cache().await;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                warn!("Failed to backfill Chinese search indexes: {error}");
+            }
+        }
+    })
+}
+pub fn start_log_retention_worker(
     pool: emby_db::PgPool,
     log_dir: PathBuf,
     mut shutdown_rx: watch::Receiver<bool>,
-) {
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval =
             maintenance_interval(Duration::from_secs(60 * 60), Duration::from_secs(60 * 60));
@@ -142,13 +228,13 @@ pub(crate) fn start_log_retention_worker(
                 Err(error) => warn!(%error, "Cannot prune rolled log files"),
             }
         }
-    });
+    })
 }
 
 /// Rendered artwork is keyed by source image tag. Replacing metadata makes
 /// older variants unreachable, so trim them outside the request path. A
 /// cache miss is harmless: the existing per-variant lock recreates it.
-pub(crate) fn start_rendered_image_cache_retention_worker(
+pub fn start_rendered_image_cache_retention_worker(
     cache_dir: PathBuf,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
@@ -182,7 +268,7 @@ pub(crate) const ORPHANED_VERSION_CACHE_GRACE: Duration = Duration::from_secs(24
 /// Daily low-priority maintenance covering non-image disk cache TTL & orphan
 /// directory reconciliation, `activity_log` retention, and lock-free PostgreSQL
 /// `ANALYZE` / `VACUUM (ANALYZE)`.
-pub(crate) fn start_daily_maintenance_worker(
+pub fn start_daily_maintenance_worker(
     pool: emby_db::PgPool,
     cache_dir: PathBuf,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -614,7 +700,7 @@ fn scan_dir_mtime_and_bytes(
 /// Reconcile physical artwork with database ownership once per day. A grace
 /// period prevents the maintenance pass from racing an image that has been
 /// published but whose owner row has not committed yet.
-pub(crate) fn start_orphaned_image_cache_retention_worker(
+pub fn start_orphaned_image_cache_retention_worker(
     pool: emby_db::PgPool,
     cache_dir: PathBuf,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -689,7 +775,7 @@ fn normalize_referenced_image_paths(
 }
 
 // runtime-guard: allow-blocking(spawn_blocking-orphaned-image-pruner)
-pub(crate) fn prune_orphaned_image_cache(
+pub fn prune_orphaned_image_cache(
     cache_dir: &Path,
     referenced: &HashSet<PathBuf>,
     grace: Duration,
@@ -832,8 +918,8 @@ pub(crate) fn prune_orphaned_image_cache(
     Ok((removed, bytes))
 }
 
-#[cfg(test)]
-pub(crate) fn cache_test_path(name: &str) -> PathBuf {
+#[cfg(any(test, feature = "test-support"))]
+pub fn cache_test_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("linlang-{name}-{}", uuid::Uuid::new_v4()))
 }
 
@@ -859,7 +945,7 @@ pub(crate) fn prune_rendered_image_cache(
 }
 
 // runtime-guard: allow-blocking(spawn_blocking-log-pruner)
-pub(crate) fn prune_rolled_logs(log_dir: &Path, retention_days: i64) -> std::io::Result<usize> {
+pub fn prune_rolled_logs(log_dir: &Path, retention_days: i64) -> std::io::Result<usize> {
     let retention_days = retention_days.clamp(1, MAX_LOG_RETENTION_DAYS) as u64;
     let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(retention_days * 86_400))
     else {
@@ -884,7 +970,7 @@ pub(crate) fn prune_rolled_logs(log_dir: &Path, retention_days: i64) -> std::io:
 
 /// 后台任务：每 30 秒批量更新活跃 session 的 last_activity_date。
 /// 请求路径只需往 channel 发一个 token（非阻塞），不做任何数据库操作。
-pub(crate) fn start_activity_updater(
+pub fn start_activity_updater(
     mut rx: mpsc::Receiver<String>,
     pool: emby_db::PgPool,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -942,13 +1028,12 @@ pub(crate) fn start_activity_updater(
     handle
 }
 
-pub(crate) fn start_playback_progress_updater(
+pub fn start_playback_progress_updater(
     rx: mpsc::Receiver<PlaybackProgressUpdate>,
-    state: AppState,
+    pool: emby_db::PgPool,
+    cache: emby_catalog::MediaReadCache,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
-    let pool = state.db;
-    let cache = state.media_cache;
     tokio::spawn(async move {
         emby_playback::progress::run(&pool, rx, wait_for_shutdown(&mut shutdown_rx), |users| {
             let cache = &cache;
@@ -959,28 +1044,23 @@ pub(crate) fn start_playback_progress_updater(
 }
 
 pub(crate) fn broadcast_library_changed(
-    state: &AppState,
+    state: &IndexingService,
     added: &[String],
     removed: &[String],
     updated: &[String],
     folders: &[String],
 ) {
-    state.broadcast_ws(WsMessage {
-        message_type: "LibraryChanged".into(),
-        data: serde_json::json!({
-            "ItemsAdded": added,
-            "ItemsRemoved": removed,
-            "ItemsUpdated": updated,
-            "FoldersAddedTo": folders,
-            "FoldersRemovedFrom": [],
-            "IsEmpty": false,
-        }),
-        message_id: uuid::Uuid::new_v4().to_string(),
-    });
+    crate::runtime::broadcast_library_changed(
+        &state.ws_broadcast_tx,
+        added,
+        removed,
+        updated,
+        folders,
+    );
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct DeletedMediaEvent {
+pub struct DeletedMediaEvent {
     pub(crate) library_id: i64,
     pub(crate) item_id: i64,
     pub(crate) season_id: Option<i64>,
@@ -1014,39 +1094,27 @@ pub(crate) fn record_deleted_media_event(
 
 /// Coalesce watcher removals so a directory deletion invalidates shared
 /// read caches and notifies clients once per batch.
+// The event processor is the only sender. Drain through channel closure so
+// an in-flight rename or deletion can still publish its final result.
 pub(crate) fn start_deleted_media_refresher(
     mut rx: mpsc::Receiver<DeletedMediaEvent>,
-    state: AppState,
-    mut shutdown_rx: watch::Receiver<bool>,
+    state: IndexingService,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut pending = std::collections::HashMap::<i64, PendingLibraryRemovals>::new();
+        let mut pending = std::collections::HashMap::new();
         loop {
-            if pending.is_empty() {
-                tokio::select! {
-                    _ = wait_for_shutdown(&mut shutdown_rx) => break,
-                    event = rx.recv() => match event {
-                        Some(event) => record_deleted_media_event(&mut pending, event),
-                        None => return,
+            let event = if pending.is_empty() {
+                rx.recv().await
+            } else {
+                match tokio::time::timeout(DELETED_MEDIA_REFRESH_INTERVAL, rx.recv()).await {
+                    Ok(event) => event,
+                    Err(_) => {
+                        flush_deleted_media_events(&state, &mut pending).await;
+                        continue;
                     }
                 }
-                continue;
-            }
-            tokio::select! {
-                _ = wait_for_shutdown(&mut shutdown_rx) => break,
-                received = tokio::time::timeout(DELETED_MEDIA_REFRESH_INTERVAL, rx.recv()) => {
-                    match received {
-                        Ok(Some(event)) => record_deleted_media_event(&mut pending, event),
-                        Ok(None) => {
-                            flush_deleted_media_events(&state, &mut pending).await;
-                            return;
-                        }
-                        Err(_) => flush_deleted_media_events(&state, &mut pending).await,
-                    }
-                }
-            }
-        }
-        while let Ok(event) = rx.try_recv() {
+            };
+            let Some(event) = event else { break };
             record_deleted_media_event(&mut pending, event);
         }
         flush_deleted_media_events(&state, &mut pending).await;
@@ -1054,7 +1122,7 @@ pub(crate) fn start_deleted_media_refresher(
 }
 
 pub(crate) async fn flush_deleted_media_events(
-    state: &AppState,
+    state: &IndexingService,
     pending: &mut std::collections::HashMap<i64, PendingLibraryRemovals>,
 ) {
     if pending.is_empty() {
@@ -1078,7 +1146,7 @@ pub(crate) async fn flush_deleted_media_events(
                     let series: Vec<i64> = batch.candidate_series.iter().copied().collect();
                     let seasons_opt = (!seasons.is_empty()).then_some(seasons.as_slice());
                     let series_opt = (!series.is_empty()).then_some(series.as_slice());
-                    match crate::scanner_service::remove_orphaned_tv_hierarchy(
+                    match crate::indexing::remove_orphaned_tv_hierarchy(
                         state,
                         library_id,
                         seasons_opt,

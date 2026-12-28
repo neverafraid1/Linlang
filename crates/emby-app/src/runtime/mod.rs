@@ -33,6 +33,7 @@ pub use sessions::*;
 mod jobs;
 pub use jobs::*;
 mod events;
+pub use events::LibraryEvents;
 mod scraping;
 pub use events::*;
 
@@ -190,6 +191,7 @@ pub struct ResourceBudget {
 }
 #[derive(Clone)]
 pub struct IndexingState {
+    pub cloud: Option<Arc<emby_clouddrive::CloudDriveService>>,
     pub(crate) deletion_locks: Arc<emby_core::concurrency::KeyedAsyncLocks<std::path::PathBuf>>,
     /// A migration invokes its own index-only scan and then writes source
     /// metadata. Normal enrichment must not race those writes.
@@ -366,6 +368,7 @@ impl AppState {
                 video_preview_semaphore: Arc::new(Semaphore::new(1)),
             },
             indexing: IndexingState {
+                cloud: None,
                 deletion_locks: Arc::default(),
                 active_library_imports: Arc::new(DashMap::new()),
                 recently_deleted_paths: Arc::new(DashMap::new()),
@@ -399,3 +402,28 @@ impl AppState {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+pub use emby_library::reconcile::MAX_LIBRARY_CHANGED_ITEM_IDS;
+pub fn broadcast_library_changed(
+    tx: &tokio::sync::broadcast::Sender<String>,
+    added: &[String],
+    removed: &[String],
+    updated: &[String],
+    folders: &[String],
+) {
+    let msg = WsMessage {
+        message_type: "LibraryChanged".into(),
+        data: serde_json::json!({
+            "ItemsAdded": added,
+            "ItemsRemoved": removed,
+            "ItemsUpdated": updated,
+            "FoldersAddedTo": folders,
+            "FoldersRemovedFrom": [],
+            "IsEmpty": false,
+        }),
+        message_id: uuid::Uuid::new_v4().to_string(),
+    };
+    if let Ok(json) = serde_json::to_string(&msg) {
+        let _ = tx.send(json);
+    }
+}

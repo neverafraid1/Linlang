@@ -40,12 +40,11 @@ const DEFAULT_SMART_COLLECTION_MAX_ITEMS: i64 = 200;
 const MAX_SMART_COLLECTION_MAX_ITEMS: i64 = 500;
 
 pub(super) async fn evaluate_smart_collection_matched_ids(
-    state: &crate::runtime::AppState,
+    pool: &emby_db::PgPool,
     collection_id: i64,
     collection_type: &str,
     config: &VirtualLibraryConfig,
 ) -> AppResult<Vec<i64>> {
-    let pool = &state.db;
     let effective_source_ids = physical_library_ids(
         pool,
         (!config.source_library_ids.is_empty()).then_some(config.source_library_ids.as_slice()),
@@ -89,33 +88,37 @@ pub(super) async fn evaluate_smart_collection_matched_ids(
 }
 
 pub(super) async fn sync_smart_collection_members_locked(
-    state: &crate::runtime::AppState,
+    pool: &emby_db::PgPool,
+    cache: &emby_catalog::MediaReadCache,
     current: &emby_db::models::SmartCollectionRow,
     _guard: &tokio::sync::OwnedMutexGuard<()>,
 ) -> AppResult<i32> {
     let config = parse_smart_collection_config(&current.config)?;
     let ordered_version_ids = evaluate_smart_collection_matched_ids(
-        state,
+        pool,
         current.collection_id,
         &current.collection_type,
         &config,
     )
     .await?;
     let matched_count =
-        emby_db::repo::smart_collections::refresh_members(&state.db, current, &ordered_version_ids)
+        emby_db::repo::smart_collections::refresh_members(pool, current, &ordered_version_ids)
             .await?;
-    state.media_cache.invalidate_media_read_cache().await;
+    cache.invalidate_media_read_cache().await;
     Ok(matched_count)
 }
 
 /// Re-evaluate and synchronize all rule-based smart collections (`BoxSet`s),
 /// returning the number of successfully synchronized collections.
-pub async fn refresh_all_smart_collections(state: &crate::runtime::AppState) -> AppResult<usize> {
-    let rows = emby_db::repo::smart_collections::list_all(&state.db).await?;
+pub async fn refresh_all_smart_collections(
+    pool: &emby_db::PgPool,
+    cache: &emby_catalog::MediaReadCache,
+) -> AppResult<usize> {
+    let rows = emby_db::repo::smart_collections::list_all(pool).await?;
     let mut refreshed = 0usize;
     let mut first_failure = None;
     for row in rows {
-        match super::execute(state, super::RuleAction::Sync(row.collection_id)).await {
+        match super::service::sync_rule(pool, cache, row.collection_id).await {
             Ok(_) => refreshed += 1,
             // Another administrator can remove the rule after list_all.
             Err(crate::AppError::NotFound(_)) => continue,

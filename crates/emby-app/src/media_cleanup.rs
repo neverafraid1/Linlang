@@ -422,8 +422,8 @@ async fn commit_removal(state: &ContentDeletion, plan: MediaRemoval, epoch: u64)
         let _ = state.websocket.send(json);
     }
     prune_empty_item_parent_dirs(state, library_id, &files.wrappers).await;
-    emby_media::artifacts::remove_deleted_media_artifacts(
-        emby_media::artifacts::ArtifactDirs {
+    crate::artifacts::remove_deleted_media_artifacts(
+        crate::artifacts::ArtifactDirs {
             cache_dir: &state.cache_dir,
             data_dir: &state.data_dir,
         },

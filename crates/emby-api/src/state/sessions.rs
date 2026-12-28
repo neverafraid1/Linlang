@@ -67,10 +67,13 @@ impl ApiState {
 
     /// Returns `true` when any FFmpeg transcode task or non-stale tracked
     /// playback session is currently active in memory.
-    pub fn has_active_playback(&self) -> bool {
-        self.has_active_playback_at(Instant::now())
+    pub fn playback_activity(&self) -> impl Fn() -> bool + Send + 'static + use<> {
+        let tasks = self.transcode_manager.active_tasks.clone();
+        let playback = self.playback.clone();
+        move || !tasks.is_empty() || playback.has_active_playback_at(Instant::now())
     }
 
+    #[cfg(test)]
     pub(super) fn has_active_playback_at(&self, now: Instant) -> bool {
         !self.transcode_manager.active_tasks.is_empty() || self.playback.has_active_playback_at(now)
     }

@@ -101,137 +101,6 @@ async fn probe_interrupt_callback_aborts_stalled_remote_and_expired_local_probes
     );
 }
 
-#[tokio::test]
-async fn scan_probe_respects_background_cpu_budget_while_playback_bypasses_it() {
-    let missing = std::env::temp_dir().join(format!(
-        "linlang-cpu-budget-probe-{}.mkv",
-        uuid::Uuid::new_v4()
-    ));
-    let data_dir = std::env::temp_dir();
-    let source = MediaSource::local(missing.as_path());
-    let probe_semaphore = Arc::new(Semaphore::new(2));
-    let cpu_budget = Arc::new(Semaphore::new(1));
-
-    let held_permit = Arc::clone(&cpu_budget).acquire_owned().await.unwrap();
-
-    let playback_res = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        resolve_media_probe(MediaProbeRequest {
-            intent: ProbeIntent::Playback,
-            source: &source,
-            media_path: Some(missing.as_path()),
-            data_dir: data_dir.as_path(),
-            prefer_sidecar: false,
-            persist_mode: emby_core::settings::MediaInfoPersistMode::Off,
-            allow_live_probe: true,
-            allow_remote_strm_probe: false,
-            remote_strm_interval_ms: 0,
-            probe_semaphore: &probe_semaphore,
-            background_cpu_budget: Some(&cpu_budget),
-            background_probe_gate: None,
-            remote_strm_throttle: None,
-            known_sibling_sidecar: None,
-            check_central_sidecar: false,
-            known_local_file_size: None,
-        }),
-    )
-    .await
-    .expect("playback probe must bypass exhausted background_cpu_budget");
-    assert!(playback_res.is_err());
-    assert_eq!(cpu_budget.available_permits(), 0);
-
-    let scan_fut = resolve_media_probe(MediaProbeRequest {
-        intent: ProbeIntent::Scan,
-        source: &source,
-        media_path: Some(missing.as_path()),
-        data_dir: data_dir.as_path(),
-        prefer_sidecar: false,
-        persist_mode: emby_core::settings::MediaInfoPersistMode::Off,
-        allow_live_probe: true,
-        allow_remote_strm_probe: false,
-        remote_strm_interval_ms: 0,
-        probe_semaphore: &probe_semaphore,
-        background_cpu_budget: Some(&cpu_budget),
-        background_probe_gate: None,
-        remote_strm_throttle: None,
-        known_sibling_sidecar: None,
-        check_central_sidecar: false,
-        known_local_file_size: None,
-    });
-    tokio::pin!(scan_fut);
-    assert!(
-        futures_util::poll!(&mut scan_fut).is_pending(),
-        "scan probe should wait while background_cpu_budget is exhausted"
-    );
-
-    drop(held_permit);
-    let scan_res = tokio::time::timeout(std::time::Duration::from_secs(5), scan_fut)
-        .await
-        .expect("scan probe should resume after background_cpu_budget permit is released");
-    assert!(scan_res.is_err());
-    assert_eq!(cpu_budget.available_permits(), 1);
-}
-
-#[tokio::test]
-async fn blocked_scan_probes_do_not_starve_foreground_playback_probe_semaphore() {
-    let missing = std::env::temp_dir().join(format!(
-        "linlang-probe-starvation-{}.mkv",
-        uuid::Uuid::new_v4()
-    ));
-    let data_dir = std::env::temp_dir();
-    let source = MediaSource::local(missing.as_path());
-    // Simulate a 2-core NAS: 2 probe slots, 1 background CPU slot currently held
-    // by another background job (e.g. preview extraction).
-    let probe_semaphore = Arc::new(Semaphore::new(2));
-    let cpu_budget = Arc::new(Semaphore::new(1));
-    let held_cpu = Arc::clone(&cpu_budget).acquire_owned().await.unwrap();
-
-    let probe = |intent| {
-        resolve_media_probe(MediaProbeRequest {
-            intent,
-            source: &source,
-            media_path: Some(missing.as_path()),
-            data_dir: data_dir.as_path(),
-            prefer_sidecar: false,
-            persist_mode: emby_core::settings::MediaInfoPersistMode::Off,
-            allow_live_probe: true,
-            allow_remote_strm_probe: false,
-            remote_strm_interval_ms: 0,
-            probe_semaphore: &probe_semaphore,
-            background_cpu_budget: Some(&cpu_budget),
-            background_probe_gate: None,
-            remote_strm_throttle: None,
-            known_sibling_sidecar: None,
-            check_central_sidecar: false,
-            known_local_file_size: None,
-        })
-    };
-
-    // For a local scan with no sidecar, gate or throttle, the first wait is
-    // acquisition of the exhausted CPU budget. Poll both into that queue.
-    let scan1 = probe(ProbeIntent::Scan);
-    let scan2 = probe(ProbeIntent::Scan);
-    tokio::pin!(scan1, scan2);
-    assert!(futures_util::poll!(&mut scan1).is_pending());
-    assert!(futures_util::poll!(&mut scan2).is_pending());
-
-    // Even with 2 Scan probes queued behind `cpu_budget`, neither should hold
-    // a `probe_semaphore` permit, so foreground `Playback` proceeds immediately.
-    assert_eq!(probe_semaphore.available_permits(), 2);
-    let playback_res = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        probe(ProbeIntent::Playback),
-    )
-    .await
-    .expect("queued scan probes must not starve foreground PlaybackInfo probes");
-    assert!(playback_res.is_err());
-
-    drop(held_cpu);
-    let (first, second) = tokio::join!(scan1, scan2);
-    assert!(first.is_err() && second.is_err());
-    assert_eq!(cpu_budget.available_permits(), 1);
-}
-
 #[test]
 fn extracts_video_stream_params_directly_from_codecpar() {
     use ffmpeg_sys_next as ffi;
@@ -252,7 +121,7 @@ fn extracts_video_stream_params_directly_from_codecpar() {
         (*p).color_space = ffi::AVColorSpace::AVCOL_SPC_BT709;
         (*p).color_range = ffi::AVColorRange::AVCOL_RANGE_MPEG;
     }
-    let mut ms = MediaStream::default();
+    let mut ms = Track::default();
     unsafe { populate_video_stream_params(&mut ms, h264.as_ptr()) };
     assert_eq!(ms.width, Some(1920));
     assert_eq!(ms.height, Some(1080));
@@ -280,7 +149,7 @@ fn extracts_video_stream_params_directly_from_codecpar() {
         (*p).color_space = ffi::AVColorSpace::AVCOL_SPC_BT2020_NCL;
         (*p).color_range = ffi::AVColorRange::AVCOL_RANGE_MPEG;
     }
-    let mut hdr_ms = MediaStream::default();
+    let mut hdr_ms = Track::default();
     unsafe { populate_video_stream_params(&mut hdr_ms, hevc.as_ptr()) };
     apply_video_range_classification(&mut hdr_ms, None);
     assert_eq!(hdr_ms.width, Some(3840));
@@ -294,10 +163,7 @@ fn extracts_video_stream_params_directly_from_codecpar() {
     assert_eq!(hdr_ms.color_range.as_deref(), Some("tv"));
     assert_eq!(hdr_ms.video_range.as_deref(), Some("HDR"));
     assert_eq!(hdr_ms.video_range_type.as_deref(), Some("HDR10"));
-    assert_eq!(
-        hdr_ms.extended_video_type,
-        Some(emby_dto::enums::ExtendedVideoTypes::Hdr10)
-    );
+    assert_eq!(hdr_ms.dynamic_range, Some(DynamicRange::Hdr10));
 
     // 3. Unspecified dimensions/colors, unknown pixel format, and bits_per_raw_sample fallback
     let mut unknown = OwnedCodecParameters::new();
@@ -313,7 +179,7 @@ fn extracts_video_stream_params_directly_from_codecpar() {
         (*p).color_space = ffi::AVColorSpace::AVCOL_SPC_UNSPECIFIED;
         (*p).color_range = ffi::AVColorRange::AVCOL_RANGE_UNSPECIFIED;
     }
-    let mut unknown_ms = MediaStream::default();
+    let mut unknown_ms = Track::default();
     unsafe { populate_video_stream_params(&mut unknown_ms, unknown.as_ptr()) };
     assert_eq!(unknown_ms.width, None);
     assert_eq!(unknown_ms.height, None);
@@ -351,7 +217,7 @@ fn safely_handles_corrupt_vui_discriminants_and_dovi_side_data() {
             .cast::<std::ffi::c_int>()
             .write(-7);
     }
-    let mut corrupt_ms = MediaStream::default();
+    let mut corrupt_ms = Track::default();
     unsafe { populate_video_stream_params(&mut corrupt_ms, corrupt_vui.as_ptr()) };
     assert_eq!(corrupt_ms.profile, None);
     assert_eq!(corrupt_ms.color_transfer, None);
@@ -395,7 +261,7 @@ fn extracts_audio_stream_params_directly_from_codecpar() {
         (*p).sample_rate = 48_000;
         (*p).bits_per_raw_sample = 0;
     }
-    let mut aac_ms = MediaStream::default();
+    let mut aac_ms = Track::default();
     unsafe { populate_audio_stream_params(&mut aac_ms, aac.as_ptr()) };
     assert_eq!(aac_ms.channels, Some(2));
     assert_eq!(aac_ms.sample_rate, Some(48_000));
@@ -414,7 +280,7 @@ fn extracts_audio_stream_params_directly_from_codecpar() {
         (*p).sample_rate = 48_000;
         (*p).bits_per_raw_sample = 0;
     }
-    let mut dts_ms = MediaStream::default();
+    let mut dts_ms = Track::default();
     unsafe { populate_audio_stream_params(&mut dts_ms, dts.as_ptr()) };
     assert_eq!(dts_ms.channels, Some(6));
     assert_eq!(dts_ms.sample_rate, Some(48_000));
@@ -432,7 +298,7 @@ fn extracts_audio_stream_params_directly_from_codecpar() {
         (*p).sample_rate = 96_000;
         (*p).bits_per_raw_sample = 24;
     }
-    let mut flac_ms = MediaStream::default();
+    let mut flac_ms = Track::default();
     unsafe { populate_audio_stream_params(&mut flac_ms, flac.as_ptr()) };
     assert_eq!(flac_ms.channels, Some(8));
     assert_eq!(flac_ms.sample_rate, Some(96_000));
@@ -442,7 +308,7 @@ fn extracts_audio_stream_params_directly_from_codecpar() {
 
     // 4. Zero/unknown channel count and sample rate yield None
     let empty = OwnedCodecParameters::new();
-    let mut empty_ms = MediaStream::default();
+    let mut empty_ms = Track::default();
     unsafe { populate_audio_stream_params(&mut empty_ms, empty.as_ptr()) };
     assert_eq!(empty_ms.channels, None);
     assert_eq!(empty_ms.sample_rate, None);
@@ -556,15 +422,18 @@ fn probe_sync_extracts_h264_and_aac_metadata_from_real_mp4() {
 
     let mp4_probe = probe_sync(&mp4_path.to_string_lossy(), false)
         .expect("probe_sync should succeed on generated mp4");
-    assert!(mp4_probe.is_complete_for_playback());
-    assert!(mp4_probe.source_info.run_time_ticks.unwrap_or(0) > 0);
-    assert!(mp4_probe.source_info.size.unwrap_or(0) > 0);
+    assert!(media_info_facts_are_complete(
+        false,
+        mp4_probe.size.unwrap_or(0),
+        contains_av_stream(&mp4_probe.tracks)
+    ));
+    assert!(mp4_probe.run_time_ticks.unwrap_or(0) > 0);
+    assert!(mp4_probe.size.unwrap_or(0) > 0);
 
     let video = mp4_probe
-        .source_info
-        .media_streams
+        .tracks
         .iter()
-        .find(|s| s.stream_type == Some(MediaStreamType::Video))
+        .find(|s| s.kind == TrackKind::Video)
         .expect("mp4 should have video stream");
     assert_eq!(video.codec.as_deref(), Some("h264"));
     assert_eq!(video.width, Some(320));
@@ -586,10 +455,9 @@ fn probe_sync_extracts_h264_and_aac_metadata_from_real_mp4() {
     );
 
     let audio = mp4_probe
-        .source_info
-        .media_streams
+        .tracks
         .iter()
-        .find(|s| s.stream_type == Some(MediaStreamType::Audio))
+        .find(|s| s.kind == TrackKind::Audio)
         .expect("mp4 should have audio stream");
     assert_eq!(audio.codec.as_deref(), Some("aac"));
     assert_eq!(audio.channels, Some(2));
@@ -658,13 +526,12 @@ fn probe_sync_extracts_hevc_hdr10_and_flac_metadata_from_real_mkv() {
 
     let mkv_probe = probe_sync(&mkv_path.to_string_lossy(), false)
         .expect("probe_sync should succeed on generated HDR10 mkv");
-    assert_eq!(mkv_probe.source_info.container.as_deref(), Some("matroska"));
+    assert_eq!(mkv_probe.container.as_deref(), Some("matroska"));
 
     let hdr_video = mkv_probe
-        .source_info
-        .media_streams
+        .tracks
         .iter()
-        .find(|s| s.stream_type == Some(MediaStreamType::Video))
+        .find(|s| s.kind == TrackKind::Video)
         .expect("mkv should have video stream");
     assert_eq!(hdr_video.codec.as_deref(), Some("hevc"));
     assert_eq!(hdr_video.width, Some(320));
@@ -677,16 +544,12 @@ fn probe_sync_extracts_hevc_hdr10_and_flac_metadata_from_real_mkv() {
     assert_eq!(hdr_video.color_range.as_deref(), Some("tv"));
     assert_eq!(hdr_video.video_range.as_deref(), Some("HDR"));
     assert_eq!(hdr_video.video_range_type.as_deref(), Some("HDR10"));
-    assert_eq!(
-        hdr_video.extended_video_type,
-        Some(emby_dto::enums::ExtendedVideoTypes::Hdr10)
-    );
+    assert_eq!(hdr_video.dynamic_range, Some(DynamicRange::Hdr10));
 
     let flac_audio = mkv_probe
-        .source_info
-        .media_streams
+        .tracks
         .iter()
-        .find(|s| s.stream_type == Some(MediaStreamType::Audio))
+        .find(|s| s.kind == TrackKind::Audio)
         .expect("mkv should have audio stream");
     assert_eq!(flac_audio.codec.as_deref(), Some("flac"));
     assert_eq!(flac_audio.channels, Some(6));

@@ -8,10 +8,9 @@ pub(super) fn normalize_codec_name(name: &str) -> &str {
     }
 }
 
-pub(super) fn set_embedded_subtitle_delivery(stream: &mut MediaStream) {
+pub(super) fn set_embedded_subtitle_delivery(stream: &mut Track) {
     let codec = stream.codec.as_deref().unwrap_or_default();
     let supported = crate::subtitle::embedded_delivery_extension(codec).is_some();
-    stream.delivery_method = Some(SubtitleDeliveryMethod::Embed);
     stream.supports_external_stream = supported;
     stream.is_text_subtitle_stream =
         supported || matches!(codec.to_ascii_lowercase().as_str(), "ttml" | "smi" | "sami");
@@ -50,11 +49,11 @@ pub(super) fn pixel_bit_depth(pixel_format: &str) -> Option<i32> {
 
 /// Derive Emby's `VideoRange` (`"HDR"` / `"SDR"`), `VideoRangeType`, and
 /// `ExtendedVideoType` from color transfer characteristics and Dolby Vision profile.
-pub(super) fn apply_video_range_classification(ms: &mut MediaStream, dovi_profile: Option<u8>) {
+pub(super) fn apply_video_range_classification(ms: &mut Track, dovi_profile: Option<u8>) {
     if let Some(p) = dovi_profile {
         ms.video_range = Some("HDR".into());
         ms.video_range_type = Some(format!("DoviProfile{p}"));
-        ms.extended_video_type = Some(emby_dto::enums::ExtendedVideoTypes::DolbyVision);
+        ms.dynamic_range = Some(DynamicRange::DolbyVision);
         return;
     }
     let transfer = ms
@@ -66,12 +65,12 @@ pub(super) fn apply_video_range_classification(ms: &mut MediaStream, dovi_profil
         "smpte2084" | "smpte428" => {
             ms.video_range = Some("HDR".into());
             ms.video_range_type = Some("HDR10".into());
-            ms.extended_video_type = Some(emby_dto::enums::ExtendedVideoTypes::Hdr10);
+            ms.dynamic_range = Some(DynamicRange::Hdr10);
         }
         "arib-std-b67" => {
             ms.video_range = Some("HDR".into());
             ms.video_range_type = Some("HLG".into());
-            ms.extended_video_type = Some(emby_dto::enums::ExtendedVideoTypes::HyperLogGamma);
+            ms.dynamic_range = Some(DynamicRange::HyperLogGamma);
         }
         _ => {
             ms.video_range = Some("SDR".into());

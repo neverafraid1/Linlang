@@ -1,0 +1,20 @@
+[package]
+name = "emby-library"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+emby-core = { path = "../emby-core" }
+emby-db = { path = "../emby-db" }
+emby-scanner = { path = "../emby-scanner" }
+anyhow.workspace = true
+urlencoding.workspace=true
+chrono.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true

@@ -1,0 +1,176 @@
+use super::*;
+
+/// Parse a StrmAssistant `[ { "MediaSourceInfo": ... } ]`, Emby
+/// `MediaSources`/`MediaSourceInfo`, or `ffprobe` JSON sidecar into a
+/// normalized `ProbeResult`.
+pub fn parse_mediainfo_sidecar(raw: &[u8], resolved_target: &str) -> Result<ProbeResult, String> {
+    let value: Value =
+        serde_json::from_slice(raw).map_err(|error| format!("invalid JSON: {error}"))?;
+
+    if let Some(array) = value.as_array() {
+        let first = array
+            .first()
+            .ok_or_else(|| "mediainfo sidecar array is empty".to_string())?;
+        if let Some(inner) = first.get("MediaSourceInfo") {
+            return parse_emby_media_source_sidecar(inner, resolved_target);
+        }
+        if first.get("MediaStreams").is_some() {
+            return parse_emby_media_source_sidecar(first, resolved_target);
+        }
+        return Err(
+            "unrecognized mediainfo array entry (expected MediaSourceInfo or MediaStreams)"
+                .to_string(),
+        );
+    }
+
+    let object = value
+        .as_object()
+        .ok_or_else(|| "mediainfo sidecar root must be a JSON object or array".to_string())?;
+
+    if let Some(inner) = object.get("MediaSourceInfo") {
+        return parse_emby_media_source_sidecar(inner, resolved_target);
+    }
+    if let Some(sources) = object.get("MediaSources").and_then(Value::as_array) {
+        let first = sources
+            .first()
+            .ok_or_else(|| "MediaSources array is empty".to_string())?;
+        return parse_emby_media_source_sidecar(first, resolved_target);
+    }
+    if object.contains_key("MediaStreams") {
+        return parse_emby_media_source_sidecar(&value, resolved_target);
+    }
+    if object.get("streams").and_then(Value::as_array).is_some() {
+        return emby_media::probe::parse_ffprobe(&value)
+            .map(|facts| project(facts, resolved_target));
+    }
+
+    Err("unrecognized mediainfo sidecar schema (expected MediaSourceInfo, MediaSources, MediaStreams, or ffprobe streams)".to_string())
+}
+
+pub(super) fn parse_emby_media_source_sidecar(
+    value: &Value,
+    resolved_target: &str,
+) -> Result<ProbeResult, String> {
+    let mut source_info: MediaSourceInfo = serde_json::from_value(value.clone())
+        .map_err(|error| format!("invalid Emby MediaSourceInfo: {error}"))?;
+    if !contains_av_stream(&source_info.media_streams) {
+        return Err("Emby MediaSourceInfo contains no video or audio streams".to_string());
+    }
+
+    source_info.run_time_ticks = source_info.run_time_ticks.filter(|ticks| *ticks > 0);
+    Ok(finalize_source(source_info, resolved_target))
+}
+
+pub(super) fn finalize_source(mut source_info: MediaSourceInfo, target: &str) -> ProbeResult {
+    let protocol = MediaProtocol::for_path(target);
+    source_info.id = Some(generate_source_id(target));
+    source_info.path = Some(target.to_owned());
+    source_info.is_remote = protocol.is_remote();
+    source_info.protocol = Some(protocol);
+    source_info.source_type = Some(MediaSourceType::Default);
+    source_info.supports_transcoding = true;
+    source_info.supports_direct_stream = true;
+    source_info.supports_direct_play = true;
+    source_info.supports_probing = true;
+    ProbeResult { source_info }
+}
+
+pub(super) fn project(facts: MediaFacts, target: &str) -> ProbeResult {
+    let MediaFacts {
+        container,
+        size,
+        run_time_ticks,
+        bitrate,
+        tracks,
+    } = facts;
+    finalize_source(
+        MediaSourceInfo {
+            container,
+            size,
+            run_time_ticks,
+            bitrate,
+            media_streams: tracks.into_iter().map(project_track).collect(),
+            ..Default::default()
+        },
+        target,
+    )
+}
+fn project_track(track: Track) -> MediaStream {
+    let Track {
+        kind,
+        dynamic_range,
+        index,
+        codec,
+        is_default,
+        is_forced,
+        language,
+        title,
+        display_title,
+        width,
+        height,
+        profile,
+        level,
+        bit_depth,
+        color_transfer,
+        color_primaries,
+        color_space,
+        color_range,
+        average_frame_rate,
+        real_frame_rate,
+        channels,
+        sample_rate,
+        channel_layout,
+        bit_rate,
+        video_range,
+        video_range_type,
+        is_text_subtitle_stream,
+        supports_external_stream,
+    } = track;
+    let delivery_method = (kind == TrackKind::Subtitle).then_some(SubtitleDeliveryMethod::Embed);
+    let stream_type = Some(match kind {
+        TrackKind::Audio => MediaStreamType::Audio,
+        TrackKind::Video => MediaStreamType::Video,
+        TrackKind::Subtitle => MediaStreamType::Subtitle,
+        TrackKind::Data => MediaStreamType::Data,
+        TrackKind::Attachment => MediaStreamType::Attachment,
+        TrackKind::Unknown => MediaStreamType::Unknown,
+    });
+    use emby_dto::enums::ExtendedVideoTypes;
+    let extended_video_type = dynamic_range.map(|range| match range {
+        DynamicRange::DolbyVision => ExtendedVideoTypes::DolbyVision,
+        DynamicRange::Hdr10 => ExtendedVideoTypes::Hdr10,
+        DynamicRange::HyperLogGamma => ExtendedVideoTypes::HyperLogGamma,
+    });
+    MediaStream {
+        stream_type,
+        delivery_method,
+        extended_video_type,
+        index,
+        codec,
+        is_default,
+        is_forced,
+        language,
+        title,
+        display_title,
+        width,
+        height,
+        profile,
+        level,
+        bit_depth,
+        color_transfer,
+        color_primaries,
+        color_space,
+        color_range,
+        average_frame_rate,
+        real_frame_rate,
+        channels,
+        sample_rate,
+        channel_layout,
+        bit_rate,
+        video_range,
+        video_range_type,
+        is_text_subtitle_stream,
+        supports_external_stream,
+        ..Default::default()
+    }
+}

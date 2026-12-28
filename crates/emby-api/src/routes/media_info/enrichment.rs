@@ -122,7 +122,7 @@ pub(super) async fn hydrate_strm_mediainfo_sidecars_inline(
     state: &ApiState,
     rows: &mut [emby_db::models::MediaItemRow],
 ) -> CheckedSidecars {
-    use emby_media::probe::SidecarLookup;
+    use emby_app::media_probe::SidecarLookup;
     let mut checked = CheckedSidecars::new();
     let prefer_sidecar = state
         .runtime_config
@@ -151,7 +151,7 @@ pub(super) async fn hydrate_strm_mediainfo_sidecars_inline(
             Ok(Some(source)) => source.as_ffmpeg_input(),
             _ => continue,
         };
-        let probe_result = match emby_media::probe::lookup_sidecar(
+        let probe_result = match emby_app::media_probe::lookup_sidecar(
             std::path::Path::new(media_path),
             &target,
             Some(&data_dir),
@@ -202,10 +202,9 @@ pub(super) async fn hydrate_strm_mediainfo_sidecars_inline(
 async fn persist_probe_result(
     state: &ApiState,
     current: &emby_db::models::MediaItemRow,
-    probe_result: &emby_media::probe::ProbeResult,
+    probe_result: &emby_app::media_probe::ProbeResult,
 ) -> ApiResult<()> {
-    emby_db::repo::items::persist_probed_media(&state.db, current.id, &probe_result.to_db_fields())
-        .await?;
+    probe_result.persist(&state.db, current.id).await?;
     tracing::info!(item_id = %current.id, name = %current.name, "Probed missing media info on demand");
 
     Ok(())
@@ -241,8 +240,8 @@ async fn probe_media_info_on_demand(
         )
     };
     let Some(resolved) =
-        emby_media::probe::resolve_media_probe(emby_media::probe::MediaProbeRequest {
-            intent: emby_media::probe::ProbeIntent::Playback,
+        emby_app::media_probe::resolve_media_probe(emby_app::media_probe::MediaProbeRequest {
+            intent: emby_app::media_probe::ProbeIntent::Playback,
             source: &source,
             media_path: current.path.as_deref().map(std::path::Path::new),
             data_dir: &state.config.data_dir,

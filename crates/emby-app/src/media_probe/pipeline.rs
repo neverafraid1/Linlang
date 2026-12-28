@@ -36,7 +36,7 @@ pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> MediaResult<Opti
 
     // Unknown schemes can have valid offline sidecars, but must not be
     // passed to libavformat as local paths or implicitly enabled protocols.
-    if req.source.is_remote() && !crate::strm::is_remote_media_url(&resolved_target) {
+    if req.source.is_remote() && !emby_media::strm::is_remote_media_url(&resolved_target) {
         return Err(MediaError::ValidationError(
             "Unsupported remote media protocol".into(),
         ));
@@ -45,19 +45,13 @@ pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> MediaResult<Opti
     resolve_live_probe(req, resolved_target).await
 }
 
-#[cfg(not(feature = "native-probe"))]
-async fn resolve_live_probe(
-    _req: MediaProbeRequest<'_>,
-    _resolved_target: String,
-) -> MediaResult<Option<ProbeResult>> {
-    Err(MediaError::NativeProbeUnavailable)
-}
-
-#[cfg(feature = "native-probe")]
 async fn resolve_live_probe(
     req: MediaProbeRequest<'_>,
     resolved_target: String,
 ) -> MediaResult<Option<ProbeResult>> {
+    if !emby_media::probe::NATIVE_PROBE_AVAILABLE {
+        return Err(MediaError::NativeProbeUnavailable);
+    }
     // 2. Acquire background concurrency permits BEFORE taking the shared
     // process-wide FFmpeg `probe_semaphore` so waiting/sleeping background
     // scan tasks never starve foreground `PlaybackInfo` probes:
@@ -98,8 +92,8 @@ async fn resolve_live_probe(
     // once probing completes so follow-up HEAD / sidecar disk I/O does not hold
     // FFmpeg or CPU slots.
     let is_remote = req.source.is_remote();
-    let mut result = if req.intent == ProbeIntent::IsolatedScan && !is_remote {
-        let result = worker::probe_local(&resolved_target).await;
+    let facts = if req.intent == ProbeIntent::IsolatedScan && !is_remote {
+        let result = emby_media::probe::probe_local(&resolved_target).await;
         drop((probe_permit, cpu_permit, gate_permit));
         result?
     } else {
@@ -107,7 +101,7 @@ async fn resolve_live_probe(
         let (result, (_gate_permit, probe_permit, cpu_permit)) =
             tokio::task::spawn_blocking(move || {
                 (
-                    probe_sync(&input, is_remote),
+                    emby_media::probe::probe_sync(&input, is_remote),
                     (gate_permit, probe_permit, cpu_permit),
                 )
             })
@@ -117,6 +111,7 @@ async fn resolve_live_probe(
         drop(cpu_permit);
         result?
     };
+    let mut result = parse::project(facts, &resolved_target);
     complete_probe_metadata(&mut result, &resolved_target, is_remote).await;
 
     // 3. Persist sanitized `-mediainfo.json` sidecar if enabled.
@@ -135,7 +130,6 @@ async fn resolve_live_probe(
     Ok(Some(result))
 }
 
-#[cfg(feature = "native-probe")]
 async fn complete_probe_metadata(result: &mut ProbeResult, input: &str, is_remote: bool) {
     if is_remote && result.source_info.size.is_none() {
         result.source_info.size = remote_content_length(input).await;
@@ -148,7 +142,6 @@ async fn complete_probe_metadata(result: &mut ProbeResult, input: &str, is_remot
     }
 }
 
-#[cfg(feature = "native-probe")]
 async fn remote_content_length(url: &str) -> Option<i64> {
     // Probes can be triggered in batches after a scan. Reuse keep-alive
     // connections rather than opening a new TCP/TLS connection for every

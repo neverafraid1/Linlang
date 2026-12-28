@@ -2763,10 +2763,11 @@ async fn test_scrobble_debounced_library_scan_pulls_old_remote_state_onto_new_it
     let calls_before = trakt_mock.calls_snapshot().len();
     app.state
         .inner
+        .library_events()
         .emit_scrobble_library_items(lib_id, vec![newly_added_watched]);
-    tokio::time::sleep(Duration::from_millis(20)).await;
     app.state
         .inner
+        .library_events()
         .emit_scrobble_library_items(lib_id, vec![newly_added_paused]);
 
     // Wait for 80ms sliding debounce + background targeted pull.

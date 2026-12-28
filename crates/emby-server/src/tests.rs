@@ -4,11 +4,16 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use super::*;
-use crate::mount_guard::*;
-use crate::scan_source::*;
-use crate::scanner_service::*;
-use crate::tv_hierarchy::*;
-use crate::workers::*;
+use emby_app::indexing::planner::needs_metadata_or_artwork;
+use emby_app::indexing::source::*;
+use emby_app::indexing::*;
+use emby_app::workers::*;
+use emby_core::concurrency::wait_for_shutdown;
+use emby_core::library_options::library_option_bool;
+use emby_library::hierarchy::*;
+use emby_library::mount::*;
+use emby_library::source::*;
+use emby_library::targets::*;
 use emby_scanner::naming::*;
 use emby_scanner::provider_ids::{movie_release_signature, replace_separator_dots};
 use emby_scraping::queue::*;
@@ -745,9 +750,22 @@ fn hierarchy_item_queues_artwork_refresh_for_scraped_season_missing_primary() {
     });
     // Full scan queues missing remote Primary artwork; incremental scan queues
     // when local season poster arrives.
-    assert!(scraped_season.needs_metadata_or_artwork("Season", &lib_opts, &[], false));
-    assert!(!scraped_season.needs_metadata_or_artwork("Season", &lib_opts, &[], true));
-    assert!(scraped_season.needs_metadata_or_artwork(
+    assert!(needs_metadata_or_artwork(
+        &scraped_season,
+        "Season",
+        &lib_opts,
+        &[],
+        false
+    ));
+    assert!(!needs_metadata_or_artwork(
+        &scraped_season,
+        "Season",
+        &lib_opts,
+        &[],
+        true
+    ));
+    assert!(needs_metadata_or_artwork(
+        &scraped_season,
         "Season",
         &lib_opts,
         &[std::path::PathBuf::from(
@@ -1282,302 +1300,8 @@ fn mount_probe_backoff_blocks_during_cooldown_and_cannot_be_bypassed() {
 }
 
 #[test]
-fn realtime_delete_breaker_trips_at_ceiling_and_resets_after_window() {
-    let mut breaker = RealtimeDeleteCircuitBreaker::new();
-    let library_id = 1;
-    let t0 = std::time::Instant::now();
-
-    for existing in (81..=100).rev() {
-        assert_eq!(
-            breaker.check_next_delete(library_id, existing, 1, 50, 20, false, t0),
-            Ok(())
-        );
-        breaker.record_deleted(library_id, t0);
-    }
-    assert!(!breaker.is_tripped(library_id, t0));
-    assert!(
-        breaker
-            .check_next_delete(library_id, 80, 1, 50, 20, false, t0)
-            .is_err()
-    );
-
-    let during = t0 + Duration::from_secs(60);
-    assert!(breaker.is_tripped(library_id, during));
-    assert_eq!(
-        breaker.check_next_delete(library_id, 80, 1, 50, 20, true, during),
-        Ok(())
-    );
-
-    let after = t0 + Duration::from_secs(601);
-    assert!(!breaker.is_tripped(library_id, after));
-    assert_eq!(
-        breaker.check_next_delete(library_id, 80, 1, 50, 20, false, after),
-        Ok(())
-    );
-}
-
-#[test]
-fn full_scan_reconcile_accounts_for_rolling_realtime_deletes() {
-    let mut breaker = RealtimeDeleteCircuitBreaker::new();
-    let library_id = 1;
-    let now = std::time::Instant::now();
-
-    for existing in (49..=60).rev() {
-        assert_eq!(
-            breaker.check_next_delete(library_id, existing, 1, 50, 20, false, now),
-            Ok(())
-        );
-        breaker.record_deleted(library_id, now);
-    }
-    assert!(!breaker.is_tripped(library_id, now));
-    assert!(
-        breaker
-            .check_next_delete(library_id, 48, 1, 50, 20, false, now)
-            .is_err()
-    );
-    assert!(breaker.is_tripped(library_id, now));
-
-    // The 12 realtime deletes put the remaining count below the 50-item threshold.
-    assert!(
-        breaker
-            .evaluate_full_scan_reconcile(library_id, 48, 1, 47, 50, 20, false, now)
-            .is_err()
-    );
-    assert!(breaker.is_tripped(library_id, now));
-}
-
-#[test]
-fn full_scan_can_trip_on_combined_losses_before_realtime_cooldown() {
-    let mut breaker = RealtimeDeleteCircuitBreaker::new();
-    let now = std::time::Instant::now();
-    for _ in 0..11 {
-        breaker.record_deleted(1, now);
-    }
-    // Eleven of the original sixty are gone. One more is exactly 20%.
-    assert!(
-        breaker
-            .evaluate_full_scan_reconcile(1, 49, 48, 1, 50, 20, false, now)
-            .is_ok()
-    );
-    assert!(
-        breaker
-            .evaluate_full_scan_reconcile(1, 49, 47, 2, 50, 20, false, now)
-            .is_err()
-    );
-    assert!(breaker.is_tripped(1, now));
-    assert!(
-        breaker
-            .evaluate_full_scan_reconcile(1, 49, 48, 1, 50, 20, false, now)
-            .is_err()
-    );
-    assert!(
-        breaker
-            .evaluate_full_scan_reconcile(1, 49, 47, 2, 50, 20, true, now)
-            .is_ok()
-    );
-    assert!(breaker.is_tripped(1, now));
-    let later = now + Duration::from_secs(601);
-    assert!(
-        breaker
-            .evaluate_full_scan_reconcile(1, 49, 47, 2, 50, 20, false, later)
-            .is_ok()
-    );
-}
-
-#[test]
-fn delete_breaker_records_full_scan_deletions_and_resets_only_on_clean_recovery() {
-    let mut breaker = RealtimeDeleteCircuitBreaker::new();
-    let library_id = 1;
-    let t0 = std::time::Instant::now();
-    let next = t0 + Duration::from_secs(60);
-
-    // The first full scan commits exactly 20% of the original catalog.
-    breaker
-        .evaluate_full_scan_reconcile(library_id, 60, 48, 12, 50, 20, false, t0)
-        .unwrap();
-    for _ in 0..12 {
-        breaker.record_deleted(library_id, t0);
-    }
-    assert!(!breaker.is_tripped(library_id, next));
-
-    // A clean scan that started before a new trip cannot clear that trip.
-    let before_trip = breaker.generation(library_id);
-    breaker
-        .evaluate_full_scan_reconcile(library_id, 48, 48, 0, 50, 20, false, next)
-        .unwrap();
-    assert!(
-        breaker
-            .evaluate_full_scan_reconcile(library_id, 48, 1, 47, 50, 20, false, next)
-            .is_err()
-    );
-    assert!(breaker.is_tripped(library_id, next));
-    breaker.reset_library_if_generation(library_id, before_trip);
-    assert!(breaker.is_tripped(library_id, next));
-
-    // A previously approved delete can still finish during recovery.
-    let before_delete = breaker.generation(library_id);
-    breaker
-        .evaluate_full_scan_reconcile(library_id, 48, 48, 0, 50, 20, false, next)
-        .unwrap();
-    breaker.record_deleted(library_id, next);
-    breaker.reset_library_if_generation(library_id, before_delete);
-    assert!(breaker.is_tripped(library_id, next));
-
-    let recovery = breaker.generation(library_id);
-    breaker
-        .evaluate_full_scan_reconcile(library_id, 47, 47, 0, 50, 20, false, next)
-        .unwrap();
-    breaker.reset_library_if_generation(library_id, recovery);
-    assert!(!breaker.is_tripped(library_id, next));
-    assert_eq!(
-        breaker.check_next_delete(library_id, 47, 1, 50, 20, false, next),
-        Ok(())
-    );
-}
-
-#[test]
-fn delete_breaker_atomic_reservations_prevent_concurrent_over_deletion() {
-    let breaker = std::sync::Mutex::new(RealtimeDeleteCircuitBreaker::new());
-    let library_id = 1;
-    let t0 = std::time::Instant::now();
-    let reserve = || {
-        breaker
-            .lock()
-            .unwrap()
-            .reserve_delete_budget(library_id, 100, 15, 50, 20, false, t0)
-    };
-
-    let first = reserve().expect("15 of 100 fits the 20% ceiling");
-    // The second worker still sees 100 rows while the first write is in flight.
-    std::thread::scope(|scope| {
-        let second = scope.spawn(|| reserve().is_err());
-        assert!(second.join().unwrap(), "30 of 100 exceeds the ceiling");
-    });
-    breaker
-        .lock()
-        .unwrap()
-        .release_delete_budget(library_id, first);
-    assert!(reserve().is_ok(), "released capacity must be reusable");
-}
-
-#[test]
-fn pending_deletes_never_inflate_the_baseline() {
-    let now = std::time::Instant::now();
-    for (reserved, next) in [(20, 1), (15, 6)] {
-        let mut breaker = RealtimeDeleteCircuitBreaker::new();
-        assert_eq!(
-            breaker.reserve_delete_budget(1, 100, reserved, 50, 20, false, now),
-            Ok(reserved)
-        );
-        assert!(
-            breaker
-                .reserve_delete_budget(1, 100, next, 50, 20, false, now)
-                .is_err()
-        );
-        breaker.release_delete_budget(1, reserved);
-        assert!(!breaker.is_tripped(1, now));
-        assert_eq!(
-            breaker.reserve_delete_budget(1, 100, 20, 50, 20, false, now),
-            Ok(20)
-        );
-    }
-}
-
-#[test]
-fn partial_commit_charges_actual_losses_and_releases_skipped_paths() {
-    let mut breaker = RealtimeDeleteCircuitBreaker::new();
-    let now = std::time::Instant::now();
-    assert_eq!(
-        breaker.reserve_delete_budget(1, 100, 20, 50, 20, false, now),
-        Ok(20)
-    );
-    // Five commits, three skips and twelve still pending. Baseline stays 100.
-    breaker.commit_delete_budget(1, 8, 5, now);
-    assert!(
-        breaker
-            .check_next_delete(1, 95, 3, 50, 20, false, now)
-            .is_ok()
-    );
-    assert!(
-        breaker
-            .check_next_delete(1, 95, 4, 50, 20, false, now)
-            .is_err()
-    );
-    breaker.commit_delete_budget(1, 2, 1, now);
-    assert!(!breaker.is_tripped(1, now));
-    assert!(
-        breaker
-            .check_next_delete(1, 94, 4, 50, 20, false, now)
-            .is_ok()
-    );
-    breaker.release_delete_budget(1, 10);
-    assert!(
-        breaker
-            .check_next_delete(1, 94, 14, 50, 20, false, now)
-            .is_ok()
-    );
-    assert!(
-        breaker
-            .check_next_delete(1, 94, 15, 50, 20, false, now)
-            .is_err()
-    );
-}
-
-#[test]
-fn clean_recovery_preserves_active_reservations_and_cannot_erase_a_later_commit() {
-    let mut breaker = RealtimeDeleteCircuitBreaker::new();
-    let now = std::time::Instant::now();
-    let before = breaker.generation(1);
-    assert_eq!(
-        breaker.reserve_delete_budget(1, 100, 15, 50, 20, false, now),
-        Ok(15)
-    );
-    assert!(breaker.reset_library_if_generation(1, before));
-    assert!(
-        breaker
-            .reserve_delete_budget(1, 100, 15, 50, 20, false, now)
-            .is_err()
-    );
-    assert!(breaker.is_tripped(1, now));
-    let trip = breaker.generation(1);
-    assert_ne!(trip, before);
-    breaker.commit_delete_budget(1, 15, 15, now);
-    assert!(!breaker.reset_library_if_generation(1, trip));
-    assert!(breaker.is_tripped(1, now));
-    assert_eq!(
-        breaker.reserve_delete_budget(1, 85, 10, 50, 20, true, now),
-        Ok(10)
-    );
-    breaker.release_delete_budget(1, 10);
-    assert!(breaker.is_tripped(1, now));
-}
-
-#[test]
-fn delete_breaker_catches_consecutive_directory_deletes() {
-    let mut breaker = RealtimeDeleteCircuitBreaker::new();
-    let library_id = 1;
-    let t0 = std::time::Instant::now();
-
-    assert_eq!(
-        breaker.check_next_delete(library_id, 100, 15, 50, 20, false, t0),
-        Ok(())
-    );
-    for _ in 0..15 {
-        breaker.record_deleted(library_id, t0);
-    }
-
-    let next = t0 + Duration::from_secs(60);
-    assert!(
-        breaker
-            .check_next_delete(library_id, 85, 10, 50, 20, false, next)
-            .is_err()
-    );
-    assert!(breaker.is_tripped(library_id, next));
-}
-
-#[test]
 fn log_retention_resolution_fails_closed_on_db_or_parse_error() {
-    use crate::workers::{DEFAULT_LOG_RETENTION_DAYS, resolve_log_retention_days};
+    use emby_app::workers::{DEFAULT_LOG_RETENTION_DAYS, resolve_log_retention_days};
 
     assert_eq!(
         resolve_log_retention_days(Ok::<Option<String>, &str>(None)),
@@ -1652,9 +1376,17 @@ async fn mount_loss_during_full_scan_preserves_existing_library_items() {
     .unwrap();
 
     // 1. Initial scan indexes all 55 movies.
-    run_library_scan(&state, Some(library_id), None, true, false, None, None)
-        .await
-        .unwrap();
+    run_library_scan(
+        &state.indexer(),
+        Some(library_id),
+        None,
+        true,
+        false,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let initial_count = emby_db::repo::items::query_items(
         &pool,
         &emby_db::repo::items::ItemQuery {
@@ -1675,9 +1407,17 @@ async fn mount_loss_during_full_scan_preserves_existing_library_items() {
     }
 
     // 3. Re-run full scan: mount-loss delete protection must preserve all 55 items.
-    run_library_scan(&state, Some(library_id), None, true, false, None, None)
-        .await
-        .unwrap();
+    run_library_scan(
+        &state.indexer(),
+        Some(library_id),
+        None,
+        true,
+        false,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let after_loss_count = emby_db::repo::items::query_items(
         &pool,
         &emby_db::repo::items::ItemQuery {
@@ -1914,12 +1654,12 @@ async fn rescan_preserves_uploaded_managed_subtitles_while_syncing_sibling_subti
     let (temp, state) = mount_test_state().await?;
     let movie = SubtitleTestMovie::seed(&state, &temp.path().join("Movies")).await?;
     let library = Some(movie.library_id);
-    run_library_scan(&state, library, None, true, false, None, None).await?;
+    run_library_scan(&state.indexer(), library, None, true, false, None, None).await?;
     movie.assert_preserved(&state, &movie.path, None).await?;
 
     let sibling = movie.path.with_extension("fr.srt");
     tokio::fs::write(&sibling, b"1\n00:00:01,000 --> 00:00:02,000\nBonjour\n").await?;
-    run_library_scan(&state, library, None, true, false, None, None).await?;
+    run_library_scan(&state.indexer(), library, None, true, false, None, None).await?;
     movie
         .assert_preserved(&state, &movie.path, Some(&sibling))
         .await?;
@@ -1927,7 +1667,7 @@ async fn rescan_preserves_uploaded_managed_subtitles_while_syncing_sibling_subti
     let before = items::get_by_id(&state.db, movie.version_id)
         .await?
         .unwrap();
-    run_library_scan(&state, library, None, true, false, None, None).await?;
+    run_library_scan(&state.indexer(), library, None, true, false, None, None).await?;
     let after = items::get_by_id(&state.db, movie.version_id)
         .await?
         .unwrap();
@@ -1935,7 +1675,7 @@ async fn rescan_preserves_uploaded_managed_subtitles_while_syncing_sibling_subti
     assert_eq!(before.media_streams, after.media_streams);
 
     tokio::fs::remove_file(&sibling).await?;
-    run_library_scan(&state, library, None, true, false, None, None).await?;
+    run_library_scan(&state.indexer(), library, None, true, false, None, None).await?;
     movie.assert_preserved(&state, &movie.path, None).await?;
     libraries::delete(&state.db, movie.library_id).await?;
     Ok(())
@@ -1991,8 +1731,9 @@ async fn native_rename_event_preserves_version_id_and_managed_subtitles() -> any
     let scan = scan_lock.lock().await;
     let notify = tokio::sync::Notify::new();
     let mut next_warning = std::time::Instant::now();
+    let indexer = state.indexer();
     let mut migration = Box::pin(handle_renamed_fs_event(
-        &state,
+        &indexer,
         movie.library_id,
         from,
         &event.path,
@@ -2015,7 +1756,7 @@ async fn native_rename_event_preserves_version_id_and_managed_subtitles() -> any
     let paths = request.incremental_paths.unwrap();
     assert!(paths.contains(&to));
     run_library_scan(
-        &state,
+        &state.indexer(),
         request.library_id,
         Some(&paths),
         true,
@@ -2064,7 +1805,7 @@ async fn native_media_to_non_media_rename_uses_filtered_delete_protection() -> a
             tokio::fs::write(&keeper, b"video").await?;
         }
         handle_renamed_fs_event(
-            &state,
+            &state.indexer(),
             id,
             &from,
             &to,
@@ -2121,7 +1862,7 @@ async fn move_during_scan(destination: &str, incremental: bool) -> anyhow::Resul
     // An unrelated missing row proves a full scan actually reconciled.
     let removed = roots[1].join("Removed (2024).mkv");
     tokio::fs::write(&removed, b"video").await?;
-    run_library_scan(&state, Some(id), None, true, false, None, None).await?;
+    run_library_scan(&state.indexer(), Some(id), None, true, false, None, None).await?;
     assert_eq!(count_library_physical_versions(&state.db, id).await?, 5);
     tokio::fs::remove_file(&removed).await?;
 
@@ -2129,8 +1870,9 @@ async fn move_during_scan(destination: &str, incremental: bool) -> anyhow::Resul
     let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
     let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
     let changed = incremental.then(|| HashSet::from(roots));
+    let indexer = state.indexer();
     let scan = run_library_scan(
-        &state,
+        &indexer,
         Some(id),
         changed.as_ref(),
         true,
@@ -2146,8 +1888,9 @@ async fn move_during_scan(destination: &str, incremental: bool) -> anyhow::Resul
         let notify = tokio::sync::Notify::new();
         let mut retries = std::collections::VecDeque::new();
         let mut warning = std::time::Instant::now();
+        let indexer = state.indexer();
         let mut migration = Box::pin(handle_renamed_fs_event(
-            &state,
+            &indexer,
             id,
             &movie.path,
             &to,
@@ -2180,7 +1923,7 @@ async fn move_during_scan(destination: &str, incremental: bool) -> anyhow::Resul
     let paths = request.incremental_paths.unwrap();
     assert!(paths.contains(&to));
     run_library_scan(
-        &state,
+        &state.indexer(),
         Some(id),
         Some(&paths),
         true,
@@ -2226,7 +1969,7 @@ async fn empty_minority_mount_blocks_realtime_and_full_library_deletion() -> any
     let mut retries = std::collections::VecDeque::new();
     for path in [&paths[90], &paths[0]] {
         handle_deleted_fs_event(
-            &state,
+            &state.indexer(),
             Some(id),
             path,
             &tokio::sync::Mutex::new(PendingScanQueue::new()),
@@ -2239,7 +1982,7 @@ async fn empty_minority_mount_blocks_realtime_and_full_library_deletion() -> any
         .await;
     }
     let after_events = count_library_physical_versions(&state.db, id).await?;
-    run_library_scan(&state, Some(id), None, true, false, None, None).await?;
+    run_library_scan(&state.indexer(), Some(id), None, true, false, None, None).await?;
     let after_scan = count_library_physical_versions(&state.db, id).await?;
     libraries::delete(&state.db, id).await?;
     assert!(retries.is_empty() && rx.try_recv().is_err());
@@ -2259,7 +2002,7 @@ async fn small_empty_mount_requires_explicit_mass_delete_override() -> anyhow::R
     let (tx, mut rx) = mpsc::channel(8);
     let mut retries = std::collections::VecDeque::new();
     handle_deleted_directory_event(
-        &state,
+        &state.indexer(),
         id,
         &subdir,
         &tx,
@@ -2268,11 +2011,11 @@ async fn small_empty_mount_requires_explicit_mass_delete_override() -> anyhow::R
         &Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
     )
     .await;
-    run_library_scan(&state, Some(id), None, true, false, None, None).await?;
+    run_library_scan(&state.indexer(), Some(id), None, true, false, None, None).await?;
     let protected = count_library_physical_versions(&state.db, id).await?;
     let options = json!({"LinlangAllowMassDelete": true});
     libraries::update(&state.db, id, None, None, Some(&options)).await?;
-    run_library_scan(&state, Some(id), None, true, false, None, None).await?;
+    run_library_scan(&state.indexer(), Some(id), None, true, false, None, None).await?;
     let overridden = count_library_physical_versions(&state.db, id).await?;
     libraries::delete(&state.db, id).await?;
     assert!(retries.is_empty() && rx.try_recv().is_err());
@@ -2292,7 +2035,16 @@ async fn full_scan_blocks_reconcile_when_mount_becomes_empty() -> anyhow::Result
         tokio::fs::remove_file(path).await?;
     }
 
-    run_library_scan(&state, Some(library_id), None, true, false, None, None).await?;
+    run_library_scan(
+        &state.indexer(),
+        Some(library_id),
+        None,
+        true,
+        false,
+        None,
+        None,
+    )
+    .await?;
     let remaining = count_library_physical_versions(&state.db, library_id).await?;
     libraries::delete(&state.db, library_id).await?;
     assert_eq!(remaining, 60);
@@ -2317,7 +2069,16 @@ async fn full_scan_aborts_when_mount_sentinel_file_missing() -> anyhow::Result<(
         tokio::fs::remove_file(path).await?;
     }
 
-    run_library_scan(&state, Some(library_id), None, true, false, None, None).await?;
+    run_library_scan(
+        &state.indexer(),
+        Some(library_id),
+        None,
+        true,
+        false,
+        None,
+        None,
+    )
+    .await?;
     let library = libraries::get_by_id(&state.db, library_id).await?.unwrap();
     let remaining = count_library_physical_versions(&state.db, library_id).await?;
     libraries::delete(&state.db, library_id).await?;
@@ -2338,7 +2099,16 @@ async fn full_scan_blocks_reconcile_on_partial_submount_loss() -> anyhow::Result
         seed_mount_test_library_and_movies(&state.db, &lib_root, &json!({}), &paths).await?;
     tokio::fs::remove_dir_all(submount).await?;
 
-    run_library_scan(&state, Some(library_id), None, true, false, None, None).await?;
+    run_library_scan(
+        &state.indexer(),
+        Some(library_id),
+        None,
+        true,
+        false,
+        None,
+        None,
+    )
+    .await?;
     let remaining = count_library_physical_versions(&state.db, library_id).await?;
     libraries::delete(&state.db, library_id).await?;
     assert_eq!(remaining, 100);
@@ -2364,7 +2134,7 @@ async fn full_scan_deletions_count_toward_rolling_ceiling_for_subsequent_scan() 
     for wave in [wave1, wave2] {
         tokio::fs::remove_dir_all(wave).await?;
         run_library_scan(
-            &state,
+            &state.indexer(),
             Some(library_id),
             None,
             true,
@@ -2418,7 +2188,16 @@ async fn realtime_tv_series_and_season_directory_delete_enforces_descendant_prot
         &json!({}),
     )
     .await?;
-    run_library_scan(&state, Some(library_id), None, true, false, None, None).await?;
+    run_library_scan(
+        &state.indexer(),
+        Some(library_id),
+        None,
+        true,
+        false,
+        None,
+        None,
+    )
+    .await?;
     assert_eq!(
         count_library_physical_versions(&state.db, library_id).await?,
         70
@@ -2451,7 +2230,7 @@ async fn realtime_tv_series_and_season_directory_delete_enforces_descendant_prot
         // A trip on the series event must not mask a broken season check.
         let mount_protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
         handle_deleted_fs_event(
-            &state,
+            &state.indexer(),
             Some(library_id),
             path,
             &pending_scans,
@@ -2505,7 +2284,7 @@ async fn realtime_single_file_delete_burst_trips_circuit_breaker() -> anyhow::Re
     let mut retries = std::collections::VecDeque::new();
     for path in &paths[..40] {
         handle_deleted_fs_event(
-            &state,
+            &state.indexer(),
             Some(library_id),
             path,
             &pending_scans,
@@ -2559,7 +2338,7 @@ async fn full_scan_respects_tripped_realtime_delete_breaker_below_min_items() ->
     let mut retries = std::collections::VecDeque::new();
     for (index, path) in paths[..15].iter().enumerate() {
         handle_deleted_fs_event(
-            &state,
+            &state.indexer(),
             Some(library_id),
             path,
             &pending_scans,
@@ -2577,7 +2356,7 @@ async fn full_scan_respects_tripped_realtime_delete_breaker_below_min_items() ->
     assert_eq!(before_scan, 48);
 
     run_library_scan(
-        &state,
+        &state.indexer(),
         Some(library_id),
         None,
         true,
@@ -3002,7 +2781,12 @@ async fn graceful_shutdown_flushes_buffered_playback_progress_and_activity() {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let activity_handle = start_activity_updater(activity_rx, pool.clone(), shutdown_rx.clone());
-    let progress_handle = start_playback_progress_updater(progress_rx, state.clone(), shutdown_rx);
+    let progress_handle = start_playback_progress_updater(
+        progress_rx,
+        state.db.clone(),
+        state.media_cache.clone(),
+        shutdown_rx,
+    );
 
     let expected_ticks = 123_456_789_i64;
     state
@@ -3127,7 +2911,7 @@ async fn realtime_directory_delete_enforces_ratio_protection_and_preserves_index
 
     // 1. 80/100 (80% > 20%) MUST be blocked -> all 100 items preserved!
     handle_deleted_directory_event(
-        &state,
+        &state.indexer(),
         library_id,
         &missing_subdir,
         &del_tx,
@@ -3148,7 +2932,7 @@ async fn realtime_directory_delete_enforces_ratio_protection_and_preserves_index
 
     // Use a fresh breaker for the independent 2/100 case. The 80/100 case tripped cooldown.
     handle_deleted_directory_event(
-        &state,
+        &state.indexer(),
         library_id,
         &small_missing_subdir,
         &del_tx,
@@ -3204,9 +2988,17 @@ async fn real_scanner_keeps_distinct_provider_same_name_series_separate_and_upda
     let (state, _act_rx, _prog_rx) = AppState::new(pool.clone(), config, fs_tx, None);
 
     // 1. Real scan with two same-name, no-year Series carrying distinct [tmdbid-...] tags
-    run_library_scan(&state, Some(library_id), None, true, true, None, None)
-        .await
-        .unwrap();
+    run_library_scan(
+        &state.indexer(),
+        Some(library_id),
+        None,
+        true,
+        true,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let series_rows = emby_db::repo::items::query_items(
         &pool,
@@ -3263,9 +3055,17 @@ async fn real_scanner_keeps_distinct_provider_same_name_series_separate_and_upda
     let show_a_renamed = tv_root.join("The Office (2001) [tmdbid-100]");
     std::fs::rename(&show_a_dir, &show_a_renamed).unwrap();
 
-    run_library_scan(&state, Some(library_id), None, true, true, None, None)
-        .await
-        .unwrap();
+    run_library_scan(
+        &state.indexer(),
+        Some(library_id),
+        None,
+        true,
+        true,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let updated_series = emby_db::repo::items::get_by_id(&pool, show_a_id)
         .await
@@ -3391,7 +3191,16 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
     .await?;
 
     // 1. Scan 2 sibling versions in one movie folder -> only 1 library.new event (for the newly created entity).
-    run_library_scan(&state, Some(library_id), None, false, false, None, None).await?;
+    run_library_scan(
+        &state.indexer(),
+        Some(library_id),
+        None,
+        false,
+        false,
+        None,
+        None,
+    )
+    .await?;
 
     let mut new_events = Vec::new();
     while let Ok(ev) = webhook_rx.try_recv() {
@@ -3407,7 +3216,16 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
 
     // 2. Remove one file and re-scan -> emits library.deleted with summary.
     std::fs::remove_file(&v2)?;
-    run_library_scan(&state, Some(library_id), None, true, false, None, None).await?;
+    run_library_scan(
+        &state.indexer(),
+        Some(library_id),
+        None,
+        true,
+        false,
+        None,
+        None,
+    )
+    .await?;
 
     let mut deleted_paths = Vec::new();
     while let Ok(ev) = webhook_rx.try_recv() {
@@ -3423,7 +3241,16 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
     let imported_movie = media_root.join("Interstellar (2014).mkv");
     std::fs::write(&imported_movie, b"fake-video")?;
     std::fs::remove_file(&v1)?;
-    run_library_scan(&state, Some(library_id), None, true, true, None, None).await?;
+    run_library_scan(
+        &state.indexer(),
+        Some(library_id),
+        None,
+        true,
+        true,
+        None,
+        None,
+    )
+    .await?;
     assert!(
         webhook_rx.try_recv().is_err(),
         "library import must suppress library.new and library.deleted webhooks"
@@ -3434,7 +3261,16 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
     for file in ["甲.1080p.mkv", "甲.2160p.mkv", "乙.mkv"] {
         std::fs::write(media_root.join(file), b"video")?;
     }
-    run_library_scan(&state, Some(library_id), None, false, false, None, None).await?;
+    run_library_scan(
+        &state.indexer(),
+        Some(library_id),
+        None,
+        false,
+        false,
+        None,
+        None,
+    )
+    .await?;
     let mut owners = Vec::new();
     for file in ["甲.1080p.mkv", "甲.2160p.mkv", "乙.mkv"] {
         let movie = items::get_by_path(&pool, &media_root.join(file).to_string_lossy())
@@ -3518,9 +3354,17 @@ async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only(
     .unwrap();
 
     // 1. Initial full scan imports NFO, poster (Primary), and clearlogo (Logo).
-    run_library_scan(&state, Some(library_id), None, false, false, None, None)
-        .await
-        .unwrap();
+    run_library_scan(
+        &state.indexer(),
+        Some(library_id),
+        None,
+        false,
+        false,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let item = emby_db::repo::items::get_by_path(&pool, &video.to_string_lossy())
         .await
         .unwrap()
@@ -3538,9 +3382,17 @@ async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only(
     // 2. Full scan after dropping fanart.jpg backfills the empty Backdrop slot
     // without overwriting Primary or Logo.
     std::fs::write(&fanart, b"fanart-v1").unwrap();
-    run_library_scan(&state, Some(library_id), None, false, false, None, None)
-        .await
-        .unwrap();
+    run_library_scan(
+        &state.indexer(),
+        Some(library_id),
+        None,
+        false,
+        false,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let after_backfill = emby_db::repo::items::get_by_id(&pool, item.id)
         .await
         .unwrap()
@@ -3557,7 +3409,7 @@ async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only(
     std::fs::write(&poster, b"poster-v2-changed").unwrap();
     let poster_change = std::collections::HashSet::from([poster.clone()]);
     run_library_scan(
-        &state,
+        &state.indexer(),
         Some(library_id),
         Some(&poster_change),
         false,
@@ -3586,7 +3438,7 @@ async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only(
     std::fs::write(&fanart, b"fanart-v2-changed").unwrap();
     let fanart_change = std::collections::HashSet::from([fanart.clone()]);
     run_library_scan(
-        &state,
+        &state.indexer(),
         Some(library_id),
         Some(&fanart_change),
         false,
@@ -3640,7 +3492,7 @@ async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only(
     .unwrap();
     let nfo_change = std::collections::HashSet::from([nfo.clone()]);
     run_library_scan(
-        &state,
+        &state.indexer(),
         Some(library_id),
         Some(&nfo_change),
         false,
@@ -3679,7 +3531,7 @@ async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only(
     .unwrap();
     let both = std::collections::HashSet::from([poster.clone(), nfo.clone()]);
     run_library_scan(
-        &state,
+        &state.indexer(),
         Some(library_id),
         Some(&both),
         false,
@@ -3776,29 +3628,30 @@ async fn jemalloc_process_probes_real_media_clip_via_libavformat_without_crash()
 
     let source = emby_media::strm::MediaSource::local(&clip_path);
     let probe_semaphore = Arc::new(tokio::sync::Semaphore::new(2));
-    let resolved = emby_media::probe::resolve_media_probe(emby_media::probe::MediaProbeRequest {
-        intent: emby_media::probe::ProbeIntent::Playback,
-        source: &source,
-        media_path: Some(&clip_path),
-        data_dir: &dir,
-        prefer_sidecar: false,
-        persist_mode: emby_core::settings::MediaInfoPersistMode::Off,
-        allow_live_probe: true,
-        allow_remote_strm_probe: false,
-        remote_strm_interval_ms: 0,
-        probe_semaphore: &probe_semaphore,
-        background_cpu_budget: None,
-        background_probe_gate: None,
-        remote_strm_throttle: None,
-        known_sibling_sidecar: Some(None),
-        check_central_sidecar: false,
-        known_local_file_size: None,
-    })
-    .await
-    .expect("resolve_media_probe should succeed under jemalloc")
-    .expect("live probe should return metadata");
+    let resolved =
+        emby_app::media_probe::resolve_media_probe(emby_app::media_probe::MediaProbeRequest {
+            intent: emby_app::media_probe::ProbeIntent::Playback,
+            source: &source,
+            media_path: Some(&clip_path),
+            data_dir: &dir,
+            prefer_sidecar: false,
+            persist_mode: emby_core::settings::MediaInfoPersistMode::Off,
+            allow_live_probe: true,
+            allow_remote_strm_probe: false,
+            remote_strm_interval_ms: 0,
+            probe_semaphore: &probe_semaphore,
+            background_cpu_budget: None,
+            background_probe_gate: None,
+            remote_strm_throttle: None,
+            known_sibling_sidecar: Some(None),
+            check_central_sidecar: false,
+            known_local_file_size: None,
+        })
+        .await
+        .expect("resolve_media_probe should succeed under jemalloc")
+        .expect("live probe should return metadata");
 
-    let db_fields = resolved.to_db_fields();
+    let db_fields = resolved.to_db_fields().unwrap();
     assert!(db_fields.has_av_stream);
     assert_eq!(db_fields.video_codec.as_deref(), Some("h264"));
     assert_eq!(db_fields.audio_codec.as_deref(), Some("aac"));
@@ -3843,4 +3696,20 @@ fn startup_distinguishes_missing_config_from_a_failed_read_or_corruption() {
         assert_eq!(cfg.retention_days, 0);
         assert_eq!(cfg.effective_min_duration_secs(), 0);
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn marker_detection_propagates_cancellation_check_failure() -> anyhow::Result<()> {
+    use emby_app::tasks::{self, ServerTaskHooks};
+    let state = shutdown_test_state()?;
+    state.db.close().await;
+    let check = emby_db::repo::tasks::is_cancelling(&state.db, tasks::INTRO_MARKERS_TASK_KEY).await;
+    let Err(error) = check else {
+        anyhow::bail!("closed pool returned a cancellation decision");
+    };
+    assert!(!error.is_retryable_db_error());
+    let adapters = state.background_jobs();
+    assert_eq!(adapters.detect_markers().await, Err(error.to_string()));
+    Ok(())
 }

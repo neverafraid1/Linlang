@@ -1180,6 +1180,7 @@ dependencies = [
  "emby-cover-render",
  "emby-db",
  "emby-dto",
+ "emby-library",
  "emby-media",
  "emby-metadata",
  "emby-playback",
@@ -1332,18 +1333,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "emby-library"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "emby-core",
+ "emby-db",
+ "emby-scanner",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "urlencoding",
+]
+
+[[package]]
 name = "emby-media"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "butu-markers",
  "bytes",
  "chrono",
  "dashmap",
  "emby-core",
- "emby-dto",
  "ffmpeg-sys-next",
  "futures-util",
  "notify",
  "reqwest",
+ "rusty-chromaprint",
  "serde",
  "serde_json",
  "tempfile",
@@ -2451,13 +2470,13 @@ dependencies = [
  "argon2",
  "async-trait",
  "axum",
- "butu-markers",
  "chrono",
  "emby-api",
  "emby-app",
  "emby-clouddrive",
  "emby-core",
  "emby-db",
+ "emby-library",
  "emby-media",
  "emby-metadata",
  "emby-playback",
@@ -2466,7 +2485,6 @@ dependencies = [
  "futures-util",
  "libc",
  "regex",
- "rusty-chromaprint",
  "serde",
  "serde_json",
  "sqlx",

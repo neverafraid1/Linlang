@@ -113,6 +113,7 @@ COPY crates/emby-cover-render/Cargo.toml crates/emby-cover-render/
 COPY crates/emby-scanner/Cargo.toml crates/emby-scanner/
 COPY crates/emby-metadata/Cargo.toml crates/emby-metadata/
 COPY crates/emby-scraping/Cargo.toml crates/emby-scraping/
+COPY crates/emby-library/Cargo.toml crates/emby-library/
 COPY crates/emby-clouddrive/Cargo.toml crates/emby-clouddrive/
 COPY crates/emby-playback/Cargo.toml crates/emby-playback/
 COPY crates/emby-catalog/Cargo.toml crates/emby-catalog/
@@ -125,7 +126,7 @@ COPY tests/Cargo.toml tests/
 # remain in the intermediate layer so an external registry cache can restore
 # them on GitHub's ephemeral runners; cache mounts would not survive a runner.
 RUN mkdir -p crates/emby-core/src crates/emby-dto/src crates/emby-db/src \
-    crates/emby-media/src crates/emby-cover-render/src crates/emby-scanner/src crates/emby-metadata/src crates/emby-scraping/src \
+    crates/emby-media/src crates/emby-cover-render/src crates/emby-scanner/src crates/emby-metadata/src crates/emby-scraping/src crates/emby-library/src \
     crates/emby-clouddrive/src crates/emby-playback/src crates/emby-catalog/src crates/emby-app/src crates/emby-api/src crates/emby-server/src tests && \
     echo "pub fn placeholder() {}" > crates/emby-core/src/lib.rs && \
     echo "pub fn placeholder() {}" > crates/emby-dto/src/lib.rs && \
@@ -133,6 +134,7 @@ RUN mkdir -p crates/emby-core/src crates/emby-dto/src crates/emby-db/src \
     echo "pub fn placeholder() {}" > crates/emby-media/src/lib.rs && \
     echo "pub fn placeholder() {}" > crates/emby-cover-render/src/lib.rs && \
     echo "pub fn placeholder() {}" > crates/emby-scanner/src/lib.rs && \
+    echo "pub fn placeholder() {}" > crates/emby-library/src/lib.rs && \
     echo "pub fn placeholder() {}" > crates/emby-scraping/src/lib.rs && \
     echo "pub fn placeholder() {}" > crates/emby-metadata/src/lib.rs && \
     echo "pub fn placeholder() {}" > crates/emby-clouddrive/src/lib.rs && \

@@ -9,6 +9,7 @@ members = [
     "crates/emby-scanner",
     "crates/emby-metadata",
     "crates/emby-scraping",
+    "crates/emby-library",
     "crates/emby-clouddrive",
     "crates/emby-playback",
     "crates/emby-catalog",

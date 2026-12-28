@@ -8,8 +8,10 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+async-trait.workspace = true
+butu-markers = "0.1"
+rusty-chromaprint = "0.3"
 emby-core = { path = "../emby-core" }
-emby-dto = { path = "../emby-dto" }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 notify = { workspace = true }

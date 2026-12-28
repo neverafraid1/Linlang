@@ -3,13 +3,13 @@ use emby_core::concurrency::{DynamicGate, DynamicGatePermit, RemoteStrmThrottle,
 use std::sync::Arc;
 use tokio::sync::{Semaphore, SemaphorePermit, watch};
 
-pub(crate) struct AnalysisPermits<'a> {
+pub struct AnalysisPermits<'a> {
     _cpu: SemaphorePermit<'a>,
     _io: SemaphorePermit<'a>,
     _analysis: DynamicGatePermit,
 }
 
-pub(crate) async fn acquire<'a>(
+pub async fn acquire<'a>(
     gate: &Arc<DynamicGate>,
     io: &'a Semaphore,
     cpu: &'a Semaphore,
@@ -41,19 +41,4 @@ pub(crate) async fn acquire<'a>(
         _io: io,
         _cpu: cpu,
     }))
-}
-
-pub(crate) async fn report_progress(
-    pool: &emby_db::PgPool,
-    key: &str,
-    done: i64,
-    total: i64,
-    throttle: Option<&emby_core::concurrency::ProgressThrottle>,
-) {
-    let progress = (done as f32 * 100.0 / total.max(1) as f32).min(100.0);
-    if throttle.is_none_or(|limit| limit.should_report(progress, done >= total))
-        && let Err(error) = emby_db::repo::tasks::set_progress_by_key(pool, key, progress).await
-    {
-        tracing::warn!(task_key = key, %error, "Failed to update media analysis progress");
-    }
 }

@@ -21,6 +21,7 @@ native-probe = ["emby-media/native-probe"]
 ffmpeg-static = ["native-probe", "emby-media/ffmpeg-static"]
 
 [dependencies]
+emby-library = { path = "../emby-library" }
 emby-scraping = { path = "../emby-scraping" }
 emby-playback = { path = "../emby-playback" }
 emby-app = { path = "../emby-app" }
@@ -45,8 +46,6 @@ futures-util = { workspace = true }
 regex = { workspace = true }
 async-trait = { workspace = true }
 tempfile = { workspace = true }
-butu-markers = "0.1"
-rusty-chromaprint = "0.3"
 urlencoding = { workspace = true }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
@@ -56,6 +55,7 @@ tikv-jemallocator = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+emby-app = { path="../emby-app",features=["test-support"] }
 argon2 = { workspace = true }
 sqlx = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

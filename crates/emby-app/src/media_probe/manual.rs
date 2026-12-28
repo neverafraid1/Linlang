@@ -68,11 +68,11 @@ impl ManualProbe {
         };
 
         let Some(resolved) =
-            emby_media::probe::resolve_media_probe(emby_media::probe::MediaProbeRequest {
+            crate::media_probe::resolve_media_probe(crate::media_probe::MediaProbeRequest {
                 intent: if options.force_reprobe {
-                    emby_media::probe::ProbeIntent::ForceRefresh
+                    crate::media_probe::ProbeIntent::ForceRefresh
                 } else {
-                    emby_media::probe::ProbeIntent::ManualRefresh
+                    crate::media_probe::ProbeIntent::ManualRefresh
                 },
                 source: &source,
                 media_path: row.path.as_deref().map(Path::new),
@@ -94,8 +94,7 @@ impl ManualProbe {
         else {
             return Ok(false);
         };
-        emby_db::repo::items::persist_probed_media(&self.db, row.id, &resolved.to_db_fields())
-            .await?;
+        resolved.persist(&self.db, row.id).await?;
         tracing::info!("Probed media info for '{}'", row.name);
         Ok(true)
     }

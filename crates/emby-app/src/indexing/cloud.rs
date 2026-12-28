@@ -6,18 +6,23 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use emby_app::runtime::AppState;
+use crate::runtime::IndexingState;
+struct CloudEvents {
+    db: emby_db::PgPool,
+    indexing: IndexingState,
+    shutdown: watch::Receiver<bool>,
+}
 use emby_clouddrive::{CloudDriveService, CloudFsChange, CloudFsChangeKind};
-use emby_core::{state::FsEvent, state::FsEventKind};
+use emby_core::state::{FsEvent, FsEventKind};
 use emby_db::models::LibraryRow;
 use emby_scanner::formats::is_media_file;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
-use crate::mount_guard::configured_library_root_paths;
 use emby_core::concurrency::wait_for_shutdown;
+use emby_library::mount::configured_library_root_paths;
 
-pub(crate) const DIRECTORY_DELETE_DIRECT_LIMIT: usize = 200;
+pub const DIRECTORY_DELETE_DIRECT_LIMIT: usize = 200;
 const PREFETCH_SWEEP_INTERVAL: Duration = Duration::from_secs(300);
 const BRIDGE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_BRIDGE_RETRY_EVENTS: usize = 128;
@@ -148,20 +153,21 @@ pub(crate) fn plan_rename_events(
     events
 }
 
-pub(crate) fn start_clouddrive_bridge(
-    app_state: AppState,
+pub fn start_clouddrive_bridge(
+    db: emby_db::PgPool,
+    indexing: IndexingState,
     service: Arc<CloudDriveService>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     let (change_tx, mut change_rx) = mpsc::channel::<CloudFsChange>(512);
     let monitor_handle = service.start_monitor(change_tx, shutdown_rx.clone());
-    let service_for_sweep = Arc::clone(&service);
+    let bridge = CloudEvents {
+        db,
+        indexing,
+        shutdown: shutdown_rx.clone(),
+    };
 
     tokio::spawn(async move {
-        let mut sweep_interval = tokio::time::interval(PREFETCH_SWEEP_INTERVAL);
-        sweep_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        sweep_interval.tick().await;
-
         let mut retry_interval = tokio::time::interval(BRIDGE_RETRY_INTERVAL);
         retry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         retry_interval.tick().await;
@@ -170,28 +176,51 @@ pub(crate) fn start_clouddrive_bridge(
 
         loop {
             tokio::select! {
-                _ = wait_for_shutdown(&mut shutdown_rx) => break,
-                _ = sweep_interval.tick() => {
-                    service_for_sweep.sweep_stale_prefetch_sessions().await;
-                }
-                _ = retry_interval.tick(), if !retries.is_empty() => {
-                    drain_due_retries(&app_state, &mut retries).await;
-                }
-                maybe_change = change_rx.recv() => {
-                    match maybe_change {
-                        Some(change) => {
-                            if let Err(error) = dispatch_cloud_change(&app_state, &change).await {
-                                warn!(%error, "Failed dispatching CloudDrive2 change; queuing bounded retry");
-                                enqueue_retry(&mut retries, change, 1);
+                            _ = wait_for_shutdown(&mut shutdown_rx) => break,
+                            _ = retry_interval.tick(), if !retries.is_empty() => {
+                                drain_due_retries(&bridge, &mut retries).await;
+                            }
+                            maybe_change = change_rx.recv() => {
+                                match maybe_change {
+                                    Some(change) => {
+                                        if let Err(error) = dispatch_cloud_change(&bridge, &change).await {
+                                            if !error.is_retryable_db_error(){warn!(%error,"Cannot dispatch CloudDrive change");continue;}
+            warn!(%error, "Failed dispatching CloudDrive2 change; queuing bounded retry");
+                                            enqueue_retry(&mut retries, change, 1);
+                                        }
+                                    }
+                                    None => break,
+                                }
                             }
                         }
-                        None => break,
-                    }
-                }
-            }
         }
-        let _ = monitor_handle.await;
+        drop(change_rx);
+        if let Err(error) = monitor_handle.await {
+            warn!(%error,"CloudDrive monitor failed");
+        }
     })
+}
+
+/// A single outstanding RPC sweep never competes with change intake.
+pub async fn prefetch_worker(service: Arc<CloudDriveService>, shutdown: watch::Receiver<bool>) {
+    let first = tokio::time::Instant::now() + PREFETCH_SWEEP_INTERVAL;
+    sweep_loop(shutdown, first, || service.sweep_stale_prefetch_sessions()).await;
+}
+
+async fn sweep_loop<F: Future<Output = ()>>(
+    mut shutdown: watch::Receiver<bool>,
+    first: tokio::time::Instant,
+    mut sweep: impl FnMut() -> F,
+) {
+    let mut interval = tokio::time::interval_at(first, PREFETCH_SWEEP_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {biased;_=wait_for_shutdown(&mut shutdown)=>return,_=interval.tick()=>{}}
+        tokio::select! {biased;_=wait_for_shutdown(&mut shutdown)=>return,
+        result=tokio::time::timeout(Duration::from_secs(60),sweep())=>{
+        if result.is_err(){warn!("CloudDrive prefetch sweep exceeded deadline");}
+        }}
+    }
 }
 
 fn enqueue_retry(retries: &mut VecDeque<RetryChange>, change: CloudFsChange, attempts: u8) {
@@ -210,7 +239,7 @@ fn enqueue_retry(retries: &mut VecDeque<RetryChange>, change: CloudFsChange, att
     });
 }
 
-async fn drain_due_retries(state: &AppState, retries: &mut VecDeque<RetryChange>) {
+async fn drain_due_retries(bridge: &CloudEvents, retries: &mut VecDeque<RetryChange>) {
     let now = Instant::now();
     let mut deferred = VecDeque::new();
     while let Some(item) = retries.pop_front() {
@@ -218,23 +247,25 @@ async fn drain_due_retries(state: &AppState, retries: &mut VecDeque<RetryChange>
             deferred.push_back(item);
             continue;
         }
-        if let Err(error) = dispatch_cloud_change(state, &item.change).await {
+        if let Err(error) = dispatch_cloud_change(bridge, &item.change).await {
             warn!(
                 attempt = item.attempts,
                 %error,
                 "Retrying CloudDrive2 change dispatch failed"
             );
-            enqueue_retry(&mut deferred, item.change, item.attempts.saturating_add(1));
+            if error.is_retryable_db_error() {
+                enqueue_retry(&mut deferred, item.change, item.attempts.saturating_add(1));
+            }
         }
     }
     *retries = deferred;
 }
 
 async fn dispatch_cloud_change(
-    state: &AppState,
+    bridge: &CloudEvents,
     change: &CloudFsChange,
 ) -> Result<(), emby_db::DbError> {
-    let libraries: Vec<LibraryRow> = emby_db::repo::libraries::get_all(&state.db)
+    let libraries: Vec<LibraryRow> = emby_db::repo::libraries::get_all(&bridge.db)
         .await?
         .into_iter()
         .filter(|library| !library.is_virtual())
@@ -244,7 +275,7 @@ async fn dispatch_cloud_change(
         CloudFsChangeKind::Create => {
             for raw_path in &change.server_paths {
                 handle_create(
-                    state,
+                    bridge,
                     &libraries,
                     Path::new(raw_path),
                     change.is_directory,
@@ -255,7 +286,7 @@ async fn dispatch_cloud_change(
         }
         CloudFsChangeKind::Delete => {
             for raw_path in &change.server_paths {
-                handle_delete(state, &libraries, Path::new(raw_path), change.is_directory).await;
+                handle_delete(bridge, &libraries, Path::new(raw_path), change.is_directory).await;
             }
         }
         CloudFsChangeKind::Rename => {
@@ -271,7 +302,7 @@ async fn dispatch_cloud_change(
                 let old_path = Path::new(raw_old);
                 let new_path = Path::new(raw_new);
                 for lib in matching_libraries(&libraries, new_path) {
-                    state
+                    bridge
                         .indexing
                         .unmark_recently_deleted_path(lib.id, new_path);
                 }
@@ -281,25 +312,25 @@ async fn dispatch_cloud_change(
                     if matches!(event.kind, FsEventKind::Deleted)
                         && let Some(library_id) = event.library_id
                         && !change.is_directory
-                        && state
+                        && bridge
                             .indexing
                             .was_recently_deleted_by_app(library_id, &event.path)
                     {
                         continue;
                     }
-                    send_fs_event(state, event).await;
+                    send_fs_event(bridge, event).await;
                 }
             }
             for raw_path in &change.server_paths {
                 if !paired_old.contains(raw_path.as_str()) {
-                    handle_delete(state, &libraries, Path::new(raw_path), change.is_directory)
+                    handle_delete(bridge, &libraries, Path::new(raw_path), change.is_directory)
                         .await;
                 }
             }
             for raw_path in &change.new_server_paths {
                 if !paired_new.contains(raw_path.as_str()) {
                     handle_create(
-                        state,
+                        bridge,
                         &libraries,
                         Path::new(raw_path),
                         change.is_directory,
@@ -314,7 +345,7 @@ async fn dispatch_cloud_change(
 }
 
 async fn handle_create(
-    state: &AppState,
+    bridge: &CloudEvents,
     libraries: &[LibraryRow],
     path: &Path,
     is_directory: bool,
@@ -322,30 +353,32 @@ async fn handle_create(
 ) {
     for lib in matching_libraries(libraries, path) {
         // Recreating a path clears any prior app-delete echo suppression for this library.
-        state.indexing.unmark_recently_deleted_path(lib.id, path);
+        bridge.indexing.unmark_recently_deleted_path(lib.id, path);
         if let Some(event) = create_event(lib, path, is_directory, is_rename_destination) {
-            send_fs_event(state, event).await;
+            send_fs_event(bridge, event).await;
         }
     }
 }
 
 async fn handle_delete(
-    state: &AppState,
+    bridge: &CloudEvents,
     libraries: &[LibraryRow],
     path: &Path,
     is_directory: bool,
 ) {
     for lib in matching_libraries(libraries, path) {
         if let Some(event) = delete_event(lib.id, path, is_directory)
-            && (is_directory || !state.indexing.was_recently_deleted_by_app(lib.id, path))
+            && (is_directory || !bridge.indexing.was_recently_deleted_by_app(lib.id, path))
         {
-            send_fs_event(state, event).await;
+            send_fs_event(bridge, event).await;
         }
     }
 }
 
-async fn send_fs_event(state: &AppState, event: FsEvent) {
-    if let Err(error) = state.indexing.fs_event_tx.send(event).await {
+async fn send_fs_event(bridge: &CloudEvents, event: FsEvent) {
+    let mut shutdown = bridge.shutdown.clone();
+    let sent = tokio::select! {biased; _=wait_for_shutdown(&mut shutdown)=>return, sent=bridge.indexing.fs_event_tx.send(event)=>sent};
+    if let Err(error) = sent {
         debug!(%error, "Cannot forward CloudDrive2 change to library scanner");
     }
 }
@@ -357,6 +390,46 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[tokio::test]
+    async fn blocked_prefetch_allows_exact_file_events_and_cancels_independently() {
+        let (stop, shutdown) = watch::channel(false);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let signal = entered.clone();
+        let worker = tokio::spawn(async move {
+            sweep_loop(shutdown, tokio::time::Instant::now(), || {
+                signal.notify_one();
+                std::future::pending::<()>()
+            })
+            .await;
+        });
+        entered.notified().await;
+        let mut state = crate::runtime::tests::test_state();
+        let (tx, mut rx) = mpsc::channel(1);
+        state.indexing.fs_event_tx = tx;
+        let (_events_stop, events_shutdown) = watch::channel(false);
+        let bridge = CloudEvents {
+            db: state.db,
+            indexing: state.indexing,
+            shutdown: events_shutdown,
+        };
+        let library = test_library(1, json!(["/movies"]), false);
+        for path in ["/movies/m.nfo", "/movies/m-poster.jpg", "/movies/m.mkv"] {
+            handle_create(
+                &bridge,
+                std::slice::from_ref(&library),
+                Path::new(path),
+                false,
+                false,
+            )
+            .await;
+            let event = rx.try_recv().expect("forwarded while sweep is blocked");
+            assert_eq!(event.path, Path::new(path));
+            assert_eq!(event.library_id, Some(1));
+        }
+        stop.send_replace(true);
+        worker.await.expect("sweep stopped");
+    }
 
     fn test_library(id: i64, paths: serde_json::Value, realtime: bool) -> LibraryRow {
         LibraryRow {

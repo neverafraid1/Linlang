@@ -1,14 +1,12 @@
 //! An FFmpeg interrupt callback cannot run inside a blocked FUSE read.
 //! The worker owns only a read. All sidecar and database writes stay in the parent.
-use super::{
-    MEDIA_PROBE_TIMEOUT, MediaError, MediaResult, MediaSourceInfo, ProbeResult, probe_sync,
-};
+use super::{MEDIA_PROBE_TIMEOUT, MediaError, MediaFacts, MediaResult, probe_sync};
 use std::process::Stdio;
 use tokio::process::Command;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 enum Reply {
-    Probed(Box<MediaSourceInfo>),
+    Probed(Box<MediaFacts>),
     Missing,
     Timeout(String),
     Failed(String),
@@ -23,7 +21,7 @@ pub fn run_local_probe_worker() -> Result<(), String> {
         .filter(|p| std::path::Path::new(p).is_absolute() && args.next().is_none())
         .ok_or("Expected a single absolute media path")?;
     let reply = match probe_sync(&path, false) {
-        Ok(result) => Reply::Probed(Box::new(result.source_info)),
+        Ok(result) => Reply::Probed(Box::new(result)),
         Err(MediaError::NotFound(_)) => Reply::Missing,
         Err(MediaError::ProbeTimeout { reason, .. }) => Reply::Timeout(reason),
         Err(MediaError::MediaProbeError { reason, .. }) => Reply::Failed(reason),
@@ -32,7 +30,7 @@ pub fn run_local_probe_worker() -> Result<(), String> {
     serde_json::to_writer(std::io::stdout().lock(), &reply).map_err(|e| e.to_string())
 }
 
-pub(super) async fn probe_local(path: &str) -> MediaResult<ProbeResult> {
+pub async fn probe_local(path: &str) -> MediaResult<MediaFacts> {
     let mut command = Command::new(std::env::current_exe()?);
     command
         .env("TOKIO_WORKER_THREADS", "1")
@@ -45,7 +43,7 @@ async fn run(
     command: &mut Command,
     path: &str,
     deadline: std::time::Duration,
-) -> MediaResult<ProbeResult> {
+) -> MediaResult<MediaFacts> {
     let failed = |reason: String| MediaError::MediaProbeError {
         path: path.into(),
         reason,
@@ -71,9 +69,7 @@ async fn run(
     match serde_json::from_slice(&output.stdout)
         .map_err(|e| failed(format!("Invalid local probe reply: {e}")))?
     {
-        Reply::Probed(source_info) => Ok(ProbeResult {
-            source_info: *source_info,
-        }),
+        Reply::Probed(source_info) => Ok(*source_info),
         Reply::Missing => Err(MediaError::NotFound(path.into())),
         Reply::Timeout(reason) => Err(MediaError::ProbeTimeout {
             path: path.into(),

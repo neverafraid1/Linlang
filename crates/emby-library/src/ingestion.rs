@@ -1,48 +1,91 @@
 //! Bounded batch ingestion and metadata scheduling during a library scan.
 
-use emby_app::runtime::AppState;
 use emby_db::repo::items::{self, MediaItemInsert, ScannerMediaItemRow};
 use emby_scanner::scanner::DiscoveredItem;
 use serde_json::json;
 use tracing::{debug, info, warn};
 
-use super::{
-    LibraryScan, MAX_LIBRARY_CHANGED_ITEM_IDS, ResolvedTvHierarchy, ScanChanges,
-    TvScanHierarchyCache, build_external_subtitle_streams, existing_item_needs_metadata_refresh,
-    invalidate_version_media_info, probe_metadata, remove_deleted_media_cache,
-    resolve_tv_episode_hierarchy,
+use crate::{
+    folders::{ResolvedTvHierarchy, TvScanHierarchyCache, resolve_tv_episode_hierarchy},
+    hierarchy::*,
+    mount::*,
+    reconcile::{LibraryIndexer, MAX_LIBRARY_CHANGED_ITEM_IDS, ScanChanges},
+    source::*,
+    targets::discovery_options,
 };
-use crate::mount_guard::ScanReadError;
-use crate::scan_source::*;
-use crate::tv_hierarchy::*;
-use emby_scanner::naming::*;
-use emby_scraping::queue::*;
-
-pub(super) struct ScanIngestion {
+use emby_core::library_options::library_option_bool;
+use emby_scanner::{
+    naming::*,
+    scanner::{ScanTarget, scan_targets_stream_with_options_cancelable},
+};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio::sync::{mpsc, watch};
+pub struct Folder<'a> {
+    pub item: &'a HierarchyItem,
+    pub kind: &'static str,
+    pub name: &'a str,
+    pub year: Option<i32>,
+    pub path: Option<&'a Path>,
+    pub nfo: Option<PathBuf>,
+    pub images: Vec<PathBuf>,
+}
+pub struct Existing<'a> {
+    pub existing: ScannerMediaItemRow,
+    pub discovered: &'a DiscoveredItem,
+    pub content_changed: bool,
+    pub episode_identity_reset: bool,
+    pub name: String,
+    pub year: Option<i32>,
+    pub item_type: String,
+}
+pub struct Added<'a> {
+    pub id: i64,
+    pub name: String,
+    pub year: Option<i32>,
+    pub item_type: String,
+    pub discovered: &'a DiscoveredItem,
+    pub observed_version_path: Option<String>,
+    pub is_playable_media: bool,
+}
+/// Facts are delivered during the scan, without executing network enrichment.
+pub trait IndexBatchSink: SourceResolverPort + Send + Sync {
+    fn folder(&mut self, folder: Folder<'_>) -> impl Future<Output = anyhow::Result<()>> + Send;
+    fn existing(&mut self, item: Existing<'_>)
+    -> impl Future<Output = anyhow::Result<bool>> + Send;
+    fn added(&mut self, item: Added<'_>) -> impl Future<Output = anyhow::Result<()>> + Send;
+    fn importing(&self) -> bool;
+    fn invalidated(&self, id: i64, path: &Path) -> impl Future<Output = ()> + Send;
+    fn replaced(&self, cleanup: &items::DeletedMediaCleanup) -> impl Future<Output = ()> + Send;
+}
+pub struct ScanIngestion<S> {
     // A sorted vector avoids retaining an additional hash table for full scans.
-    pub(super) scanned_paths: Vec<String>,
-    pub(super) changes: ScanChanges,
-    pub(super) new_items: MetadataWorkQueue,
-    pub(super) errors: Vec<String>,
+    pub scanned_paths: Vec<String>,
+    pub changes: ScanChanges,
+    pub sink: S,
+    pub errors: Vec<String>,
     skipped_roots: std::collections::HashSet<std::path::PathBuf>,
     tv_cache: TvScanHierarchyCache,
 }
 
-impl ScanIngestion {
-    pub(super) fn new(capture_previews: bool) -> Self {
+impl<S: IndexBatchSink> ScanIngestion<S> {
+    fn new(sink: S) -> Self {
         Self {
             scanned_paths: Vec::new(),
             changes: ScanChanges::default(),
-            new_items: MetadataWorkQueue::new(capture_previews),
+            sink,
             errors: Vec::new(),
             skipped_roots: std::collections::HashSet::new(),
             tv_cache: TvScanHierarchyCache::default(),
         }
     }
 
-    pub(super) async fn ingest_batch(
+    async fn ingest_batch(
         &mut self,
-        scan: &LibraryScan,
+        scan: &LibraryIndexer<'_>,
         discovered_batch: &mut Vec<DiscoveredItem>,
     ) -> anyhow::Result<()> {
         let batch_paths = discovered_batch
@@ -50,7 +93,7 @@ impl ScanIngestion {
             .map(|item| item.media_path.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
         let mut existing_by_path =
-            items::get_scanner_items_by_paths(&scan.state.db, scan.lib.id, &batch_paths)
+            items::get_scanner_items_by_paths(scan.db, scan.lib.id, &batch_paths)
                 .await?
                 .into_iter()
                 .map(|item| (item.path.clone(), item))
@@ -64,8 +107,8 @@ impl ScanIngestion {
             if self.skipped_roots.iter().any(|root| path.starts_with(root)) {
                 continue;
             }
-            if super::path_backed_off(&scan.protection, path) {
-                let root = super::scan_root_for_path(&scan.library_paths, path);
+            if path_backed_off(scan.protection, path) {
+                let root = scan_root_for_path(scan.library_paths, path);
                 self.skipped_roots.insert(root.to_path_buf());
                 self.errors
                     .push(format!("Mount backoff during scan of {}", path.display()));
@@ -75,7 +118,7 @@ impl ScanIngestion {
             let existing = existing_by_path.remove(path_str);
             if existing
                 .as_ref()
-                .is_some_and(|row| super::is_directory_container(&row.r#type))
+                .is_some_and(|row| is_directory_container(&row.r#type))
             {
                 self.errors
                     .push(format!("Media path conflicts with a container: {path_str}"));
@@ -86,8 +129,8 @@ impl ScanIngestion {
                     return Err(error);
                 };
                 if failure.error.kind() == std::io::ErrorKind::TimedOut {
-                    let root = super::scan_root_for_path(&scan.library_paths, &failure.path);
-                    super::record_mount_failure(&scan.protection, root);
+                    let root = scan_root_for_path(scan.library_paths, &failure.path);
+                    record_mount_failure(scan.protection, root);
                     self.skipped_roots.insert(root.to_path_buf());
                 }
                 self.errors.push(failure.to_string());
@@ -98,7 +141,7 @@ impl ScanIngestion {
 
     async fn ingest_item(
         &mut self,
-        scan: &LibraryScan,
+        scan: &LibraryIndexer<'_>,
         discovered: DiscoveredItem,
         existing: Option<ScannerMediaItemRow>,
     ) -> anyhow::Result<()> {
@@ -113,10 +156,10 @@ impl ScanIngestion {
         // but keep the filesystem path and target URL entirely verbatim.
         let file_stem = strm_display_file_stem(raw_file_stem, is_strm);
         let resolved_strm_target = if is_strm {
-            let Some(source) = read_resolved_strm_source(&discovered.media_path).await? else {
+            let Some(source) = self.sink.resolve(&discovered.media_path).await? else {
                 return Ok(());
             };
-            Some(source.as_ffmpeg_input())
+            Some(source)
         } else {
             None
         };
@@ -137,7 +180,7 @@ impl ScanIngestion {
                     enqueue,
                     indexed,
                     &mut self.tv_cache,
-                    &mut self.new_items,
+                    &mut self.sink,
                 )
                 .await?,
             )
@@ -147,13 +190,14 @@ impl ScanIngestion {
 
         let replace_id = match existing {
             Some(mut existing) if tv.is_none() || existing.r#type == "Episode" => {
-                let source_change = Self::refresh_source(
-                    scan,
-                    &discovered,
-                    &mut existing,
-                    resolved_strm_target.as_deref(),
-                )
-                .await?;
+                let source_change = self
+                    .refresh_source(
+                        scan,
+                        &discovered,
+                        &mut existing,
+                        resolved_strm_target.as_deref(),
+                    )
+                    .await?;
                 return self
                     .update_existing(scan, &discovered, existing, &file_stem, source_change, tv)
                     .await;
@@ -186,16 +230,16 @@ impl ScanIngestion {
     }
 
     async fn refresh_source(
-        scan: &LibraryScan,
+        &self,
+        scan: &LibraryIndexer<'_>,
         discovered: &DiscoveredItem,
         existing: &mut ScannerMediaItemRow,
         resolved_strm_target: Option<&str>,
     ) -> anyhow::Result<SourceChange> {
-        let state = &scan.state;
         if let Some(strm_target) = resolved_strm_target {
             let change = SourceChange::for_strm(existing.strm_target.as_deref(), strm_target);
             if let Some(decoded_name) = decode_percent_encoded_display_text(&existing.name) {
-                items::update_scanned_display_name(&state.db, existing.id, &decoded_name).await?;
+                items::update_scanned_display_name(scan.db, existing.id, &decoded_name).await?;
                 info!(
                     "Decoded URL-escaped STRM display name: '{}' -> '{}'",
                     existing.name, decoded_name
@@ -208,11 +252,12 @@ impl ScanIngestion {
             match change {
                 SourceChange::Unchanged => return Ok(change),
                 SourceChange::Updated => {
-                    items::update_strm_target(&state.db, existing.id, strm_target).await?
+                    items::update_strm_target(scan.db, existing.id, strm_target).await?
                 }
                 SourceChange::Replaced => {
                     invalidate_version_media_info(
-                        state,
+                        scan.db,
+                        &self.sink,
                         existing.id,
                         &discovered.media_path,
                         Some(strm_target),
@@ -222,18 +267,19 @@ impl ScanIngestion {
                 }
             }
             existing.strm_target = Some(strm_target.to_owned());
-            info!(item_id = existing.id, ?change, target = %media_target_for_log(strm_target), "Updated STRM target");
+            info!(item_id = existing.id, ?change, "Updated STRM target");
             return Ok(change);
         }
         if media_streams_are_missing(&existing.media_streams) {
             return Ok(SourceChange::Unchanged);
         }
-        Self::refresh_local_size(state, discovered, existing).await
+        self.refresh_local_size(scan, discovered, existing).await
     }
 
     // In-place upgrades at the same path invalidate technical streams and preview caches.
     async fn refresh_local_size(
-        state: &AppState,
+        &self,
+        scan: &LibraryIndexer<'_>,
         discovered: &DiscoveredItem,
         existing: &ScannerMediaItemRow,
     ) -> anyhow::Result<SourceChange> {
@@ -248,7 +294,14 @@ impl ScanIngestion {
         {
             return Ok(SourceChange::Unchanged);
         }
-        invalidate_version_media_info(state, existing.id, &discovered.media_path, None).await?;
+        invalidate_version_media_info(
+            scan.db,
+            &self.sink,
+            existing.id,
+            &discovered.media_path,
+            None,
+        )
+        .await?;
         info!(
             item_id = %existing.id,
             path = %discovered.media_path.display(),
@@ -261,21 +314,19 @@ impl ScanIngestion {
 
     async fn update_existing(
         &mut self,
-        scan: &LibraryScan,
+        scan: &LibraryIndexer<'_>,
         discovered: &DiscoveredItem,
         existing: ScannerMediaItemRow,
         file_stem: &str,
         source_change: SourceChange,
         tv: Option<ResolvedTvHierarchy>,
     ) -> anyhow::Result<()> {
-        let state = &scan.state;
-        let opts = &scan.opts;
         // Technical invalidation retains external streams in the database.
         // Compare the original projection even when the media content changed.
         let siblings = build_external_subtitle_streams(&discovered.subtitle_paths, file_stem);
         let content_changed = source_change == SourceChange::Replaced;
         let subtitles_changed = existing
-            .sync_external_subtitles(&state.db, &siblings, &scan.managed_subtitles_dir)
+            .sync_external_subtitles(scan.db, &siblings, scan.managed_subtitles_dir)
             .await?;
         let (episode_identity_reset, touched_tv_series, requeue_name, requeue_year, requeue_type) =
             if let Some(tv) = tv {
@@ -298,7 +349,7 @@ impl ScanIngestion {
                     || extra_managed_differs;
                 let structure_update = if needs_structure_update {
                     items::update_tv_episode_structure(
-                        &state.db,
+                        scan.db,
                         existing.id,
                         tv.season.id,
                         tv.series.id,
@@ -338,130 +389,42 @@ impl ScanIngestion {
             }
         }
 
-        // 未刮削、未探测、集号/父剧变更拆分，或配置要求的封面仍缺失时重新入队。
-        // ProviderIds 只能说明识别成功，不能说明图片下载也已完成。
-        let has_sibling_sidecar = scan.enhancements.prefer_strm_mediainfo_sidecar
-            && discovered.mediainfo_sidecar_path.is_some();
-        let has_central_sidecar =
-            scan.enhancements.prefer_strm_mediainfo_sidecar && scan.central_mediainfo_dir_exists;
-        let has_offline_sidecar = has_sibling_sidecar || has_central_sidecar;
-        let not_scraped = episode_identity_reset || existing.provider_ids == serde_json::json!({});
-        let not_probed = media_info_requires_background_probe(
-            &existing.media_streams,
-            existing.strm_target.as_deref(),
-            scan.enhancements.extract_remote_strm_media_info,
-            has_offline_sidecar,
-        );
-        let missing_images = episode_identity_reset
-            || item_needs_image_scrape_with_backdrops(
-                &existing.r#type,
-                Some(discovered.media_path.as_path()),
-                &existing.image_tags,
-                &existing.backdrop_image_tags,
-                opts,
-                &discovered.image_paths,
-            );
-        let missing_tvdb_crosswalk = item_needs_tvdb_crosswalk(
-            &existing.r#type,
-            &existing.provider_ids,
-            opts,
-            scan.tvdb_available,
-        );
-        // A replacement cannot reuse its old sidecar. For unchanged media,
-        // both sibling and central offline mediainfo sidecars remain usable
-        // under `ProbePlan::Resolve` even when live stream probing is disabled.
-        let probe = match (content_changed, scan.extract_media_info) {
-            (true, true) => ProbePlan::Live,
-            (false, _) if not_probed && (scan.extract_media_info || has_offline_sidecar) => {
-                ProbePlan::Resolve
-            }
-            _ => ProbePlan::Skip,
-        };
-        let needs_metadata = episode_identity_reset
-            || existing_item_needs_metadata_refresh(
-                scan.is_incremental_scan,
-                not_scraped,
-                missing_images,
-                missing_tvdb_crosswalk,
-                discovered.nfo_path.is_some(),
-                !discovered.image_paths.is_empty(),
-            );
-        let (changed_nfo, changed_images) = super::hierarchy::changed_assets(
-            scan,
-            discovered.nfo_path.as_ref(),
-            &discovered.image_paths,
-        );
-        let metadata = match (scan.refresh_metadata, needs_metadata) {
-            (true, true) => MetadataPlan::Scrape,
-            (true, false) if changed_nfo.is_some() || !changed_images.is_empty() => {
-                MetadataPlan::LocalSidecars
-            }
-            _ => MetadataPlan::Skip,
-        };
-        if let Some((series_id, needs_structure_update)) = touched_tv_series
-            && (needs_structure_update || content_changed || probe != ProbePlan::Skip)
+        let scheduled = self
+            .sink
+            .existing(Existing {
+                existing,
+                discovered,
+                content_changed,
+                episode_identity_reset,
+                name: requeue_name,
+                year: requeue_year,
+                item_type: requeue_type,
+            })
+            .await?;
+        if let Some((series_id, structure_changed)) = touched_tv_series
+            && (structure_changed || content_changed || scheduled)
         {
             self.changes.touched_series_ids.insert(series_id);
-        }
-        if probe != ProbePlan::Skip || metadata != MetadataPlan::Skip {
-            debug!(
-                item_id = existing.id,
-                ?metadata,
-                ?probe,
-                "Re-queuing existing item: {}",
-                existing.name
-            );
-            let (nfo_path, image_paths) = match metadata {
-                MetadataPlan::Skip => (None, Vec::new()),
-                MetadataPlan::LocalSidecars => (changed_nfo, changed_images.clone()),
-                MetadataPlan::Scrape => {
-                    (discovered.nfo_path.clone(), discovered.image_paths.clone())
-                }
-            };
-            self.new_items
-                .push(QueuedMetadataItem {
-                    id: existing.id,
-                    name: requeue_name,
-                    year: requeue_year,
-                    item_type: requeue_type,
-                    media_path: Some(discovered.media_path.clone()),
-                    observed_version_path: Some(existing.path),
-                    nfo_path,
-                    replace_local_image_paths: changed_images,
-                    image_paths,
-                    mediainfo_sidecar_path: discovered.mediainfo_sidecar_path.clone(),
-                    sibling_sidecar_checked: true,
-                    probe,
-                    metadata,
-                    ..Default::default()
-                })
-                .await?;
         }
         Ok(())
     }
 
     async fn insert_new(
         &mut self,
-        scan: &LibraryScan,
+        scan: &LibraryIndexer<'_>,
         discovered: DiscoveredItem,
         file_stem: String,
         tv: Option<ResolvedTvHierarchy>,
         resolved_strm_target: Option<String>,
         replace_id: Option<i64>,
     ) -> anyhow::Result<()> {
-        let state = &scan.state;
-        let lib = &scan.lib;
+        let lib = scan.lib;
         let parsed_file_name = parse_media_name(&file_stem);
         let movie_folder = (lib.r#type == "movies")
-            .then(|| movie_folder_context(&discovered.media_path, &scan.library_paths, &file_stem))
+            .then(|| movie_folder_context(&discovered.media_path, scan.library_paths, &file_stem))
             .flatten();
         // Keep the STRM file path for reconciliation and the resolved target for playback.
         let (strm_target, container, size) = if let Some(real_path) = resolved_strm_target {
-            debug!(
-                "STRM: {} → {}",
-                discovered.media_path.display(),
-                media_target_for_log(&real_path)
-            );
             // Emby treats a .strm item as a STRM container entry. It keeps
             // the target URL/path for playback, but does not derive the
             // item's media info from the target file.
@@ -547,11 +510,11 @@ impl ScanIngestion {
         let (id, entity_id, created_new_entity) = match replace_id {
             Some(old_id) => {
                 let (id, entity_id, created, cleanup) =
-                    items::replace_version_with_insert(&state.db, old_id, &row).await?;
-                remove_deleted_media_cache(state, &cleanup).await;
+                    items::replace_version_with_insert(scan.db, old_id, &row).await?;
+                self.sink.replaced(&cleanup).await;
                 (id, entity_id, created)
             }
-            None => items::insert_with_status(&state.db, &row).await?,
+            None => items::insert_with_status(scan.db, &row).await?,
         };
         self.changes.inserted += 1;
         if let Some(sid) = series_id {
@@ -566,30 +529,214 @@ impl ScanIngestion {
         }
         debug!("Added: {} ({})", name, id);
         if scan.skip_enrichment {
-            if created_new_entity
-                && is_playable_media
-                && !state.indexing.is_library_import_active(lib.id)
-            {
+            if created_new_entity && is_playable_media && !self.sink.importing() {
                 self.changes.skip_enrichment_new_ids.push(id);
             }
         } else {
-            self.new_items
-                .push(QueuedMetadataItem {
+            self.sink
+                .added(Added {
                     id,
                     name,
                     year,
                     item_type,
-                    media_path: Some(discovered.media_path.clone()),
+                    discovered: &discovered,
                     observed_version_path: row.path,
-                    nfo_path: discovered.nfo_path.clone(),
-                    image_paths: discovered.image_paths.clone(),
-                    mediainfo_sidecar_path: discovered.mediainfo_sidecar_path.clone(),
-                    sibling_sidecar_checked: true,
-                    is_new: is_playable_media,
-                    ..Default::default()
+                    is_playable_media,
                 })
                 .await?;
         }
         Ok(())
+    }
+}
+
+async fn invalidate_version_media_info(
+    db: &emby_db::PgPool,
+    sink: &impl IndexBatchSink,
+    id: i64,
+    path: &Path,
+    target: Option<&str>,
+) -> anyhow::Result<()> {
+    items::replace_media_content(db, id, target).await?;
+    sink.invalidated(id, path).await;
+    Ok(())
+}
+pub fn is_directory_container(item_type: &str) -> bool {
+    matches!(item_type, "Series" | "Season" | "Folder" | "BoxSet")
+}
+
+fn build_external_subtitle_streams(
+    subtitle_paths: &[PathBuf],
+    video_stem: &str,
+) -> Vec<serde_json::Value> {
+    let mut streams = Vec::with_capacity(subtitle_paths.len());
+    let video_stem_lower = video_stem.to_lowercase();
+    for (idx, sub_path) in subtitle_paths.iter().enumerate() {
+        let Some(ext) = sub_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .filter(|e| !e.is_empty())
+        else {
+            continue;
+        };
+        let codec = match ext.as_str() {
+            "srt" => "subrip",
+            "vtt" => "webvtt",
+            other => other,
+        };
+        let is_text = matches!(ext.as_str(), "srt" | "ass" | "ssa" | "vtt");
+        let stem = sub_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let suffix = stem
+            .to_lowercase()
+            .strip_prefix(&video_stem_lower)
+            .map(str::to_string)
+            .unwrap_or_default();
+        let tokens: Vec<&str> = suffix
+            .split(['.', '_', '-'])
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect();
+        let is_forced = tokens.iter().any(|t| matches!(*t, "forced" | "force"));
+        let is_default = tokens.contains(&"default");
+        let is_hi = tokens.iter().any(|t| matches!(*t, "sdh" | "hi" | "cc"));
+        let language = tokens
+            .iter()
+            .copied()
+            .find(|t| !matches!(*t, "forced" | "force" | "default" | "sdh" | "hi" | "cc"))
+            .map(str::to_string);
+        let display_title = sub_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Subtitle")
+            .to_string();
+        streams.push(serde_json::json!({
+            "Index": idx as i32,
+            "Type": "Subtitle",
+            "Codec": codec,
+            "DisplayTitle": display_title,
+            "Path": sub_path.to_string_lossy(),
+            "IsExternal": true,
+            "IsDefault": is_default,
+            "IsForced": is_forced,
+            "IsHearingImpaired": is_hi,
+            "IsTextSubtitleStream": is_text,
+            "SupportsExternalStream": true,
+            "DeliveryMethod": "External",
+            "Language": language,
+        }));
+    }
+    streams
+}
+
+fn scan_is_cancelled(cancel_rx: &Option<watch::Receiver<bool>>) -> bool {
+    cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
+}
+
+impl LibraryIndexer<'_> {
+    pub async fn discover<S: IndexBatchSink>(
+        &self,
+        scan_targets: Vec<ScanTarget>,
+        scan_semaphore: Arc<tokio::sync::Semaphore>,
+        sink: S,
+    ) -> anyhow::Result<ScanIngestion<S>> {
+        let lib = self.lib;
+        let opts = self.opts;
+        if self.is_incremental_scan {
+            info!(
+                "Incrementally scanning library: {} ({}) across {} changed target(s)",
+                lib.name,
+                lib.id,
+                scan_targets.len()
+            );
+        } else {
+            info!("Scanning library: {} ({})", lib.name, lib.id);
+        }
+
+        let scan_opts = discovery_options(opts);
+
+        // EnableRealtimeMonitor — 已在 watcher 里处理，这里只记录
+        let realtime = library_option_bool(opts, "EnableRealtimeMonitor", false);
+        if !realtime {
+            debug!("Library {}: realtime monitor disabled", lib.name);
+        }
+
+        // Stream discovered entries into a bounded queue. This lets a large
+        // library scan overlap directory traversal with database ingestion
+        // without retaining every DiscoveredItem in memory.
+        let (scan_tx, mut scan_rx) = mpsc::channel(512);
+
+        let cancel_rx_for_walk = self.cancel_rx.clone();
+        let roots = self.library_paths.to_vec();
+        let protection = Arc::clone(self.protection);
+        let scan_task = tokio::spawn(async move {
+            let mut errors = Vec::new();
+            let mut timed_out_roots = HashSet::new();
+            for target in scan_targets {
+                if scan_tx.is_closed() || scan_is_cancelled(&cancel_rx_for_walk) {
+                    break;
+                }
+                let root = scan_root_for_path(&roots, target.path());
+                if timed_out_roots.contains(root) || path_backed_off(&protection, target.path()) {
+                    errors.push(format!(
+                        "Skipping backed-off path {}",
+                        target.path().display()
+                    ));
+                    continue;
+                }
+                let mut batch = scan_targets_stream_with_options_cancelable(
+                    std::slice::from_ref(&target),
+                    Arc::clone(&scan_semaphore),
+                    &scan_opts,
+                    &scan_tx,
+                    cancel_rx_for_walk.clone(),
+                )
+                .await?;
+                if !batch.timed_out_directories.is_empty() {
+                    record_mount_failure(&protection, root);
+                    timed_out_roots.insert(root.to_path_buf());
+                }
+                if batch.incomplete {
+                    errors.push(format!(
+                        "Incomplete directory discovery under {}",
+                        target.path().display()
+                    ));
+                }
+                errors.append(&mut batch.errors);
+            }
+            Ok::<_, emby_scanner::ScannerError>(errors)
+        });
+
+        let mut ingestion = ScanIngestion::new(sink);
+        let mut batch = Vec::with_capacity(256);
+        while scan_rx.recv_many(&mut batch, 256).await > 0 {
+            if scan_is_cancelled(self.cancel_rx) {
+                break;
+            }
+            // The queued migration owns the destination and will rescan it.
+            // Record it for inventory without creating a competing version.
+            let moves = self.pending_renames();
+            batch.retain(|item| {
+                if moves.iter().any(|paths| paths.covers(&item.media_path)) {
+                    ingestion
+                        .scanned_paths
+                        .push(item.media_path.to_string_lossy().into_owned());
+                    return false;
+                }
+                true
+            });
+            if !batch.is_empty() {
+                ingestion.ingest_batch(self, &mut batch).await?;
+            }
+        }
+        drop(scan_rx);
+        let mut errors = scan_task
+            .await
+            .map_err(|error| anyhow::anyhow!("Scanner task failed: {error}"))??;
+        errors.append(&mut ingestion.errors);
+        ingestion.errors = errors;
+        Ok(ingestion)
     }
 }

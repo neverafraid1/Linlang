@@ -1,11 +1,12 @@
 pub mod error;
 pub use error::{MediaError, MediaResult};
 
-pub mod artifacts;
+pub mod analysis;
 pub mod bif;
 pub mod chapters;
 pub mod command;
 pub mod hardware;
+pub mod markers;
 pub mod playback;
 pub mod probe;
 pub mod process;

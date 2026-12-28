@@ -1,5 +1,11 @@
-use super::*;
-
+use crate::{
+    hierarchy::*,
+    ingestion::{Folder, IndexBatchSink},
+    mount::*,
+    reconcile::LibraryIndexer,
+};
+use emby_scanner::naming::*;
+use std::path::{Path, PathBuf};
 type FolderLocalAssets = (Option<PathBuf>, Vec<PathBuf>);
 type FolderLocalAssetCache = std::collections::HashMap<(PathBuf, &'static str), FolderLocalAssets>;
 
@@ -76,58 +82,20 @@ async fn cached_tv_folder_local(
     Ok(discovered)
 }
 
-pub(super) fn changed_assets(
-    scan: &LibraryScan,
-    nfo: Option<&PathBuf>,
-    images: &[PathBuf],
-) -> FolderLocalAssets {
-    let nfo = nfo
-        .filter(|path| scan.changed_sidecars.contains(*path))
-        .cloned();
-    let images = images
-        .iter()
-        .filter(|path| scan.changed_sidecars.contains(*path))
-        .cloned()
-        .collect();
-    (nfo, images)
-}
-
-async fn enqueue_folder(
-    scan: &LibraryScan,
-    queue: &mut MetadataWorkQueue,
-    needs_scrape: bool,
-    mut item: QueuedMetadataItem,
-) -> anyhow::Result<()> {
-    let (nfo, images) = changed_assets(scan, item.nfo_path.as_ref(), &item.image_paths);
-    if !needs_scrape {
-        if nfo.is_none() && images.is_empty() {
-            return Ok(());
-        }
-        item.nfo_path = nfo;
-        item.image_paths = images.clone();
-        item.metadata = MetadataPlan::LocalSidecars;
-        item.force_title_search = false;
-    }
-    item.replace_local_image_paths = images;
-    queue.push(item).await?;
-    Ok(())
-}
-
 pub(super) async fn resolve_tv_episode_hierarchy(
-    scan: &LibraryScan,
+    scan: &LibraryIndexer<'_>,
     file_stem: &str,
     media_path: &Path,
     enqueue_metadata: bool,
     prefer_parsed_unscraped_name: bool,
     cache: &mut TvScanHierarchyCache,
-    new_items: &mut MetadataWorkQueue,
+    sink: &mut impl IndexBatchSink,
 ) -> anyhow::Result<ResolvedTvHierarchy> {
-    let state = &scan.state;
     let library_id = scan.lib.id;
-    let opts = &scan.opts;
-    let library_paths = &scan.library_paths;
+
+    let library_paths = scan.library_paths;
     let read_series_local_metadata = scan.read_series_local_metadata;
-    let is_incremental_scan = scan.is_incremental_scan;
+
     let episode = parse_episode_name_for_path(file_stem, media_path, library_paths);
     let (series_nfo, series_images) =
         cached_tv_folder_local(cache, episode.series_dir.as_ref(), "Series").await?;
@@ -139,7 +107,7 @@ pub(super) async fn resolve_tv_episode_hierarchy(
         series.clone()
     } else {
         let mut series = ensure_series_item(
-            &state.db,
+            scan.db,
             library_id,
             &episode.series_name,
             &episode.series_search_name,
@@ -154,8 +122,6 @@ pub(super) async fn resolve_tv_episode_hierarchy(
         {
             series.display_name = Some(episode.series_name.clone());
         }
-        series.needs_scrape =
-            series.needs_metadata_or_artwork("Series", opts, &series_images, is_incremental_scan);
         cache.series.insert(series_key, series.clone());
         series
     };
@@ -169,7 +135,7 @@ pub(super) async fn resolve_tv_episode_hierarchy(
         season.clone()
     } else {
         let resolved = ensure_season_item(
-            &state.db,
+            scan.db,
             library_id,
             series.id,
             &series_display_name,
@@ -177,15 +143,7 @@ pub(super) async fn resolve_tv_episode_hierarchy(
             episode.season_dir.as_deref(),
         )
         .await?;
-        let season = HierarchyItem {
-            needs_scrape: resolved.needs_metadata_or_artwork(
-                "Season",
-                opts,
-                &season_images,
-                is_incremental_scan,
-            ),
-            ..resolved
-        };
+        let season = resolved;
         cache.seasons.insert(season_key, season.clone());
         season
     };
@@ -195,42 +153,27 @@ pub(super) async fn resolve_tv_episode_hierarchy(
         .clone()
         .unwrap_or_else(|| season_display_name(episode.season_number));
     if enqueue_metadata {
-        enqueue_folder(
-            scan,
-            new_items,
-            series.needs_scrape,
-            QueuedMetadataItem {
-                id: series.id,
-                name: episode.series_search_name.clone(),
-                year: episode.year,
-                item_type: "Series".into(),
-                media_path: episode.series_dir.clone(),
-                observed_version_path: series.version_path.clone(),
-                nfo_path: series_nfo,
-                image_paths: series_images,
-                force_title_search: series.force_title_search,
-                ..Default::default()
-            },
-        )
+        sink.folder(Folder {
+            item: &series,
+            kind: "Series",
+            name: &episode.series_search_name,
+            year: episode.year,
+            path: episode.series_dir.as_deref(),
+            nfo: series_nfo,
+            images: series_images,
+        })
         .await?;
-        enqueue_folder(
-            scan,
-            new_items,
-            season.needs_scrape,
-            QueuedMetadataItem {
-                id: season.id,
-                name: season_display_name.clone(),
-                item_type: "Season".into(),
-                media_path: episode.season_dir.clone(),
-                observed_version_path: season.version_path.clone(),
-                nfo_path: season_nfo,
-                image_paths: season_images,
-                ..Default::default()
-            },
-        )
+        sink.folder(Folder {
+            item: &season,
+            kind: "Season",
+            name: &season_display_name,
+            year: None,
+            path: episode.season_dir.as_deref(),
+            nfo: season_nfo,
+            images: season_images,
+        })
         .await?;
     }
-
     Ok(ResolvedTvHierarchy {
         episode,
         series,

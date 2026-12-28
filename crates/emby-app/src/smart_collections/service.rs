@@ -108,26 +108,30 @@ pub async fn execute(state: &AppState, action: RuleAction<'_>) -> AppResult<Rule
             }
             Ok(target)
         }
-        RuleAction::Sync(id) => {
-            let guard = lock_smart_collection_sync(id).await;
-            let Some(current) = smart_collections::get_by_collection_id(&state.db, id).await?
-            else {
-                if let Some(lib) = libraries::get_by_id(&state.db, id).await? {
-                    let message = if lib.virtual_library_config()?.is_some() {
-                        "虚拟媒体库在读取时实时计算，无需手动同步；仅智能合集（BoxSet）支持手动同步"
-                    } else {
-                        "目标媒体库不是虚拟媒体库"
-                    };
-                    return Err(AppError::ValidationError(message.into()));
-                }
-                return Err(AppError::NotFound(format!(
-                    "Virtual library or smart collection {id} not found"
-                )));
-            };
-            sync_smart_collection_members_locked(state, &current, &guard).await?;
-            reload_collection(state, id).await
-        }
+        RuleAction::Sync(id) => sync_rule(&state.db, &state.media_cache, id).await,
     }
+}
+pub(super) async fn sync_rule(
+    pool: &emby_db::PgPool,
+    cache: &emby_catalog::MediaReadCache,
+    id: i64,
+) -> AppResult<RuleTarget> {
+    let guard = lock_smart_collection_sync(id).await;
+    let Some(current) = smart_collections::get_by_collection_id(pool, id).await? else {
+        if let Some(lib) = libraries::get_by_id(pool, id).await? {
+            let message = if lib.virtual_library_config()?.is_some() {
+                "虚拟媒体库在读取时实时计算，无需手动同步；仅智能合集（BoxSet）支持手动同步"
+            } else {
+                "目标媒体库不是虚拟媒体库"
+            };
+            return Err(AppError::ValidationError(message.into()));
+        }
+        return Err(AppError::NotFound(format!(
+            "Virtual library or smart collection {id} not found"
+        )));
+    };
+    sync_smart_collection_members_locked(pool, cache, &current, &guard).await?;
+    reload_collection(pool, id).await
 }
 
 async fn save_library(
@@ -198,7 +202,7 @@ async fn save_collection(
         config,
         overview: (overview, update_overview),
     } = input;
-    let ids = evaluate_smart_collection_matched_ids(state, id, collection_type, config).await?;
+    let ids = evaluate_smart_collection_matched_ids(&state.db, id, collection_type, config).await?;
     let config =
         serde_json::to_value(config).map_err(|error| AppError::InternalError(error.to_string()))?;
     let rule = CollectionRule {
@@ -221,11 +225,11 @@ async fn save_collection(
     state
         .media_cache
         .cache_media_resource_kind(id, MediaResourceKind::Collection);
-    reload_collection(state, id).await
+    reload_collection(&state.db, id).await
 }
 
-async fn reload_collection(state: &AppState, id: i64) -> AppResult<RuleTarget> {
-    smart_collections::get_by_collection_id(&state.db, id)
+async fn reload_collection(pool: &emby_db::PgPool, id: i64) -> AppResult<RuleTarget> {
+    smart_collections::get_by_collection_id(pool, id)
         .await?
         .map(RuleTarget::SmartCollection)
         .ok_or_else(|| AppError::NotFound(format!("Smart collection {id} not found")))

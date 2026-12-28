@@ -9,20 +9,16 @@
 //! 6. Start FS watcher background task
 //! 7. Start axum HTTP server with graceful shutdown
 
-mod clouddrive_bridge;
-mod discovery;
+use emby_app::discovery;
+use emby_app::indexing::cloud;
 
-mod mount_guard;
-mod scan_source;
+#[cfg(test)]
 mod scanner_service;
-mod task_adapters;
-mod tv_hierarchy;
-mod workers;
 
 #[cfg(test)]
 mod tests;
 
-use emby_core::concurrency::wait_for_shutdown;
+use emby_app::workers::{spawn_session_maintenance_worker, start_search_backfill};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -62,9 +58,9 @@ use tracing_subscriber::{
     util::SubscriberInitExt,
 };
 
-use crate::scanner_service::start_fs_watcher;
-use crate::task_adapters::ServerTaskAdapters;
-use crate::workers::{
+use emby_app::indexing::start_fs_watcher;
+
+use emby_app::workers::{
     prune_rolled_logs, resolve_log_retention_days, start_activity_updater,
     start_daily_maintenance_worker, start_log_retention_worker,
     start_orphaned_image_cache_retention_worker, start_playback_progress_updater,
@@ -132,10 +128,6 @@ fn disable_transparent_huge_pages() {
         let _ = libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
     }
 }
-
-mod intro_detection;
-mod media_analysis;
-mod video_previews;
 
 async fn connect_database(config: &AppConfig) -> emby_db::PgPool {
     // 3. Connect to PostgreSQL
@@ -490,6 +482,8 @@ async fn main() {
 
     // 9. Build ApiState & single shared ScrobbleState (shared across API,
     // real-time dispatcher, and scheduled sync tasks).
+    let mut app_state = app_state;
+    app_state.indexing.cloud = Some(clouddrive_service.clone());
     let scrobble_state = Arc::new(emby_app::scrobble::ScrobbleState::new());
     if let Err(error) = scrobble_state.reload(&app_state).await {
         warn!(%error, "Failed to load initial scrobble account cache");
@@ -554,36 +548,7 @@ async fn main() {
 
     // Backfill Chinese pinyin search tokens & A–Z sort keys for pre-existing rows
     // in the background so server startup stays non-blocking.
-    {
-        let pool_for_search = pool.clone();
-        let state_for_search = app_state.clone();
-        tokio::spawn(async move {
-            match emby_db::repo::search_index::backfill_search_indexes(&pool_for_search, false)
-                .await
-            {
-                Ok(stats)
-                    if stats.entities_updated > 0
-                        || stats.people_updated > 0
-                        || stats.collections_updated > 0 =>
-                {
-                    info!(
-                        entities = stats.entities_updated,
-                        people = stats.people_updated,
-                        collections = stats.collections_updated,
-                        "Backfilled Chinese pinyin search and sort indexes"
-                    );
-                    state_for_search
-                        .media_cache
-                        .invalidate_media_read_cache()
-                        .await;
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    warn!("Failed to backfill Chinese search indexes: {error}");
-                }
-            }
-        });
-    }
+    let backfill = start_search_backfill(pool.clone(), app_state.media_cache.clone());
 
     // 10. Hydrate RuntimeConfig from persisted database settings
     {
@@ -609,12 +574,11 @@ async fn main() {
     // 10. Start background workers with a shared shutdown channel so in-memory
     // batching workers can flush pending writes cleanly before process exit.
     let (worker_shutdown_tx, worker_shutdown_rx) = watch::channel(false);
-    let mut protection = mount_guard::MountProtectionState::new();
-    protection.clouddrive = Some(Arc::clone(&clouddrive_service));
+    let protection = emby_library::mount::MountProtectionState::new();
     let mount_protection = Arc::new(std::sync::Mutex::new(protection));
-    let (deleted_media_handle, scan_dispatcher_handle, scan_handle) = start_fs_watcher(
+    let (scan_workers, scan_handle) = start_fs_watcher(
         fs_event_rx,
-        app_state.clone(),
+        app_state.indexer(),
         mount_protection,
         worker_shutdown_rx.clone(),
     )
@@ -624,30 +588,40 @@ async fn main() {
         task_service.clone(),
         task_wiring.commands,
         Arc::new(scan_handle),
-        Arc::new(ServerTaskAdapters::new(app_state.clone())),
+        Arc::new(app_state.background_jobs()),
         Arc::clone(&scrobble_state),
         task_shutdown_rx.clone(),
     );
     let scheduler = TaskScheduler::spawn(task_service.clone(), task_shutdown_rx);
-    start_log_retention_worker(pool.clone(), log_dir.clone(), worker_shutdown_rx.clone());
-    let _rendered_image_cache_handle = start_rendered_image_cache_retention_worker(
+    let logs =
+        start_log_retention_worker(pool.clone(), log_dir.clone(), worker_shutdown_rx.clone());
+    let rendered_images = start_rendered_image_cache_retention_worker(
         config.cache_dir.clone(),
         worker_shutdown_rx.clone(),
     );
-    let _orphaned_image_cache_handle = start_orphaned_image_cache_retention_worker(
+    let orphaned_images = start_orphaned_image_cache_retention_worker(
         pool.clone(),
         config.cache_dir.clone(),
         worker_shutdown_rx.clone(),
     );
-    let _daily_maintenance_handle = start_daily_maintenance_worker(
+    let maintenance = start_daily_maintenance_worker(
         pool.clone(),
         config.cache_dir.clone(),
         worker_shutdown_rx.clone(),
     );
-    let _discovery_handle =
-        discovery::start_lan_discovery(app_state.clone(), worker_shutdown_rx.clone()).await;
-    let _clouddrive_bridge_handle = clouddrive_bridge::start_clouddrive_bridge(
-        app_state.clone(),
+    let discovery_handle = discovery::start_lan_discovery(
+        app_state.config.clone(),
+        app_state.runtime_config.clone(),
+        worker_shutdown_rx.clone(),
+    )
+    .await;
+    let prefetch_worker = tokio::spawn(cloud::prefetch_worker(
+        clouddrive_service.clone(),
+        worker_shutdown_rx.clone(),
+    ));
+    let cloud_bridge = cloud::start_clouddrive_bridge(
+        pool.clone(),
+        app_state.indexing.clone(),
         Arc::clone(&clouddrive_service),
         worker_shutdown_rx.clone(),
     );
@@ -657,7 +631,8 @@ async fn main() {
         start_activity_updater(activity_rx, pool.clone(), worker_shutdown_rx.clone());
     let progress_handle = start_playback_progress_updater(
         playback_progress_rx,
-        app_state.clone(),
+        pool.clone(),
+        app_state.media_cache.clone(),
         worker_shutdown_rx.clone(),
     );
     let webhook_handle = Arc::clone(&api_state.webhooks).spawn_dispatcher(
@@ -692,10 +667,15 @@ async fn main() {
         app_state.scraping(),
         worker_shutdown_rx.clone(),
     ));
-    let flush_handles = [
+    let mut flush_handles = vec![
+        ("clouddrive_bridge", cloud_bridge),
+        ("clouddrive_prefetch", prefetch_worker),
         ("metadata_scrape_resume_worker", scrape_resume),
-        ("deleted_media_refresher", deleted_media_handle),
-        ("library_scan_dispatcher", scan_dispatcher_handle),
+        ("search_backfill", backfill),
+        ("log_retention", logs),
+        ("rendered_image_retention", rendered_images),
+        ("orphaned_image_retention", orphaned_images),
+        ("daily_maintenance", maintenance),
         ("activity_updater", activity_handle),
         ("playback_progress_updater", progress_handle),
         ("webhook_dispatcher", webhook_handle),
@@ -708,13 +688,18 @@ async fn main() {
     // 12. 定期维护 sessions：
     //   - 存在活跃播放（或刚结束/启动首轮）时每 60 秒清理残留的 now-playing 状态（2 分钟无心跳）
     //   - 完全空闲时跳过 60 秒查库，每 15 分钟统一执行 now-playing 兜底、24 小时非活跃超时及 30 天清理
-    spawn_session_maintenance_worker(
+    flush_handles.extend(scan_workers);
+    if let Some(discovery) = discovery_handle {
+        flush_handles.push(("discovery", discovery));
+    }
+    let sessions = spawn_session_maintenance_worker(
         pool.clone(),
-        app_state.clone(),
-        api_state.clone(),
+        app_state.session_cache.clone(),
+        api_state.playback_activity(),
         worker_shutdown_rx.clone(),
     );
 
+    flush_handles.push(("session_maintenance", sessions));
     // 11. Build HTTP service (with pre-routing Emby path canonicalization)
     let service = build_service(api_state.clone());
 
@@ -787,69 +772,6 @@ async fn main() {
         ServerControl::Shutdown => info!("Server stopped through System/Shutdown"),
         ServerControl::None => info!("Server stopped"),
     }
-}
-
-fn spawn_session_maintenance_worker(
-    clean_pool: emby_db::PgPool,
-    clean_state: AppState,
-    clean_api_state: ApiState,
-    mut session_shutdown_rx: watch::Receiver<bool>,
-) {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(60));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut tick_count: u64 = 0;
-        let mut had_active_or_stale_playback = true;
-        loop {
-            tokio::select! {
-                _ = wait_for_shutdown(&mut session_shutdown_rx) => break,
-                _ = interval.tick() => {}
-            }
-            let is_full_maintenance_tick = tick_count.is_multiple_of(15);
-            let has_active_playback = clean_api_state.has_active_playback();
-            if is_full_maintenance_tick || has_active_playback || had_active_or_stale_playback {
-                let playback_cutoff = chrono::Utc::now() - chrono::Duration::minutes(2);
-                match emby_db::repo::sessions::clear_stale_now_playing(&clean_pool, playback_cutoff)
-                    .await
-                {
-                    Ok(cleared_count) => {
-                        if cleared_count > 0 {
-                            info!("Cleared {cleared_count} stale now-playing sessions");
-                        }
-                        had_active_or_stale_playback = has_active_playback || cleared_count > 0;
-                    }
-                    Err(e) => {
-                        warn!("Now-playing cleanup failed: {e}");
-                        had_active_or_stale_playback = true;
-                    }
-                }
-            }
-            if is_full_maintenance_tick {
-                // 超时：活跃 session 超过 24 小时未活跃 → 标记为非活跃并驱逐内存/WS 缓存
-                let timeout_cutoff = chrono::Utc::now() - chrono::Duration::hours(24);
-                match emby_db::repo::sessions::timeout_inactive(&clean_pool, timeout_cutoff).await {
-                    Ok(ids) if !ids.is_empty() => {
-                        let n = ids.len();
-                        clean_state
-                            .session_cache
-                            .evict_cached_sessions_by_ids(&ids)
-                            .await;
-                        info!("Timed out {n} inactive sessions");
-                    }
-                    Err(e) => warn!("Session timeout failed: {e}"),
-                    _ => {}
-                }
-                // 清理：非活跃 session 超过 30 天 → 物理删除
-                let delete_cutoff = chrono::Utc::now() - chrono::Duration::days(30);
-                match emby_db::repo::sessions::delete_old(&clean_pool, delete_cutoff).await {
-                    Ok(n) if n > 0 => info!("Deleted {n} old sessions"),
-                    Err(e) => warn!("Session cleanup failed: {e}"),
-                    _ => {}
-                }
-            }
-            tick_count = tick_count.wrapping_add(1);
-        }
-    });
 }
 
 const TASK_CANCEL_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);

@@ -116,7 +116,9 @@ async fn run_refresh_external_lists_task(state: &AppState, task_key: &str) -> Re
     if *cancel_rx.borrow() {
         return Ok(());
     }
-    match crate::smart_collections::refresh_all_smart_collections(state).await {
+    match crate::smart_collections::refresh_all_smart_collections(&state.db, &state.media_cache)
+        .await
+    {
         Ok(refreshed) if refreshed > 0 => {
             info!(
                 refreshed,

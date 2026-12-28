@@ -245,7 +245,7 @@ fn rational_frame_rate(rate: ffmpeg_sys_next::AVRational) -> Option<f32> {
 }
 
 /// Synchronous probe implementation — runs in a blocking thread.
-pub(super) fn probe_sync(input: &str, force_direct_http: bool) -> MediaResult<ProbeResult> {
+pub fn probe_sync(input: &str, force_direct_http: bool) -> MediaResult<MediaFacts> {
     probe_sync_with_timeout(input, force_direct_http, MEDIA_PROBE_TIMEOUT)
 }
 
@@ -253,7 +253,7 @@ pub(super) fn probe_sync_with_timeout(
     input: &str,
     force_direct_http: bool,
     timeout: std::time::Duration,
-) -> MediaResult<ProbeResult> {
+) -> MediaResult<MediaFacts> {
     use ffmpeg_sys_next::AVMediaType;
 
     let error_path = if force_direct_http {
@@ -278,7 +278,7 @@ pub(super) fn probe_sync_with_timeout(
             dict.set("timeout", REMOTE_IO_TIMEOUT_MICROS);
         } else if matches!(
             crate::strm::remote_media_protocol(input),
-            Some(MediaProtocol::Rtsp)
+            Some(RemoteProtocol::Rtsp)
         ) {
             dict.set("timeout", REMOTE_IO_TIMEOUT_MICROS);
         }
@@ -290,7 +290,7 @@ pub(super) fn probe_sync_with_timeout(
     let format_input = AvFormatInput::open(input, &error_path, timeout, options)?;
     let ctx = format_input.ctx;
 
-    let mut streams: Vec<MediaStream> = Vec::new();
+    let mut streams: Vec<Track> = Vec::new();
 
     // SAFETY: `ctx` is an open, initialized `AVFormatContext` valid for the lifetime of `format_input`.
     let raw_streams: &[*mut ffmpeg_sys_next::AVStream] = unsafe {
@@ -341,26 +341,23 @@ pub(super) fn probe_sync_with_timeout(
         const DATA_TYPE: std::ffi::c_int = AVMediaType::AVMEDIA_TYPE_DATA as std::ffi::c_int;
 
         let stream_type = match codec_type_raw {
-            VIDEO_TYPE => MediaStreamType::Video,
-            AUDIO_TYPE => MediaStreamType::Audio,
-            SUBTITLE_TYPE => MediaStreamType::Subtitle,
-            ATTACHMENT_TYPE => MediaStreamType::Attachment,
-            DATA_TYPE => MediaStreamType::Data,
-            _ => MediaStreamType::Unknown,
+            VIDEO_TYPE => TrackKind::Video,
+            AUDIO_TYPE => TrackKind::Audio,
+            SUBTITLE_TYPE => TrackKind::Subtitle,
+            ATTACHMENT_TYPE => TrackKind::Attachment,
+            DATA_TYPE => TrackKind::Data,
+            _ => TrackKind::Unknown,
         };
 
         if (disposition & attached_pic_flag) != 0
-            || matches!(
-                stream_type,
-                MediaStreamType::Data | MediaStreamType::Unknown
-            )
+            || matches!(stream_type, TrackKind::Data | TrackKind::Unknown)
         {
             continue;
         }
 
-        let mut ms = MediaStream {
+        let mut ms = Track {
             index: stream_idx as i32,
-            stream_type: Some(stream_type.clone()),
+            kind: stream_type.clone(),
             codec: codec_name_for_raw_id(codec_id_raw),
             is_default: (disposition & default_flag) != 0,
             is_forced: (disposition & forced_flag) != 0,
@@ -368,7 +365,7 @@ pub(super) fn probe_sync_with_timeout(
         };
 
         match stream_type {
-            MediaStreamType::Video => {
+            TrackKind::Video => {
                 // SAFETY: `codecpar_ptr` is non-null and owned by `stream_ptr`.
                 unsafe { populate_video_stream_params(&mut ms, codecpar_ptr) };
                 ms.average_frame_rate = rational_frame_rate(avg_rate);
@@ -383,14 +380,14 @@ pub(super) fn probe_sync_with_timeout(
                 });
                 apply_video_range_classification(&mut ms, detected_dv);
             }
-            MediaStreamType::Audio => {
+            TrackKind::Audio => {
                 // SAFETY: `codecpar_ptr` is non-null and owned by `stream_ptr`.
                 unsafe { populate_audio_stream_params(&mut ms, codecpar_ptr) };
             }
-            MediaStreamType::Subtitle => {
+            TrackKind::Subtitle => {
                 set_embedded_subtitle_delivery(&mut ms);
             }
-            MediaStreamType::Attachment => {
+            TrackKind::Attachment => {
                 // SAFETY: `metadata_ptr` belongs to `stream_ptr` for this iteration.
                 ms.title = unsafe { dict_get_str(metadata_ptr, c"filename") }.map(String::from);
                 ms.display_title = ms.title.clone();
@@ -457,17 +454,13 @@ pub(super) fn probe_sync_with_timeout(
             .and_then(|(s, ticks)| estimate_bitrate_from_size_and_ticks(s, ticks))
     };
 
-    Ok(finalize_source(
-        MediaSourceInfo {
-            container: Some(container),
-            size,
-            run_time_ticks,
-            bitrate,
-            media_streams: streams,
-            ..Default::default()
-        },
-        input,
-    ))
+    Ok(MediaFacts {
+        container: Some(container),
+        size,
+        run_time_ticks,
+        bitrate,
+        tracks: streams,
+    })
 }
 
 /// Read `AVDOVIDecoderConfigurationRecord.dv_profile` (byte offset 2) from

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::probe::delete_central_mediainfo_sidecar;
+use crate::media_probe::delete_central_mediainfo_sidecar;
 
 /// Roots owned by the server, distinct from the library containing the media.
 pub struct ArtifactDirs<'a> {
@@ -44,7 +44,7 @@ pub async fn remove_deleted_media_artifacts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::central_mediainfo_sidecar_path;
+    use crate::media_probe::central_mediainfo_sidecar_path;
     use std::fs;
 
     #[tokio::test]

@@ -25,21 +25,16 @@ use sha2::Digest;
 use std::time::Duration;
 use uuid::Uuid;
 
-use super::dto::{
-    ITEM_DETAIL_USER_CACHE_TTL, attach_user_data_to_detail_payload, dto_with_playable_versions,
-    item_detail_payload, local_user_item_detail_cache_key, row_to_dto_with_server_id,
-    rows_to_list_dtos_off_thread, supports_shared_item_detail_cache, user_item_detail_cache_key,
-};
+use super::dto::{row_to_dto_with_server_id, rows_to_list_dtos_off_thread};
 use super::hierarchy::{
     BoxSetBrowseFilters, BoxSetParentScope, ItemListOptions, aggregate_root_item_value,
-    attach_counts_with_access, attach_folder_runtime_ticks, attach_tv_folder_metadata,
-    attach_tv_folder_metadata_for_projection, collection_box_sets_with_projection,
-    collection_child_items, collection_detail_item, collection_type_is_allowed,
-    collections_requested_by_id, is_box_set_only_request, is_playlist_only_request,
-    is_root_items_request, is_user_root_items_request, library_detail_item,
-    merge_requested_items_with_virtual_entries, playlist_detail_item, playlist_folder_items,
-    requested_item_positions_with_virtual_entries, root_items_response, selected_system_root_items,
-    sort_media_rows_by_requested_ids, user_root_item_value, visible_collection_count,
+    collection_box_sets_with_projection, collection_child_items, collection_detail_item,
+    collection_type_is_allowed, collections_requested_by_id, is_box_set_only_request,
+    is_playlist_only_request, is_root_items_request, is_user_root_items_request,
+    library_detail_item, merge_requested_items_with_virtual_entries, playlist_detail_item,
+    playlist_folder_items, requested_item_positions_with_virtual_entries, root_items_response,
+    selected_system_root_items, sort_media_rows_by_requested_ids, user_root_item_value,
+    visible_collection_count,
 };
 use super::parent::{
     ResolvedParent, apply_parent_or_library_filter_detailed, resolve_box_set_parent_scope,
@@ -55,7 +50,7 @@ use super::people::{
 use super::projection::{
     ItemProjection, project_item_dto_with_image_options, project_items_with_image_options,
 };
-use super::user_data::{attach_user_data, attach_user_data_for_item_id};
+use super::user_data::attach_user_data;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{
     NONEXISTENT_MEDIA_ID, is_well_formed_media_id, parse_media_id, parse_optional_parent_id,
@@ -67,6 +62,13 @@ use crate::routes::access::{
     require_item_row_access_with_context,
 };
 use crate::state::{ApiState, SearchSortFlags};
+use emby_catalog::{
+    lists::ListEnrichmentTargets,
+    tv_metadata::{
+        apply_tv_counts, attach_folder_runtime_ticks, attach_tv_folder_metadata_for_projection,
+    },
+    user_data::attach_user_data_with_access,
+};
 
 #[derive(Deserialize, Serialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
@@ -659,7 +661,8 @@ async fn execute_items_query(
     query.lite_projection =
         crate::routes::items::can_use_lite_projection_for(projection, q.fields.as_deref());
 
-    let result = emby_db::repo::items::query_items(&state.db, &query).await?;
+    let pool = &state.db;
+    let result = emby_db::repo::items::query_items(pool, &query).await?;
     let server_id = state.config.server_id.as_str();
     let mut rows = result.items;
     sort_media_rows_by_requested_ids(&mut rows, &requested_ids);
@@ -674,39 +677,32 @@ async fn execute_items_query(
     if q.enable_user_data != Some(false)
         && let Some(user_id) = query.user_id
     {
-        let targets = super::hierarchy::ListEnrichmentTargets::from_items(&items, true);
+        let targets = ListEnrichmentTargets::from_items(&items, true);
         let ((), preloaded) = tokio::try_join!(
             attach_tv_folder_metadata_for_projection(
-                state,
+                pool,
                 &mut items,
                 projection,
                 q.fields.as_deref(),
                 q.enable_images,
             ),
-            targets.preload(state, user_id, Some(&access)),
+            targets.preload(pool, user_id, Some(access.visibility_policy())),
         )?;
         if has_search_term {
-            attach_folder_runtime_ticks(state, &mut items).await?;
+            attach_folder_runtime_ticks(pool, &mut items).await?;
         }
-        super::user_data::attach_user_data_with_access(
-            state,
+        attach_user_data_with_access(
+            pool,
             &mut items,
             user_id,
             access.can_download,
             Some(&preloaded),
         )
         .await?;
-        super::hierarchy::attach_counts_with_access(
-            state,
-            &mut items,
-            user_id,
-            Some(&access),
-            Some(&preloaded),
-        )
-        .await?;
+        apply_tv_counts(&mut items, &preloaded.tv_counts);
     } else {
         attach_tv_folder_metadata_for_projection(
-            state,
+            pool,
             &mut items,
             projection,
             q.fields.as_deref(),
@@ -714,7 +710,7 @@ async fn execute_items_query(
         )
         .await?;
         if has_search_term {
-            attach_folder_runtime_ticks(state, &mut items).await?;
+            attach_folder_runtime_ticks(pool, &mut items).await?;
         }
         if !access.can_download {
             for item in &mut items {

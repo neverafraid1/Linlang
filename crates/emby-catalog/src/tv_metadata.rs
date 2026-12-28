@@ -1,21 +1,28 @@
-use super::*;
+//! TV metadata and playback counts for catalog lists and details.
+use crate::{
+    item_dto::normalize_people_for_item,
+    projection::{ItemProjection, projection_keys},
+    resource_ids::parse_media_id,
+};
+use emby_db::{DbResult, PgPool, repo::VisibilityPolicy};
+use emby_dto::base_item::{BaseItemDto, BaseItemPerson};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
 
-pub async fn attach_tv_folder_metadata(
-    state: &ApiState,
-    items: &mut [BaseItemDto],
-) -> ApiResult<()> {
-    attach_tv_folder_metadata_opts(state, items, true, true, true, true, None).await
+pub async fn attach_tv_folder_metadata(pool: &PgPool, items: &mut [BaseItemDto]) -> DbResult<()> {
+    attach_tv_folder_metadata_opts(pool, items, true, true, true, true, None).await
 }
 
 pub async fn attach_tv_folder_metadata_for_projection(
-    state: &ApiState,
+    pool: &PgPool,
     items: &mut [BaseItemDto],
     projection: ItemProjection,
     fields: Option<&str>,
     enable_images: Option<bool>,
-) -> ApiResult<()> {
+) -> DbResult<()> {
     attach_tv_folder_metadata_for_projection_with_parent_series(
-        state,
+        pool,
         items,
         projection,
         fields,
@@ -25,14 +32,14 @@ pub async fn attach_tv_folder_metadata_for_projection(
     .await
 }
 
-pub(crate) async fn attach_tv_folder_metadata_for_projection_with_parent_series(
-    state: &ApiState,
+pub async fn attach_tv_folder_metadata_for_projection_with_parent_series(
+    pool: &PgPool,
     items: &mut [BaseItemDto],
     projection: ItemProjection,
     fields: Option<&str>,
     enable_images: Option<bool>,
     preloaded_series: Option<&emby_db::models::MediaItemRow>,
-) -> ApiResult<()> {
+) -> DbResult<()> {
     let mut has_series = false;
     let mut has_season = false;
     let mut has_episode = false;
@@ -85,7 +92,7 @@ pub(crate) async fn attach_tv_folder_metadata_for_projection_with_parent_series(
     }
 
     attach_tv_folder_metadata_opts(
-        state,
+        pool,
         items,
         need_path,
         need_people,
@@ -97,21 +104,21 @@ pub(crate) async fn attach_tv_folder_metadata_for_projection_with_parent_series(
 }
 
 async fn attach_tv_folder_metadata_opts(
-    state: &ApiState,
+    pool: &PgPool,
     items: &mut [BaseItemDto],
     need_path: bool,
     need_people: bool,
     need_backdrops: bool,
     need_parent_artwork: bool,
     preloaded_series: Option<&emby_db::models::MediaItemRow>,
-) -> ApiResult<()> {
+) -> DbResult<()> {
     for item in items.iter_mut() {
         if item.item_type.as_deref() == Some("Season") {
             item.people.clear();
         }
     }
     if need_parent_artwork {
-        attach_parent_series_artwork(state, items, preloaded_series).await?;
+        attach_parent_series_artwork(pool, items, preloaded_series).await?;
     }
     if !need_path && !need_people && !need_backdrops {
         return Ok(());
@@ -170,7 +177,7 @@ async fn attach_tv_folder_metadata_opts(
                 Ok(HashMap::new())
             } else {
                 emby_db::repo::items::get_tv_folder_child_paths(
-                    &state.db,
+                    pool,
                     &series_path_ids,
                     &season_path_ids,
                 )
@@ -181,15 +188,14 @@ async fn attach_tv_folder_metadata_opts(
             if backdrop_series_ids.is_empty() {
                 Ok(HashMap::new())
             } else {
-                emby_db::repo::items::get_series_backdrop_tags(&state.db, &backdrop_series_ids)
-                    .await
+                emby_db::repo::items::get_series_backdrop_tags(pool, &backdrop_series_ids).await
             }
         },
         async {
             if people_series_ids.is_empty() {
                 Ok(Vec::new())
             } else {
-                emby_db::repo::items::get_series_child_people(&state.db, &people_series_ids).await
+                emby_db::repo::items::get_series_child_people(pool, &people_series_ids).await
             }
         },
     )?;
@@ -237,10 +243,10 @@ async fn attach_tv_folder_metadata_opts(
 /// `ParentBackdrop*`, `ParentThumb*`) onto Season and Episode DTOs so artwork
 /// updates on a Series propagate immediately without stale `extra_data` copies.
 async fn attach_parent_series_artwork(
-    state: &ApiState,
+    pool: &PgPool,
     items: &mut [BaseItemDto],
     preloaded_series: Option<&emby_db::models::MediaItemRow>,
-) -> ApiResult<()> {
+) -> DbResult<()> {
     let mut series_ids: Vec<i64> = Vec::new();
     for item in items.iter() {
         if !matches!(item.item_type.as_deref(), Some("Season" | "Episode")) {
@@ -282,7 +288,7 @@ async fn attach_parent_series_artwork(
     series_ids.retain(|id| !series_by_id.contains_key(id));
     if !series_ids.is_empty() {
         let series_rows =
-            emby_db::repo::items::get_by_ids_projected(&state.db, &series_ids, true).await?;
+            emby_db::repo::items::get_by_ids_projected(pool, &series_ids, true).await?;
         for row in series_rows {
             let image_tags: HashMap<String, String> =
                 serde_json::from_value(row.image_tags).unwrap_or_default();
@@ -408,10 +414,7 @@ fn partition_tv_folder_ids(candidates: &[(i64, &str)]) -> (Vec<i64>, Vec<i64>) {
     (series_ids, season_ids)
 }
 
-pub(crate) async fn attach_folder_runtime_ticks(
-    state: &ApiState,
-    items: &mut [BaseItemDto],
-) -> ApiResult<()> {
+pub async fn attach_folder_runtime_ticks(pool: &PgPool, items: &mut [BaseItemDto]) -> DbResult<()> {
     let candidates: Vec<(i64, &str)> = items
         .iter()
         .filter(|item| item.run_time_ticks.is_none())
@@ -430,8 +433,7 @@ pub(crate) async fn attach_folder_runtime_ticks(
     }
 
     let runtimes =
-        emby_db::repo::items::get_tv_folder_avg_runtimes(&state.db, &series_ids, &season_ids)
-            .await?;
+        emby_db::repo::items::get_tv_folder_avg_runtimes(pool, &series_ids, &season_ids).await?;
 
     for item in items {
         if item.run_time_ticks.is_some() {
@@ -449,17 +451,12 @@ pub(crate) async fn attach_folder_runtime_ticks(
     Ok(())
 }
 
-pub(crate) async fn attach_counts_with_access(
-    state: &ApiState,
+pub async fn attach_tv_counts(
+    pool: &PgPool,
     items: &mut [BaseItemDto],
     user_id: Uuid,
-    access: Option<&UserAccessContext>,
-    preloaded: Option<&ListUserData>,
-) -> ApiResult<()> {
-    if let Some(data) = preloaded {
-        apply_tv_counts(items, &data.tv_counts);
-        return Ok(());
-    }
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<()> {
     let candidates: Vec<(i64, &str)> = items
         .iter()
         .filter_map(|item| {
@@ -476,27 +473,15 @@ pub(crate) async fn attach_counts_with_access(
         return Ok(());
     }
 
-    let loaded;
-    let access = if let Some(access) = access {
-        access
-    } else {
-        loaded = UserAccessContext::load(state, user_id).await?;
-        &loaded
-    };
-    let counts = emby_db::repo::items::get_tv_folder_counts(
-        &state.db,
-        &series_ids,
-        &season_ids,
-        user_id,
-        access.visibility_policy(),
-    )
-    .await?;
+    let counts =
+        emby_db::repo::items::get_tv_folder_counts(pool, &series_ids, &season_ids, user_id, policy)
+            .await?;
 
     apply_tv_counts(items, &counts);
     Ok(())
 }
 
-fn apply_tv_counts(
+pub fn apply_tv_counts(
     items: &mut [BaseItemDto],
     counts: &HashMap<i64, emby_db::repo::items::TvFolderCountRow>,
 ) {
@@ -541,5 +526,43 @@ pub(crate) fn set_tv_folder_user_data(
     if let Some(object) = value.as_object_mut() {
         object.insert("UnplayedItemCount".into(), json!(unplayed_count));
         object.insert("Played".into(), json!(all_played));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn series_paths_strip_only_season_directories() {
+        for path in [
+            "/media/Show/Season 01/a.mkv",
+            "/media/Show/S01/a.mkv",
+            "/media/Show/a.mkv",
+        ] {
+            assert_eq!(
+                folder_path_from_episode_path(path, "Series").as_deref(),
+                Some("/media/Show")
+            );
+        }
+        assert_eq!(
+            folder_path_from_episode_path("/media/Show/S01/a.mkv", "Season").as_deref(),
+            Some("/media/Show/S01")
+        );
+    }
+
+    #[test]
+    fn folder_counts_preserve_favorites_and_require_at_least_one_episode_to_be_played() {
+        let mut folder = BaseItemDto {
+            user_data: Some(json!({"IsFavorite":true})),
+            ..Default::default()
+        };
+        for (total, remaining, played) in [(0, 0, false), (3, 1, false), (3, 0, true)] {
+            set_tv_folder_user_data(&mut folder, total, remaining);
+            assert_eq!(
+                folder.user_data,
+                Some(json!({"IsFavorite":true, "Played":played, "UnplayedItemCount":remaining}))
+            );
+        }
     }
 }

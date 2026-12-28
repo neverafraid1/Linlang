@@ -26,6 +26,7 @@ const LOCAL_MEDIA_RESOURCE_KIND_CACHE_LIMIT: usize = 262_144;
 #[derive(Clone)]
 pub struct MediaReadCache {
     store: Option<Arc<dyn CatalogCacheStore>>,
+    read_locks: Arc<emby_core::concurrency::KeyedAsyncLocks<String>>,
     /// Resource IDs are allocated from `emby_public_media_id_seq` and never
     /// remap to another table. Cache positive kind lookups so polymorphic item
     /// and image endpoints dispatch directly without repeating multi-table
@@ -49,6 +50,7 @@ impl MediaReadCache {
     pub fn new(store: Option<Arc<dyn CatalogCacheStore>>) -> Self {
         Self {
             store,
+            read_locks: Arc::default(),
             media_resource_kinds: Arc::new(DashMap::new()),
             item_detail_local_cache: Arc::default(),
             media_read_cache_epoch: Arc::new(AtomicU64::new(0)),
@@ -56,6 +58,11 @@ impl MediaReadCache {
             catalog_media_cache_epoch: Arc::new(AtomicU64::new(0)),
             item_detail_cache_limit: Arc::new(AtomicUsize::new(DEFAULT_ITEM_DETAIL_CACHE_LIMIT)),
         }
+    }
+
+    /// Cloned cache handles coalesce concurrent reads of the same payload.
+    pub fn read_lock(&self, key: String) -> Arc<tokio::sync::Mutex<()>> {
+        self.read_locks.lock_for(key)
     }
 
     pub fn clear_local(&self) {

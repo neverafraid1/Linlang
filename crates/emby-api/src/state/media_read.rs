@@ -1,10 +1,6 @@
 use super::*;
 
 impl ApiState {
-    pub(crate) fn media_read_cache_lock(&self, cache_key: String) -> Arc<Mutex<()>> {
-        self.media_read_cache_locks.lock_for(cache_key)
-    }
-
     pub(crate) async fn get_or_compute_media_read_json<F, Fut>(
         &self,
         cache_key: impl FnOnce() -> String,
@@ -60,7 +56,7 @@ impl ApiState {
         if let Some(value) = read().await {
             return Ok(value);
         }
-        let lock = self.media_read_cache_lock(match user {
+        let lock = self.media_cache.read_lock(match user {
             Some(id) => format!("user:{id}:{key}"),
             None => key.to_owned(),
         });
@@ -133,7 +129,7 @@ impl ApiState {
         if let Some(response) = read().await {
             return Ok(response);
         }
-        let lock = self.media_read_cache_lock(local_key.to_owned());
+        let lock = self.media_cache.read_lock(local_key.to_owned());
         let _guard = lock.lock().await;
         if let Some(response) = read().await {
             return Ok(response);

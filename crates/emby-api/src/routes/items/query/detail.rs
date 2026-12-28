@@ -1,4 +1,13 @@
 use super::*;
+use emby_catalog::{
+    detail::{
+        DetailContext, ITEM_DETAIL_USER_CACHE_TTL, attach_user_data_to_detail_payload,
+        dto_with_playable_versions, item_detail_payload, local_user_item_detail_cache_key,
+        supports_shared_item_detail_cache, user_item_detail_cache_key,
+    },
+    tv_metadata::{attach_tv_counts, attach_tv_folder_metadata},
+    user_data::attach_user_data_for_item_id,
+};
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
@@ -100,6 +109,12 @@ pub(in crate::routes::items) async fn get_user_item(
         .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
     let access = UserAccessContext::load(&state, user_id).await?;
     require_item_row_access_with_context(&state, &access, &row).await?;
+    let detail = DetailContext {
+        db: pool,
+        media_cache: &state.media_cache,
+        server_id: &state.config.server_id,
+        probes: &state,
+    };
     let mut user_cache_key = user_item_detail_cache_key(item_id);
     let mut local_user_cache_key = local_user_item_detail_cache_key(user_id, item_id);
     if let Some(fields) = requested_fields {
@@ -124,9 +139,9 @@ pub(in crate::routes::items) async fn get_user_item(
                 let payload = if requested_fields.is_none()
                     && supports_shared_item_detail_cache(&row.r#type)
                 {
-                    let mut payload = item_detail_payload(&state, cache_epoch, row).await?;
+                    let mut payload = item_detail_payload(&detail, cache_epoch, row).await?;
                     attach_user_data_to_detail_payload(
-                        &state,
+                        &detail,
                         &mut payload,
                         user_id,
                         item_id,
@@ -139,15 +154,11 @@ pub(in crate::routes::items) async fn get_user_item(
                     // item types build their DTO once, attach user data + per-user TV folder
                     // counts directly on the typed struct, and project to JSON in a single pass.
                     let is_tv_folder = matches!(row.r#type.as_str(), "Series" | "Season");
-                    let mut dto = dto_with_playable_versions(
-                        &state,
-                        row,
-                        Some(state.config.server_id.as_str()),
-                    )
-                    .await?;
-                    attach_tv_folder_metadata(&state, std::slice::from_mut(&mut dto)).await?;
+                    let mut dto =
+                        dto_with_playable_versions(&detail, row, Some(detail.server_id)).await?;
+                    attach_tv_folder_metadata(pool, std::slice::from_mut(&mut dto)).await?;
                     attach_user_data_for_item_id(
-                        &state,
+                        pool,
                         &mut dto,
                         user_id,
                         item_id,
@@ -155,12 +166,11 @@ pub(in crate::routes::items) async fn get_user_item(
                     )
                     .await?;
                     if is_tv_folder {
-                        attach_counts_with_access(
-                            &state,
+                        attach_tv_counts(
+                            pool,
                             std::slice::from_mut(&mut dto),
                             user_id,
-                            Some(&access),
-                            None,
+                            access.visibility_policy(),
                         )
                         .await?;
                     }

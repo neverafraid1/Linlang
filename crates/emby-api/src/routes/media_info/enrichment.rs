@@ -4,11 +4,10 @@ use super::*;
 /// returns the current item immediately and fills technical facts in the
 /// background; this is important for remote STRM files where ffprobe may wait
 /// on a cloud drive.
-pub(crate) fn queue_missing_playback_media_info(
-    state: &ApiState,
-    rows: &[emby_db::models::MediaItemRow],
-) {
-    queue_probes(state, rows, Default::default());
+impl emby_catalog::detail::MediaProbeQueue for ApiState {
+    fn queue_missing(&self, rows: &[emby_db::models::MediaItemRow]) {
+        queue_probes(self, rows, Default::default());
+    }
 }
 
 type CheckedSidecars = std::collections::HashMap<i64, String>;

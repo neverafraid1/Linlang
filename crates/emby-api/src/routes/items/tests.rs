@@ -6,7 +6,7 @@ use super::people::*;
 use super::projection::*;
 use super::query::*;
 use super::update::restore_item_credits;
-use super::user_data::*;
+use emby_catalog::user_data::apply_download_capability;
 use emby_db::repo::items::ItemQuery;
 use emby_dto::base_item::{BaseItemDto, BaseItemPerson};
 use emby_dto::enums::MediaStreamType;

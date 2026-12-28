@@ -1,7 +1,6 @@
 //! UserData attachment, favorites, ratings, HideFromResume, and download capability policy.
 
 pub use crate::catalog::apply_user_download_policy_to_items;
-pub(crate) use crate::catalog::{apply_download_capability, attach_user_data_with_access};
 use crate::error::{ApiError, ApiResult};
 use axum::{
     Json,
@@ -9,6 +8,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use emby_catalog::user_data::{attach_user_data_for_item_id, attach_user_data_with_access};
 use emby_dto::base_item::BaseItemDto;
 use serde::Deserialize;
 use serde_json::Value;
@@ -51,29 +51,13 @@ pub(super) async fn attach_user_data_with_capabilities(
     let Some(item_id) = parse_media_id(id_str) else {
         return Ok(());
     };
+    let pool = &state.db;
     if dto.item_type.as_deref() == Some("Person") {
-        let is_favorite = emby_db::repo::people::is_favorite(&state.db, user_id, item_id).await?;
+        let is_favorite = emby_db::repo::people::is_favorite(pool, user_id, item_id).await?;
         dto.user_data = Some(default_user_data_with_favorite(is_favorite));
         return Ok(());
     }
-    attach_user_data_for_item_id(state, dto, user_id, item_id, downloads_allowed).await
-}
-
-/// Attach user-scoped state when the caller already resolved the media-version ID.
-pub(super) async fn attach_user_data_for_item_id(
-    state: &ApiState,
-    dto: &mut BaseItemDto,
-    user_id: Uuid,
-    item_id: i64,
-    downloads_allowed: bool,
-) -> ApiResult<()> {
-    dto.user_data = Some(
-        emby_db::repo::playstate::get(&state.db, user_id, item_id)
-            .await?
-            .map(|ud| user_data_json(&ud, dto.run_time_ticks))
-            .unwrap_or_else(default_user_data_json),
-    );
-    apply_download_capability(dto, downloads_allowed);
+    attach_user_data_for_item_id(pool, dto, user_id, item_id, downloads_allowed).await?;
     Ok(())
 }
 
@@ -85,7 +69,8 @@ pub async fn attach_user_data_to_items(
     let downloads_allowed =
         crate::routes::access::policy_allows(state, user_id, "EnableContentDownloading").await?;
 
-    attach_user_data_with_access(state, items, user_id, downloads_allowed, None).await
+    attach_user_data_with_access(&state.db, items, user_id, downloads_allowed, None).await?;
+    Ok(())
 }
 
 pub(super) async fn favorite_get_not_found(

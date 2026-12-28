@@ -33,6 +33,21 @@
       "emby-app / tasks::supervisor / spawn": {
         "app_state() return type": 1
       },
+      "emby-catalog / detail / attach_user_data_to_detail_payload": {
+        "unresolved state.db": 1
+      },
+      "emby-catalog / detail / build_item_detail_payload": {
+        "unresolved state.db": 1
+      },
+      "emby-catalog / detail / cached_shared_item_detail": {
+        "unresolved state.media_cache": 3
+      },
+      "emby-catalog / detail / dto_with_playable_versions": {
+        "unresolved state.db": 1
+      },
+      "emby-catalog / detail / item_detail_payload": {
+        "unresolved state.media_cache": 4
+      },
       "emby-clouddrive / service / config": {
         "call result .config": 1
       },
@@ -570,10 +585,6 @@
       "count": 3,
       "wave": "W3"
     },
-    "items / media_info / queue_missing_playback_media_info": {
-      "count": 2,
-      "wave": "W3"
-    },
     "items / virtual_libraries / apply_virtual_library_to_item_query": {
       "count": 3,
       "wave": "W3"
@@ -706,36 +717,8 @@
       "count": 2,
       "wave": "W3"
     },
-    "playlists / items / ItemProjection": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "playlists / items / ItemProjection::Browse": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "playlists / items / apply_download_capability": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "playlists / items / attach_tv_folder_metadata_for_projection": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "playlists / items / attach_user_data_with_access": {
-      "count": 2,
-      "wave": "W3"
-    },
     "playlists / items / get_instant_mix": {
       "count": 1,
-      "wave": "W3"
-    },
-    "playlists / items / project_item_dto_with_image_options": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "playlists / items / row_to_dto_with_server_id": {
-      "count": 2,
       "wave": "W3"
     },
     "posterizarr / access / require_admin": {
@@ -1180,7 +1163,6 @@
       "media_extraction_semaphore",
       "media_info_probe_locks",
       "media_info_probe_pending",
-      "media_read_cache_locks",
       "metadata_refresh_pending",
       "metadata_refresh_semaphore",
       "password_verification_gate",
@@ -1227,32 +1209,12 @@
     ]
   },
   "state_uses": {
-    "emby-api / catalog / attach_user_data_with_access / AppState / db": {
-      "count": 2,
+    "emby-api / catalog / finalize_item_list_with_parent_series / AppState / db": {
+      "count": 1,
       "wave": "W3"
     },
     "emby-api / catalog / finalize_rows / AppState / config": {
       "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / catalog / preload / AppState / db": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / catalog::tv_metadata / attach_counts_with_access / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / catalog::tv_metadata / attach_folder_runtime_ticks / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / catalog::tv_metadata / attach_parent_series_artwork / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / catalog::tv_metadata / attach_tv_folder_metadata_opts / AppState / db": {
-      "count": 3,
       "wave": "W3"
     },
     "emby-api / middleware::auth / auth_middleware / AppState / db": {
@@ -1967,26 +1929,6 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::items::dto / attach_user_data_to_detail_payload / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::dto / build_item_detail_payload / AppState / config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::dto / cached_shared_item_detail / AppState / media_cache": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::dto / dto_with_playable_versions / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::dto / item_detail_payload / AppState / media_cache": {
-      "count": 3,
-      "wave": "W3"
-    },
     "emby-api / routes::items::hierarchy / collections_requested_by_id / AppState / db": {
       "count": 1,
       "wave": "W3"
@@ -2176,7 +2118,7 @@
       "wave": "W3"
     },
     "emby-api / routes::items::query::detail / get_user_item / AppState / media_cache": {
-      "count": 1,
+      "count": 2,
       "wave": "W3"
     },
     "emby-api / routes::items::query::filters / apply_shared_items_query_filters / AppState / db": {
@@ -2207,7 +2149,7 @@
       "count": 2,
       "wave": "W3"
     },
-    "emby-api / routes::items::user_data / attach_user_data_for_item_id / AppState / db": {
+    "emby-api / routes::items::user_data / attach_user_data_to_items / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
@@ -2696,7 +2638,7 @@
       "wave": "W3"
     },
     "emby-api / routes::playlists / get_playlist_items / AppState / db": {
-      "count": 3,
+      "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::playlists / move_playlist_item / AppState / db": {
@@ -3940,7 +3882,7 @@
       "wave": "W2"
     },
     "emby-api / state::media_read / compute_cached_json / AppState / media_cache": {
-      "count": 6,
+      "count": 7,
       "wave": "W2"
     },
     "emby-api / state::media_read / get_or_compute_media_read_json / AppState / redis": {
@@ -3951,12 +3893,8 @@
       "count": 1,
       "wave": "W2"
     },
-    "emby-api / state::media_read / media_read_cache_lock / ApiState / media_read_cache_locks": {
-      "count": 1,
-      "wave": "W2"
-    },
     "emby-api / state::media_read / user_media_response / AppState / media_cache": {
-      "count": 4,
+      "count": 5,
       "wave": "W2"
     },
     "emby-api / state::sessions / active_sessions_snapshot / ApiState / active_session_snapshot": {

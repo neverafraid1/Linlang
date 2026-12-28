@@ -1,13 +1,7 @@
 //! TV folder counts/metadata, root library browsing, collections, playlists, and NextUp.
 
-pub use crate::catalog::{
-    ItemListOptions, attach_tv_folder_metadata, attach_tv_folder_metadata_for_projection,
-    finalize_item_list,
-};
-pub(crate) use crate::catalog::{
-    ListEnrichmentTargets, attach_counts_with_access, attach_folder_runtime_ticks,
-    can_use_lite_projection_for,
-};
+pub(crate) use crate::catalog::can_use_lite_projection_for;
+pub use crate::catalog::{ItemListOptions, finalize_item_list};
 mod roots;
 pub(in crate::routes::items) use roots::*;
 mod boxsets;

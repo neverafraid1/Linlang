@@ -1,21 +1,19 @@
 //! Shared Emby list projection and page enrichment for browse, charts and detail.
-mod tv_metadata;
-pub use tv_metadata::*;
 pub(crate) mod rules;
 
-use crate::{ApiError, ApiResult, resource_ids::parse_media_id, state::ApiState};
+use crate::{ApiError, ApiResult, state::ApiState};
 use emby_app::access::UserAccessContext;
 use emby_catalog::{
-    item_dto::normalize_people_for_item,
+    lists::ListEnrichmentTargets,
     projection::{
         ItemProjection, project_items_with_image_options, projection_keys,
         rows_to_list_dtos_with_server_id,
     },
-    user_data::{default_user_data_with_favorite, user_data_json},
+    tv_metadata::{apply_tv_counts, attach_tv_folder_metadata_for_projection_with_parent_series},
+    user_data::{ListUserData, apply_download_capability, attach_user_data_with_access},
 };
-use emby_dto::base_item::{BaseItemDto, BaseItemPerson};
-use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use emby_dto::base_item::BaseItemDto;
+use serde_json::Value;
 use uuid::Uuid;
 
 /// Materializing a large page deserializes several JSON columns for every item.
@@ -92,102 +90,6 @@ pub(crate) fn can_use_lite_projection_for(
     })
 }
 
-use emby_catalog::user_data::ListUserData;
-
-pub(crate) struct ListEnrichmentTargets {
-    media_ids: Vec<i64>,
-    series_ids: Vec<i64>,
-    season_ids: Vec<i64>,
-    include_tv_counts: bool,
-}
-
-impl ListEnrichmentTargets {
-    pub(crate) fn from_items(items: &[BaseItemDto], include_tv_counts: bool) -> Self {
-        let mut media_ids = Vec::with_capacity(items.len());
-        let mut series_ids = Vec::new();
-        let mut season_ids = Vec::new();
-        for item in items {
-            let Some(id) = item.id.as_deref().and_then(parse_media_id) else {
-                continue;
-            };
-            media_ids.push(id);
-            if include_tv_counts {
-                match item.item_type.as_deref() {
-                    Some("Series") => series_ids.push(id),
-                    Some("Season") => season_ids.push(id),
-                    _ => {}
-                }
-            }
-        }
-        media_ids.sort_unstable();
-        media_ids.dedup();
-        series_ids.sort_unstable();
-        series_ids.dedup();
-        season_ids.sort_unstable();
-        season_ids.dedup();
-        Self {
-            media_ids,
-            series_ids,
-            season_ids,
-            include_tv_counts,
-        }
-    }
-
-    pub(crate) async fn preload(
-        self,
-        state: &ApiState,
-        user_id: Uuid,
-        access: Option<&UserAccessContext>,
-    ) -> ApiResult<ListUserData> {
-        let need_counts =
-            self.include_tv_counts && (!self.series_ids.is_empty() || !self.season_ids.is_empty());
-        let loaded_access;
-        let resolved_access = if need_counts {
-            Some(match access {
-                Some(access) => access,
-                None => {
-                    loaded_access = UserAccessContext::load(state, user_id).await?;
-                    &loaded_access
-                }
-            })
-        } else {
-            access
-        };
-        let (user_data, tv_counts) = tokio::try_join!(
-            async {
-                if self.media_ids.is_empty() {
-                    Ok(HashMap::new())
-                } else {
-                    emby_db::repo::playstate::get_for_user_and_ids(
-                        &state.db,
-                        user_id,
-                        &self.media_ids,
-                    )
-                    .await
-                }
-            },
-            async {
-                if let Some(acc) = resolved_access.filter(|_| need_counts) {
-                    emby_db::repo::items::get_tv_folder_counts(
-                        &state.db,
-                        &self.series_ids,
-                        &self.season_ids,
-                        user_id,
-                        acc.visibility_policy(),
-                    )
-                    .await
-                } else {
-                    Ok(HashMap::new())
-                }
-            },
-        )?;
-        Ok(ListUserData {
-            user_data,
-            tv_counts,
-        })
-    }
-}
-
 impl<'a> ItemListOptions<'a> {
     /// Returns `true` when the lite `MediaItemRow` projection covers the requested
     /// fields across media types.
@@ -256,11 +158,12 @@ async fn finalize_item_list_with_parent_series(
     access: Option<&UserAccessContext>,
     preloaded: Option<&ListUserData>,
 ) -> ApiResult<Vec<Value>> {
+    let pool = &state.db;
     if options.enable_user_data != Some(false) {
         let fresh_preloaded;
         let effective_preloaded = if let Some(preloaded) = preloaded {
             attach_tv_folder_metadata_for_projection_with_parent_series(
-                state,
+                pool,
                 &mut items,
                 options.projection,
                 options.fields,
@@ -273,52 +176,53 @@ async fn finalize_item_list_with_parent_series(
             let targets = ListEnrichmentTargets::from_items(&items, options.include_tv_counts);
             let ((), loaded) = tokio::try_join!(
                 attach_tv_folder_metadata_for_projection_with_parent_series(
-                    state,
+                    pool,
                     &mut items,
                     options.projection,
                     options.fields,
                     options.enable_images,
                     preloaded_series,
                 ),
-                targets.preload(state, user_id, access),
+                async {
+                    let loaded_access;
+                    let policy = if targets.needs_counts() {
+                        let context = match access {
+                            Some(context) => context,
+                            None => {
+                                loaded_access = UserAccessContext::load(state, user_id).await?;
+                                &loaded_access
+                            }
+                        };
+                        Some(context.visibility_policy())
+                    } else {
+                        None
+                    };
+                    targets.preload(pool, user_id, policy).await
+                },
             )?;
             fresh_preloaded = loaded;
             &fresh_preloaded
         };
-        if let Some(access) = access {
-            attach_user_data_with_access(
-                state,
-                &mut items,
-                user_id,
-                access.can_download,
-                Some(effective_preloaded),
-            )
-            .await?;
-        } else {
-            let downloads_allowed =
-                emby_app::access::policy_allows(state, user_id, "EnableContentDownloading").await?;
-            attach_user_data_with_access(
-                state,
-                &mut items,
-                user_id,
-                downloads_allowed,
-                Some(effective_preloaded),
-            )
-            .await?;
-        }
+        let downloads_allowed = match access {
+            Some(access) => access.can_download,
+            None => {
+                emby_app::access::policy_allows(state, user_id, "EnableContentDownloading").await?
+            }
+        };
+        attach_user_data_with_access(
+            pool,
+            &mut items,
+            user_id,
+            downloads_allowed,
+            Some(effective_preloaded),
+        )
+        .await?;
         if options.include_tv_counts {
-            attach_counts_with_access(
-                state,
-                &mut items,
-                user_id,
-                access,
-                Some(effective_preloaded),
-            )
-            .await?;
+            apply_tv_counts(&mut items, &effective_preloaded.tv_counts);
         }
     } else {
         attach_tv_folder_metadata_for_projection_with_parent_series(
-            state,
+            pool,
             &mut items,
             options.projection,
             options.fields,
@@ -344,60 +248,6 @@ async fn finalize_item_list_with_parent_series(
     ))
 }
 
-pub(crate) async fn attach_user_data_with_access(
-    state: &ApiState,
-    items: &mut [BaseItemDto],
-    user_id: Uuid,
-    downloads_allowed: bool,
-    preloaded: Option<&ListUserData>,
-) -> ApiResult<()> {
-    let mut ids: Vec<i64> = items
-        .iter()
-        .filter_map(|item| item.id.as_deref().and_then(parse_media_id))
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    let loaded;
-    let user_data = if let Some(data) = preloaded {
-        &data.user_data
-    } else {
-        loaded = emby_db::repo::playstate::get_for_user_and_ids(&state.db, user_id, &ids).await?;
-        &loaded
-    };
-    let has_people = items
-        .iter()
-        .any(|item| item.item_type.as_deref() == Some("Person"));
-    let person_favorites = if has_people {
-        emby_db::repo::people::favorite_ids(&state.db, user_id, &ids).await?
-    } else {
-        std::collections::HashSet::new()
-    };
-
-    for item in items {
-        let item_user_data = item
-            .id
-            .as_deref()
-            .and_then(parse_media_id)
-            .and_then(|id| user_data.get(&id));
-        let is_person = item.item_type.as_deref() == Some("Person");
-        item.user_data = Some(
-            item_user_data
-                .map(|data| user_data_json(data, item.run_time_ticks))
-                .unwrap_or_else(|| {
-                    let is_favorite = is_person
-                        && item
-                            .id
-                            .as_deref()
-                            .and_then(parse_media_id)
-                            .is_some_and(|id| person_favorites.contains(&id));
-                    default_user_data_with_favorite(is_favorite)
-                }),
-        );
-        apply_download_capability(item, downloads_allowed);
-    }
-    Ok(())
-}
-
 /// Applies user-scoped item capabilities even when a caller explicitly omits
 /// `UserData`. Emby still exposes `CanDownload` according to policy in that
 /// projection mode.
@@ -412,10 +262,4 @@ pub async fn apply_user_download_policy_to_items(
         apply_download_capability(item, downloads_allowed);
     }
     Ok(())
-}
-
-pub(crate) fn apply_download_capability(dto: &mut BaseItemDto, downloads_allowed: bool) {
-    if !downloads_allowed {
-        dto.can_download = Some(false);
-    }
 }

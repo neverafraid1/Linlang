@@ -16,12 +16,14 @@ use uuid::Uuid;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 use crate::routes::access::{emby_guid_format_error, emby_object_ref_error, visible_library_ids};
-use crate::routes::items::{
-    ItemProjection, apply_download_capability, attach_tv_folder_metadata_for_projection,
-    attach_user_data_with_access, get_instant_mix, project_item_dto_with_image_options,
-    row_to_dto_with_server_id,
-};
+use crate::routes::items::get_instant_mix;
 use crate::state::ApiState;
+use emby_catalog::{
+    item_dto::row_to_dto_with_server_id,
+    projection::{ItemProjection, project_item_dto_with_image_options},
+    tv_metadata::attach_tv_folder_metadata_for_projection,
+    user_data::{apply_download_capability, attach_user_data_with_access},
+};
 use emby_dto::misc::{AddToPlaylistResult, PlaylistCreationResult};
 
 pub fn router() -> Router<ApiState> {
@@ -163,6 +165,7 @@ async fn get_playlist_items(
     Path(id): Path<String>,
     Query(q): Query<PlaylistItemsQuery>,
 ) -> ApiResult<impl IntoResponse> {
+    let pool = &state.db;
     let uid = parse_playlist_id(&id)?;
     require_playlist_access(&state, &auth, uid).await?;
     let requested_user_id = if let Some(user_id) = q.user_id.as_deref() {
@@ -182,7 +185,7 @@ async fn get_playlist_items(
     let visibility_user_id = requested_user_id.unwrap_or(auth.user_id);
     let access = crate::routes::access::UserAccessContext::load(&state, visibility_user_id).await?;
     let entries = emby_db::repo::playlists::get_visible_items_page(
-        &state.db,
+        pool,
         uid,
         &access.visible_library_ids,
         access.parental_rating_limit,
@@ -196,7 +199,7 @@ async fn get_playlist_items(
         entry.total_record_count.try_into().unwrap_or(i32::MAX)
     } else {
         let total: i64 = emby_db::repo::playlists::get_visible_item_count(
-            &state.db,
+            pool,
             uid,
             &access.visible_library_ids,
             access.parental_rating_limit,
@@ -214,7 +217,7 @@ async fn get_playlist_items(
         }
     };
     let item_ids: Vec<i64> = entries.iter().map(|entry| entry.item_id).collect();
-    let rows_by_id: HashMap<i64, _> = emby_db::repo::items::get_by_ids(&state.db, &item_ids)
+    let rows_by_id: HashMap<i64, _> = emby_db::repo::items::get_by_ids(pool, &item_ids)
         .await?
         .into_iter()
         .map(|row| (row.id, row))
@@ -231,7 +234,7 @@ async fn get_playlist_items(
         })
         .unzip();
     attach_tv_folder_metadata_for_projection(
-        &state,
+        pool,
         &mut dtos,
         ItemProjection::Browse,
         q.fields.as_deref(),
@@ -241,7 +244,7 @@ async fn get_playlist_items(
     if q.enable_user_data != Some(false)
         && let Some(user_id) = requested_user_id
     {
-        attach_user_data_with_access(&state, &mut dtos, user_id, access.can_download, None).await?;
+        attach_user_data_with_access(pool, &mut dtos, user_id, access.can_download, None).await?;
     }
     let dtos: Vec<Value> = entry_ids
         .into_iter()

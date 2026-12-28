@@ -27,8 +27,7 @@ pub use dto::{
     display_media_source_name, normalize_media_streams, row_to_dto, row_to_dto_with_server_id,
 };
 pub use hierarchy::{
-    ItemListOptions, attach_tv_folder_metadata, attach_tv_folder_metadata_for_projection,
-    finalize_item_list, next_up_episode_rows, next_up_episode_rows_projected,
+    ItemListOptions, finalize_item_list, next_up_episode_rows, next_up_episode_rows_projected,
     next_up_global_episode_rows, next_up_global_scoped_episode_rows,
     next_up_global_scoped_episode_rows_projected,
 };
@@ -48,7 +47,6 @@ pub(crate) use query::{
     favorite_filter, get_instant_mix, item_type_filters, latest_item_types, paged_items_value,
     played_filter, resumable_filter, resume_item_page,
 };
-pub(crate) use user_data::{apply_download_capability, attach_user_data_with_access};
 pub use user_data::{
     apply_user_download_policy_to_items, attach_user_data, attach_user_data_to_items,
     default_user_data_json, default_user_data_with_favorite, played_percentage, user_data_json,

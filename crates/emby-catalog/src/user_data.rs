@@ -1,4 +1,5 @@
-use crate::presentation::emby_date;
+use crate::{presentation::emby_date, resource_ids::parse_media_id};
+use emby_dto::base_item::BaseItemDto;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -61,6 +62,83 @@ pub async fn build_user_item_data_json(
 pub struct ListUserData {
     pub user_data: HashMap<i64, emby_db::models::UserItemDataRow>,
     pub tv_counts: HashMap<i64, emby_db::repo::items::TvFolderCountRow>,
+}
+
+pub async fn attach_user_data_with_access(
+    pool: &emby_db::PgPool,
+    items: &mut [BaseItemDto],
+    user_id: Uuid,
+    downloads_allowed: bool,
+    preloaded: Option<&ListUserData>,
+) -> emby_db::DbResult<()> {
+    let mut ids: Vec<i64> = items
+        .iter()
+        .filter_map(|item| item.id.as_deref().and_then(parse_media_id))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let loaded;
+    let user_data = if let Some(data) = preloaded {
+        &data.user_data
+    } else {
+        loaded = emby_db::repo::playstate::get_for_user_and_ids(pool, user_id, &ids).await?;
+        &loaded
+    };
+    let has_people = items
+        .iter()
+        .any(|item| item.item_type.as_deref() == Some("Person"));
+    let person_favorites = if has_people {
+        emby_db::repo::people::favorite_ids(pool, user_id, &ids).await?
+    } else {
+        std::collections::HashSet::new()
+    };
+
+    for item in items {
+        let item_user_data = item
+            .id
+            .as_deref()
+            .and_then(parse_media_id)
+            .and_then(|id| user_data.get(&id));
+        let is_person = item.item_type.as_deref() == Some("Person");
+        item.user_data = Some(
+            item_user_data
+                .map(|data| user_data_json(data, item.run_time_ticks))
+                .unwrap_or_else(|| {
+                    let is_favorite = is_person
+                        && item
+                            .id
+                            .as_deref()
+                            .and_then(parse_media_id)
+                            .is_some_and(|id| person_favorites.contains(&id));
+                    default_user_data_with_favorite(is_favorite)
+                }),
+        );
+        apply_download_capability(item, downloads_allowed);
+    }
+    Ok(())
+}
+
+pub fn apply_download_capability(dto: &mut BaseItemDto, downloads_allowed: bool) {
+    if !downloads_allowed {
+        dto.can_download = Some(false);
+    }
+}
+/// Attach user-scoped state when the caller already resolved the media-version ID.
+pub async fn attach_user_data_for_item_id(
+    pool: &emby_db::PgPool,
+    dto: &mut BaseItemDto,
+    user_id: Uuid,
+    item_id: i64,
+    downloads_allowed: bool,
+) -> emby_db::DbResult<()> {
+    dto.user_data = Some(
+        emby_db::repo::playstate::get(pool, user_id, item_id)
+            .await?
+            .map(|ud| user_data_json(&ud, dto.run_time_ticks))
+            .unwrap_or_else(default_user_data_json),
+    );
+    apply_download_capability(dto, downloads_allowed);
+    Ok(())
 }
 
 #[cfg(test)]

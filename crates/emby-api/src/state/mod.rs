@@ -271,9 +271,6 @@ pub struct ApiState {
     /// completes. RAII guards keep one worker per target without leaking claims.
     metadata_refresh_pending: Arc<InflightClaimSet<i64>>,
     images: Arc<ImageState>,
-    /// Collapses concurrent expensive shared media-read cache misses, such as
-    /// the title-prefix index built during a burst of client logins.
-    media_read_cache_locks: Arc<KeyedAsyncLocks<String>>,
     /// Collapses concurrent extraction requests for the same cached subtitle
     /// or attachment. This avoids launching multiple FFmpeg processes for a
     /// single cache miss.
@@ -352,7 +349,6 @@ impl ApiState {
             media_info_probe_pending: Arc::new(InflightClaimSet::new()),
             metadata_refresh_pending: Arc::new(InflightClaimSet::new()),
             images: Arc::new(ImageState::default()),
-            media_read_cache_locks: Arc::new(KeyedAsyncLocks::default()),
             media_extraction_locks: Arc::new(KeyedAsyncLocks::default()),
             playback: Arc::default(),
             session_runtime_locks: Arc::new(KeyedAsyncLocks::default()),

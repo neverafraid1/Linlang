@@ -6,7 +6,7 @@ mod request;
 mod source;
 mod urls;
 
-pub(crate) use enrichment::*;
+use enrichment::*;
 use playback::*;
 use request::*;
 pub(crate) use source::*;

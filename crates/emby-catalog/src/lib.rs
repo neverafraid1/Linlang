@@ -2,13 +2,17 @@
 use std::time::Duration;
 
 pub mod access;
+pub mod detail;
 pub mod item_dto;
 pub mod library_admin;
+pub mod lists;
 pub mod media;
 pub mod people;
 pub mod presentation;
 pub mod projection;
+pub mod resource_ids;
 pub mod taxonomy;
+pub mod tv_metadata;
 pub mod user_data;
 
 pub use access::AuthorizationCache;

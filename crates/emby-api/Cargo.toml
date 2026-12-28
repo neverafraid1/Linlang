@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+emby-catalog = { path = "../emby-catalog" }
 emby-playback = { path = "../emby-playback" }
 thiserror.workspace = true
 emby-app = { path = "../emby-app" }

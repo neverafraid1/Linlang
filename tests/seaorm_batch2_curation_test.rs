@@ -198,6 +198,7 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
         auto_refresh_hours: 24,
         enabled: true,
     };
+    check_library_ownership(&pool, &input).await.unwrap();
     let (list, target) = lists::insert_with_collection(&pool, &input, None, None, false)
         .await
         .unwrap();
@@ -331,7 +332,7 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
     assert!(reset.last_synced_at.is_none());
     assert_eq!((reset.total_entries, reset.matched_entries), (0, 0));
     assert!(lists::list_items(&pool, list.id).await.unwrap().is_empty());
-    let deleted = lists::delete_with_collection_target(&pool, list.id, true)
+    let deleted = lists::delete_with_targets(&pool, list.id, true)
         .await
         .unwrap()
         .unwrap();
@@ -348,4 +349,187 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
     collections::delete(&pool, other).await.unwrap();
     libraries::delete(&pool, library).await.unwrap();
     users::delete(&pool, user).await.unwrap();
+}
+
+// Exercise both lock orders against live PG18 backends. A blocked statement,
+// not elapsed time, determines when to release each barrier.
+async fn check_target_lock_order(pool: &PgPool, list: i64, library: i64) -> anyhow::Result<()> {
+    use crate::common::wait_for_blocked_query;
+
+    // The binder locks the target before waiting on the list. A deleting
+    // transaction must wait on the library, then observe the committed binding.
+    let mut barrier = pool.begin().await?;
+    let pid: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM external_lists WHERE id = $1 FOR UPDATE")
+            .bind(list)
+            .fetch_one(&mut *barrier)
+            .await?;
+    let (bound, result) =
+        tokio::join!(lists::set_targets(pool, list, Some(library), None), async {
+            let (binder, query) = wait_for_blocked_query(&mut barrier, pid).await?;
+            assert!(
+                query.contains("external_lists") && query.contains("FOR UPDATE"),
+                "{query}"
+            );
+            let (deleted, released) = tokio::join!(libraries::delete(pool, library), async {
+                let (_, query) = wait_for_blocked_query(&mut barrier, binder).await?;
+                assert!(
+                    query.contains("libraries") && query.contains("FOR UPDATE"),
+                    "{query}"
+                );
+                barrier.commit().await?;
+                anyhow::Ok(())
+            });
+            released?;
+            assert!(matches!(deleted, Err(emby_db::DbError::ValidationError(_))));
+            anyhow::Ok(())
+        });
+    result?;
+    assert_eq!(bound?.target_library_id, Some(library));
+    assert_eq!(
+        lists::get_by_id(pool, list)
+            .await?
+            .unwrap()
+            .target_library_id,
+        Some(library)
+    );
+    lists::set_targets(pool, list, None, None).await?;
+
+    // The delete is first in the library lock queue. A later bind must
+    // fail explicitly on the vanished target, without changing the list.
+    let mut barrier = pool.begin().await?;
+    let pid: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM libraries WHERE id = $1 FOR UPDATE")
+            .bind(library)
+            .fetch_one(&mut *barrier)
+            .await?;
+    let (deleted, result) = tokio::join!(libraries::delete(pool, library), async {
+        let (deleter, _) = wait_for_blocked_query(&mut barrier, pid).await?;
+        let (bound, released) =
+            tokio::join!(lists::set_targets(pool, list, Some(library), None), async {
+                let (_, query) = wait_for_blocked_query(&mut barrier, deleter).await?;
+                assert!(
+                    query.contains("libraries") && query.contains("FOR UPDATE"),
+                    "{query}"
+                );
+                barrier.commit().await?;
+                anyhow::Ok(())
+            });
+        released?;
+        assert!(matches!(bound, Err(emby_db::DbError::NotFound(_))));
+        anyhow::Ok(())
+    });
+    result?;
+    deleted?;
+    assert!(libraries::get_by_id(pool, library).await?.is_none());
+    assert!(
+        lists::get_by_id(pool, list)
+            .await?
+            .unwrap()
+            .target_library_id
+            .is_none()
+    );
+    Ok(())
+}
+
+async fn check_library_ownership(
+    pool: &PgPool,
+    template: &lists::NewExternalList<'_>,
+) -> anyhow::Result<()> {
+    use emby_core::virtual_library::{VirtualLibraryConfig, VirtualLibraryMode};
+    use emby_db::{
+        DbError,
+        repo::smart_collections::{CollectionDestination, CollectionRule},
+    };
+    let name = format!("guard-{}", Uuid::new_v4());
+    let input = lists::NewExternalList {
+        name: &name,
+        output_mode: "virtual_library",
+        enabled: false,
+        ..template.clone()
+    };
+    let result = lists::insert_with_library(pool, &input, |_| {
+        Err(DbError::ValidationError("reject".into()))
+    })
+    .await;
+    assert!(matches!(result, Err(DbError::ValidationError(_))));
+    assert!(
+        !lists::get_all(pool)
+            .await?
+            .iter()
+            .any(|row| row.name == name)
+    );
+
+    let other = lists::insert(pool, &input).await?;
+    let physical = insert_test_library(pool, &name, "movies").await;
+    check_target_lock_order(pool, other.id, physical).await?;
+
+    let (owner, target) = lists::insert_with_library(pool, &input, |id| {
+        let mut options = json!({});
+        VirtualLibraryConfig::write_into_library_options(
+            &mut options,
+            &VirtualLibraryConfig {
+                mode: VirtualLibraryMode::ExternalList,
+                external_list_id: Some(id),
+                ..Default::default()
+            },
+        );
+        Ok(options)
+    })
+    .await?;
+    lists::set_targets(pool, owner.id, None, None).await?;
+    // The valid configuration alone still points at an existing list.
+    assert!(matches!(
+        libraries::delete(pool, target).await,
+        Err(DbError::ValidationError(_))
+    ));
+    lists::set_targets(pool, owner.id, Some(target), None).await?;
+    lists::set_targets(pool, other.id, Some(target), None).await?;
+    let removed = lists::delete_with_targets(pool, owner.id, true)
+        .await?
+        .unwrap();
+    assert!(removed.removed_library.is_none());
+    assert_eq!(
+        lists::get_by_id(pool, other.id)
+            .await?
+            .unwrap()
+            .target_library_id,
+        Some(target)
+    );
+    assert!(matches!(
+        libraries::delete(pool, target).await,
+        Err(DbError::ValidationError(_))
+    ));
+    lists::delete(pool, other.id).await?;
+    libraries::delete(pool, target).await?;
+
+    let mut options = json!({});
+    VirtualLibraryConfig::write_into_library_options(
+        &mut options,
+        &VirtualLibraryConfig::default(),
+    );
+    let source = libraries::insert(pool, &name, "movies", &json!([]), &options).await?;
+    // A missing adoption destination fails after the source deletion. Both
+    // the source and its rule must still be visible after rollback.
+    let result = smart_collections::convert_virtual_library(
+        pool,
+        source,
+        CollectionDestination::Adopt(-1),
+        CollectionRule {
+            name: &name,
+            overview: None,
+            update_overview: false,
+            collection_type: "movies",
+            config: &options,
+            ordered_version_ids: &[],
+        },
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(
+        libraries::get_by_id(pool, source).await?.unwrap().options,
+        options
+    );
+    libraries::delete(pool, source).await?;
+    Ok(())
 }

@@ -828,7 +828,8 @@ pub async fn wait_for_blocked_query(
     conn: &mut sqlx::PgConnection,
     blocker: i32,
 ) -> anyhow::Result<(i32, String)> {
-    for _ in 0..500 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
         sqlx::query("SELECT pg_stat_clear_snapshot()")
             .execute(&mut *conn)
             .await?;
@@ -842,7 +843,7 @@ pub async fn wait_for_blocked_query(
         {
             return Ok(peer);
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
     }
     anyhow::bail!("no session blocked by backend {blocker}")
 }

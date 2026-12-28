@@ -590,17 +590,11 @@ async fn delete_virtual_folder(
     require_admin(&auth)?;
     let id_str = q.id.as_deref().ok_or_else(emby_object_ref_error)?;
     let library = virtual_folder_by_id(&state, id_str).await?;
-    if emby_db::repo::libraries::is_system_boxsets_library(&library) {
-        return Err(ApiError::ValidationError(
-            "系统合集媒体库不支持手动删除".into(),
-        ));
-    }
-    let removed_images = emby_db::repo::libraries::delete(&state.db, library.id).await?;
-    state.media_cache.invalidate_media_resource_kind(library.id);
-    crate::routes::images::remove_unreferenced_image_paths(&state, &removed_images).await;
-    state.invalidate_all_visible_library_ids().await;
-    state.media_cache.invalidate_media_read_cache().await;
-    state.indexing.notify_library_watchers();
+    use emby_catalog::library_admin::{LibraryAdminService, LibraryDeleteIntent};
+    let deleted = LibraryAdminService::new(&state.db)
+        .delete(library.id, LibraryDeleteIntent::Administrator)
+        .await?;
+    state.library_removed(deleted).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

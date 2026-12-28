@@ -1105,6 +1105,27 @@ async fn external_list_admin_auth_crud_and_delete_target() {
             .is_some()
     );
 
+    // Both ordinary deletion endpoints must preserve the list and its target.
+    for path in [
+        format!("/Library/VirtualFolders?Id={target_lib_id}"),
+        format!("/Linlang/VirtualLibraries/{target_lib_id}"),
+    ] {
+        let response = app.delete_auth(&path, &admin_token).send().await.unwrap();
+        assert_eq!(response.status(), 400, "{path}");
+        assert!(
+            response
+                .text()
+                .await
+                .unwrap()
+                .contains("外部榜单驱动的虚拟媒体库请通过 /Linlang/ExternalLists 接口管理")
+        );
+        let list = emby_db::repo::external_lists::get_by_id(&pool, vlib_list_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(list.target_library_id, Some(target_lib_id));
+    }
+
     // 4. DELETE ?DeleteTarget=true removes both the external list and backing targets
     let del_vlib = app
         .delete_auth(

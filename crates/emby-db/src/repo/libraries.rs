@@ -1,16 +1,18 @@
 //! Repository for `libraries` table.
 
+mod deletion;
 mod metadata;
+
+pub use deletion::{LibraryDeleteScope, delete, delete_checked};
+pub(super) use deletion::{delete_checked_on, delete_unbound_target, lock_library};
 
 pub(super) use metadata::MetadataTargets;
 
 use crate::error::DbResult;
 use chrono::Utc;
 use sea_orm::{
-    ActiveValue::Set,
-    ColumnTrait, ConnectionTrait, EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect,
-    RelationTrait, TransactionTrait,
-    sea_query::{Expr, LockType},
+    ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, JoinType, QueryFilter, QueryOrder,
+    QuerySelect, RelationTrait, TransactionTrait, sea_query::Expr,
 };
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
@@ -24,7 +26,7 @@ use crate::{
     },
     models::LibraryRow,
     orm::{orm_db, orm_err},
-    repo::{images, locks::lock_id_exists},
+    repo::images,
 };
 
 pub const SYSTEM_BOXSETS_OPTION_KEY: &str = "LinlangSystemBoxsets";
@@ -175,6 +177,16 @@ pub async fn insert(
     paths: &JsonValue,
     options: &JsonValue,
 ) -> DbResult<i64> {
+    insert_on(&orm_db(pool), name, library_type, paths, options).await
+}
+
+pub(super) async fn insert_on(
+    conn: &impl ConnectionTrait,
+    name: &str,
+    library_type: &str,
+    paths: &JsonValue,
+    options: &JsonValue,
+) -> DbResult<i64> {
     let model = ActiveModel {
         name: Set(name.to_owned()),
         r#type: Set(library_type.to_owned()),
@@ -182,10 +194,7 @@ pub async fn insert(
         options: Set(options.clone()),
         ..Default::default()
     };
-    let res = Libraries::insert(model)
-        .exec(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
+    let res = Libraries::insert(model).exec(conn).await.map_err(orm_err)?;
     Ok(res.last_insert_id)
 }
 
@@ -329,36 +338,6 @@ pub async fn touch_scan(pool: &PgPool, id: i64) -> DbResult<()> {
         .await
         .map_err(orm_err)?;
     Ok(())
-}
-
-/// Atomically delete a library together with its polymorphic `images` rows.
-pub async fn delete(pool: &PgPool, id: i64) -> DbResult<Vec<String>> {
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    lock_id_exists(&tx, Libraries, Column::Id, id, LockType::Update).await?;
-
-    let entity_ids = media_entities::Entity::find()
-        .select_only()
-        .column(media_entities::Column::Id)
-        .filter(media_entities::Column::LibraryId.eq(id))
-        .order_by_asc(media_entities::Column::Id)
-        .into_tuple::<i64>()
-        .all(&tx)
-        .await
-        .map_err(orm_err)?;
-
-    // Delete library first (cascading media_entities) before deleting polymorphic
-    // `images` rows so the global `media_entities -> images` lock order holds.
-    Libraries::delete_many()
-        .filter(Column::Id.eq(id))
-        .exec(&tx)
-        .await
-        .map_err(orm_err)?;
-
-    let mut removed_images = images::delete_owner_image_paths_on(&tx, "Library", &[id]).await?;
-    removed_images.extend(images::delete_entity_image_paths_on(&tx, &entity_ids).await?);
-
-    tx.commit().await.map_err(orm_err)?;
-    Ok(removed_images)
 }
 
 pub async fn get_options_and_type_for_version(

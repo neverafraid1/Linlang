@@ -55,6 +55,10 @@
     ],
     [
       "emby-api",
+      "emby-catalog"
+    ],
+    [
+      "emby-api",
       "emby-clouddrive"
     ],
     [
@@ -128,6 +132,10 @@
     [
       "emby-catalog",
       "emby-core"
+    ],
+    [
+      "emby-catalog",
+      "emby-db"
     ],
     [
       "emby-db",
@@ -427,7 +435,7 @@
       "wave": "W3"
     },
     "external_lists / images / remove_unreferenced_image_paths": {
-      "count": 2,
+      "count": 1,
       "wave": "W3"
     },
     "external_lists / items / ItemListOptions": {
@@ -676,10 +684,6 @@
     },
     "library / images / library_primary_image_tags": {
       "count": 3,
-      "wave": "W3"
-    },
-    "library / images / remove_unreferenced_image_paths": {
-      "count": 1,
       "wave": "W3"
     },
     "library / virtual_libraries / config_to_dto": {
@@ -1255,7 +1259,7 @@
       "wave": "W3"
     },
     "virtual_libraries / images / remove_unreferenced_image_paths": {
-      "count": 2,
+      "count": 1,
       "wave": "W3"
     },
     "virtual_libraries / library / emby_date": {
@@ -1788,15 +1792,15 @@
       "wave": "W3"
     },
     "emby-api / routes::external_lists::admin / create_external_list / AppState / db": {
-      "count": 7,
-      "wave": "W3"
-    },
-    "emby-api / routes::external_lists::admin / create_external_list / AppState / media_cache": {
       "count": 3,
       "wave": "W3"
     },
-    "emby-api / routes::external_lists::admin / delete_external_list / AppState / db": {
+    "emby-api / routes::external_lists::admin / create_external_list / AppState / media_cache": {
       "count": 2,
+      "wave": "W3"
+    },
+    "emby-api / routes::external_lists::admin / delete_external_list / AppState / db": {
+      "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::external_lists::admin / delete_external_list / AppState / media_cache": {
@@ -2369,14 +2373,6 @@
     },
     "emby-api / routes::library / delete_virtual_folder / AppState / db": {
       "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / delete_virtual_folder / AppState / indexing": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / delete_virtual_folder / AppState / media_cache": {
-      "count": 2,
       "wave": "W3"
     },
     "emby-api / routes::library / enqueue_library_refresh / AppState / indexing": {
@@ -3771,6 +3767,18 @@
       "count": 1,
       "wave": "W3"
     },
+    "emby-api / routes::virtual_libraries / convert_virtual_library / ApiState / inner": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / routes::virtual_libraries / convert_virtual_library / AppState / db": {
+      "count": 2,
+      "wave": "W3"
+    },
+    "emby-api / routes::virtual_libraries / convert_virtual_library / AppState / media_cache": {
+      "count": 1,
+      "wave": "W3"
+    },
     "emby-api / routes::virtual_libraries / create_smart_collection_target / AppState / db": {
       "count": 4,
       "wave": "W3"
@@ -3797,14 +3805,6 @@
     },
     "emby-api / routes::virtual_libraries / delete_virtual_library / AppState / db": {
       "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::virtual_libraries / delete_virtual_library_target / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::virtual_libraries / delete_virtual_library_target / AppState / media_cache": {
-      "count": 2,
       "wave": "W3"
     },
     "emby-api / routes::virtual_libraries / list_virtual_libraries / AppState / db": {
@@ -4622,6 +4622,14 @@
     "emby-app / resource_ids / resolve_media_resource_kind_cached / AppState / media_cache": {
       "count": 2,
       "wave": "W3"
+    },
+    "emby-app / runtime / library_removed / AppState / indexing": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / runtime / library_removed / AppState / media_cache": {
+      "count": 2,
+      "wave": "W5"
     },
     "emby-app / runtime::events / broadcast_admin_ws / AppState / ws_admin_broadcast_tx": {
       "count": 1,

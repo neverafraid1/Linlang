@@ -24,10 +24,7 @@ use axum::{
     routing::{get, post, put},
 };
 use emby_app::external_lists::{normalize_trakt_list_source, validate_trakt_chart_collection_type};
-use emby_core::{
-    state::MediaResourceKind,
-    virtual_library::{VirtualLibraryConfig, VirtualLibraryMode},
-};
+use emby_core::{state::MediaResourceKind, virtual_library::VirtualLibraryConfig};
 use emby_db::{
     models::{ExternalListItemRow, ExternalListRow, MediaItemRow},
     repo::external_lists::{NewExternalList, UpdateExternalList},

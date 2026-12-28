@@ -2,6 +2,7 @@
 use std::time::Duration;
 
 pub mod access;
+pub mod library_admin;
 pub mod media;
 
 pub use access::AuthorizationCache;

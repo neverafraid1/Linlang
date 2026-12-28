@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+emby-db = { path = "../emby-db" }
 thiserror.workspace = true
 emby-core = { path = "../emby-core" }
 async-trait.workspace = true

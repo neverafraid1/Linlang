@@ -6,6 +6,9 @@ use emby_app::smart_collections::{
     evaluate_smart_collection_matched_ids, lock_smart_collection_sync,
     parse_smart_collection_config, sync_smart_collection_members_locked,
 };
+use emby_catalog::library_admin::{
+    CollectionDestination, CollectionRule, LibraryAdminService, LibraryDeleteIntent,
+};
 use std::collections::{HashMap, HashSet};
 
 use crate::error::{ApiError, ApiResult};
@@ -572,13 +575,45 @@ async fn create_smart_collection_target(
     reload_created_smart_collection_dto(state, collection_id).await
 }
 
-async fn delete_virtual_library_target(state: &ApiState, library_id: i64) -> ApiResult<()> {
-    let removed_images = emby_db::repo::libraries::delete(&state.db, library_id).await?;
-    state.media_cache.invalidate_media_resource_kind(library_id);
-    crate::routes::images::remove_unreferenced_image_paths(state, &removed_images).await;
-    state.invalidate_all_visible_library_ids().await;
-    state.media_cache.invalidate_media_read_cache().await;
-    Ok(())
+async fn convert_virtual_library(
+    state: &ApiState,
+    source_id: i64,
+    name: &str,
+    collection_type: &str,
+    config: &VirtualLibraryConfig,
+    overview: Option<&str>,
+    adopt_id: Option<i64>,
+) -> ApiResult<VirtualLibraryDto> {
+    let destination = match adopt_id {
+        Some(id) => CollectionDestination::Adopt(id),
+        None => CollectionDestination::reserve(&state.db).await?,
+    };
+    let id = destination.id();
+    let _sync_guard = lock_smart_collection_sync(id).await;
+    let ordered_version_ids =
+        evaluate_smart_collection_matched_ids(&state.inner, id, collection_type, config).await?;
+    let config =
+        serde_json::to_value(config).map_err(|error| ApiError::InternalError(error.to_string()))?;
+    let (overview, update_overview) = resolve_overview_update(overview);
+    let deleted = LibraryAdminService::new(&state.db)
+        .convert(
+            source_id,
+            destination,
+            CollectionRule {
+                name,
+                overview,
+                update_overview,
+                collection_type,
+                config: &config,
+                ordered_version_ids: &ordered_version_ids,
+            },
+        )
+        .await?;
+    state
+        .media_cache
+        .cache_media_resource_kind(id, MediaResourceKind::Collection);
+    state.library_removed(deleted).await;
+    reload_created_smart_collection_dto(state, id).await
 }
 
 async fn delete_smart_collection_target_locked(
@@ -825,17 +860,16 @@ async fn update_virtual_library(
         }
         (ExistingRuleTarget::VirtualLibrary(lib), VirtualOutputModeDto::Collection) => {
             let adopt_id = parse_optional_adopt_collection_id(body.adopt_collection_id.as_deref())?;
-            let created = create_smart_collection_target(
+            convert_virtual_library(
                 &state,
+                lib.id,
                 &name,
                 &collection_type,
                 &config,
                 body.overview.as_deref(),
                 adopt_id,
             )
-            .await?;
-            delete_virtual_library_target(&state, lib.id).await?;
-            created
+            .await?
         }
         (ExistingRuleTarget::SmartCollection(sc), VirtualOutputModeDto::VirtualLibrary) => {
             let sync_guard = lock_smart_collection_sync(sc.collection_id).await;
@@ -857,18 +891,10 @@ async fn delete_virtual_library(
     let existing = load_existing_rule_target(&state, &id_str).await?;
     match existing {
         ExistingRuleTarget::VirtualLibrary(lib) => {
-            if let Some(cfg) = lib.virtual_library_config()
-                && cfg.mode == VirtualLibraryMode::ExternalList
-                && let Some(ext_id) = cfg.external_list_id
-                && emby_db::repo::external_lists::get_by_id(&state.db, ext_id)
-                    .await?
-                    .is_some()
-            {
-                return Err(ApiError::ValidationError(
-                    "外部榜单驱动的虚拟媒体库请通过 /Linlang/ExternalLists 接口管理".into(),
-                ));
-            }
-            delete_virtual_library_target(&state, lib.id).await?;
+            let deleted = LibraryAdminService::new(&state.db)
+                .delete(lib.id, LibraryDeleteIntent::VirtualLibrary)
+                .await?;
+            state.library_removed(deleted).await;
         }
         ExistingRuleTarget::SmartCollection(sc) => {
             let sync_guard = lock_smart_collection_sync(sc.collection_id).await;

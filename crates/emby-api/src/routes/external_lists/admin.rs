@@ -1,4 +1,5 @@
 use super::*;
+use emby_catalog::library_admin::{DeletedLibrary, LibraryAdminService, set_backing_rule};
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
@@ -219,23 +220,6 @@ async fn validate_external_list_fields(
     })
 }
 
-fn build_backing_virtual_library_config(
-    list_id: i64,
-    source_library_ids: &[i64],
-    pinned_item_ids: &[i64],
-    max_items: Option<i32>,
-) -> VirtualLibraryConfig {
-    VirtualLibraryConfig {
-        mode: VirtualLibraryMode::ExternalList,
-        external_list_id: Some(list_id),
-        source_library_ids: source_library_ids.to_vec(),
-        pinned_item_ids: pinned_item_ids.to_vec(),
-        max_items: max_items.map(i64::from),
-        ..VirtualLibraryConfig::default()
-    }
-    .normalized()
-}
-
 pub(super) async fn list_external_lists(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
@@ -326,47 +310,13 @@ pub(super) async fn create_external_list(
             .cache_media_resource_kind(collection_id, MediaResourceKind::Collection);
         list
     } else {
-        let list_id = emby_db::repo::external_lists::insert(&state.db, &new_list)
-            .await?
-            .id;
-        let mut created_lib_id = None;
-        let target_result: ApiResult<ExternalListRow> = async {
-            let vcfg = build_backing_virtual_library_config(
-                list_id,
-                &input.source_library_ids,
-                &input.pinned_item_ids,
-                input.max_items,
-            );
-            let mut options = json!({});
-            VirtualLibraryConfig::write_into_library_options(&mut options, &vcfg);
-            let lib_id = emby_db::repo::libraries::insert(
-                &state.db,
-                &input.name,
-                &input.collection_type,
-                &json!([]),
-                &options,
-            )
+        let (list, lib_id) = LibraryAdminService::new(&state.db)
+            .create_managed_library(&new_list)
             .await?;
-            state
-                .media_cache
-                .cache_media_resource_kind(lib_id, MediaResourceKind::Library);
-            created_lib_id = Some(lib_id);
-            emby_db::repo::external_lists::set_targets(&state.db, list_id, Some(lib_id), None)
-                .await
-                .map_err(Into::into)
-        }
-        .await;
-        match target_result {
-            Ok(list) => list,
-            Err(error) => {
-                let _ = emby_db::repo::external_lists::delete(&state.db, list_id).await;
-                if let Some(lib_id) = created_lib_id {
-                    let _ = emby_db::repo::libraries::delete(&state.db, lib_id).await;
-                    state.media_cache.invalidate_media_resource_kind(lib_id);
-                }
-                return Err(error);
-            }
-        }
+        state
+            .media_cache
+            .cache_media_resource_kind(lib_id, MediaResourceKind::Library);
+        list
     };
 
     state.invalidate_all_visible_library_ids().await;
@@ -445,18 +395,14 @@ pub(super) async fn update_external_list(
     if let Some(lib_id) = existing.target_library_id
         && let Some(library) = emby_db::repo::libraries::get_by_id(&state.db, lib_id).await?
     {
-        let mut options = if library.options.is_object() {
-            library.options
-        } else {
-            json!({})
-        };
-        let vcfg = build_backing_virtual_library_config(
+        let mut options = library.options;
+        set_backing_rule(
+            &mut options,
             list_id,
             &input.source_library_ids,
             &input.pinned_item_ids,
             input.max_items,
-        );
-        VirtualLibraryConfig::write_into_library_options(&mut options, &vcfg);
+        )?;
         emby_db::repo::libraries::update_virtual_library(
             &state.db,
             lib_id,
@@ -514,18 +460,18 @@ pub(super) async fn delete_external_list(
     let list_id = parse_external_list_id(&id_str)?;
     let _sync_guard = emby_app::external_lists::lock_external_list_sync(list_id).await;
     let delete_target = q.delete_target.unwrap_or(true);
-    let deleted = emby_db::repo::external_lists::delete_with_collection_target(
-        &state.db,
-        list_id,
-        delete_target,
-    )
-    .await?
-    .ok_or_else(|| ApiError::NotFound(format!("External list {id_str} not found")))?;
+    let deleted = LibraryAdminService::new(&state.db)
+        .remove_external_list(list_id, delete_target)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("External list {id_str} not found")))?;
 
-    if delete_target && let Some(lib_id) = deleted.target_library_id {
-        let removed_images = emby_db::repo::libraries::delete(&state.db, lib_id).await?;
-        state.media_cache.invalidate_media_resource_kind(lib_id);
-        crate::routes::images::remove_unreferenced_image_paths(&state, &removed_images).await;
+    if let Some((id, image_paths)) = deleted.removed_library {
+        state
+            .library_removed(DeletedLibrary { id, image_paths })
+            .await;
+    } else {
+        state.invalidate_all_visible_library_ids().await;
+        state.media_cache.invalidate_media_read_cache().await;
     }
     if let Some(col_id) = deleted.removed_collection_id {
         state.media_cache.invalidate_media_resource_kind(col_id);
@@ -536,7 +482,6 @@ pub(super) async fn delete_external_list(
         .await;
     }
 
-    state.invalidate_all_visible_library_ids().await;
     Ok(StatusCode::NO_CONTENT)
 }
 

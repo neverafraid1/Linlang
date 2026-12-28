@@ -34,7 +34,7 @@ W0_DEPENDENCIES = {
     "emby-metadata": ("emby-core", "emby-db", "emby-scanner"),
     "emby-clouddrive": (),
     "emby-playback": ("emby-core", "emby-db", "emby-dto"),
-    "emby-catalog": ("emby-core",),
+    "emby-catalog": ("emby-core", "emby-db"),
     "emby-app": (
         "emby-catalog",
         "emby-clouddrive",
@@ -43,6 +43,7 @@ W0_DEPENDENCIES = {
         "emby-cover-render",
     ),
     "emby-api": (
+        "emby-catalog",
         "emby-playback",
         "emby-app", "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner",
         "emby-metadata", "emby-clouddrive",
@@ -1103,7 +1104,7 @@ jobs:
 
     def check_w1_workspace_edges(self, snapshot: dict) -> None:
         self.assertEqual(len(snapshot["production_packages"]), 13)
-        self.assertEqual(len(snapshot["production_edges"]), 39)
+        self.assertEqual(len(snapshot["production_edges"]), 41)
         self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
         integration = "emby-integration-tests"
         self.assertCountEqual(snapshot["test_packages"][integration], W0_TEST_DEPENDENCIES)
@@ -3015,7 +3016,7 @@ path = "external.rs"
 
         self.assertEqual(len(snapshot["production_packages"]), 13)
         self.assertCountEqual(snapshot["production_packages"], W0_DEPENDENCIES)
-        self.assertEqual(len(snapshot["production_edges"]), 39)
+        self.assertEqual(len(snapshot["production_edges"]), 41)
         self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
         audit = snapshot["manual_audit"]
         self.assertIsInstance(audit["limitations"], list)

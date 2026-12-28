@@ -292,6 +292,17 @@ pub(crate) async fn insert_on_orm<C: ConnectionTrait>(
     Ok(result.last_insert_id)
 }
 
+pub(super) async fn insert_reserved_on(
+    tx: &DatabaseTransaction,
+    id: i64,
+    name: &str,
+) -> DbResult<()> {
+    let mut model = new_collection(name, None, true);
+    model.id = Set(id);
+    Collections::insert(model).exec(tx).await.map_err(orm_err)?;
+    Ok(())
+}
+
 pub(crate) async fn resolve_ordered_unique_keys_orm(
     tx: &DatabaseTransaction,
     item_ids: &[i64],

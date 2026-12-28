@@ -84,11 +84,97 @@ pub async fn create_adopted_atomic(
     ordered_version_ids: &[i64],
 ) -> DbResult<i32> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let destination = CollectionDestination::Adopt(collection_id);
+    let rule = CollectionRule {
+        name,
+        overview,
+        update_overview,
+        collection_type,
+        config,
+        ordered_version_ids,
+    };
+    let matched_count = publish_on(&tx, destination, rule).await?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok(matched_count)
+}
+
+pub struct ReservedCollectionId(i64);
+
+pub enum CollectionDestination {
+    Adopt(i64),
+    Create(ReservedCollectionId),
+}
+
+impl CollectionDestination {
+    pub fn id(&self) -> i64 {
+        match self {
+            Self::Adopt(id) | Self::Create(ReservedCollectionId(id)) => *id,
+        }
+    }
+
+    /// The rule's deterministic random seed uses the final collection ID.
+    /// Reserve it before evaluation without publishing a row or holding locks.
+    pub async fn reserve(pool: &PgPool) -> DbResult<Self> {
+        let query = Query::select()
+            .expr(Expr::cust("nextval('public.emby_public_media_id_seq')"))
+            .take();
+        let id = crate::orm::fetch_optional_value(&orm_db(pool), &query)
+            .await?
+            .ok_or_else(|| crate::DbError::InternalError("Missing public collection ID".into()))?;
+        Ok(Self::Create(ReservedCollectionId(id)))
+    }
+}
+
+pub struct CollectionRule<'a> {
+    pub name: &'a str,
+    pub overview: Option<&'a str>,
+    pub update_overview: bool,
+    pub collection_type: &'a str,
+    pub config: &'a Value,
+    pub ordered_version_ids: &'a [i64],
+}
+
+/// The source library and destination collection cannot be observed half converted.
+pub async fn convert_virtual_library(
+    pool: &PgPool,
+    library_id: i64,
+    target: CollectionDestination,
+    rule: CollectionRule<'_>,
+) -> DbResult<Vec<String>> {
+    use crate::repo::libraries::{LibraryDeleteScope, delete_checked_on};
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let removed = delete_checked_on(&tx, library_id, LibraryDeleteScope::RuleConversion).await?;
+    publish_on(&tx, target, rule).await?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok(removed)
+}
+
+async fn publish_on(
+    tx: &sea_orm::DatabaseTransaction,
+    target: CollectionDestination,
+    rule: CollectionRule<'_>,
+) -> DbResult<i32> {
+    let collection_id = target.id();
+    let CollectionRule {
+        name,
+        overview,
+        update_overview,
+        collection_type,
+        config,
+        ordered_version_ids,
+    } = rule;
     // Acquire Tier 2a -> Tier 2c shared locks BEFORE Tier 3b collection FOR UPDATE lock.
-    let data_keys = collections::resolve_ordered_unique_keys_orm(&tx, ordered_version_ids).await?;
-    collections::lock_adoptable_global_collection_orm(&tx, collection_id).await?;
+    let data_keys = collections::resolve_ordered_unique_keys_orm(tx, ordered_version_ids).await?;
+    match target {
+        CollectionDestination::Adopt(_) => {
+            collections::lock_adoptable_global_collection_orm(tx, collection_id).await?;
+        }
+        CollectionDestination::Create(_) => {
+            collections::insert_reserved_on(tx, collection_id, name).await?
+        }
+    }
     collections::update_manual_metadata_orm(
-        &tx,
+        tx,
         collection_id,
         Some(name),
         overview,
@@ -118,8 +204,7 @@ pub async fn create_adopted_atomic(
         .map_err(|e| orm_err(DbErr::Custom(e.to_string())))?
         .to_owned();
     tx.execute(&insert).await.map_err(orm_err)?;
-    collections::replace_locked_collection_items_orm(&tx, collection_id, &data_keys).await?;
-    tx.commit().await.map_err(orm_err)?;
+    collections::replace_locked_collection_items_orm(tx, collection_id, &data_keys).await?;
     Ok(matched_count)
 }
 

@@ -29,6 +29,11 @@ use crate::{
     repo::{VisibilityPolicy, collections, locks::lock_id_exists, seaorm_visibility_condition},
 };
 
+mod targets;
+pub use targets::{
+    DeletedExternalList, delete, delete_with_targets, insert, insert_with_library, set_targets,
+};
+
 const INSERT_CHUNK_SIZE: usize = 200;
 
 #[derive(Debug, Clone)]
@@ -216,10 +221,6 @@ pub async fn get_by_target_collection_id(
     Ok(row.map(list_row))
 }
 
-pub async fn insert(pool: &PgPool, input: &NewExternalList<'_>) -> DbResult<ExternalListRow> {
-    insert_on(&orm_db(pool), input).await
-}
-
 /// Bind the list at insertion so a concurrent adoption cannot observe a partial target.
 pub async fn insert_with_collection(
     pool: &PgPool,
@@ -347,22 +348,6 @@ fn missing_list() -> crate::error::DbError {
     orm_err(DbErr::RecordNotFound("external list".into()))
 }
 
-pub async fn set_targets(
-    pool: &PgPool,
-    id: i64,
-    target_library_id: Option<i64>,
-    target_collection_id: Option<i64>,
-) -> DbResult<ExternalListRow> {
-    let patch = external_lists::ActiveModel {
-        target_library_id: Set(target_library_id),
-        target_collection_id: Set(target_collection_id),
-        ..Default::default()
-    };
-    update_on(&orm_db(pool), id, patch)
-        .await?
-        .ok_or_else(missing_list)
-}
-
 pub async fn update_name_by_target_library_id(
     pool: &PgPool,
     library_id: i64,
@@ -376,68 +361,6 @@ pub async fn update_name_by_target_library_id(
         .await
         .map_err(orm_err)?;
     Ok(result.rows_affected)
-}
-
-pub struct DeletedExternalList {
-    pub target_library_id: Option<i64>,
-    pub removed_collection_id: Option<i64>,
-    pub removed_collection_images: Vec<String>,
-}
-
-pub async fn delete(pool: &PgPool, id: i64) -> DbResult<bool> {
-    let result = ExternalLists::delete_by_id(id)
-        .exec(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
-    Ok(result.rows_affected > 0)
-}
-
-/// Atomically delete an external list and, when `delete_target` is true, its
-/// owned target collection under a single `FOR UPDATE` transaction so no
-/// concurrent re-adoption can slip between unbinding and collection deletion.
-pub async fn delete_with_collection_target(
-    pool: &PgPool,
-    id: i64,
-    delete_target: bool,
-) -> DbResult<Option<DeletedExternalList>> {
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let Some((target_library_id, target_collection_id)) = ExternalLists::find_by_id(id)
-        .select_only()
-        .columns([Col::TargetLibraryId, Col::TargetCollectionId])
-        .lock_exclusive()
-        .into_tuple::<(Option<i64>, Option<i64>)>()
-        .one(&tx)
-        .await
-        .map_err(orm_err)?
-    else {
-        tx.rollback().await.map_err(orm_err)?;
-        return Ok(None);
-    };
-    let locked_collection = if delete_target && let Some(col_id) = target_collection_id {
-        collections::lock_collection_orm(&tx, col_id).await?
-    } else {
-        None
-    };
-    ExternalLists::delete_by_id(id)
-        .exec(&tx)
-        .await
-        .map_err(orm_err)?;
-
-    let mut removed_collection_id = None;
-    let mut removed_collection_images = Vec::new();
-    if let Some(col_id) = locked_collection
-        && !collections::is_collection_managed_orm(&tx, col_id).await?
-    {
-        removed_collection_images = collections::delete_locked_orm(&tx, col_id).await?;
-        removed_collection_id = Some(col_id);
-    }
-
-    tx.commit().await.map_err(orm_err)?;
-    Ok(Some(DeletedExternalList {
-        target_library_id,
-        removed_collection_id,
-        removed_collection_images,
-    }))
 }
 
 fn non_empty_opt(value: Option<&str>) -> Option<String> {

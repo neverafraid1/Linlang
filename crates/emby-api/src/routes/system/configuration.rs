@@ -184,7 +184,7 @@ pub(super) async fn get_metadata_provider_settings(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<Json<emby_dto::admin::MetadataProviderSettings>> {
-    require_server_feature(&state, &auth, "ManageServer").await?;
+    require_server_feature(&state.accounts(), &auth, "ManageServer").await?;
     let settings = emby_db::repo::settings::get_all(&state.db).await?;
     let tmdb = configured_secret(&settings, "tmdb_api_key");
     let tvdb = configured_secret(&settings, "tvdb_api_key");
@@ -645,7 +645,7 @@ pub(super) async fn update_configuration(
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
 ) -> ApiResult<impl IntoResponse> {
-    require_server_feature(&state, &auth, "ManageServer").await?;
+    require_server_feature(&state.accounts(), &auth, "ManageServer").await?;
     let _config_guard = state.system_config_update_lock.lock().await;
 
     let staged = stage_configuration_updates(&state, &body)?;
@@ -760,7 +760,7 @@ pub(super) async fn get_config_section(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(key): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
-    require_server_feature(&state, &auth, "ReadServerConfiguration").await?;
+    require_server_feature(&state.accounts(), &auth, "ReadServerConfiguration").await?;
     Ok(Json(read_config_section(&state, &key).await?))
 }
 
@@ -770,7 +770,7 @@ pub(super) async fn update_config_section(
     Path(key): Path<String>,
     Json(body): Json<Value>,
 ) -> ApiResult<impl IntoResponse> {
-    require_server_feature(&state, &auth, "ManageServer").await?;
+    require_server_feature(&state.accounts(), &auth, "ManageServer").await?;
     let _config_guard = state.system_config_update_lock.lock().await;
 
     let defaults = config_section_defaults(&key).ok_or_else(|| ApiError::PlainText {

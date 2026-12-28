@@ -711,18 +711,6 @@ impl AppState {
         self.media_cache.invalidate_media_read_cache().await;
     }
 
-    pub async fn invalidate_user_authorization_cache(&self, user_id: Uuid) {
-        let authorization = self.authorization.invalidate_user(user_id);
-        tokio::join!(
-            biased;
-            self.session_cache.remove_cached_user_sessions(user_id),
-            authorization,
-        );
-        self.media_cache
-            .invalidate_user_media_read_cache(user_id)
-            .await;
-    }
-
     pub fn caches(&self) -> CacheInvalidation {
         CacheInvalidation {
             session_cache: self.session_cache.clone(),

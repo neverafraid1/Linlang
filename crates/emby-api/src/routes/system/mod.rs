@@ -463,7 +463,7 @@ async fn get_activity_log(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<ActivityLogQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    require_server_feature(&state, &auth, "ManageServer").await?;
+    require_server_feature(&state.accounts(), &auth, "ManageServer").await?;
     let start = q.start_index.unwrap_or(0).max(0);
     let limit = q.limit.map(|value| value.max(0));
     let min_date = q
@@ -510,7 +510,7 @@ async fn control_server(
     Extension(auth): Extension<AuthenticatedUser>,
     action: ServerControl,
 ) -> ApiResult<impl IntoResponse> {
-    require_server_feature(&state, &auth, "ManageServer").await?;
+    require_server_feature(&state.accounts(), &auth, "ManageServer").await?;
     if !state.request_server_control(action) {
         return Err(ApiError::PlainText {
             status: StatusCode::SERVICE_UNAVAILABLE,

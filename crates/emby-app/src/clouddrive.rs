@@ -1,4 +1,5 @@
 //! Adapter between playback decisions and the CloudDrive prefetch service.
+pub mod admin;
 use emby_clouddrive::CloudDriveService;
 use emby_playback::delivery::DirectPlayObserver;
 

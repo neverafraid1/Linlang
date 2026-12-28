@@ -140,7 +140,13 @@ pub(crate) async fn normalize_json_content_type(mut response: Response) -> Respo
 fn build_api_routes(state: &ApiState) -> Router<ApiState> {
     let libraries = state.library_admin();
     Router::new()
-        .merge(routes::users::router())
+        .merge(routes::users::router().with_state(state.users(
+            state.session_updates.clone(),
+            state.password_verification_gate.clone(),
+            state.login_rate_limiter.clone(),
+            state.scrobble.clone(),
+            state.webhooks.clone(),
+        )))
         .merge(routes::setup::router().with_state(state.accounts()))
         .merge(
             routes::sessions::router().with_state(routes::sessions::SessionRoutes {
@@ -176,7 +182,7 @@ fn build_api_routes(state: &ApiState) -> Router<ApiState> {
                 tasks: state.tasks.clone(),
             }),
         )
-        .merge(routes::clouddrive::router())
+        .merge(routes::clouddrive::router().with_state(state.cloud_admin(state.clouddrive.clone())))
         .merge(routes::direct_link::router())
         .merge(routes::posterizarr::router())
         .merge(
@@ -193,7 +199,7 @@ fn build_api_routes(state: &ApiState) -> Router<ApiState> {
             state.session_updates.clone(),
             state.transcode_manager.clone(),
         )))
-        .merge(routes::display::router())
+        .merge(routes::display::router().with_state(state.accounts()))
         .merge(routes::views::router())
         .merge(routes::media_info::router())
         .merge(routes::environment::router())

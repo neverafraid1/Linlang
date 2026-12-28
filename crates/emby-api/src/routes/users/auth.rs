@@ -2,7 +2,7 @@ use super::*;
 use axum::extract::ConnectInfo;
 use std::net::{IpAddr, SocketAddr};
 
-use emby_app::authentication::{self, LoginDeviceInfo, LoginError, LoginIdentity};
+use emby_app::authentication::{LoginDeviceInfo, LoginError, LoginIdentity};
 
 pub(super) fn login_query_value(query: &HashMap<String, String>, names: &[&str]) -> Option<String> {
     query.iter().find_map(|(key, value)| {
@@ -25,15 +25,6 @@ pub(super) fn stable_login_device_id(parts: &[Option<String>]) -> String {
         value.hash(&mut hasher);
     }
     format!("linlang-{:016x}", hasher.finish())
-}
-
-pub(super) fn stable_internal_device_id(value: &str) -> i64 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
-    let mut hasher = DefaultHasher::new();
-    value.hash(&mut hasher);
-    (hasher.finish() & 0x7fff_ffff) as i64
 }
 
 pub(super) fn login_device_info(
@@ -121,50 +112,6 @@ pub(super) fn login_device_info(
     }
 }
 
-pub(super) fn login_session_info_json(
-    state: &ApiState,
-    row: &emby_db::models::UserRow,
-    session_id: &str,
-    internal_device_id: i64,
-    device: &LoginDeviceInfo,
-) -> Value {
-    let device_name = device
-        .device_name
-        .clone()
-        .or_else(|| device.client_name.clone())
-        .unwrap_or_default();
-    json!({
-        "PlayState": {
-            "CanSeek": false,
-            "IsPaused": false,
-            "IsMuted": false,
-            "RepeatMode": "RepeatNone",
-            "SleepTimerMode": "None",
-            "SubtitleOffset": 0,
-            "Shuffle": false,
-            "PlaybackRate": 1
-        },
-        "AdditionalUsers": [],
-        "RemoteEndPoint": device.remote_end_point.clone().unwrap_or_default(),
-        "Protocol": "HTTP/1.1",
-        "PlayableMediaTypes": [],
-        "PlaylistIndex": 0,
-        "PlaylistLength": 0,
-        "Id": session_id,
-        "ServerId": state.config.server_id.clone(),
-        "UserId": row.id.simple().to_string(),
-        "UserName": row.name,
-        "Client": device.client_name.clone().unwrap_or_default(),
-        "LastActivityDate": emby_date(chrono::Utc::now()),
-        "DeviceName": device_name,
-        "InternalDeviceId": internal_device_id,
-        "DeviceId": device.device_id,
-        "ApplicationVersion": device.version.clone().unwrap_or_default(),
-        "SupportedCommands": [],
-        "SupportsRemoteControl": false
-    })
-}
-
 fn login_rate_limit_error(retry_after: std::time::Duration) -> ApiError {
     let retry_after_secs = retry_after.as_secs().max(1);
     ApiError::TooManyRequests {
@@ -176,13 +123,13 @@ fn login_rate_limit_error(retry_after: std::time::Duration) -> ApiError {
 }
 
 async fn resolve_login_client(
-    state: &ApiState,
+    state: &Users,
     headers: &HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<(Option<String>, Option<IpAddr>)> {
     let peer_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
     let (client_ip, is_lan) =
-        crate::access::resolve_client_network_checked(&state.accounts(), headers, peer_ip).await?;
+        crate::access::resolve_client_network_checked(&state.accounts, headers, peer_ip).await?;
     let remote_end_point = client_ip.map(|ip| ip.to_string());
     let rate_limit_ip = client_ip.filter(|_| !is_lan);
     Ok((remote_end_point, rate_limit_ip))
@@ -209,7 +156,7 @@ fn login_error(error: LoginError, id: Option<&str>) -> ApiError {
 }
 
 async fn authenticate(
-    state: ApiState,
+    state: Users,
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     query: HashMap<String, String>,
@@ -229,40 +176,14 @@ async fn authenticate(
     let (remote, rate_limit_ip) = resolve_login_client(&state, &headers, connect_info).await?;
     let device = login_device_info(&headers, &query, remote);
     let password = body.pw.or(body.password).unwrap_or_default();
-    let permit = state.acquire_password_verification_permit().await?;
-    state.jobs.clone().run_owned(async move {
-        let mut account_key = String::new();
-        let result = authentication::authenticate(
-            &state.accounts(), identity, password, &device, permit,
-            |key| {
-                key.clone_into(&mut account_key);
-                rate_limit_ip.map_or(Ok(()), |ip| state.login_rate_limiter.check(ip, key))
-            },
-        ).await;
-        if let Some(ip) = rate_limit_ip {
-            match &result {
-                Ok(_) => state.login_rate_limiter.record_success(ip, &account_key),
-                Err(LoginError::Service(_) | LoginError::Limited(_)) => {}
-                Err(_) => state.login_rate_limiter.record_failure(ip, &account_key),
-            }
-        }
-        let login = result.map_err(|error| login_error(error, user_id.as_deref()))?;
-        state.invalidate_active_sessions_snapshot();
-        let internal_device_id = login.session.internal_device_id
-            .unwrap_or_else(|| stable_internal_device_id(&device.device_id));
-        let fields = UserFields::Private { subtitle_mode: login.subtitle_mode };
-        let image = login.primary_image.map(UserPrimaryImage::from);
-        Ok(Json(json!({
-            "User": user_row_to_emby_json(&login.user, &state.config.server_id, &fields, image.as_ref()),
-            "SessionInfo": login_session_info_json(&state, &login.user, &login.session.session_id, internal_device_id, &device),
-            "AccessToken": login.session.token,
-            "ServerId": state.config.server_id.clone()
-        })))
-    }).await
+    users::login(state, identity, password, device, rate_limit_ip)
+        .await
+        .map(Json)
+        .map_err(|error| login_error(error, user_id.as_deref()))
 }
 
 pub(super) async fn authenticate_by_name(
-    State(state): State<ApiState>,
+    State(state): State<Users>,
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(query): Query<HashMap<String, String>>,
@@ -272,26 +193,16 @@ pub(super) async fn authenticate_by_name(
 }
 
 pub(super) async fn logout(
-    State(state): State<ApiState>,
+    State(state): State<Users>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<impl IntoResponse> {
-    state
-        .jobs
-        .clone()
-        .run_owned(async move {
-            let result =
-                emby_db::repo::sessions::logout_by_access_token(&state.db, &auth.token).await;
-            state.invalidate_active_sessions_snapshot();
-            state.session_cache.remove_cached_session(&auth.token).await;
-            result?;
-            Ok(StatusCode::NO_CONTENT)
-        })
-        .await
+    users::logout(state, auth.token).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// POST /Users/{user_id}/Authenticate — 通过 user_id 认证（与 AuthenticateByName 等价）
 pub(super) async fn authenticate_user_by_id(
-    State(state): State<ApiState>,
+    State(state): State<Users>,
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(query): Query<HashMap<String, String>>,

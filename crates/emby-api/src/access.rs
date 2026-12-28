@@ -33,7 +33,7 @@ pub(crate) fn require_user_scope(
 }
 
 pub(crate) async fn require_server_feature(
-    state: &ApiState,
+    state: &Accounts,
     auth: &AuthenticatedUser,
     feature: &str,
 ) -> ApiResult<()> {
@@ -41,7 +41,6 @@ pub(crate) async fn require_server_feature(
         return Ok(());
     }
     let name = state
-        .accounts()
         .user_name(auth.user_id)
         .await?
         .unwrap_or_else(|| "Unknown".into());

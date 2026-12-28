@@ -10,14 +10,16 @@ use emby_core::{
 };
 use emby_db::{
     models::UserRow,
-    repo::{images, sessions, users},
+    repo::{images, sessions, users as user_repo},
 };
 use serde_json::Value;
 use std::time::Duration;
 use uuid::Uuid;
 pub mod devices;
 pub mod keys;
+pub mod limits;
 mod token;
+pub mod users;
 pub use token::{RequestDeviceInfo, TokenError, device_is_disabled};
 #[derive(Clone)]
 pub struct Accounts {
@@ -161,7 +163,7 @@ pub async fn authenticate(
     let account = match identity {
         LoginIdentity::Name(name) => {
             check_account(&name.to_lowercase()).map_err(LoginError::Limited)?;
-            let Some(row) = users::get_by_name(&state.db, &name).await? else {
+            let Some(row) = user_repo::get_by_name(&state.db, &name).await? else {
                 // Match the cost of rejecting an existing username.
                 verify_password_off_thread(permit, password, None).await?;
                 device.emit(state, UserWebhookKind::AuthenticationFailed, None, &name);
@@ -171,7 +173,7 @@ pub async fn authenticate(
         }
         LoginIdentity::Id(id, supplied) => {
             check_account(&id.simple().to_string()).map_err(LoginError::Limited)?;
-            let Some(row) = users::get_by_id(&state.db, id).await? else {
+            let Some(row) = user_repo::get_by_id(&state.db, id).await? else {
                 device.emit(
                     state,
                     UserWebhookKind::AuthenticationFailed,
@@ -268,12 +270,12 @@ async fn verify_and_issue(
     let context = state.activity_log().activity_context().await?;
     let epoch = state.session_cache.auth_cache_epoch();
     let tx = emby_db::begin_tx(&state.db).await?;
-    let mut user = users::lock_for_login(&tx, account.id)
+    let mut user = user_repo::lock_for_login(&tx, account.id)
         .await?
         .ok_or(LoginError::InvalidPassword)?;
     validate_login(&user, account, device)?;
     let initialized = initialize_provider(&mut user.policy)?;
-    users::touch_login_tx(&tx, user.id, initialized.then_some(&user.policy)).await?;
+    user_repo::touch_login_tx(&tx, user.id, initialized.then_some(&user.policy)).await?;
     let session = sessions::login_tx(
         &tx,
         &user,
@@ -343,6 +345,19 @@ async fn publish_login(
     }
 }
 
+impl Accounts {
+    pub async fn invalidate_user_authorization_cache(&self, user_id: Uuid) {
+        let authorization = self.authorization.invalidate_user(user_id);
+        tokio::join!(
+            biased;
+            self.session_cache.remove_cached_user_sessions(user_id),
+            authorization,
+        );
+        self.media_cache
+            .invalidate_user_media_read_cache(user_id)
+            .await;
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

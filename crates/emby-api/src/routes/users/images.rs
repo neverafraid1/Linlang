@@ -3,7 +3,7 @@ use super::*;
 /// GET/HEAD /Users/{user_id}/Images/{image_type} — 获取用户头像
 pub(super) async fn get_user_image(
     method: axum::http::Method,
-    State(state): State<ApiState>,
+    State(state): State<Users>,
     Extension(_auth): Extension<AuthenticatedUser>,
     Path((user_id_str, image_type)): Path<(String, String)>,
 ) -> axum::response::Response {
@@ -19,7 +19,7 @@ pub(super) async fn get_user_image(
 
 pub(super) async fn get_user_image_by_index(
     method: axum::http::Method,
-    State(state): State<ApiState>,
+    State(state): State<Users>,
     Extension(_auth): Extension<AuthenticatedUser>,
     Path((user_id_str, image_type, index)): Path<(String, String, i32)>,
 ) -> axum::response::Response {
@@ -34,7 +34,7 @@ pub(super) async fn get_user_image_by_index(
 }
 
 pub(super) async fn serve_user_image(
-    state: &ApiState,
+    state: &Users,
     user_id_str: &str,
     image_type: &str,
     index: i32,
@@ -44,17 +44,10 @@ pub(super) async fn serve_user_image(
         Ok(u) => u,
         Err(_) => return (StatusCode::BAD_REQUEST, "Invalid user ID").into_response(),
     };
-    let user_name = match emby_db::repo::users::get_name_by_id(&state.db, uid).await {
-        Ok(name) => name,
-        Err(error) => return crate::ApiError::from(error).into_response(),
+    let (user_name, row) = match users::avatar(state, uid, image_type, index).await {
+        Ok(data) => data,
+        Err(error) => return ApiError::from(error).into_response(),
     };
-
-    // 从 user_images 表查找用户头像
-    let row = match emby_db::repo::images::get_user_image(&state.db, uid, image_type, index).await {
-        Ok(row) => row,
-        Err(error) => return crate::ApiError::from(error).into_response(),
-    };
-
     match row {
         Some(img) => {
             let mime = img
@@ -117,7 +110,7 @@ pub(super) fn user_image_not_found_response(
 
 /// POST /Users/{user_id}/Images/{image_type} — 上传用户头像
 pub(super) async fn upload_user_image(
-    State(state): State<ApiState>,
+    State(state): State<Users>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, image_type)): Path<(String, String)>,
     body: axum::body::Bytes,
@@ -126,7 +119,7 @@ pub(super) async fn upload_user_image(
 }
 
 pub(super) async fn upload_user_image_by_index(
-    State(state): State<ApiState>,
+    State(state): State<Users>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, image_type, index)): Path<(String, String, i32)>,
     body: axum::body::Bytes,
@@ -135,7 +128,7 @@ pub(super) async fn upload_user_image_by_index(
 }
 
 pub(super) async fn save_user_image(
-    state: &ApiState,
+    state: &Users,
     auth: &AuthenticatedUser,
     user_id_str: &str,
     image_type: &str,
@@ -148,7 +141,9 @@ pub(super) async fn save_user_image(
             "Cannot upload another user's image".into(),
         ));
     }
-    emby_db::repo::users::get_by_id(&state.db, uid)
+    state
+        .accounts
+        .user_name(uid)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("User {user_id_str} not found")))?;
     // Emby 4.9 accepts this compatibility upload but does not expose a user image
@@ -160,7 +155,7 @@ pub(super) async fn save_user_image(
 
 /// DELETE /Users/{user_id}/Images/{image_type} — 删除用户头像
 pub(super) async fn delete_user_image(
-    State(state): State<ApiState>,
+    State(state): State<Users>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, image_type)): Path<(String, String)>,
 ) -> ApiResult<impl IntoResponse> {
@@ -168,7 +163,7 @@ pub(super) async fn delete_user_image(
 }
 
 pub(super) async fn delete_user_image_by_index(
-    State(state): State<ApiState>,
+    State(state): State<Users>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, image_type, index)): Path<(String, String, i32)>,
 ) -> ApiResult<impl IntoResponse> {
@@ -176,7 +171,7 @@ pub(super) async fn delete_user_image_by_index(
 }
 
 pub(super) async fn delete_user_image_inner(
-    state: &ApiState,
+    state: &Users,
     auth: &AuthenticatedUser,
     user_id_str: &str,
     image_type: &str,
@@ -188,8 +183,6 @@ pub(super) async fn delete_user_image_inner(
             "Cannot delete another user's image".into(),
         ));
     }
-    let paths =
-        emby_db::repo::images::delete_user_images(&state.db, uid, image_type, index).await?;
-    emby_app::image_store::remove_unreferenced_image_paths(&state.image_store(), &paths).await;
+    users::delete_avatar(state, uid, image_type, index).await?;
     Ok(StatusCode::NO_CONTENT)
 }

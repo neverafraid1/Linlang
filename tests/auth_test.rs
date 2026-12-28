@@ -1083,6 +1083,7 @@ async fn test_last_active_administrator_cannot_be_deleted_demoted_or_disabled() 
                 200
             );
             assert!(app.state.session_cache.cached_session(&removed_token).await.is_some());
+            assert_password_reset_ownership(&app,&pool).await;
             sqlx::query(
                 "ALTER TABLE activity_log ADD CONSTRAINT fail_delete_audit \
                  CHECK (type <> 'user.deleted') NOT VALID",
@@ -1360,4 +1361,57 @@ async fn linlang_atomic_user_creation_and_private_collection_cascade_on_user_del
         remaining_img.is_none(),
         "deleting user {user_uuid} must also delete polymorphic Collection image rows"
     );
+}
+
+// The surrounding test supplies a database dedicated to this app. Its rollback
+// probe has left an invalid PIN record which must never be silently replaced.
+async fn assert_password_reset_ownership(app: &TestApp, pool: &sqlx::PgPool) {
+    use emby_db::repo::settings;
+    use serde_json::{Value, json};
+    let key = "forgot_password_pin";
+    let (first, _, _) = app.create_and_login_user(pool, "reset-first", false).await;
+    let (second, _, _) = app.create_and_login_user(pool, "reset-second", false).await;
+    let issue = |name: &str| {
+        app.post("/Users/ForgotPassword")
+            .json(&json!({"EnteredUsername":name}))
+            .send()
+    };
+    let redeem = |pin: &str| {
+        app.post("/Users/ForgotPassword/Pin")
+            .json(&json!({"Pin":pin}))
+            .send()
+    };
+    assert_eq!(issue("reset-first").await.unwrap().status(), 500);
+    assert_eq!(redeem("123456").await.unwrap().status(), 500);
+    assert_eq!(
+        settings::get(pool, key).await.unwrap().as_deref(),
+        Some("single-use")
+    );
+    settings::apply_batch(pool, &[(key, None)]).await.unwrap();
+    let (a, b) = tokio::join!(issue("reset-first"), issue("reset-second"));
+    assert_eq!(a.unwrap().status(), 200);
+    assert_eq!(b.unwrap().status(), 200);
+    let record: Value =
+        serde_json::from_str(&settings::get(pool, key).await.unwrap().unwrap()).unwrap();
+    let owner = uuid::Uuid::parse_str(record["UserIds"][0].as_str().unwrap()).unwrap();
+    assert!(owner == first || owner == second);
+    let pin = record["Pin"].as_str().unwrap();
+    let file = app.state.config.data_dir.join("passwordreset.txt");
+    assert_eq!(
+        tokio::fs::read_to_string(&file)
+            .await
+            .unwrap()
+            .lines()
+            .next(),
+        Some(format!("Linlang password reset PIN: {pin}").as_str())
+    );
+    let (a, b) = tokio::join!(redeem(pin), redeem(pin));
+    let a = a.unwrap().json::<Value>().await.unwrap();
+    let b = b.unwrap().json::<Value>().await.unwrap();
+    assert_ne!(
+        a["Success"].as_bool().unwrap(),
+        b["Success"].as_bool().unwrap()
+    );
+    assert!(!file.try_exists().unwrap());
+    assert!(settings::get(pool, key).await.unwrap().is_none());
 }

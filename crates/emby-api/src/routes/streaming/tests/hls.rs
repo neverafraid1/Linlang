@@ -163,7 +163,10 @@ async fn hls_playlist_refresh_and_segment_fetch_with_media_source_id_avoid_db_qu
     assert!(tm.has_hls_session("ps-hot"));
 
     // A failed DB lookup during revalidation is not an authorization denial.
-    state.invalidate_user_authorization_cache(user_id).await;
+    state
+        .accounts()
+        .invalidate_user_authorization_cache(user_id)
+        .await;
     let req = axum::http::Request::get(format!("/Videos/99/hls1/main/{seg_name}"))
         .body(Body::empty())
         .unwrap();
@@ -526,7 +529,10 @@ async fn copy_copy_remux_enforces_enable_playback_remuxing_and_head_hls_never_sp
 
     // 3. Advance `visible_library_ids_epoch` by revoking `EnableMediaPlayback` and fetch segment
     //    WITHOUT `MediaSourceId`: fallback must deny with 403 and clean up the HLS session!
-    state.invalidate_user_authorization_cache(user_id).await;
+    state
+        .accounts()
+        .invalidate_user_authorization_cache(user_id)
+        .await;
     state
         .authorization
         .cache_user_policy(

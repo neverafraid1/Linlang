@@ -378,7 +378,6 @@ fn disabled_user_response() -> Response {
         .into_response()
 }
 
-pub(crate) use emby_app::authentication::user_is_disabled;
 #[cfg(test)]
 use emby_app::authentication::user_policy_allows_device;
 

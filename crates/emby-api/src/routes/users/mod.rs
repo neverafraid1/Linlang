@@ -9,9 +9,11 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use emby_core::webhook::UserWebhookKind;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+
+use serde::Deserialize;
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use std::collections::HashMap;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
@@ -21,26 +23,25 @@ use crate::middleware::auth::{
     AuthenticatedUser, DEVICE_ACCESS_DENIED_MESSAGE, parse_emby_auth_headers,
 };
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
-use crate::state::ApiState;
-use emby_catalog::presentation::emby_date;
+use emby_app::authentication::users::{self, CreateLinlangUserBody, CreateUserBody, Users};
+
 use emby_dto::user::AuthenticateUserByName;
 
 mod auth;
 mod crud;
 mod images;
-mod policy;
 
 #[cfg(test)]
 mod tests;
 
 use auth::*;
 use crud::*;
+#[cfg(test)]
+pub(crate) use emby_app::user_helpers::{
+    default_user_configuration, default_user_policy, password_hash_for,
+};
 use images::*;
-use policy::*;
-
-pub(crate) use policy::{default_user_configuration, default_user_policy, password_hash_for};
-
-pub fn router() -> Router<ApiState> {
+pub fn router() -> Router<Users> {
     Router::new()
         .route("/Users", get(get_users))
         .route("/Users/Public", get(get_public_users))

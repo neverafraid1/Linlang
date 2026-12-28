@@ -19,12 +19,12 @@ use uuid::Uuid;
 use crate::access::{authorized_item_path_user_id, parse_emby_path_user_id};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::routes::ensure_json_object;
-use crate::state::ApiState;
+use emby_app::authentication::Accounts;
 
 const DISPLAY_PREFERENCES_KEY: &str = "DisplayPreferences";
 const EMBY_DISPLAY_PREFERENCES_KEY: &str = "__emby__";
 
-pub fn router() -> Router<ApiState> {
+pub fn router() -> Router<Accounts> {
     Router::new()
         .route(
             "/DisplayPreferences/{id}",
@@ -71,18 +71,14 @@ fn display_storage_key<'a>(id: &'a str, client: &str) -> &'a str {
     }
 }
 
-fn display_response_id(state: &ApiState, id: &str, client: Option<&str>) -> String {
+fn display_response_id(state: &Accounts, id: &str, client: Option<&str>) -> String {
     // Emby Web keeps one server-wide preferences record.  It deliberately
     // reports that opaque record id for every requested item. Other clients
     // keep the requested display-preference id unchanged.
     if client.is_some_and(|value| value.eq_ignore_ascii_case("emby")) {
         Uuid::new_v5(
             &Uuid::NAMESPACE_OID,
-            format!(
-                "linlang:display-preferences:emby:{}",
-                state.config.server_id
-            )
-            .as_bytes(),
+            format!("linlang:display-preferences:emby:{}", state.server_id()).as_bytes(),
         )
         .simple()
         .to_string()
@@ -137,7 +133,7 @@ fn string_map(value: Option<&Value>) -> Map<String, Value> {
 }
 
 fn display_preferences_response(
-    state: &ApiState,
+    state: &Accounts,
     configuration: &Value,
     id: &str,
     client: Option<&str>,
@@ -212,18 +208,13 @@ fn display_preferences_user_id(
 }
 
 async fn get_display_preferences(
-    State(state): State<ApiState>,
+    State(state): State<Accounts>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(query): Query<DisplayPrefsQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let configuration = match display_preferences_user_id(&auth, query.user_id.as_deref())? {
-        Some(user_id) => {
-            emby_db::repo::users::get_by_id(&state.db, user_id)
-                .await?
-                .ok_or_else(|| ApiError::NotFound(format!("User {user_id} not found")))?
-                .configuration
-        }
+        Some(user_id) => state.configuration(user_id).await?,
         None => json!({}),
     };
     Ok(Json(display_preferences_response(
@@ -241,7 +232,7 @@ fn ensure_object_entry<'a>(value: &'a mut Value, key: &str) -> &'a mut Value {
 }
 
 async fn update_display_preferences(
-    State(state): State<ApiState>,
+    State(state): State<Accounts>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(query): Query<DisplayPrefsQuery>,
@@ -267,32 +258,27 @@ async fn update_display_preferences(
             .unwrap_or("Ascending"),
     });
     let client_key = canonical_client_key(client).to_string();
-    let updated =
-        emby_db::repo::users::update_configuration_with(&state.db, user_id, move |configuration| {
+    state
+        .edit_configuration(user_id, move |configuration| {
             let preferences = ensure_object_entry(configuration, DISPLAY_PREFERENCES_KEY);
             let by_id = ensure_object_entry(preferences, &storage_key);
             ensure_json_object(by_id).insert(client_key, stored);
         })
         .await?;
-    if !updated {
-        return Err(ApiError::NotFound(format!("User {user_id} not found")));
-    }
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn get_user_settings(
-    State(state): State<ApiState>,
+    State(state): State<Accounts>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     let user_id = user_settings_target_user_id(&auth, &user_id)?;
-    let row = emby_db::repo::users::get_by_id(&state.db, user_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("User {user_id} not found")))?;
+    let configuration = state.configuration(user_id).await?;
     // Emby's legacy UserSettings dictionary is the Emby Web display
     // preference record's CustomPrefs map, not a separate configuration blob.
     Ok(Json(Value::Object(string_map(
-        stored_display_preferences(&row.configuration, "usersettings", "emby")
+        stored_display_preferences(&configuration, "usersettings", "emby")
             .and_then(|preferences| preferences.get("CustomPrefs")),
     ))))
 }
@@ -319,7 +305,7 @@ fn user_setting_value(value: &Value) -> String {
 }
 
 async fn partial_update_user_settings(
-    State(state): State<ApiState>,
+    State(state): State<Accounts>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id): Path<String>,
     Json(body): Json<Value>,
@@ -329,8 +315,8 @@ async fn partial_update_user_settings(
         status: StatusCode::BAD_REQUEST,
         message: "Expected configuration type is UserSettings".into(),
     })?;
-    let updated =
-        emby_db::repo::users::update_configuration_with(&state.db, user_id, |configuration| {
+    state
+        .edit_configuration(user_id, |configuration| {
             let preferences = ensure_object_entry(configuration, DISPLAY_PREFERENCES_KEY);
             let emby_preferences = ensure_object_entry(preferences, EMBY_DISPLAY_PREFERENCES_KEY);
             let emby_preferences = ensure_object_entry(emby_preferences, "emby");
@@ -340,9 +326,6 @@ async fn partial_update_user_settings(
             }
         })
         .await?;
-    if !updated {
-        return Err(ApiError::NotFound(format!("User {user_id} not found")));
-    }
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -1,45 +1,20 @@
 //! CloudDrive2 Emby-compatible `/CloudDrive/*` routes and Linlang admin
 //! configuration/diagnostic endpoints.
 
-use crate::error::{ApiError, ApiResult};
+use crate::error::ApiResult;
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{Extension, RawQuery, State},
     routing::{get, post},
 };
-use emby_clouddrive::{
-    CLOUDDRIVE_SETTING_KEY, ChangeMonitorStatusDto, CloudAccountsDto, CloudDriveConfig,
-    CloudDriveInfoDto, CloudDriveService, DirectPlaybackResultDto, NotifyFolderResultDto,
-    PathMapping, PathMappingsDto, PrefetchStatusDto, ResolveResultDto, TestConnectionResult,
-};
-use emby_core::linlang_version;
-use emby_dto::admin::clouddrive::CloudDrivePathMapping;
 use emby_dto::admin::{CloudDriveConfigView, CloudDriveTestResult, UpdateCloudDriveConfigPayload};
 use serde_json::Value;
 
 use crate::access::require_admin;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::state::ApiState;
-
-#[derive(Clone)]
-struct CloudDriveState {
-    pool: emby_db::PgPool,
-    service: std::sync::Arc<emby_clouddrive::CloudDriveService>,
-}
-
-impl axum::extract::FromRef<ApiState> for CloudDriveState {
-    fn from_ref(state: &ApiState) -> Self {
-        Self {
-            pool: state.db.clone(),
-            service: state.clouddrive.clone(),
-        }
-    }
-}
-
-const EMBY_SERVER_KIND: &str = "Emby";
-
-pub fn router() -> Router<ApiState> {
+use emby_app::clouddrive::admin::CloudDriveAdmin;
+pub fn router() -> Router<CloudDriveAdmin> {
     Router::new()
         // 8 official Emby-compatible CloudDrive2 plugin endpoints ([Authenticated])
         .route("/CloudDrive/Info", get(get_info))
@@ -59,57 +34,6 @@ pub fn router() -> Router<ApiState> {
             get(get_config).post(post_config),
         )
         .route("/Linlang/CloudDrive/Test", post(test_connection))
-}
-
-fn config_view(cfg: &CloudDriveConfig) -> CloudDriveConfigView {
-    CloudDriveConfigView {
-        cloud_drive_url: cfg.cloud_drive_url.clone(),
-        has_api_token: !cfg.api_token.is_empty(),
-        username: cfg.username.clone(),
-        has_password: !cfg.password.is_empty(),
-        enable_library_refresh: cfg.enable_library_refresh,
-        enable_playback_prefetch: cfg.enable_playback_prefetch,
-        prefetch_head_megabytes: cfg.prefetch_head_megabytes,
-        path_prefix_overrides: cfg.path_prefix_overrides.clone(),
-    }
-}
-
-fn mapping_dto(value: PathMapping) -> CloudDrivePathMapping {
-    CloudDrivePathMapping {
-        server_prefix: value.server_prefix,
-        cloud_path: value.cloud_path,
-        is_mounted: value.is_mounted,
-        local_mount: value.local_mount,
-        read_only: value.read_only,
-    }
-}
-
-fn test_result_dto(value: TestConnectionResult) -> CloudDriveTestResult {
-    CloudDriveTestResult {
-        ok: value.ok,
-        connected: value.connected,
-        authenticated: value.authenticated,
-        system_ready: value.system_ready,
-        account_name: value.account_name,
-        mount_count: value.mount_count,
-        mappings: value.mappings.into_iter().map(mapping_dto).collect(),
-        error: value.error,
-    }
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "PascalCase")]
-struct PathMappingsResponse {
-    mappings: Vec<CloudDrivePathMapping>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-}
-
-fn mappings_response(value: PathMappingsDto) -> PathMappingsResponse {
-    PathMappingsResponse {
-        mappings: value.mappings.into_iter().map(mapping_dto).collect(),
-        error: value.error,
-    }
 }
 
 /// Case-insensitive Emby query parameter extractor supporting form `+` decoding,
@@ -139,61 +63,6 @@ pub(crate) fn parse_bool_flag(value: &str) -> Option<bool> {
     }
 }
 
-/// Merge an incoming admin config patch over the current config, preserving
-/// stored secrets when omitted (unless the target service origin changed) and
-/// validating non-empty URLs.
-pub(crate) fn merge_config_update(
-    current: &CloudDriveConfig,
-    patch: UpdateCloudDriveConfigPayload,
-) -> Result<CloudDriveConfig, String> {
-    use emby_clouddrive::config::{MAX_PREFETCH_HEAD_MEGABYTES, MIN_PREFETCH_HEAD_MEGABYTES};
-
-    // Normalize only submitted fields. Omitted values come from the validated row.
-    let mut next = current.clone();
-    let mut origin_changed = false;
-    if let Some(url) = patch.cloud_drive_url {
-        next.cloud_drive_url = url.trim().to_owned();
-        if next.is_configured() {
-            next.cloud_drive_url = next.normalized_url()?;
-        }
-        if current.is_configured() && next.url_origin() != current.url_origin() {
-            origin_changed = true;
-        }
-    }
-    if patch.clear_api_token == Some(true) {
-        next.api_token.clear();
-    } else if let Some(token) = patch.api_token {
-        next.api_token = token.trim().to_owned();
-    } else if origin_changed {
-        next.api_token.clear();
-    }
-    if let Some(username) = patch.username {
-        next.username = username.trim().to_owned();
-    }
-    if patch.clear_password == Some(true) {
-        next.password.clear();
-    } else if let Some(password) = patch.password {
-        next.password = password;
-    } else if origin_changed {
-        next.password.clear();
-    }
-    if let Some(enable_refresh) = patch.enable_library_refresh {
-        next.enable_library_refresh = enable_refresh;
-    }
-    if let Some(enable_prefetch) = patch.enable_playback_prefetch {
-        next.enable_playback_prefetch = enable_prefetch;
-    }
-    if let Some(head_mb) = patch.prefetch_head_megabytes {
-        next.prefetch_head_megabytes =
-            head_mb.clamp(MIN_PREFETCH_HEAD_MEGABYTES, MAX_PREFETCH_HEAD_MEGABYTES);
-    }
-    if let Some(overrides) = patch.path_prefix_overrides {
-        next.path_prefix_overrides = overrides.trim().to_owned();
-    }
-
-    Ok(next)
-}
-
 fn parse_optional_json(body: &Bytes) -> Option<Value> {
     if body.is_empty() {
         return None;
@@ -219,98 +88,68 @@ fn json_bool_ci(value: &Value, key: &str) -> Option<bool> {
 }
 
 async fn get_info(
-    State(state): State<CloudDriveState>,
+    State(state): State<CloudDriveAdmin>,
     Extension(_auth): Extension<AuthenticatedUser>,
-) -> Json<CloudDriveInfoDto> {
-    Json(
-        state
-            .service
-            .get_info(linlang_version(), EMBY_SERVER_KIND)
-            .await,
-    )
+) -> Json<impl serde::Serialize> {
+    Json(state.info().await)
 }
 
 async fn get_path_mappings(
-    State(state): State<CloudDriveState>,
+    State(state): State<CloudDriveAdmin>,
     Extension(_auth): Extension<AuthenticatedUser>,
-) -> Json<PathMappingsResponse> {
-    Json(mappings_response(state.service.get_path_mappings().await))
+) -> Json<impl serde::Serialize> {
+    Json(state.mappings().await)
 }
 
 async fn get_clouds(
-    State(state): State<CloudDriveState>,
+    State(state): State<CloudDriveAdmin>,
     Extension(_auth): Extension<AuthenticatedUser>,
-) -> Json<CloudAccountsDto> {
-    Json(state.service.get_cloud_accounts().await)
+) -> Json<impl serde::Serialize> {
+    Json(state.accounts().await)
 }
 
 async fn resolve_path(
-    State(state): State<CloudDriveState>,
+    State(state): State<CloudDriveAdmin>,
     Extension(_auth): Extension<AuthenticatedUser>,
     RawQuery(raw_query): RawQuery,
-) -> Json<ResolveResultDto> {
+) -> Json<impl serde::Serialize> {
     let path = extract_query_param(raw_query.as_deref(), "path").unwrap_or_default();
-    Json(state.service.resolve_path(&path).await)
-}
-
-fn redact_monitor_status(
-    mut status: ChangeMonitorStatusDto,
-    is_admin: bool,
-) -> ChangeMonitorStatusDto {
-    if !is_admin {
-        status.recent.clear();
-        status.last_error = None;
-    }
-    status
-}
-
-fn redact_prefetch_status(mut status: PrefetchStatusDto, is_admin: bool) -> PrefetchStatusDto {
-    if !is_admin {
-        status.recent.clear();
-        status.last_error = None;
-    }
-    status
+    Json(state.resolve(&path).await)
 }
 
 async fn get_status(
-    State(state): State<CloudDriveState>,
+    State(state): State<CloudDriveAdmin>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> Json<ChangeMonitorStatusDto> {
-    Json(redact_monitor_status(
-        state.service.monitor_status(),
-        auth.is_admin,
-    ))
+) -> Json<impl serde::Serialize> {
+    Json(state.monitor(auth.is_admin))
 }
 
 async fn get_prefetch_status(
-    State(state): State<CloudDriveState>,
+    State(state): State<CloudDriveAdmin>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> Json<PrefetchStatusDto> {
-    Json(redact_prefetch_status(
-        state.service.prefetch_status(),
-        auth.is_admin,
-    ))
+) -> Json<impl serde::Serialize> {
+    Json(state.prefetch(auth.is_admin))
 }
 
 async fn notify_folder_changed(
-    State(state): State<CloudDriveState>,
+    State(state): State<CloudDriveAdmin>,
     Extension(_auth): Extension<AuthenticatedUser>,
     RawQuery(raw_query): RawQuery,
     body: Bytes,
-) -> Json<NotifyFolderResultDto> {
+) -> Json<impl serde::Serialize> {
     let json_body = parse_optional_json(&body);
     let path = extract_query_param(raw_query.as_deref(), "path")
         .or_else(|| json_body.as_ref().and_then(|v| json_string_ci(v, "path")))
         .unwrap_or_default();
-    Json(state.service.notify_folder_changed(&path).await)
+    Json(state.notify(&path).await)
 }
 
 async fn playback_direct(
-    State(state): State<CloudDriveState>,
+    State(state): State<CloudDriveAdmin>,
     Extension(auth): Extension<AuthenticatedUser>,
     RawQuery(raw_query): RawQuery,
     body: Bytes,
-) -> Json<DirectPlaybackResultDto> {
+) -> Json<impl serde::Serialize> {
     let json_body = parse_optional_json(&body);
     let path = extract_query_param(raw_query.as_deref(), "path")
         .or_else(|| json_body.as_ref().and_then(|v| json_string_ci(v, "path")))
@@ -320,273 +159,39 @@ async fn playback_direct(
         .and_then(parse_bool_flag)
         .or_else(|| json_body.as_ref().and_then(|v| json_bool_ci(v, "direct")))
         .unwrap_or(true);
-    Json(
-        state
-            .service
-            .mark_direct(&auth.session_id, &path, direct)
-            .await,
-    )
+    Json(state.direct(&auth.session_id, &path, direct).await)
 }
 
 async fn get_config(
-    State(state): State<CloudDriveState>,
+    State(state): State<CloudDriveAdmin>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<Json<CloudDriveConfigView>> {
     require_admin(&auth)?;
-    let cfg = update_config(&state, None).await?;
-    Ok(Json(config_view(&cfg)))
+    Ok(Json(state.config(None).await?))
 }
 
 async fn post_config(
-    State(state): State<CloudDriveState>,
+    State(state): State<CloudDriveAdmin>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(patch): Json<UpdateCloudDriveConfigPayload>,
 ) -> ApiResult<Json<CloudDriveConfigView>> {
     require_admin(&auth)?;
-    let next = update_config(&state, Some(patch)).await?;
-    Ok(Json(config_view(&next)))
-}
-
-fn persisted_config(raw: Option<&str>) -> ApiResult<CloudDriveConfig> {
-    CloudDriveConfig::parse_persisted(raw)
-        .map_err(|_| ApiError::InternalError("Malformed persisted CloudDrive configuration".into()))
-}
-
-/// All admin reads and drafts use the same persisted baseline as a save.
-/// A missing patch is read-only, even when the runtime client is disabled.
-async fn update_config(
-    state: &CloudDriveState,
-    patch: Option<UpdateCloudDriveConfigPayload>,
-) -> ApiResult<CloudDriveConfig> {
-    let pool = &state.pool;
-    let Some(patch) = patch else {
-        let raw = emby_db::repo::settings::get(pool, CLOUDDRIVE_SETTING_KEY).await?;
-        return persisted_config(raw.as_deref());
-    };
-    let service = &state.service;
-    let _update_guard = service.config_update_lock().lock().await;
-    let next = emby_db::repo::settings::update_locked(
-        pool,
-        CLOUDDRIVE_SETTING_KEY,
-        |raw| -> ApiResult<_> {
-            let current = persisted_config(raw)?;
-            let next = merge_config_update(&current, patch).map_err(ApiError::ValidationError)?;
-            let serialized = serde_json::to_string(&next).map_err(|error| {
-                ApiError::InternalError(format!("Failed to serialize CloudDrive config: {error}"))
-            })?;
-            Ok((Some(serialized), next))
-        },
-    )
-    .await?;
-    service.reconfigure(next.clone());
-    Ok(next)
-}
-
-fn test_config_draft(current: CloudDriveConfig, body: &[u8]) -> ApiResult<CloudDriveConfig> {
-    if body.is_empty() {
-        return Ok(current);
-    }
-    let patch: UpdateCloudDriveConfigPayload = serde_json::from_slice(body).map_err(|error| {
-        // This endpoint exposes Serde's expected struct name in the JSON validation error.
-        let detail = error.to_string();
-        let location = format!(" at line {} column {}", error.line(), error.column());
-        let expected = format!("expected struct UpdateCloudDriveConfigPayload{location}");
-        let message = match detail.strip_suffix(&expected) {
-            Some(prefix) => {
-                format!("{prefix}expected struct UpdateCloudDriveConfigRequest{location}")
-            }
-            None => detail,
-        };
-        ApiError::ValidationError(format!("Invalid request body: {message}"))
-    })?;
-    merge_config_update(&current, patch).map_err(ApiError::ValidationError)
+    Ok(Json(state.config(Some(patch)).await?))
 }
 
 async fn test_connection(
-    State(state): State<CloudDriveState>,
+    State(state): State<CloudDriveAdmin>,
     Extension(auth): Extension<AuthenticatedUser>,
     body: Bytes,
 ) -> ApiResult<Json<CloudDriveTestResult>> {
     require_admin(&auth)?;
-    let draft = test_config_draft(update_config(&state, None).await?, &body)?;
-    Ok(Json(test_result_dto(
-        CloudDriveService::test_connection(draft).await,
-    )))
+    Ok(Json(state.test(&body).await?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::middleware::path_normalizer::canonicalize_emby_path;
-    use serde_json::json;
-
-    #[test]
-    fn partial_save_requires_a_decodable_persisted_baseline() -> ApiResult<()> {
-        assert_eq!(persisted_config(None)?, CloudDriveConfig::default());
-        let raw = r#"{"CloudDriveUrl":"https://nas/","Username":"user","ApiToken":" token ","Password":"pw"}"#;
-        let patch = UpdateCloudDriveConfigPayload {
-            enable_library_refresh: Some(false),
-            ..Default::default()
-        };
-        let saved = merge_config_update(&persisted_config(Some(raw))?, patch)
-            .map_err(ApiError::ValidationError)?;
-        assert_eq!(saved.cloud_drive_url, "https://nas/");
-        assert_eq!(saved.api_token, " token ");
-        assert_eq!(saved.password, "pw");
-        assert!(!saved.enable_library_refresh);
-        let corrupt = r#"{"ApiToken":"token","EnableLibraryRefresh":"secret"}"#;
-        assert!(
-            matches!(persisted_config(Some(corrupt)), Err(ApiError::InternalError(msg)) if !msg.contains("secret"))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn driver_path_mapping_preserves_all_admin_wire_fields() -> serde_json::Result<()> {
-        let mapping = emby_clouddrive::PathMapping {
-            server_prefix: "/media".into(),
-            cloud_path: "/cloud".into(),
-            is_mounted: true,
-            local_mount: false,
-            read_only: true,
-        };
-        let dto: emby_dto::admin::clouddrive::CloudDrivePathMapping = mapping_dto(mapping);
-        assert_eq!(
-            serde_json::to_value(dto)?,
-            json!({
-                "ServerPrefix": "/media",
-                "CloudPath": "/cloud",
-                "IsMounted": true,
-                "LocalMount": false,
-                "ReadOnly": true
-            })
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn driver_test_result_preserves_mount_count_and_omits_absent_error() -> serde_json::Result<()> {
-        let result = emby_clouddrive::TestConnectionResult {
-            ok: true,
-            connected: true,
-            authenticated: true,
-            system_ready: true,
-            account_name: "account".into(),
-            mount_count: 2,
-            mappings: vec![emby_clouddrive::PathMapping {
-                server_prefix: "/media".into(),
-                cloud_path: "/cloud".into(),
-                is_mounted: true,
-                local_mount: false,
-                read_only: true,
-            }],
-            error: None,
-        };
-        let dto = test_result_dto(result);
-        let wire = serde_json::to_value(dto)?;
-        assert_eq!(
-            wire,
-            json!({
-                "Ok": true,
-                "Connected": true,
-                "Authenticated": true,
-                "SystemReady": true,
-                "AccountName": "account",
-                "MountCount": 2,
-                "Mappings": [{
-                    "ServerPrefix": "/media",
-                    "CloudPath": "/cloud",
-                    "IsMounted": true,
-                    "LocalMount": false,
-                    "ReadOnly": true
-                }]
-            })
-        );
-        assert!(wire.get("Error").is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn driver_test_result_preserves_partial_status_and_error() -> serde_json::Result<()> {
-        let result = emby_clouddrive::TestConnectionResult {
-            ok: false,
-            connected: true,
-            authenticated: false,
-            system_ready: true,
-            account_name: "account".into(),
-            mount_count: 0,
-            mappings: vec![],
-            error: Some("Unauthenticated".into()),
-        };
-        let dto = test_result_dto(result);
-        assert_eq!(
-            serde_json::to_value(dto)?,
-            json!({
-                "Ok": false,
-                "Connected": true,
-                "Authenticated": false,
-                "SystemReady": true,
-                "AccountName": "account",
-                "MountCount": 0,
-                "Mappings": [],
-                "Error": "Unauthenticated"
-            })
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn path_mappings_response_preserves_cached_mappings_on_error() -> serde_json::Result<()> {
-        let response = mappings_response(PathMappingsDto {
-            mappings: vec![emby_clouddrive::PathMapping {
-                server_prefix: "/media".into(),
-                cloud_path: "/cloud".into(),
-                is_mounted: true,
-                local_mount: false,
-                read_only: true,
-            }],
-            error: Some("transient outage".into()),
-        });
-        assert_eq!(
-            serde_json::to_value(response)?,
-            json!({
-                "Mappings": [{
-                    "ServerPrefix": "/media",
-                    "CloudPath": "/cloud",
-                    "IsMounted": true,
-                    "LocalMount": false,
-                    "ReadOnly": true
-                }],
-                "Error": "transient outage"
-            })
-        );
-
-        let response = mappings_response(PathMappingsDto {
-            mappings: vec![],
-            error: None,
-        });
-        let wire = serde_json::to_value(response)?;
-        assert!(wire.get("Error").is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn connection_test_distinguishes_empty_body_patch_and_invalid_json() -> ApiResult<()> {
-        let current = CloudDriveConfig {
-            prefetch_head_megabytes: 0,
-            ..Default::default()
-        };
-        assert_eq!(test_config_draft(current.clone(), b"")?, current);
-        let draft = test_config_draft(current.clone(), br#"{"PrefetchHeadMegabytes":12}"#)?;
-        assert_eq!(draft.prefetch_head_megabytes, 12);
-        assert!(matches!(
-            test_config_draft(current, b"null"),
-            Err(ApiError::ValidationError(message))
-                if message.contains("expected struct UpdateCloudDriveConfigRequest")
-        ));
-        Ok(())
-    }
-
     #[test]
     fn extract_query_param_handles_case_duplicates_and_comma_doubling() {
         assert_eq!(
@@ -615,108 +220,6 @@ mod tests {
     }
 
     #[test]
-    fn merge_config_update_clears_old_secrets_when_service_origin_changes() {
-        let current = CloudDriveConfig {
-            cloud_drive_url: "http://127.0.0.1:19798".into(),
-            api_token: "old-host-token".into(),
-            username: "alice".into(),
-            password: "old-host-password".into(),
-            ..Default::default()
-        };
-
-        let switched = merge_config_update(
-            &current,
-            UpdateCloudDriveConfigPayload {
-                cloud_drive_url: Some("http://192.168.1.99:19798".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert!(
-            switched.api_token.is_empty(),
-            "old token must not leak to a different CD2 host"
-        );
-        assert!(
-            switched.password.is_empty(),
-            "old password must not leak to a different CD2 host"
-        );
-
-        let switched_with_new = merge_config_update(
-            &current,
-            UpdateCloudDriveConfigPayload {
-                cloud_drive_url: Some("http://192.168.1.99:19798".into()),
-                api_token: Some("new-host-token".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(switched_with_new.api_token, "new-host-token");
-        assert!(switched_with_new.password.is_empty());
-
-        // URL with embedded credentials or query string must be rejected.
-        assert!(
-            merge_config_update(
-                &current,
-                UpdateCloudDriveConfigPayload {
-                    cloud_drive_url: Some("http://user:pass@127.0.0.1:19798".into()),
-                    ..Default::default()
-                },
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn merge_config_update_preserves_secrets_when_omitted_and_clears_when_requested() {
-        let current = CloudDriveConfig {
-            cloud_drive_url: "http://127.0.0.1:19798".into(),
-            api_token: "saved-token".into(),
-            username: "alice".into(),
-            password: "saved-password".into(),
-            enable_library_refresh: true,
-            enable_playback_prefetch: true,
-            prefetch_head_megabytes: 16,
-            path_prefix_overrides: "/CloudNAS=>/media".into(),
-        };
-
-        // Omitting secrets preserves them
-        let merged = merge_config_update(
-            &current,
-            UpdateCloudDriveConfigPayload {
-                prefetch_head_megabytes: Some(32),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(merged.api_token, "saved-token");
-        assert_eq!(merged.password, "saved-password");
-        assert_eq!(merged.prefetch_head_megabytes, 32);
-
-        // Explicit clear removes them
-        let cleared = merge_config_update(
-            &current,
-            UpdateCloudDriveConfigPayload {
-                clear_api_token: Some(true),
-                password: Some(String::new()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert!(cleared.api_token.is_empty());
-        assert!(cleared.password.is_empty());
-
-        // Invalid URL scheme rejected
-        let bad = merge_config_update(
-            &current,
-            UpdateCloudDriveConfigPayload {
-                cloud_drive_url: Some("ftp://127.0.0.1:19798".into()),
-                ..Default::default()
-            },
-        );
-        assert!(bad.is_err());
-    }
-
-    #[test]
     fn path_normalizer_canonicalizes_clouddrive_routes() {
         assert_eq!(
             canonicalize_emby_path("/clouddrive/info"),
@@ -730,42 +233,5 @@ mod tests {
             canonicalize_emby_path("/mediabrowser/CloudDrive/NotifyFolderChanged"),
             "/emby/CloudDrive/NotifyFolderChanged"
         );
-    }
-
-    #[test]
-    fn non_admin_status_responses_redact_global_file_paths_and_errors() {
-        let monitor = ChangeMonitorStatusDto {
-            enabled: true,
-            running: true,
-            connected: false,
-            changes_received: 5,
-            paths_reported: 3,
-            last_change_utc: Some("2026-01-01T00:00:00Z".into()),
-            last_error: Some("gRPC Unavailable: internal host 10.0.0.5:19798".into()),
-            recent: vec!["12:00:00  Create /115/PrivateVault/Secret.mkv".into()],
-        };
-        let redacted_monitor = redact_monitor_status(monitor.clone(), false);
-        assert!(redacted_monitor.recent.is_empty());
-        assert!(redacted_monitor.last_error.is_none());
-        assert_eq!(redacted_monitor.changes_received, 5);
-        assert_eq!(redact_monitor_status(monitor.clone(), true), monitor);
-
-        let prefetch = PrefetchStatusDto {
-            enabled: true,
-            running: true,
-            head_megabytes: 16,
-            starts: 2,
-            next_file_hints: 1,
-            readers_closed: 1,
-            direct_skips: 0,
-            direct_paths: 1,
-            last_error: Some("Prefetch failed on /115/PrivateVault/Secret.mkv".into()),
-            recent: vec!["12:00:01  direct /media/PrivateVault/Secret.mkv".into()],
-        };
-        let redacted_prefetch = redact_prefetch_status(prefetch.clone(), false);
-        assert!(redacted_prefetch.recent.is_empty());
-        assert!(redacted_prefetch.last_error.is_none());
-        assert_eq!(redacted_prefetch.starts, 2);
-        assert_eq!(redact_prefetch_status(prefetch.clone(), true), prefetch);
     }
 }

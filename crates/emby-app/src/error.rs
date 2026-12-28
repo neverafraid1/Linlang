@@ -4,6 +4,10 @@ pub type AppResult<T> = Result<T, AppError>;
 
 #[derive(Debug, Error)]
 pub enum AppError {
+    #[error("{0}")]
+    Unauthorized(String),
+    #[error("Too many password reset attempts")]
+    ResetLimited(std::time::Duration),
     #[error("Scrobble account binding changed")]
     StaleScrobbleBinding,
     #[error("Item cannot be deleted")]

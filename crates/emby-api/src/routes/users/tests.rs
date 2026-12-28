@@ -1,4 +1,5 @@
 use super::*;
+use emby_app::user_helpers::effective_user_policy;
 use emby_app::user_helpers::verify_password;
 use emby_app::user_helpers::{effective_user_configuration, preserve_private_user_configuration};
 
@@ -94,31 +95,6 @@ fn user_defaults_follow_reference_emby_and_hide_legacy_fields() {
     assert_eq!(configuration["SubtitleMode"], "Smart");
     assert_eq!(configuration["EnableNextEpisodeAutoPlay"], false);
     assert!(configuration.get("AudioLanguagePreference").is_none());
-}
-
-#[test]
-fn access_schedule_whole_hours_use_embys_integer_json_representation() {
-    let mut policy: Value = serde_json::from_value(json!({
-        "AccessSchedules": [
-            { "DayOfWeek": "Everyday", "StartHour": 0.0, "EndHour": 1.0 },
-            { "DayOfWeek": "Monday", "StartHour": 1.5, "EndHour": 23.99 }
-        ]
-    }))
-    .unwrap();
-
-    normalize_access_schedule_hours(policy.as_object_mut().unwrap());
-
-    assert_eq!(policy["AccessSchedules"][0]["StartHour"], json!(0));
-    assert_eq!(policy["AccessSchedules"][0]["EndHour"], json!(1));
-    assert_eq!(policy["AccessSchedules"][1]["StartHour"], json!(1.5));
-    assert_eq!(policy["AccessSchedules"][1]["EndHour"], json!(23.99));
-}
-
-#[test]
-fn password_reset_pin_comparison_requires_the_whole_pin() {
-    assert!(password_reset_pin_matches("012345", "012345"));
-    assert!(!password_reset_pin_matches("012345", "012346"));
-    assert!(!password_reset_pin_matches("012345", "01234"));
 }
 
 #[test]

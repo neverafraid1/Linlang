@@ -32,12 +32,6 @@ impl Drop for WsConnectionGuard {
 }
 
 impl ApiState {
-    pub(crate) fn invalidate_active_sessions_snapshot(&self) {
-        // Advance the generation before waking the publisher. A query already
-        // in flight can only populate the old generation, never the new one.
-        self.session_updates.invalidate();
-    }
-
     /// Returns `true` when any FFmpeg transcode task or non-stale tracked
     /// playback session is currently active in memory.
     pub fn playback_activity(&self) -> impl Fn() -> bool + Send + 'static + use<> {

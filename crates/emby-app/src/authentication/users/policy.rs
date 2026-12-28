@@ -1,23 +1,22 @@
 use super::*;
 
-pub(crate) use emby_app::user_helpers::{
+pub(crate) use crate::user_helpers::{
     default_user_configuration, default_user_policy, effective_user_configuration_with_global,
     effective_user_policy, generate_password_reset_pin, password_hash_for,
 };
 
 pub(super) async fn verify_password_off_thread(
-    state: &ApiState,
+    state: &Users,
     password: &str,
     hash: &str,
-) -> ApiResult<bool> {
-    let permit = state.acquire_password_verification_permit().await?;
-    emby_app::authentication::verify_password_off_thread(
+) -> AppResult<bool> {
+    let permit = state.password_gate.acquire().await;
+    crate::authentication::verify_password_off_thread(
         permit,
         password.to_owned(),
         Some(hash.to_owned()),
     )
     .await
-    .map_err(Into::into)
 }
 
 pub(super) fn user_prefix(name: &str) -> Option<String> {
@@ -53,8 +52,9 @@ pub(super) enum UserFields {
 impl UserFields {
     // Validate the response configuration before provisioning a user or
     // issuing a session. Keep the same snapshot through response rendering.
-    pub(super) async fn private(state: &ApiState) -> ApiResult<Self> {
+    pub(super) async fn private(state: &Users) -> AppResult<Self> {
         let subtitle_mode = state
+            .accounts
             .runtime_config
             .read()
             .await
@@ -126,10 +126,11 @@ pub(super) fn user_row_to_emby_json(
 }
 
 pub(super) async fn user_primary_images(
-    state: &ApiState,
+    state: &Users,
     user_ids: &[Uuid],
-) -> ApiResult<HashMap<Uuid, UserPrimaryImage>> {
-    let rows = emby_db::repo::images::list_user_primary_images(&state.db, user_ids).await?;
+) -> AppResult<HashMap<Uuid, UserPrimaryImage>> {
+    let rows =
+        emby_db::repo::images::list_user_primary_images(&state.accounts.db, user_ids).await?;
     Ok(rows
         .into_iter()
         .map(|row| (row.user_id, UserPrimaryImage::from(row)))
@@ -137,10 +138,10 @@ pub(super) async fn user_primary_images(
 }
 
 pub(super) async fn user_rows_to_emby_json(
-    state: &ApiState,
+    state: &Users,
     rows: &[emby_db::models::UserRow],
     include_private_fields: bool,
-) -> ApiResult<Vec<Value>> {
+) -> AppResult<Vec<Value>> {
     let user_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
     let primary_images = user_primary_images(state, &user_ids).await?;
     let fields = if include_private_fields {
@@ -153,7 +154,7 @@ pub(super) async fn user_rows_to_emby_json(
         .map(|row| {
             user_row_to_emby_json(
                 row,
-                &state.config.server_id,
+                &state.accounts.server_id,
                 &fields,
                 primary_images.get(&row.id),
             )

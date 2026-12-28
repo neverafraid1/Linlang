@@ -63,7 +63,7 @@ pub(super) async fn list_log_files(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<impl IntoResponse> {
-    require_server_feature(&state, &auth, "ManageServer").await?;
+    require_server_feature(&state.accounts(), &auth, "ManageServer").await?;
     let files = collect_log_files(&state).await?;
     Ok(Json(files))
 }
@@ -73,7 +73,7 @@ pub(super) async fn query_log_files(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<LogFilesQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    require_server_feature(&state, &auth, "ManageServer").await?;
+    require_server_feature(&state.accounts(), &auth, "ManageServer").await?;
     let files = collect_log_files(&state).await?;
     let total = files.len() as i64;
     let start = query.start_index.unwrap_or(0).max(0) as usize;
@@ -94,7 +94,7 @@ async fn open_log_file(
     auth: &AuthenticatedUser,
     name: &str,
 ) -> ApiResult<tokio::fs::File> {
-    require_server_feature(state, auth, "ManageServer").await?;
+    require_server_feature(&state.accounts(), auth, "ManageServer").await?;
     let safe_name = validate_log_name(name)?;
     let log_path = state.config.data_dir.join("logs").join(safe_name);
     tokio::fs::File::open(log_path).await.map_err(|error| {
@@ -131,7 +131,7 @@ pub(super) async fn stream_log_lines(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    require_server_feature(&state, &auth, "ManageServer").await?;
+    require_server_feature(&state.accounts(), &auth, "ManageServer").await?;
     let safe_name = validate_log_name(&name)?.to_owned();
     let logs_dir = state.config.data_dir.join("logs");
     let log_path = logs_dir.join(&safe_name);

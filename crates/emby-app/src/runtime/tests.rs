@@ -182,7 +182,10 @@ async fn visible_library_ids_reject_fills_started_before_invalidation() {
     );
 
     let before_user_policy_invalidation = reader.authorization.visible_library_ids_epoch();
-    state.invalidate_user_authorization_cache(user_id).await;
+    state
+        .accounts()
+        .invalidate_user_authorization_cache(user_id)
+        .await;
     assert!(
         reader.authorization.visible_library_ids_epoch() > before_user_policy_invalidation,
         "per-user policy invalidation must advance visible_library_ids_epoch for active HLS checks"
@@ -374,7 +377,10 @@ async fn api_key_multi_device_sessions_and_auth_epochs_reject_stale_fills() {
 
     // User authorization invalidation bumps auth_cache_epoch and rejects stale policy fills.
     let old_auth_epoch = state.session_cache.auth_cache_epoch();
-    state.invalidate_user_authorization_cache(user_b).await;
+    state
+        .accounts()
+        .invalidate_user_authorization_cache(user_b)
+        .await;
     assert!(state.session_cache.auth_cache_epoch() > old_auth_epoch);
     state
         .authorization

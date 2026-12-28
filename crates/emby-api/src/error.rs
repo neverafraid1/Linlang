@@ -279,6 +279,16 @@ impl From<emby_app::AppError> for ApiError {
             AppError::ServiceUnavailable(inner) => Self::ServiceUnavailable(inner),
             AppError::InternalError(inner) => Self::InternalError(inner),
             AppError::IoError(inner) => Self::IoError(inner),
+            AppError::Unauthorized(reason) => Self::Unauthorized(reason),
+            AppError::ResetLimited(retry_after) => {
+                let retry_after_secs = retry_after.as_secs().max(1);
+                ApiError::TooManyRequests {
+                    message: format!(
+                        "Too many password reset attempts. Please try again in {retry_after_secs} seconds."
+                    ),
+                    retry_after_secs,
+                }
+            }
             AppError::Forbidden(reason) => Self::Forbidden(reason),
             AppError::DeletionDenied => Self::PlainText {
                 status: StatusCode::BAD_REQUEST,

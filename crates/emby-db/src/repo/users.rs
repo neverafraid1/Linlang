@@ -471,6 +471,11 @@ where
         tx.rollback().await.map_err(orm_err)?;
         return Ok(false);
     };
+    if !configuration.is_object() {
+        return Err(crate::DbError::InternalError(
+            "Invalid stored user configuration".into(),
+        ));
+    }
     mutate(&mut configuration);
     let updated =
         persist_user_json(&tx, id, UserJsonUpdate::Configuration(&configuration, name)).await?;

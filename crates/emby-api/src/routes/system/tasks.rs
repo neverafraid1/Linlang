@@ -38,7 +38,7 @@ pub(super) async fn list_scheduled_tasks(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<ScheduledTasksQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    require_server_feature(&state, &auth, "ManageServer").await?;
+    require_server_feature(&state.accounts(), &auth, "ManageServer").await?;
     let tasks = state.task_service()?;
     let tasks = tasks
         .list(query.is_hidden, query.is_enabled)
@@ -54,7 +54,7 @@ pub(super) async fn get_scheduled_task(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
-    require_server_feature(&state, &auth, "ManageServer").await?;
+    require_server_feature(&state.accounts(), &auth, "ManageServer").await?;
     let tasks = state.task_service()?;
     let task = tasks.get(&id).await?.ok_or_else(task_not_found)?;
     Ok(Json(scheduled_task_json(task)))
@@ -66,7 +66,7 @@ pub(super) async fn update_task_triggers(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> ApiResult<impl IntoResponse> {
-    require_server_feature(&state, &auth, "ManageServer").await?;
+    require_server_feature(&state.accounts(), &auth, "ManageServer").await?;
     let tasks = state.task_service()?;
     if !tasks.update_triggers(&id, body).await? {
         return Err(task_not_found());
@@ -79,7 +79,7 @@ pub(super) async fn start_task(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
-    require_server_feature(&state, &auth, "ManageServer").await?;
+    require_server_feature(&state.accounts(), &auth, "ManageServer").await?;
     let tasks = state.task_service()?;
     match tasks.dispatch_by_id(&id).await? {
         StartTaskResult::NotFound => Err(task_not_found()),
@@ -96,7 +96,7 @@ pub(super) async fn stop_task(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
-    require_server_feature(&state, &auth, "ManageServer").await?;
+    require_server_feature(&state.accounts(), &auth, "ManageServer").await?;
     let tasks = state.task_service()?;
     match tasks.request_cancel(&id).await? {
         CancelTaskResult::NotFound => Err(task_not_found()),

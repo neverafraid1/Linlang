@@ -278,7 +278,11 @@ impl LibraryScan {
         post.scan.detect_markers(&changes.touched_series_ids).await;
         post.scan.refresh_smart_collections().await;
         // Make the results of all post-scan work visible to clients at once.
-        post.scan.state.invalidate_media_read_cache().await;
+        post.scan
+            .state
+            .media_cache
+            .invalidate_media_read_cache()
+            .await;
         Ok(())
     }
 
@@ -351,7 +355,7 @@ impl PostScan {
             // Wake the event-driven resume worker AFTER releasing `LIBRARY_SCRAPES`
             // so any remaining queued items are resumed immediately without hitting
             // the lock and sleeping through a busy-retry interval.
-            self.scan.state.notify_scrape_queue();
+            self.scan.state.indexing.notify_scrape_queue();
         }
     }
 
@@ -360,7 +364,11 @@ impl PostScan {
         if self.metadata_updated.swap(false, Ordering::AcqRel) {
             items::refresh_library_item_counts(&self.scan.state.db, self.scan.lib.id).await?;
             self.sync_collections().await;
-            self.scan.state.invalidate_media_read_cache().await;
+            self.scan
+                .state
+                .media_cache
+                .invalidate_media_read_cache()
+                .await;
         }
         Ok(())
     }
@@ -556,10 +564,10 @@ impl PostScan {
                 allow_live_probe: self.scan.extract_media_info,
                 allow_remote_strm_probe: enhancements.extract_remote_strm_media_info,
                 remote_strm_interval_ms: enhancements.remote_strm_probe_interval_ms,
-                probe_semaphore: &state.probe_semaphore,
-                background_cpu_budget: Some(&state.background_cpu_budget),
-                background_probe_gate: Some(&state.background_probe_gate),
-                remote_strm_throttle: Some(&state.remote_strm_throttle),
+                probe_semaphore: &state.budget.probe_semaphore,
+                background_cpu_budget: Some(&state.budget.background_cpu_budget),
+                background_probe_gate: Some(&state.budget.background_probe_gate),
+                remote_strm_throttle: Some(&state.budget.remote_strm_throttle),
                 known_sibling_sidecar,
                 check_central_sidecar: central_mediainfo_dir_exists,
                 known_local_file_size: stored_row.size,
@@ -712,7 +720,7 @@ impl PostScan {
         let want_scrobble = state.has_any_active_scrobble_users();
         if !matches!(item_type, "Movie" | "Episode")
             || (!want_webhook && !want_scrobble)
-            || state.is_library_import_active(library_id)
+            || state.indexing.is_library_import_active(library_id)
         {
             return;
         }

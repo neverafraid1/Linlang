@@ -111,12 +111,24 @@ pub async fn update_locked<T, E: From<crate::DbError>>(
     key: &str,
     edit: impl FnOnce(Option<&str>) -> Result<(Option<String>, T), E>,
 ) -> Result<T, E> {
+    apply_batch_with_edit(pool, &[], key, edit).await
+}
+
+/// Read and edit one setting under its row lock, committing the other settings
+/// in the same transaction. Callers serialize first-time inserts.
+pub async fn apply_batch_with_edit<T, E: From<crate::DbError>>(
+    pool: &PgPool,
+    updates: &[(&str, Option<&str>)],
+    key: &str,
+    edit: impl FnOnce(Option<&str>) -> Result<(Option<String>, T), E>,
+) -> Result<T, E> {
     let tx = crate::begin_tx(pool).await?;
     let current = get_locked_tx(&tx, key).await?;
     let (replacement, result) = edit(current.as_deref())?;
     if let Some(raw) = replacement {
         set_tx(&tx, key, &raw).await?;
     }
+    apply_batch_on(tx.conn(), updates).await?;
     tx.commit().await?;
     Ok(result)
 }
@@ -138,13 +150,21 @@ pub async fn apply_batch(pool: &PgPool, updates: &[(&str, Option<&str>)]) -> DbR
         return Ok(());
     }
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    apply_batch_on(&tx, updates).await?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok(())
+}
+
+async fn apply_batch_on(
+    tx: &sea_orm::DatabaseTransaction,
+    updates: &[(&str, Option<&str>)],
+) -> DbResult<()> {
     for &(key, value) in updates {
         if let Some(value) = value {
-            set_on(&tx, key, value).await?;
+            set_on(tx, key, value).await?;
         } else {
-            delete_on(&tx, key).await?;
+            delete_on(tx, key).await?;
         }
     }
-    tx.commit().await.map_err(orm_err)?;
     Ok(())
 }

@@ -84,7 +84,8 @@ const DELETE_INDEXED: &str = r#"
 "#;
 
 /// Best-effort cache unavailability error (Redis timed out, failed, or circuit-open).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("shared cache unavailable")]
 pub struct RedisCacheError;
 
 #[derive(Clone)]
@@ -486,6 +487,69 @@ fn prefix_scan_pattern(prefix: &str) -> String {
 
 fn redis_timeout_error(message: &'static str) -> redis::RedisError {
     redis::RedisError::from((redis::ErrorKind::Io, message))
+}
+
+#[async_trait::async_trait]
+impl emby_catalog::CatalogCacheStore for RedisCache {
+    async fn remove_from_set_critical(
+        &self,
+        key: &str,
+        member: &str,
+    ) -> Result<(), emby_catalog::CatalogCacheError> {
+        self.remove_from_set_critical(key, member)
+            .await
+            .map_err(|error| emby_catalog::CatalogCacheError(Box::new(error)))
+    }
+    async fn visible_libraries(&self, key: &str) -> Option<Vec<i64>> {
+        self.get_json(key).await.ok().flatten()
+    }
+    async fn get_json(&self, key: &str) -> Option<serde_json::Value> {
+        self.get_json(key).await.ok().flatten()
+    }
+    async fn get_encoded_json(&self, key: &str) -> Option<bytes::Bytes> {
+        self.get_encoded_json(key).await
+    }
+    async fn set_json(&self, key: &str, value: &serde_json::Value, ttl: Duration) {
+        self.set_json(key, value, ttl).await
+    }
+    async fn set_json_indexed(
+        &self,
+        key: &str,
+        value: &[i64],
+        ttl: Duration,
+        indexes: &[(&str, Duration)],
+    ) {
+        self.set_json_indexed(key, &value, ttl, indexes).await
+    }
+    async fn set_encoded_indexed(
+        &self,
+        key: &str,
+        value: &[u8],
+        ttl: Duration,
+        indexes: &[(&str, Duration)],
+    ) {
+        self.set_encoded_indexed(key, value, ttl, indexes).await
+    }
+    async fn delete_critical(&self, key: &str) -> Result<(), emby_catalog::CatalogCacheError> {
+        self.delete_critical(key)
+            .await
+            .map_err(|error| emby_catalog::CatalogCacheError(Box::new(error)))
+    }
+    async fn delete_indexed_members_critical(
+        &self,
+        key: &str,
+        parents: &[&str],
+    ) -> Result<(), emby_catalog::CatalogCacheError> {
+        self.delete_indexed_members_critical(key, parents)
+            .await
+            .map_err(|error| emby_catalog::CatalogCacheError(Box::new(error)))
+    }
+    async fn delete_indexed_members(&self, key: &str, parents: &[&str]) {
+        self.delete_indexed_members(key, parents).await
+    }
+    async fn delete_indexed_members_batch(&self, keys: &[String], parents: &[&str]) {
+        self.delete_indexed_members_batch(keys, parents).await
+    }
 }
 
 #[cfg(test)]

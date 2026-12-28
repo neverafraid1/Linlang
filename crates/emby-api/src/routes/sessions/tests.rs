@@ -1,6 +1,4 @@
 use super::*;
-use crate::state::{PlaybackRuntimeSnapshot, PlaybackSessionRuntime};
-use std::time::{Duration, Instant};
 
 fn test_auth(user_id: Uuid, is_admin: bool) -> AuthenticatedUser {
     AuthenticatedUser {
@@ -270,102 +268,5 @@ fn compressed_playlist_ids_do_not_shift_past_invalid_entries() {
         let queue = play_queue_from_report(&report, false).unwrap();
         assert_eq!(queue.item_ids, ["101", "102"]);
         assert_eq!(queue.playlist_item_ids, ["", "42"]);
-    }
-}
-
-fn playback_snapshot(item_id: i64, ps: Option<&str>) -> PlaybackRuntimeSnapshot {
-    PlaybackRuntimeSnapshot {
-        item_id,
-        resolved_item_id: item_id,
-        play_session_id: ps.map(str::to_owned),
-        ..Default::default()
-    }
-}
-
-#[test]
-fn playback_identity_is_checked_before_omitted_item_resolution_and_late_binding() {
-    use PlaybackReportKind::*;
-    let now = Instant::now();
-    let mut session = PlaybackSessionRuntime::default();
-    session.activate(playback_snapshot(100, Some("a")), now);
-    session.activate(playback_snapshot(101, None), now);
-    for kind in [Progress, Completion, Stop] {
-        assert!(session.target(kind, None, Some("a"), now).is_none());
-        assert!(session.target(kind, Some(100), Some("a"), now).is_none());
-    }
-    session.activate(playback_snapshot(101, Some("b")), now);
-    for kind in [Progress, Completion, Stop] {
-        assert!(session.target(kind, None, Some("a"), now).is_none());
-        assert!(session.target(kind, Some(101), Some("a"), now).is_none());
-        let accepted = session.target(kind, None, Some("b"), now).unwrap();
-        assert_eq!(accepted.item_id, 101);
-    }
-    session.finish(101, Some("a".into()), now);
-    assert_eq!(session.target(Stop, None, None, now).unwrap().item_id, 101);
-}
-
-#[test]
-fn stopped_session_suppresses_delayed_reports_but_allows_new_playback() {
-    use PlaybackReportKind::*;
-    let now = Instant::now();
-    let mut session = PlaybackSessionRuntime::default();
-    session.activate(playback_snapshot(100, None), now);
-    session.finish(100, Some("stop-id".into()), now);
-    assert!(session.target(Progress, Some(100), None, now).is_none());
-    assert!(
-        session
-            .target(Progress, Some(100), Some("stop-id"), now)
-            .is_none()
-    );
-    assert!(
-        session
-            .target(Progress, Some(100), Some("new"), now)
-            .is_some()
-    );
-    assert!(session.target(Progress, Some(101), None, now).is_some());
-    assert!(
-        session
-            .target(Start, Some(100), Some("stop-id"), now)
-            .is_some()
-    );
-    let later = now + Duration::from_secs(31);
-    assert!(
-        session
-            .target(Progress, Some(100), Some("stop-id"), later)
-            .is_some()
-    );
-}
-
-#[test]
-fn snapshot_selection_preserves_last_position_until_completion() {
-    use PlaybackReportKind::*;
-    let now = Instant::now();
-    let mut runtime = playback_snapshot(101, Some("p"));
-    let seek_at = chrono::Utc::now();
-    let later = seek_at + chrono::Duration::seconds(1);
-    runtime.accept_position(Some(7_200_000_000), seek_at - chrono::Duration::seconds(1));
-    runtime.accept_position(Some(4_200_000_000), seek_at);
-    runtime.accept_position(None, later);
-    runtime.accept_position(Some(0), later);
-    runtime.media_source_id = Some("version1".into());
-    let mut session = PlaybackSessionRuntime::default();
-    session.activate(runtime, now);
-
-    for _ in 0..2 {
-        let target = session.target(Stop, None, Some("p"), now).unwrap();
-        let snapshot = target.cached.unwrap();
-        assert_eq!(snapshot.last_position, Some((4_200_000_000, seek_at)));
-    }
-    for first_completion in [true, false] {
-        let target = session
-            .target(Completion, Some(101), Some("p"), now)
-            .unwrap();
-        let mut snapshot = target.cached.unwrap();
-        assert_eq!(snapshot.media_source_id.as_deref(), Some("version1"));
-        assert_eq!(snapshot.complete(), first_completion);
-        snapshot.accept_position(Some(4_200_000_000), later);
-        assert!(snapshot.completed);
-        assert_eq!(snapshot.last_position, None);
-        session.activate(snapshot, now);
     }
 }

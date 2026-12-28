@@ -9,9 +9,9 @@ mod media_read;
 pub(crate) use images::*;
 
 use crate::error::{ApiError, ApiResult};
-use chrono::{DateTime, Utc};
 use dashmap::{DashMap, mapref::entry::Entry};
 pub use emby_app::http_client::{ProxyClientBuildError, ProxyHttpClientCache};
+use emby_app::runtime::AppState;
 pub use emby_app::types::{BackupStatus, EMBY_COMPAT_VERSION, ServerControl, emby_date};
 use emby_clouddrive::{CloudDriveConfig, CloudDriveService};
 use emby_core::{
@@ -25,7 +25,6 @@ use emby_core::{
         default_image_render_concurrency, default_item_dto_concurrency,
         default_password_verification_concurrency, rendered_image_memory_cache_bytes,
     },
-    state::AppState,
 };
 use emby_db::repo::images::MediaVersionImageTarget;
 use emby_media::{strm::StrmRelayHandler, transcode::TranscodeManager};
@@ -42,11 +41,6 @@ use uuid::Uuid;
 
 const ACTIVE_SESSION_SNAPSHOT_TTL: Duration = Duration::from_secs(5);
 const SESSION_CAPABILITY_CACHE_LIMIT: usize = 4096;
-const PLAYBACK_ACTIVITY_CACHE_LIMIT: usize = 16_384;
-/// Stale-now-playing cleanup in `main.rs` uses a 2-minute cutoff; keep an
-/// active playback runtime considered live slightly past that boundary so
-/// unclean client disconnects trigger DB cleanup and then let idle polling stop.
-const PLAYBACK_ACTIVE_RUNTIME_TTL: Duration = Duration::from_secs(3 * 60);
 pub(crate) const DEFAULT_IMAGE_DIMENSION_CACHE_LIMIT: usize = 16_384;
 pub(crate) const DEFAULT_IMAGE_TARGET_CACHE_LIMIT: usize = 16_384;
 const IMAGE_TARGET_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -286,10 +280,7 @@ pub struct ApiState {
     /// or attachment. This avoids launching multiple FFmpeg processes for a
     /// single cache miss.
     media_extraction_locks: Arc<KeyedAsyncLocks<String>>,
-    /// Serializes playback lifecycle transitions (Start/Progress/Stop) per
-    /// session so delayed Stop requests cannot race with a newly started item
-    /// and clear its runtime cache or database `now_playing_item_id`.
-    playback_lifecycle_locks: Arc<KeyedAsyncLocks<String>>,
+    pub(crate) playback: Arc<emby_playback::PlaybackRuntime>,
     /// Serializes updates to a session's capability JSON. Playback reports
     /// carry a partial player state, so concurrent read-modify-write updates
     /// must not discard queue or remote-control fields.
@@ -298,9 +289,6 @@ pub struct ApiState {
     /// repeat identical state on every heartbeat. Keep the current JSON in
     /// a sharded map so concurrent sessions do not serialize on one mutex.
     session_capabilities: Arc<DashMap<String, Arc<Value>>>,
-    /// Bounded per-session cache of the active item's runtime ticks so high-
-    /// frequency playback heartbeats do not re-query PostgreSQL for duration.
-    playback_runtimes: Arc<DashMap<String, PlaybackSessionRuntime>>,
     /// Limits auxiliary FFmpeg work (subtitle and attachment extraction) so
     /// bursts of metadata requests cannot compete with active playback.
     media_extraction_semaphore: Arc<tokio::sync::Semaphore>,
@@ -369,10 +357,9 @@ impl ApiState {
             images: Arc::new(ImageState::default()),
             media_read_cache_locks: Arc::new(KeyedAsyncLocks::default()),
             media_extraction_locks: Arc::new(KeyedAsyncLocks::default()),
-            playback_lifecycle_locks: Arc::new(KeyedAsyncLocks::default()),
+            playback: Arc::default(),
             session_runtime_locks: Arc::new(KeyedAsyncLocks::default()),
             session_capabilities: Arc::new(DashMap::new()),
-            playback_runtimes: Arc::new(DashMap::new()),
             media_extraction_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 std::thread::available_parallelism()
                     .map(|parallelism| parallelism.get().clamp(1, 4))

@@ -9,7 +9,8 @@ use axum::{
     response::IntoResponse,
     routing::{delete, get, post},
 };
-use emby_core::state::{PlaybackProgressUpdate, WsMessage};
+use emby_app::runtime::WsMessage;
+use emby_playback::progress::PlaybackProgressUpdate;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -24,8 +25,9 @@ use crate::routes::devices::admin_page_window;
 use crate::routes::ensure_json_object;
 use crate::routes::items::row_to_dto_with_server_id;
 use crate::routes::library::emby_date;
-use crate::state::{ApiState, PlaybackReportKind};
+use crate::state::ApiState;
 use emby_dto::session::{PlaybackProgressInfo, QueueItem};
+use emby_playback::PlaybackReportKind;
 
 pub(crate) use emby_app::types::EMBY_COMPAT_VERSION;
 pub(super) const SESSION_STATE_KEY: &str = "LinlangSessionState";

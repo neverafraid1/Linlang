@@ -15,8 +15,8 @@ use butu_markers::{
     CmdOutput, EpisodeInput, MarkerType as DetectedMarkerType, MediaKind, MediaRunner, NullSink,
     SeasonInput, ShowInput, analyze_fast,
 };
+use emby_app::runtime::AppState;
 use emby_core::concurrency::{DynamicGate, RemoteStrmThrottle, until_cancelled};
-use emby_core::state::AppState;
 use emby_db::repo::{items, libraries, tasks};
 use emby_media::process::media_command;
 use rusty_chromaprint::{Configuration, Fingerprinter};
@@ -96,6 +96,7 @@ pub async fn detect_intro_markers_scoped(
         return Ok(());
     }
     let _run_permit = state
+        .budget
         .intro_detection_semaphore
         .acquire()
         .await
@@ -142,7 +143,7 @@ pub async fn detect_intro_markers_scoped(
     };
     let mut _task_cancel_guard = None;
     let _cancellation_monitor = if let Some(task_key) = task_key {
-        let (task_rx, guard) = state.register_task_cancellation(task_key);
+        let (task_rx, guard) = state.jobs.register_task_cancellation(task_key);
         _task_cancel_guard = Some(guard);
         // Perform one DB check after registering the watch channel so a cancel
         // request that arrived before registration is still observed.
@@ -153,10 +154,10 @@ pub async fn detect_intro_markers_scoped(
     };
     let runner: Arc<dyn MediaRunner> = Arc::new(LinlangMediaRunner {
         ffmpeg_path: state.config.ffmpeg_path.clone(),
-        io_semaphore: Arc::clone(&state.io_semaphore),
-        background_cpu_budget: Arc::clone(&state.background_cpu_budget),
-        analysis_gate: Arc::clone(&state.analysis_gate),
-        remote_strm_throttle: Arc::clone(&state.remote_strm_throttle),
+        io_semaphore: Arc::clone(&state.budget.io_semaphore),
+        background_cpu_budget: Arc::clone(&state.budget.background_cpu_budget),
+        analysis_gate: Arc::clone(&state.budget.analysis_gate),
+        remote_strm_throttle: Arc::clone(&state.budget.remote_strm_throttle),
         remote_strm_interval_ms,
         cancel_rx,
     });
@@ -243,7 +244,7 @@ pub async fn detect_intro_markers_scoped(
                 }
             }
             if !updated.is_empty() {
-                state.invalidate_media_read_cache().await;
+                state.media_cache.invalidate_media_read_cache().await;
                 for chunk in updated.chunks(1_000) {
                     broadcast_library_changed(state, &[], &[], chunk, &[]);
                 }

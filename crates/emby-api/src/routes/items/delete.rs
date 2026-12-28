@@ -9,7 +9,7 @@ use axum::{
     response::IntoResponse,
 };
 use emby_app::library_helpers::LibraryRoots;
-use emby_core::state::WsMessage;
+use emby_app::runtime::WsMessage;
 use emby_media::strm::{MediaSource, read_strm_file, resolve_strm_target};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -306,22 +306,28 @@ pub(super) async fn delete_media_versions_and_files(
     // logged with enough context to repair manually.
     let mut marked_paths: Vec<PathBuf> = Vec::new();
     for target in &deep_targets {
-        state.mark_recently_deleted_path(library_id, target);
+        state
+            .indexing
+            .mark_recently_deleted_path(library_id, target);
         marked_paths.push(target.clone());
         if let Err(error) = remove_prepared_file(target, "deep STRM target").await {
             for marked in &marked_paths {
-                state.unmark_recently_deleted_path(library_id, marked);
+                state
+                    .indexing
+                    .unmark_recently_deleted_path(library_id, marked);
             }
             tracing::error!(library_id = %library_id, target = %target.display(), %error, "Deep deletion stopped before database removal");
             return Err(error);
         }
     }
     for path in &wrapper_files {
-        state.mark_recently_deleted_path(library_id, path);
+        state.indexing.mark_recently_deleted_path(library_id, path);
         marked_paths.push(path.clone());
         if let Err(error) = remove_prepared_file(path, "item file").await {
             for marked in &marked_paths {
-                state.unmark_recently_deleted_path(library_id, marked);
+                state
+                    .indexing
+                    .unmark_recently_deleted_path(library_id, marked);
             }
             tracing::error!(library_id = %library_id, path = %path.display(), %error, "Media deletion stopped before database removal");
             return Err(error);
@@ -332,7 +338,7 @@ pub(super) async fn delete_media_versions_and_files(
     let deleted_summaries: Vec<emby_core::webhook::DeletedItemSummary> = if state
         .inner
         .has_deleted_webhook_subscribers()
-        && !state.is_library_import_active(library_id)
+        && !state.indexing.is_library_import_active(library_id)
     {
         match emby_db::repo::items::get_by_ids(&state.db, &item_ids).await {
             Ok(rows) => rows
@@ -358,13 +364,15 @@ pub(super) async fn delete_media_versions_and_files(
         Ok(cleanup) => cleanup,
         Err(error) => {
             for marked in &marked_paths {
-                state.unmark_recently_deleted_path(library_id, marked);
+                state
+                    .indexing
+                    .unmark_recently_deleted_path(library_id, marked);
             }
             return Err(error.into());
         }
     };
     for id in &cleanup.version_ids {
-        state.invalidate_media_resource_kind(*id);
+        state.media_cache.invalidate_media_resource_kind(*id);
     }
     let config = &state.config;
     emby_media::artifacts::remove_deleted_media_artifacts(
@@ -380,7 +388,7 @@ pub(super) async fn delete_media_versions_and_files(
     if !cleanup.version_ids.is_empty() {
         emby_db::repo::items::refresh_library_item_counts(&state.db, library_id).await?;
         tracing::info!(library_id = %library_id, version_count = cleanup.version_ids.len(), deep_target_count = deep_targets.len(), "Deleted media versions");
-        state.invalidate_media_read_cache().await;
+        state.media_cache.invalidate_media_read_cache().await;
         if !deleted_summaries.is_empty() {
             state
                 .inner
@@ -439,9 +447,9 @@ pub(super) async fn delete_item_by_id(
             }
             DeleteCollectionOutcome::NotFound => return Ok(()),
         };
-        state.invalidate_media_resource_kind(item_id);
+        state.media_cache.invalidate_media_resource_kind(item_id);
         crate::routes::images::remove_unreferenced_image_paths(state, &removed_images).await;
-        state.invalidate_media_read_cache().await;
+        state.media_cache.invalidate_media_read_cache().await;
         return Ok(());
     }
     if let Some(playlist) = emby_db::repo::playlists::get_by_id(&state.db, item_id).await? {
@@ -451,8 +459,8 @@ pub(super) async fn delete_item_by_id(
             ));
         }
         emby_db::repo::playlists::delete(&state.db, item_id).await?;
-        state.invalidate_media_resource_kind(item_id);
-        state.invalidate_media_read_cache().await;
+        state.media_cache.invalidate_media_resource_kind(item_id);
+        state.media_cache.invalidate_media_read_cache().await;
         return Ok(());
     }
     delete_media_item_by_id(state, auth, item_id).await

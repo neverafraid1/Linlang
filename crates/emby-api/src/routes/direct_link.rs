@@ -402,7 +402,8 @@ mod tests {
         body::to_bytes,
         http::{Method, Request},
     };
-    use emby_core::{config::AppConfig, state::AppState};
+    use emby_app::runtime::AppState;
+    use emby_core::config::AppConfig;
     use emby_media::transcode::TranscodeManager;
     use serde_json::{Value, json};
     use std::{collections::HashMap, sync::Arc};
@@ -882,7 +883,7 @@ mod tests {
         // `test_router` uses a closed PgPool so any accidental DB query fails immediately.
         let (_, state) = test_router(false).await?;
         state.runtime_config.write().await.client_network =
-            Some(emby_core::state::ClientNetworkConfig {
+            Some(emby_app::runtime::ClientNetworkConfig {
                 is_behind_proxy: true,
                 local_networks: vec!["10.99.0.0/16".into()],
             });

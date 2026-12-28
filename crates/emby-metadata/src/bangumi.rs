@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::error::{MetadataError, ProviderResult};
+use crate::provider::ProviderRateLimiter;
 use async_trait::async_trait;
-use emby_core::concurrency::ProviderRateLimiter;
 use reqwest::header::{ACCEPT, USER_AGENT};
 use reqwest::{Method, RequestBuilder};
 use serde::Deserialize;

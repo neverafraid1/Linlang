@@ -125,6 +125,7 @@ async fn enqueue_library_refresh(
     path: impl Into<std::path::PathBuf>,
 ) -> ApiResult<()> {
     state
+        .indexing
         .fs_event_tx
         .send(FsEvent {
             library_id,
@@ -164,6 +165,7 @@ async fn media_updated(
             let kind = media_update_kind(update.get("UpdateType").and_then(Value::as_str));
             for library_id in libraries_for_media_path(&libraries, std::path::Path::new(path_str)) {
                 state
+                    .indexing
                     .fs_event_tx
                     .send(FsEvent {
                         library_id: Some(library_id),
@@ -231,9 +233,10 @@ pub(crate) async fn ensure_system_boxsets_library_for_state(
     {
         state
             .inner
+            .media_cache
             .cache_media_resource_kind(lib.id, emby_core::state::MediaResourceKind::Library);
         state.invalidate_all_visible_library_ids().await;
-        state.notify_library_watchers();
+        state.indexing.notify_library_watchers();
     }
     Ok(row)
 }
@@ -564,7 +567,7 @@ async fn create_virtual_folder(
     )
     .await?;
     state.invalidate_all_visible_library_ids().await;
-    state.notify_library_watchers();
+    state.indexing.notify_library_watchers();
     if refresh_library {
         enqueue_library_refresh(&state, Some(id), std::path::PathBuf::from("/")).await?;
     }
@@ -593,11 +596,11 @@ async fn delete_virtual_folder(
         ));
     }
     let removed_images = emby_db::repo::libraries::delete(&state.db, library.id).await?;
-    state.invalidate_media_resource_kind(library.id);
+    state.media_cache.invalidate_media_resource_kind(library.id);
     crate::routes::images::remove_unreferenced_image_paths(&state, &removed_images).await;
     state.invalidate_all_visible_library_ids().await;
-    state.invalidate_media_read_cache().await;
-    state.notify_library_watchers();
+    state.media_cache.invalidate_media_read_cache().await;
+    state.indexing.notify_library_watchers();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -620,8 +623,8 @@ async fn rename_virtual_folder(
                 .await?;
             }
         }
-        state.invalidate_media_read_cache().await;
-        state.notify_library_watchers();
+        state.media_cache.invalidate_media_read_cache().await;
+        state.indexing.notify_library_watchers();
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -669,7 +672,7 @@ async fn add_virtual_folder_path(
     if updated.is_none() {
         return Err(emby_object_ref_error());
     }
-    state.notify_library_watchers();
+    state.indexing.notify_library_watchers();
     if body
         .get("RefreshLibrary")
         .and_then(Value::as_bool)
@@ -731,7 +734,7 @@ async fn remove_virtual_folder_path(
     if updated.is_none() {
         return Err(emby_object_ref_error());
     }
-    state.notify_library_watchers();
+    state.indexing.notify_library_watchers();
     if refresh_library {
         enqueue_library_refresh(&state, Some(library.id), path).await?;
     }
@@ -800,7 +803,7 @@ async fn update_virtual_folder_path(
     })
     .await?;
     if updated == Some(true) {
-        state.notify_library_watchers();
+        state.indexing.notify_library_watchers();
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -827,7 +830,7 @@ async fn update_library_options(
         if updated.is_none() {
             return Err(emby_object_ref_error());
         }
-        state.notify_library_watchers();
+        state.indexing.notify_library_watchers();
     }
     Ok(StatusCode::NO_CONTENT)
 }

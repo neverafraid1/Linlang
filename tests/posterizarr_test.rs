@@ -10,7 +10,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use emby_app::posterizarr::{dispatcher, ws_sync};
-use emby_core::state::AppState;
+use emby_app::runtime::AppState;
 use emby_db::repo::{images, items, libraries};
 use emby_metadata::error::ProviderResult;
 use emby_metadata::{
@@ -236,7 +236,7 @@ async fn posterizarr_admin_config_reload_and_redaction() -> Result<()> {
             f.app
                 .state
                 .posterizarr
-                .load_persisted(&f.app.state, true, Some("{"))
+                .load_persisted(&f.app.state.runtime_config, true, Some("{"))
                 .await
                 .is_err()
         );
@@ -245,7 +245,11 @@ async fn posterizarr_admin_config_reload_and_redaction() -> Result<()> {
         let saved = f.enable(false).await?;
         assert_eq!(saved["HasApiKey"], true);
         assert!(!saved.to_string().contains(KEY));
-        f.app.state.posterizarr.load(&f.app.state).await?;
+        f.app
+            .state
+            .posterizarr
+            .load(&f.app.state.db, &f.app.state.runtime_config)
+            .await?;
         let view: Value = f
             .app
             .get_auth(CONFIG, &f.admin)
@@ -635,7 +639,7 @@ async fn posterizarr_asset_updated_respects_scope_and_lock() -> Result<()> {
         let locked = f.movie(lib, "Locked", 9, true).await?;
         let off = f.movie(other, "Off", 99, false).await?;
         let mut updates = f.app.state.ws_broadcast_tx.subscribe();
-        let epoch = f.app.state.media_read_cache_epoch();
+        let epoch = f.app.state.media_cache.media_read_cache_epoch();
         let (stop, shutdown) = watch::channel(false);
         let service = Arc::clone(&f.app.state.posterizarr);
         let worker = tokio::spawn(ws_sync::run(
@@ -655,7 +659,7 @@ async fn posterizarr_asset_updated_respects_scope_and_lock() -> Result<()> {
         );
         assert_eq!(request["authenticated"], true);
         assert!(f.events.try_recv().is_err());
-        assert_ne!(epoch, f.app.state.media_read_cache_epoch());
+        assert_ne!(epoch, f.app.state.media_cache.media_read_cache_epoch());
         for id in [on, locked, off] {
             let (tags, _) = images::get_entity_image_tags(&f.app.state.db, id)
                 .await?

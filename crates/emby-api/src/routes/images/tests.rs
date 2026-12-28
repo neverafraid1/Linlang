@@ -75,7 +75,8 @@ fn test_jpeg(width: u32, height: u32) -> Vec<u8> {
 }
 
 fn render_test_state(root: &FsPath) -> ApiState {
-    use emby_core::{config::AppConfig, state::AppState};
+    use emby_app::runtime::AppState;
+    use emby_core::config::AppConfig;
     use emby_media::transcode::TranscodeManager;
     use std::sync::Arc;
 

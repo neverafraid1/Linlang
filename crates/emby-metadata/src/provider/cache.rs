@@ -343,10 +343,7 @@ mod tests {
             "test",
             "https://example.test/v3",
             reqwest::Client::new(),
-            Arc::new(emby_core::concurrency::ProviderRateLimiter::new(
-                1,
-                Duration::ZERO,
-            )),
+            Arc::new(crate::provider::ProviderRateLimiter::new(1, Duration::ZERO)),
         );
         let a = cache_key(
             &http,

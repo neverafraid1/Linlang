@@ -1,7 +1,7 @@
 //! Library access checks and cached BIF preview lookup.
 
 use crate::error::{AppError, AppResult};
-use emby_core::state::AppState;
+use crate::runtime::AppState;
 use uuid::Uuid;
 
 pub use emby_media::bif::{BifAsset, BifFrame, BifManifest, empty_bif_bytes};

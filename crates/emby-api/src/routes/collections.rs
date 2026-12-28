@@ -72,7 +72,7 @@ async fn create_collection(
         request.is_locked,
     )
     .await?;
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
 
     Ok(Json(CollectionCreationResult {
         id: Some(id.to_string()),
@@ -165,7 +165,7 @@ async fn add_collection_items(
         let item_ids = csv_media_ids(Some(ids_str))?;
         require_items_access(&state, auth.user_id, &item_ids).await?;
         emby_db::repo::collections::add_items(&state.db, uid, &item_ids).await?;
-        state.invalidate_media_read_cache().await;
+        state.media_cache.invalidate_media_read_cache().await;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -181,7 +181,7 @@ async fn remove_collection_items(
     if let Some(ids_str) = q.ids.as_deref() {
         let item_ids = csv_media_ids(Some(ids_str))?;
         emby_db::repo::collections::remove_items(&state.db, uid, &item_ids).await?;
-        state.invalidate_media_read_cache().await;
+        state.media_cache.invalidate_media_read_cache().await;
     }
     Ok(StatusCode::NO_CONTENT)
 }

@@ -100,7 +100,7 @@ pub(super) async fn delete_api_key(
     if deleted == 0 {
         delete_api_key_by_numeric_id(&state, &key).await?;
     } else {
-        state.remove_cached_session(&key).await;
+        state.session_cache.remove_cached_session(&key).await;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -135,7 +135,7 @@ pub(super) async fn delete_api_key_by_numeric_id(state: &ApiState, id: &str) -> 
     };
     let deleted_keys = emby_db::repo::api_keys::delete_by_id(&state.db, id).await?;
     for key in deleted_keys {
-        state.remove_cached_session(&key).await;
+        state.session_cache.remove_cached_session(&key).await;
     }
     Ok(())
 }

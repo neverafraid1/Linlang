@@ -80,6 +80,8 @@ B15_PRODUCTION_MEMBERS = {
     "emby-cover-render": "crates/emby-cover-render",
     "emby-metadata": "crates/emby-metadata",
     "emby-clouddrive": "crates/emby-clouddrive",
+    "emby-playback": "crates/emby-playback",
+    "emby-catalog": "crates/emby-catalog",
     "emby-app": "crates/emby-app",
     "emby-api": "crates/emby-api",
     "linlang-server": "crates/emby-server",
@@ -93,15 +95,21 @@ B15_ALLOWED_INTERNAL = {
     "emby-cover-render": set(),
     "emby-metadata": {"emby-core", "emby-db", "emby-scanner"},
     "emby-clouddrive": frozenset(),
+    "emby-playback": {"emby-core"},
+    "emby-catalog": {"emby-core"},
     "emby-app": {
+        "emby-catalog",
+        "emby-playback",
         "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner", "emby-metadata",
         "emby-cover-render",
     },
     "emby-api": {
+        "emby-playback",
         "emby-app", "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner",
         "emby-metadata", "emby-clouddrive",
     },
     "linlang-server": {
+        "emby-playback",
         "emby-app", "emby-core", "emby-db", "emby-media", "emby-scanner", "emby-metadata",
         "emby-clouddrive", "emby-api",
     },
@@ -109,17 +117,20 @@ B15_ALLOWED_INTERNAL = {
 B15_TEST_MEMBERS = {"emby-integration-tests": "tests"}
 B15_ALLOWED_TEST_INTERNAL = {
     "emby-integration-tests": {
+        "emby-playback",
         "emby-app", "emby-api", "emby-clouddrive", "emby-core", "emby-db", "emby-media",
         "emby-metadata", "linlang-server",
     },
 }
-W1_PACKAGES = B15_PRODUCTION_MEMBERS.keys() | B15_TEST_MEMBERS.keys()
-W1_EDGES = {
+B15_PACKAGES = B15_PRODUCTION_MEMBERS.keys() | B15_TEST_MEMBERS.keys()
+B15_EDGES = {
     (source, target)
     for source, targets in (B15_ALLOWED_INTERNAL | B15_ALLOWED_TEST_INTERNAL).items()
     for target in targets
 }
 LOWER_CRATES = (
+    "emby-catalog",
+    "emby-playback",
     "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner",
     "emby-metadata", "emby-clouddrive", "emby-cover-render",
 )
@@ -160,9 +171,9 @@ MANIFEST_RULES = {
         crate: ("lower-crate-dag", {"emby-app", "emby-api", "linlang-server", "sea-orm"})
         for crate in NON_DB_LOWER_CRATES
     },
-    "emby-core": ("lower-crate-dag", {"emby-app", "emby-api", "linlang-server", "sea-orm", "axum"}),
+    "emby-core": ("lower-crate-dag", {"emby-app", "emby-api", "linlang-server", "sea-orm", "axum", "redis", "sqlx", "emby-dto"}),
     **{
-        crate: ("lower-crate-dag", W1_PACKAGES | {"sea-orm"})
+        crate: ("lower-crate-dag", B15_PACKAGES | {"sea-orm"})
         for crate in ("emby-cover-render", "emby-clouddrive")
     },
 }
@@ -375,7 +386,7 @@ def workspace_violations(root: Path, members, declarations):
             reason = " (reverse dependency on the integration tests)"
         yield path, line, "b15-dependency", f"{source} must not depend on {target}{reason}"
 
-    for source, target in sorted(W1_EDGES - locations.keys()):
+    for source, target in sorted(B15_EDGES - locations.keys()):
         path = root / expected[source] / "Cargo.toml"
         yield path, 1, "b15-dependency", f"missing required workspace edge {source} -> {target}"
 
@@ -991,10 +1002,12 @@ def w2_source_violations(crate, src, files):
         "emby-media": {"AppConfig", "AppState", "RuntimeConfig"},
         "emby-metadata": {"AppConfig", "AppState", "RuntimeConfig", "from_app_state"},
     }.get(crate, set())
-    if crate in {"emby-core", "emby-db", "emby-media", "emby-metadata", "emby-scanner"}:
+    if crate in {"emby-catalog", "emby-playback", "emby-core", "emby-db", "emby-media", "emby-metadata", "emby-scanner"}:
         forbidden.update({"AppError", "AppResult", "ApiError", "ApiResult", "IntoResponse"})
     if crate == "emby-core":
-        forbidden.add("axum")
+        forbidden.update({"axum", "sqlx", "redis", "emby_dto", "AppState", "RuntimeConfig"})
+    if crate in {"emby-catalog", "emby-playback"}:
+        forbidden.update({"AppState", "ApiState", "RuntimeConfig", "RedisCache", "redis", "axum", "sqlx"})
     if not forbidden:
         return
     for path, file in files.items():
@@ -1540,7 +1553,7 @@ def raw_sql_violations(path, words, lines, guards):
 
 # B-15 uses lexical evidence only. Keep positions for diagnostics, never for matching.
 STATE_SOURCES = {
-    "AppState": "crates/emby-core/src/state/mod.rs",
+    "AppState": "crates/emby-app/src/runtime/mod.rs",
     "ApiState": "crates/emby-api/src/state/mod.rs",
 }
 Location = tuple[Path, int]
@@ -2510,7 +2523,7 @@ def b15_snapshot(edges, fields, uses, routes, candidates):
 
     return {
         "schema_version": 1,
-        "wave": "W1",
+        "wave": "W2",
         "production_packages": sorted(B15_PRODUCTION_MEMBERS),
         "production_edges": sorted([a, b] for a, b in edges if a in B15_PRODUCTION_MEMBERS),
         "test_packages": {
@@ -2540,14 +2553,14 @@ def valid_b15_snapshot(data) -> bool:
     def strings(value):
         return isinstance(value, list) and all(isinstance(s, str) and s for s in value)
 
-    if not isinstance(data, dict) or data.get("wave") != "W1":
+    if not isinstance(data, dict) or data.get("wave") != "W2":
         return False
     if type(data.get("schema_version")) is not int or data["schema_version"] != 1:
         return False
     if data.get("production_packages") != sorted(B15_PRODUCTION_MEMBERS):
         return False
     if data.get("production_edges") != sorted(
-        [a, b] for a, b in W1_EDGES if a in B15_PRODUCTION_MEMBERS
+        [a, b] for a, b in B15_EDGES if a in B15_PRODUCTION_MEMBERS
     ):
         return False
     if data.get("test_packages") != {
@@ -2614,7 +2627,7 @@ def b15_violations(root: Path, *, write_baseline: bool = False):
         edges = {edge for edge, _, _ in declarations}
         snapshot = b15_snapshot(edges, fields, uses, routes, candidates)
         if not valid_b15_snapshot(snapshot):
-            yield baseline, 1, "b15-baseline", "cannot register retired W1 debt in the W1 baseline"
+            yield baseline, 1, "b15-baseline", "cannot register retired W1 debt in the W2 baseline"
             return
         baseline.parent.mkdir(parents=True, exist_ok=True)
         baseline.write_text(
@@ -3493,7 +3506,7 @@ def pg18_ledger_violations(root: Path):
         yield path, getattr(error, "lineno", 1), PG18_RULE, f"cannot read ledger: {error}"
         return
     if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
-            or data["schema_version"] != 1 or data.get("wave") != "W1"
+            or data["schema_version"] != 1 or data.get("wave") != "W2"
             or not isinstance(data.get("tests"), list) or not isinstance(data.get("ci_groups"), dict)
             or not isinstance(data.get("additional_tests", []), list)
             or not data["ci_groups"] or not isinstance(data.get("excluded_tests", []), list)):

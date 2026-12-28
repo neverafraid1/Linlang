@@ -1,6 +1,6 @@
 use super::*;
+use emby_app::runtime::ScanDeleteSettings;
 use emby_core::config::HARDWARE_TOGGLE;
-use emby_core::state::ScanDeleteSettings;
 
 pub(super) async fn get_configuration(
     State(state): State<ApiState>,
@@ -27,18 +27,17 @@ pub(super) async fn get_configuration(
         .metadata_country_code
         .clone()
         .unwrap_or_else(|| "US".into());
-    let playback_track_preferences = rt.playback_track_preferences.clone();
     drop(rt);
 
     // 从数据库读取其他持久化配置
     let db_settings = emby_db::repo::settings::get_all(&state.db).await?;
     let deletion = ScanDeleteSettings::from_settings(&db_settings)?;
     let hardware = resolved_hardware_acceleration_setting(&db_settings);
-    let playback_track_preferences = db_settings
-        .get(PLAYBACK_TRACK_PREFERENCES_SETTING_KEY)
-        .map(String::as_str)
-        .map(PlaybackTrackPreferences::from_json_str)
-        .unwrap_or(playback_track_preferences);
+    let playback_track_preferences = PlaybackTrackPreferences::parse_persisted(
+        db_settings
+            .get(PLAYBACK_TRACK_PREFERENCES_SETTING_KEY)
+            .map(String::as_str),
+    )?;
 
     let bool_setting =
         |key: &str, default: bool| db_settings.get(key).map(|v| v == "true").unwrap_or(default);
@@ -234,31 +233,6 @@ pub(super) fn stage_bounded_i64(
     Ok(Some(value))
 }
 
-fn stage_playback_track_preferences(
-    body: &Value,
-    db_updates: &mut Vec<(&'static str, Option<String>)>,
-) -> ApiResult<()> {
-    let Some(raw) = body.get("PlaybackTrackPreferences") else {
-        return Ok(());
-    };
-    if raw.is_null() {
-        return Ok(());
-    }
-    if !raw.is_object() {
-        return Err(ApiError::ValidationError(
-            "PlaybackTrackPreferences must be a JSON object".into(),
-        ));
-    }
-    let prefs = PlaybackTrackPreferences::from_json_value(raw);
-    let encoded = serde_json::to_string(&prefs).map_err(|error| {
-        ApiError::InternalError(format!(
-            "Failed to serialize PlaybackTrackPreferences: {error}"
-        ))
-    })?;
-    db_updates.push((PLAYBACK_TRACK_PREFERENCES_SETTING_KEY, Some(encoded)));
-    Ok(())
-}
-
 fn hardware_preference(
     explicit: Option<&str>,
     toggle: Option<bool>,
@@ -288,6 +262,7 @@ async fn commit_configuration(
     state: &ApiState,
     mut updates: Vec<(&str, Option<&str>)>,
     explicit: Option<&str>,
+    track_preferences: Option<&Value>,
 ) -> ApiResult<()> {
     let toggle = updates
         .iter()
@@ -311,9 +286,33 @@ async fn commit_configuration(
             }),
         ));
     }
-    emby_db::repo::settings::apply_batch(&state.db, &updates).await?;
+    let pool = &state.db;
+    let tracks = if let Some(request) = track_preferences.filter(|value| !value.is_null()) {
+        let saved = emby_db::repo::settings::apply_batch_with_edit(
+            pool,
+            &updates,
+            PLAYBACK_TRACK_PREFERENCES_SETTING_KEY,
+            |stored| {
+                let prefs = PlaybackTrackPreferences::updated(stored, request)?;
+                let encoded = serde_json::to_string(&prefs).map_err(|error| {
+                    ApiError::InternalError(format!(
+                        "Failed to serialize PlaybackTrackPreferences: {error}"
+                    ))
+                })?;
+                Ok::<_, ApiError>((Some(encoded), prefs))
+            },
+        )
+        .await?;
+        Some(saved)
+    } else {
+        emby_db::repo::settings::apply_batch(pool, &updates).await?;
+        None
+    };
     {
         let mut rt = state.runtime_config.write().await;
+        if let Some(prefs) = tracks {
+            rt.playback_track_preferences = Ok(prefs);
+        }
         for (key, value) in updates {
             rt.apply_setting(key, value)?;
         }
@@ -470,7 +469,7 @@ impl StagedConfigurationUpdates {
         apply_optional_limit(
             self.item_detail_cache_limit,
             "item_detail_cache_limit",
-            |limit| state.set_item_detail_cache_limit(limit),
+            |limit| state.media_cache.set_item_detail_cache_limit(limit),
         );
         apply_optional_limit(self.item_dto_concurrency, "item_dto_concurrency", |limit| {
             state.set_item_dto_concurrency(limit)
@@ -620,7 +619,6 @@ fn stage_configuration_updates(
         100,
     )?;
 
-    stage_playback_track_preferences(body, &mut db_updates)?;
     stage_plain_settings(body, &mut db_updates);
     stage_provider_settings(body, &mut db_updates);
 
@@ -661,6 +659,7 @@ pub(super) async fn update_configuration(
         &state,
         batch_refs,
         body.get("HardwareAcceleration").and_then(Value::as_str),
+        body.get("PlaybackTrackPreferences"),
     )
     .await?;
     if staged.branding_updated {
@@ -803,7 +802,7 @@ pub(super) async fn update_config_section(
         .iter()
         .map(|(setting_key, encoded)| (setting_key.as_str(), Some(encoded.as_str())))
         .collect();
-    commit_configuration(&state, refs, None).await?;
+    commit_configuration(&state, refs, None, None).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

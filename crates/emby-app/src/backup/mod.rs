@@ -29,7 +29,8 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
-use emby_core::{config::AppConfig, state::AppState};
+use crate::runtime::AppState;
+use emby_core::config::AppConfig;
 use emby_dto::admin::BackupFile;
 
 use crate::{
@@ -93,7 +94,7 @@ impl BackupContext {
     }
 
     fn check_shutdown(&self) -> AppResult<()> {
-        if *self.app.subscribe_job_shutdown().borrow() {
+        if *self.app.jobs.subscribe_job_shutdown().borrow() {
             return Err(AppError::ServiceUnavailable(
                 "Server is shutting down".into(),
             ));
@@ -237,7 +238,7 @@ pub async fn spawn_restore_job(context: BackupContext, name: String) -> AppResul
         "Validating backup before restore",
     )?;
     // Register before spawning so a simultaneous shutdown waits for the worker.
-    let active = context.app.track_active_job();
+    let active = context.app.jobs.track_active_job();
     tokio::spawn(async move {
         let _active = active;
         run_restore(context, name, guard).await;

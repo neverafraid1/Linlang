@@ -1198,7 +1198,7 @@ pub(super) async fn make_item_public(
 pub(super) async fn set_item_public(state: &ApiState, id: &str, is_public: bool) -> ApiResult<()> {
     let uid = require_existing_item_id(state, id).await?;
     emby_db::repo::items::set_item_public(&state.db, uid, is_public).await?;
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
     Ok(())
 }
 

@@ -3,12 +3,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::error::{AppError, AppResult};
+use crate::runtime::AppState;
 use anyhow::Context;
 use chrono::{DateTime, SubsecRound, Utc};
 use emby_core::concurrency::lock_unpoisoned;
 use emby_core::jobs::CancelReason;
-use emby_core::state::{AppState, FsEvent, FsEventKind};
 use emby_core::webhook::{TaskWebhookKind, WebhookEvent};
+use emby_core::{state::FsEvent, state::FsEventKind};
 use emby_db::repo::tasks;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
@@ -230,7 +231,7 @@ async fn corrupt_cover_settings_block_patches_and_rendered_tag_writeback() -> an
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn corrupt_enhancements_preserve_managed_schedule_and_runtime() -> anyhow::Result<()> {
     use crate::enhancements::apply_enhancements_update;
-    use emby_core::state::ENHANCEMENTS_SETTING_KEY;
+    use crate::runtime::ENHANCEMENTS_SETTING_KEY;
     use emby_db::repo::settings;
 
     let (state, service, _commands, _events) = task_test_state(1).await?;
@@ -276,7 +277,7 @@ async fn corrupt_enhancements_preserve_managed_schedule_and_runtime() -> anyhow:
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn enhancement_save_rolls_back_when_catch_up_definition_is_missing() -> anyhow::Result<()> {
     use crate::enhancements::apply_enhancements_update;
-    use emby_core::state::ENHANCEMENTS_SETTING_KEY;
+    use crate::runtime::ENHANCEMENTS_SETTING_KEY;
     use emby_db::repo::settings;
 
     let (state, service, _commands, _events) = task_test_state(1).await?;
@@ -431,7 +432,7 @@ async fn builtin_reinitialization_never_overwrites_custom_schedule() -> anyhow::
 async fn assert_no_claims(state: &AppState, service: &TaskService) {
     assert!(service.claimed_keys().is_empty());
     assert!(service.wait_for_claims(Duration::ZERO).await);
-    assert!(state.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(state.jobs.wait_for_active_jobs(Duration::ZERO).await);
 }
 
 async fn assert_running_task(service: &TaskService, id: &str) -> anyhow::Result<DateTime<Utc>> {
@@ -468,7 +469,7 @@ async fn assert_cancelled_run(
             .is_some_and(|message| !message.trim().is_empty()),
         "missing cancellation reason for task {id}"
     );
-    assert!(!state.cancel_running_task(&row.key));
+    assert!(!state.jobs.cancel_running_task(&row.key));
     assert_no_claims(state, service).await;
     Ok(())
 }
@@ -497,7 +498,7 @@ async fn dropped_manual_dispatch_on_full_task_queue_leaves_task_idle() -> anyhow
         }
         assert_eq!(service.sender().capacity(), 1);
         let row = idle_task(&service, id).await?;
-        assert!(!state.cancel_running_task(&row.key));
+        assert!(!state.jobs.cancel_running_task(&row.key));
         assert_no_claims(&state, &service).await;
     }
 
@@ -518,7 +519,11 @@ async fn dropped_manual_dispatch_on_full_task_queue_leaves_task_idle() -> anyhow
         StartTaskResult::NotIdle
     ));
     assert_eq!(service.sender().capacity(), 1);
-    assert!(!state.cancel_running_task(super::REFRESH_RECENT_EPISODES_TASK_KEY));
+    assert!(
+        !state
+            .jobs
+            .cancel_running_task(super::REFRESH_RECENT_EPISODES_TASK_KEY)
+    );
     assert_no_claims(&state, &service).await;
     Ok(())
 }
@@ -527,12 +532,12 @@ async fn dropped_manual_dispatch_on_full_task_queue_leaves_task_idle() -> anyhow
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn full_fs_queue_does_not_block_non_scan_task_dispatch() -> anyhow::Result<()> {
     let (state, service, mut commands, mut fs_events) = task_test_state(1).await?;
-    state.fs_event_tx.try_send(FsEvent {
+    state.indexing.fs_event_tx.try_send(FsEvent {
         library_id: None,
         path: PathBuf::from("/"),
         kind: FsEventKind::ManualRefresh,
     })?;
-    assert_eq!(state.fs_event_tx.capacity(), 0);
+    assert_eq!(state.indexing.fs_event_tx.capacity(), 0);
 
     let result = timeout(
         Duration::from_secs(3),
@@ -544,7 +549,7 @@ async fn full_fs_queue_does_not_block_non_scan_task_dispatch() -> anyhow::Result
         commands.try_recv()?.task_key,
         super::REFRESH_RECENT_EPISODES_TASK_KEY
     );
-    assert_eq!(state.fs_event_tx.capacity(), 0);
+    assert_eq!(state.indexing.fs_event_tx.capacity(), 0);
     assert!(fs_events.try_recv().is_ok());
     Ok(())
 }
@@ -665,12 +670,12 @@ async fn receiver_dropped_after_reservation_prevents_claim_before_persistence() 
     assert_worker_unavailable(manual, scheduled);
     let row = idle_task(&manual_service, id).await?;
     assert!(row.last_execution_result.is_none());
-    assert!(!manual_state.cancel_running_task(&row.key));
+    assert!(!manual_state.jobs.cancel_running_task(&row.key));
     assert_no_claims(&manual_state, &manual_service).await;
     let row = idle_task(&service, "due").await?;
     assert!(row.next_run_at.is_some());
     assert!(row.last_execution_result.is_none());
-    assert!(!state.cancel_running_task("due"));
+    assert!(!state.jobs.cancel_running_task("due"));
     assert_no_claims(&state, &service).await;
     Ok(())
 }
@@ -756,7 +761,7 @@ async fn failed_undelivered_settlement_retains_ownership_until_recovery() -> any
     ] {
         assert!(service.claimed_keys().is_empty());
         assert!(service.wait_for_claims(Duration::ZERO).await);
-        assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+        assert!(!state.jobs.wait_for_active_jobs(Duration::ZERO).await);
 
         service.fail_next_settlement("transient settlement failure 2");
         assert!(matches!(
@@ -764,7 +769,7 @@ async fn failed_undelivered_settlement_retains_ownership_until_recovery() -> any
             Err(AppError::Db(emby_db::DbError::Driver(_)))
         ));
         assert_eq!(service.pending_undelivered_count(), 1);
-        assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+        assert!(!state.jobs.wait_for_active_jobs(Duration::ZERO).await);
         assert_running_task(service, id).await?;
     }
 
@@ -784,7 +789,7 @@ async fn failed_undelivered_settlement_retains_ownership_until_recovery() -> any
     );
     drop(retry);
     assert_eq!(manual_service.pending_undelivered_count(), 1);
-    assert!(!manual_state.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(!manual_state.jobs.wait_for_active_jobs(Duration::ZERO).await);
     blocker.rollback().await?;
     assert_running_task(&manual_service, id).await?;
 
@@ -800,7 +805,7 @@ async fn failed_undelivered_settlement_retains_ownership_until_recovery() -> any
         "Scheduled task worker is unavailable"
     );
     assert_eq!(manual_service.pending_undelivered_count(), 0);
-    assert!(!manual_state.cancel_running_task(key));
+    assert!(!manual_state.jobs.cancel_running_task(key));
     assert_no_claims(&manual_state, &manual_service).await;
     let (fresh_service, mut fresh_commands) = TaskService::channel(manual_state.clone(), 1);
     assert!(matches!(
@@ -835,7 +840,7 @@ async fn failed_undelivered_settlement_retains_ownership_until_recovery() -> any
     assert_eq!(result["Status"], "Cancelled");
     assert!(result.get("ErrorMessage").is_none());
     assert_eq!(service.pending_undelivered_count(), 0);
-    assert!(!state.cancel_running_task("due"));
+    assert!(!state.jobs.cancel_running_task("due"));
     assert_no_claims(&state, &service).await;
 
     let (fresh_service, mut fresh_commands) = TaskService::channel(state.clone(), 1);
@@ -890,7 +895,10 @@ async fn assert_automatic_recovery(
     id: &str,
 ) -> anyhow::Result<()> {
     assert!(
-        state.wait_for_active_jobs(Duration::from_millis(600)).await,
+        state
+            .jobs
+            .wait_for_active_jobs(Duration::from_millis(600))
+            .await,
         "operational background retry did not recover undelivered run automatically for {id}"
     );
     assert!(service.wait_for_pending_settlements(Duration::ZERO).await);
@@ -904,7 +912,7 @@ async fn assert_automatic_recovery(
         result["ErrorMessage"],
         "Scheduled task worker is unavailable"
     );
-    assert!(!state.cancel_running_task(&row.key));
+    assert!(!state.jobs.cancel_running_task(&row.key));
     Ok(())
 }
 
@@ -995,15 +1003,15 @@ async fn stale_settlement_retry_does_not_cancel_newer_run() -> anyhow::Result<()
     assert_eq!(row.state, "Running", "stale retry cancelled run 2");
     assert_eq!(row.started_at, Some(run2_started_at));
     assert_eq!(fresh_service.claimed_keys(), vec![key.to_owned()]);
-    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
-    assert!(state.cancel_running_task(key));
+    assert!(!state.jobs.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(state.jobs.cancel_running_task(key));
     let claim = fresh_service
         .take_claimed(key)
         .context("missing run 2 claim")?;
     assert_eq!(*claim.cancel_rx.borrow(), Some(CancelReason::UserRequested));
     drop(claim);
-    assert!(state.wait_for_active_jobs(Duration::ZERO).await);
-    assert!(!state.cancel_running_task(key));
+    assert!(state.jobs.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(!state.jobs.cancel_running_task(key));
     Ok(())
 }
 
@@ -1059,8 +1067,8 @@ async fn late_failed_settlement_does_not_overwrite_newer_pending_run() -> anyhow
         "run 1's late error displaced run 2's pending settlement"
     );
     assert!(service.has_pending_run(key, t2));
-    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
-    assert!(!state.cancel_running_task(key));
+    assert!(!state.jobs.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(!state.jobs.cancel_running_task(key));
     assert!(matches!(
         service.request_cancel(id).await?,
         tasks::CancelTaskResult::CancelRequested(cancelled) if cancelled == key
@@ -1076,7 +1084,7 @@ async fn late_failed_settlement_does_not_overwrite_newer_pending_run() -> anyhow
     assert_eq!(result["StartTimeUtc"], json!(t2));
     assert_eq!(result["Status"], "Cancelled");
     assert!(result.get("ErrorMessage").is_none());
-    assert!(!state.cancel_running_task(key));
+    assert!(!state.jobs.cancel_running_task(key));
     assert_no_claims(&state, &service).await;
 
     let (fresh_service, mut fresh_commands) = TaskService::channel(state, 1);
@@ -1116,12 +1124,12 @@ async fn dropped_manual_dispatch_after_reservation_completes_claim_and_handoff()
     assert_eq!(commands.try_recv(), Err(TryRecvError::Empty));
     assert_running_task(&service, id).await?;
     assert_eq!(service.claimed_keys(), vec![key.to_owned()]);
-    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
-    assert!(state.cancel_running_task(key));
+    assert!(!state.jobs.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(state.jobs.cancel_running_task(key));
     let claim = service.take_claimed(key).context("missing claim")?;
     assert_eq!(*claim.cancel_rx.borrow(), Some(CancelReason::UserRequested));
     drop(claim);
-    assert!(!state.cancel_running_task(key));
+    assert!(!state.jobs.cancel_running_task(key));
     assert_no_claims(&state, &service).await;
     assert_eq!(service.sender().capacity(), 1);
     Ok(())
@@ -1168,19 +1176,19 @@ async fn claim_handoff_keeps_cancellation_and_active_registration_alive() -> any
     assert_eq!(service.settle_pending_undelivered().await?, 0);
     let key = commands.try_recv()?.task_key;
     assert_eq!(key, super::REFRESH_RECENT_EPISODES_TASK_KEY);
-    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(!state.jobs.wait_for_active_jobs(Duration::ZERO).await);
     assert!(service.wait_for_claims(Duration::ZERO).await);
-    assert!(state.cancel_running_task(&key));
+    assert!(state.jobs.cancel_running_task(&key));
 
     let claim = service.take_claimed(&key).context("missing claim")?;
     assert!(service.take_claimed(&key).is_none());
-    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(!state.jobs.wait_for_active_jobs(Duration::ZERO).await);
     assert_eq!(*claim.cancel_rx.borrow(), Some(CancelReason::UserRequested));
-    assert!(state.cancel_running_task(&key));
+    assert!(state.jobs.cancel_running_task(&key));
 
     drop(claim);
-    assert!(!state.cancel_running_task(&key));
-    assert!(state.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(!state.jobs.cancel_running_task(&key));
+    assert!(state.jobs.wait_for_active_jobs(Duration::ZERO).await);
     Ok(())
 }
 
@@ -1294,11 +1302,11 @@ async fn terminal_result(
 ) -> anyhow::Result<Value> {
     // A producer can still own the permit before the active guard exists.
     assert!(service.wait_for_claims(SUPERVISOR_TIMEOUT).await);
-    assert!(state.wait_for_active_jobs(SUPERVISOR_TIMEOUT).await);
+    assert!(state.jobs.wait_for_active_jobs(SUPERVISOR_TIMEOUT).await);
     assert_no_claims(state, service).await;
     assert_eq!(service.pending_undelivered_count(), 0);
     let row = idle_task(service, id).await?;
-    assert!(!state.cancel_running_task(&row.key));
+    assert!(!state.jobs.cancel_running_task(&row.key));
     row.last_execution_result
         .with_context(|| format!("missing terminal result for {id}"))
 }
@@ -1319,9 +1327,9 @@ async fn shutdown_settles_claims_still_in_the_task_queue() -> anyhow::Result<()>
     let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
     dispatch_started(&service, id).await?;
     assert_eq!(service.claimed_keys(), [key]);
-    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(!state.jobs.wait_for_active_jobs(Duration::ZERO).await);
     service.stop_accepting();
-    assert_eq!(state.cancel_all_jobs(CancelReason::ServerShutdown), 1);
+    assert_eq!(state.jobs.cancel_all_jobs(CancelReason::ServerShutdown), 1);
     TaskSupervisor::settle_queued(&service);
 
     assert_shutdown_result(&terminal_result(&state, &service, id).await?);
@@ -1352,11 +1360,11 @@ async fn server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel
             .id;
         dispatch_started(&service, &id).await?;
         timeout(SUPERVISOR_TIMEOUT, server.scan_started.notified()).await?;
-        assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+        assert!(!state.jobs.wait_for_active_jobs(Duration::ZERO).await);
         let shutdown_jobs = || {
             service.stop_accepting();
             stop.send_replace(true);
-            state.cancel_all_jobs(CancelReason::ServerShutdown)
+            state.jobs.cancel_all_jobs(CancelReason::ServerShutdown)
         };
         if reason == CancelReason::UserRequested {
             let cancellation = timeout(SUPERVISOR_TIMEOUT, service.request_cancel(&id)).await??;
@@ -1410,7 +1418,7 @@ async fn shutdown_during_claim_settles_late_registration_exactly_once() -> anyho
         let begin_shutdown = || {
             service.stop_accepting();
             stop.send_replace(true);
-            assert_eq!(state.cancel_all_jobs(CancelReason::ServerShutdown), 0);
+            assert_eq!(state.jobs.cancel_all_jobs(CancelReason::ServerShutdown), 0);
             TaskSupervisor::settle_queued(&service);
         };
         let (persisted, resume) = service.arm_after_persist_gate();
@@ -1450,7 +1458,7 @@ async fn shutdown_during_claim_settles_late_registration_exactly_once() -> anyho
         let started_at = assert_running_task(&service, id).await?;
         assert!(!service.wait_for_claims(Duration::ZERO).await);
         assert!(service.claimed_keys().is_empty());
-        assert!(state.wait_for_active_jobs(Duration::ZERO).await);
+        assert!(state.jobs.wait_for_active_jobs(Duration::ZERO).await);
 
         // Enable a waiter before release so a second notification would leave a spare permit.
         let settled = service.notifier().notified();
@@ -1462,7 +1470,7 @@ async fn shutdown_during_claim_settles_late_registration_exactly_once() -> anyho
         if queued.is_some() {
             outcome?;
             assert_eq!(service.claimed_keys(), [key]);
-            assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+            assert!(!state.jobs.wait_for_active_jobs(Duration::ZERO).await);
         } else {
             // The producer owns settlement once the supervisor has dropped its receiver.
             assert!(matches!(outcome, Err(AppError::ServiceUnavailable(_))));
@@ -1769,7 +1777,7 @@ async fn delayed_rollback_ack_preserves_newer_worker_cancellation() -> anyhow::R
     assert_eq!(commands.try_recv()?.task_key, key);
     let claim_b = service.take_claimed(key).context("missing newer claim")?;
     assert_eq!(claim_b.started_at, started_b);
-    let (mut worker, worker_guard) = state.register_task_cancellation(key);
+    let (mut worker, worker_guard) = state.jobs.register_task_cancellation(key);
     assert!(!tasks::is_cancelling(service.db(), key).await?);
     assert_eq!(worker_guard.reason(), None);
     assert!(!*worker.borrow());
@@ -1939,7 +1947,7 @@ async fn overlapping_future_claims_rollback_never_cancels_winner_or_pollutes_oth
         let permit = service.sender().clone().try_reserve_owned()?;
         service.enqueue_or_settle(unrelated, permit).await?;
         TaskSupervisor::settle_queued(&service);
-        assert!(state.wait_for_active_jobs(SUPERVISOR_TIMEOUT).await);
+        assert!(state.jobs.wait_for_active_jobs(SUPERVISOR_TIMEOUT).await);
         idle_task(&service, key_a).await?;
         idle_task(&service, key_b).await?;
         Ok(())
@@ -2223,7 +2231,7 @@ async fn check_closed_receiver_batch(
     assert!(service.sender().is_closed());
     assert_eq!(service.settlement_attempt_count(), 1);
     assert_eq!(service.pending_undelivered_count(), 2);
-    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(!state.jobs.wait_for_active_jobs(Duration::ZERO).await);
     drop(batch);
     assert_eq!(service.pending_undelivered_count(), 2);
     assert!(service.has_pending_run(key_a, started_a));
@@ -2273,7 +2281,7 @@ async fn user_cancel_before_registration_beats_later_shutdown() -> anyhow::Resul
         let started_at = assert_running_task(&service, id).await?;
         assert!(!service.wait_for_claims(Duration::ZERO).await);
         assert!(service.claimed_keys().is_empty());
-        assert!(state.wait_for_active_jobs(Duration::ZERO).await);
+        assert!(state.jobs.wait_for_active_jobs(Duration::ZERO).await);
 
         assert!(matches!(
             timeout(SUPERVISOR_TIMEOUT, service.request_cancel(id)).await??,
@@ -2286,7 +2294,7 @@ async fn user_cancel_before_registration_beats_later_shutdown() -> anyhow::Resul
             timeout(SUPERVISOR_TIMEOUT, supervisor).await??;
         }
         assert_eq!(service.sender().is_closed(), close_receiver);
-        state.cancel_all_jobs(CancelReason::ServerShutdown);
+        state.jobs.cancel_all_jobs(CancelReason::ServerShutdown);
         TaskSupervisor::settle_queued(&service);
 
         assert!(resume.send(()).is_ok());
@@ -2469,7 +2477,7 @@ fn restart_after_shutdown(
     let (restarted, _, _) = AppState::new(
         state.db.clone(),
         (*state.config).clone(),
-        state.fs_event_tx.clone(),
+        state.indexing.fs_event_tx.clone(),
         None,
     );
     let restarted =
@@ -2491,7 +2499,7 @@ async fn assert_retained_terminal_write(
     assert_eq!(service.pending_undelivered_count(), 1);
     assert!(service.has_pending_run(key, started_at));
     assert!(!service.wait_for_pending_settlements(Duration::ZERO).await);
-    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(!state.jobs.wait_for_active_jobs(Duration::ZERO).await);
     assert!(events.is_empty());
     if !shutting_down {
         assert_eq!(
@@ -2517,7 +2525,7 @@ async fn assert_transient_sqlstates_retained(
             Err(error) if error.sqlstate_code().as_deref() == Some(transient)
         ));
         assert_eq!(service.pending_undelivered_count(), 1);
-        assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+        assert!(!state.jobs.wait_for_active_jobs(Duration::ZERO).await);
     }
     assert!(service.has_pending_run(key, started_at));
     Ok(())
@@ -2535,7 +2543,7 @@ async fn assert_permanent_settlement_released(
     assert_eq!(service.pending_undelivered_count(), 0);
     assert!(!service.has_pending_run(key, started_at));
     assert_no_claims(state, service).await;
-    assert!(!state.cancel_running_task(key));
+    assert!(!state.jobs.cancel_running_task(key));
     assert_eq!(service.settle_pending_undelivered().await?, 0);
     // A failed write leaves the row for startup recovery and must not emit success.
     assert_eq!(assert_running_task(service, id).await?, started_at);
@@ -2566,7 +2574,7 @@ async fn check_permanent_settlement(code: &str, deferred: bool) -> anyhow::Resul
         assert!(resume.send(()).is_ok());
     } else {
         TaskSupervisor::settle_queued(&service);
-        assert!(state.wait_for_active_jobs(SUPERVISOR_TIMEOUT).await);
+        assert!(state.jobs.wait_for_active_jobs(SUPERVISOR_TIMEOUT).await);
     }
     assert_eq!(service.settlement_attempt_count(), before + 1);
     assert_permanent_settlement_released(&state, &service, id, key, started_at, &events).await
@@ -2603,7 +2611,7 @@ async fn exhausted_terminal_write_retries_retain_ownership_until_recovery() -> a
         let first = assert_running_task(&service, id).await?;
         let supervisor = if shutting_down {
             service.stop_accepting();
-            assert_eq!(state.cancel_all_jobs(CancelReason::ServerShutdown), 1);
+            assert_eq!(state.jobs.cancel_all_jobs(CancelReason::ServerShutdown), 1);
             TaskSupervisor::settle_queued(&service);
             drop(commands);
             None
@@ -2662,7 +2670,7 @@ async fn shutdown_first_cancellation_beats_later_user_stop() -> anyhow::Result<(
 
     service.stop_accepting();
     stop.send_replace(true);
-    assert_eq!(state.cancel_all_jobs(CancelReason::ServerShutdown), 1);
+    assert_eq!(state.jobs.cancel_all_jobs(CancelReason::ServerShutdown), 1);
     timeout(SUPERVISOR_TIMEOUT, server.scan_cancelled.notified()).await?;
     assert!(matches!(
         timeout(SUPERVISOR_TIMEOUT, service.request_cancel(&id)).await?,
@@ -2780,7 +2788,7 @@ async fn late_in_flight_stop_after_shutdown_cannot_override_pre_registration_shu
     timeout(SUPERVISOR_TIMEOUT, before_db).await??;
     assert_eq!(assert_running_task(&service, id).await?, started_at);
     service.stop_accepting();
-    assert_eq!(state.cancel_all_jobs(CancelReason::ServerShutdown), 0);
+    assert_eq!(state.jobs.cancel_all_jobs(CancelReason::ServerShutdown), 0);
 
     assert!(resume_stop.send(()).is_ok());
     assert!(matches!(
@@ -2863,7 +2871,7 @@ async fn check_pre_db_stop_timeout(
     assert_eq!(assert_running_task(service, id).await?, started_at);
 
     service.begin_shutdown(Duration::ZERO).await;
-    assert!(*state.subscribe_job_shutdown().borrow());
+    assert!(*state.jobs.subscribe_job_shutdown().borrow());
     assert!(!service.wait_for_cancels(Duration::ZERO).await);
     if let Some(server) = server {
         timeout(SUPERVISOR_TIMEOUT, server.scan_cancelled.notified()).await?;
@@ -2925,7 +2933,7 @@ async fn committed_user_stop_pending_delivery_beats_later_shutdown() -> anyhow::
         timeout(SUPERVISOR_TIMEOUT, shutdown_started).await??;
         tokio::task::yield_now().await;
         assert!(!shutdown_handle.is_finished());
-        assert!(!*state.subscribe_job_shutdown().borrow());
+        assert!(!*state.jobs.subscribe_job_shutdown().borrow());
         assert!(server.scan_cancelled.notified().now_or_never().is_none());
 
         assert!(resume_stop.send(()).is_ok());
@@ -2934,7 +2942,7 @@ async fn committed_user_stop_pending_delivery_beats_later_shutdown() -> anyhow::
             tasks::CancelTaskResult::CancelRequested(cancelled) if cancelled == key
         ));
         assert_eq!(timeout(SUPERVISOR_TIMEOUT, shutdown_handle).await??, 0);
-        assert!(*state.subscribe_job_shutdown().borrow());
+        assert!(*state.jobs.subscribe_job_shutdown().borrow());
         if let Some(supervisor) = supervisor {
             timeout(SUPERVISOR_TIMEOUT, server.scan_cancelled.notified()).await?;
             server.finish_scan.notify_one();
@@ -3042,7 +3050,7 @@ async fn check_pending_stop_settlement(registered: bool, drain: CancelDrain) -> 
     assert!(service.is_stopping());
     assert!(!service.wait_for_cancels(Duration::ZERO).await);
     let broadcast = matches!(drain, CancelDrain::TimedOut);
-    assert_eq!(*state.subscribe_job_shutdown().borrow(), broadcast);
+    assert_eq!(*state.jobs.subscribe_job_shutdown().borrow(), broadcast);
 
     // Settle both runs while delivery is still paused, through either queue owner.
     drop(commands);
@@ -3059,7 +3067,7 @@ async fn check_pending_stop_settlement(registered: bool, drain: CancelDrain) -> 
     assert_eq!(other["StartTimeUtc"], json!(sibling_start));
     assert_shutdown_result(&other);
     assert_user_cancelled(&result, &mut events, &id, key, started_at)?;
-    assert_eq!(*state.subscribe_job_shutdown().borrow(), broadcast);
+    assert_eq!(*state.jobs.subscribe_job_shutdown().borrow(), broadcast);
     assert!(resume_stop.send(()).is_ok());
     assert!(matches!(
         timeout(SUPERVISOR_TIMEOUT, stop).await??,
@@ -3130,7 +3138,7 @@ async fn undelivered_settlement_during_pre_broadcast_cancel_drain_preserves_user
     service.stop_accepting();
     TaskSupervisor::settle_queued(&service);
     timeout(SUPERVISOR_TIMEOUT, retry_ready).await??;
-    assert!(!*state.subscribe_job_shutdown().borrow());
+    assert!(!*state.jobs.subscribe_job_shutdown().borrow());
     assert_eq!(service.begin_shutdown(SUPERVISOR_TIMEOUT).await, 1);
     assert!(resume_retry.send(()).is_ok());
     let result = terminal_result(&state, &service, id).await?;

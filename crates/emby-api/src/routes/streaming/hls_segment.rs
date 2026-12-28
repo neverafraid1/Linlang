@@ -53,7 +53,7 @@ async fn revalidate_hls_segment_fallback(
 
     // Only an authorization failure on this output warrants retiring it.
     // A transient database error must not destroy a live session.
-    let epoch_before = state.visible_library_ids_epoch();
+    let epoch_before = state.authorization.visible_library_ids_epoch();
     let authorized: ApiResult<bool> = async {
         if !crate::routes::access::policy_allows(state, auth.user_id, "EnableMediaPlayback").await?
         {
@@ -88,7 +88,7 @@ async fn revalidate_hls_segment_fallback(
         }
     }
 
-    if state.visible_library_ids_epoch() == epoch_before {
+    if state.authorization.visible_library_ids_epoch() == epoch_before {
         state.transcode_manager.refresh_hls_output_access_epoch(
             &meta.storage_id,
             &auth.user_id.to_string(),
@@ -247,7 +247,7 @@ async fn serve_hls_segment(
                 &parsed_id.to_string(),
                 media_source_id.as_deref(),
                 &user_id,
-                state.visible_library_ids_epoch(),
+                state.authorization.visible_library_ids_epoch(),
                 segment_name,
             )
             .await

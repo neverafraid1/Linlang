@@ -33,20 +33,27 @@ W0_DEPENDENCIES = {
     "emby-cover-render": (),
     "emby-metadata": ("emby-core", "emby-db", "emby-scanner"),
     "emby-clouddrive": (),
+    "emby-playback": ("emby-core",),
+    "emby-catalog": ("emby-core",),
     "emby-app": (
+        "emby-catalog",
+        "emby-playback",
         "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner", "emby-metadata",
         "emby-cover-render",
     ),
     "emby-api": (
+        "emby-playback",
         "emby-app", "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner",
         "emby-metadata", "emby-clouddrive",
     ),
     "linlang-server": (
+        "emby-playback",
         "emby-app", "emby-core", "emby-db", "emby-media", "emby-scanner", "emby-metadata",
         "emby-clouddrive", "emby-api",
     ),
 }
 W0_TEST_DEPENDENCIES = (
+    "emby-playback",
     "emby-app", "emby-api", "emby-clouddrive", "emby-core", "emby-db", "emby-media",
     "emby-metadata", "linlang-server",
 )
@@ -219,14 +226,14 @@ members = {json.dumps(list(members.values()))}
             else:
                 self.write(f"{member}/src/lib.rs", "")
 
-        self.write("crates/emby-core/src/lib.rs", "pub mod state;")
-        self.write("crates/emby-core/src/state/mod.rs", """pub struct AppState {
+        self.write(f"{APP}/src/lib.rs", "pub mod runtime;")
+        self.write("crates/emby-app/src/runtime/mod.rs", """pub struct AppState {
     pub db: u32,
     pub config: u32,
     epoch: u32,
 }""")
         self.write(f"{API}/src/lib.rs", "pub mod state;\npub mod routes;")
-        self.write(f"{API}/src/state/mod.rs", """use emby_core::state::AppState;
+        self.write(f"{API}/src/state/mod.rs", """use emby_app::runtime::AppState;
 pub struct ApiState {
     pub inner: AppState,
     pub sessions: u32,
@@ -340,7 +347,7 @@ mod tests;""")
                 })
         ledger = {
             "schema_version": 1,
-            "wave": "W1",
+            "wave": "W2",
             "origin_counts": {SCANNER_SERVICE: 2, SERVER_TESTS: 26},
             "additional_tests": [],
             "ci_groups": {
@@ -413,8 +420,8 @@ mod tests;""")
 fn postgres_dump_restore_and_automatic_rollback() {
     let _ = std::env::var("LINLANG_BACKUP_TEST_DATABASE_URL");
 }""")
-        self.append_fixture("crates/emby-core/src/lib.rs", "mod cache;")
-        self.write("crates/emby-core/src/cache.rs", """#[cfg(test)]
+        self.append_fixture(f"{APP}/src/runtime/mod.rs", "mod cache;")
+        self.write(f"{APP}/src/runtime/cache.rs", """#[cfg(test)]
 mod tests {
     #[tokio::test]
     #[ignore = "requires REDIS_TEST_URL"]
@@ -499,6 +506,22 @@ mod tests {
             self.b15_failure(), path, line, "b15-dependency", "emby-core", "emby-dto"
         )
 
+    def test_w2_core_forbids_renamed_infrastructure_dependencies(self) -> None:
+        self.write_b15_workspace()
+        path = "crates/emby-core/Cargo.toml"
+        original = (self.root / path).read_text(encoding="utf-8")
+        for target in ("axum", "sqlx", "redis", "emby-dto", "serde"):
+            with self.subTest(package=target):
+                self.write(path, original + f'bridge = {{ package = "{target}", version = "1" }}\n')
+                violations = list(self.guard.manifest_violations(self.root))
+                if target == "serde":
+                    self.assertEqual(violations, [])
+                else:
+                    self.assertTrue(any(
+                        file == self.root / path and target in message
+                        for file, _, _, message in violations
+                    ), violations)
+
     def test_w2_playstate_owns_explicit_writes(self) -> None:
         path = "crates/emby-db/src/repo/users.rs"
         for source in (
@@ -581,6 +604,10 @@ mod tests {
             ))
         self.assert_forbidden_rust("crates/emby-core/src/lib.rs", (
             "use axum::response::Response;",
+            "use redis::Client;",
+            "use sqlx::PgPool;",
+            "use emby_dto::session;",
+            "pub struct AppState {}",
         ))
 
     def test_w2_narrow_inputs(self) -> None:
@@ -641,10 +668,10 @@ mod tests {
             "fn f(_: &AppState) {}",
             "fn f(_: FsEvent) {}",
             "fn f(_: FsEventKind) {}",
-            "fn f(_: &emby_core::state::AppState) {}",
+            "fn f(_: &emby_app::runtime::AppState) {}",
             "fn f(_: emby_core::state::FsEvent) {}",
             "fn f(_: emby_core::state::FsEventKind) {}",
-            "#[cfg(test)] mod tests { use emby_core::state::AppState; }",
+            "#[cfg(test)] mod tests { use emby_app::runtime::AppState; }",
         ))
         self.assert_forbidden_rust(f"{src}/repo/tasks.rs", (
             "const BUILTIN_TASKS: &[TaskDefinition] = &[];",
@@ -1064,8 +1091,8 @@ jobs:
         self.write_pg18_config(ledger)
 
     def check_w1_workspace_edges(self, snapshot: dict) -> None:
-        self.assertEqual(len(snapshot["production_packages"]), 11)
-        self.assertEqual(len(snapshot["production_edges"]), 30)
+        self.assertEqual(len(snapshot["production_packages"]), 13)
+        self.assertEqual(len(snapshot["production_edges"]), 36)
         self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
         integration = "emby-integration-tests"
         self.assertCountEqual(snapshot["test_packages"][integration], W0_TEST_DEPENDENCIES)
@@ -1094,7 +1121,7 @@ jobs:
         # writer's schema so a schema error cannot satisfy every negative case.
         ledger["wave"] = snapshot["wave"]
         with self.subTest(case="baseline writer"):
-            self.assertEqual(snapshot["wave"], "W1")
+            self.assertEqual(snapshot["wave"], "W2")
 
         self.write(f"{APP}/src/lib.rs", "mod tasks;")
         self.write(f"{APP}/src/tasks/mod.rs", "#[cfg(test)]\nmod pg18;")
@@ -1374,7 +1401,7 @@ server = { package = "linlang-server", path = "../emby-server" }""")
     fn deref(&self) -> &AppState { &self.inner }
 }""")
         path = f"{ROUTES}/items/mod.rs"
-        source = """use emby_core::state::AppState;
+        source = """use emby_app::runtime::AppState;
 use crate::state::ApiState;
 fn load(state: &AppState) { let _ = state.db; }"""
         self.write(path, source)
@@ -1417,9 +1444,9 @@ fn sessions(state: &ApiState) { let _ = state.sessions; }""")
     def test_b15_state_uses_resolve_imported_and_local_type_aliases(self) -> None:
         self.write_b15_workspace(baseline=True)
         path = f"{ROUTES}/items/mod.rs"
-        self.write(path, """use emby_core::state::AppState as S;
+        self.write(path, """use emby_app::runtime::AppState as S;
 fn load(s: &S) { let _ = &s.db; }
-use emby_core::state::{AppState as Shared};
+use emby_app::runtime::{AppState as Shared};
 use crate::state::{ApiState as Web};
 fn grouped(State(w): State<Web>, sh: &Shared) {
     let _ = w.sessions;
@@ -1430,7 +1457,7 @@ type AliasState = Shared;
 struct Holder { inner_s: AliasState }
 fn via_holder(h: &Holder) { let _ = h.inner_s.db; }
 fn scoped() {
-    use emby_core::state::AppState as LocalState;
+    use emby_app::runtime::AppState as LocalState;
     fn inner(s: &LocalState) { let _ = s.db; }
     let (a, _, _) = LocalState::new();
     let _ = a.config;
@@ -2040,7 +2067,7 @@ pub(in crate::routes::items) fn baz() {
         new = "let _ = state.config; crate::routes::images::save();"
 
         def write_handler(body: str) -> None:
-            self.write(path, f"""use emby_core::state::AppState;
+            self.write(path, f"""use emby_app::runtime::AppState;
 fn show(state: &AppState) {{ {body} }}""")
 
         write_handler(old)
@@ -2107,7 +2134,7 @@ fn sneaky(state: UnknownContext) { let _ = state.config; }""")
     def test_b15_ignores_comments_strings_and_test_only_modules(self) -> None:
         self.write_b15_workspace(baseline=True)
         path = f"{ROUTES}/items/mod.rs"
-        self.write(path, r'''use emby_core::state::AppState;
+        self.write(path, r'''use emby_app::runtime::AppState;
 fn live(state: &AppState) {
     // state.db; use crate::routes::images::line;
     /* outer /* nested */ state.db; use crate::routes::images::block; */
@@ -2130,7 +2157,7 @@ fn live(state: &AppState) {
     let _ = state.db;
 }
 #[cfg(test)] mod test_helpers;''')
-        self.write(f"{ROUTES}/items/test_helpers.rs", """use emby_core::state::AppState;
+        self.write(f"{ROUTES}/items/test_helpers.rs", """use emby_app::runtime::AppState;
 use crate::routes::images::external;
 fn read(state: &AppState) { let _ = state.db; }""")
         self.assertEqual(self.guard.collect_state_uses(self.root), {})
@@ -2261,16 +2288,16 @@ fn read(state: &AppState) { let _ = state.db; }""")
         ledger = self.write_pg18_workspace()
         self.write_excluded_ignored_tests()
         self.assert_clean()
-        excluded = {
-            "emby-app": "backup::tests::postgres_dump_restore_and_automatic_rollback",
-            "emby-core": "cache::tests::critical_prefix_flush_does_not_delete_neighboring_namespaces",
-            "emby-clouddrive": "client::tests::live_clouddrive2_readonly_system_info_and_auth_probe",
-        }
-        for package in excluded:
+        excluded = [
+            ("emby-app", "backup::tests::postgres_dump_restore_and_automatic_rollback"),
+            ("emby-app", "runtime::cache::tests::critical_prefix_flush_does_not_delete_neighboring_namespaces"),
+            ("emby-clouddrive", "client::tests::live_clouddrive2_readonly_system_info_and_auth_probe"),
+        ]
+        for package, _ in excluded:
             self.assert_ignored_pg_tests(package, W1_APP_TESTS if package == "emby-app" else set())
 
         destinations = ledger["tests"][0]["destinations"]
-        for package, test in excluded.items():
+        for package, test in excluded:
             with self.subTest(package=package):
                 group = f"excluded-{package}"
                 ledger["ci_groups"][group] = {
@@ -2912,7 +2939,7 @@ path = "external.rs"
         self.assertTrue(path.is_file(), path)
         raw = path.read_bytes().decode("utf-8")
         ledger = json.loads(raw)
-        self.assertEqual(ledger["wave"], "W1")
+        self.assertEqual(ledger["wave"], "W2")
         self.assertEqual(raw, json.dumps(ledger, sort_keys=True, ensure_ascii=False, indent=2) + "\n")
         self.assertNotIn(str(root), raw)
         self.assertNotRegex(raw, r'"(?:/|[A-Za-z]:[\\/])')
@@ -2962,21 +2989,22 @@ path = "external.rs"
         self.assertTrue(path.is_file(), path)
         raw = path.read_bytes().decode("utf-8")
         snapshot = json.loads(raw)
-        self.assertEqual(snapshot["wave"], "W1")
+        self.assertEqual(snapshot["wave"], "W2")
         self.assertEqual(raw, json.dumps(snapshot, sort_keys=True, ensure_ascii=False, indent=2) + "\n")
         self.assertNotIn(str(root), raw)
         self.assertNotRegex(raw, r'"(?:/|[A-Za-z]:[\\/])')
 
-        for crate, name, count in (("emby-core", "AppState", 59), ("emby-api", "ApiState", 35)):
-            source = (root / "crates" / crate / "src/state/mod.rs").read_text(encoding="utf-8")
+        for crate, name, count in (("emby-app", "AppState", 23), ("emby-api", "ApiState", 34)):
+            module = "runtime" if name == "AppState" else "state"
+            source = (root / "crates" / crate / "src" / module / "mod.rs").read_text(encoding="utf-8")
             body = source.split(f"pub struct {name} {{", 1)[1].split("\n}", 1)[0]
             fields = re.findall(r"^    (?:pub(?:\(crate\))? )?(\w+):", body, re.MULTILINE)
             self.assertEqual(len(fields), count)
             self.assertCountEqual(snapshot["state_fields"][name], fields)
 
-        self.assertEqual(len(snapshot["production_packages"]), 11)
+        self.assertEqual(len(snapshot["production_packages"]), 13)
         self.assertCountEqual(snapshot["production_packages"], W0_DEPENDENCIES)
-        self.assertEqual(len(snapshot["production_edges"]), 30)
+        self.assertEqual(len(snapshot["production_edges"]), 36)
         self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
         audit = snapshot["manual_audit"]
         self.assertIsInstance(audit["limitations"], list)

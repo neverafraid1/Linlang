@@ -65,196 +65,10 @@ impl ActiveSessionSnapshot {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct ReportedHeartbeat {
-    pub(crate) item_id: i64,
-    // Keep the wire value separate from the late-bound active instance ID.
-    pub(crate) play_session_id: Option<String>,
-    pub(crate) paused: Option<bool>,
-    pub(crate) method: Option<String>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct PlaybackRuntimeSnapshot {
-    pub(crate) user_id: Uuid,
-    pub(crate) item_id: i64,
-    pub(crate) resolved_item_id: i64,
-    pub(crate) series_id: Option<i64>,
-    pub(crate) library_id: Option<i64>,
-    pub(crate) media_source_id: Option<String>,
-    pub(crate) play_session_id: Option<String>,
-    pub(crate) last_position: Option<(i64, DateTime<Utc>)>,
-    pub(crate) reported_heartbeat: Option<ReportedHeartbeat>,
-    pub(crate) last_scrobble_report: Option<(i64, DateTime<Utc>, bool)>,
-    pub(crate) last_audio_stream_index: Option<i32>,
-    pub(crate) last_subtitle_stream_index: Option<i32>,
-    pub(crate) run_time_ticks: Option<i64>,
-    pub(crate) item_path: Option<String>,
-    pub(crate) completed: bool,
-}
-
-impl PlaybackRuntimeSnapshot {
-    pub(crate) fn playback_user(&self) -> Option<Uuid> {
-        (!self.user_id.is_nil()).then_some(self.user_id)
-    }
-
-    fn matches(&self, item_id: Option<i64>, play_session_id: Option<&str>) -> bool {
-        item_id.is_none_or(|id| id == self.item_id)
-            && self
-                .play_session_id
-                .as_deref()
-                .zip(play_session_id)
-                .is_none_or(|(a, b)| a == b)
-    }
-
-    pub(crate) fn accept_position(
-        &mut self,
-        position_ticks: Option<i64>,
-        reported_at: DateTime<Utc>,
-    ) {
-        if !self.completed
-            && let Some(position) = position_ticks.filter(|pos| *pos > 0)
-        {
-            self.last_position = Some((position, reported_at));
-        }
-    }
-
-    /// Completion supersedes any queued resume point. Only the first report
-    /// for this instance should dispatch a scrobble stop.
-    pub(crate) fn complete(&mut self) -> bool {
-        self.last_position = None;
-        !std::mem::replace(&mut self.completed, true)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PlaybackReportKind {
-    Start,
-    Progress,
-    Completion,
-    Stop,
-}
-
-pub(crate) struct PlaybackTarget {
-    pub(crate) item_id: i64,
-    pub(crate) cached: Option<PlaybackRuntimeSnapshot>,
-}
-
-const STOPPED_INSTANCE_LIMIT: usize = 8;
-const STOPPED_INSTANCE_TTL: Duration =
-    Duration::from_secs(emby_core::playback_reporting::STOPPED_PLAYBACK_TTL_SECS as u64);
-
-struct StoppedInstance {
-    item_id: i64,
-    play_session_id: Option<String>,
-    recorded_at: Instant,
-}
-
-/// A session keeps its short stop history across starts and item switches.
-/// Only the lifecycle lock holder may change the active instance.
-pub(crate) struct PlaybackSessionRuntime {
-    active: Option<PlaybackRuntimeSnapshot>,
-    recently_stopped: VecDeque<StoppedInstance>,
-    cached_at: Instant,
-}
-
-impl Default for PlaybackSessionRuntime {
-    fn default() -> Self {
-        Self {
-            active: None,
-            recently_stopped: VecDeque::new(),
-            cached_at: Instant::now(),
-        }
-    }
-}
-
-impl PlaybackSessionRuntime {
-    pub(crate) fn target(
-        &self,
-        kind: PlaybackReportKind,
-        item_id: Option<i64>,
-        play_session_id: Option<&str>,
-        now: Instant,
-    ) -> Option<PlaybackTarget> {
-        let active = self.active.as_ref();
-        let current = active.filter(|entry| entry.matches(item_id, play_session_id));
-        // An explicit Start is authoritative. Otherwise reject an old instance
-        // before binding a late ID or interpreting an omitted ItemId.
-        let established = current
-            .is_some_and(|entry| play_session_id.is_none() || entry.play_session_id.is_some());
-        if kind != PlaybackReportKind::Start
-            && !established
-            && self.recently_stopped.iter().any(|stopped| {
-                now.saturating_duration_since(stopped.recorded_at) <= STOPPED_INSTANCE_TTL
-                    && item_id.is_none_or(|id| id == stopped.item_id)
-                    && play_session_id
-                        .is_none_or(|ps| stopped.play_session_id.as_deref() == Some(ps))
-            })
-        {
-            return None;
-        }
-        if let Some(entry) = current {
-            return Some(PlaybackTarget {
-                item_id: entry.item_id,
-                cached: Some(entry.clone()),
-            });
-        }
-        let item_id = item_id?;
-        // Only a fresh, explicitly identified progress-only item can
-        // supersede live playback without a Start. Completion never switches.
-        if let Some(entry) = active
-            && kind != PlaybackReportKind::Start
-            && (kind != PlaybackReportKind::Progress
-                || entry.item_id == item_id
-                || play_session_id.is_none()
-                || entry.play_session_id.as_deref() == play_session_id)
-        {
-            return None;
-        }
-        Some(PlaybackTarget {
-            item_id,
-            cached: None,
-        })
-    }
-
-    pub(crate) fn activate(&mut self, snapshot: PlaybackRuntimeSnapshot, now: Instant) {
-        if let Some(previous) = self.active.take()
-            && !previous.matches(Some(snapshot.item_id), snapshot.play_session_id.as_deref())
-        {
-            self.remember_stop(previous.item_id, previous.play_session_id, now);
-        }
-        self.active = Some(snapshot);
-        self.cached_at = now;
-    }
-
-    pub(crate) fn finish(&mut self, item_id: i64, play_session_id: Option<String>, now: Instant) {
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|entry| !entry.matches(Some(item_id), play_session_id.as_deref()))
-        {
-            return;
-        }
-        let previous = self.active.take();
-        let id = play_session_id.or_else(|| previous.and_then(|entry| entry.play_session_id));
-        self.remember_stop(item_id, id, now);
-        self.cached_at = now;
-    }
-
-    fn remember_stop(&mut self, item_id: i64, play_session_id: Option<String>, now: Instant) {
-        self.recently_stopped.truncate(STOPPED_INSTANCE_LIMIT - 1);
-        self.recently_stopped.push_front(StoppedInstance {
-            item_id,
-            play_session_id,
-            recorded_at: now,
-        });
-    }
-}
-
 /// Atomically unregisters a WebSocket connection only if it is still the active
 /// connection for `session_id`, even when the connection task is aborted.
 /// Deliberately does NOT hold a `broadcast::Sender` clone so external eviction
-/// from `state.ws_connections` immediately closes the session receiver.
+/// from `state.session_cache.ws_connections` immediately closes the session receiver.
 pub(crate) struct WsConnectionGuard {
     state: ApiState,
     session_id: String,
@@ -274,6 +88,7 @@ impl WsConnectionGuard {
 impl Drop for WsConnectionGuard {
     fn drop(&mut self) {
         self.state
+            .session_cache
             .unregister_ws_connection(&self.session_id, self.connection_id);
     }
 }
@@ -299,11 +114,6 @@ impl ApiState {
         Ok(sessions)
     }
 
-    pub(crate) fn playback_lifecycle_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
-        self.playback_lifecycle_locks
-            .lock_for(session_id.to_string())
-    }
-
     pub(crate) fn session_runtime_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
         self.session_runtime_locks.lock_for(session_id.to_string())
     }
@@ -327,68 +137,6 @@ impl ApiState {
             .insert(session_id.to_string(), capabilities);
     }
 
-    pub(crate) fn playback_target(
-        &self,
-        session_id: &str,
-        kind: PlaybackReportKind,
-        item_id: Option<i64>,
-        play_session_id: Option<&str>,
-    ) -> Option<PlaybackTarget> {
-        let Some(runtime) = self.playback_runtimes.get(session_id) else {
-            return Some(PlaybackTarget {
-                item_id: item_id?,
-                cached: None,
-            });
-        };
-        runtime.target(kind, item_id, play_session_id, Instant::now())
-    }
-
-    fn update_playback_session(
-        &self,
-        session_id: &str,
-        update: impl FnOnce(&mut PlaybackSessionRuntime),
-    ) {
-        if let Some(mut runtime) = self.playback_runtimes.get_mut(session_id) {
-            update(&mut runtime);
-            return;
-        }
-        if self.playback_runtimes.len() >= PLAYBACK_ACTIVITY_CACHE_LIMIT
-            && let Some(oldest) = self
-                .playback_runtimes
-                .iter()
-                .min_by_key(|entry| entry.value().cached_at)
-                .map(|entry| entry.key().clone())
-        {
-            self.playback_runtimes.remove(&oldest);
-        }
-        let mut runtime = self
-            .playback_runtimes
-            .entry(session_id.to_string())
-            .or_default();
-        update(&mut runtime);
-    }
-
-    pub(crate) fn cache_playback_runtime(
-        &self,
-        session_id: &str,
-        snapshot: PlaybackRuntimeSnapshot,
-    ) {
-        self.update_playback_session(session_id, |runtime| {
-            runtime.activate(snapshot, Instant::now());
-        });
-    }
-
-    pub(crate) fn finish_playback_runtime(
-        &self,
-        session_id: &str,
-        item_id: i64,
-        play_session_id: Option<String>,
-    ) {
-        self.update_playback_session(session_id, |runtime| {
-            runtime.finish(item_id, play_session_id, Instant::now());
-        });
-    }
-
     /// Returns `true` when any FFmpeg transcode task or non-stale tracked
     /// playback session is currently active in memory.
     pub fn has_active_playback(&self) -> bool {
@@ -396,12 +144,6 @@ impl ApiState {
     }
 
     pub(super) fn has_active_playback_at(&self, now: Instant) -> bool {
-        !self.transcode_manager.active_tasks.is_empty()
-            || self.playback_runtimes.iter().any(|entry| {
-                let runtime = entry.value();
-                runtime.active.is_some()
-                    && now.saturating_duration_since(runtime.cached_at)
-                        < PLAYBACK_ACTIVE_RUNTIME_TTL
-            })
+        !self.transcode_manager.active_tasks.is_empty() || self.playback.has_active_playback_at(now)
     }
 }

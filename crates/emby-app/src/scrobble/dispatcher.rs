@@ -4,11 +4,9 @@
 //! coalescing, adjacent batch coalescing for manual history/favorites,
 //! queue-full critical event protection, and best-effort shutdown draining.
 
+use crate::runtime::AppState;
 use chrono::{DateTime, Utc};
-use emby_core::{
-    scrobble::{ScrobbleEvent, ScrobblePlaybackKind},
-    state::AppState,
-};
+use emby_core::scrobble::{ScrobbleEvent, ScrobblePlaybackKind};
 use emby_db::repo::scrobble::ScrobbleMediaTarget;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};

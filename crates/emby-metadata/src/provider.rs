@@ -10,16 +10,18 @@ use std::time::Duration;
 use crate::error::{MetadataError, ProviderResult};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use emby_core::concurrency::{ProviderRateLimiter, until_cancelled};
+use emby_core::concurrency::until_cancelled;
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, header::RETRY_AFTER};
 use serde::de::DeserializeOwned;
 use tokio::sync::{SemaphorePermit, watch};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 mod cache;
+mod limiter;
 mod resources;
 use cache::ProviderResponseCache;
 pub(crate) use cache::get_artwork_response;
+pub use limiter::ProviderRateLimiter;
 pub use resources::{ProviderBundle, ProviderConfig, ProviderResources, TvdbTokenCache};
 
 static RESPONSE_CACHE: LazyLock<Arc<ProviderResponseCache>> = LazyLock::new(Arc::default);

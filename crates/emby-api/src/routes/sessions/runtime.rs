@@ -497,7 +497,7 @@ pub(super) fn send_session_ws_message(
     let Ok(message) = serde_json::to_string(&message) else {
         return;
     };
-    if let Some(connection) = state.ws_connections.get(session_id) {
+    if let Some(connection) = state.session_cache.ws_connections.get(session_id) {
         let _ = connection.tx.send(message);
     }
 }

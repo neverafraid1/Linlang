@@ -8,8 +8,8 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
+use emby_app::runtime::AppState;
 use emby_core::concurrency::lock_unpoisoned;
-use emby_core::state::AppState;
 use emby_db::{
     models::MediaItemRow,
     repo::{items, libraries, tasks},
@@ -101,7 +101,7 @@ async fn flush_chapter_cache_and_broadcast(
     library_id: i64,
     updated_ids: &[String],
 ) {
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
     broadcast_library_changed(state, &[], &[], updated_ids, &[library_id.to_string()]);
 }
 
@@ -111,6 +111,7 @@ async fn flush_chapter_cache_and_broadcast(
 /// stored as individual chapter images.
 pub async fn extract_video_preview_thumbnails(state: &AppState, task_key: &str) -> Result<()> {
     let _run_permit = state
+        .budget
         .video_preview_semaphore
         .acquire()
         .await
@@ -148,12 +149,12 @@ pub async fn extract_video_preview_thumbnails(state: &AppState, task_key: &str) 
         return Ok(());
     }
 
-    let (cancel_rx, _cancel_guard) = state.register_task_cancellation(task_key);
+    let (cancel_rx, _cancel_guard) = state.jobs.register_task_cancellation(task_key);
     if tasks::is_cancelling(&state.db, task_key).await? {
         return Ok(());
     }
 
-    let concurrency = state.analysis_gate.limit().clamp(1, 4);
+    let concurrency = state.budget.analysis_gate.limit().clamp(1, 4);
     let processed = Arc::new(AtomicI64::new(0));
     let succeeded = Arc::new(AtomicI64::new(0));
     let failed = Arc::new(AtomicI64::new(0));
@@ -260,6 +261,7 @@ pub async fn extract_new_video_previews(
     cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<()> {
     let _run_permit = state
+        .budget
         .video_preview_semaphore
         .acquire()
         .await
@@ -280,7 +282,7 @@ pub async fn extract_new_video_previews(
     let Some(mode) = preview_mode(options) else {
         return Ok(());
     };
-    let concurrency = state.analysis_gate.limit().clamp(1, 4);
+    let concurrency = state.budget.analysis_gate.limit().clamp(1, 4);
     let chapter_flush = ChapterFlushAccumulator::new(library_id);
     let mut chunk_error: Option<anyhow::Error> = None;
     for ids in item_ids.chunks(256) {
@@ -372,10 +374,10 @@ async fn extract_item_preview(
     }
 
     let Some(permits) = crate::media_analysis::acquire(
-        &state.analysis_gate,
-        &state.io_semaphore,
-        &state.background_cpu_budget,
-        &state.remote_strm_throttle,
+        &state.budget.analysis_gate,
+        &state.budget.io_semaphore,
+        &state.budget.background_cpu_budget,
+        &state.budget.remote_strm_throttle,
         is_remote.then_some(remote_strm_interval_ms),
         cancel_rx,
     )

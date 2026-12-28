@@ -8,6 +8,10 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+async-trait.workspace = true
+redis.workspace = true
+emby-catalog = { path = "../emby-catalog" }
+emby-playback = { path = "../emby-playback" }
 thiserror.workspace = true
 emby-core = { path = "../emby-core" }
 emby-dto = { path = "../emby-dto" }

@@ -9,12 +9,12 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use crate::error::{AppError, AppResult};
+use crate::runtime::AppState;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use emby_core::jobs::{
     ActiveJobGuard, ActiveJobTracker, CancelReason, JobCancelGuard, JobCancelHandle,
 };
-use emby_core::state::AppState;
 use emby_db::repo::tasks::{self, CancelTaskRunResult, ClaimedTaskRun, StartTaskRunResult};
 use futures_util::FutureExt;
 use serde_json::Value;
@@ -354,19 +354,19 @@ impl TaskService {
     }
 
     pub(crate) fn subscribe_job_shutdown(&self) -> watch::Receiver<bool> {
-        self.inner.state.subscribe_job_shutdown()
+        self.inner.state.jobs.subscribe_job_shutdown()
     }
 
     /// Whether shutdown has closed admission for new claims and cancellation requests.
     pub fn is_stopping(&self) -> bool {
         self.inner.stopping_flag.load(Ordering::SeqCst)
             || *self.inner.stopping.borrow()
-            || *self.inner.state.subscribe_job_shutdown().borrow()
+            || *self.inner.state.jobs.subscribe_job_shutdown().borrow()
     }
 
     pub(super) fn shutdown_snapshot(&self) -> ShutdownSnapshot {
         // Read the broadcast first. A timeout is published before that signal.
-        let shutdown_broadcast = *self.inner.state.subscribe_job_shutdown().borrow();
+        let shutdown_broadcast = *self.inner.state.jobs.subscribe_job_shutdown().borrow();
         let unresolved = self
             .inner
             .pre_shutdown_cancel_unresolved
@@ -424,6 +424,7 @@ impl TaskService {
         }
         self.inner
             .state
+            .jobs
             .cancel_all_jobs(CancelReason::ServerShutdown)
     }
 
@@ -583,7 +584,7 @@ impl TaskService {
     }
 
     fn register_run(&self, run_cancel: RunCancellationGuard, key: String) -> ClaimedTask {
-        let active = self.inner.state.track_active_job();
+        let active = self.inner.state.jobs.track_active_job();
         // Serialize the handoff with delivery of a stop for this exact run.
         let run = &run_cancel.run;
         let mut slot = self
@@ -596,6 +597,7 @@ impl TaskService {
         let (cancel_rx, registration) = self
             .inner
             .state
+            .jobs
             .register_job_cancellation_with_reason(key, initial);
         *slot = RunCancellationState::Registered(registration.handle());
         ClaimedTask {
@@ -623,7 +625,7 @@ impl TaskService {
             RunCancellationState::UserCancelledBeforeRegistration => CancelDelivery::UserWon,
             RunCancellationState::AwaitingRegistration => {
                 // While accepted stops drain, only the actual broadcast wins this race.
-                if *self.inner.state.subscribe_job_shutdown().borrow() {
+                if *self.inner.state.jobs.subscribe_job_shutdown().borrow() {
                     return CancelDelivery::ShutdownWon;
                 }
                 *slot = RunCancellationState::UserCancelledBeforeRegistration;
@@ -1105,7 +1107,7 @@ impl TaskService {
     fn enter_db_cancel(&self) -> AppResult<DbCancelGuard<'_>> {
         let guard = DbCancelGuard::enter(&self.inner.db_cancels_in_flight);
         if self.inner.cancel_db_closed.load(Ordering::SeqCst)
-            || *self.inner.state.subscribe_job_shutdown().borrow()
+            || *self.inner.state.jobs.subscribe_job_shutdown().borrow()
         {
             return Err(stopping_error());
         }
@@ -1335,11 +1337,11 @@ mod tests {
         };
         let a = service.new_settlement_only_task(service.track_run(first));
         let b = service.new_settlement_only_task(service.track_run(second.clone()));
-        assert!(!state.cancel_running_task(&second.key));
+        assert!(!state.jobs.cancel_running_task(&second.key));
         assert_eq!(service.record_user_cancel(&second), CancelDelivery::UserWon);
         assert_eq!(*a.cancel_rx.borrow(), None);
         assert_eq!(*b.cancel_rx.borrow(), Some(CancelReason::UserRequested));
-        assert_eq!(state.cancel_all_jobs(CancelReason::ServerShutdown), 1);
+        assert_eq!(state.jobs.cancel_all_jobs(CancelReason::ServerShutdown), 1);
         assert_eq!(*a.cancel_rx.borrow(), Some(CancelReason::ServerShutdown));
         assert_eq!(*b.cancel_rx.borrow(), Some(CancelReason::UserRequested));
         Ok(())

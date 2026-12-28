@@ -244,7 +244,8 @@ mod tests {
     #[tokio::test]
     async fn start_restore_requires_server_restart_control_before_spawning() {
         use axum::response::IntoResponse;
-        use emby_core::{config::AppConfig, state::AppState};
+        use emby_app::runtime::AppState;
+        use emby_core::config::AppConfig;
         use emby_media::transcode::TranscodeManager;
         use std::sync::Arc;
 

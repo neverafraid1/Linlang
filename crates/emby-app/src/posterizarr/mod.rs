@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::error::{AppError, AppResult};
-use emby_core::{concurrency::lock_unpoisoned, state::AppState};
+use crate::runtime::RuntimeConfigStore;
+use emby_core::concurrency::lock_unpoisoned;
 use emby_dto::admin::{
     PosterizarrConfigView, PosterizarrLogEntry, PosterizarrTestRequest, PosterizarrTestResult,
     PosterizarrWsStatus, UpdatePosterizarrConfigPayload,
@@ -62,15 +63,19 @@ impl PosterizarrService {
         self.config_notify.notify_waiters();
     }
 
-    pub async fn sync_to_runtime_config(&self, state: &AppState) {
-        let mut runtime = state.runtime_config.write().await;
+    pub async fn sync_to_runtime_config(&self, settings: &RuntimeConfigStore) {
+        let mut runtime = settings.write().await;
         runtime.posterizarr = self.config().to_runtime_config();
     }
 
-    pub async fn load(&self, state: &AppState) -> AppResult<()> {
-        let raw = emby_db::repo::settings::get(&state.db, POSTERIZARR_SETTING_KEY).await;
+    pub async fn load(
+        &self,
+        pool: &emby_db::PgPool,
+        settings: &RuntimeConfigStore,
+    ) -> AppResult<()> {
+        let raw = emby_db::repo::settings::get(pool, POSTERIZARR_SETTING_KEY).await;
         self.load_persisted(
-            state,
+            settings,
             raw.is_ok(),
             raw.as_ref().ok().and_then(Option::as_deref),
         )
@@ -79,7 +84,7 @@ impl PosterizarrService {
 
     pub async fn load_persisted(
         &self,
-        state: &AppState,
+        settings: &RuntimeConfigStore,
         available: bool,
         raw: Option<&str>,
     ) -> AppResult<()> {
@@ -92,7 +97,7 @@ impl PosterizarrService {
         };
         let loaded = result.is_some();
         self.publish(result.unwrap_or_default(), loaded);
-        self.sync_to_runtime_config(state).await;
+        self.sync_to_runtime_config(settings).await;
         if !loaded {
             return Err(AppError::ServiceUnavailable(
                 "Posterizarr configuration unavailable".into(),
@@ -103,15 +108,16 @@ impl PosterizarrService {
 
     pub async fn save(
         &self,
-        state: &AppState,
+        pool: &emby_db::PgPool,
+        settings: &RuntimeConfigStore,
         patch: UpdatePosterizarrConfigPayload,
     ) -> AppResult<()> {
         let next = self.config().merge_update(patch)?;
         let raw = serde_json::to_string(&next)
             .map_err(|_| AppError::InternalError("Cannot serialize Posterizarr settings".into()))?;
-        emby_db::repo::settings::set(&state.db, POSTERIZARR_SETTING_KEY, &raw).await?;
+        emby_db::repo::settings::set(pool, POSTERIZARR_SETTING_KEY, &raw).await?;
         self.publish(next, true);
-        self.sync_to_runtime_config(state).await;
+        self.sync_to_runtime_config(settings).await;
         Ok(())
     }
 

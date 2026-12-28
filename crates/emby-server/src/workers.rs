@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
+use emby_app::runtime::AppState;
+use emby_app::runtime::WsMessage;
 use emby_core::concurrency::lock_unpoisoned;
-use emby_core::state::{AppState, PlaybackProgressUpdate, WsMessage};
+use emby_playback::progress::PlaybackProgressUpdate;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -1158,7 +1160,7 @@ pub(crate) async fn flush_deleted_media_events(
             }
         };
         if library.as_ref().is_some_and(|lib| lib.r#type == "tvshows") {
-            let scan_lock = state.library_scan_lock(library_id);
+            let scan_lock = state.indexing.library_scan_lock(library_id);
             match scan_lock.try_lock() {
                 Ok(_scan_guard) => {
                     let seasons: Vec<i64> = batch.candidate_seasons.iter().copied().collect();
@@ -1191,7 +1193,7 @@ pub(crate) async fn flush_deleted_media_events(
                     // A scan is currently mutating this library's TV hierarchy;
                     // defer orphan pruning to the scan's own completion pass so
                     // newly created Series/Season shells are never raced.
-                    state.mark_tv_orphan_prune_needed(library_id);
+                    state.indexing.mark_tv_orphan_prune_needed(library_id);
                 }
             }
         }
@@ -1210,7 +1212,7 @@ pub(crate) async fn flush_deleted_media_events(
     if completed.is_empty() {
         return;
     }
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
     for (library_id, batch, folder_ids) in completed {
         info!(
             %library_id,
@@ -1278,6 +1280,7 @@ pub(crate) async fn flush_playback_progress(
                 pending.remove(&session_id);
             }
             state
+                .media_cache
                 .invalidate_users_media_read_cache(&affected_users)
                 .await;
             debug!(

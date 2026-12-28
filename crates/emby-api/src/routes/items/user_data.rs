@@ -316,7 +316,10 @@ async fn set_favorite_item(
     };
     // Invalidate immediately after the write, even if reading the updated
     // play state for the response subsequently fails.
-    state.invalidate_user_media_read_cache(user_id).await;
+    state
+        .media_cache
+        .invalidate_user_media_read_cache(user_id)
+        .await;
     Ok(Json(match media_id {
         Some(item_id) => {
             crate::routes::sessions::build_user_item_data_json(state, user_id, item_id).await?
@@ -392,7 +395,10 @@ pub(super) async fn hide_from_resume(
         .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
     require_item_row_access(&state, user_id, &item).await?;
     emby_db::repo::playstate::set_hide_from_resume(&state.db, user_id, item_id, hide).await?;
-    state.invalidate_user_media_read_cache(user_id).await;
+    state
+        .media_cache
+        .invalidate_user_media_read_cache(user_id)
+        .await;
     Ok(Json(
         crate::routes::sessions::build_user_item_data_json(&state, user_id, item_id).await?,
     ))

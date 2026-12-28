@@ -7,7 +7,8 @@
 //! eliminating the historical `UUID <-> public_id` translation middleware.
 
 use crate::error::{AppError, AppResult};
-use emby_core::state::{AppState, MediaResourceKind};
+use crate::runtime::AppState;
+use emby_core::state::MediaResourceKind;
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use std::fmt;
 
@@ -75,12 +76,12 @@ pub async fn resolve_media_resource_kind_cached(
     if id <= 0 || matches!(id, 1..=3) {
         return Ok(None);
     }
-    if let Some(kind) = state.media_resource_kinds.get(&id) {
-        return Ok(Some(*kind));
+    if let Some(kind) = state.media_cache.cached_media_resource_kind(id) {
+        return Ok(Some(kind));
     }
     let resolved = emby_db::repo::resource_ids::resolve_resource_kind(&state.db, id).await?;
     if let Some(kind) = resolved {
-        state.cache_media_resource_kind(id, kind);
+        state.media_cache.cache_media_resource_kind(id, kind);
     }
     Ok(resolved)
 }

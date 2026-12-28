@@ -94,7 +94,7 @@ async fn handle_socket(
     } else {
         auth.session_id.clone()
     };
-    let (connection_id, mut session_rx) = state.register_ws_connection(
+    let (connection_id, mut session_rx) = state.session_cache.register_ws_connection(
         session_id.clone(),
         auth.user_id,
         device_id.clone(),
@@ -251,10 +251,12 @@ async fn is_ws_auth_still_active(
         return false;
     }
     if state
+        .session_cache
         .cached_session(&auth.token)
         .await
         .is_some_and(|cached| cached.device_id == device_id)
         || state
+            .session_cache
             .cached_api_key_session(&auth.token, device_id)
             .await
             .is_some()
@@ -359,10 +361,9 @@ async fn recv_optional(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use emby_core::{
-        config::AppConfig,
-        state::{AppState, SessionCache},
-    };
+    use emby_app::runtime::AppState;
+    use emby_app::runtime::SessionCache;
+    use emby_core::config::AppConfig;
     use emby_media::transcode::TranscodeManager;
     use std::sync::Arc;
 
@@ -403,8 +404,12 @@ mod tests {
             session_id: "sess-1".into(),
         };
 
-        state.cache_device_disabled("tv-1".into(), false).await;
         state
+            .session_cache
+            .cache_device_disabled("tv-1".into(), false)
+            .await;
+        state
+            .session_cache
             .cache_session(
                 "live-token".into(),
                 SessionCache {
@@ -422,7 +427,10 @@ mod tests {
         assert!(is_ws_auth_still_active(&state, &auth, "tv-1").await);
         // Mismatched query `?deviceId=` must NOT short-circuit on `cached_session`
         // (must verify against DB user device policy instead).
-        state.cache_device_disabled("other-tv".into(), false).await;
+        state
+            .session_cache
+            .cache_device_disabled("other-tv".into(), false)
+            .await;
         assert!(!is_ws_auth_still_active(&state, &auth, "other-tv").await);
 
         // Multi-device API key cached per-(token, device_id) short-circuits cleanly.
@@ -432,6 +440,7 @@ mod tests {
             ..auth.clone()
         };
         state
+            .session_cache
             .cache_api_key_session(
                 "api-key-1".into(),
                 "script-dev-2".into(),
@@ -448,18 +457,28 @@ mod tests {
             )
             .await;
         state
+            .session_cache
             .cache_device_disabled("script-dev-2".into(), false)
             .await;
         assert!(is_ws_auth_still_active(&state, &api_auth, "script-dev-2").await);
         assert!(!is_ws_auth_still_active(&state, &api_auth, "other-tv").await);
 
         // Device disabled during upgrade window -> rejected immediately.
-        state.cache_device_disabled("tv-1".into(), true).await;
+        state
+            .session_cache
+            .cache_device_disabled("tv-1".into(), true)
+            .await;
         assert!(!is_ws_auth_still_active(&state, &auth, "tv-1").await);
-        state.cache_device_disabled("tv-1".into(), false).await;
+        state
+            .session_cache
+            .cache_device_disabled("tv-1".into(), false)
+            .await;
 
         // Session revoked during upgrade window -> cache evicted & DB check rejects.
-        state.remove_cached_session("live-token").await;
+        state
+            .session_cache
+            .remove_cached_session("live-token")
+            .await;
         assert!(!is_ws_auth_still_active(&state, &auth, "tv-1").await);
     }
 }

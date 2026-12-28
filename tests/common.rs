@@ -18,12 +18,13 @@ use std::time::Duration;
 
 use emby_api::router::build_service;
 use emby_api::state::ApiState;
+use emby_app::runtime::AppState;
 use emby_core::config::AppConfig;
-use emby_core::state::{AppState, PlaybackProgressUpdate};
 use emby_db::error::DbResult;
 use emby_db::pool::{create_pool, run_migrations};
 use emby_db::repo::{playstate, sessions};
 use emby_media::transcode::TranscodeManager;
+use emby_playback::progress::PlaybackProgressUpdate;
 use tokio::sync::{mpsc, oneshot, watch};
 
 enum PlaybackMode {
@@ -103,7 +104,10 @@ async fn persist_background_updates(
     }
     sessions::update_now_playing_positions_batch(&state.db, &positions).await?;
     for user_id in playstate::record_playback_progress_batch(&state.db, &resume).await? {
-        state.invalidate_user_media_read_cache(user_id).await;
+        state
+            .media_cache
+            .invalidate_user_media_read_cache(user_id)
+            .await;
     }
     Ok(())
 }
@@ -124,7 +128,7 @@ pub struct TestApp {
     _scrobble_shutdown_tx: Option<watch::Sender<bool>>,
     background_flush_tx: Option<mpsc::Sender<FlushRequest>>,
     /// Optional Playback Reporting queue, shutdown handle, and worker handle.
-    playback_reporting_queue: Option<emby_core::playback_reporting::PlaybackReportingQueue>,
+    playback_reporting_queue: Option<emby_app::playback_reporting::PlaybackReportingQueue>,
     playback_reporting_shutdown_tx: Option<watch::Sender<bool>>,
     playback_reporting_handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -194,7 +198,9 @@ impl TestApp {
         if let Some(queue) = self.playback_reporting_queue.as_ref() {
             let (tx, rx) = tokio::sync::oneshot::channel();
             assert!(
-                queue.enqueue(emby_core::playback_reporting::PlaybackReportingEvent::Flush(tx)),
+                queue.enqueue(emby_app::playback_reporting::PlaybackReportingEvent::Flush(
+                    tx
+                )),
                 "playback reporting queue closed before flush"
             );
             rx.await
@@ -254,7 +260,7 @@ impl TestApp {
             None => (app_state, None, None),
         };
         let (app_state, pr_queue, pr_state) = if matches!(playback, PlaybackMode::Reporting) {
-            let queue = emby_core::playback_reporting::PlaybackReportingQueue::default();
+            let queue = emby_app::playback_reporting::PlaybackReportingQueue::default();
             let pr_state =
                 Arc::new(emby_api::playback_reporting::PlaybackReportingState::default());
             pr_state

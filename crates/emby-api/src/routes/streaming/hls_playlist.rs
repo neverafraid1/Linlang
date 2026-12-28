@@ -299,8 +299,8 @@ async fn try_prepare_reusable_hls(
     let request_meta = emby_media::transcode::HlsRequestMetadata {
         requested_item_id: parsed_id.to_string(),
         media_source_id: media_source_id.clone(),
-        access_epoch: state.visible_library_ids_epoch(),
-        catalog_epoch: state.media_read_cache_epoch(),
+        access_epoch: state.authorization.visible_library_ids_epoch(),
+        catalog_epoch: state.media_cache.media_read_cache_epoch(),
     };
     let candidate_params = build_transcode_params_without_item(
         state,
@@ -370,8 +370,8 @@ pub(super) async fn hls_media_playlist(
         }
     }
 
-    let access_epoch = state.visible_library_ids_epoch();
-    let catalog_epoch = state.media_read_cache_epoch();
+    let access_epoch = state.authorization.visible_library_ids_epoch();
+    let catalog_epoch = state.media_cache.media_read_cache_epoch();
     let (item_id, row, permissions) =
         match resolve_streaming_item(&state, &auth, &id, q.media_source_id.as_deref()).await {
             Ok(item) => item,

@@ -113,6 +113,8 @@ COPY crates/emby-cover-render/Cargo.toml crates/emby-cover-render/
 COPY crates/emby-scanner/Cargo.toml crates/emby-scanner/
 COPY crates/emby-metadata/Cargo.toml crates/emby-metadata/
 COPY crates/emby-clouddrive/Cargo.toml crates/emby-clouddrive/
+COPY crates/emby-playback/Cargo.toml crates/emby-playback/
+COPY crates/emby-catalog/Cargo.toml crates/emby-catalog/
 COPY crates/emby-app/Cargo.toml crates/emby-app/
 COPY crates/emby-api/Cargo.toml crates/emby-api/
 COPY crates/emby-server/Cargo.toml crates/emby-server/
@@ -123,7 +125,7 @@ COPY tests/Cargo.toml tests/
 # them on GitHub's ephemeral runners; cache mounts would not survive a runner.
 RUN mkdir -p crates/emby-core/src crates/emby-dto/src crates/emby-db/src \
     crates/emby-media/src crates/emby-cover-render/src crates/emby-scanner/src crates/emby-metadata/src \
-    crates/emby-clouddrive/src crates/emby-app/src crates/emby-api/src crates/emby-server/src tests && \
+    crates/emby-clouddrive/src crates/emby-playback/src crates/emby-catalog/src crates/emby-app/src crates/emby-api/src crates/emby-server/src tests && \
     echo "pub fn placeholder() {}" > crates/emby-core/src/lib.rs && \
     echo "pub fn placeholder() {}" > crates/emby-dto/src/lib.rs && \
     echo "pub fn placeholder() {}" > crates/emby-db/src/lib.rs && \
@@ -132,6 +134,8 @@ RUN mkdir -p crates/emby-core/src crates/emby-dto/src crates/emby-db/src \
     echo "pub fn placeholder() {}" > crates/emby-scanner/src/lib.rs && \
     echo "pub fn placeholder() {}" > crates/emby-metadata/src/lib.rs && \
     echo "pub fn placeholder() {}" > crates/emby-clouddrive/src/lib.rs && \
+    echo "pub fn placeholder() {}" > crates/emby-playback/src/lib.rs && \
+    echo "pub fn placeholder() {}" > crates/emby-catalog/src/lib.rs && \
     echo "pub fn placeholder() {}" > crates/emby-app/src/lib.rs && \
     echo "pub fn placeholder() {}" > crates/emby-api/src/lib.rs && \
     echo "pub fn placeholder() {}" > crates/emby-server/src/lib.rs && \

@@ -58,7 +58,7 @@ async fn restore_global_track_preferences(app: &TestApp, pool: &sqlx::PgPool, ad
         .expect("restore PlaybackTrackPreferences failed");
     assert_eq!(resp.status(), 204);
     let _ = sqlx::query("DELETE FROM settings WHERE key = $1")
-        .bind(emby_core::state::PLAYBACK_TRACK_PREFERENCES_SETTING_KEY)
+        .bind(emby_app::runtime::PLAYBACK_TRACK_PREFERENCES_SETTING_KEY)
         .execute(pool)
         .await;
 }

@@ -763,7 +763,7 @@ mod provider_tests {
             bangumi: Some(std::sync::Arc::new(crate::bangumi::BangumiProvider::new(
                 None,
                 reqwest::Client::new(),
-                std::sync::Arc::new(emby_core::concurrency::ProviderRateLimiter::new(
+                std::sync::Arc::new(crate::provider::ProviderRateLimiter::new(
                     2,
                     std::time::Duration::ZERO,
                 )),

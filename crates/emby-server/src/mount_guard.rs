@@ -631,7 +631,7 @@ pub(crate) fn evaluate_reconcile_delete_protection(
     max_ratio_percent: u8,
     allow_mass_delete: bool,
 ) -> Result<(), String> {
-    if max_ratio_percent > 100 || min_items > emby_core::state::ScanDeleteSettings::MIN_ITEMS_LIMIT
+    if max_ratio_percent > 100 || min_items > emby_app::runtime::ScanDeleteSettings::MIN_ITEMS_LIMIT
     {
         return Err("Invalid scanner deletion protection thresholds".into());
     }

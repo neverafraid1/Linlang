@@ -23,7 +23,8 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
-use emby_core::{jobs::CancelReason, redaction::redact_log_text, state::AppState};
+use crate::runtime::AppState;
+use emby_core::{jobs::CancelReason, redaction::redact_log_text};
 use emby_db::repo::{
     import_jobs,
     items::{self, MediaItemUpdate},
@@ -503,8 +504,10 @@ pub async fn start_import_job(
     let mappings = validate_path_mappings(request.path_mappings.clone())?;
     let permit = acquire_permit()?;
     let job_id = Uuid::new_v4();
-    let active_job = state.track_active_job();
-    let (cancel_rx, cancel_guard) = state.register_job_cancellation(format!("import:{job_id}"));
+    let active_job = state.jobs.track_active_job();
+    let (cancel_rx, cancel_guard) = state
+        .jobs
+        .register_job_cancellation(format!("import:{job_id}"));
     import_jobs::create_with_id(&state.db, job_id, scope, source.base_url.as_str()).await?;
     let supervisor_state = state.clone();
     tokio::spawn(async move {
@@ -536,7 +539,10 @@ pub async fn start_import_job(
 }
 
 pub async fn cancel_import_job(state: &AppState, job_id: Uuid) -> AppResult<EmbyImportAccepted> {
-    if state.cancel_job(&format!("import:{job_id}"), CancelReason::UserRequested) {
+    if state
+        .jobs
+        .cancel_job(&format!("import:{job_id}"), CancelReason::UserRequested)
+    {
         return Ok(EmbyImportAccepted {
             id: job_id,
             state: EmbyImportAcceptedState::Cancelling,
@@ -548,7 +554,7 @@ pub async fn cancel_import_job(state: &AppState, job_id: Uuid) -> AppResult<Emby
             "Running or queued Emby import job not found".into(),
         ));
     }
-    state.broadcast_admin_ws(emby_core::state::WsMessage {
+    state.broadcast_admin_ws(crate::runtime::WsMessage {
         message_type: "EmbyMigrationProgress".into(),
         data: json!({
             "JobId": job_id,

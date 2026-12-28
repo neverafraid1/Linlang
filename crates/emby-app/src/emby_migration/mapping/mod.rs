@@ -439,7 +439,7 @@ pub(super) async fn upsert_imported_library(
     paths: &[String],
     options: &Value,
     server_id: &str,
-) -> AppResult<(i64, emby_core::state::LibraryImportGuard)> {
+) -> AppResult<(i64, crate::runtime::LibraryImportGuard)> {
     let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
     let path_value = json!(paths);
     let existing = find_existing_library_for_import(&libraries, source, &path_value, server_id);
@@ -465,9 +465,9 @@ pub(super) async fn upsert_imported_library(
     };
     // Install the guard before the next await. The row is now visible to the
     // watcher, so this closes the creation-to-registration race.
-    let import_guard = state.begin_library_import(id);
+    let import_guard = state.indexing.begin_library_import(id);
     state.invalidate_all_visible_library_ids().await;
-    state.notify_library_watchers();
+    state.indexing.notify_library_watchers();
     Ok((id, import_guard))
 }
 

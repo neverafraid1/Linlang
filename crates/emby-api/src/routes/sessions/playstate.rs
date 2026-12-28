@@ -1,11 +1,11 @@
 use super::*;
 use crate::routes::streaming::clouddrive_local_media_path;
 use crate::routes::users::{parse_user_uuid, require_user_scope};
-use crate::state::{PlaybackRuntimeSnapshot, PlaybackTarget, ReportedHeartbeat};
 use axum::routing::MethodRouter;
 use chrono::{DateTime, Utc};
-use emby_core::playback_reporting::PlaybackReportingEvent;
+use emby_app::playback_reporting::PlaybackReportingEvent;
 use emby_core::scrobble::ScrobblePlaybackKind;
+use emby_playback::{PlaybackRuntimeSnapshot, PlaybackTarget, ReportedHeartbeat};
 
 const SCROBBLE_SEEK_THRESHOLD_TICKS: i64 = 30 * 10_000_000;
 const SCROBBLE_KEEPALIVE_INTERVAL: chrono::Duration = chrono::Duration::minutes(15);
@@ -256,7 +256,10 @@ async fn apply_playback_started(
     if let Some(user_id) = playback_user {
         emby_db::repo::playstate::record_playback_started(&state.db, user_id, item_id, occurred_at)
             .await?;
-        state.invalidate_user_media_read_cache(user_id).await;
+        state
+            .media_cache
+            .invalidate_user_media_read_cache(user_id)
+            .await;
         activity::record_playback_event(state, auth, user_id, item_id, true).await?;
     }
     let resolved_item_id = runtime.resolved_item_id;
@@ -286,7 +289,7 @@ async fn apply_playback_started(
         paused: Some(reported_paused.unwrap_or(false)),
         method: play_method.clone(),
     });
-    state.cache_playback_runtime(&auth.session_id, runtime);
+    state.playback.activate(&auth.session_id, runtime);
     update_playback_runtime_state(state, &auth.session_id, report, true).await?;
     state.invalidate_active_sessions_snapshot();
     trigger_clouddrive_prefetch_start(
@@ -624,7 +627,10 @@ async fn apply_playback_stopped(
             reported_at,
         )
         .await?;
-        state.invalidate_user_media_read_cache(user_id).await;
+        state
+            .media_cache
+            .invalidate_user_media_read_cache(user_id)
+            .await;
     }
     if let Some(user_id) = playback_user {
         activity::record_playback_event(state, auth, user_id, item_id, false).await?;
@@ -646,7 +652,9 @@ async fn apply_playback_stopped(
 
     // No fallible persistence remains. A retry before this point still sees
     // the same item, version, position and completion flag.
-    state.finish_playback_runtime(&auth.session_id, item_id, runtime.play_session_id.clone());
+    state
+        .playback
+        .finish(&auth.session_id, item_id, runtime.play_session_id.clone());
     state.invalidate_active_sessions_snapshot();
     if let Some(play_session_id) = runtime.play_session_id.as_deref() {
         state
@@ -779,7 +787,10 @@ async fn persist_playback_progress(
             occurred_at,
         )
         .await?;
-        state.invalidate_user_media_read_cache(user_id).await;
+        state
+            .media_cache
+            .invalidate_user_media_read_cache(user_id)
+            .await;
     } else if pos > 0 {
         queue_progress(
             state,
@@ -869,9 +880,9 @@ async fn handle_playback_report(
         (PlaybackReportKind::Progress, Some(true)) => PlaybackReportKind::Completion,
         _ => kind,
     };
-    let lifecycle_lock = state.playback_lifecycle_lock(&auth.session_id);
+    let lifecycle_lock = state.playback.lifecycle_lock(&auth.session_id);
     let _lifecycle_guard = lifecycle_lock.lock().await;
-    let Some(mut target) = state.playback_target(
+    let Some(mut target) = state.playback.target(
         &auth.session_id,
         kind,
         item_id,
@@ -934,7 +945,7 @@ async fn handle_playback_report(
                 track_changed,
             )
             .await;
-            state.cache_playback_runtime(&auth.session_id, runtime);
+            state.playback.activate(&auth.session_id, runtime);
             result?;
         }
         PlaybackReportKind::Stop => {
@@ -1025,10 +1036,12 @@ fn sync_cached_session_played_state(
     if let Some(PlaybackTarget {
         cached: Some(mut active),
         ..
-    }) = state.playback_target(session_id, PlaybackReportKind::Progress, None, None)
+    }) = state
+        .playback
+        .target(session_id, PlaybackReportKind::Progress, None, None)
         && sync_snapshot_played_state(&mut active, user_id, target_ids, played)
     {
-        state.cache_playback_runtime(session_id, active);
+        state.playback.activate(session_id, active);
     }
 }
 
@@ -1054,7 +1067,7 @@ async fn set_item_played(
     };
     let now = chrono::Utc::now();
     {
-        let lifecycle_lock = state.playback_lifecycle_lock(&auth.session_id);
+        let lifecycle_lock = state.playback.lifecycle_lock(&auth.session_id);
         let _lifecycle_guard = lifecycle_lock.lock().await;
         if played {
             emby_db::repo::playstate::mark_played_many(&state.db, user_id, &target_ids, now)
@@ -1072,13 +1085,16 @@ async fn set_item_played(
                         .now_playing_item_id
                         .is_some_and(|np_id| target_ids.contains(&np_id)))
             {
-                let lock = state.playback_lifecycle_lock(&row.id);
+                let lock = state.playback.lifecycle_lock(&row.id);
                 let _guard = lock.lock().await;
                 sync_cached_session_played_state(&state, &row.id, user_id, &target_ids, played);
             }
         }
     }
-    state.invalidate_user_media_read_cache(user_id).await;
+    state
+        .media_cache
+        .invalidate_user_media_read_cache(user_id)
+        .await;
     state
         .inner
         .emit_webhook(emby_core::webhook::WebhookEvent::ItemUserData {
@@ -1196,7 +1212,10 @@ pub(super) async fn update_user_data(
         play_count,
     )
     .await?;
-    state.invalidate_user_media_read_cache(user_id).await;
+    state
+        .media_cache
+        .invalidate_user_media_read_cache(user_id)
+        .await;
     if let Some(new_played) = explicit_played
         && new_played != previous_played
     {
@@ -1294,12 +1313,19 @@ async fn load_effective_track_preferences(
             return None;
         }
     };
-    let global_prefs = state
+    let global_prefs = match state
         .runtime_config
         .read()
         .await
         .playback_track_preferences
-        .clone();
+        .clone()
+    {
+        Ok(prefs) => prefs,
+        Err(error) => {
+            tracing::warn!(%error,"Skipping track memory update with invalid global preferences");
+            return None;
+        }
+    };
     Some(
         emby_app::track_selection::EffectiveTrackPreferences::resolve(
             &global_prefs,
@@ -1463,7 +1489,7 @@ async fn maybe_remember_track_selections(
 #[cfg(test)]
 mod playstate_unit_tests {
     use super::*;
-    use emby_core::playback_reporting::PlaybackReportingQueue;
+    use emby_app::playback_reporting::PlaybackReportingQueue;
 
     #[test]
     fn heartbeat_deltas_follow_the_wire_instance_and_are_session_local() {

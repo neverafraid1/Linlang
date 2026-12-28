@@ -286,9 +286,15 @@ async fn delete_device(
         let reported_id = device.id;
         emby_db::repo::devices::delete_with_sessions(&state.db, &reported_id).await?;
 
-        state.remove_cached_device_sessions(&reported_id).await;
+        state
+            .session_cache
+            .remove_cached_device_sessions(&reported_id)
+            .await;
         state.transcode_manager.cancel_by_device(&reported_id);
-        state.remove_cached_device_disabled(&reported_id).await;
+        state
+            .session_cache
+            .remove_cached_device_disabled(&reported_id)
+            .await;
         state.invalidate_active_sessions_snapshot();
     }
     Ok(StatusCode::NO_CONTENT)

@@ -1,6 +1,5 @@
 #![recursion_limit = "256"]
 
-pub mod cache;
 pub mod chinese;
 pub mod concurrency;
 pub mod config;

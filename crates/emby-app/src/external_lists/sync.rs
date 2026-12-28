@@ -203,7 +203,7 @@ async fn sync_external_list_inner(
     )
     .await?;
 
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
 
     Ok(SyncExternalListOutcome {
         list,
@@ -293,7 +293,7 @@ async fn sync_external_list_cancelable(
         Err(SyncStepError::Cancelled) => Ok(None),
         Err(SyncStepError::Failed(err)) => {
             // A failure can occur after persisted items were replaced.
-            state.invalidate_media_read_cache().await;
+            state.media_cache.invalidate_media_read_cache().await;
             let mut secrets: Vec<&str> = Vec::new();
             if let Some(key) = snap.tmdb_api_key.as_deref() {
                 secrets.push(key);

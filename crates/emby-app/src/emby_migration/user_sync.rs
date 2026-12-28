@@ -270,6 +270,7 @@ pub(super) async fn sync_user_data_for_user(
     while idx < resolved_entries.len() {
         if is_cancelled(cancel_rx) {
             state
+                .media_cache
                 .invalidate_user_media_read_cache(user.target_user_id)
                 .await;
             return Ok(());
@@ -317,6 +318,7 @@ async fn sync_favorite_collections(
     let favorites = source.user_favorite_boxset_ids(&user.source_user_id);
     let Some(boxset_res) = until_cancelled(cancel_rx, favorites).await else {
         state
+            .media_cache
             .invalidate_user_media_read_cache(user.target_user_id)
             .await;
         return Ok(());
@@ -357,6 +359,7 @@ async fn sync_favorite_collections(
     }
 
     state
+        .media_cache
         .invalidate_user_media_read_cache(user.target_user_id)
         .await;
     Ok(())

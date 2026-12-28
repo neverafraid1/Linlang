@@ -12,8 +12,9 @@
 //!   actually succeeded, and omits `If-None-Match` on `force_full = true` and
 //!   on Push Diff reads.
 
+use crate::runtime::AppState;
 use chrono::{DateTime, Utc};
-use emby_core::{concurrency::InflightGuard, state::AppState};
+use emby_core::concurrency::InflightGuard;
 use emby_db::DbResult;
 use emby_db::models::UserScrobbleAccountRow;
 use emby_db::repo::scrobble::{
@@ -283,7 +284,10 @@ pub async fn import_user(
         || report.unmarked > 0
         || report.progress_updated > 0
     {
-        app_state.invalidate_user_media_read_cache(user_id).await;
+        app_state
+            .media_cache
+            .invalidate_user_media_read_cache(user_id)
+            .await;
     }
 
     let error = match outcome {
@@ -1079,7 +1083,10 @@ async fn import_newly_identified_for_account(
     // Earlier writes commit independently. Invalidate them even when a later
     // category failed and will be retried separately.
     if movies_marked + episodes_marked + progress_updated > 0 {
-        app_state.invalidate_user_media_read_cache(user_id).await;
+        app_state
+            .media_cache
+            .invalidate_user_media_read_cache(user_id)
+            .await;
         scrobble_state.push_log(
             user_id,
             provider,

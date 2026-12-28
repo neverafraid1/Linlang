@@ -1378,7 +1378,7 @@ async fn serve_genre_image(
     )
     .await
     {
-        Ok(true) => state.invalidate_media_read_cache().await,
+        Ok(true) => state.media_cache.invalidate_media_read_cache().await,
         Ok(false) => {}
         Err(error) => {
             tracing::warn!(

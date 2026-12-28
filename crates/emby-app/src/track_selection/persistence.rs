@@ -1,7 +1,7 @@
 use super::*;
 
 async fn persist_reported_track_fingerprint(
-    state: &emby_core::state::AppState,
+    state: &crate::runtime::AppState,
     user_id: uuid::Uuid,
     item_id: i64,
     series_id: Option<i64>,
@@ -38,7 +38,7 @@ async fn persist_reported_track_fingerprint(
 }
 
 pub async fn persist_track_selections(
-    state: &emby_core::state::AppState,
+    state: &crate::runtime::AppState,
     user_id: uuid::Uuid,
     item_id: i64,
     series_id: Option<i64>,

@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use crate::error::ProviderResult;
+use crate::provider::ProviderRateLimiter;
 use async_trait::async_trait;
-use emby_core::concurrency::ProviderRateLimiter;
 use reqwest::Method;
 use serde_json::Value;
 
@@ -230,7 +230,7 @@ fn parse_likes(value: Option<&Value>) -> Option<f64> {
 mod tests {
     use std::sync::Arc;
 
-    use emby_core::concurrency::ProviderRateLimiter;
+    use crate::provider::ProviderRateLimiter;
 
     use super::{FanartProvider, MediaType, parse_images};
 

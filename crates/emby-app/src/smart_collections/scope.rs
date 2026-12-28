@@ -19,7 +19,7 @@ fn physical_library_matches_collection_type(lib_type: &str, collection_type: &st
 /// Explicit sources override automatic collection-type selection, but never
 /// expose virtual libraries or libraries outside a viewer's grants.
 pub(crate) async fn physical_library_ids(
-    state: &emby_core::state::AppState,
+    state: &crate::runtime::AppState,
     source_ids: &[i64],
     access: Option<&UserAccessContext>,
     automatic_type: Option<&str>,
@@ -54,7 +54,7 @@ pub(crate) async fn physical_library_ids(
 }
 
 pub async fn visible_physical_library_ids(
-    state: &emby_core::state::AppState,
+    state: &crate::runtime::AppState,
     source_ids: &[i64],
     access: &UserAccessContext,
 ) -> AppResult<Vec<i64>> {

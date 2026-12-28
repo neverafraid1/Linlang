@@ -1,0 +1,20 @@
+[package]
+name = "emby-catalog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+emby-core = { path = "../emby-core" }
+async-trait.workspace = true
+bytes.workspace = true
+dashmap.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

@@ -80,7 +80,7 @@ impl<'a> ProgressReporter<'a> {
         } else {
             "Running"
         };
-        self.state.broadcast_admin_ws(emby_core::state::WsMessage {
+        self.state.broadcast_admin_ws(crate::runtime::WsMessage {
             message_type: "EmbyMigrationProgress".into(),
             data: json!({
                 "JobId": self.job_id,
@@ -114,7 +114,7 @@ pub(super) async fn fail_job_and_broadcast(state: &AppState, job_id: Uuid, reaso
     if let Err(update_error) = import_jobs::mark_failed(&state.db, job_id, &reason).await {
         tracing::error!(%job_id, %update_error, "Cannot mark Emby import job as failed");
     }
-    state.broadcast_admin_ws(emby_core::state::WsMessage {
+    state.broadcast_admin_ws(crate::runtime::WsMessage {
         message_type: "EmbyMigrationProgress".into(),
         data: json!({
             "JobId": job_id,

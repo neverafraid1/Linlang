@@ -2738,7 +2738,7 @@ async fn refactor_regressions_lock_data_cache_hot_reload_and_sql_dictionaries() 
     };
     let (fs_event_tx, _fs_event_rx) = tokio::sync::mpsc::channel(16);
     let (app_state, _activity_rx, _playback_rx) =
-        emby_core::state::AppState::new(pool.clone(), config.clone(), fs_event_tx, None);
+        emby_app::runtime::AppState::new(pool.clone(), config.clone(), fs_event_tx, None);
     let transcode_manager = std::sync::Arc::new(emby_media::transcode::TranscodeManager::new(
         config.ffmpeg_path.clone(),
         config.transcode_dir.clone(),
@@ -2871,19 +2871,21 @@ async fn refactor_regressions_lock_data_cache_hot_reload_and_sql_dictionaries() 
     let movie_pub = movie_id;
 
     // 1. AppState local cache invalidation (eliminates AppState/ApiState split-brain)
-    app_state.cache_item_detail_locally(
+    app_state.media_cache.cache_item_detail_locally(
         "split-brain-key".into(),
         json!({"stale": true}),
         std::time::Duration::from_secs(60),
     );
     assert!(
         app_state
+            .media_cache
             .cached_item_detail_locally("split-brain-key")
             .is_some()
     );
-    app_state.invalidate_media_read_cache().await;
+    app_state.media_cache.invalidate_media_read_cache().await;
     assert!(
         app_state
+            .media_cache
             .cached_item_detail_locally("split-brain-key")
             .is_none()
     );

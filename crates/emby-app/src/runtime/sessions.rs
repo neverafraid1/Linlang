@@ -1,4 +1,37 @@
 use super::*;
+#[derive(Clone)]
+pub struct SessionRegistry {
+    pub(super) redis: Option<RedisCache>,
+    /// 活跃会话缓存: token -> SessionCache
+    pub(super) sessions: Arc<DashMap<String, SessionCache>>,
+
+    /// Redis-backed deployments still keep a very short local session layer.
+    /// This prevents one Redis round trip per HLS segment while bounding
+    /// cross-instance revocation propagation to a few seconds.
+    pub(super) session_local_expiry: Arc<DashMap<String, std::time::Instant>>,
+
+    /// Multi-device API-key session cache: (token, device_id) -> SessionCache
+    pub(super) api_key_sessions: Arc<DashMap<(String, String), SessionCache>>,
+    pub(super) api_key_session_local_expiry: Arc<DashMap<(String, String), std::time::Instant>>,
+
+    /// Monotonic epoch bumped at the start of any authorization or device-ban
+    /// invalidation so racing cache fills never publish stale policy/device state.
+    pub(super) auth_cache_epoch: Arc<AtomicU64>,
+
+    /// 设备禁用状态缓存: device_id -> is_disabled
+    pub(super) device_disabled: Arc<DashMap<String, bool>>,
+
+    /// 活跃会话上报通道：auth 中间件每次命中缓存时尝试发送 session id，
+    /// 后台任务批量更新 last_activity_date，避免每次请求都写数据库。
+    /// It is deliberately bounded: a dropped duplicate activity report is
+    /// harmless, while an unbounded queue can grow with every media segment.
+    pub activity_tx: mpsc::Sender<String>,
+
+    /// WebSocket 连接管理：session_id -> live connection record
+    /// 用于向特定会话推送消息并在会话/用户/设备失效时立即断开连接
+    pub ws_connections: Arc<DashMap<String, WsSessionConnection>>,
+    pub(super) ws_connection_seq: Arc<AtomicU64>,
+}
 
 /// 活跃会话信息（内存缓存）
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -16,7 +49,34 @@ pub struct SessionCache {
 
 pub type CachedSession = SessionCache;
 
-impl AppState {
+impl SessionRegistry {
+    /// The database revocation may omit stale local tokens. Retain only the
+    /// current user's explicitly exempted session and its socket channels.
+    pub async fn evict_user_sessions_except(&self, user_id: Uuid, keep_session_id: Option<&str>) {
+        let extra_tokens: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|entry| {
+                let cached = entry.value();
+                cached.user_id == user_id
+                    && !cached.is_api_key
+                    && !keep_session_id.is_some_and(|keep| cached.session_id == keep)
+            })
+            .map(|entry| entry.key().clone())
+            .collect();
+        for token in extra_tokens {
+            self.remove_cached_session(&token).await;
+        }
+        self.ws_connections.retain(|sid, conn| {
+            conn.user_id != user_id
+                || keep_session_id.is_some_and(|keep| {
+                    sid == keep
+                        || sid.starts_with(&format!("{keep}:"))
+                        || sid.starts_with(&format!("log-stream:{keep}:"))
+                })
+        });
+    }
+
     /// Cache a validated session locally and, when configured, in Redis for
     /// other app instances. Sessions remain authoritative in PostgreSQL.
     pub async fn cache_session(&self, token: String, session: SessionCache) {
@@ -457,28 +517,14 @@ impl AppState {
         }
     }
 
-    /// Clear all process-local and shared access/read caches (used after full
-    /// backup restoration so stale permissions or catalog entries cannot linger).
-    pub async fn invalidate_all_caches(&self) -> Result<(), RedisCacheError> {
+    fn clear_local(&self) {
         self.advance_auth_cache_epoch();
-        self.global_cache_epoch.fetch_add(1, Ordering::AcqRel);
         self.sessions.clear();
         self.session_local_expiry.clear();
         self.api_key_sessions.clear();
         self.api_key_session_local_expiry.clear();
         self.ws_connections.clear();
         self.device_disabled.clear();
-        self.user_policies.clear();
-        self.user_policy_local_expiry.clear();
-        self.media_resource_kinds.clear();
-        self.runtime_config.write().await.client_network = None;
-        self.clear_local_visible_library_ids();
-        self.clear_local_media_read_cache();
-        // The full prefix sweep also removes the Redis invalidation indexes.
-        if let Some(redis) = &self.redis {
-            redis.delete_all_prefixed_critical().await?;
-        }
-        Ok(())
     }
 
     /// Update cached username for a user's active sessions without disconnecting
@@ -533,6 +579,66 @@ impl AppState {
         }
     }
 
+    pub async fn cached_device_disabled(&self, device_id: &str) -> Option<bool> {
+        if let Some(redis) = &self.redis {
+            return redis
+                .get_json::<bool>(&format!("device-disabled:{device_id}"))
+                .await
+                .ok()
+                .flatten();
+        }
+        self.device_disabled.get(device_id).map(|value| *value)
+    }
+
+    pub async fn cache_device_disabled(&self, device_id: String, disabled: bool) {
+        let epoch = self.auth_cache_epoch();
+        self.cache_device_disabled_if_current(device_id, disabled, epoch)
+            .await;
+    }
+
+    pub async fn cache_device_disabled_if_current(
+        &self,
+        device_id: String,
+        disabled: bool,
+        expected_epoch: u64,
+    ) {
+        if self.auth_cache_epoch() != expected_epoch {
+            return;
+        }
+        if let Some(redis) = &self.redis {
+            let key = format!("device-disabled:{device_id}");
+            redis
+                .set_json(&key, &disabled, Duration::from_secs(300))
+                .await;
+            if self.auth_cache_epoch() != expected_epoch {
+                let _ = redis.delete_critical(&key).await;
+            }
+            return;
+        }
+        self.insert_device_disabled_locally(device_id.clone(), disabled);
+        if self.auth_cache_epoch() != expected_epoch {
+            self.device_disabled.remove(&device_id);
+        }
+    }
+
+    fn insert_device_disabled_locally(&self, device_id: String, disabled: bool) {
+        if !self.device_disabled.contains_key(&device_id)
+            && self.device_disabled.len() >= LOCAL_DEVICE_DISABLED_CACHE_LIMIT
+        {
+            self.device_disabled.clear();
+        }
+        self.device_disabled.insert(device_id, disabled);
+    }
+
+    pub async fn remove_cached_device_disabled(&self, device_id: &str) {
+        self.advance_auth_cache_epoch();
+        self.device_disabled.remove(device_id);
+        if let Some(redis) = &self.redis {
+            let _ = redis
+                .delete_critical(&format!("device-disabled:{device_id}"))
+                .await;
+        }
+    }
     pub fn auth_cache_epoch(&self) -> u64 {
         self.auth_cache_epoch.load(Ordering::Acquire)
     }
@@ -595,4 +701,36 @@ fn device_session_index_key(device_id: &str) -> String {
         "device-sessions:{}",
         hex::encode(Sha256::digest(device_id.as_bytes()))
     )
+}
+
+impl AppState {
+    pub async fn invalidate_all_visible_library_ids(&self) {
+        self.authorization
+            .invalidate_all_visible_library_ids()
+            .await;
+        self.media_cache.invalidate_media_read_cache().await;
+    }
+
+    pub async fn invalidate_user_authorization_cache(&self, user_id: Uuid) {
+        self.session_cache.advance_auth_cache_epoch();
+        self.authorization.invalidate_local_user(user_id);
+        self.session_cache
+            .remove_cached_user_sessions(user_id)
+            .await;
+        self.authorization.invalidate_shared_user(user_id).await;
+        self.media_cache
+            .invalidate_user_media_read_cache(user_id)
+            .await;
+    }
+
+    pub async fn invalidate_all_caches(&self) -> Result<(), RedisCacheError> {
+        self.session_cache.clear_local();
+        self.authorization.clear_local();
+        self.media_cache.clear_local();
+        self.runtime_config.write().await.client_network = None;
+        if let Some(redis) = &self.redis {
+            redis.delete_all_prefixed_critical().await?;
+        }
+        Ok(())
+    }
 }

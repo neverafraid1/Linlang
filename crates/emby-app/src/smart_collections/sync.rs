@@ -30,7 +30,7 @@ const DEFAULT_SMART_COLLECTION_MAX_ITEMS: i64 = 200;
 const MAX_SMART_COLLECTION_MAX_ITEMS: i64 = 500;
 
 pub async fn evaluate_smart_collection_matched_ids(
-    state: &emby_core::state::AppState,
+    state: &crate::runtime::AppState,
     collection_id: i64,
     collection_type: &str,
     config: &VirtualLibraryConfig,
@@ -78,7 +78,7 @@ pub async fn evaluate_smart_collection_matched_ids(
 }
 
 pub async fn sync_smart_collection_members_locked(
-    state: &emby_core::state::AppState,
+    state: &crate::runtime::AppState,
     collection_id: i64,
     collection_type: &str,
     config: &VirtualLibraryConfig,
@@ -102,13 +102,13 @@ pub async fn sync_smart_collection_members_locked(
         chrono::Utc::now(),
     )
     .await?;
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
     Ok(matched_count)
 }
 
 /// Re-evaluate and synchronize all rule-based smart collections (`BoxSet`s),
 /// returning the number of successfully synchronized collections.
-pub async fn refresh_all_smart_collections(state: &emby_core::state::AppState) -> AppResult<usize> {
+pub async fn refresh_all_smart_collections(state: &crate::runtime::AppState) -> AppResult<usize> {
     let rows = emby_db::repo::smart_collections::list_all(&state.db).await?;
     let mut refreshed = 0usize;
     for row in rows {

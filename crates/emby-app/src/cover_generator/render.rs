@@ -178,7 +178,7 @@ pub(crate) async fn apply_rendered_cover(
     })
     .await?;
 
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
     state.broadcast_image_change(descriptor.target_id);
 
     Ok(GeneratedCoverOutcome {

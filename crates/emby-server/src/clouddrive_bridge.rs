@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use emby_app::runtime::AppState;
 use emby_clouddrive::{CloudDriveService, CloudFsChange, CloudFsChangeKind};
-use emby_core::state::{AppState, FsEvent, FsEventKind};
+use emby_core::{state::FsEvent, state::FsEventKind};
 use emby_db::models::LibraryRow;
 use emby_scanner::formats::is_media_file;
 use tokio::sync::{mpsc, watch};
@@ -338,7 +339,9 @@ async fn dispatch_cloud_change(
                 let old_path = Path::new(raw_old);
                 let new_path = Path::new(raw_new);
                 for lib in matching_libraries(&libraries, new_path) {
-                    state.unmark_recently_deleted_path(lib.id, new_path);
+                    state
+                        .indexing
+                        .unmark_recently_deleted_path(lib.id, new_path);
                 }
                 let events =
                     plan_rename_events(&libraries, old_path, new_path, change.is_directory);
@@ -346,7 +349,9 @@ async fn dispatch_cloud_change(
                     if matches!(event.kind, FsEventKind::Deleted)
                         && let Some(library_id) = event.library_id
                         && !change.is_directory
-                        && state.was_recently_deleted_by_app(library_id, &event.path)
+                        && state
+                            .indexing
+                            .was_recently_deleted_by_app(library_id, &event.path)
                     {
                         continue;
                     }
@@ -396,7 +401,7 @@ async fn handle_create(
 ) {
     for lib in matching_libraries(libraries, path) {
         // Recreating a path clears any prior app-delete echo suppression for this library.
-        state.unmark_recently_deleted_path(lib.id, path);
+        state.indexing.unmark_recently_deleted_path(lib.id, path);
         if let Some(event) = create_event(lib, path, is_directory, is_rename_destination) {
             send_fs_event(state, event).await;
         }
@@ -460,7 +465,10 @@ async fn handle_delete(
     match plan_file_delete_action(path) {
         FileDeleteAction::DeleteMedia(media_path) => {
             for lib in matched {
-                if state.was_recently_deleted_by_app(lib.id, &media_path) {
+                if state
+                    .indexing
+                    .was_recently_deleted_by_app(lib.id, &media_path)
+                {
                     debug!(
                         library_id = %lib.id,
                         path = %media_path.display(),
@@ -505,7 +513,7 @@ async fn handle_delete(
 }
 
 async fn send_fs_event(state: &AppState, event: FsEvent) {
-    if let Err(error) = state.fs_event_tx.send(event).await {
+    if let Err(error) = state.indexing.fs_event_tx.send(event).await {
         debug!(%error, "Cannot forward CloudDrive2 change to library scanner");
     }
 }

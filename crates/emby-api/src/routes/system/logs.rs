@@ -221,7 +221,7 @@ async fn stream_log_file(
     is_active_log: bool,
 ) {
     let session_key = format!("log-stream:{}:{}", auth.session_id, uuid::Uuid::new_v4());
-    let (connection_id, mut revocation_rx) = state.register_ws_connection(
+    let (connection_id, mut revocation_rx) = state.session_cache.register_ws_connection(
         session_key.clone(),
         auth.user_id,
         auth.device_id.clone(),

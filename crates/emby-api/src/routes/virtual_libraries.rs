@@ -430,9 +430,11 @@ async fn create_virtual_library_target(
     let id =
         emby_db::repo::libraries::insert(&state.db, name, collection_type, &json!([]), &options)
             .await?;
-    state.cache_media_resource_kind(id, MediaResourceKind::Library);
+    state
+        .media_cache
+        .cache_media_resource_kind(id, MediaResourceKind::Library);
     state.invalidate_all_visible_library_ids().await;
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
 
     let library = emby_db::repo::libraries::get_by_id(&state.db, id)
         .await?
@@ -484,8 +486,10 @@ async fn adopt_existing_smart_collection_target(
         &ordered_version_ids,
     )
     .await?;
-    state.cache_media_resource_kind(adopt_id, MediaResourceKind::Collection);
-    state.invalidate_media_read_cache().await;
+    state
+        .media_cache
+        .cache_media_resource_kind(adopt_id, MediaResourceKind::Collection);
+    state.media_cache.invalidate_media_read_cache().await;
 
     reload_created_smart_collection_dto(state, adopt_id).await
 }
@@ -517,7 +521,9 @@ async fn create_smart_collection_target(
     }
 
     let collection_id = emby_db::repo::collections::insert(&state.db, name, None, true).await?;
-    state.cache_media_resource_kind(collection_id, MediaResourceKind::Collection);
+    state
+        .media_cache
+        .cache_media_resource_kind(collection_id, MediaResourceKind::Collection);
     let sync_guard = lock_smart_collection_sync(collection_id).await;
 
     let init_result: ApiResult<()> = async {
@@ -556,8 +562,10 @@ async fn create_smart_collection_target(
 
     if let Err(error) = init_result {
         let _ = emby_db::repo::collections::delete(&state.db, collection_id).await;
-        state.invalidate_media_resource_kind(collection_id);
-        state.invalidate_media_read_cache().await;
+        state
+            .media_cache
+            .invalidate_media_resource_kind(collection_id);
+        state.media_cache.invalidate_media_read_cache().await;
         return Err(error);
     }
 
@@ -566,10 +574,10 @@ async fn create_smart_collection_target(
 
 async fn delete_virtual_library_target(state: &ApiState, library_id: i64) -> ApiResult<()> {
     let removed_images = emby_db::repo::libraries::delete(&state.db, library_id).await?;
-    state.invalidate_media_resource_kind(library_id);
+    state.media_cache.invalidate_media_resource_kind(library_id);
     crate::routes::images::remove_unreferenced_image_paths(state, &removed_images).await;
     state.invalidate_all_visible_library_ids().await;
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
     Ok(())
 }
 
@@ -579,9 +587,11 @@ async fn delete_smart_collection_target_locked(
     _guard: &tokio::sync::OwnedMutexGuard<()>,
 ) -> ApiResult<()> {
     let removed_images = emby_db::repo::collections::delete(&state.db, collection_id).await?;
-    state.invalidate_media_resource_kind(collection_id);
+    state
+        .media_cache
+        .invalidate_media_resource_kind(collection_id);
     crate::routes::images::remove_unreferenced_image_paths(state, &removed_images).await;
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
     Ok(())
 }
 
@@ -613,7 +623,7 @@ async fn update_virtual_library_in_place(
         )));
     }
     state.invalidate_all_visible_library_ids().await;
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
 
     let reloaded = emby_db::repo::libraries::get_by_id(&state.db, existing.id)
         .await?

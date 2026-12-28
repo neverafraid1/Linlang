@@ -30,7 +30,7 @@ async fn hls_playlist_refresh_and_segment_fetch_with_media_source_id_avoid_db_qu
         &config.transcode_dir,
     ));
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
-    let (app_state, _, _) = emby_core::state::AppState::new(pool, config, tx, None);
+    let (app_state, _, _) = emby_app::runtime::AppState::new(pool, config, tx, None);
     let state = ApiState::new(app_state, std::sync::Arc::clone(&tm));
 
     let user_id = uuid::Uuid::new_v4();
@@ -46,6 +46,7 @@ async fn hls_playlist_refresh_and_segment_fetch_with_media_source_id_avoid_db_qu
     };
     // Pre-populate cached user policy & software encoder settings (steady-state after first request).
     state
+        .authorization
         .cache_user_policy(
             user_id,
             json!({
@@ -60,7 +61,10 @@ async fn hls_playlist_refresh_and_segment_fetch_with_media_source_id_avoid_db_qu
         .unwrap();
     state.software_encoder_settings.insert(
         "V-E-libx264",
-        (state.global_cache_epoch(), default_h264.clone()),
+        (
+            state.authorization.global_cache_epoch(),
+            default_h264.clone(),
+        ),
     );
 
     let mut params = TranscodeParams {
@@ -78,8 +82,8 @@ async fn hls_playlist_refresh_and_segment_fetch_with_media_source_id_avoid_db_qu
     let request_meta = emby_media::transcode::HlsRequestMetadata {
         requested_item_id: "42".into(),
         media_source_id: Some("mediasource_99".into()),
-        access_epoch: state.visible_library_ids_epoch(),
-        catalog_epoch: state.media_read_cache_epoch(),
+        access_epoch: state.authorization.visible_library_ids_epoch(),
+        catalog_epoch: state.media_cache.media_read_cache_epoch(),
     };
     let mut handle = tm
         .start_hls(
@@ -362,7 +366,7 @@ async fn copy_copy_remux_enforces_enable_playback_remuxing_and_head_hls_never_sp
         &config.transcode_dir,
     ));
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
-    let (app_state, _, _) = emby_core::state::AppState::new(pool, config, tx, None);
+    let (app_state, _, _) = emby_app::runtime::AppState::new(pool, config, tx, None);
     let state = ApiState::new(app_state, std::sync::Arc::clone(&tm));
 
     let user_id = uuid::Uuid::new_v4();
@@ -379,6 +383,7 @@ async fn copy_copy_remux_enforces_enable_playback_remuxing_and_head_hls_never_sp
 
     // 1. `copy/copy` remux must be denied with 403 when `EnablePlaybackRemuxing == false`.
     state
+        .authorization
         .cache_user_policy(
             user_id,
             json!({
@@ -414,6 +419,7 @@ async fn copy_copy_remux_enforces_enable_playback_remuxing_and_head_hls_never_sp
     //    and that HLS segment fallback after `access_epoch` change without `MediaSourceId`
     //    enforces `EnableMediaPlayback == false` with `403 Forbidden` and cleans up the session!
     state
+        .authorization
         .cache_user_policy(
             user_id,
             json!({
@@ -429,7 +435,10 @@ async fn copy_copy_remux_enforces_enable_playback_remuxing_and_head_hls_never_sp
         .unwrap();
     state.software_encoder_settings.insert(
         "V-E-libx264",
-        (state.global_cache_epoch(), default_h264.clone()),
+        (
+            state.authorization.global_cache_epoch(),
+            default_h264.clone(),
+        ),
     );
 
     let mut params = TranscodeParams {
@@ -446,8 +455,8 @@ async fn copy_copy_remux_enforces_enable_playback_remuxing_and_head_hls_never_sp
     let request_meta = emby_media::transcode::HlsRequestMetadata {
         requested_item_id: "42".into(),
         media_source_id: None,
-        access_epoch: state.visible_library_ids_epoch(),
-        catalog_epoch: state.media_read_cache_epoch(),
+        access_epoch: state.authorization.visible_library_ids_epoch(),
+        catalog_epoch: state.media_cache.media_read_cache_epoch(),
     };
     let mut seed_handle = tm
         .start_hls(
@@ -515,6 +524,7 @@ async fn copy_copy_remux_enforces_enable_playback_remuxing_and_head_hls_never_sp
     //    WITHOUT `MediaSourceId`: fallback must deny with 403 and clean up the HLS session!
     state.invalidate_user_authorization_cache(user_id).await;
     state
+        .authorization
         .cache_user_policy(
             user_id,
             json!({

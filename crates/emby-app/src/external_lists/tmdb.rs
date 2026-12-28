@@ -222,7 +222,7 @@ pub(super) async fn fetch_tmdb_list_items(
             return Err(SyncStepError::Cancelled);
         }
         let _permit = if tmdb_api_base_override.is_none() {
-            state.tmdb_rate_limiter.acquire(None).await
+            state.providers.tmdb.acquire(None).await
         } else {
             None
         };
@@ -374,7 +374,7 @@ async fn fetch_tmdb_item_enrichment(
     language: &str,
 ) -> Result<TmdbItemEnrichment, String> {
     let _permit = if tmdb_api_base_override.is_none() {
-        state.tmdb_rate_limiter.acquire(None).await
+        state.providers.tmdb.acquire(None).await
     } else {
         None
     };

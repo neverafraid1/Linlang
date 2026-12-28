@@ -5,10 +5,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use emby_core::{
-    config::{DEFAULT_DISCOVERY_BIND_ADDR, DEFAULT_SERVER_NAME},
-    state::AppState,
-};
+use emby_app::runtime::AppState;
+use emby_core::config::{DEFAULT_DISCOVERY_BIND_ADDR, DEFAULT_SERVER_NAME};
 use serde_json::json;
 use tokio::net::UdpSocket;
 use tokio::sync::watch;

@@ -2,13 +2,11 @@
 //! batching, per-endpoint FIFO ordered HTTP delivery, retries, and ring log.
 
 use crate::error::AppResult;
+use crate::runtime::AppState;
 use chrono::Utc;
-use emby_core::{
-    state::AppState,
-    webhook::{
-        DeletedItemSummary, ItemUserDataWebhookKind, PlaybackWebhookKind, TaskWebhookKind,
-        UserWebhookKind, WebhookEvent,
-    },
+use emby_core::webhook::{
+    DeletedItemSummary, ItemUserDataWebhookKind, PlaybackWebhookKind, TaskWebhookKind,
+    UserWebhookKind, WebhookEvent,
 };
 use emby_db::models::{MediaItemRow, UserNotificationRow};
 pub use emby_dto::admin::{WebhookDeliveryRecord, WebhookTestResult};

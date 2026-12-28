@@ -1369,7 +1369,7 @@ async fn test_playback_reporting_percent_filter_hyphenated_tv_fallback_and_inval
 #[ignore = "requires PostgreSQL"]
 async fn queued_progress_intervals_survive_short_play_filter_and_preserve_pause_state() {
     use emby_api::playback_reporting::{PlaybackReportingState, start_playback_reporting_worker};
-    use emby_core::playback_reporting::{PlaybackReportingEvent, PlaybackReportingQueue};
+    use emby_app::playback_reporting::{PlaybackReportingEvent, PlaybackReportingQueue};
     use std::sync::Arc;
 
     let _serial_guard = GLOBAL_PLAYBACK_STATS_TEST_LOCK.lock().await;

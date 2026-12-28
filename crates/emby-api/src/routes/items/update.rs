@@ -63,7 +63,7 @@ pub(super) async fn update_item_handler(
             lock_data,
         )
         .await?;
-        state.invalidate_media_read_cache().await;
+        state.media_cache.invalidate_media_read_cache().await;
         return Ok(StatusCode::NO_CONTENT);
     }
     let current = emby_db::repo::items::get_by_id(&state.db, uid)
@@ -155,7 +155,7 @@ pub(super) async fn update_item_handler(
             emby_db::repo::items::refresh_library_item_counts(&state.db, updated_row.library_id)
                 .await;
     }
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
     Ok(StatusCode::NO_CONTENT)
 }
 

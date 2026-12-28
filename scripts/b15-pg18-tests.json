@@ -324,18 +324,18 @@
     },
     {
       "environment": "REDIS_TEST_URL",
-      "package": "emby-core",
-      "test": "cache::tests::critical_prefix_flush_does_not_delete_neighboring_namespaces"
+      "package": "emby-app",
+      "test": "runtime::cache::tests::critical_prefix_flush_does_not_delete_neighboring_namespaces"
     },
     {
       "environment": "REDIS_TEST_URL",
-      "package": "emby-core",
-      "test": "cache::tests::index_scores_follow_payload_ttl_and_expired_members_are_pruned"
+      "package": "emby-app",
+      "test": "runtime::cache::tests::index_scores_follow_payload_ttl_and_expired_members_are_pruned"
     },
     {
       "environment": "REDIS_TEST_URL",
-      "package": "emby-core",
-      "test": "cache::tests::indexed_value_write_and_invalidation_are_consistent"
+      "package": "emby-app",
+      "test": "runtime::cache::tests::indexed_value_write_and_invalidation_are_consistent"
     },
     {
       "environment": "CLOUDDRIVE_LIVE_URL",
@@ -758,5 +758,5 @@
     "shutdown_settles_claims_still_in_the_event_queue",
     "server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel_webhook"
   ],
-  "wave": "W1"
+  "wave": "W2"
 }

@@ -6,8 +6,9 @@ use std::{
 };
 
 use crate::error::{AppError, AppResult};
+use crate::runtime::AppState;
 use dashmap::DashMap;
-use emby_core::{posterizarr::PosterizarrDispatchEvent, state::AppState};
+use emby_core::posterizarr::PosterizarrDispatchEvent;
 use emby_db::{
     models::MediaItemRow,
     repo::{items, libraries},

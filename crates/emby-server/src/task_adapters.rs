@@ -1,5 +1,5 @@
+use emby_app::runtime::AppState;
 use emby_app::tasks::{self, ServerTaskHooks};
-use emby_core::state::AppState;
 use futures_util::future::BoxFuture;
 
 use crate::{episode_catch_up, intro_detection, video_previews};

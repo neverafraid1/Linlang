@@ -281,3 +281,55 @@ async fn live_operating_system_display_name_is_never_unix() {
             .eq_ignore_ascii_case("Unix")
     );
 }
+
+#[tokio::test]
+async fn public_router_uses_live_name_and_preserves_head_without_a_global_runtime() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
+    let state = super::PublicSystemState {
+        server_id: "server-a".into(),
+        runtime_config: Default::default(),
+    };
+    let router = super::public_router().with_state(state.clone());
+    for name in ["Before", "After"] {
+        state.runtime_config.write().await.server_name = Some(name.into());
+        let response = router
+            .clone()
+            .oneshot(
+                Request::get("/System/Info/Public")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["ServerName"], name);
+        assert_eq!(json["Id"], "server-a");
+    }
+    let head = router
+        .clone()
+        .oneshot(
+            Request::head("/System/Info/Public")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(head.status(), StatusCode::NOT_FOUND);
+    assert_eq!(head.headers()[header::CONTENT_LENGTH], "38");
+    assert!(to_bytes(head.into_body(), 4096).await.unwrap().is_empty());
+    let ping = router
+        .oneshot(Request::post("/System/Ping").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ping.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(ping.into_body(), 4096).await.unwrap(),
+        "Emby Server"
+    );
+}

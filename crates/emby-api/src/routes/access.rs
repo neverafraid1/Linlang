@@ -1,6 +1,6 @@
 //! Emby user ID parsing, shared access checks and client network classification.
 
-use emby_core::state::ClientNetworkConfig;
+use emby_app::runtime::ClientNetworkConfig;
 use std::net::IpAddr;
 
 use crate::error::{ApiError, ApiResult};
@@ -118,7 +118,7 @@ pub(crate) fn resolve_client_ip_with_networks(
 }
 
 pub(crate) async fn client_network_settings_for_app_state(
-    state: &emby_core::state::AppState,
+    state: &emby_app::runtime::AppState,
 ) -> ApiResult<(bool, Vec<String>)> {
     if let Some(cached) = state.runtime_config.read().await.client_network.clone() {
         return Ok((cached.is_behind_proxy, cached.local_networks));
@@ -134,7 +134,7 @@ pub(super) async fn client_network_settings(state: &ApiState) -> ApiResult<(bool
 }
 
 pub(crate) async fn resolve_request_ip_string(
-    state: &emby_core::state::AppState,
+    state: &emby_app::runtime::AppState,
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
 ) -> Option<String> {
@@ -426,7 +426,8 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_client_network_canonicalizes_peers() -> Result<(), Box<dyn Error>> {
-        use emby_core::{config::AppConfig, state::AppState};
+        use emby_app::runtime::AppState;
+        use emby_core::config::AppConfig;
         use emby_media::transcode::TranscodeManager;
         use std::sync::Arc;
 

@@ -40,6 +40,23 @@ use crate::routes::access::require_admin;
 use crate::routes::sessions::load_now_playing_items;
 use crate::state::ApiState;
 
+#[derive(Clone)]
+struct ReportState {
+    pool: emby_db::PgPool,
+    reports: std::sync::Arc<emby_app::playback_reporting::PlaybackReportingState>,
+    queue: Option<emby_app::playback_reporting::PlaybackReportingQueue>,
+}
+
+impl axum::extract::FromRef<ApiState> for ReportState {
+    fn from_ref(state: &ApiState) -> Self {
+        Self {
+            pool: state.db.clone(),
+            reports: state.playback_reporting.clone(),
+            queue: state.inner.playback_reporting_queue.clone(),
+        }
+    }
+}
+
 pub fn router() -> Router<ApiState> {
     Router::new()
         // ── Standard Emby PlaybackReporting REST endpoints ──────────
@@ -194,11 +211,11 @@ fn format_emby_duration_summary(total_secs: i64, empty_label: &str) -> String {
 }
 
 async fn load_user_lookup(
-    state: &ApiState,
+    pool: &emby_db::PgPool,
 ) -> ApiResult<(HashMap<String, String>, HashMap<String, String>)> {
-    let users = emby_db::repo::users::get_all(&state.db).await?;
+    let users = emby_db::repo::users::get_all(pool).await?;
     let user_ids: Vec<Uuid> = users.iter().map(|u| u.id).collect();
-    let images = emby_db::repo::images::list_user_primary_images(&state.db, &user_ids).await?;
+    let images = emby_db::repo::images::list_user_primary_images(pool, &user_ids).await?;
     let mut name_map = HashMap::with_capacity(users.len());
     for u in users {
         name_map.insert(uuid_to_raw(u.id), u.name);
@@ -237,7 +254,7 @@ enum EmbyReport {
 impl EmbyFilteredWindowQuery {
     async fn stats_filter(
         &self,
-        state: &ApiState,
+        state: &ReportState,
         report: EmbyReport,
     ) -> ApiResult<(NaiveDate, NaiveDate, PlaybackStatsFilter)> {
         let (from_date, to_date, start_utc, end_utc, tz) = resolve_emby_window(
@@ -247,7 +264,7 @@ impl EmbyFilteredWindowQuery {
         )?;
         let min_duration_secs = if report != EmbyReport::UserActivity {
             state
-                .playback_reporting
+                .reports
                 .get_config()
                 .await
                 .effective_min_duration_secs()
@@ -279,7 +296,7 @@ impl EmbyFilteredWindowQuery {
 }
 
 async fn emby_play_activity(
-    State(state): State<ApiState>,
+    State(state): State<ReportState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<EmbyPlayActivityQuery>,
 ) -> ApiResult<impl IntoResponse> {
@@ -298,9 +315,9 @@ async fn emby_play_activity(
         .is_some_and(|v| v.eq_ignore_ascii_case("count"));
 
     let rows =
-        emby_db::repo::playback_reporting::query_daily_user_usage(&state.db, &filter, count_mode)
+        emby_db::repo::playback_reporting::query_daily_user_usage(&state.pool, &filter, count_mode)
             .await?;
-    let (user_names, _) = load_user_lookup(&state).await?;
+    let (user_names, _) = load_user_lookup(&state.pool).await?;
 
     let mut by_user: HashMap<String, HashMap<String, i64>> = HashMap::new();
     for r in rows {
@@ -360,19 +377,19 @@ struct EmbyFilteredWindowQuery {
 }
 
 async fn emby_hourly_report(
-    State(state): State<ApiState>,
+    State(state): State<ReportState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<EmbyFilteredWindowQuery>,
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let (_, _, filter) = q.stats_filter(&state, EmbyReport::Breakdown).await?;
     let report =
-        emby_db::repo::playback_reporting::accumulate_hourly_heatmap(&state.db, &filter).await?;
+        emby_db::repo::playback_reporting::accumulate_hourly_heatmap(&state.pool, &filter).await?;
     Ok(Json(report))
 }
 
 async fn emby_breakdown_report(
-    State(state): State<ApiState>,
+    State(state): State<ReportState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(breakdown_type): Path<String>,
     Query(q): Query<EmbyFilteredWindowQuery>,
@@ -385,9 +402,9 @@ async fn emby_breakdown_report(
     })?;
     let (_, _, filter) = q.stats_filter(&state, EmbyReport::Breakdown).await?;
     let rows =
-        emby_db::repo::playback_reporting::query_breakdown(&state.db, &filter, dimension).await?;
+        emby_db::repo::playback_reporting::query_breakdown(&state.pool, &filter, dimension).await?;
     let user_names = if dimension == BreakdownDimension::UserId {
-        load_user_lookup(&state).await?.0
+        load_user_lookup(&state.pool).await?.0
     } else {
         HashMap::new()
     };
@@ -414,7 +431,7 @@ async fn emby_breakdown_report(
 }
 
 async fn emby_top_media_report(
-    State(state): State<ApiState>,
+    State(state): State<ReportState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<EmbyFilteredWindowQuery>,
     is_movies: bool,
@@ -422,9 +439,9 @@ async fn emby_top_media_report(
     require_admin(&auth)?;
     let (_, _, filter) = q.stats_filter(&state, EmbyReport::TopMedia).await?;
     let rows = if is_movies {
-        emby_db::repo::playback_reporting::query_top_movies(&state.db, &filter, None).await?
+        emby_db::repo::playback_reporting::query_top_movies(&state.pool, &filter, None).await?
     } else {
-        emby_db::repo::playback_reporting::query_top_tv_shows(&state.db, &filter, None).await?
+        emby_db::repo::playback_reporting::query_top_tv_shows(&state.pool, &filter, None).await?
     };
     let payload: Vec<Value> = rows
         .into_iter()
@@ -440,7 +457,7 @@ async fn emby_top_media_report(
 }
 
 async fn emby_user_activity(
-    State(state): State<ApiState>,
+    State(state): State<ReportState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<EmbyFilteredWindowQuery>,
 ) -> ApiResult<impl IntoResponse> {
@@ -448,9 +465,9 @@ async fn emby_user_activity(
     // Reference `ActivityRepository.GetUserReport` excludes UserList and does
     // not apply IgnoreSmallerThan.
     let (_, _, filter) = q.stats_filter(&state, EmbyReport::UserActivity).await?;
-    let rows =
-        emby_db::repo::playback_reporting::query_user_activity_summary(&state.db, &filter).await?;
-    let (user_names, image_tags) = load_user_lookup(&state).await?;
+    let rows = emby_db::repo::playback_reporting::query_user_activity_summary(&state.pool, &filter)
+        .await?;
+    let (user_names, image_tags) = load_user_lookup(&state.pool).await?;
     let now = Utc::now();
 
     let payload: Vec<Value> = rows
@@ -501,7 +518,7 @@ struct EmbyUserPlaylistQuery {
 }
 
 async fn emby_user_playlist(
-    State(state): State<ApiState>,
+    State(state): State<ReportState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<EmbyUserPlaylistQuery>,
 ) -> ApiResult<impl IntoResponse> {
@@ -515,13 +532,13 @@ async fn emby_user_playlist(
     .stats_filter(&state, EmbyReport::Playlist)
     .await?;
     let rows = emby_db::repo::playback_reporting::query_user_playlist(
-        &state.db,
+        &state.pool,
         &filter,
         q.filter_name.as_deref(),
         q.aggregate_data.unwrap_or(false),
     )
     .await?;
-    let (user_names, image_tags) = load_user_lookup(&state).await?;
+    let (user_names, image_tags) = load_user_lookup(&state.pool).await?;
 
     let payload: Vec<Value> = rows
         .into_iter()
@@ -557,7 +574,7 @@ struct EmbyDayItemsQuery {
 }
 
 async fn emby_user_day_items(
-    State(state): State<ApiState>,
+    State(state): State<ReportState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_raw, date_str)): Path<(String, String)>,
     Query(q): Query<EmbyDayItemsQuery>,
@@ -570,7 +587,7 @@ async fn emby_user_day_items(
     if normalized_uid.is_empty() {
         return Err(ApiError::ValidationError("Invalid user_id".into()));
     }
-    let cfg = state.playback_reporting.get_config().await;
+    let cfg = state.reports.get_config().await;
     let filter = PlaybackStatsFilter {
         start_utc: Some(start_utc),
         end_utc: Some(end_utc),
@@ -580,8 +597,9 @@ async fn emby_user_day_items(
         min_duration_secs: cfg.effective_min_duration_secs(),
         exclude_ignored_users: false,
     };
-    let rows = emby_db::repo::playback_reporting::query_user_day_items(&state.db, &filter).await?;
-    let (user_names, image_tags) = load_user_lookup(&state).await?;
+    let rows =
+        emby_db::repo::playback_reporting::query_user_day_items(&state.pool, &filter).await?;
+    let (user_names, image_tags) = load_user_lookup(&state.pool).await?;
     let user_name = user_names
         .get(&normalized_uid)
         .cloned()
@@ -617,15 +635,16 @@ async fn emby_user_day_items(
 }
 
 async fn emby_user_list(
-    State(state): State<ApiState>,
+    State(state): State<ReportState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
-    let users = emby_db::repo::users::get_all(&state.db).await?;
-    let ignored: HashSet<String> = emby_db::repo::playback_reporting::list_ignored_users(&state.db)
-        .await?
-        .into_iter()
-        .collect();
+    let users = emby_db::repo::users::get_all(&state.pool).await?;
+    let ignored: HashSet<String> =
+        emby_db::repo::playback_reporting::list_ignored_users(&state.pool)
+            .await?
+            .into_iter()
+            .collect();
     let payload: Vec<Value> = users
         .into_iter()
         .map(|u| {
@@ -642,23 +661,23 @@ async fn emby_user_list(
 }
 
 async fn emby_user_manage(
-    State(state): State<ApiState>,
+    State(state): State<ReportState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((action, id)): Path<(String, String)>,
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     match action.trim().to_ascii_lowercase().as_str() {
         "add" => {
-            emby_db::repo::playback_reporting::add_ignored_user(&state.db, &id).await?;
+            emby_db::repo::playback_reporting::add_ignored_user(&state.pool, &id).await?;
             Ok(Json(json!(1)))
         }
         "remove" => {
-            emby_db::repo::playback_reporting::remove_ignored_user(&state.db, &id).await?;
+            emby_db::repo::playback_reporting::remove_ignored_user(&state.pool, &id).await?;
             Ok(Json(json!(1)))
         }
         "remove_unknown" => {
             let removed =
-                emby_db::repo::playback_reporting::delete_unknown_users(&state.db).await?;
+                emby_db::repo::playback_reporting::delete_unknown_users(&state.pool).await?;
             Ok(Json(json!(removed)))
         }
         other => Err(ApiError::ValidationError(format!(
@@ -668,11 +687,11 @@ async fn emby_user_manage(
 }
 
 async fn emby_type_filter_list(
-    State(state): State<ApiState>,
+    State(state): State<ReportState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
-    let types = emby_db::repo::playback_reporting::query_type_filter_list(&state.db).await?;
+    let types = emby_db::repo::playback_reporting::query_type_filter_list(&state.pool).await?;
     Ok(Json(types))
 }
 
@@ -682,7 +701,7 @@ async fn emby_session_list(
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let rows = state.active_sessions_snapshot().await?;
-    let (user_names, image_tags) = load_user_lookup(&state).await?;
+    let (user_names, image_tags) = load_user_lookup(&state.db).await?;
     let items_map = load_now_playing_items(&state, &rows).await?;
     let now = Utc::now();
 
@@ -828,8 +847,8 @@ fn daily_trend(
     points
 }
 
-async fn available_users(state: &ApiState) -> ApiResult<Vec<PlaybackStatsUserOption>> {
-    let users = emby_db::repo::users::get_all(&state.db).await?;
+async fn available_users(state: &ReportState) -> ApiResult<Vec<PlaybackStatsUserOption>> {
+    let users = emby_db::repo::users::get_all(&state.pool).await?;
     Ok(users
         .into_iter()
         .map(|user| PlaybackStatsUserOption {
@@ -884,14 +903,14 @@ fn asset_bucket(row: AssetBucketRow) -> LibraryAssetBucket {
 }
 
 async fn admin_summary(
-    State(state): State<ApiState>,
+    State(state): State<ReportState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<PlaybackStatsSummaryQuery>,
 ) -> ApiResult<Json<PlaybackStatsSummary>> {
     require_admin(&auth)?;
     let tz = clamp_tz_offset_mins(q.tz_offset_minutes.unwrap_or(0));
     let (from_date, to_date, start_utc, end_utc) = build_admin_date_bounds(q.days, tz)?;
-    let cfg = state.playback_reporting.get_config().await;
+    let cfg = state.reports.get_config().await;
     let item_types = parse_csv_types(q.item_type.as_deref());
     let filter = PlaybackStatsFilter {
         start_utc,
@@ -921,44 +940,42 @@ async fn admin_summary(
         library_assets,
         available_types,
     ) = tokio::try_join!(
-        emby_db::repo::playback_reporting::query_overview_totals(&state.db, &filter),
-        emby_db::repo::playback_reporting::query_daily_totals(&state.db, &filter),
-        emby_db::repo::playback_reporting::accumulate_hourly_heatmap(&state.db, &filter),
-        emby_db::repo::playback_reporting::query_top_movies(&state.db, &filter, Some(10)),
-        emby_db::repo::playback_reporting::query_top_tv_shows(&state.db, &filter, Some(10)),
+        emby_db::repo::playback_reporting::query_overview_totals(&state.pool, &filter),
+        emby_db::repo::playback_reporting::query_daily_totals(&state.pool, &filter),
+        emby_db::repo::playback_reporting::accumulate_hourly_heatmap(&state.pool, &filter),
+        emby_db::repo::playback_reporting::query_top_movies(&state.pool, &filter, Some(10)),
+        emby_db::repo::playback_reporting::query_top_tv_shows(&state.pool, &filter, Some(10)),
         emby_db::repo::playback_reporting::query_user_activity_summary_with_limit(
-            &state.db,
+            &state.pool,
             &filter,
             Some(10),
         ),
         emby_db::repo::playback_reporting::query_breakdown_with_limit(
-            &state.db,
+            &state.pool,
             &filter,
             BreakdownDimension::ClientName,
             Some(10),
         ),
         emby_db::repo::playback_reporting::query_breakdown_with_limit(
-            &state.db,
+            &state.pool,
             &filter,
             BreakdownDimension::DeviceName,
             Some(10),
         ),
         emby_db::repo::playback_reporting::query_breakdown_with_limit(
-            &state.db,
+            &state.pool,
             &filter,
             BreakdownDimension::PlaybackMethod,
             Some(10),
         ),
         emby_db::repo::playback_reporting::query_breakdown_with_limit(
-            &state.db,
+            &state.pool,
             &filter,
             BreakdownDimension::ItemType,
             Some(10),
         ),
-        state
-            .playback_reporting
-            .get_or_query_library_assets(&state.db),
-        emby_db::repo::playback_reporting::query_type_filter_list(&state.db),
+        state.reports.get_or_query_library_assets(&state.pool),
+        emby_db::repo::playback_reporting::query_type_filter_list(&state.pool),
     )?;
 
     let daily_trend = daily_trend(daily_raw, from_date, to_date);
@@ -1022,14 +1039,14 @@ async fn admin_summary(
 }
 
 async fn admin_history(
-    State(state): State<ApiState>,
+    State(state): State<ReportState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<PlaybackHistoryQuery>,
 ) -> ApiResult<Json<PlaybackHistoryPage>> {
     require_admin(&auth)?;
     let tz = clamp_tz_offset_mins(q.tz_offset_minutes.unwrap_or(0));
     let (_, _, start_utc, end_utc) = build_admin_date_bounds(q.days, tz)?;
-    let cfg = state.playback_reporting.get_config().await;
+    let cfg = state.reports.get_config().await;
     let filter = PlaybackHistoryFilter {
         stats: PlaybackStatsFilter {
             start_utc,
@@ -1052,7 +1069,7 @@ async fn admin_history(
         limit: q.limit.unwrap_or(30).clamp(1, 200),
     };
     let (rows, total) =
-        emby_db::repo::playback_reporting::query_history_page(&state.db, &filter).await?;
+        emby_db::repo::playback_reporting::query_history_page(&state.pool, &filter).await?;
     let items = rows
         .into_iter()
         .map(|row| PlaybackHistoryEntry {
@@ -1080,12 +1097,12 @@ async fn admin_history(
 }
 
 async fn admin_delete_history_item(
-    State(state): State<ApiState>,
+    State(state): State<ReportState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<i64>,
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
-    let deleted = emby_db::repo::playback_reporting::delete_activity(&state.db, id).await?;
+    let deleted = emby_db::repo::playback_reporting::delete_activity(&state.pool, id).await?;
     if !deleted {
         return Err(ApiError::NotFound(format!(
             "Playback activity record {id} not found"
@@ -1110,11 +1127,11 @@ fn settings_view(
 }
 
 async fn admin_get_settings(
-    State(state): State<ApiState>,
+    State(state): State<ReportState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<Json<PlaybackStatsSettings>> {
     require_admin(&auth)?;
-    let pool = &state.db;
+    let pool = &state.pool;
     let cfg = emby_app::playback_reporting::load_config(pool).await?;
     let ignored_user_ids = emby_db::repo::playback_reporting::list_ignored_users(pool).await?;
     let users = available_users(&state).await?;
@@ -1122,7 +1139,7 @@ async fn admin_get_settings(
 }
 
 async fn admin_update_settings(
-    State(state): State<ApiState>,
+    State(state): State<ReportState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<UpdatePlaybackStatsSettingsPayload>,
 ) -> ApiResult<Json<PlaybackStatsSettings>> {
@@ -1134,25 +1151,26 @@ async fn admin_update_settings(
         min_duration_secs: body.min_duration_secs,
     };
     let saved = state
-        .playback_reporting
+        .reports
         .save_settings(
-            &state.db,
+            &state.pool,
             next,
             body.ignored_user_ids.as_deref(),
-            state.inner.playback_reporting_queue.as_ref(),
+            state.queue.as_ref(),
         )
         .await?;
-    let ignored_user_ids = emby_db::repo::playback_reporting::list_ignored_users(&state.db).await?;
+    let ignored_user_ids =
+        emby_db::repo::playback_reporting::list_ignored_users(&state.pool).await?;
     Ok(Json(settings_view(saved, ignored_user_ids, None)))
 }
 
 async fn admin_cleanup(
-    State(state): State<ApiState>,
+    State(state): State<ReportState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<PlaybackStatsCleanupRequest>,
 ) -> ApiResult<Json<PlaybackStatsCleanupResult>> {
     require_admin(&auth)?;
-    let pool = &state.db;
+    let pool = &state.pool;
     let deleted = match body.mode.trim().to_ascii_lowercase().as_str() {
         "expired" => {
             let cfg = emby_app::playback_reporting::load_config(pool).await?;

@@ -1,35 +1,5 @@
 use super::*;
 
-/// Latest position reported by a playback client. Progress reports are
-/// lossy-by-design: only the newest position for a session needs persistence.
-#[derive(Debug, Clone)]
-pub struct PlaybackProgressUpdate {
-    pub session_id: String,
-    pub user_id: Uuid,
-    pub item_id: i64,
-    pub position_ticks: i64,
-    pub run_time_ticks: Option<i64>,
-    pub played_to_completion: Option<bool>,
-    pub reported_at: chrono::DateTime<chrono::Utc>,
-}
-
-/// 文件系统事件（用于触发扫描）
-#[derive(Debug, Clone)]
-pub struct FsEvent {
-    pub library_id: Option<i64>,
-    pub path: std::path::PathBuf,
-    pub kind: FsEventKind,
-}
-
-#[derive(Debug, Clone)]
-pub enum FsEventKind {
-    Created,
-    Modified,
-    Deleted,
-    Renamed { from: std::path::PathBuf },
-    ManualRefresh,
-}
-
 /// WebSocket 消息，用于向客户端推送事件
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct WsMessage {
@@ -49,13 +19,16 @@ impl AppState {
 
     pub fn with_posterizarr_dispatch(
         mut self,
-        tx: mpsc::Sender<crate::posterizarr::PosterizarrDispatchEvent>,
+        tx: mpsc::Sender<emby_core::posterizarr::PosterizarrDispatchEvent>,
     ) -> Self {
         self.posterizarr_dispatch_tx = Some(tx);
         self
     }
 
-    pub fn emit_posterizarr_dispatch(&self, event: crate::posterizarr::PosterizarrDispatchEvent) {
+    pub fn emit_posterizarr_dispatch(
+        &self,
+        event: emby_core::posterizarr::PosterizarrDispatchEvent,
+    ) {
         if let Some(tx) = &self.posterizarr_dispatch_tx
             && let Err(error) = tx.try_send(event)
         {
@@ -79,7 +52,7 @@ impl AppState {
 
     pub fn with_webhook_sender(
         mut self,
-        webhook_tx: mpsc::Sender<crate::webhook::WebhookEvent>,
+        webhook_tx: mpsc::Sender<emby_core::webhook::WebhookEvent>,
     ) -> Self {
         self.webhook_tx = Some(webhook_tx);
         self
@@ -87,7 +60,7 @@ impl AppState {
 
     pub fn with_scrobble_sender(
         mut self,
-        scrobble_tx: mpsc::Sender<crate::scrobble::ScrobbleEvent>,
+        scrobble_tx: mpsc::Sender<emby_core::scrobble::ScrobbleEvent>,
     ) -> Self {
         self.scrobble_tx = Some(scrobble_tx);
         self
@@ -126,7 +99,7 @@ impl AppState {
         self.scrobble_tx.is_some() && !self.scrobble_active_users.is_empty()
     }
 
-    pub fn emit_scrobble(&self, event: crate::scrobble::ScrobbleEvent) {
+    pub fn emit_scrobble(&self, event: emby_core::scrobble::ScrobbleEvent) {
         let Some(tx) = self.scrobble_tx.as_ref() else {
             return;
         };
@@ -158,7 +131,7 @@ impl AppState {
         {
             return;
         }
-        self.emit_scrobble(crate::scrobble::ScrobbleEvent::LibraryItemsIdentified {
+        self.emit_scrobble(emby_core::scrobble::ScrobbleEvent::LibraryItemsIdentified {
             library_id,
             item_ids,
         });
@@ -176,7 +149,7 @@ impl AppState {
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
-    pub fn emit_webhook(&self, event: crate::webhook::WebhookEvent) {
+    pub fn emit_webhook(&self, event: emby_core::webhook::WebhookEvent) {
         let Some(tx) = self.webhook_tx.as_ref() else {
             return;
         };

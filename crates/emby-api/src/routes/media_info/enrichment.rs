@@ -41,7 +41,10 @@ pub(super) fn queue_probes(
                     // Only invalidate detail entries for this item/version
                     // group so a single background probe does not flush global
                     // home/browse caches for all concurrent users.
-                    state.invalidate_item_detail_caches(&affected_ids).await;
+                    state
+                        .media_cache
+                        .invalidate_item_detail_caches(&affected_ids)
+                        .await;
                 }
                 Ok(false) => {}
                 Err(error) => {
@@ -189,7 +192,10 @@ pub(super) async fn hydrate_strm_mediainfo_sidecars_inline(
     }
     if hydrated_any {
         let affected_ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
-        state.invalidate_item_detail_caches(&affected_ids).await;
+        state
+            .media_cache
+            .invalidate_item_detail_caches(&affected_ids)
+            .await;
     }
     checked
 }
@@ -250,7 +256,7 @@ async fn probe_media_info_on_demand(
             allow_live_probe: true,
             allow_remote_strm_probe: true,
             remote_strm_interval_ms: 0,
-            probe_semaphore: &state.probe_semaphore,
+            probe_semaphore: &state.budget.probe_semaphore,
             background_cpu_budget: None,
             background_probe_gate: None,
             remote_strm_throttle: None,

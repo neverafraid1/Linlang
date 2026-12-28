@@ -78,7 +78,7 @@ async fn merge_versions(
         emby_db::repo::items::refresh_library_item_counts(&state.db, primary.library_id).await?;
     }
     crate::routes::images::remove_unreferenced_image_paths(&state, &removed_image_paths).await;
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -93,7 +93,7 @@ async fn remove_alternate_sources(
         return Ok(StatusCode::NO_CONTENT);
     };
     if emby_db::repo::items::remove_alternate_media_sources(&state.db, item_id).await? {
-        state.invalidate_media_read_cache().await;
+        state.media_cache.invalidate_media_read_cache().await;
     }
     Ok(StatusCode::NO_CONTENT)
 }

@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::error::AppResult;
-use emby_core::state::AppState;
+use crate::runtime::AppState;
 use emby_db::{
     models::{LibraryRow, MediaItemRow},
     repo::{
@@ -449,7 +449,7 @@ async fn apply(
     )
     .await
     .map_err(|_| "Asset save failed")?;
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
     state.broadcast_image_change(target.item_id);
     Ok(Some(target.item_id))
 }

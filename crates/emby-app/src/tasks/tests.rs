@@ -2,10 +2,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::AppError;
+use crate::runtime::AppState;
 use anyhow::Context;
 use emby_core::config::AppConfig;
 use emby_core::jobs::{CancelReason, JobCancellationRegistry};
-use emby_core::state::AppState;
 use emby_db::repo::tasks::ClaimedTaskRun;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
@@ -100,7 +100,7 @@ async fn failed_cancellation_check_never_starts_library_scan() -> anyhow::Result
         result,
         Err(message) if message.contains("Failed to check scheduled task cancellation state")
     ));
-    assert!(!state.cancel_running_task(REFRESH_LIBRARY_TASK_KEY));
+    assert!(!state.jobs.cancel_running_task(REFRESH_LIBRARY_TASK_KEY));
     Ok(())
 }
 
@@ -232,13 +232,13 @@ async fn manual_dispatch_cancelled_before_capacity_never_opens_claim() -> anyhow
     let mut dispatch = Box::pin(service.dispatch_by_id("any"));
     assert!(futures_util::poll!(&mut dispatch).is_pending());
     assert!(service.wait_for_claims(Duration::ZERO).await);
-    assert!(state.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(state.jobs.wait_for_active_jobs(Duration::ZERO).await);
     drop(dispatch);
     assert_eq!(commands.try_recv()?.task_key, "occupied");
     assert_eq!(service.sender().capacity(), 1);
     assert!(service.claimed_keys().is_empty());
     assert!(service.wait_for_claims(Duration::ZERO).await);
-    assert!(state.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(state.jobs.wait_for_active_jobs(Duration::ZERO).await);
 
     service.sender().try_send(TaskCommand {
         task_key: "occupied".into(),
@@ -258,7 +258,7 @@ async fn manual_dispatch_cancelled_before_capacity_never_opens_claim() -> anyhow
     service.dispatch_due_tasks(&mut shutdown).await?;
     assert!(service.claimed_keys().is_empty());
     assert!(service.wait_for_claims(Duration::ZERO).await);
-    assert!(state.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(state.jobs.wait_for_active_jobs(Duration::ZERO).await);
     Ok(())
 }
 
@@ -287,7 +287,7 @@ async fn closed_pool_stops_settlement_and_releases_undelivered_claim() -> anyhow
                 .wait_for_pending_settlements(Duration::from_secs(2))
                 .await
         );
-        assert!(state.wait_for_active_jobs(Duration::ZERO).await);
+        assert!(state.jobs.wait_for_active_jobs(Duration::ZERO).await);
         assert_eq!(
             service.settlement_attempt_count(),
             if deferred { 2 } else { 1 }
@@ -296,7 +296,7 @@ async fn closed_pool_stops_settlement_and_releases_undelivered_claim() -> anyhow
         assert_eq!(service.pending_undelivered_count(), 0);
         assert_eq!(service.settle_pending_undelivered().await?, 0);
         assert!(service.claimed_keys().is_empty());
-        assert!(!state.cancel_running_task(key));
+        assert!(!state.jobs.cancel_running_task(key));
     }
     Ok(())
 }
@@ -457,8 +457,8 @@ async fn claimed_task_stays_registered_and_active_across_queue_handoff() -> anyh
         .enqueue_or_settle(service.track_run(run), permit)
         .await?;
     assert_eq!(service.claimed_keys(), [key]);
-    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
-    assert!(state.cancel_running_task(key));
+    assert!(!state.jobs.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(state.jobs.cancel_running_task(key));
 
     let command = commands.try_recv()?;
     assert_eq!(command.task_key, key);
@@ -466,12 +466,12 @@ async fn claimed_task_stays_registered_and_active_across_queue_handoff() -> anyh
         .take_claimed(&command.task_key)
         .context("missing queued claim")?;
     assert!(service.take_claimed(key).is_none());
-    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(!state.jobs.wait_for_active_jobs(Duration::ZERO).await);
     assert_eq!(*claim.cancel_rx.borrow(), Some(CancelReason::UserRequested));
-    assert!(state.cancel_running_task(key));
+    assert!(state.jobs.cancel_running_task(key));
 
     drop(claim);
-    assert!(!state.cancel_running_task(key));
-    assert!(state.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(!state.jobs.cancel_running_task(key));
+    assert!(state.jobs.wait_for_active_jobs(Duration::ZERO).await);
     Ok(())
 }

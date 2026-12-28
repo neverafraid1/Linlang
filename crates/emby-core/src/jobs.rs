@@ -71,7 +71,7 @@ impl JobCancellationRegistry {
         (receiver, guard)
     }
 
-    pub(crate) fn subscribe(&self, key: &str) -> Option<watch::Receiver<Option<CancelReason>>> {
+    pub fn subscribe(&self, key: &str) -> Option<watch::Receiver<Option<CancelReason>>> {
         self.entries.get(key).map(|entry| entry.subscribe())
     }
 

@@ -11,11 +11,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use emby_app::runtime::AppState;
+use emby_app::runtime::RuntimeConfig;
+use emby_app::runtime::RuntimeConfigStore;
+use emby_app::runtime::ScanDeleteSettings;
 use emby_core::library_options::effective_library_options;
 use emby_core::settings::EnhancementConfig;
-use emby_core::state::{
-    AppState, FsEvent, FsEventKind, RuntimeConfig, RuntimeConfigStore, ScanDeleteSettings,
-};
+use emby_core::{state::FsEvent, state::FsEventKind};
 use emby_db::models::LibraryRow;
 use emby_db::repo::{items, libraries};
 use emby_media::artifacts::remove_version_caches;
@@ -279,7 +281,9 @@ pub(crate) async fn start_fs_watcher(
                         continue;
                     }
                     if let Some(library_id) = event.library_id {
-                        state_for_events.unmark_recently_deleted_path(library_id, &event.path);
+                        state_for_events
+                            .indexing
+                            .unmark_recently_deleted_path(library_id, &event.path);
                         queue_incremental_scan_request(&pending_for_events, library_id, event.path)
                             .await;
                     } else {
@@ -319,7 +323,7 @@ pub(crate) async fn start_fs_watcher(
             }
             // Enable the notification listener before querying PostgreSQL so a
             // concurrent library update cannot be missed between the read and wait.
-            let notified = watcher_state.library_watchers_notify.notified();
+            let notified = watcher_state.indexing.library_watchers_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
@@ -389,7 +393,7 @@ pub(crate) async fn reconcile_library_watchers(
                     library.name.clone(),
                     paths,
                     initial_reconciliation
-                        || state.is_library_import_active(library.id)
+                        || state.indexing.is_library_import_active(library.id)
                         || recently_scanned,
                 ),
             );
@@ -573,7 +577,7 @@ async fn process_scan_request(
     let outcome = if !include_active_imports
         && request
             .library_id
-            .is_some_and(|id| state.is_library_import_active(id))
+            .is_some_and(|id| state.indexing.is_library_import_active(id))
     {
         Err("Library scan rejected because an Emby import is in progress".to_string())
     } else {
@@ -1331,7 +1335,7 @@ async fn prepare_rename(
     // Serialize both native and CloudDrive migrations with the discovery
     // snapshot. Return the action before a fallback delete takes this lock.
     let pending = PendingRename::register(mount_protection, library_id, from, to);
-    let scan_lock = state.library_scan_lock(library_id);
+    let scan_lock = state.indexing.library_scan_lock(library_id);
     let _mutation = scan_lock.lock().await;
     // Drop the registration before releasing the mutex to the next scan.
     let _pending = pending;
@@ -1413,7 +1417,7 @@ async fn finish_rename(
 }
 
 async fn notify_renamed_items(state: &AppState, affected_ids: &[i64]) {
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
     let updated_ids: Vec<String> = affected_ids
         .iter()
         .take(MAX_LIBRARY_CHANGED_ITEM_IDS)
@@ -1444,7 +1448,7 @@ pub(crate) async fn handle_renamed_fs_event(
     {
         return;
     }
-    state.unmark_recently_deleted_path(library_id, to);
+    state.indexing.unmark_recently_deleted_path(library_id, to);
     let action = prepare_rename(state, library_id, from, to, pending_scans, mount_protection).await;
     if matches!(
         action,
@@ -1494,7 +1498,7 @@ pub(crate) async fn handle_deleted_fs_event(
     mount_protection: &SharedMountProtection,
 ) {
     if let Some(lib_id) = library_id
-        && state.was_recently_deleted_by_app(lib_id, path)
+        && state.indexing.was_recently_deleted_by_app(lib_id, path)
     {
         debug!(
             library_id = %lib_id,
@@ -1907,7 +1911,7 @@ async fn delete_directory_descendants(
     mount_protection: &SharedMountProtection,
 ) -> anyhow::Result<()> {
     // Descendants borrow this approval and must not reacquire the scan lock.
-    let scan_lock = state.library_scan_lock(library_id);
+    let scan_lock = state.indexing.library_scan_lock(library_id);
     let _mutation = scan_lock.lock().await;
     let prefix = dir_path.to_string_lossy();
     let direct_limit = crate::clouddrive_bridge::DIRECTORY_DELETE_DIRECT_LIMIT;
@@ -1920,7 +1924,11 @@ async fn delete_directory_descendants(
     .await?;
     // Determine truncation before filtering app-deleted paths.
     let truncated = batch.len() > direct_limit;
-    batch.retain(|child| !state.was_recently_deleted_by_app(library_id, Path::new(child)));
+    batch.retain(|child| {
+        !state
+            .indexing
+            .was_recently_deleted_by_app(library_id, Path::new(child))
+    });
     if batch.is_empty() && !truncated {
         return Ok(());
     }
@@ -1956,7 +1964,7 @@ async fn delete_directory_descendants(
                 return Ok(());
             }
             let path = Path::new(&child);
-            if state.was_recently_deleted_by_app(library_id, path) {
+            if state.indexing.was_recently_deleted_by_app(library_id, path) {
                 continue;
             }
             match remove_deleted_media_item(
@@ -2044,7 +2052,13 @@ async fn remove_deleted_media_item(
     // Directory children already run inside their parent's mutation lock.
     // The path predicate also guards a lookup that predates lock acquisition.
     let _mutation = match &directory_budget {
-        None => Some(state.library_scan_lock(row.library_id).lock_owned().await),
+        None => Some(
+            state
+                .indexing
+                .library_scan_lock(row.library_id)
+                .lock_owned()
+                .await,
+        ),
         Some(_) => None,
     };
     let library = match emby_db::repo::libraries::get_by_id(&state.db, row.library_id).await {
@@ -2088,7 +2102,7 @@ async fn remove_deleted_media_item(
 
     debug!("Auto-removed deleted file: {path_str}");
     remove_deleted_media_cache(state, &cleanup).await;
-    if !state.is_library_import_active(row.library_id)
+    if !state.indexing.is_library_import_active(row.library_id)
         && matches!(row.r#type.as_str(), "Movie" | "Episode")
     {
         state.emit_webhook(emby_core::webhook::WebhookEvent::LibraryDeleted {
@@ -2148,7 +2162,7 @@ fn reconcile_scheduled_refreshes(
             warn!("Automatic refresh interval is too large for library {library_id}");
             continue;
         };
-        let event_tx = state.fs_event_tx.clone();
+        let event_tx = state.indexing.fs_event_tx.clone();
         let mut task_shutdown_rx = shutdown_rx.clone();
         let task = tokio::spawn(async move {
             let interval = Duration::from_secs(interval_secs);
@@ -2669,7 +2683,7 @@ struct ScanChanges {
 /// 扫描媒体库，把发现的文件写入数据库，并触发后续自动处理。
 #[cfg(test)]
 pub(crate) async fn run_library_scan(
-    state: &emby_core::state::AppState,
+    state: &emby_app::runtime::AppState,
     library_id: Option<i64>,
     incremental_paths: Option<&std::collections::HashSet<PathBuf>>,
     skip_enrichment: bool,
@@ -2692,7 +2706,7 @@ pub(crate) async fn run_library_scan(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_library_scan_with_sidecars(
-    state: &emby_core::state::AppState,
+    state: &emby_app::runtime::AppState,
     library_id: Option<i64>,
     incremental_paths: Option<&std::collections::HashSet<PathBuf>>,
     extra_changed_sidecars: Option<&std::collections::HashSet<PathBuf>>,
@@ -2727,7 +2741,9 @@ pub(crate) async fn run_library_scan_with_sidecars(
     }
     .into_iter()
     .filter(|library| !library.is_virtual())
-    .filter(|library| include_active_imports || !state.is_library_import_active(library.id))
+    .filter(|library| {
+        include_active_imports || !state.indexing.is_library_import_active(library.id)
+    })
     .collect();
 
     // 读取运行时配置
@@ -2825,7 +2841,7 @@ async fn scan_single_library(
         debug!(library = %lib.name, library_id = lib.id, "Skipping virtual library during scan");
         return Ok(());
     }
-    let library_scan_lock = state.library_scan_lock(lib.id);
+    let library_scan_lock = state.indexing.library_scan_lock(lib.id);
     let library_scan_guard = library_scan_lock.lock().await;
 
     let is_incremental_scan = incremental_paths.is_some();
@@ -2903,7 +2919,7 @@ impl LibraryScan {
                 .await
                 .unwrap_or(false);
 
-        let cancel_rx = cancel_rx.unwrap_or_else(|| state.subscribe_job_shutdown());
+        let cancel_rx = cancel_rx.unwrap_or_else(|| state.jobs.subscribe_job_shutdown());
         let (metadata_lang, provider_bundle) =
             crate::metadata_resume::scan_providers(state, rt, opts, cancel_rx.clone())?;
         let read_series_local_metadata =
@@ -2928,7 +2944,7 @@ impl LibraryScan {
             extract_previews_after_scan,
             central_mediainfo_dir_exists,
             read_series_local_metadata,
-            tvdb_available: emby_core::state::non_empty_config_value(rt.tvdb_api_key.clone())
+            tvdb_available: emby_app::runtime::non_empty_config_value(rt.tvdb_api_key.clone())
                 .is_some(),
             enhancements: rt.enhancements.clone().sanitized(),
             provider_bundle,
@@ -2973,7 +2989,7 @@ impl LibraryScan {
         // library scan overlap directory traversal with database ingestion
         // without retaining every DiscoveredItem in memory.
         let (scan_tx, mut scan_rx) = mpsc::channel(512);
-        let scan_semaphore = self.state.io_semaphore.clone();
+        let scan_semaphore = self.state.budget.io_semaphore.clone();
         let cancel_rx_for_walk = self.cancel_rx.clone();
         let roots = self.library_paths.clone();
         let protection = Arc::clone(&self.protection);
@@ -3111,7 +3127,7 @@ impl LibraryScan {
         };
 
         let deferred_orphan_prune =
-            !reconciliation_blocked && state.take_tv_orphan_prune_needed(lib.id);
+            !reconciliation_blocked && state.indexing.take_tv_orphan_prune_needed(lib.id);
         if lib.r#type == "tvshows"
             && !reconciliation_blocked
             && (!self.is_incremental_scan || deferred_orphan_prune)
@@ -3134,7 +3150,7 @@ impl LibraryScan {
 
         emby_db::repo::libraries::touch_scan(&state.db, lib.id).await?;
         emby_db::repo::items::refresh_library_item_counts(&state.db, lib.id).await?;
-        state.invalidate_media_read_cache().await;
+        state.media_cache.invalidate_media_read_cache().await;
         if !self.is_incremental_scan
             && !reconciliation_blocked
             && !scan_had_errors
@@ -3302,7 +3318,7 @@ impl LibraryScan {
         for batch in pending.chunks(SCAN_RECONCILE_DELETE_BATCH_SIZE) {
             let mut deleted_summaries: Vec<emby_core::webhook::DeletedItemSummary> = if state
                 .has_deleted_webhook_subscribers()
-                && !state.is_library_import_active(lib.id)
+                && !state.indexing.is_library_import_active(lib.id)
             {
                 let ids: Vec<_> = batch.iter().map(|(id, _)| *id).collect();
                 match items::get_by_ids(&state.db, &ids).await {
@@ -3401,7 +3417,7 @@ impl LibraryScan {
                 "Broadcast LibraryChanged"
             );
         }
-        if !skip_enrichment_new_ids.is_empty() && !state.is_library_import_active(lib.id) {
+        if !skip_enrichment_new_ids.is_empty() && !state.indexing.is_library_import_active(lib.id) {
             state.emit_scrobble_library_items(lib.id, skip_enrichment_new_ids.clone());
             state.emit_webhook(emby_core::webhook::WebhookEvent::LibraryNew {
                 library_id: lib.id,
@@ -3426,7 +3442,7 @@ async fn remove_deleted_media_cache(
     cleanup: &emby_db::repo::items::DeletedMediaCleanup,
 ) {
     for id in &cleanup.version_ids {
-        state.invalidate_media_resource_kind(*id);
+        state.media_cache.invalidate_media_resource_kind(*id);
     }
     let config = &state.config;
     emby_media::artifacts::remove_deleted_media_artifacts(

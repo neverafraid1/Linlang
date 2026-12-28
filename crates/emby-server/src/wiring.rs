@@ -1,5 +1,5 @@
+use emby_app::runtime::AppState;
 use emby_app::tasks::{DEFAULT_TASK_QUEUE_CAPACITY, TaskCommand, TaskService};
-use emby_core::state::AppState;
 use tokio::sync::mpsc;
 
 pub struct TaskWiring {

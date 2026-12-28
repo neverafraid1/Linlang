@@ -1,7 +1,58 @@
-use super::*;
+use crate::CatalogCacheStore;
+use dashmap::DashMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::Duration;
+use uuid::Uuid;
+const LOCAL_USER_POLICY_TTL: Duration = Duration::from_secs(300);
+const LOCAL_USER_POLICY_CACHE_LIMIT: usize = 4096;
 
-impl AppState {
-    pub(super) fn clear_local_visible_library_ids(&self) {
+#[derive(Clone)]
+pub struct AuthorizationCache {
+    store: Option<Arc<dyn CatalogCacheStore>>,
+    /// 用户可见媒体库缓存: user_id -> library ids
+    visible_library_ids: Arc<DashMap<Uuid, Vec<i64>>>,
+    visible_library_ids_epoch: Arc<AtomicU64>,
+
+    /// UserPolicy changes far less often than media browse requests. Keeping
+    /// its JSON available avoids separately loading the same user for library
+    /// visibility, rating, tag and download-policy checks in one request.
+    user_policies: Arc<DashMap<Uuid, serde_json::Value>>,
+    user_policy_local_expiry: Arc<DashMap<Uuid, std::time::Instant>>,
+
+    auth_cache_epoch: Arc<AtomicU64>,
+    global_cache_epoch: Arc<AtomicU64>,
+}
+
+impl AuthorizationCache {
+    pub fn new(
+        store: Option<Arc<dyn CatalogCacheStore>>,
+        auth_cache_epoch: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            store,
+            visible_library_ids: Arc::new(DashMap::new()),
+            visible_library_ids_epoch: Arc::new(AtomicU64::new(0)),
+            user_policies: Arc::new(DashMap::new()),
+            user_policy_local_expiry: Arc::new(DashMap::new()),
+            auth_cache_epoch,
+            global_cache_epoch: Arc::new(AtomicU64::new(0)),
+        }
+    }
+    pub fn auth_cache_epoch(&self) -> u64 {
+        self.auth_cache_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn clear_local(&self) {
+        self.global_cache_epoch.fetch_add(1, Ordering::AcqRel);
+        self.user_policies.clear();
+        self.user_policy_local_expiry.clear();
+        self.clear_local_visible_library_ids();
+    }
+
+    fn clear_local_visible_library_ids(&self) {
         self.visible_library_ids_epoch
             .fetch_add(1, Ordering::AcqRel);
         self.visible_library_ids.clear();
@@ -16,12 +67,10 @@ impl AppState {
     }
 
     pub async fn cached_visible_library_ids(&self, user_id: Uuid) -> Option<Vec<i64>> {
-        if let Some(redis) = &self.redis {
-            return redis
-                .get_json::<Vec<i64>>(&format!("visible-libraries:{user_id}"))
-                .await
-                .ok()
-                .flatten();
+        if let Some(store) = &self.store {
+            return store
+                .visible_libraries(&format!("visible-libraries:{user_id}"))
+                .await;
         }
         self.visible_library_ids
             .get(&user_id)
@@ -29,9 +78,9 @@ impl AppState {
     }
 
     pub async fn cache_visible_library_ids(&self, user_id: Uuid, library_ids: Vec<i64>) {
-        if let Some(redis) = &self.redis {
+        if let Some(store) = &self.store {
             let key = format!("visible-libraries:{user_id}");
-            redis
+            store
                 .set_json_indexed(
                     &key,
                     &library_ids,
@@ -57,8 +106,8 @@ impl AppState {
         // Invalidation can race either the local insert or the Redis write.
         if self.visible_library_ids_epoch() != expected_epoch {
             self.visible_library_ids.remove(&user_id);
-            if let Some(redis) = &self.redis {
-                let _ = redis
+            if let Some(store) = &self.store {
+                let _ = store
                     .delete_critical(&format!("visible-libraries:{user_id}"))
                     .await;
             }
@@ -68,13 +117,9 @@ impl AppState {
     /// Gets a current UserPolicy snapshot. When Redis is configured it is the
     /// sole cross-instance authority; otherwise the process-local DashMap is used.
     pub async fn cached_user_policy(&self, user_id: Uuid) -> Option<serde_json::Value> {
-        if let Some(redis) = &self.redis {
+        if let Some(store) = &self.store {
             let key = format!("user-policy:{user_id}");
-            return redis
-                .get_json::<serde_json::Value>(&key)
-                .await
-                .ok()
-                .flatten();
+            return store.get_json(&key).await;
         }
         let now = std::time::Instant::now();
         if self
@@ -119,11 +164,11 @@ impl AppState {
         if self.auth_cache_epoch() != expected_epoch {
             return;
         }
-        if let Some(redis) = &self.redis {
+        if let Some(store) = &self.store {
             let key = format!("user-policy:{user_id}");
-            redis.set_json(&key, &policy, LOCAL_USER_POLICY_TTL).await;
+            store.set_json(&key, &policy, LOCAL_USER_POLICY_TTL).await;
             if self.auth_cache_epoch() != expected_epoch {
-                let _ = redis.delete_critical(&key).await;
+                let _ = store.delete_critical(&key).await;
             }
             return;
         }
@@ -136,95 +181,32 @@ impl AppState {
 
     pub async fn invalidate_all_visible_library_ids(&self) {
         self.clear_local_visible_library_ids();
-        if let Some(redis) = &self.redis {
-            let _ = redis
+        if let Some(store) = &self.store {
+            let _ = store
                 .delete_indexed_members_critical("visible-library-keys", &[])
                 .await;
         }
-        self.invalidate_media_read_cache().await;
     }
 
-    pub async fn invalidate_user_authorization_cache(&self, user_id: Uuid) {
-        self.advance_auth_cache_epoch();
+    pub fn invalidate_local_user(&self, user_id: Uuid) {
         self.visible_library_ids_epoch
             .fetch_add(1, Ordering::AcqRel);
         self.visible_library_ids.remove(&user_id);
         self.user_policies.remove(&user_id);
         self.user_policy_local_expiry.remove(&user_id);
-        self.remove_cached_user_sessions(user_id).await;
-        if let Some(redis) = &self.redis {
-            let _ = redis
+    }
+
+    pub async fn invalidate_shared_user(&self, user_id: Uuid) {
+        if let Some(store) = &self.store {
+            let _ = store
                 .delete_critical(&format!("visible-libraries:{user_id}"))
                 .await;
-            let _ = redis
+            let _ = store
                 .delete_critical(&format!("user-policy:{user_id}"))
-                .await;
-        }
-        self.invalidate_user_media_read_cache(user_id).await;
-    }
-
-    pub async fn cached_device_disabled(&self, device_id: &str) -> Option<bool> {
-        if let Some(redis) = &self.redis {
-            return redis
-                .get_json::<bool>(&format!("device-disabled:{device_id}"))
-                .await
-                .ok()
-                .flatten();
-        }
-        self.device_disabled.get(device_id).map(|value| *value)
-    }
-
-    pub async fn cache_device_disabled(&self, device_id: String, disabled: bool) {
-        let epoch = self.auth_cache_epoch();
-        self.cache_device_disabled_if_current(device_id, disabled, epoch)
-            .await;
-    }
-
-    pub async fn cache_device_disabled_if_current(
-        &self,
-        device_id: String,
-        disabled: bool,
-        expected_epoch: u64,
-    ) {
-        if self.auth_cache_epoch() != expected_epoch {
-            return;
-        }
-        if let Some(redis) = &self.redis {
-            let key = format!("device-disabled:{device_id}");
-            redis
-                .set_json(&key, &disabled, Duration::from_secs(300))
-                .await;
-            if self.auth_cache_epoch() != expected_epoch {
-                let _ = redis.delete_critical(&key).await;
-            }
-            return;
-        }
-        self.insert_device_disabled_locally(device_id.clone(), disabled);
-        if self.auth_cache_epoch() != expected_epoch {
-            self.device_disabled.remove(&device_id);
-        }
-    }
-
-    fn insert_device_disabled_locally(&self, device_id: String, disabled: bool) {
-        if !self.device_disabled.contains_key(&device_id)
-            && self.device_disabled.len() >= LOCAL_DEVICE_DISABLED_CACHE_LIMIT
-        {
-            self.device_disabled.clear();
-        }
-        self.device_disabled.insert(device_id, disabled);
-    }
-
-    pub async fn remove_cached_device_disabled(&self, device_id: &str) {
-        self.advance_auth_cache_epoch();
-        self.device_disabled.remove(device_id);
-        if let Some(redis) = &self.redis {
-            let _ = redis
-                .delete_critical(&format!("device-disabled:{device_id}"))
                 .await;
         }
     }
 }
-
 fn prune_local_user_policy_cache(
     policies: &DashMap<Uuid, serde_json::Value>,
     expiry: &DashMap<Uuid, std::time::Instant>,

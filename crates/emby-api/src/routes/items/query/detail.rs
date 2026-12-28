@@ -87,7 +87,7 @@ pub(in crate::routes::items) async fn get_user_item(
     // The shared DTO also uses this row. Carry both the global catalog epoch
     // and the user-scoped media epoch through access checks, single-flight
     // locks, and both levels of cache fills.
-    let user_cache_epoch = state.user_media_read_cache_epoch(user_id);
+    let user_cache_epoch = state.media_cache.user_media_read_cache_epoch(user_id);
     let cache_epoch = user_cache_epoch.0;
     let row = emby_db::repo::items::get_by_id(&state.db, item_id)
         .await?

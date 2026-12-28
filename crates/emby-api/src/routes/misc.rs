@@ -140,8 +140,8 @@ pub(crate) fn invalidate_branding_cache(state: &ApiState) {
 }
 
 fn cached_branding_snapshot(state: &ApiState, now: Instant) -> Option<(String, String)> {
-    let global_epoch = state.global_cache_epoch();
-    let catalog_epoch = state.catalog_media_cache_epoch();
+    let global_epoch = state.authorization.global_cache_epoch();
+    let catalog_epoch = state.media_cache.catalog_media_cache_epoch();
     let guard = branding_cache()
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -160,8 +160,8 @@ fn store_branding_snapshot(
     custom_css: String,
     now: Instant,
 ) {
-    if state.global_cache_epoch() != global_epoch
-        || state.catalog_media_cache_epoch() != catalog_epoch
+    if state.authorization.global_cache_epoch() != global_epoch
+        || state.media_cache.catalog_media_cache_epoch() != catalog_epoch
     {
         return;
     }
@@ -191,8 +191,8 @@ async fn load_branding_settings(state: &ApiState) -> ApiResult<(String, String)>
     if let Some(hit) = cached_branding_snapshot(state, now) {
         return Ok(hit);
     }
-    let global_epoch = state.global_cache_epoch();
-    let catalog_epoch = state.catalog_media_cache_epoch();
+    let global_epoch = state.authorization.global_cache_epoch();
+    let catalog_epoch = state.media_cache.catalog_media_cache_epoch();
     let disclaimer = emby_db::repo::settings::get(&state.db, "login_disclaimer")
         .await?
         .unwrap_or_default();
@@ -559,7 +559,8 @@ mod tests {
     async fn branding_cache_hits_and_invalidates_on_config_update_or_epoch_change() {
         use super::{cached_branding_snapshot, invalidate_branding_cache, store_branding_snapshot};
         use crate::state::ApiState;
-        use emby_core::{config::AppConfig, state::AppState};
+        use emby_app::runtime::AppState;
+        use emby_core::config::AppConfig;
         use emby_media::transcode::TranscodeManager;
         use std::{
             sync::Arc,
@@ -594,8 +595,8 @@ mod tests {
         let now = Instant::now();
         store_branding_snapshot(
             &state,
-            state.global_cache_epoch(),
-            state.catalog_media_cache_epoch(),
+            state.authorization.global_cache_epoch(),
+            state.media_cache.catalog_media_cache_epoch(),
             "Disclaimer".into(),
             "body { color: cyan; }".into(),
             now,
@@ -612,13 +613,13 @@ mod tests {
         // Re-populate and verify catalog/global epoch advancement invalidates automatically.
         store_branding_snapshot(
             &state,
-            state.global_cache_epoch(),
-            state.catalog_media_cache_epoch(),
+            state.authorization.global_cache_epoch(),
+            state.media_cache.catalog_media_cache_epoch(),
             "Disclaimer 2".into(),
             "body {}".into(),
             now,
         );
-        state.invalidate_media_read_cache().await;
+        state.media_cache.invalidate_media_read_cache().await;
         assert_eq!(cached_branding_snapshot(&state, now), None);
     }
 }

@@ -321,7 +321,9 @@ pub(super) async fn create_external_list(
             update,
         )
         .await?;
-        state.cache_media_resource_kind(collection_id, MediaResourceKind::Collection);
+        state
+            .media_cache
+            .cache_media_resource_kind(collection_id, MediaResourceKind::Collection);
         list
     } else {
         let list_id = emby_db::repo::external_lists::insert(&state.db, &new_list)
@@ -345,7 +347,9 @@ pub(super) async fn create_external_list(
                 &options,
             )
             .await?;
-            state.cache_media_resource_kind(lib_id, MediaResourceKind::Library);
+            state
+                .media_cache
+                .cache_media_resource_kind(lib_id, MediaResourceKind::Library);
             created_lib_id = Some(lib_id);
             emby_db::repo::external_lists::set_targets(&state.db, list_id, Some(lib_id), None)
                 .await
@@ -358,7 +362,7 @@ pub(super) async fn create_external_list(
                 let _ = emby_db::repo::external_lists::delete(&state.db, list_id).await;
                 if let Some(lib_id) = created_lib_id {
                     let _ = emby_db::repo::libraries::delete(&state.db, lib_id).await;
-                    state.invalidate_media_resource_kind(lib_id);
+                    state.media_cache.invalidate_media_resource_kind(lib_id);
                 }
                 return Err(error);
             }
@@ -520,11 +524,11 @@ pub(super) async fn delete_external_list(
 
     if delete_target && let Some(lib_id) = deleted.target_library_id {
         let removed_images = emby_db::repo::libraries::delete(&state.db, lib_id).await?;
-        state.invalidate_media_resource_kind(lib_id);
+        state.media_cache.invalidate_media_resource_kind(lib_id);
         crate::routes::images::remove_unreferenced_image_paths(&state, &removed_images).await;
     }
     if let Some(col_id) = deleted.removed_collection_id {
-        state.invalidate_media_resource_kind(col_id);
+        state.media_cache.invalidate_media_resource_kind(col_id);
         crate::routes::images::remove_unreferenced_image_paths(
             &state,
             &deleted.removed_collection_images,

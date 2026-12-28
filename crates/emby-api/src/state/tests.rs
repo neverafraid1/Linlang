@@ -477,9 +477,11 @@ fn login_rate_limiter_enforces_account_and_ip_windows_and_clears_on_success() {
 
 #[tokio::test]
 async fn has_active_playback_expires_stale_uncaught_disconnects() {
-    use super::{ApiState, PLAYBACK_ACTIVE_RUNTIME_TTL, PlaybackRuntimeSnapshot};
-    use emby_core::{config::AppConfig, state::AppState};
+    use super::ApiState;
+    use emby_app::runtime::AppState;
+    use emby_core::config::AppConfig;
     use emby_media::transcode::TranscodeManager;
+    use emby_playback::{PLAYBACK_ACTIVE_RUNTIME_TTL, PlaybackRuntimeSnapshot};
     use std::sync::Arc;
 
     let config = AppConfig {
@@ -507,7 +509,7 @@ async fn has_active_playback_expires_stale_uncaught_disconnects() {
     let now = std::time::Instant::now();
     assert!(!state.has_active_playback_at(now));
 
-    state.cache_playback_runtime(
+    state.playback.activate(
         "sess-1",
         PlaybackRuntimeSnapshot {
             item_id: 42,
@@ -625,7 +627,8 @@ fn image_target_cache_enforces_epoch_ttl_capacity_and_eviction() {
 #[tokio::test]
 async fn user_media_read_cache_locks_do_not_serialize_distinct_users() {
     use super::ApiState;
-    use emby_core::{config::AppConfig, state::AppState};
+    use emby_app::runtime::AppState;
+    use emby_core::config::AppConfig;
     use emby_media::transcode::TranscodeManager;
 
     let config = AppConfig {

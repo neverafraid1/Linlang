@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::AppError;
+use crate::runtime::AppState;
 use emby_core::jobs::CancelReason;
-use emby_core::state::AppState;
 use emby_core::webhook::{TaskWebhookKind, WebhookEvent};
 use emby_db::repo::tasks::RowLockMode;
 use tokio::sync::{mpsc, watch};

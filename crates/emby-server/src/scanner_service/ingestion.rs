@@ -1,6 +1,6 @@
 //! Bounded batch ingestion and metadata scheduling during a library scan.
 
-use emby_core::state::AppState;
+use emby_app::runtime::AppState;
 use emby_db::repo::items::{self, MediaItemInsert, ScannerMediaItemRow};
 use emby_scanner::scanner::DiscoveredItem;
 use serde_json::json;
@@ -558,7 +558,10 @@ impl ScanIngestion {
         }
         debug!("Added: {} ({})", name, id);
         if scan.skip_enrichment {
-            if created_new_entity && is_playable_media && !state.is_library_import_active(lib.id) {
+            if created_new_entity
+                && is_playable_media
+                && !state.indexing.is_library_import_active(lib.id)
+            {
                 self.changes.skip_enrichment_new_ids.push(id);
             }
         } else {

@@ -1137,6 +1137,7 @@ dependencies = [
  "emby-dto",
  "emby-media",
  "emby-metadata",
+ "emby-playback",
  "emby-scanner",
  "fast_image_resize",
  "futures-util",
@@ -1168,22 +1169,26 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "argon2",
+ "async-trait",
  "base64 0.23.1",
  "bytes",
  "chrono",
  "dashmap",
+ "emby-catalog",
  "emby-core",
  "emby-cover-render",
  "emby-db",
  "emby-dto",
  "emby-media",
  "emby-metadata",
+ "emby-playback",
  "emby-scanner",
  "flate2",
  "futures-util",
  "hex",
  "image",
  "quick-xml",
+ "redis",
  "reqwest",
  "serde",
  "serde_json",
@@ -1195,6 +1200,20 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "urlencoding",
+ "uuid",
+]
+
+[[package]]
+name = "emby-catalog"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "dashmap",
+ "emby-core",
+ "serde_json",
+ "thiserror",
+ "tokio",
  "uuid",
 ]
 
@@ -1219,22 +1238,16 @@ dependencies = [
 name = "emby-core"
 version = "0.1.0"
 dependencies = [
- "bytes",
  "chrono",
  "dashmap",
  "dotenvy",
  "fast2s",
- "hex",
  "pinyin",
- "redis",
  "regex",
  "serde",
  "serde_json",
- "sha2 0.11.0",
- "sqlx",
  "thiserror",
  "tokio",
- "tracing",
  "uuid",
 ]
 
@@ -1297,6 +1310,7 @@ dependencies = [
  "emby-db",
  "emby-media",
  "emby-metadata",
+ "emby-playback",
  "linlang-server",
  "reqwest",
  "serde_json",
@@ -1353,6 +1367,17 @@ dependencies = [
  "tracing",
  "unicode-normalization",
  "urlencoding",
+ "uuid",
+]
+
+[[package]]
+name = "emby-playback"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "dashmap",
+ "emby-core",
+ "tokio",
  "uuid",
 ]
 
@@ -2393,6 +2418,7 @@ dependencies = [
  "emby-db",
  "emby-media",
  "emby-metadata",
+ "emby-playback",
  "emby-scanner",
  "futures-util",
  "libc",

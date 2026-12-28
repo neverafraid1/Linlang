@@ -3,10 +3,9 @@
 use crate::common::{TestApp, test_database_url};
 use anyhow::Result;
 use emby_app::cover_generator::COVER_GENERATOR_SETTING_KEY;
+use emby_app::runtime::{ENHANCEMENTS_SETTING_KEY, PLAYBACK_TRACK_PREFERENCES_SETTING_KEY};
 use emby_clouddrive::{CLOUDDRIVE_SETTING_KEY, CloudDriveConfig};
-use emby_core::{
-    playback_reporting::PLAYBACK_REPORTING_SETTING_KEY, state::ENHANCEMENTS_SETTING_KEY,
-};
+use emby_core::playback_reporting::PLAYBACK_REPORTING_SETTING_KEY;
 use emby_db::repo::settings;
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
@@ -109,7 +108,72 @@ async fn check_cloud_merge(app: &TestApp, token: &str) -> Result<()> {
     Ok(())
 }
 
+async fn check_track_preferences(app: &TestApp, token: &str) -> Result<()> {
+    let pool = &app.state.db;
+    let tracks = PLAYBACK_TRACK_PREFERENCES_SETTING_KEY;
+    let malformed = r#"{"SubtitleMode":"Bogus","Secret":"never-return-this"}"#;
+    settings::set(pool, tracks, malformed).await?;
+    let response = app.get_auth("/System/Configuration", token).send().await?;
+    assert_eq!(response.status(), 500);
+    let error: Value = response.json().await?;
+    assert_eq!(error["error_code"], "InternalError");
+    assert!(!error.to_string().contains("never-return-this"));
+    let update = app
+        .post_auth("/System/Configuration", token)
+        .json(&json!({"PlaybackTrackPreferences":{"PreferAssSubtitles":"yes"}}))
+        .send()
+        .await?;
+    assert_eq!(update.status(), 400);
+    let previous_name = settings::get(pool, "server_name").await?;
+    let partial = app
+        .post_auth("/System/Configuration", token)
+        .json(&json!({
+            "ServerName":"must not be committed",
+            "PlaybackTrackPreferences":{"SubtitleMode":"OnlyForced"}
+        }))
+        .send()
+        .await?;
+    assert_eq!(partial.status(), 500);
+    assert_eq!(settings::get(pool, "server_name").await?, previous_name);
+    assert_eq!(
+        settings::get(pool, tracks).await?.as_deref(),
+        Some(malformed)
+    );
+    let replacement = emby_app::runtime::PlaybackTrackPreferences {
+        audio_language_order: vec!["jpn".into()],
+        ..Default::default()
+    };
+    let repair = app
+        .post_auth("/System/Configuration", token)
+        .json(&json!({"PlaybackTrackPreferences":replacement}))
+        .send()
+        .await?;
+    assert!(repair.status().is_success());
+    app.post_auth("/System/Configuration", token)
+        .json(&json!({"PlaybackTrackPreferences":{"SubtitleMode":"only_forced"}}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let config: Value = app
+        .get_auth("/System/Configuration", token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(
+        config["PlaybackTrackPreferences"]["SubtitleMode"],
+        "OnlyForced"
+    );
+    assert_eq!(
+        config["PlaybackTrackPreferences"]["AudioLanguageOrder"],
+        json!(["jpn"])
+    );
+    Ok(())
+}
+
 async fn check_corrupt_settings(app: &TestApp, token: &str) -> Result<()> {
+    check_track_preferences(app, token).await?;
     let pool = &app.state.db;
     let live = app.state.clouddrive.config();
     let activity: i64 = sqlx::query_scalar(

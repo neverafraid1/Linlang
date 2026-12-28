@@ -48,7 +48,7 @@ struct MediaTarget<'a> {
     allowed_roots: Vec<std::path::PathBuf>,
     presence_cache: DirectoryPresenceCache,
     context: LibraryImportContext,
-    _guard: emby_core::state::LibraryImportGuard,
+    _guard: crate::runtime::LibraryImportGuard,
 }
 
 #[derive(Default)]

@@ -132,7 +132,7 @@ pub(super) async fn update_image_index(
     if !swapped {
         return Err(ApiError::NotFound("Image not found".into()));
     }
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
     broadcast_owner_image_change(&state, &id, owner);
     Ok(StatusCode::NO_CONTENT)
 }

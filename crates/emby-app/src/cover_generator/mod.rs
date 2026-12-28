@@ -39,9 +39,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use crate::error::{AppError, AppResult};
+use crate::runtime::AppState;
 use chrono::Utc;
 use emby_core::concurrency::KeyedAsyncLocks;
-use emby_core::state::AppState;
 use emby_core::virtual_library::{VirtualLibraryConfig, VirtualLibraryMode};
 pub use emby_cover_render::MAX_FONT_FILE_BYTES;
 use emby_cover_render::{

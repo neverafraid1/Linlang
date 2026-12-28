@@ -1,10 +1,10 @@
 //! Active playback tracker state machine and background persistence worker.
 
+use super::{PlaybackReportingEvent, PlaybackReportingQueue};
 use crate::error::AppResult;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use emby_core::playback_reporting::{
-    PLAYBACK_REPORTING_SETTING_KEY, PlaybackReportingConfig, PlaybackReportingEvent,
-    PlaybackReportingQueue, STOPPED_PLAYBACK_TTL_SECS,
+    PLAYBACK_REPORTING_SETTING_KEY, PlaybackReportingConfig, STOPPED_PLAYBACK_TTL_SECS,
 };
 use emby_db::PgPool;
 use emby_db::repo::playback_reporting::{
@@ -886,7 +886,7 @@ async fn handle_event(
             }
         }
         PlaybackReportingEvent::Flush(reply) => {
-            let _ = reply.send(flush_snapshots(pool, ws).await.map_err(Into::into));
+            let _ = reply.send(flush_snapshots(pool, ws).await);
         }
         PlaybackReportingEvent::Ping {
             session_id,

@@ -30,10 +30,11 @@ use std::time::Duration;
 use emby_api::router::build_service;
 use emby_api::state::ApiState;
 use emby_app::direct_link::{DIRECT_LINK_SETTING_KEY, DirectLinkLoadFailure, DirectLinkService};
+use emby_app::runtime::AppState;
+use emby_app::runtime::cache::RedisCache;
 use emby_app::tasks::{TaskScheduler, TaskSupervisor};
 use emby_app::types::ServerControl;
 use emby_core::{
-    cache::RedisCache,
     config::{
         AppConfig, DEFAULT_FS_WATCHER_CHANNEL_BUFFER, DEFAULT_ITEM_DETAIL_CACHE_LIMIT,
         DEFAULT_MAX_CONCURRENT_TRANSCODES, DEFAULT_SERVER_NAME, MAX_CONCURRENT_TRANSCODES_LIMIT,
@@ -46,7 +47,7 @@ use emby_core::{
     },
     linlang_build_revision, linlang_version,
     redaction::RedactingLineWriter,
-    state::{AppState, FsEvent},
+    state::FsEvent,
 };
 use emby_db::pool::{create_pool, run_migrations};
 use emby_media::transcode::TranscodeManager;
@@ -271,7 +272,7 @@ async fn initialize_storage(
 async fn initialize_posterizarr(state: &ApiState, settings_loaded: bool, raw: Option<&str>) {
     if state
         .posterizarr
-        .load_persisted(state, settings_loaded, raw)
+        .load_persisted(&state.runtime_config, settings_loaded, raw)
         .await
         .is_err()
     {
@@ -335,9 +336,9 @@ async fn load_runtime_config(
     if !settings_loaded {
         rt.delete_settings_ready = false;
     } else if let Err(error) = rt.load_settings(settings) {
-        error!(%error, "Invalid scanner deletion protection, deletions suspended");
+        error!(%error, deletion_ready=rt.delete_settings_ready, "Invalid persisted runtime settings");
     }
-    app_state.sync_enhancement_gates(&rt.enhancements);
+    app_state.budget.sync_enhancement_gates(&rt.enhancements);
     info!(
         "Runtime config loaded: tmdb_key={}, tvdb_key={}, fanart_key={}, bangumi_token={}, opensubtitles_key={}, proxy={}, hw_accel={}, lan_discovery={}",
         if rt.tmdb_api_key.is_some() {
@@ -422,7 +423,7 @@ async fn main() {
     let (webhook_tx, webhook_rx) = mpsc::channel::<emby_core::webhook::WebhookEvent>(1024);
     let (poster_tx, poster_rx) = mpsc::channel(2048);
     let (scrobble_tx, scrobble_rx) = mpsc::channel::<emby_core::scrobble::ScrobbleEvent>(512);
-    let playback_reporting_queue = emby_core::playback_reporting::PlaybackReportingQueue::default();
+    let playback_reporting_queue = emby_app::playback_reporting::PlaybackReportingQueue::default();
     let (app_state, activity_rx, playback_progress_rx) = AppState::new(
         pool.clone(),
         config.clone(),
@@ -440,7 +441,9 @@ async fn main() {
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| (MIN_ITEM_DETAIL_CACHE_LIMIT..=MAX_ITEM_DETAIL_CACHE_LIMIT).contains(value))
         .unwrap_or(DEFAULT_ITEM_DETAIL_CACHE_LIMIT);
-    app_state.set_item_detail_cache_limit(item_detail_cache_limit);
+    app_state
+        .media_cache
+        .set_item_detail_cache_limit(item_detail_cache_limit);
     let configured_log_level = settings.get("log_level").cloned();
     let log_retention_days = if settings_loaded {
         resolve_log_retention_days(Ok::<_, std::convert::Infallible>(
@@ -568,7 +571,10 @@ async fn main() {
                         collections = stats.collections_updated,
                         "Backfilled Chinese pinyin search and sort indexes"
                     );
-                    state_for_search.invalidate_media_read_cache().await;
+                    state_for_search
+                        .media_cache
+                        .invalidate_media_read_cache()
+                        .await;
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -824,7 +830,10 @@ fn spawn_session_maintenance_worker(
                 match emby_db::repo::sessions::timeout_inactive(&clean_pool, timeout_cutoff).await {
                     Ok(ids) if !ids.is_empty() => {
                         let n = ids.len();
-                        clean_state.evict_cached_sessions_by_ids(&ids).await;
+                        clean_state
+                            .session_cache
+                            .evict_cached_sessions_by_ids(&ids)
+                            .await;
                         info!("Timed out {n} inactive sessions");
                     }
                     Err(e) => warn!("Session timeout failed: {e}"),
@@ -951,7 +960,7 @@ async fn drain_jobs_and_flush_workers_with_budgets(
     let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
     drain_task_requests(tasks, remaining()).await;
     TaskSupervisor::settle_queued(tasks);
-    if !state.wait_for_active_jobs(remaining()).await {
+    if !state.jobs.wait_for_active_jobs(remaining()).await {
         warn!(
             timeout_secs = budgets.producer_timeout.as_secs(),
             "Timed out waiting for active jobs to persist terminal state during shutdown"

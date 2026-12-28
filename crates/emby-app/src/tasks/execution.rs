@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use crate::error::{AppError, AppResult};
-use emby_core::state::{AppState, TaskCancellationGuard};
+use crate::runtime::AppState;
+use crate::runtime::TaskCancellationGuard;
 use emby_db::repo::tasks;
 use futures_util::future::BoxFuture;
 use tokio::sync::watch;
@@ -90,7 +91,7 @@ async fn register_task_unless_cancelling(
     state: &AppState,
     key: &str,
 ) -> AppResult<Option<(watch::Receiver<bool>, TaskCancellationGuard)>> {
-    let registration = state.register_task_cancellation(key);
+    let registration = state.jobs.register_task_cancellation(key);
     if tasks::is_cancelling(&state.db, key).await? {
         return Ok(None);
     }

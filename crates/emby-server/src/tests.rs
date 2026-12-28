@@ -2209,7 +2209,7 @@ async fn native_rename_event_preserves_version_id_and_managed_subtitles() -> any
     let (del_tx, mut del_rx) = mpsc::channel(8);
     let mut retries = std::collections::VecDeque::new();
     let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
-    let scan_lock = state.library_scan_lock(movie.library_id);
+    let scan_lock = state.indexing.library_scan_lock(movie.library_id);
     let scan = scan_lock.lock().await;
     let notify = tokio::sync::Notify::new();
     let mut next_warning = std::time::Instant::now();
@@ -2347,7 +2347,7 @@ async fn move_during_scan(destination: &str, incremental: bool) -> anyhow::Resul
     assert_eq!(count_library_physical_versions(&state.db, id).await?, 5);
     tokio::fs::remove_file(&removed).await?;
 
-    state.io_semaphore = Arc::new(tokio::sync::Semaphore::new(0));
+    state.budget.io_semaphore = Arc::new(tokio::sync::Semaphore::new(0));
     let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
     let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
     let changed = incremental.then(|| HashSet::from(roots));
@@ -2361,8 +2361,8 @@ async fn move_during_scan(destination: &str, incremental: bool) -> anyhow::Resul
         Some(&protection),
     );
     let rename = async {
-        let pause = pause_after_first_directory(&state.io_semaphore).await?;
-        assert!(state.library_scan_lock(id).try_lock().is_err());
+        let pause = pause_after_first_directory(&state.budget.io_semaphore).await?;
+        assert!(state.indexing.library_scan_lock(id).try_lock().is_err());
         tokio::fs::rename(&movie.path, &to).await?;
         let (tx, mut rx) = mpsc::channel(2);
         let notify = tokio::sync::Notify::new();
@@ -2957,7 +2957,7 @@ async fn shutdown_waits_for_scheduler_and_final_webhook_before_flushing() -> any
 
     let producer = state.clone();
     let scheduler = tokio::spawn(async move {
-        let guard = producer.track_active_job();
+        let guard = producer.jobs.track_active_job();
         tokio::spawn(async move {
             tokio::task::yield_now().await;
             producer.emit_webhook(WebhookEvent::ScheduledTask {
@@ -3229,10 +3229,15 @@ async fn graceful_shutdown_flushes_buffered_playback_progress_and_activity() {
     let progress_handle = start_playback_progress_updater(progress_rx, state.clone(), shutdown_rx);
 
     let expected_ticks = 123_456_789_i64;
-    state.activity_tx.send(session_id.clone()).await.unwrap();
+    state
+        .session_cache
+        .activity_tx
+        .send(session_id.clone())
+        .await
+        .unwrap();
     state
         .playback_progress_tx
-        .send(emby_core::state::PlaybackProgressUpdate {
+        .send(emby_playback::progress::PlaybackProgressUpdate {
             session_id: session_id.clone(),
             user_id,
             item_id,
@@ -3639,7 +3644,7 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
     assert_eq!(deleted_paths[0], v2.to_string_lossy());
 
     // 3. During active Emby library import, both library.new and library.deleted stay silent.
-    let _import_guard = state.begin_library_import(library_id);
+    let _import_guard = state.indexing.begin_library_import(library_id);
     let imported_movie = media_root.join("Interstellar (2014).mkv");
     std::fs::write(&imported_movie, b"fake-video")?;
     std::fs::remove_file(&v1)?;

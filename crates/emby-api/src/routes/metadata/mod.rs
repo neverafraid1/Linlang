@@ -13,7 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use emby_core::state::WsMessage;
+use emby_app::runtime::WsMessage;
 use emby_metadata::provider::{MediaType, MetadataProvider, MetadataSearchResult};
 use emby_metadata::scraper::{ScrapeOptions, fetcher_matches};
 use futures_util::{StreamExt, stream};

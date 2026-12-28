@@ -176,7 +176,7 @@ fn non_empty_subtitle_mode(user_config: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|mode| !mode.is_empty())
-        .map(emby_core::state::sanitize_subtitle_mode)
+        .map(crate::runtime::sanitize_subtitle_mode)
 }
 
 /// Returns whether a stored user configuration carries an explicit per-user
@@ -194,7 +194,7 @@ pub fn has_explicit_custom_subtitle_mode(user_config: &Value) -> bool {
 /// Resolves the effective `SubtitleMode` consistently for both User API
 /// responses and `PlaybackInfo` track selection.
 pub fn resolve_effective_subtitle_mode(user_config: &Value, global_mode: &str) -> String {
-    let fallback = emby_core::state::sanitize_subtitle_mode(global_mode);
+    let fallback = crate::runtime::sanitize_subtitle_mode(global_mode);
     match user_config
         .get("LinlangCustomSubtitleMode")
         .and_then(Value::as_bool)
@@ -304,7 +304,7 @@ fn extract_subtitle_override_context(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|mode| !mode.is_empty())
-        .map(emby_core::state::sanitize_subtitle_mode);
+        .map(crate::runtime::sanitize_subtitle_mode);
     SubtitleOverrideContext {
         prev_effective_mode,
         prev_custom,
@@ -384,7 +384,7 @@ pub enum ConfigurationUpdate<'a> {
 }
 
 pub async fn update_configuration(
-    state: &emby_core::state::AppState,
+    state: &crate::runtime::AppState,
     uid: Uuid,
     name: Option<&str>,
     update: ConfigurationUpdate<'_>,
@@ -394,6 +394,8 @@ pub async fn update_configuration(
         .read()
         .await
         .playback_track_preferences
+        .as_ref()
+        .map_err(Clone::clone)?
         .subtitle_mode
         .clone();
     let updated =
@@ -409,9 +411,15 @@ pub async fn update_configuration(
         })
         .await?;
     if updated {
-        state.invalidate_user_media_read_cache(uid).await;
+        state
+            .media_cache
+            .invalidate_user_media_read_cache(uid)
+            .await;
         if let Some(name) = name {
-            state.refresh_cached_user_name(uid, name).await;
+            state
+                .session_cache
+                .refresh_cached_user_name(uid, name)
+                .await;
         }
     }
     Ok(updated)

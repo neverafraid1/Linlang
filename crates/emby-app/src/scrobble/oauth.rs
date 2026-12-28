@@ -1,6 +1,6 @@
 //! Device authorization, polling backoff, and revocation.
+use crate::runtime::AppState;
 use dashmap::mapref::entry::Entry;
-use emby_core::state::AppState;
 use emby_dto::admin::ScrobbleDevicePollStatus as PollStatus;
 use reqwest::StatusCode;
 use serde::Deserialize;

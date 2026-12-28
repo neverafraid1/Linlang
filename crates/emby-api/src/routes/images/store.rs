@@ -1,6 +1,6 @@
 use super::*;
 use emby_app::image_store::{ImageDimensions, ImageStoreContext};
-use emby_core::state::AppState;
+use emby_app::runtime::AppState;
 
 pub(super) use crate::routes::library::stable_tag;
 

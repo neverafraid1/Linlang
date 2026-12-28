@@ -229,11 +229,11 @@ async fn cached_shared_item_detail(
     cache_epoch: u64,
     row: &emby_db::models::MediaItemRow,
 ) -> Option<Value> {
-    let value = if let Some(value) = state.cached_item_detail_locally(cache_key) {
+    let value = if let Some(value) = state.media_cache.cached_item_detail_locally(cache_key) {
         value
     } else {
-        let value = state.cached_media_read_json(cache_key).await?;
-        state.cache_item_detail_locally_if_current(
+        let value = state.media_cache.cached_media_read_json(cache_key).await?;
+        state.media_cache.cache_item_detail_locally_if_current(
             cache_key.to_owned(),
             value.clone(),
             ITEM_DETAIL_USER_CACHE_TTL,
@@ -267,12 +267,13 @@ pub(super) async fn item_detail_payload(
     }
     let row_id = row.id;
     let value = build_item_detail_payload(state, row).await?;
-    if state.media_read_cache_epoch() == cache_epoch {
+    if state.media_cache.media_read_cache_epoch() == cache_epoch {
         state
+            .media_cache
             .cache_item_detail_json(row_id, &cache_key, &value, ITEM_DETAIL_SHARED_CACHE_TTL)
             .await;
     }
-    state.cache_item_detail_locally_if_current(
+    state.media_cache.cache_item_detail_locally_if_current(
         cache_key,
         value.clone(),
         ITEM_DETAIL_SHARED_CACHE_TTL,

@@ -23,7 +23,7 @@ async fn feature_policy_denial(
         Ok(None) => None,
         Err(error) => {
             if !auth.user_id.is_nil()
-                && let Some(cached) = state.cached_user_policy(auth.user_id).await
+                && let Some(cached) = state.authorization.cached_user_policy(auth.user_id).await
                 && !crate::routes::access::policy_flag_enabled(&cached, policy_field)
             {
                 let name = auth

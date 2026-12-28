@@ -16,7 +16,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use emby_core::state::AppState;
+use emby_app::runtime::AppState;
 use serde_json::{Value, json};
 use tracing::debug;
 use uuid::Uuid;
@@ -386,12 +386,13 @@ pub(crate) async fn device_is_disabled(state: &AppState, device_id: &str) -> Api
     if device_id == "unknown" {
         return Ok(false);
     }
-    if let Some(disabled) = state.cached_device_disabled(device_id).await {
+    if let Some(disabled) = state.session_cache.cached_device_disabled(device_id).await {
         return Ok(disabled);
     }
-    let epoch = state.auth_cache_epoch();
+    let epoch = state.session_cache.auth_cache_epoch();
     let disabled = emby_db::repo::devices::is_disabled(&state.db, device_id).await?;
     state
+        .session_cache
         .cache_device_disabled_if_current(device_id.to_string(), disabled, epoch)
         .await;
     Ok(disabled)
@@ -531,20 +532,26 @@ pub async fn auth_middleware(
     // headers; look up the per-(token, device_id) API-key cache whenever the
     // primary token slot holds a different device so steady-state multi-device
     // API key traffic hits memory without thrashing PostgreSQL.
-    let cached = match state.cached_session(&token).await {
+    let cached = match state.session_cache.cached_session(&token).await {
         Some(s) if s.is_api_key => {
             let req_device_id =
                 request_device_id(req.headers(), &parsed).unwrap_or_else(|| "unknown".into());
             if req_device_id == s.device_id {
                 Some(s)
             } else {
-                state.cached_api_key_session(&token, &req_device_id).await
+                state
+                    .session_cache
+                    .cached_api_key_session(&token, &req_device_id)
+                    .await
             }
         }
         None => {
             let req_device_id =
                 request_device_id(req.headers(), &parsed).unwrap_or_else(|| "unknown".into());
-            state.cached_api_key_session(&token, &req_device_id).await
+            state
+                .session_cache
+                .cached_api_key_session(&token, &req_device_id)
+                .await
         }
         other => other,
     };
@@ -584,13 +591,13 @@ pub async fn auth_middleware(
         // activity flush. A full bounded queue only drops a duplicate touch;
         // it must never backpressure media delivery or grow without bound.
         if !is_api_key || device_id != "unknown" {
-            let _ = state.activity_tx.try_send(session_id);
+            let _ = state.session_cache.activity_tx.try_send(session_id);
         }
 
         return next.run(req).await;
     }
 
-    let auth_epoch = state.auth_cache_epoch();
+    let auth_epoch = state.session_cache.auth_cache_epoch();
     let parsed = parsed
         .into_inner()
         .unwrap_or_else(|| parse_emby_auth_headers(req.headers()));
@@ -707,7 +714,7 @@ async fn authenticate_api_key(
     }
 
     let user_name_owned = user_name.map(str::to_owned);
-    let session_cache = emby_core::state::SessionCache {
+    let session_cache = emby_app::runtime::SessionCache {
         session_id: session_id.clone(),
         user_id,
         user_name: user_name_owned.clone(),
@@ -718,9 +725,11 @@ async fn authenticate_api_key(
         device_name: request_device.device_name.clone(),
     };
     state
+        .session_cache
         .cache_session_if_current(&token, session_cache.clone(), auth_epoch)
         .await;
     state
+        .session_cache
         .cache_api_key_session_if_current(
             &token,
             &request_device.device_id,
@@ -730,6 +739,7 @@ async fn authenticate_api_key(
         .await;
     if raw_req_device_id != request_device.device_id {
         state
+            .session_cache
             .cache_api_key_session_if_current(&token, &raw_req_device_id, session_cache, auth_epoch)
             .await;
     }
@@ -761,7 +771,10 @@ async fn authenticate_stored_session(
         Ok(_) => return invalid_or_expired_access_token_response(),
         Err(error) => return crate::ApiError::from(error).into_response(),
     };
-    let _ = state.activity_tx.try_send(session_row.id.clone());
+    let _ = state
+        .session_cache
+        .activity_tx
+        .try_send(session_row.id.clone());
 
     // Load user to get admin status and device owner metadata.
     let session_user_id = session_row.user_id.unwrap_or_else(uuid::Uuid::nil);
@@ -809,9 +822,10 @@ async fn authenticate_stored_session(
     let user_name_owned = user_row.as_ref().map(|row| row.name.clone());
     // Cache the session
     state
+        .session_cache
         .cache_session_if_current(
             &token,
-            emby_core::state::SessionCache {
+            emby_app::runtime::SessionCache {
                 session_id: session_row.id.clone(),
                 user_id: session_user_id,
                 user_name: user_name_owned.clone(),

@@ -2,7 +2,7 @@
 
 pub type DomainResult<T> = Result<T, DomainError>;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum DomainError {
     #[error("内部错误: {0}")]
     InvalidConfiguration(String),

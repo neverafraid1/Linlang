@@ -1,6 +1,70 @@
-use super::*;
+use crate::CatalogCacheStore;
+use bytes::Bytes;
+use dashmap::DashMap;
+use emby_core::{
+    config::{
+        DEFAULT_ITEM_DETAIL_CACHE_LIMIT, MAX_ITEM_DETAIL_CACHE_LIMIT, MIN_ITEM_DETAIL_CACHE_LIMIT,
+    },
+    state::MediaResourceKind,
+};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+use std::sync::{RwLock as StdRwLock, atomic::AtomicUsize};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+// Media-read payloads are intentionally short lived (currently at most one
+// minute).  Keep their invalidation indexes longer than any payload so a
+// library scan cannot leave a still-live value behind merely because a newer,
+// shorter-lived key reset the set expiry.
+const MEDIA_READ_INDEX_KEY: &str = "media-read-keys";
+const MEDIA_READ_INDEX_TTL: Duration = Duration::from_secs(300);
+const LOCAL_MEDIA_RESOURCE_KIND_CACHE_LIMIT: usize = 262_144;
 
-pub(super) struct LocalItemDetailCacheEntry {
+#[derive(Clone)]
+pub struct MediaReadCache {
+    store: Option<Arc<dyn CatalogCacheStore>>,
+    /// Resource IDs are allocated from `emby_public_media_id_seq` and never
+    /// remap to another table. Cache positive kind lookups so polymorphic item
+    /// and image endpoints dispatch directly without repeating multi-table
+    /// probes.
+    media_resource_kinds: Arc<DashMap<i64, MediaResourceKind>>,
+
+    /// A bounded first-level cache for hot item detail payloads owned by
+    /// MediaReadCache so every caller (API routes, scanner, background workers)
+    /// invalidates it coherently with Redis.
+    item_detail_local_cache: Arc<StdRwLock<LocalItemDetailCache>>,
+    media_read_cache_epoch: Arc<AtomicU64>,
+    user_media_cache_epochs: Arc<DashMap<Uuid, u64>>,
+    /// Advances only on catalog/artwork/global invalidations (never on per-user
+    /// playstate updates), so shared catalog caches such as image target
+    /// metadata stay hot while users play media.
+    catalog_media_cache_epoch: Arc<AtomicU64>,
+    item_detail_cache_limit: Arc<AtomicUsize>,
+}
+
+impl MediaReadCache {
+    pub fn new(store: Option<Arc<dyn CatalogCacheStore>>) -> Self {
+        Self {
+            store,
+            media_resource_kinds: Arc::new(DashMap::new()),
+            item_detail_local_cache: Arc::default(),
+            media_read_cache_epoch: Arc::new(AtomicU64::new(0)),
+            user_media_cache_epochs: Arc::new(DashMap::new()),
+            catalog_media_cache_epoch: Arc::new(AtomicU64::new(0)),
+            item_detail_cache_limit: Arc::new(AtomicUsize::new(DEFAULT_ITEM_DETAIL_CACHE_LIMIT)),
+        }
+    }
+
+    pub fn clear_local(&self) {
+        self.media_resource_kinds.clear();
+        self.clear_local_media_read_cache();
+    }
+}
+
+struct LocalItemDetailCacheEntry {
     value: LocalItemDetailCacheValue,
     expires_at: Instant,
     epoch: u64,
@@ -10,20 +74,20 @@ pub(super) struct LocalItemDetailCacheEntry {
 }
 
 #[derive(Default)]
-pub(super) struct CacheScope {
+struct CacheScope {
     invalidated_at: u64,
-    pub(super) entries: usize,
+    entries: usize,
 }
 
 // All indexes change under the same write lock. Invalidations only mark
 // affected scopes. Expiry-ordered eviction retires stale entries and their
 // scope metadata without sweeping the map or retaining old versions of keys.
 #[derive(Default)]
-pub(super) struct LocalItemDetailCache {
-    pub(super) entries: HashMap<Arc<str>, LocalItemDetailCacheEntry>,
-    pub(super) expiry: BTreeSet<(Instant, Arc<str>)>,
-    pub(super) users: HashMap<Uuid, CacheScope>,
-    pub(super) items: HashMap<i64, CacheScope>,
+struct LocalItemDetailCache {
+    entries: HashMap<Arc<str>, LocalItemDetailCacheEntry>,
+    expiry: BTreeSet<(Instant, Arc<str>)>,
+    users: HashMap<Uuid, CacheScope>,
+    items: HashMap<i64, CacheScope>,
 }
 
 impl LocalItemDetailCache {
@@ -155,7 +219,7 @@ fn release_scope<K: Eq + std::hash::Hash>(scopes: &mut HashMap<K, CacheScope>, i
     }
 }
 
-pub(super) fn item_detail_scopes(key: &str) -> (Option<Uuid>, Option<i64>) {
+fn item_detail_scopes(key: &str) -> (Option<Uuid>, Option<i64>) {
     let mut parts = key.split(':');
     match (parts.next(), parts.next()) {
         (Some("item-detail"), Some("local")) if parts.next() == Some("user") => (
@@ -189,7 +253,7 @@ enum LocalItemDetailCacheValue {
     Encoded(Bytes),
 }
 
-impl AppState {
+impl MediaReadCache {
     pub fn cached_item_detail_locally(&self, cache_key: &str) -> Option<serde_json::Value> {
         let cache = self
             .item_detail_local_cache
@@ -286,9 +350,7 @@ impl AppState {
         cache.trim_to(clamped);
     }
 
-    pub(super) fn local_item_cache_mut(
-        &self,
-    ) -> std::sync::RwLockWriteGuard<'_, LocalItemDetailCache> {
+    fn local_item_cache_mut(&self) -> std::sync::RwLockWriteGuard<'_, LocalItemDetailCache> {
         self.item_detail_local_cache
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -355,7 +417,7 @@ impl AppState {
             + 1
     }
 
-    pub(super) fn clear_local_media_read_cache(&self) {
+    fn clear_local_media_read_cache(&self) {
         let old = {
             let mut cache = self.local_item_cache_mut();
             self.advance_media_read_cache_epoch();
@@ -367,8 +429,8 @@ impl AppState {
     }
 
     pub async fn cached_media_read_json(&self, key: &str) -> Option<serde_json::Value> {
-        let redis = self.redis.as_ref()?;
-        redis.get_json(key).await.ok().flatten()
+        let store = self.store.as_ref()?;
+        store.get_json(key).await
     }
 
     /// Read a cache entry whose contents depend on one user's authorization
@@ -391,7 +453,7 @@ impl AppState {
         value: &serde_json::Value,
         ttl: Duration,
     ) {
-        if self.redis.is_none() {
+        if self.store.is_none() {
             return;
         }
         if let Ok(encoded) = serde_json::to_vec(value) {
@@ -401,7 +463,7 @@ impl AppState {
     }
 
     pub async fn cached_user_media_bytes(&self, user_id: Uuid, key: &str) -> Option<Bytes> {
-        self.redis
+        self.store
             .as_ref()?
             .get_encoded_json(&user_media_read_cache_key(user_id, key))
             .await
@@ -415,7 +477,7 @@ impl AppState {
         value: &[u8],
         ttl: Duration,
     ) {
-        let Some(redis) = &self.redis else { return };
+        let Some(store) = &self.store else { return };
         let scoped_key = user_id.map(|id| user_media_read_cache_key(id, key));
         let key = scoped_key.as_deref().unwrap_or(key);
         let user_index = user_id.map(user_media_read_index_key);
@@ -428,7 +490,7 @@ impl AppState {
             indexes[count].0 = index;
             count += 1;
         }
-        redis
+        store
             .set_encoded_indexed(key, value, ttl, &indexes[..count])
             .await;
     }
@@ -453,10 +515,10 @@ impl AppState {
         }
         self.cache_media_read_json(key, value, ttl).await;
         if self.media_read_cache_epoch() != expected_epoch
-            && let Some(redis) = &self.redis
+            && let Some(store) = &self.store
         {
-            let _ = redis.delete_critical(key).await;
-            let _ = redis
+            let _ = store.delete_critical(key).await;
+            let _ = store
                 .remove_from_set_critical(MEDIA_READ_INDEX_KEY, key)
                 .await;
         }
@@ -484,7 +546,7 @@ impl AppState {
         ttl: Duration,
         expected_epoch: (u64, u64),
     ) {
-        if self.redis.is_some()
+        if self.store.is_some()
             && let Ok(bytes) = serde_json::to_vec(value)
         {
             self.cache_user_media_bytes_if_current(user_id, None, key, &bytes, ttl, expected_epoch)
@@ -530,7 +592,7 @@ impl AppState {
         ttl: Duration,
         expected_epoch: (u64, u64),
     ) {
-        if self.redis.is_some()
+        if self.store.is_some()
             && let Ok(bytes) = serde_json::to_vec(value)
         {
             self.cache_user_media_bytes_if_current(
@@ -554,7 +616,7 @@ impl AppState {
         ttl: Duration,
         expected_epoch: (u64, u64),
     ) {
-        let Some(redis) = &self.redis else { return };
+        let Some(store) = &self.store else { return };
         if self.user_media_read_cache_epoch(user_id) != expected_epoch {
             return;
         }
@@ -562,16 +624,16 @@ impl AppState {
             .await;
         if self.user_media_read_cache_epoch(user_id) != expected_epoch {
             let scoped = user_media_read_cache_key(user_id, key);
-            let _ = redis.delete_critical(&scoped).await;
-            let _ = redis
+            let _ = store.delete_critical(&scoped).await;
+            let _ = store
                 .remove_from_set_critical(&user_media_read_index_key(user_id), &scoped)
                 .await;
             if let Some(id) = item_id {
-                let _ = redis
+                let _ = store
                     .remove_from_set_critical(&item_detail_index_key(id), &scoped)
                     .await;
             }
-            let _ = redis
+            let _ = store
                 .remove_from_set_critical(MEDIA_READ_INDEX_KEY, &scoped)
                 .await;
         }
@@ -592,21 +654,21 @@ impl AppState {
                 }
             }
         }
-        let Some(redis) = &self.redis else { return };
+        let Some(store) = &self.store else { return };
         let indexes: Vec<_> = item_ids
             .iter()
             .copied()
             .map(item_detail_index_key)
             .collect();
-        redis
+        store
             .delete_indexed_members_batch(&indexes, &[MEDIA_READ_INDEX_KEY])
             .await;
     }
 
     pub async fn invalidate_media_read_cache(&self) {
         self.clear_local_media_read_cache();
-        let Some(redis) = &self.redis else { return };
-        redis
+        let Some(store) = &self.store else { return };
+        store
             .delete_indexed_members(MEDIA_READ_INDEX_KEY, &[])
             .await;
     }
@@ -630,15 +692,19 @@ impl AppState {
                 cache.invalidate_user(user_id, next_epoch);
             }
         }
-        let Some(redis) = &self.redis else { return };
+        let Some(store) = &self.store else { return };
         let indexes: Vec<_> = user_ids
             .iter()
             .copied()
             .map(user_media_read_index_key)
             .collect();
-        redis
+        store
             .delete_indexed_members_batch(&indexes, &[MEDIA_READ_INDEX_KEY])
             .await;
+    }
+
+    pub fn cached_media_resource_kind(&self, id: i64) -> Option<MediaResourceKind> {
+        self.media_resource_kinds.get(&id).map(|kind| *kind)
     }
 
     pub fn cache_media_resource_kind(&self, id: i64, kind: MediaResourceKind) {
@@ -657,7 +723,7 @@ impl AppState {
     }
 }
 
-pub(super) fn user_media_read_cache_key(user_id: Uuid, key: &str) -> String {
+fn user_media_read_cache_key(user_id: Uuid, key: &str) -> String {
     format!("user-media:{user_id}:{key}")
 }
 
@@ -667,4 +733,322 @@ fn user_media_read_index_key(user_id: Uuid) -> String {
 
 fn item_detail_index_key(item_id: i64) -> String {
     format!("item-detail-keys:{item_id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn user_media_cache_keys_are_isolated_by_user() {
+        let first = Uuid::from_u128(1);
+        let second = Uuid::from_u128(2);
+
+        assert_ne!(
+            user_media_read_cache_key(first, "latest"),
+            user_media_read_cache_key(second, "latest")
+        );
+    }
+
+    #[tokio::test]
+    async fn media_epoch_and_scope_generations_are_shared_across_clones() {
+        let state = MediaReadCache::new(None);
+        let reader = state.clone();
+        let ttl = std::time::Duration::from_secs(60);
+        let users = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let keys = users.map(|id| format!("item-detail:local:user:{id}:42:fields=abc"));
+        let put =
+            |key: &str| state.cache_item_detail_locally(key.into(), serde_json::json!(1), ttl);
+        let hit = |key: &str| reader.cached_item_detail_locally(key).is_some();
+        let shared = "item-detail:shared:42";
+        let other = "item-detail:shared:420";
+        put(shared);
+        put(other);
+        for key in &keys {
+            put(key);
+        }
+        let before = reader.media_read_cache_epoch();
+        state.invalidate_item_detail_caches(&[]).await;
+        state.invalidate_users_media_read_cache(&[]).await;
+        assert_eq!(reader.media_read_cache_epoch(), before);
+        // Per-user invalidation advances only per-user epochs without advancing
+        // the global media_read_cache_epoch.
+        state.invalidate_users_media_read_cache(&users[..2]).await;
+        assert_eq!(reader.media_read_cache_epoch(), before);
+        assert_eq!(reader.user_media_read_cache_epoch(users[0]), (before, 1));
+        assert_eq!(reader.user_media_read_cache_epoch(users[1]), (before, 1));
+        assert_eq!(reader.user_media_read_cache_epoch(users[2]), (before, 0));
+        assert!(!hit(&keys[0]) && !hit(&keys[1]));
+        assert!(hit(&keys[2]) && hit(shared));
+        put(&keys[0]);
+        assert!(hit(&keys[0]));
+        state.invalidate_user_media_read_cache(users[2]).await;
+        assert_eq!(reader.media_read_cache_epoch(), before);
+        assert_eq!(reader.user_media_read_cache_epoch(users[2]), (before, 1));
+        assert!(!hit(&keys[2]) && hit(&keys[0]));
+        state.invalidate_item_detail_caches(&[42, 42, 999]).await;
+        assert_eq!(reader.media_read_cache_epoch(), before + 1);
+        assert_eq!(
+            reader.user_media_read_cache_epoch(users[0]),
+            (before + 1, 1)
+        );
+        assert!(!state.local_item_cache_mut().items.contains_key(&999));
+        assert!(!hit(&keys[0]) && !hit(shared) && hit(other));
+        put(shared);
+        assert!(hit(shared) && !hit(&keys[0]));
+        state.invalidate_media_read_cache().await;
+        assert_eq!(reader.media_read_cache_epoch(), before + 2);
+        assert!(!hit(shared) && !hit(other));
+        put(shared);
+        state.clear_local();
+        assert_eq!(reader.media_read_cache_epoch(), before + 3);
+        assert!(!hit(shared));
+    }
+
+    #[tokio::test]
+    async fn capacity_eviction_retires_scope_and_expiry_metadata_on_replacement() {
+        let state = MediaReadCache::new(None);
+        state.set_item_detail_cache_limit(256);
+        let ttl = std::time::Duration::from_secs(60);
+        let short = std::time::Duration::from_secs(10);
+        let key = format!("item-detail:local:user:{}:1", Uuid::new_v4());
+        state.cache_item_detail_locally(key.clone(), serde_json::json!(1), short);
+        state.cache_item_detail_locally(key.clone(), serde_json::json!(2), ttl);
+        state.cache_item_detail_locally("item-detail:shared:2".into(), serde_json::json!(2), short);
+        for i in 3..=257 {
+            state.cache_item_detail_locally(
+                format!("item-detail:shared:{i}"),
+                serde_json::json!(i),
+                ttl,
+            );
+        }
+        assert_eq!(
+            state.cached_item_detail_locally(&key),
+            Some(serde_json::json!(2))
+        );
+        assert!(
+            state
+                .cached_item_detail_locally("item-detail:shared:2")
+                .is_none()
+        );
+        let cache = state.local_item_cache_mut();
+        assert_eq!(cache.entries.len(), 256);
+        assert_eq!(cache.expiry.len(), 256);
+        assert_eq!(cache.items.len(), 256);
+        assert_eq!(cache.users.len(), 1);
+        assert_eq!(cache.items[&1].entries, 1);
+    }
+
+    #[tokio::test]
+    async fn item_detail_cache_limit_and_scoped_invalidation_preserve_unrelated_items() {
+        let state = MediaReadCache::new(None);
+        let user_id = Uuid::new_v4();
+        let item_a = 100_i64;
+        let item_b = 101_i64;
+        let ttl = std::time::Duration::from_secs(60);
+
+        state.cache_item_detail_locally(
+            format!("item-detail:shared:{item_a}"),
+            serde_json::json!({"id": "a"}),
+            ttl,
+        );
+        state.cache_item_detail_response_locally(
+            format!("item-detail:local:user:{user_id}:{item_a}:fields=abc"),
+            bytes::Bytes::from_static(b"{}"),
+            ttl,
+        );
+        state.cache_item_detail_locally(
+            format!("item-detail:shared:{item_b}"),
+            serde_json::json!({"id": "b"}),
+            ttl,
+        );
+
+        state.invalidate_item_detail_caches(&[item_a]).await;
+        assert!(
+            state
+                .cached_item_detail_locally(&format!("item-detail:shared:{item_a}"))
+                .is_none()
+        );
+        assert!(
+            state
+                .cached_item_detail_response_locally(&format!(
+                    "item-detail:local:user:{user_id}:{item_a}:fields=abc"
+                ))
+                .is_none()
+        );
+        assert!(
+            state
+                .cached_item_detail_locally(&format!("item-detail:shared:{item_b}"))
+                .is_some()
+        );
+
+        // Dynamic cache limit shrinks cleanly to minimum bound (256)
+        state.set_item_detail_cache_limit(512);
+        assert_eq!(state.item_detail_cache_limit(), 512);
+        for i in 0..300_i64 {
+            state.cache_item_detail_locally(
+                format!("item-detail:shared:{}", 1000 + i),
+                serde_json::json!({"i": i}),
+                ttl,
+            );
+        }
+        state.set_item_detail_cache_limit(256);
+        assert_eq!(state.item_detail_cache_limit(), 256);
+        let cache = state.local_item_cache_mut();
+        assert_eq!(cache.entries.len(), 256);
+        assert_eq!(cache.expiry.len(), 256);
+        assert_eq!(cache.items.len(), 256);
+        assert!(cache.users.is_empty());
+    }
+
+    #[tokio::test]
+    async fn show_episodes_local_cache_invalidates_per_user_and_globally() {
+        let state = MediaReadCache::new(None);
+        let user_a = Uuid::new_v4();
+        let user_b = Uuid::new_v4();
+        let series_id = 4242_i64;
+        let ttl = std::time::Duration::from_secs(60);
+        let key_a = format!("show-episodes:{user_a}:{series_id}:deadbeef");
+        let key_b = format!("show-episodes:{user_b}:{series_id}:cafebabe");
+
+        state.cache_item_detail_response_locally(
+            key_a.clone(),
+            bytes::Bytes::from_static(b"{\"Items\":[\"a\"]}"),
+            ttl,
+        );
+        state.cache_item_detail_response_locally(
+            key_b.clone(),
+            bytes::Bytes::from_static(b"{\"Items\":[\"b\"]}"),
+            ttl,
+        );
+        assert!(state.cached_item_detail_response_locally(&key_a).is_some());
+        assert!(state.cached_item_detail_response_locally(&key_b).is_some());
+
+        // Per-user invalidation clears only user_a's show-episodes cache.
+        state.invalidate_user_media_read_cache(user_a).await;
+        assert!(state.cached_item_detail_response_locally(&key_a).is_none());
+        assert!(state.cached_item_detail_response_locally(&key_b).is_some());
+
+        // Global invalidation clears remaining users as well.
+        state.invalidate_media_read_cache().await;
+        assert!(state.cached_item_detail_response_locally(&key_b).is_none());
+    }
+
+    #[tokio::test]
+    async fn catalog_media_cache_epoch_survives_user_playstate_but_advances_on_catalog_invalidation()
+     {
+        let state = MediaReadCache::new(None);
+        let user_id = Uuid::new_v4();
+        let start = state.catalog_media_cache_epoch();
+
+        // User playstate and single-item detail invalidations must not churn
+        // catalog-wide artwork metadata caches.
+        state.invalidate_user_media_read_cache(user_id).await;
+        state.invalidate_item_detail_caches(&[42]).await;
+        assert_eq!(state.catalog_media_cache_epoch(), start);
+
+        // Catalog, resource-kind, and full cache invalidations advance immediately.
+        state.invalidate_media_read_cache().await;
+        assert_eq!(state.catalog_media_cache_epoch(), start + 1);
+        state.invalidate_media_resource_kind(42);
+        assert_eq!(state.catalog_media_cache_epoch(), start + 2);
+        state.clear_local();
+        assert_eq!(state.catalog_media_cache_epoch(), start + 3);
+    }
+
+    #[test]
+    fn item_detail_scopes_extracts_user_and_item_for_all_key_variants() {
+        let user_id = Uuid::new_v4();
+        assert_eq!(
+            super::item_detail_scopes(&format!("item-detail:user:{user_id}:42")),
+            (Some(user_id), Some(42))
+        );
+        assert_eq!(
+            super::item_detail_scopes(&format!("item-detail:user:{user_id}:42:fields=abc")),
+            (Some(user_id), Some(42))
+        );
+        assert_eq!(
+            super::item_detail_scopes(&format!("item-detail:local:user:{user_id}:99:fields=1")),
+            (Some(user_id), Some(99))
+        );
+        assert_eq!(
+            super::item_detail_scopes("item-detail:user:42"),
+            (None, Some(42))
+        );
+        assert_eq!(
+            super::item_detail_scopes("item-detail:shared:77"),
+            (None, Some(77))
+        );
+    }
+
+    #[tokio::test]
+    async fn item_detail_if_current_guards_stale_fills_and_trim_prunes_invalidated_before_live() {
+        let state = MediaReadCache::new(None);
+        state.set_item_detail_cache_limit(256);
+        let user_id = Uuid::new_v4();
+        let long_ttl = std::time::Duration::from_secs(120);
+        let short_ttl = std::time::Duration::from_secs(30);
+
+        let stale_epoch = state.media_read_cache_epoch();
+        state.invalidate_item_detail_caches(&[1]).await;
+        state.cache_item_detail_locally_if_current(
+            "item-detail:shared:1".into(),
+            serde_json::json!({"stale": true}),
+            long_ttl,
+            stale_epoch,
+        );
+        assert!(
+            state
+                .cached_item_detail_locally("item-detail:shared:1")
+                .is_none(),
+            "stale reader must not stamp current epoch after invalidation"
+        );
+
+        let current_epoch = state.media_read_cache_epoch();
+        state.cache_item_detail_locally_if_current(
+            format!("item-detail:user:{user_id}:500"),
+            serde_json::json!({"v": 1}),
+            long_ttl,
+            current_epoch,
+        );
+        assert!(
+            state
+                .cached_item_detail_locally(&format!("item-detail:user:{user_id}:500"))
+                .is_some()
+        );
+        // Both user and item invalidations reach `item-detail:user:{uuid}:{item_id}`.
+        state.invalidate_user_media_read_cache(user_id).await;
+        assert!(
+            state
+                .cached_item_detail_locally(&format!("item-detail:user:{user_id}:500"))
+                .is_none()
+        );
+
+        // Fill 128 long-TTL entries, invalidate them, then fill 256 short-TTL live entries:
+        // trim_to must prune the 128 invalidated long-TTL entries instead of evicting live ones.
+        state.invalidate_media_read_cache().await;
+        for i in 0..128_i64 {
+            state.cache_item_detail_locally(
+                format!("item-detail:shared:{}", 2000 + i),
+                serde_json::json!(i),
+                long_ttl,
+            );
+        }
+        let dead_ids: Vec<i64> = (2000..2128).collect();
+        state.invalidate_item_detail_caches(&dead_ids).await;
+        for i in 0..256_i64 {
+            state.cache_item_detail_locally(
+                format!("item-detail:shared:{}", 3000 + i),
+                serde_json::json!(i),
+                short_ttl,
+            );
+        }
+        for i in 0..256_i64 {
+            assert!(
+                state
+                    .cached_item_detail_locally(&format!("item-detail:shared:{}", 3000 + i))
+                    .is_some(),
+                "live short-TTL entry {i} must survive because invalidated slots were pruned first"
+            );
+        }
+    }
 }

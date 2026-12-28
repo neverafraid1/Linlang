@@ -207,7 +207,7 @@ pub(super) async fn save_managed_subtitle(
         })
         .await?;
     cleanup.disarm();
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
     Ok((path, index))
 }
 
@@ -245,7 +245,7 @@ async fn delete_subtitle_stream(
         },
     )
     .await?;
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
     let Some(delete_path) = delete_path else {
         return Ok(());
     };

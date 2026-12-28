@@ -34,7 +34,7 @@ impl Drop for TaskCancellationGuard {
     }
 }
 
-impl AppState {
+impl IndexingState {
     pub fn begin_library_import(&self, library_id: i64) -> LibraryImportGuard {
         self.active_library_imports.insert(library_id, ());
         LibraryImportGuard {
@@ -106,7 +106,8 @@ impl AppState {
     pub fn notify_scrape_queue(&self) {
         self.scrape_queue_notify.notify_one();
     }
-
+}
+impl ResourceBudget {
     /// Apply runtime [`EnhancementConfig`] concurrency limits live to all
     /// process-wide dynamic background gates.
     pub fn sync_enhancement_gates(&self, enhancements: &EnhancementConfig) {
@@ -118,7 +119,8 @@ impl AppState {
         self.analysis_gate
             .set_limit(sanitized.marker_detection_concurrency);
     }
-
+}
+impl JobRuntime {
     pub fn register_job_cancellation(
         &self,
         key: impl Into<String>,

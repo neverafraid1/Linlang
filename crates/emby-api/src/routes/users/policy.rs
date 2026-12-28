@@ -128,6 +128,8 @@ pub(super) async fn user_rows_to_emby_json(
                 .read()
                 .await
                 .playback_track_preferences
+                .as_ref()
+                .map_err(Clone::clone)?
                 .subtitle_mode
                 .clone(),
         )
@@ -174,6 +176,8 @@ pub(super) async fn user_row_to_emby_json_with_state(
             .read()
             .await
             .playback_track_preferences
+            .as_ref()
+            .map_err(Clone::clone)?
             .subtitle_mode
             .clone();
         if let Some(obj) = value.as_object_mut() {

@@ -148,7 +148,7 @@ pub(in crate::routes) async fn configured_software_encoder_settings(
         "hevc" => "V-E-libx265",
         _ => return None,
     };
-    let epoch = state.global_cache_epoch();
+    let epoch = state.authorization.global_cache_epoch();
     if let Some(cached) = state.software_encoder_settings.get(codec_id)
         && cached.0 == epoch
     {
@@ -157,7 +157,7 @@ pub(in crate::routes) async fn configured_software_encoder_settings(
     let definition = codec_parameter_definition(codec_id)?;
     match saved_codec_parameters(state, &definition).await {
         Ok(settings) => {
-            if state.global_cache_epoch() == epoch {
+            if state.authorization.global_cache_epoch() == epoch {
                 state
                     .software_encoder_settings
                     .insert(definition.codec_id, (epoch, settings.clone()));
@@ -189,9 +189,10 @@ async fn save_codec_parameters(
     let encoded = serde_json::to_string(&settings)
         .map_err(|error| ApiError::InternalError(error.to_string()))?;
     emby_db::repo::settings::set(&state.db, definition.setting_key, &encoded).await?;
-    state
-        .software_encoder_settings
-        .insert(definition.codec_id, (state.global_cache_epoch(), settings));
+    state.software_encoder_settings.insert(
+        definition.codec_id,
+        (state.authorization.global_cache_epoch(), settings),
+    );
     Ok(())
 }
 

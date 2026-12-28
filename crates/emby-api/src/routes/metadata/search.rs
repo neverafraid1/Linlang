@@ -443,7 +443,7 @@ pub(super) async fn apply_search_result(
                 None,
             )
             .await?;
-            state.invalidate_media_read_cache().await;
+            state.media_cache.invalidate_media_read_cache().await;
             refresh_collection(
                 state,
                 collection,
@@ -498,7 +498,7 @@ pub(super) async fn apply_search_result(
     // Applying a search result can merge/split entities or update provider IDs
     // before the background scrape fills the remaining metadata.
     let _ = emby_db::repo::items::refresh_library_item_counts(&state.db, row.library_id).await;
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
     if matches!(row.r#type.as_str(), "Movie" | "Episode") {
         state
             .inner
@@ -618,7 +618,7 @@ pub(super) async fn apply_search_result(
                         }
                     }
                 }
-                cache_state.invalidate_media_read_cache().await;
+                cache_state.media_cache.invalidate_media_read_cache().await;
                 if !scrobble_ids.is_empty() {
                     cache_state
                         .inner

@@ -422,7 +422,7 @@ fn test_api_state_for_subtitles(cache_dir: std::path::PathBuf) -> ApiState {
         config.transcode_dir.clone(),
     );
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
-    let (app, _, _) = emby_core::state::AppState::new(pool, config, tx, None);
+    let (app, _, _) = emby_app::runtime::AppState::new(pool, config, tx, None);
     ApiState::new(app, std::sync::Arc::new(transcode))
 }
 

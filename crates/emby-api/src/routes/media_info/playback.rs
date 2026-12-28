@@ -60,7 +60,7 @@ pub(super) async fn build_playback_info_inner(
         let rt = state.runtime_config.read().await;
         (
             rt.enable_subtitle_extraction,
-            rt.playback_track_preferences.clone(),
+            rt.playback_track_preferences.clone()?,
         )
     };
     let (effective_prefs, remembered) =
@@ -157,7 +157,7 @@ async fn load_track_selection_context(
     state: &ApiState,
     user_id: uuid::Uuid,
     row: &emby_db::models::MediaItemRow,
-    global_track_prefs: &emby_core::state::PlaybackTrackPreferences,
+    global_track_prefs: &emby_app::runtime::PlaybackTrackPreferences,
 ) -> ApiResult<(
     emby_app::track_selection::EffectiveTrackPreferences,
     emby_app::track_selection::RememberedTracks,

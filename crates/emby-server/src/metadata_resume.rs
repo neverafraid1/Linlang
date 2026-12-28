@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use emby_app::AppResult;
 use emby_app::metadata_scrape::{ScrapeMode, ScrapeRequest};
+use emby_app::runtime::AppState;
+use emby_app::runtime::RuntimeConfig;
 use emby_core::concurrency::KeyedAsyncLocks;
 use emby_core::library_options::effective_library_options;
-use emby_core::state::{AppState, RuntimeConfig};
 use emby_db::models::{LibraryRow, ScrapeQueueItem};
 use emby_db::repo::{items, libraries, scrape_tracking};
 use emby_metadata::provider::ProviderBundle;
@@ -130,7 +131,7 @@ pub(crate) async fn metadata_scrape_resume_worker(
     const MAX_SCHEDULE_SLEEP: Duration = Duration::from_secs(3_600);
     const ERROR_RETRY_DELAY: Duration = Duration::from_secs(60);
 
-    let mut cancelled = state.subscribe_job_shutdown();
+    let mut cancelled = state.jobs.subscribe_job_shutdown();
     if wait_for_resume_trigger(
         &mut shutdown_rx,
         &mut cancelled,
@@ -149,7 +150,7 @@ pub(crate) async fn metadata_scrape_resume_worker(
         }
         // Enable the wakeup listener before querying PostgreSQL so rows
         // enqueued concurrently with `drain_due` cannot miss a notification.
-        let notified = state.scrape_queue_notify.notified();
+        let notified = state.indexing.scrape_queue_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
 
@@ -203,7 +204,7 @@ async fn flush_dirty_resume_libraries(
     }
     let mut library_ids: Vec<i64> = dirty_libraries.drain().collect();
     library_ids.sort_unstable();
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
     let mut first_error = None;
     for library_id in library_ids {
         if let Err(error) = items::refresh_library_item_counts(&state.db, library_id).await
@@ -386,7 +387,7 @@ async fn resume_library(
                 changed = true;
                 if matches!(outcome, ScrapeOutcome::Updated { .. })
                     && matches!(item.item_type.as_str(), "Movie" | "Episode")
-                    && !state.is_library_import_active(ctx.lib.id)
+                    && !state.indexing.is_library_import_active(ctx.lib.id)
                 {
                     state.emit_scrobble_library_items(ctx.lib.id, vec![item.item_id]);
                 }

@@ -123,7 +123,7 @@ async fn listed_owner_images(state: &ApiState, owner: ImageOwner) -> ApiResult<V
         }
     }
     if removed {
-        state.invalidate_media_read_cache().await;
+        state.media_cache.invalidate_media_read_cache().await;
     }
     // Deletion compacts indexes. Even a failed comparison can mean another
     // request already deleted or replaced the row, so read one final snapshot.
@@ -299,7 +299,7 @@ impl ItemImageRequest<'_> {
         index: i32,
     ) -> ApiResult<Response> {
         let not_found = || ApiError::NotFound(format!("Item or library {item_id} not found"));
-        let cache_epoch = self.state.catalog_media_cache_epoch();
+        let cache_epoch = self.state.media_cache.catalog_media_cache_epoch();
         let target = if let Some(cached) =
             self.state
                 .cached_media_version_image_target(item_id, image_type, index, cache_epoch)
@@ -311,7 +311,7 @@ impl ItemImageRequest<'_> {
                     .await?
                     .ok_or_else(not_found)?,
             );
-            if self.state.catalog_media_cache_epoch() == cache_epoch {
+            if self.state.media_cache.catalog_media_cache_epoch() == cache_epoch {
                 self.state.cache_media_version_image_target(
                     item_id,
                     image_type,

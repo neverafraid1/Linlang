@@ -1,0 +1,15 @@
+[package]
+name = "emby-playback"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+emby-core = { path = "../emby-core" }
+chrono.workspace = true
+dashmap.workspace = true
+tokio.workspace = true
+uuid.workspace = true

@@ -417,7 +417,10 @@ async fn update_library_display_preferences(
     if !updated {
         return Err(ApiError::NotFound(format!("User {user_id} not found")));
     }
-    state.invalidate_user_media_read_cache(user_id).await;
+    state
+        .media_cache
+        .invalidate_user_media_read_cache(user_id)
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 

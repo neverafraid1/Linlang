@@ -20,6 +20,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use emby_app::runtime::PLAYBACK_TRACK_PREFERENCES_SETTING_KEY;
+use emby_app::runtime::PlaybackTrackPreferences;
+use emby_app::runtime::non_empty_config_value;
 use emby_core::{
     config::{
         DEFAULT_ITEM_DETAIL_CACHE_LIMIT, DEFAULT_MAX_CONCURRENT_TRANSCODES, DEFAULT_SERVER_NAME,
@@ -31,9 +34,6 @@ use emby_core::{
         default_password_verification_concurrency, resolved_hardware_acceleration_setting,
     },
     linlang_version,
-    state::{
-        PLAYBACK_TRACK_PREFERENCES_SETTING_KEY, PlaybackTrackPreferences, non_empty_config_value,
-    },
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -73,14 +73,38 @@ fn wake_on_lan_info_snapshot() -> &'static RwLock<WakeOnLanInfoSnapshot> {
     SNAPSHOT.get_or_init(|| RwLock::new(WakeOnLanInfoSnapshot::default()))
 }
 
-pub fn router() -> Router<ApiState> {
+#[derive(Clone)]
+struct PublicSystemState {
+    server_id: String,
+    runtime_config: std::sync::Arc<emby_app::runtime::RuntimeConfigStore>,
+}
+
+impl axum::extract::FromRef<ApiState> for PublicSystemState {
+    fn from_ref(state: &ApiState) -> Self {
+        Self {
+            server_id: state.config.server_id.clone(),
+            runtime_config: state.runtime_config.clone(),
+        }
+    }
+}
+
+fn public_router<S>() -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+    PublicSystemState: axum::extract::FromRef<S>,
+{
     Router::new()
-        .route("/System/Info", get(get_system_info))
         .route(
             "/System/Info/Public",
             get(get_public_system_info).head(get_public_system_info_head),
         )
         .route("/System/Ping", get(ping).post(ping))
+}
+
+pub fn router() -> Router<ApiState> {
+    Router::new()
+        .route("/System/Info", get(get_system_info))
+        .merge(public_router())
         // 日志 — `/System/Logs` 返回数组，`/System/Logs/Query` 返回分页 QueryResult
         .route("/System/Logs/Query", get(query_log_files))
         .route("/System/Logs/{name}/Stream", get(stream_log_lines))
@@ -308,7 +332,7 @@ async fn get_system_info(
     Json(info)
 }
 
-async fn get_public_system_info(State(state): State<ApiState>) -> impl IntoResponse {
+async fn get_public_system_info(State(state): State<PublicSystemState>) -> impl IntoResponse {
     let server_name = state
         .runtime_config
         .read()
@@ -321,7 +345,7 @@ async fn get_public_system_info(State(state): State<ApiState>) -> impl IntoRespo
         "RemoteAddresses": [],
         "ServerName": server_name,
         "Version": linlang_version(),
-        "Id": state.config.server_id
+        "Id": state.server_id
     }))
 }
 

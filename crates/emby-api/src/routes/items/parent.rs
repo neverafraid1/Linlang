@@ -39,7 +39,7 @@ impl<'a> ResolvedParent<'a> {
         self.kind
             .get()
             .copied()
-            .unwrap_or_else(|| state.media_resource_kinds.get(&id).map(|kind| *kind))
+            .unwrap_or_else(|| state.media_cache.cached_media_resource_kind(id))
     }
 
     async fn kind(&self, state: &ApiState, id: i64) -> ApiResult<Option<MediaResourceKind>> {
@@ -70,7 +70,9 @@ impl<'a> ResolvedParent<'a> {
                 let Some(lib) = emby_db::repo::libraries::get_by_id(&state.db, id).await? else {
                     return Ok(None);
                 };
-                state.cache_media_resource_kind(id, MediaResourceKind::Library);
+                state
+                    .media_cache
+                    .cache_media_resource_kind(id, MediaResourceKind::Library);
                 let config = lib.virtual_library_config();
                 Ok(Some((lib, config)))
             })
@@ -123,6 +125,7 @@ pub(crate) async fn apply_parent_or_library_filter_detailed<'a>(
     {
         state
             .inner
+            .media_cache
             .cache_media_resource_kind(parsed, MediaResourceKind::MediaVersion);
         if recursive {
             match parent.r#type.as_str() {

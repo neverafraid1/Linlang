@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::error::{MetadataError, ProviderResult};
+use crate::provider::ProviderRateLimiter;
 use async_trait::async_trait;
-use emby_core::concurrency::ProviderRateLimiter;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use reqwest::Method;
 use serde::Deserialize;
@@ -1522,7 +1522,7 @@ mod tests {
     use std::sync::Arc;
 
     use crate::error::MetadataError;
-    use emby_core::concurrency::ProviderRateLimiter;
+    use crate::provider::ProviderRateLimiter;
 
     use crate::provider::{
         MediaType, MetadataProvider, MetadataSearchQuery, MetadataSearchResult,

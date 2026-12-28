@@ -1,6 +1,6 @@
 //! Decode persisted settings identically at startup and after a committed patch.
 use super::*;
-use crate::error::{DomainError, DomainResult};
+use emby_core::error::{DomainError, DomainResult};
 
 /// Serialize read/modify/publish operations separately from access to the live snapshot.
 #[derive(Default)]
@@ -103,19 +103,24 @@ impl ClientNetworkConfig {
 impl RuntimeConfig {
     pub fn load_settings(&mut self, settings: &HashMap<String, String>) -> DomainResult<()> {
         self.delete_settings_ready = false;
+        let mut invalid = None;
         for (key, value) in settings {
             if !ScanDeleteSettings::KEYS.contains(&key.as_str())
                 && let Err(error) = self.apply_setting(key, Some(value))
             {
                 tracing::error!(%error, "Cannot load persisted runtime setting");
+                invalid.get_or_insert(error);
             }
         }
         // A complete snapshot also resolves the legacy hardware toggle and
         // combines all three network keys. A patch may contain only one.
         self.hardware_acceleration =
-            crate::config::resolved_hardware_acceleration_setting(settings).to_owned();
+            emby_core::config::resolved_hardware_acceleration_setting(settings).to_owned();
         self.client_network = Some(ClientNetworkConfig::from_settings(settings));
         ScanDeleteSettings::from_settings(settings)?.publish(self);
+        if let Some(error) = invalid {
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -147,7 +152,7 @@ impl RuntimeConfig {
             "http_proxy" => self.http_proxy = text(),
             "hardware_acceleration" => {
                 self.hardware_acceleration =
-                    crate::config::normalize_hardware_acceleration(value.unwrap_or_default())
+                    emby_core::config::normalize_hardware_acceleration(value.unwrap_or_default())
                         .to_owned()
             }
             "configuration_section_Encoding_AllowHwTranscodeSoftwareFallback" => {
@@ -185,8 +190,10 @@ impl RuntimeConfig {
                 })?;
             }
             PLAYBACK_TRACK_PREFERENCES_SETTING_KEY => {
-                self.playback_track_preferences =
-                    PlaybackTrackPreferences::from_json_str(value.unwrap_or_default())
+                self.playback_track_preferences = PlaybackTrackPreferences::parse_persisted(value);
+                self.playback_track_preferences
+                    .as_ref()
+                    .map_err(Clone::clone)?;
             }
             _ => {}
         }
@@ -238,6 +245,32 @@ mod tests {
         cleared.apply_setting("opensubtitles_password", Some("   "))?;
         assert_eq!(cleared.opensubtitles_password, None);
         Ok(())
+    }
+
+    #[test]
+    fn persisted_track_preferences_must_decode_without_losing_information() {
+        let mut live = RuntimeConfig::default();
+        for raw in [
+            "not json",
+            "[]",
+            "{}",
+            r#"{"SubtitleMode":"Smart"}"#,
+            r#"{"SubtitleMode":"Bogus"}"#,
+            r#"{"SubtitleMode":"None","SubtitleMode":"Smart"}"#,
+            r#"{"Unknown":1}"#,
+            r#"{"PreferAssSubtitles":"yes"}"#,
+            r#"{"AudioLanguageOrder":["eng","eng"]}"#,
+        ] {
+            let key = PLAYBACK_TRACK_PREFERENCES_SETTING_KEY;
+            assert!(live.apply_setting(key, Some(raw)).is_err(), "{raw}");
+            assert!(
+                live.load_settings(&HashMap::from([(key.to_owned(), raw.into())]))
+                    .is_err()
+            );
+        }
+        let mut canonical = serde_json::to_value(PlaybackTrackPreferences::default()).unwrap();
+        canonical["AudioLanguageOrder"] = serde_json::json!(["eng", "eng"]);
+        assert!(PlaybackTrackPreferences::parse_persisted(Some(&canonical.to_string())).is_err());
     }
 
     #[test]

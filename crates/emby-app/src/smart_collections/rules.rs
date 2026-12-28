@@ -58,7 +58,7 @@ fn apply_allowed_types_to_query(query: &mut ItemQuery, collection_type: &str) ->
 
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_virtual_library_config_to_item_query(
-    state: &emby_core::state::AppState,
+    state: &crate::runtime::AppState,
     library_id: i64,
     collection_type: &str,
     config: &VirtualLibraryConfig,
@@ -91,7 +91,7 @@ pub async fn apply_virtual_library_config_to_item_query(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn apply_rules(
-    state: &emby_core::state::AppState,
+    state: &crate::runtime::AppState,
     library_id: i64,
     collection_type: &str,
     config: &VirtualLibraryConfig,

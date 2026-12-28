@@ -1,8 +1,8 @@
 //! Content-addressed artwork storage and ownership.
 
 use crate::error::{AppError, AppResult};
+use crate::runtime::AppState;
 use bytes::Bytes;
-use emby_core::state::AppState;
 use emby_metadata::images::{
     MAX_STORED_IMAGE_BYTES, StoredImageBlob, decode_image_with_limits,
     read_image_dimensions_with_limits,
@@ -313,7 +313,7 @@ async fn save_image_bytes_inner(
         remove_unreferenced_image_paths(state, &[old_path]).await;
     }
     if !header_only {
-        state.invalidate_media_read_cache().await;
+        state.media_cache.invalidate_media_read_cache().await;
     }
     Ok(stored.tag)
 }
@@ -381,7 +381,7 @@ pub async fn delete_image_rows(
             {
                 remove_unreferenced_image_paths(state, &[old_path]).await;
             }
-            state.invalidate_media_read_cache().await;
+            state.media_cache.invalidate_media_read_cache().await;
         }
         return Ok(());
     }
@@ -396,7 +396,7 @@ pub async fn delete_image_rows(
     )
     .await?;
     remove_unreferenced_image_paths(state, &paths).await;
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
     Ok(())
 }
 
@@ -443,7 +443,7 @@ pub async fn cleanup_missing_image_record(
     )
     .await
     {
-        Ok(true) => state.invalidate_media_read_cache().await,
+        Ok(true) => state.media_cache.invalidate_media_read_cache().await,
         Ok(false) => {}
         Err(error) => {
             tracing::warn!(

@@ -258,7 +258,7 @@ async fn revoke_user_sessions(
     let mut revoked_session_ids = Vec::with_capacity(revoked.len());
     for (session_id, token) in revoked {
         if let Some(token) = token {
-            state.remove_cached_session(&token).await;
+            state.session_cache.remove_cached_session(&token).await;
         }
         if !revoked_session_ids.contains(&session_id) {
             revoked_session_ids.push(session_id);
@@ -266,31 +266,14 @@ async fn revoke_user_sessions(
     }
     if !revoked_session_ids.is_empty() {
         state
+            .session_cache
             .evict_cached_sessions_by_ids(&revoked_session_ids)
             .await;
     }
-    let extra_tokens: Vec<String> = state
-        .sessions
-        .iter()
-        .filter(|entry| {
-            let cached = entry.value();
-            cached.user_id == user_id
-                && !cached.is_api_key
-                && !keep_session_id.is_some_and(|keep| cached.session_id == keep)
-        })
-        .map(|entry| entry.key().clone())
-        .collect();
-    for token in extra_tokens {
-        state.remove_cached_session(&token).await;
-    }
-    state.ws_connections.retain(|sid, conn| {
-        conn.user_id != user_id
-            || keep_session_id.is_some_and(|keep| {
-                sid == keep
-                    || sid.starts_with(&format!("{keep}:"))
-                    || sid.starts_with(&format!("log-stream:{keep}:"))
-            })
-    });
+    state
+        .session_cache
+        .evict_user_sessions_except(user_id, keep_session_id)
+        .await;
     state.invalidate_active_sessions_snapshot();
     Ok(())
 }

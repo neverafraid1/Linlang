@@ -490,7 +490,7 @@ async fn add_item_tags(
     if let Some(new_tags) = extract_tag_names(&body) {
         // Merge with existing tags
         emby_db::repo::items::add_entity_tags_for_version(&state.db, uid, &new_tags).await?;
-        state.invalidate_media_read_cache().await;
+        state.media_cache.invalidate_media_read_cache().await;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -507,7 +507,7 @@ async fn delete_item_tags(
 
     if let Some(del_tags) = extract_tag_names(&body) {
         emby_db::repo::items::remove_entity_tags_for_version(&state.db, uid, &del_tags).await?;
-        state.invalidate_media_read_cache().await;
+        state.media_cache.invalidate_media_read_cache().await;
     }
     Ok(StatusCode::NO_CONTENT)
 }

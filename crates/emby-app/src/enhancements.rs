@@ -8,10 +8,11 @@ use std::sync::{
 };
 
 use crate::error::{AppError, AppResult};
+use crate::runtime::AppState;
+use crate::runtime::ENHANCEMENTS_SETTING_KEY;
 use emby_core::{
     library_options::effective_library_options,
     settings::{EnhancementConfig, MediaInfoPersistMode},
-    state::{AppState, ENHANCEMENTS_SETTING_KEY},
 };
 use emby_dto::admin::{
     BackgroundTriggerResponse, EnhancementGlobalConfig, EnhancementsPayload,
@@ -231,7 +232,7 @@ pub async fn apply_enhancements_update(
     tx.commit().await?;
 
     let global_changed = if let Some((sanitized, _)) = global_update {
-        state.sync_enhancement_gates(&sanitized);
+        state.budget.sync_enhancement_gates(&sanitized);
         state.runtime_config.write().await.enhancements = sanitized;
         tasks.notify();
         true
@@ -240,10 +241,10 @@ pub async fn apply_enhancements_update(
     };
 
     if libraries_changed {
-        state.library_watchers_notify.notify_one();
+        state.indexing.library_watchers_notify.notify_one();
     }
     if libraries_changed || global_changed {
-        state.invalidate_media_read_cache().await;
+        state.media_cache.invalidate_media_read_cache().await;
     }
 
     load_enhancements_payload(state).await
@@ -281,7 +282,7 @@ pub fn trigger_search_index_rebuild(state: &AppState) -> BackgroundTriggerRespon
                     || stats.people_updated > 0
                     || stats.collections_updated > 0
                 {
-                    inner.invalidate_media_read_cache().await;
+                    inner.media_cache.invalidate_media_read_cache().await;
                 }
                 tracing::info!(
                     entities = stats.entities_updated,

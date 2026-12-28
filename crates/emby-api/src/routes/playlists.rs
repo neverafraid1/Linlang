@@ -132,7 +132,7 @@ async fn create_playlist(
         &item_ids,
     )
     .await?;
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
 
     Ok(Json(PlaylistCreationResult {
         id: id.to_string(),
@@ -298,7 +298,7 @@ async fn add_playlist_items(
         )
         .await?;
         let added = emby_db::repo::playlists::add_items(&state.db, uid, &item_ids).await?;
-        state.invalidate_media_read_cache().await;
+        state.media_cache.invalidate_media_read_cache().await;
         added
     } else {
         0
@@ -363,7 +363,7 @@ async fn remove_playlist_items(
     if let Some(ids_str) = q.entry_ids.as_deref() {
         let entry_ids = parse_entry_id_list(Some(ids_str))?;
         emby_db::repo::playlists::remove_entries(&state.db, uid, &entry_ids).await?;
-        state.invalidate_media_read_cache().await;
+        state.media_cache.invalidate_media_read_cache().await;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -496,7 +496,7 @@ async fn move_playlist_item(
         reorder_visible_playlist_entries(&all_ids, &visible_ids, entry_id, new_index)
     {
         emby_db::repo::playlists::reorder_entries(&state.db, playlist_id, &reordered).await?;
-        state.invalidate_media_read_cache().await;
+        state.media_cache.invalidate_media_read_cache().await;
     }
     Ok(StatusCode::NO_CONTENT)
 }

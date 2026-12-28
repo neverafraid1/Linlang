@@ -22,6 +22,21 @@ use crate::middleware::auth::AuthenticatedUser;
 use crate::routes::access::require_admin;
 use crate::state::ApiState;
 
+#[derive(Clone)]
+struct CloudDriveState {
+    pool: emby_db::PgPool,
+    service: std::sync::Arc<emby_clouddrive::CloudDriveService>,
+}
+
+impl axum::extract::FromRef<ApiState> for CloudDriveState {
+    fn from_ref(state: &ApiState) -> Self {
+        Self {
+            pool: state.db.clone(),
+            service: state.clouddrive.clone(),
+        }
+    }
+}
+
 const EMBY_SERVER_KIND: &str = "Emby";
 
 pub fn router() -> Router<ApiState> {
@@ -204,40 +219,38 @@ fn json_bool_ci(value: &Value, key: &str) -> Option<bool> {
 }
 
 async fn get_info(
-    State(state): State<ApiState>,
+    State(state): State<CloudDriveState>,
     Extension(_auth): Extension<AuthenticatedUser>,
 ) -> Json<CloudDriveInfoDto> {
     Json(
         state
-            .clouddrive
+            .service
             .get_info(linlang_version(), EMBY_SERVER_KIND)
             .await,
     )
 }
 
 async fn get_path_mappings(
-    State(state): State<ApiState>,
+    State(state): State<CloudDriveState>,
     Extension(_auth): Extension<AuthenticatedUser>,
 ) -> Json<PathMappingsResponse> {
-    Json(mappings_response(
-        state.clouddrive.get_path_mappings().await,
-    ))
+    Json(mappings_response(state.service.get_path_mappings().await))
 }
 
 async fn get_clouds(
-    State(state): State<ApiState>,
+    State(state): State<CloudDriveState>,
     Extension(_auth): Extension<AuthenticatedUser>,
 ) -> Json<CloudAccountsDto> {
-    Json(state.clouddrive.get_cloud_accounts().await)
+    Json(state.service.get_cloud_accounts().await)
 }
 
 async fn resolve_path(
-    State(state): State<ApiState>,
+    State(state): State<CloudDriveState>,
     Extension(_auth): Extension<AuthenticatedUser>,
     RawQuery(raw_query): RawQuery,
 ) -> Json<ResolveResultDto> {
     let path = extract_query_param(raw_query.as_deref(), "path").unwrap_or_default();
-    Json(state.clouddrive.resolve_path(&path).await)
+    Json(state.service.resolve_path(&path).await)
 }
 
 fn redact_monitor_status(
@@ -260,27 +273,27 @@ fn redact_prefetch_status(mut status: PrefetchStatusDto, is_admin: bool) -> Pref
 }
 
 async fn get_status(
-    State(state): State<ApiState>,
+    State(state): State<CloudDriveState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> Json<ChangeMonitorStatusDto> {
     Json(redact_monitor_status(
-        state.clouddrive.monitor_status(),
+        state.service.monitor_status(),
         auth.is_admin,
     ))
 }
 
 async fn get_prefetch_status(
-    State(state): State<ApiState>,
+    State(state): State<CloudDriveState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> Json<PrefetchStatusDto> {
     Json(redact_prefetch_status(
-        state.clouddrive.prefetch_status(),
+        state.service.prefetch_status(),
         auth.is_admin,
     ))
 }
 
 async fn notify_folder_changed(
-    State(state): State<ApiState>,
+    State(state): State<CloudDriveState>,
     Extension(_auth): Extension<AuthenticatedUser>,
     RawQuery(raw_query): RawQuery,
     body: Bytes,
@@ -289,11 +302,11 @@ async fn notify_folder_changed(
     let path = extract_query_param(raw_query.as_deref(), "path")
         .or_else(|| json_body.as_ref().and_then(|v| json_string_ci(v, "path")))
         .unwrap_or_default();
-    Json(state.clouddrive.notify_folder_changed(&path).await)
+    Json(state.service.notify_folder_changed(&path).await)
 }
 
 async fn playback_direct(
-    State(state): State<ApiState>,
+    State(state): State<CloudDriveState>,
     Extension(auth): Extension<AuthenticatedUser>,
     RawQuery(raw_query): RawQuery,
     body: Bytes,
@@ -309,14 +322,14 @@ async fn playback_direct(
         .unwrap_or(true);
     Json(
         state
-            .clouddrive
+            .service
             .mark_direct(&auth.session_id, &path, direct)
             .await,
     )
 }
 
 async fn get_config(
-    State(state): State<ApiState>,
+    State(state): State<CloudDriveState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<Json<CloudDriveConfigView>> {
     require_admin(&auth)?;
@@ -325,7 +338,7 @@ async fn get_config(
 }
 
 async fn post_config(
-    State(state): State<ApiState>,
+    State(state): State<CloudDriveState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(patch): Json<UpdateCloudDriveConfigPayload>,
 ) -> ApiResult<Json<CloudDriveConfigView>> {
@@ -342,15 +355,15 @@ fn persisted_config(raw: Option<&str>) -> ApiResult<CloudDriveConfig> {
 /// All admin reads and drafts use the same persisted baseline as a save.
 /// A missing patch is read-only, even when the runtime client is disabled.
 async fn update_config(
-    state: &ApiState,
+    state: &CloudDriveState,
     patch: Option<UpdateCloudDriveConfigPayload>,
 ) -> ApiResult<CloudDriveConfig> {
-    let pool = &state.db;
+    let pool = &state.pool;
     let Some(patch) = patch else {
         let raw = emby_db::repo::settings::get(pool, CLOUDDRIVE_SETTING_KEY).await?;
         return persisted_config(raw.as_deref());
     };
-    let service = &state.clouddrive;
+    let service = &state.service;
     let _update_guard = service.config_update_lock().lock().await;
     let next = emby_db::repo::settings::update_locked(
         pool,
@@ -390,7 +403,7 @@ fn test_config_draft(current: CloudDriveConfig, body: &[u8]) -> ApiResult<CloudD
 }
 
 async fn test_connection(
-    State(state): State<ApiState>,
+    State(state): State<CloudDriveState>,
     Extension(auth): Extension<AuthenticatedUser>,
     body: Bytes,
 ) -> ApiResult<Json<CloudDriveTestResult>> {

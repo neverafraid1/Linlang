@@ -45,7 +45,7 @@ pub(super) async fn refresh_item_metadata(
     // seasons and episodes as well; callers that explicitly send `false`
     // retain a one-item refresh.
     let recursive = refresh_is_recursive(q.recursive, &row.r#type);
-    let concurrency = state.metadata_scrape_gate.limit().clamp(1, 16);
+    let concurrency = state.budget.metadata_scrape_gate.limit().clamp(1, 16);
 
     tokio::spawn(async move {
         let _refresh_claim = refresh_claim;
@@ -104,7 +104,7 @@ pub(super) async fn refresh_item_metadata(
         }
         // A refresh is asynchronous; invalidate after all targets have
         // completed so subsequent reads cannot retain the old metadata.
-        state.invalidate_media_read_cache().await;
+        state.media_cache.invalidate_media_read_cache().await;
         let status = if error_message.is_some() {
             "Failed"
         } else {
@@ -155,7 +155,7 @@ async fn refresh_one_item_metadata(
 
     // Only probe an explicitly requested file, never every episode of a show.
     if refresh_media_info {
-        let _probe_permit = state.background_probe_gate.acquire().await;
+        let _probe_permit = state.budget.background_probe_gate.acquire().await;
         if let Err(e) = refresh_item_media_info(state, &row, provider_cfg, replace_metadata).await {
             tracing::warn!("Manual media probe failed for '{name}': {e}");
         }
@@ -263,7 +263,7 @@ async fn refresh_item_media_info(
             allow_live_probe: true,
             allow_remote_strm_probe: true,
             remote_strm_interval_ms: 0,
-            probe_semaphore: &state.probe_semaphore,
+            probe_semaphore: &state.budget.probe_semaphore,
             background_cpu_budget: None,
             background_probe_gate: None,
             remote_strm_throttle: None,
@@ -306,7 +306,7 @@ pub(super) async fn reset_item_metadata(
     }
 
     emby_db::repo::items::reset_metadata_fields_for_versions(&state.db, &item_ids).await?;
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -383,7 +383,7 @@ pub(super) async fn metadata_provider_config(
     Ok(MetadataProviderConfig {
         library_name: None,
         providers: emby_app::metadata_scrape::provider_bundle(state, &rt, &language, &country)?
-            .with_cancellation(state.subscribe_job_shutdown()),
+            .with_cancellation(state.jobs.subscribe_job_shutdown()),
         language,
         proxy_url: rt.http_proxy.clone(),
         prefer_mediainfo_sidecar: rt.enhancements.prefer_strm_mediainfo_sidecar,
@@ -619,7 +619,7 @@ pub(super) async fn refresh_collection(
             .await? {
                 return Ok(());
             }
-            state.invalidate_media_read_cache().await;
+            state.media_cache.invalidate_media_read_cache().await;
             for kind in wanted {
                 if let Some(image) = images.iter().find(|image| image.image_type == kind)
                     && let Err(error) = save_remote_image(

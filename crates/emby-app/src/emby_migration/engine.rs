@@ -58,7 +58,7 @@ async fn finish_cancelled(reporter: &mut ProgressReporter<'_>, reason: CancelRea
         }
     }
     state.invalidate_all_visible_library_ids().await;
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
 }
 
 async fn begin_import_job(
@@ -90,7 +90,7 @@ async fn begin_import_job(
             return false;
         }
     }
-    state.broadcast_admin_ws(emby_core::state::WsMessage {
+    state.broadcast_admin_ws(crate::runtime::WsMessage {
         message_type: "EmbyMigrationProgress".into(),
         data: json!({
             "JobId": job_id,
@@ -117,7 +117,7 @@ pub(super) async fn run_import_job(
 
     // Manual cancellation uses the existing cooperative cleanup points. During
     // shutdown even a stalled upstream request must yield to the terminal write.
-    let mut shutdown_rx = state.subscribe_job_shutdown();
+    let mut shutdown_rx = state.jobs.subscribe_job_shutdown();
     let forced_shutdown = tokio::select! {
         biased;
         Ok(_) = shutdown_rx.wait_for(|&shutting_down| shutting_down) => true,
@@ -302,7 +302,7 @@ async fn prepare_import_job<'a>(
 
 async fn finish_import_job(state: &AppState, reporter: &mut ProgressReporter<'_>) {
     state.invalidate_all_visible_library_ids().await;
-    state.invalidate_media_read_cache().await;
+    state.media_cache.invalidate_media_read_cache().await;
     reporter.progress.phase = "complete".into();
     reporter.progress.current_name = None;
     reporter.progress.current_type = None;

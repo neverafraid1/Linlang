@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::error::{MetadataError, ProviderResult};
-use emby_core::concurrency::ProviderRateLimiter;
+use crate::provider::ProviderRateLimiter;
 use tokio::sync::{OnceCell, RwLock, watch};
 
 use super::metadata_http_client;
@@ -34,6 +34,24 @@ pub struct ProviderResources {
     pub fanart: Arc<ProviderRateLimiter>,
     pub bangumi: Arc<ProviderRateLimiter>,
     pub tvdb_token: TvdbTokenCache,
+}
+
+use std::time::Duration;
+const TMDB_MIN_INTERVAL: Duration = Duration::from_millis(100);
+const TVDB_MIN_INTERVAL: Duration = Duration::from_millis(200);
+const FANART_MIN_INTERVAL: Duration = Duration::from_millis(200);
+const BANGUMI_MIN_INTERVAL: Duration = Duration::from_millis(350);
+
+impl Default for ProviderResources {
+    fn default() -> Self {
+        Self {
+            tmdb: Arc::new(ProviderRateLimiter::new(5, TMDB_MIN_INTERVAL)),
+            tvdb: Arc::new(ProviderRateLimiter::new(3, TVDB_MIN_INTERVAL)),
+            fanart: Arc::new(ProviderRateLimiter::new(3, FANART_MIN_INTERVAL)),
+            bangumi: Arc::new(ProviderRateLimiter::new(2, BANGUMI_MIN_INTERVAL)),
+            tvdb_token: Arc::new(RwLock::new(None)),
+        }
+    }
 }
 
 fn credential(value: Option<&str>) -> Option<String> {

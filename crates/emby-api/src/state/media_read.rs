@@ -53,8 +53,8 @@ impl ApiState {
     {
         let read = || async {
             match user {
-                Some(id) => self.cached_user_media_read_json(id, key).await,
-                None => self.cached_media_read_json(key).await,
+                Some(id) => self.media_cache.cached_user_media_read_json(id, key).await,
+                None => self.media_cache.cached_media_read_json(key).await,
             }
         };
         if let Some(value) = read().await {
@@ -69,15 +69,17 @@ impl ApiState {
             return Ok(value);
         }
         let epoch = user.map_or_else(
-            || (self.media_read_cache_epoch(), 0),
-            |id| self.user_media_read_cache_epoch(id),
+            || (self.media_cache.media_read_cache_epoch(), 0),
+            |id| self.media_cache.user_media_read_cache_epoch(id),
         );
         let value = compute().await?;
         if let Some(id) = user {
-            self.cache_user_media_read_json_if_current(id, key, &value, ttl, epoch)
+            self.media_cache
+                .cache_user_media_read_json_if_current(id, key, &value, ttl, epoch)
                 .await;
         } else {
-            self.cache_media_read_json_if_current(key, &value, ttl, epoch.0)
+            self.media_cache
+                .cache_media_read_json_if_current(key, &value, ttl, epoch.0)
                 .await;
         }
         Ok(value)
@@ -106,20 +108,25 @@ impl ApiState {
             |bytes: Bytes| ([(header::CONTENT_TYPE, "application/json")], bytes).into_response();
         let remember = |bytes: Bytes| {
             if bytes.len() <= local_limit {
-                self.cache_item_detail_response_locally_for_user_if_current(
-                    local_key.to_owned(),
-                    bytes.clone(),
-                    ttl,
-                    epoch,
-                );
+                self.media_cache
+                    .cache_item_detail_response_locally_for_user_if_current(
+                        local_key.to_owned(),
+                        bytes.clone(),
+                        ttl,
+                        epoch,
+                    );
             }
             respond(bytes)
         };
         let read = || async {
-            if let Some(bytes) = self.cached_item_detail_response_locally(local_key) {
+            if let Some(bytes) = self
+                .media_cache
+                .cached_item_detail_response_locally(local_key)
+            {
                 return Some(respond(bytes));
             }
-            self.cached_user_media_bytes(user_id, key)
+            self.media_cache
+                .cached_user_media_bytes(user_id, key)
                 .await
                 .map(remember)
         };
@@ -134,7 +141,8 @@ impl ApiState {
         let bytes = Bytes::from(serde_json::to_vec(&compute().await?).map_err(|error| {
             ApiError::InternalError(format!("Cannot encode media response: {error}"))
         })?);
-        self.cache_user_media_bytes_if_current(user_id, item_id, key, &bytes, ttl, epoch)
+        self.media_cache
+            .cache_user_media_bytes_if_current(user_id, item_id, key, &bytes, ttl, epoch)
             .await;
         Ok(remember(bytes))
     }

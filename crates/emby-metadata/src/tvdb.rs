@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::error::{MetadataError, ProviderResult};
+use crate::provider::ProviderRateLimiter;
 use async_trait::async_trait;
-use emby_core::concurrency::ProviderRateLimiter;
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 
@@ -1108,7 +1108,7 @@ fn parse_tvdb_characters(characters: &[TvdbCharacter]) -> (Vec<PersonInfo>, Vec<
 mod shared_limiter_tests {
     use std::sync::Arc;
 
-    use emby_core::concurrency::ProviderRateLimiter;
+    use crate::provider::ProviderRateLimiter;
 
     use super::{TvdbCharacter, TvdbProvider, parse_tvdb_characters};
 

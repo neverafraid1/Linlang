@@ -1,0 +1,375 @@
+//! Per-session playback identity and ordering. HTTP state owns a shared handle.
+use chrono::{DateTime, Utc};
+use dashmap::DashMap;
+use emby_core::concurrency::KeyedAsyncLocks;
+use std::{
+    collections::VecDeque,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+pub mod progress;
+
+const PLAYBACK_ACTIVITY_CACHE_LIMIT: usize = 16_384;
+/// Stale-now-playing cleanup in `main.rs` uses a 2-minute cutoff; keep an
+/// active playback runtime considered live slightly past that boundary so
+/// unclean client disconnects trigger DB cleanup and then let idle polling stop.
+pub const PLAYBACK_ACTIVE_RUNTIME_TTL: Duration = Duration::from_secs(3 * 60);
+#[derive(Debug, Clone)]
+pub struct ReportedHeartbeat {
+    pub item_id: i64,
+    // Keep the wire value separate from the late-bound active instance ID.
+    pub play_session_id: Option<String>,
+    pub paused: Option<bool>,
+    pub method: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PlaybackRuntimeSnapshot {
+    pub user_id: Uuid,
+    pub item_id: i64,
+    pub resolved_item_id: i64,
+    pub series_id: Option<i64>,
+    pub library_id: Option<i64>,
+    pub media_source_id: Option<String>,
+    pub play_session_id: Option<String>,
+    pub last_position: Option<(i64, DateTime<Utc>)>,
+    pub reported_heartbeat: Option<ReportedHeartbeat>,
+    pub last_scrobble_report: Option<(i64, DateTime<Utc>, bool)>,
+    pub last_audio_stream_index: Option<i32>,
+    pub last_subtitle_stream_index: Option<i32>,
+    pub run_time_ticks: Option<i64>,
+    pub item_path: Option<String>,
+    pub completed: bool,
+}
+
+impl PlaybackRuntimeSnapshot {
+    pub fn playback_user(&self) -> Option<Uuid> {
+        (!self.user_id.is_nil()).then_some(self.user_id)
+    }
+
+    fn matches(&self, item_id: Option<i64>, play_session_id: Option<&str>) -> bool {
+        item_id.is_none_or(|id| id == self.item_id)
+            && self
+                .play_session_id
+                .as_deref()
+                .zip(play_session_id)
+                .is_none_or(|(a, b)| a == b)
+    }
+
+    pub fn accept_position(&mut self, position_ticks: Option<i64>, reported_at: DateTime<Utc>) {
+        if !self.completed
+            && let Some(position) = position_ticks.filter(|pos| *pos > 0)
+        {
+            self.last_position = Some((position, reported_at));
+        }
+    }
+
+    /// Completion supersedes any queued resume point. Only the first report
+    /// for this instance should dispatch a scrobble stop.
+    pub fn complete(&mut self) -> bool {
+        self.last_position = None;
+        !std::mem::replace(&mut self.completed, true)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackReportKind {
+    Start,
+    Progress,
+    Completion,
+    Stop,
+}
+
+pub struct PlaybackTarget {
+    pub item_id: i64,
+    pub cached: Option<PlaybackRuntimeSnapshot>,
+}
+
+const STOPPED_INSTANCE_LIMIT: usize = 8;
+const STOPPED_INSTANCE_TTL: Duration =
+    Duration::from_secs(emby_core::playback_reporting::STOPPED_PLAYBACK_TTL_SECS as u64);
+
+struct StoppedInstance {
+    item_id: i64,
+    play_session_id: Option<String>,
+    recorded_at: Instant,
+}
+
+/// A session keeps its short stop history across starts and item switches.
+/// Only the lifecycle lock holder may change the active instance.
+struct PlaybackSessionRuntime {
+    active: Option<PlaybackRuntimeSnapshot>,
+    recently_stopped: VecDeque<StoppedInstance>,
+    cached_at: Instant,
+}
+
+impl Default for PlaybackSessionRuntime {
+    fn default() -> Self {
+        Self {
+            active: None,
+            recently_stopped: VecDeque::new(),
+            cached_at: Instant::now(),
+        }
+    }
+}
+
+impl PlaybackSessionRuntime {
+    pub fn target(
+        &self,
+        kind: PlaybackReportKind,
+        item_id: Option<i64>,
+        play_session_id: Option<&str>,
+        now: Instant,
+    ) -> Option<PlaybackTarget> {
+        let active = self.active.as_ref();
+        let current = active.filter(|entry| entry.matches(item_id, play_session_id));
+        // An explicit Start is authoritative. Otherwise reject an old instance
+        // before binding a late ID or interpreting an omitted ItemId.
+        let established = current
+            .is_some_and(|entry| play_session_id.is_none() || entry.play_session_id.is_some());
+        if kind != PlaybackReportKind::Start
+            && !established
+            && self.recently_stopped.iter().any(|stopped| {
+                now.saturating_duration_since(stopped.recorded_at) <= STOPPED_INSTANCE_TTL
+                    && item_id.is_none_or(|id| id == stopped.item_id)
+                    && play_session_id
+                        .is_none_or(|ps| stopped.play_session_id.as_deref() == Some(ps))
+            })
+        {
+            return None;
+        }
+        if let Some(entry) = current {
+            return Some(PlaybackTarget {
+                item_id: entry.item_id,
+                cached: Some(entry.clone()),
+            });
+        }
+        let item_id = item_id?;
+        // Only a fresh, explicitly identified progress-only item can
+        // supersede live playback without a Start. Completion never switches.
+        if let Some(entry) = active
+            && kind != PlaybackReportKind::Start
+            && (kind != PlaybackReportKind::Progress
+                || entry.item_id == item_id
+                || play_session_id.is_none()
+                || entry.play_session_id.as_deref() == play_session_id)
+        {
+            return None;
+        }
+        Some(PlaybackTarget {
+            item_id,
+            cached: None,
+        })
+    }
+
+    pub fn activate(&mut self, snapshot: PlaybackRuntimeSnapshot, now: Instant) {
+        if let Some(previous) = self.active.take()
+            && !previous.matches(Some(snapshot.item_id), snapshot.play_session_id.as_deref())
+        {
+            self.remember_stop(previous.item_id, previous.play_session_id, now);
+        }
+        self.active = Some(snapshot);
+        self.cached_at = now;
+    }
+
+    pub fn finish(&mut self, item_id: i64, play_session_id: Option<String>, now: Instant) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|entry| !entry.matches(Some(item_id), play_session_id.as_deref()))
+        {
+            return;
+        }
+        let previous = self.active.take();
+        let id = play_session_id.or_else(|| previous.and_then(|entry| entry.play_session_id));
+        self.remember_stop(item_id, id, now);
+        self.cached_at = now;
+    }
+
+    fn remember_stop(&mut self, item_id: i64, play_session_id: Option<String>, now: Instant) {
+        self.recently_stopped.truncate(STOPPED_INSTANCE_LIMIT - 1);
+        self.recently_stopped.push_front(StoppedInstance {
+            item_id,
+            play_session_id,
+            recorded_at: now,
+        });
+    }
+}
+
+#[derive(Default)]
+pub struct PlaybackRuntime {
+    playback_lifecycle_locks: KeyedAsyncLocks<String>,
+    playback_runtimes: DashMap<String, PlaybackSessionRuntime>,
+}
+
+impl PlaybackRuntime {
+    pub fn lifecycle_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
+        self.playback_lifecycle_locks
+            .lock_for(session_id.to_string())
+    }
+
+    pub fn target(
+        &self,
+        session_id: &str,
+        kind: PlaybackReportKind,
+        item_id: Option<i64>,
+        play_session_id: Option<&str>,
+    ) -> Option<PlaybackTarget> {
+        let Some(runtime) = self.playback_runtimes.get(session_id) else {
+            return Some(PlaybackTarget {
+                item_id: item_id?,
+                cached: None,
+            });
+        };
+        runtime.target(kind, item_id, play_session_id, Instant::now())
+    }
+
+    fn update_playback_session(
+        &self,
+        session_id: &str,
+        update: impl FnOnce(&mut PlaybackSessionRuntime),
+    ) {
+        if let Some(mut runtime) = self.playback_runtimes.get_mut(session_id) {
+            update(&mut runtime);
+            return;
+        }
+        if self.playback_runtimes.len() >= PLAYBACK_ACTIVITY_CACHE_LIMIT
+            && let Some(oldest) = self
+                .playback_runtimes
+                .iter()
+                .min_by_key(|entry| entry.value().cached_at)
+                .map(|entry| entry.key().clone())
+        {
+            self.playback_runtimes.remove(&oldest);
+        }
+        let mut runtime = self
+            .playback_runtimes
+            .entry(session_id.to_string())
+            .or_default();
+        update(&mut runtime);
+    }
+
+    pub fn activate(&self, session_id: &str, snapshot: PlaybackRuntimeSnapshot) {
+        self.update_playback_session(session_id, |runtime| {
+            runtime.activate(snapshot, Instant::now());
+        });
+    }
+
+    pub fn finish(&self, session_id: &str, item_id: i64, play_session_id: Option<String>) {
+        self.update_playback_session(session_id, |runtime| {
+            runtime.finish(item_id, play_session_id, Instant::now());
+        });
+    }
+
+    pub fn has_active_playback_at(&self, now: Instant) -> bool {
+        self.playback_runtimes.iter().any(|entry| {
+            let runtime = entry.value();
+            runtime.active.is_some()
+                && now.saturating_duration_since(runtime.cached_at) < PLAYBACK_ACTIVE_RUNTIME_TTL
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn playback_snapshot(item_id: i64, ps: Option<&str>) -> PlaybackRuntimeSnapshot {
+        PlaybackRuntimeSnapshot {
+            item_id,
+            resolved_item_id: item_id,
+            play_session_id: ps.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn playback_identity_is_checked_before_omitted_item_resolution_and_late_binding() {
+        use PlaybackReportKind::*;
+        let now = Instant::now();
+        let mut session = PlaybackSessionRuntime::default();
+        session.activate(playback_snapshot(100, Some("a")), now);
+        session.activate(playback_snapshot(101, None), now);
+        for kind in [Progress, Completion, Stop] {
+            assert!(session.target(kind, None, Some("a"), now).is_none());
+            assert!(session.target(kind, Some(100), Some("a"), now).is_none());
+        }
+        session.activate(playback_snapshot(101, Some("b")), now);
+        for kind in [Progress, Completion, Stop] {
+            assert!(session.target(kind, None, Some("a"), now).is_none());
+            assert!(session.target(kind, Some(101), Some("a"), now).is_none());
+            let accepted = session.target(kind, None, Some("b"), now).unwrap();
+            assert_eq!(accepted.item_id, 101);
+        }
+        session.finish(101, Some("a".into()), now);
+        assert_eq!(session.target(Stop, None, None, now).unwrap().item_id, 101);
+    }
+
+    #[test]
+    fn stopped_session_suppresses_delayed_reports_but_allows_new_playback() {
+        use PlaybackReportKind::*;
+        let now = Instant::now();
+        let mut session = PlaybackSessionRuntime::default();
+        session.activate(playback_snapshot(100, None), now);
+        session.finish(100, Some("stop-id".into()), now);
+        assert!(session.target(Progress, Some(100), None, now).is_none());
+        assert!(
+            session
+                .target(Progress, Some(100), Some("stop-id"), now)
+                .is_none()
+        );
+        assert!(
+            session
+                .target(Progress, Some(100), Some("new"), now)
+                .is_some()
+        );
+        assert!(session.target(Progress, Some(101), None, now).is_some());
+        assert!(
+            session
+                .target(Start, Some(100), Some("stop-id"), now)
+                .is_some()
+        );
+        let later = now + Duration::from_secs(31);
+        assert!(
+            session
+                .target(Progress, Some(100), Some("stop-id"), later)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn snapshot_selection_preserves_last_position_until_completion() {
+        use PlaybackReportKind::*;
+        let now = Instant::now();
+        let mut runtime = playback_snapshot(101, Some("p"));
+        let seek_at = chrono::Utc::now();
+        let later = seek_at + chrono::Duration::seconds(1);
+        runtime.accept_position(Some(7_200_000_000), seek_at - chrono::Duration::seconds(1));
+        runtime.accept_position(Some(4_200_000_000), seek_at);
+        runtime.accept_position(None, later);
+        runtime.accept_position(Some(0), later);
+        runtime.media_source_id = Some("version1".into());
+        let mut session = PlaybackSessionRuntime::default();
+        session.activate(runtime, now);
+
+        for _ in 0..2 {
+            let target = session.target(Stop, None, Some("p"), now).unwrap();
+            let snapshot = target.cached.unwrap();
+            assert_eq!(snapshot.last_position, Some((4_200_000_000, seek_at)));
+        }
+        for first_completion in [true, false] {
+            let target = session
+                .target(Completion, Some(101), Some("p"), now)
+                .unwrap();
+            let mut snapshot = target.cached.unwrap();
+            assert_eq!(snapshot.media_source_id.as_deref(), Some("version1"));
+            assert_eq!(snapshot.complete(), first_completion);
+            snapshot.accept_position(Some(4_200_000_000), later);
+            assert!(snapshot.completed);
+            assert_eq!(snapshot.last_position, None);
+            session.activate(snapshot, now);
+        }
+    }
+}

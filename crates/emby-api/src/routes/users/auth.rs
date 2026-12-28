@@ -282,6 +282,7 @@ pub(super) async fn ensure_default_authentication_provider(
     };
     *user = updated_user;
     state
+        .authorization
         .cache_user_policy_if_current(user.id, user.policy.clone(), expected_auth_epoch)
         .await;
     Ok(true)
@@ -409,7 +410,7 @@ async fn complete_user_authentication(
     // Capture the authorization cache epoch BEFORE reloading the post-Argon2
     // UserRow so any concurrent policy/device/password invalidation suppresses
     // caching stale authorization state.
-    let auth_epoch = state.auth_cache_epoch();
+    let auth_epoch = state.session_cache.auth_cache_epoch();
     let user_id = row.id;
     let previous_name = row.name;
     let Some(mut row) = emby_db::repo::users::get_by_id(&state.db, user_id).await? else {
@@ -446,22 +447,22 @@ async fn complete_user_authentication(
     // If an admin invalidated user/device auth while the session row was being
     // written, re-check the live DB row and revoke the freshly created token if
     // access is no longer permitted.
-    if state.auth_cache_epoch() != auth_epoch {
+    if state.session_cache.auth_cache_epoch() != auth_epoch {
         let Some(fresh_row) = emby_db::repo::users::get_by_id(&state.db, row.id).await? else {
             let _ = emby_db::repo::sessions::logout_by_access_token(&state.db, &token).await;
-            state.remove_cached_session(&token).await;
+            state.session_cache.remove_cached_session(&token).await;
             return Err(ApiError::Unauthorized(invalid_password_message.into()));
         };
         if fresh_row.password_hash != verified_password_hash {
             let _ = emby_db::repo::sessions::logout_by_access_token(&state.db, &token).await;
-            state.remove_cached_session(&token).await;
+            state.session_cache.remove_cached_session(&token).await;
             return Err(ApiError::Unauthorized(invalid_password_message.into()));
         }
         if let Err(err) =
             verify_post_password_login_access(state, &fresh_row, &device, None, account_key).await
         {
             let _ = emby_db::repo::sessions::logout_by_access_token(&state.db, &token).await;
-            state.remove_cached_session(&token).await;
+            state.session_cache.remove_cached_session(&token).await;
             return Err(err);
         }
         row = fresh_row;
@@ -472,9 +473,10 @@ async fn complete_user_authentication(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         state
+            .session_cache
             .cache_session_if_current(
                 &token,
-                emby_core::state::SessionCache {
+                emby_app::runtime::SessionCache {
                     session_id: session_id.clone(),
                     user_id: row.id,
                     user_name: Some(row.name.clone()),
@@ -592,7 +594,7 @@ pub(super) async fn logout(
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<impl IntoResponse> {
     emby_db::repo::sessions::logout_by_access_token(&state.db, &auth.token).await?;
-    state.remove_cached_session(&auth.token).await;
+    state.session_cache.remove_cached_session(&auth.token).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

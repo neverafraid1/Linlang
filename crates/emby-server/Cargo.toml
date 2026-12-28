@@ -21,6 +21,7 @@ native-probe = ["emby-media/native-probe"]
 ffmpeg-static = ["native-probe", "emby-media/ffmpeg-static"]
 
 [dependencies]
+emby-playback = { path = "../emby-playback" }
 emby-app = { path = "../emby-app" }
 emby-core = { path = "../emby-core" }
 emby-db = { path = "../emby-db" }

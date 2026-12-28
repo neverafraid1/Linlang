@@ -7,7 +7,7 @@
 //! browse, detail and streaming routes cannot drift apart.
 
 use crate::error::{AppError, AppResult};
-use emby_core::state::AppState;
+use crate::runtime::AppState;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -15,14 +15,15 @@ use uuid::Uuid;
 use crate::resource_ids::parse_media_id;
 
 async fn user_policy(state: &AppState, user_id: Uuid) -> emby_db::DbResult<Value> {
-    if let Some(policy) = state.cached_user_policy(user_id).await {
+    if let Some(policy) = state.authorization.cached_user_policy(user_id).await {
         return Ok(policy);
     }
-    let epoch = state.auth_cache_epoch();
+    let epoch = state.session_cache.auth_cache_epoch();
     let policy = emby_db::repo::users::get_policy(&state.db, user_id)
         .await?
         .ok_or_else(|| emby_db::DbError::NotFound(format!("User {user_id} not found")))?;
     state
+        .authorization
         .cache_user_policy_if_current(user_id, policy.clone(), epoch)
         .await;
     Ok(policy)
@@ -64,7 +65,7 @@ impl UserAccessContext {
         state: &AppState,
         user_id: Uuid,
     ) -> emby_db::DbResult<(Self, MediaPermissions)> {
-        let visible_epoch = state.visible_library_ids_epoch();
+        let visible_epoch = state.authorization.visible_library_ids_epoch();
         let permissions = MediaPermissions::load(state, user_id).await?;
         let Some(policy) = permissions.0.as_ref() else {
             let ctx = Self {
@@ -241,14 +242,19 @@ fn policy_ids(policy: &Value, key: &str) -> Vec<i64> {
 /// Returns every library the user may browse. Administrators always retain
 /// access to all libraries, matching the server-side policy behavior.
 pub async fn visible_library_ids(state: &AppState, user_id: Uuid) -> emby_db::DbResult<Vec<i64>> {
-    if let Some(library_ids) = state.cached_visible_library_ids(user_id).await {
+    if let Some(library_ids) = state
+        .authorization
+        .cached_visible_library_ids(user_id)
+        .await
+    {
         return Ok(library_ids);
     }
 
-    let epoch = state.visible_library_ids_epoch();
+    let epoch = state.authorization.visible_library_ids_epoch();
     if user_id.is_nil() {
         let ids = emby_db::repo::libraries::list_ids(&state.db).await?;
         state
+            .authorization
             .cache_visible_library_ids_if_current(user_id, ids.clone(), epoch)
             .await;
         return Ok(ids);
@@ -264,7 +270,11 @@ async fn visible_library_ids_with_policy_at_epoch(
     policy: &Value,
     expected_epoch: u64,
 ) -> emby_db::DbResult<Vec<i64>> {
-    if let Some(library_ids) = state.cached_visible_library_ids(user_id).await {
+    if let Some(library_ids) = state
+        .authorization
+        .cached_visible_library_ids(user_id)
+        .await
+    {
         return Ok(library_ids);
     }
 
@@ -307,6 +317,7 @@ async fn resolve_and_cache_visible_library_ids_at_epoch(
         rows.into_iter().map(|(id, _)| id).collect()
     };
     state
+        .authorization
         .cache_visible_library_ids_if_current(user_id, ids.clone(), expected_epoch)
         .await;
     ids
@@ -793,6 +804,7 @@ mod tests {
 
         let user_id = Uuid::new_v4();
         state
+            .authorization
             .cache_user_policy(
                 user_id,
                 json!({
@@ -804,7 +816,7 @@ mod tests {
 
         // Reader captures epoch BEFORE reading `user_policy`, then an admin
         // revokes library access before visible_library_ids finishes caching.
-        let epoch_before_policy = state.visible_library_ids_epoch();
+        let epoch_before_policy = state.authorization.visible_library_ids_epoch();
         let stale_policy = user_policy(&state, user_id).await.unwrap();
         state.invalidate_user_authorization_cache(user_id).await;
 
@@ -818,13 +830,16 @@ mod tests {
         .await;
         assert_eq!(computed, vec![10, 20]);
         assert_eq!(
-            state.cached_visible_library_ids(user_id).await,
+            state
+                .authorization
+                .cached_visible_library_ids(user_id)
+                .await,
             None,
             "stale policy read before invalidation must not poison visible_library_ids cache"
         );
 
         // Once the epoch is current and stable, the restricted policy caches cleanly.
-        let current_epoch = state.visible_library_ids_epoch();
+        let current_epoch = state.authorization.visible_library_ids_epoch();
         let fresh_policy = json!({
             "IsAdministrator": false,
             "EnableAllFolders": false,
@@ -840,7 +855,10 @@ mod tests {
         .await;
         assert_eq!(fresh_ids, vec![10, 30]);
         assert_eq!(
-            state.cached_visible_library_ids(user_id).await,
+            state
+                .authorization
+                .cached_visible_library_ids(user_id)
+                .await,
             Some(vec![10, 30])
         );
     }

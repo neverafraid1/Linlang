@@ -443,7 +443,7 @@ pub(super) async fn get_episodes(
         return Err(requested_show_item_not_found());
     };
     let user_id = user_id_from_query(&auth, q.user_id.as_deref())?;
-    let user_cache_epoch = state.user_media_read_cache_epoch(user_id);
+    let user_cache_epoch = state.media_cache.user_media_read_cache_epoch(user_id);
     let sort_flags = state.search_sort_flags().await;
     let access = UserAccessContext::load(&state, user_id).await?;
     let cache_key = show_episodes_cache_key(

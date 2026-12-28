@@ -8,7 +8,8 @@ use axum::{
     response::IntoResponse,
 };
 use emby_app::emby_migration::{SourceEmby, test_support::*};
-use emby_core::{config::AppConfig, jobs::CancelReason, state::AppState};
+use emby_app::runtime::AppState;
+use emby_core::{config::AppConfig, jobs::CancelReason};
 use emby_media::transcode::TranscodeManager;
 use reqwest::Url;
 use serde_json::{Value, json};
@@ -109,6 +110,7 @@ async fn cancel_returns_accepted_and_signals_the_job() -> Result<(), Box<dyn std
     let id = Uuid::new_v4();
     let (rx, _guard) = state
         .inner
+        .jobs
         .register_job_cancellation(format!("import:{id}"));
     let request = Request::post(format!("/Linlang/Import/Emby/{id}/Cancel")).body(Body::empty())?;
     let response = routes.oneshot(request).await?;

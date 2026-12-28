@@ -15,7 +15,7 @@ use std::sync::{
 
 use anyhow::{Result, bail};
 use emby_app::metadata_scrape::{ScrapeMode, ScrapeRequest};
-use emby_core::state::AppState;
+use emby_app::runtime::AppState;
 use emby_db::repo::{
     items::{CatchUpEpisodeRow, list_recent_episodes_for_catch_up_page},
     libraries, tasks,
@@ -84,7 +84,7 @@ struct CatchUpWorkItem {
 
 /// Run the built-in `RefreshRecentEpisodes` task across enabled TV libraries.
 pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result<()> {
-    let (cancel_rx, _cancel_guard) = state.register_task_cancellation(task_key);
+    let (cancel_rx, _cancel_guard) = state.jobs.register_task_cancellation(task_key);
     if tasks::is_cancelling(&state.db, task_key).await? {
         return Ok(());
     }
@@ -362,7 +362,7 @@ async fn refresh_queued_episodes(
     let skipped_locked_count = skipped_locked.load(Ordering::Relaxed);
     let failed_count = failed.load(Ordering::Relaxed);
     if updated_count > 0 {
-        state.invalidate_media_read_cache().await;
+        state.media_cache.invalidate_media_read_cache().await;
     }
     info!(
         inspected,

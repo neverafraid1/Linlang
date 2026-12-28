@@ -3,11 +3,12 @@
 use std::sync::LazyLock;
 
 use crate::error::{AppError, AppResult};
+use crate::runtime::AppState;
+use crate::runtime::RuntimeConfig;
 use emby_core::concurrency::{KeyedAsyncLocks, until_cancelled};
-use emby_core::state::{AppState, RuntimeConfig};
 use emby_db::repo::{items, scrape_tracking};
 use emby_metadata::posterizarr::PosterizarrClientConfig;
-use emby_metadata::provider::{ProviderBundle, ProviderConfig, ProviderResources};
+use emby_metadata::provider::{ProviderBundle, ProviderConfig};
 pub use emby_metadata::scraper::ScrapeRequest;
 use emby_metadata::scraper::{ScrapeOutcome, scrape_item_full};
 use tokio::sync::{OwnedMutexGuard, watch};
@@ -36,13 +37,7 @@ pub fn provider_bundle(
                 timeout_ms: posterizarr.timeout_ms,
             }),
         },
-        ProviderResources {
-            tmdb: state.tmdb_rate_limiter.clone(),
-            tvdb: state.tvdb_rate_limiter.clone(),
-            fanart: state.fanart_rate_limiter.clone(),
-            bangumi: state.bangumi_rate_limiter.clone(),
-            tvdb_token: state.tvdb_token.clone(),
-        },
+        state.providers.clone(),
     )
     .map_err(Into::into)
 }
@@ -116,7 +111,7 @@ async fn run_inner(
     let cancel = match cancel {
         Some(rx) => Some(rx),
         None => {
-            shutdown = state.subscribe_job_shutdown();
+            shutdown = state.jobs.subscribe_job_shutdown();
             Some(&shutdown)
         }
     };
@@ -130,7 +125,8 @@ async fn run_inner(
             guard
         }
     };
-    let Some(_permit) = until_cancelled(cancel, state.metadata_scrape_gate.acquire()).await else {
+    let Some(_permit) = until_cancelled(cancel, state.budget.metadata_scrape_gate.acquire()).await
+    else {
         return Ok(None);
     };
     if !eligible(&request, state, mode).await? {

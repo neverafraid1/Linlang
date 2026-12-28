@@ -46,7 +46,20 @@ struct InitialAdminBody {
     password: Option<String>,
 }
 
-async fn get_setup_status(State(state): State<ApiState>) -> ApiResult<impl IntoResponse> {
+#[derive(Clone)]
+struct SetupStatusState {
+    db: emby_db::PgPool,
+}
+
+impl axum::extract::FromRef<ApiState> for SetupStatusState {
+    fn from_ref(state: &ApiState) -> Self {
+        Self {
+            db: state.db.clone(),
+        }
+    }
+}
+
+async fn get_setup_status(State(state): State<SetupStatusState>) -> ApiResult<impl IntoResponse> {
     Ok(Json(SetupStatus {
         needs_initial_admin: !emby_db::repo::users::exists_any(&state.db).await?,
     }))

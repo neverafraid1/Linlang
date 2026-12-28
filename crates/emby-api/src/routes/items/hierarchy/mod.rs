@@ -1,7 +1,13 @@
 //! TV folder counts/metadata, root library browsing, collections, playlists, and NextUp.
 
-mod tv_metadata;
-pub use tv_metadata::*;
+pub use crate::catalog::{
+    ItemListOptions, attach_tv_folder_metadata, attach_tv_folder_metadata_for_projection,
+    finalize_item_list,
+};
+pub(crate) use crate::catalog::{
+    ListEnrichmentTargets, attach_counts_with_access, attach_folder_runtime_ticks,
+    can_use_lite_projection_for,
+};
 mod roots;
 pub(in crate::routes::items) use roots::*;
 mod boxsets;
@@ -16,7 +22,7 @@ use axum::{
     response::IntoResponse,
 };
 use emby_db::repo::items::ItemQuery;
-use emby_dto::base_item::{BaseItemDto, BaseItemPerson};
+use emby_dto::base_item::BaseItemDto;
 use serde_json::{Map, Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -24,326 +30,21 @@ use std::{
 };
 use uuid::Uuid;
 
-use super::dto::{rows_to_list_dtos_off_thread, stable_tag};
-use super::people::normalize_people_for_item;
+use super::dto::stable_tag;
 use super::projection::{
     ItemProjection, apply_image_options_to_values, project_item_dto_with_image_options,
-    project_items_with_image_options, projection_keys, requested_fields,
+    requested_fields,
 };
 use super::query::{
     ItemsQuery, RequestedItemId, SystemRootItem, csv_values,
     external_list_filters_from_items_query, requested_is_folder, root_total_record_count,
 };
-use super::user_data::{apply_user_download_policy_to_items, default_user_data_with_favorite};
+use super::user_data::default_user_data_with_favorite;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::resource_ids::parse_media_id;
 use crate::routes::access::{UserAccessContext, authorized_item_path_user_id, visible_library_ids};
 use crate::routes::images::library_primary_image_tags;
 use crate::routes::library::{emby_date, load_visible_libraries};
 use crate::state::{ApiState, SearchSortFlags};
-
-/// Options controlling list-level DTO enrichment and Emby field projection.
-#[derive(Debug, Clone, Copy)]
-pub struct ItemListOptions<'a> {
-    pub projection: ItemProjection,
-    pub fields: Option<&'a str>,
-    pub enable_images: Option<bool>,
-    pub enable_image_types: Option<&'a str>,
-    pub image_type_limit: Option<i32>,
-    pub enable_user_data: Option<bool>,
-    pub include_tv_counts: bool,
-}
-
-/// DTO keys that depend on the 10 wide JSONB columns omitted by the lite
-/// `MediaItemRow` projection.
-const LITE_OMITTED_KEYS: &[&str] = &[
-    "People",
-    "MediaSources",
-    "MediaStreams",
-    "Chapters",
-    "ExternalUrls",
-    "RemoteTrailers",
-    "Genres",
-    "GenreItems",
-    "Studios",
-    "Tags",
-    "TagItems",
-    "LockedFields",
-    "Bitrate",
-    "RealFrameRate",
-    "HasSubtitles",
-    "MediaSourceCount",
-    "MimeType",
-];
-
-/// Returns `true` when the lite `MediaItemRow` projection supplies all fields
-/// requested by `projection` and `fields` for every supported media type.
-pub(crate) fn can_use_lite_projection_for(
-    projection: ItemProjection,
-    fields: Option<&str>,
-) -> bool {
-    const CHECKED_TYPES: &[&str] = &["Movie", "Series", "Season", "Episode", "Video", "Trailer"];
-    CHECKED_TYPES.iter().all(|item_type| {
-        let allowed = projection_keys(projection, fields, item_type, true);
-        !LITE_OMITTED_KEYS.iter().any(|key| allowed.contains(key))
-    })
-}
-
-pub(crate) struct ListUserData {
-    pub user_data: HashMap<i64, emby_db::models::UserItemDataRow>,
-    pub tv_counts: HashMap<i64, emby_db::repo::items::TvFolderCountRow>,
-}
-
-pub(crate) struct ListEnrichmentTargets {
-    media_ids: Vec<i64>,
-    series_ids: Vec<i64>,
-    season_ids: Vec<i64>,
-    include_tv_counts: bool,
-}
-
-impl ListEnrichmentTargets {
-    pub(crate) fn from_items(items: &[BaseItemDto], include_tv_counts: bool) -> Self {
-        let mut media_ids = Vec::with_capacity(items.len());
-        let mut series_ids = Vec::new();
-        let mut season_ids = Vec::new();
-        for item in items {
-            let Some(id) = item.id.as_deref().and_then(parse_media_id) else {
-                continue;
-            };
-            media_ids.push(id);
-            if include_tv_counts {
-                match item.item_type.as_deref() {
-                    Some("Series") => series_ids.push(id),
-                    Some("Season") => season_ids.push(id),
-                    _ => {}
-                }
-            }
-        }
-        media_ids.sort_unstable();
-        media_ids.dedup();
-        series_ids.sort_unstable();
-        series_ids.dedup();
-        season_ids.sort_unstable();
-        season_ids.dedup();
-        Self {
-            media_ids,
-            series_ids,
-            season_ids,
-            include_tv_counts,
-        }
-    }
-
-    pub(crate) async fn preload(
-        self,
-        state: &ApiState,
-        user_id: Uuid,
-        access: Option<&UserAccessContext>,
-    ) -> ApiResult<ListUserData> {
-        let need_counts =
-            self.include_tv_counts && (!self.series_ids.is_empty() || !self.season_ids.is_empty());
-        let loaded_access;
-        let resolved_access = if need_counts {
-            Some(match access {
-                Some(access) => access,
-                None => {
-                    loaded_access = UserAccessContext::load(state, user_id).await?;
-                    &loaded_access
-                }
-            })
-        } else {
-            access
-        };
-        let (user_data, tv_counts) = tokio::try_join!(
-            async {
-                if self.media_ids.is_empty() {
-                    Ok(HashMap::new())
-                } else {
-                    emby_db::repo::playstate::get_for_user_and_ids(
-                        &state.db,
-                        user_id,
-                        &self.media_ids,
-                    )
-                    .await
-                }
-            },
-            async {
-                if let Some(acc) = resolved_access.filter(|_| need_counts) {
-                    emby_db::repo::items::get_tv_folder_counts(
-                        &state.db,
-                        &self.series_ids,
-                        &self.season_ids,
-                        user_id,
-                        acc.visibility_policy(),
-                    )
-                    .await
-                } else {
-                    Ok(HashMap::new())
-                }
-            },
-        )?;
-        Ok(ListUserData {
-            user_data,
-            tv_counts,
-        })
-    }
-}
-
-impl<'a> ItemListOptions<'a> {
-    /// Returns `true` when the lite `MediaItemRow` projection covers the requested
-    /// fields across media types.
-    pub(crate) fn can_use_lite_projection(&self) -> bool {
-        can_use_lite_projection_for(self.projection, self.fields)
-    }
-
-    /// Returns `true` when the lite `MediaItemRow` projection covers the requested
-    /// `Episode` fields.
-    pub(crate) fn can_use_episode_lite_projection(&self) -> bool {
-        let allowed = projection_keys(self.projection, self.fields, "Episode", true);
-        !LITE_OMITTED_KEYS.iter().any(|key| allowed.contains(key))
-    }
-
-    /// Converts media item rows into projected Emby JSON values, offloading
-    /// large pages off Tokio worker threads and reusing a preloaded parent
-    /// `Series` row to avoid redundant database lookups.
-    pub(crate) async fn finalize_rows(
-        self,
-        state: &ApiState,
-        rows: Vec<emby_db::models::MediaItemRow>,
-        user_id: Uuid,
-        preloaded_series: Option<&emby_db::models::MediaItemRow>,
-        access: &UserAccessContext,
-        preloaded: Option<&ListUserData>,
-    ) -> ApiResult<Vec<Value>> {
-        let items = rows_to_list_dtos_off_thread(
-            state,
-            rows,
-            Some(state.config.server_id.as_str()),
-            self.projection,
-            self.fields,
-        )
-        .await?;
-        finalize_item_list_with_parent_series(
-            state,
-            items,
-            user_id,
-            self,
-            preloaded_series,
-            Some(access),
-            preloaded,
-        )
-        .await
-    }
-}
-
-/// Unified list-finalization pipeline: enriches TV folder metadata and parent
-/// Series artwork, attaches per-user `UserData` (or download policy), and
-/// projects to the requested Emby wire shape.
-pub async fn finalize_item_list(
-    state: &ApiState,
-    items: Vec<BaseItemDto>,
-    user_id: Uuid,
-    options: ItemListOptions<'_>,
-) -> ApiResult<Vec<Value>> {
-    finalize_item_list_with_parent_series(state, items, user_id, options, None, None, None).await
-}
-
-async fn finalize_item_list_with_parent_series(
-    state: &ApiState,
-    mut items: Vec<BaseItemDto>,
-    user_id: Uuid,
-    options: ItemListOptions<'_>,
-    preloaded_series: Option<&emby_db::models::MediaItemRow>,
-    access: Option<&UserAccessContext>,
-    preloaded: Option<&ListUserData>,
-) -> ApiResult<Vec<Value>> {
-    if options.enable_user_data != Some(false) {
-        let fresh_preloaded;
-        let effective_preloaded = if let Some(preloaded) = preloaded {
-            attach_tv_folder_metadata_for_projection_with_parent_series(
-                state,
-                &mut items,
-                options.projection,
-                options.fields,
-                options.enable_images,
-                preloaded_series,
-            )
-            .await?;
-            preloaded
-        } else {
-            let targets = ListEnrichmentTargets::from_items(&items, options.include_tv_counts);
-            let ((), loaded) = tokio::try_join!(
-                attach_tv_folder_metadata_for_projection_with_parent_series(
-                    state,
-                    &mut items,
-                    options.projection,
-                    options.fields,
-                    options.enable_images,
-                    preloaded_series,
-                ),
-                targets.preload(state, user_id, access),
-            )?;
-            fresh_preloaded = loaded;
-            &fresh_preloaded
-        };
-        if let Some(access) = access {
-            super::user_data::attach_user_data_with_access(
-                state,
-                &mut items,
-                user_id,
-                access.can_download,
-                Some(effective_preloaded),
-            )
-            .await?;
-        } else {
-            let downloads_allowed =
-                crate::routes::access::policy_allows(state, user_id, "EnableContentDownloading")
-                    .await?;
-            super::user_data::attach_user_data_with_access(
-                state,
-                &mut items,
-                user_id,
-                downloads_allowed,
-                Some(effective_preloaded),
-            )
-            .await?;
-        }
-        if options.include_tv_counts {
-            attach_counts_with_access(
-                state,
-                &mut items,
-                user_id,
-                access,
-                Some(effective_preloaded),
-            )
-            .await?;
-        }
-    } else {
-        attach_tv_folder_metadata_for_projection_with_parent_series(
-            state,
-            &mut items,
-            options.projection,
-            options.fields,
-            options.enable_images,
-            preloaded_series,
-        )
-        .await?;
-        if let Some(access) = access {
-            for item in &mut items {
-                super::user_data::apply_download_capability(item, access.can_download);
-            }
-        } else {
-            apply_user_download_policy_to_items(state, &mut items, user_id).await?;
-        }
-    }
-    Ok(project_items_with_image_options(
-        items,
-        options.projection,
-        options.fields,
-        options.enable_images,
-        options.enable_image_types,
-        options.image_type_limit,
-    ))
-}
 
 pub(super) fn apply_library_item_type(query: &mut ItemQuery, library_type: &str, recursive: bool) {
     match (library_type, recursive) {

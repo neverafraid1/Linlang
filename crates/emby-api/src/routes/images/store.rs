@@ -2,7 +2,7 @@ use super::*;
 use emby_app::image_store::{ImageDimensions, ImageStoreContext};
 use emby_app::runtime::AppState;
 
-pub(super) use crate::routes::library::stable_tag;
+pub(super) use emby_catalog::presentation::stable_tag;
 
 impl ImageStoreContext for ApiState {
     fn app_state(&self) -> &AppState {

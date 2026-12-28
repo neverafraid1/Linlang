@@ -193,7 +193,7 @@ async fn validate_external_list_fields(
             .map_err(ApiError::ValidationError)?,
         None,
     );
-    validate_source_libraries(state, &source_library_ids).await?;
+    validate_source_libraries(&state.db, &source_library_ids).await?;
 
     let pinned_item_ids = dedup_positive_ids(
         parse_positive_ids(raw_pinned_item_ids, "PinnedItemIds")
@@ -475,7 +475,7 @@ pub(super) async fn delete_external_list(
     }
     if let Some(col_id) = deleted.removed_collection_id {
         state.media_cache.invalidate_media_resource_kind(col_id);
-        crate::routes::images::remove_unreferenced_image_paths(
+        emby_app::image_store::remove_unreferenced_image_paths(
             &state,
             &deleted.removed_collection_images,
         )

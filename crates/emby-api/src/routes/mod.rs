@@ -1,4 +1,4 @@
-use serde_json::{Map, Value};
+use emby_catalog::presentation::ensure_json_object;
 
 pub mod access;
 pub mod activity;
@@ -38,13 +38,3 @@ pub mod videos;
 pub mod views;
 pub mod virtual_libraries;
 pub mod websocket;
-
-/// Preserve existing fields and normalize any non-object value to an empty map.
-fn ensure_json_object(value: &mut Value) -> &mut Map<String, Value> {
-    loop {
-        match value {
-            Value::Object(object) => return object,
-            _ => *value = Value::Object(Map::new()),
-        }
-    }
-}

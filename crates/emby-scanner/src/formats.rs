@@ -11,8 +11,7 @@ pub const VIDEO_EXTENSIONS: &[&str] = &[
 /// Subtitle file extensions.
 pub const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "smi"];
 
-/// STRM file extension.
-pub const STRM_EXTENSION: &str = "strm";
+pub use emby_core::media_info::{STRM_EXTENSION, is_strm_file};
 
 /// NFO metadata file extension.
 pub const NFO_EXTENSION: &str = "nfo";
@@ -23,11 +22,6 @@ pub const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bm
 /// Returns true if the path is a supported video file.
 pub fn is_video_file(path: &Path) -> bool {
     has_extension(path, VIDEO_EXTENSIONS)
-}
-
-/// Returns true if the path is a .strm file.
-pub fn is_strm_file(path: &Path) -> bool {
-    has_extension(path, &[STRM_EXTENSION])
 }
 
 /// Returns true if the path is a subtitle file.

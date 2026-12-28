@@ -22,8 +22,8 @@ use crate::middleware::auth::{
 };
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 use crate::routes::activity;
-use crate::routes::library::emby_date;
 use crate::state::ApiState;
+use emby_catalog::presentation::emby_date;
 use emby_dto::user::AuthenticateUserByName;
 
 mod auth;

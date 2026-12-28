@@ -8,7 +8,7 @@ use emby_dto::{
 use serde_json::Value;
 use std::path::Path;
 
-use crate::types::{emby_date, stable_tag};
+use crate::presentation::{emby_date, stable_tag};
 
 pub fn decode_jsonb_or_default<T>(
     item_id: i64,
@@ -613,7 +613,7 @@ fn is_strm_item_row(row: &emby_db::models::MediaItemRow) -> bool {
         || row
             .path
             .as_deref()
-            .is_some_and(|path| emby_scanner::formats::is_strm_file(Path::new(path)))
+            .is_some_and(|path| emby_core::media_info::is_strm_file(Path::new(path)))
 }
 
 fn strm_item_has_target_media_info(
@@ -1040,7 +1040,7 @@ mod tests {
     #[test]
     fn catalog_and_playback_share_the_current_target_and_version_identity() {
         use serde_json::json;
-        let mut row = crate::sample_media_row(false, json!([]), json!({}));
+        let mut row = emby_db::sample_media_row(false, json!([]), json!({}));
         row.path = Some("/movie.strm".into());
         row.strm_target = Some("https://cdn/movie.mkv?token=new".into());
         row.media_sources = json!([{

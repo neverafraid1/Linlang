@@ -7,7 +7,6 @@ use super::projection::*;
 use super::query::*;
 use super::update::restore_item_credits;
 use super::user_data::*;
-use emby_db::models::UserItemDataRow;
 use emby_db::repo::items::ItemQuery;
 use emby_dto::base_item::{BaseItemDto, BaseItemPerson};
 use emby_dto::enums::MediaStreamType;
@@ -241,43 +240,6 @@ fn intro_debug_info_uses_the_public_numeric_item_id() {
 }
 
 #[test]
-fn movie_browse_only_includes_optional_identity_fields_when_requested() {
-    let keys = projection_keys(ItemProjection::Browse, None, "Movie", false);
-    assert!(keys.contains("MediaType"));
-    assert!(!keys.contains("UserData"));
-    assert!(!keys.contains("ParentId"));
-    assert!(!keys.contains("ProviderIds"));
-    assert!(keys.contains("RunTimeTicks"));
-    assert!(!keys.contains("PresentationUniqueKey"));
-
-    let requested = projection_keys(
-        ItemProjection::Browse,
-        Some("ParentId,ProviderIds,PresentationUniqueKey"),
-        "Movie",
-        false,
-    );
-    assert!(requested.contains("ParentId"));
-    assert!(requested.contains("ProviderIds"));
-    assert!(requested.contains("PresentationUniqueKey"));
-
-    let technical = projection_keys(
-        ItemProjection::Browse,
-        Some("Guid,VideoCodec,AudioCodec,AverageFrameRate,RealFrameRate"),
-        "Movie",
-        false,
-    );
-    for key in [
-        "Guid",
-        "VideoCodec",
-        "AudioCodec",
-        "AverageFrameRate",
-        "RealFrameRate",
-    ] {
-        assert!(technical.contains(key), "missing {key}");
-    }
-}
-
-#[test]
 fn missing_production_year_is_not_projected_as_zero() {
     let item = BaseItemDto {
         item_type: Some("Series".into()),
@@ -286,52 +248,6 @@ fn missing_production_year_is_not_projected_as_zero() {
     };
     let projected = project_item_dto(item, ItemProjection::Browse, Some("ProductionYear"), None);
     assert!(projected.get("ProductionYear").is_none());
-}
-
-#[test]
-fn series_and_season_provider_ids_require_an_explicit_field() {
-    for item_type in ["Series", "Season"] {
-        let default_keys = projection_keys(ItemProjection::Browse, None, item_type, false);
-        assert!(!default_keys.contains("ProviderIds"));
-        let requested_keys = projection_keys(
-            ItemProjection::Browse,
-            Some("ProviderIds"),
-            item_type,
-            false,
-        );
-        assert!(requested_keys.contains("ProviderIds"));
-    }
-}
-
-#[test]
-fn played_percentage_matches_emby_unrounded_runtime_ratio() {
-    assert_eq!(played_percentage(0, Some(100)), None);
-    assert_eq!(played_percentage(25, Some(100)), Some(25.0));
-    assert_eq!(
-        played_percentage(1_092_992_000, Some(21_859_840_000)),
-        Some(5.0)
-    );
-    assert_eq!(played_percentage(10, None), None);
-}
-
-#[test]
-fn integral_played_percentage_serializes_as_an_emby_integer() {
-    let user_data = UserItemDataRow {
-        user_id: Uuid::nil(),
-        data_key: format!("entity:{}", Uuid::nil()),
-        playback_position_ticks: 50,
-        play_count: 1,
-        is_favorite: false,
-        hide_from_resume: false,
-        played: false,
-        last_played_date: None,
-        rating: None,
-    };
-
-    assert_eq!(
-        user_data_json(&user_data, Some(100))["PlayedPercentage"],
-        50
-    );
 }
 
 #[test]
@@ -352,85 +268,6 @@ fn synthetic_primary_parent_thumb_is_not_exposed() {
         ),
         (Some("series-id".into()), Some("thumb-tag".into()))
     );
-}
-
-#[test]
-fn user_episode_browse_includes_navigation_and_user_state() {
-    let keys = projection_keys(ItemProjection::Browse, None, "Episode", true);
-    for key in [
-        "UserData",
-        "IndexNumber",
-        "ParentIndexNumber",
-        "SeasonId",
-        "SeasonName",
-        "SeriesId",
-        "SeriesName",
-        "ParentThumbImageTag",
-        "ParentThumbItemId",
-    ] {
-        assert!(keys.contains(key), "missing {key}");
-    }
-    assert!(!keys.contains("PremiereDate"));
-    assert!(!keys.contains("RunTimeTicks"));
-}
-
-#[test]
-fn show_episode_browse_includes_premiere_date_and_runtime() {
-    let keys = projection_keys(ItemProjection::ShowBrowse, None, "Episode", true);
-    assert!(keys.contains("PremiereDate"));
-    assert!(keys.contains("RunTimeTicks"));
-}
-
-#[test]
-fn episode_browse_ignores_runtime_ticks_like_reference() {
-    let browse = projection_keys(
-        ItemProjection::Browse,
-        Some("RuntimeTicks"),
-        "Episode",
-        true,
-    );
-    assert!(!browse.contains("RunTimeTicks"));
-
-    let show_browse = projection_keys(
-        ItemProjection::ShowBrowse,
-        Some("RunTimeTicks"),
-        "Episode",
-        true,
-    );
-    assert!(show_browse.contains("RunTimeTicks"));
-}
-
-#[test]
-fn projection_preserves_field_aliases_and_episode_exceptions() {
-    let fields = Some("Size, BasicSyncInfo, Tagline, Runtime, PrimaryImageAspectRatio");
-    let latest = projection_keys(ItemProjection::Latest, fields, "Episode", false);
-    assert!(latest.contains("SupportsSync"));
-    assert!(latest.contains("Taglines"));
-    assert!(latest.contains("RunTimeTicks"));
-    assert!(!latest.contains("Size"));
-    assert!(!latest.contains("PrimaryImageAspectRatio"));
-    let suggestions = projection_keys(ItemProjection::Suggestions, fields, "Episode", false);
-    assert!(suggestions.contains("PrimaryImageAspectRatio"));
-    assert!(suggestions.contains("PremiereDate"));
-    assert!(!suggestions.contains("UserData"));
-    let ancestor = projection_keys(ItemProjection::Ancestor, fields, "Episode", true);
-    assert!(!ancestor.contains("SupportsSync"));
-    assert!(!ancestor.contains("UserData"));
-}
-
-#[test]
-fn media_stream_request_includes_emby_companion_fields() {
-    let keys = projection_keys(ItemProjection::Browse, Some("MediaStreams"), "Movie", true);
-    for key in [
-        "MediaStreams",
-        "MediaSources",
-        "Size",
-        "Container",
-        "RunTimeTicks",
-        "Bitrate",
-    ] {
-        assert!(keys.contains(key), "missing {key}");
-    }
 }
 
 #[test]
@@ -477,48 +314,6 @@ fn aac_lc_display_title_uses_codec_name_like_emby() {
     }]);
 
     assert_eq!(streams[0].display_title.as_deref(), Some("AAC stereo"));
-}
-
-#[test]
-fn series_search_includes_reference_search_fields_without_chapters() {
-    let keys = projection_keys(ItemProjection::Search, Some("Chapters"), "Series", true);
-    assert!(keys.contains("ProviderIds"));
-    assert!(keys.contains("RunTimeTicks"));
-    assert!(!keys.contains("Chapters"));
-}
-
-#[test]
-fn detail_projection_keeps_emby_core_rating_fields_without_requesting_them() {
-    let keys = projection_keys(ItemProjection::Detail, Some("ShareLevel"), "Movie", true);
-    for key in [
-        "CommunityRating",
-        "CriticRating",
-        "OfficialRating",
-        "ProductionLocations",
-    ] {
-        assert!(keys.contains(key), "missing {key}");
-    }
-}
-
-#[test]
-fn person_detail_projection_does_not_leak_generic_media_fields() {
-    let keys = projection_keys(ItemProjection::Detail, None, "Person", true);
-    for key in [
-        "DateModified",
-        "SortName",
-        "ForcedSortName",
-        "Overview",
-        "PremiereDate",
-        "ProductionLocations",
-        "ProductionYear",
-        "PresentationUniqueKey",
-        "ProviderIds",
-    ] {
-        assert!(keys.contains(key), "missing person detail key {key}");
-    }
-    for key in ["Chapters", "MediaSources", "MediaStreams", "Path", "People"] {
-        assert!(!keys.contains(key), "leaked media detail key {key}");
-    }
 }
 
 #[test]

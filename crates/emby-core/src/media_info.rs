@@ -18,3 +18,11 @@ pub struct ProbedMediaFields {
     pub run_time_ticks: Option<i64>,
     pub has_av_stream: bool,
 }
+
+pub const STRM_EXTENSION: &str = "strm";
+
+pub fn is_strm_file(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(STRM_EXTENSION))
+}

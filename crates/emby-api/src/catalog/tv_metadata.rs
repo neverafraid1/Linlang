@@ -25,7 +25,7 @@ pub async fn attach_tv_folder_metadata_for_projection(
     .await
 }
 
-pub(super) async fn attach_tv_folder_metadata_for_projection_with_parent_series(
+pub(crate) async fn attach_tv_folder_metadata_for_projection_with_parent_series(
     state: &ApiState,
     items: &mut [BaseItemDto],
     projection: ItemProjection,
@@ -341,9 +341,7 @@ async fn attach_parent_series_artwork(
     Ok(())
 }
 
-pub(in crate::routes::items) fn folder_people_from_values(
-    values: Vec<Value>,
-) -> Vec<BaseItemPerson> {
+pub(crate) fn folder_people_from_values(values: Vec<Value>) -> Vec<BaseItemPerson> {
     let mut seen = HashSet::new();
     let mut people = Vec::new();
     for value in values {
@@ -364,10 +362,7 @@ pub(in crate::routes::items) fn folder_people_from_values(
     people
 }
 
-pub(in crate::routes::items) fn folder_path_from_episode_path(
-    path: &str,
-    item_type: &str,
-) -> Option<String> {
+pub(crate) fn folder_path_from_episode_path(path: &str, item_type: &str) -> Option<String> {
     let parent = std::path::Path::new(path).parent()?;
     let folder = if item_type == "Series"
         && parent
@@ -382,7 +377,7 @@ pub(in crate::routes::items) fn folder_path_from_episode_path(
     Some(folder.to_string_lossy().to_string())
 }
 
-pub(in crate::routes::items) fn looks_like_season_folder(name: &str) -> bool {
+pub(crate) fn looks_like_season_folder(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     lower == "season"
         || lower.starts_with("season ")
@@ -413,7 +408,7 @@ fn partition_tv_folder_ids(candidates: &[(i64, &str)]) -> (Vec<i64>, Vec<i64>) {
     (series_ids, season_ids)
 }
 
-pub(in crate::routes::items) async fn attach_folder_runtime_ticks(
+pub(crate) async fn attach_folder_runtime_ticks(
     state: &ApiState,
     items: &mut [BaseItemDto],
 ) -> ApiResult<()> {
@@ -454,7 +449,7 @@ pub(in crate::routes::items) async fn attach_folder_runtime_ticks(
     Ok(())
 }
 
-pub(in crate::routes::items) async fn attach_counts_with_access(
+pub(crate) async fn attach_counts_with_access(
     state: &ApiState,
     items: &mut [BaseItemDto],
     user_id: Uuid,
@@ -529,7 +524,7 @@ fn apply_tv_counts(
     }
 }
 
-pub(in crate::routes::items) fn set_tv_folder_user_data(
+pub(crate) fn set_tv_folder_user_data(
     item: &mut BaseItemDto,
     total_episodes: i64,
     unplayed_count: i32,

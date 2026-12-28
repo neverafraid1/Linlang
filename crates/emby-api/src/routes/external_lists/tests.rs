@@ -28,12 +28,12 @@ fn virtual_detail_genre_items_emit_numeric_i64_ids_matching_name_long_id_pair() 
     assert_eq!(genre_items[0]["Name"], json!("Sci-Fi"));
     assert_eq!(
         genre_items[0]["Id"].as_i64(),
-        Some(emby_app::item_dto::stable_numeric_id("genre:Sci-Fi"))
+        Some(emby_catalog::item_dto::stable_numeric_id("genre:Sci-Fi"))
     );
     assert_eq!(genre_items[1]["Name"], json!("Action"));
     assert_eq!(
         genre_items[1]["Id"].as_i64(),
-        Some(emby_app::item_dto::stable_numeric_id("genre:Action"))
+        Some(emby_catalog::item_dto::stable_numeric_id("genre:Action"))
     );
 }
 

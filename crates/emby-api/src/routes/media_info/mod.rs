@@ -34,7 +34,7 @@ use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::parse_media_id;
 use crate::routes::access::{parse_emby_query_user_id, require_item_with_permissions};
 use crate::state::ApiState;
-use emby_app::item_dto::playback_media_sources_for_row;
+use emby_catalog::item_dto::playback_media_sources_for_row;
 use emby_media::probe::media_info_facts_are_complete;
 
 pub fn router() -> Router<ApiState> {

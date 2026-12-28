@@ -24,8 +24,8 @@ use crate::routes::activity;
 use crate::routes::devices::admin_page_window;
 use crate::routes::ensure_json_object;
 use crate::routes::items::row_to_dto_with_server_id;
-use crate::routes::library::emby_date;
 use crate::state::ApiState;
+use emby_catalog::presentation::emby_date;
 use emby_dto::session::{PlaybackProgressInfo, QueueItem};
 use emby_playback::PlaybackReportKind;
 
@@ -49,7 +49,6 @@ use control::*;
 use playstate::*;
 use runtime::*;
 
-pub(crate) use playstate::build_user_item_data_json;
 pub(crate) use runtime::{load_now_playing_items, session_player_state, subscribe_sessions};
 
 pub fn router() -> Router<ApiState> {

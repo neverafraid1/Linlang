@@ -11,10 +11,10 @@
 //!   warning, NEVER delete database references, and return `503 Service
 //!   Unavailable`.
 
-pub(crate) use emby_app::item_dto::container_to_mime;
-#[cfg(test)]
-use emby_app::item_dto::media_mime_type;
 pub use emby_app::temp_file::TempFileGuard;
+pub(crate) use emby_catalog::item_dto::container_to_mime;
+#[cfg(test)]
+use emby_catalog::item_dto::media_mime_type;
 use std::io::ErrorKind;
 use std::path::Path;
 

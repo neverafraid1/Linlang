@@ -14,6 +14,25 @@ use uuid::Uuid;
 
 use crate::resource_ids::parse_media_id;
 
+pub async fn find_person_record_for_user(
+    state: &AppState,
+    user_id: Uuid,
+    id_or_name: &str,
+) -> emby_db::DbResult<Option<emby_catalog::people::PersonRecord>> {
+    let needle = id_or_name.trim();
+    if needle.is_empty() {
+        return Ok(None);
+    }
+    let access = UserAccessContext::load(state, user_id).await?;
+    emby_catalog::people::find_person_record(
+        &state.db,
+        &access.visible_library_ids,
+        access.visibility_policy(),
+        needle,
+    )
+    .await
+}
+
 async fn user_policy(state: &AppState, user_id: Uuid) -> emby_db::DbResult<Value> {
     if let Some(policy) = state.authorization.cached_user_policy(user_id).await {
         return Ok(policy);

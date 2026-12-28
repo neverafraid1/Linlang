@@ -21,13 +21,13 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::http_client::ProxyHttpClientCache;
-use crate::item_dto::row_to_dto_with_server_id;
 use crate::webhooks::catalog::{DEFAULT_SERVER_NAME, NOTIFIER_KEY};
 use crate::webhooks::payload::{
     NotificationPlaybackInfo, NotificationSessionInfo, NotificationUserDto, WebhookPayload,
     build_deleted_item_value, build_test_payload, item_dto_to_webhook_value,
     sanitize_item_for_webhook, sanitize_media_source_for_webhook,
 };
+use emby_catalog::item_dto::row_to_dto_with_server_id;
 
 const DELIVERY_LOG_CAPACITY: usize = 50;
 const MAX_CONCURRENT_DELIVERIES: usize = 4;

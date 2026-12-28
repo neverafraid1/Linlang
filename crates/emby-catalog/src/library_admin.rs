@@ -105,3 +105,25 @@ pub fn set_backing_rule(
     fields.insert(VIRTUAL_LIBRARY_OPTION_KEY.into(), value);
     Ok(())
 }
+
+pub async fn validate_source_libraries(pool: &PgPool, source_ids: &[i64]) -> DbResult<()> {
+    if source_ids.is_empty() {
+        return Ok(());
+    }
+    let libraries = emby_db::repo::libraries::get_all(pool).await?;
+    let by_id: std::collections::HashMap<i64, &emby_db::models::LibraryRow> =
+        libraries.iter().map(|lib| (lib.id, lib)).collect();
+    for &source_id in source_ids {
+        let Some(target) = by_id.get(&source_id) else {
+            return Err(DbError::ValidationError(format!(
+                "来源媒体库 {source_id} 不存在"
+            )));
+        };
+        if target.is_virtual() {
+            return Err(DbError::ValidationError(format!(
+                "来源媒体库不能引用虚拟媒体库 ({source_id})"
+            )));
+        }
+    }
+    Ok(())
+}

@@ -17,18 +17,4 @@ pub enum ServerControl {
 /// one coherent server state, and a restore must not race a new backup.
 pub use emby_dto::admin::BackupStatus;
 
-pub fn emby_date(dt: chrono::DateTime<chrono::Utc>) -> String {
-    format!(
-        "{}.{:07}Z",
-        dt.format("%Y-%m-%dT%H:%M:%S"),
-        dt.timestamp_subsec_nanos() / 100
-    )
-}
-
-pub fn stable_tag(input: &str) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    input.hash(&mut h);
-    format!("{:016x}", h.finish())
-}
+pub use emby_catalog::presentation::{emby_date, stable_tag};

@@ -7,11 +7,7 @@ use emby_db::repo::{
     items::ItemQuery,
     people::{self, PersonPageCandidate},
 };
-use emby_dto::{
-    base_item::{BaseItemDto, BaseItemPerson},
-    enums::MediaStreamType,
-    media_source::ExternalUrl,
-};
+use emby_dto::{base_item::BaseItemDto, enums::MediaStreamType};
 use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -22,96 +18,15 @@ use super::projection::{ItemProjection, project_item_dto_with_image_options};
 use super::query::{ItemsQuery, csv_values};
 use super::update::parse_emby_datetime;
 use super::user_data::default_user_data_with_favorite;
-use crate::routes::library::emby_date;
 use crate::state::ApiState;
-pub use emby_app::item_dto::public_person_id;
+pub use emby_app::access::find_person_record_for_user;
+pub use emby_catalog::item_dto::public_person_id;
 #[cfg(test)]
-pub(super) use emby_app::item_dto::rewrite_person_public_id;
-pub(super) use emby_app::item_dto::{normalize_people_for_item, stable_numeric_id};
-
-#[derive(Clone)]
-pub struct PersonRecord {
-    pub person: BaseItemPerson,
-    pub image_url: Option<String>,
-    pub image_path: Option<String>,
-    pub provider_ids: Option<HashMap<String, String>>,
-    pub overview: Option<String>,
-    pub external_urls: Vec<ExternalUrl>,
-    pub premiere_date: Option<chrono::DateTime<chrono::Utc>>,
-    pub production_locations: Vec<String>,
-    pub date_created: Option<chrono::DateTime<chrono::Utc>>,
-    pub date_modified: Option<chrono::DateTime<chrono::Utc>>,
-}
-
-fn decode_provider_ids(person_id: i64, value: Value) -> Option<HashMap<String, String>> {
-    if value.is_null() {
-        return None;
-    }
-    serde_json::from_value(value).map_err(|error| {
-        tracing::warn!(%person_id, field = "provider_ids", %error, "Corrupt person JSONB column");
-    }).ok()
-}
-
-pub(crate) fn person_record_from_stored(stored: people::PersonRow) -> PersonRecord {
-    let person_id = stored.id;
-    let provider_ids = decode_provider_ids(person_id, stored.provider_ids);
-    let external_urls =
-        super::dto::decode_jsonb_or_default(person_id, "external_urls", stored.external_urls);
-    let production_locations = super::dto::decode_jsonb_or_default(
-        person_id,
-        "production_locations",
-        stored.production_locations,
-    );
-    PersonRecord {
-        person: BaseItemPerson {
-            name: Some(stored.name),
-            id: Some(stored.identity_key),
-            public_id: Some(stored.id.to_string()),
-            primary_image_tag: stored.primary_image_tag,
-            ..Default::default()
-        },
-        image_url: stored.image_url,
-        image_path: stored.image_path,
-        provider_ids,
-        overview: stored.overview,
-        external_urls,
-        premiere_date: stored.premiere_date,
-        production_locations,
-        date_created: Some(stored.date_created),
-        date_modified: Some(stored.date_modified),
-    }
-}
-
-pub async fn find_person_record_for_user(
-    state: &ApiState,
-    user_id: Uuid,
-    id_or_name: &str,
-) -> ApiResult<Option<PersonRecord>> {
-    let needle = id_or_name.trim();
-    if needle.is_empty() {
-        return Ok(None);
-    }
-    let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
-    let library_ids = &access.visible_library_ids;
-    let policy = access.visibility_policy();
-    if let Ok(person_id) = needle.parse::<i64>() {
-        return Ok(
-            people::get_by_id_in_libraries(&state.db, person_id, library_ids, policy)
-                .await?
-                .map(person_record_from_stored),
-        );
-    }
-    if let Some(person) =
-        people::get_by_identity_in_libraries(&state.db, needle, library_ids, policy).await?
-    {
-        return Ok(Some(person_record_from_stored(person)));
-    }
-    Ok(
-        people::get_by_name_in_libraries(&state.db, needle, library_ids, policy)
-            .await?
-            .map(person_record_from_stored),
-    )
-}
+pub(super) use emby_catalog::item_dto::rewrite_person_public_id;
+pub(super) use emby_catalog::item_dto::{normalize_people_for_item, stable_numeric_id};
+use emby_catalog::people::decode_provider_ids;
+pub use emby_catalog::people::{PersonRecord, person_record_from_stored};
+use emby_catalog::presentation::emby_date;
 
 pub async fn find_person_item_dto_for_user(
     state: &ApiState,

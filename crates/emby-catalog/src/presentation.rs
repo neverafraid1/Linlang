@@ -1,0 +1,26 @@
+use serde_json::{Map, Value};
+pub fn emby_date(dt: chrono::DateTime<chrono::Utc>) -> String {
+    format!(
+        "{}.{:07}Z",
+        dt.format("%Y-%m-%dT%H:%M:%S"),
+        dt.timestamp_subsec_nanos() / 100
+    )
+}
+
+pub fn stable_tag(input: &str) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    input.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+/// Preserve existing fields and normalize any non-object value to an empty map.
+pub fn ensure_json_object(value: &mut Value) -> &mut Map<String, Value> {
+    loop {
+        match value {
+            Value::Object(object) => return object,
+            _ => *value = Value::Object(Map::new()),
+        }
+    }
+}

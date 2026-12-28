@@ -2,26 +2,24 @@
 
 use crate::error::{ApiError, ApiResult};
 use emby_dto::{base_item::BaseItemDto, enums::MediaStreamType, media_source::MediaSourceInfo};
-use serde_json::{Map, Value};
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+use serde_json::Value;
+use std::time::Duration;
 use uuid::Uuid;
 
 use super::hierarchy::attach_tv_folder_metadata;
-use super::projection::{ItemProjection, project_item_dto_with_image_options, projection_keys};
+use super::projection::{ItemProjection, project_item_dto_with_image_options};
 use super::user_data::{default_user_data_json, user_data_json};
-pub(super) use crate::routes::library::stable_tag;
+pub(super) use crate::catalog::rows_to_list_dtos_off_thread;
 use crate::state::ApiState;
-pub(super) use emby_app::item_dto::decode_jsonb_or_default;
 #[cfg(test)]
-pub(super) use emby_app::item_dto::{
+pub(super) use emby_catalog::item_dto::{
     canonical_parent_thumb, is_emby_hd_width, movie_entity_unique_key,
 };
-pub use emby_app::item_dto::{
+pub use emby_catalog::item_dto::{
     display_media_source_name, normalize_media_streams, row_to_dto, row_to_dto_with_server_id,
 };
+pub(super) use emby_catalog::presentation::stable_tag;
+pub use emby_catalog::projection::rows_to_list_dtos_with_server_id;
 
 /// Builds a playable-item detail DTO from every physical version in its
 /// client-visible group. The requested physical item remains the DTO's `Id`,
@@ -51,7 +49,7 @@ pub(super) fn playable_item_dto_with_server_id(
     media_sources.extend(
         after
             .iter()
-            .flat_map(emby_app::item_dto::row_to_media_sources),
+            .flat_map(emby_catalog::item_dto::row_to_media_sources),
     );
     let has_subtitles = media_sources.iter().any(|source| {
         source
@@ -72,116 +70,8 @@ pub(crate) fn media_sources_for_version_rows(
     rows: &[emby_db::models::MediaItemRow],
 ) -> Vec<MediaSourceInfo> {
     rows.iter()
-        .flat_map(emby_app::item_dto::row_to_media_sources)
+        .flat_map(emby_catalog::item_dto::row_to_media_sources)
         .collect()
-}
-
-/// Browse and search list DTOs intentionally expose only their representative
-/// version. Emby sends the complete version set from detail and PlaybackInfo,
-/// not from an Items collection response.
-pub(crate) fn rows_to_list_dtos_with_server_id(
-    rows: Vec<emby_db::models::MediaItemRow>,
-    server_id: Option<&str>,
-    projection: ItemProjection,
-    fields: Option<&str>,
-) -> Vec<BaseItemDto> {
-    let mut allowed_cache: HashMap<String, HashSet<&'static str>> = HashMap::new();
-    rows.into_iter()
-        .map(|row| {
-            let allowed = allowed_cache
-                .entry(row.r#type.clone())
-                .or_insert_with(|| projection_keys(projection, fields, &row.r#type, true));
-            row_to_list_dto_with_allowed(row, server_id, allowed)
-        })
-        .collect()
-}
-
-/// Materializing a large page deserializes several JSON columns for every item.
-/// Run typical browse pages (<= 100 items) inline to avoid thread-handoff
-/// latency, and offload wider pages to blocking threads capped by a semaphore
-/// so wide bursts cannot starve playback heartbeats.
-pub(super) async fn rows_to_list_dtos_off_thread(
-    state: &ApiState,
-    rows: Vec<emby_db::models::MediaItemRow>,
-    server_id: Option<&str>,
-    projection: ItemProjection,
-    fields: Option<&str>,
-) -> ApiResult<Vec<BaseItemDto>> {
-    if rows.len() <= 100 {
-        return Ok(rows_to_list_dtos_with_server_id(
-            rows, server_id, projection, fields,
-        ));
-    }
-    let permit = state.acquire_item_dto_permit().await?;
-    let server_id = server_id.map(str::to_owned);
-    let fields = fields.map(str::to_owned);
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        rows_to_list_dtos_with_server_id(rows, server_id.as_deref(), projection, fields.as_deref())
-    })
-    .await
-    .map_err(|error| ApiError::InternalError(format!("Item DTO task failed: {error}")))
-}
-
-/// List routes project a small subset of a media item's data after building a
-/// DTO.  Do not deserialize the large JSON columns (streams, chapters, cast,
-/// and taxonomy data) when that projection cannot return them.  Detail and
-/// playback routes deliberately use [`row_to_dto_with_server_id`] directly so
-/// they retain the complete media description.
-fn row_to_list_dto_with_allowed(
-    mut row: emby_db::models::MediaItemRow,
-    server_id: Option<&str>,
-    allowed: &HashSet<&'static str>,
-) -> BaseItemDto {
-    let empty_array = || Value::Array(Vec::new());
-    let empty_object = || Value::Object(Map::new());
-
-    if !allowed.contains("People") {
-        row.people = empty_array();
-    }
-    if !allowed.contains("Chapters") {
-        row.chapters = empty_array();
-    }
-    if !allowed.contains("ProviderIds") {
-        row.provider_ids = empty_object();
-    }
-    if !allowed.contains("Genres") && !allowed.contains("GenreItems") {
-        row.genres = empty_array();
-    }
-    if !allowed.contains("Studios") {
-        row.studios = empty_array();
-    }
-    if !allowed.contains("Tags") && !allowed.contains("TagItems") {
-        row.tags = empty_array();
-    }
-    if !allowed.contains("ExternalUrls") {
-        row.external_urls = empty_array();
-    }
-    if !allowed.contains("RemoteTrailers") {
-        row.remote_trailers = empty_array();
-    }
-    if !allowed.contains("LockedFields") {
-        row.locked_fields = empty_array();
-    }
-
-    // Sources also supply canonical runtime, size, bitrate, and container
-    // values.  Retain them whenever any such field can reach the response.
-    let needs_media_description = [
-        "MediaSources",
-        "MediaStreams",
-        "RunTimeTicks",
-        "Size",
-        "Bitrate",
-        "Container",
-    ]
-    .iter()
-    .any(|key| allowed.contains(key));
-    if !needs_media_description {
-        row.media_sources = empty_array();
-        row.media_streams = empty_array();
-    }
-
-    row_to_dto_with_server_id(row, server_id)
 }
 
 pub(super) async fn dto_with_playable_versions(

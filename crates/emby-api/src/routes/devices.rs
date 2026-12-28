@@ -14,8 +14,8 @@ use std::num::IntErrorKind;
 
 use crate::middleware::auth::AuthenticatedUser;
 use crate::routes::access::require_admin;
-use crate::routes::library::emby_date;
 use crate::state::ApiState;
+use emby_catalog::presentation::emby_date;
 
 fn device_icon_url(app_name: Option<&str>) -> Option<&'static str> {
     let app = app_name.unwrap_or("").to_ascii_lowercase();

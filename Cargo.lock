@@ -1211,12 +1211,17 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "chrono",
  "dashmap",
  "emby-core",
  "emby-db",
+ "emby-dto",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tracing",
+ "urlencoding",
  "uuid",
 ]
 

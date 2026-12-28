@@ -1,6 +1,9 @@
 //! Admin CRUD, preview, templates, and shared query evaluation for dynamic
 //! virtual smart libraries (`/Linlang/VirtualLibraries/*`).
 
+use crate::catalog::rules::{
+    parse_optional_adopt_collection_id, parse_positive_ids, resolve_overview_update,
+};
 use emby_app::smart_collections::{
     TICKS_PER_MINUTE, apply_virtual_library_config_to_item_query,
     evaluate_smart_collection_matched_ids, lock_smart_collection_sync,
@@ -8,6 +11,7 @@ use emby_app::smart_collections::{
 };
 use emby_catalog::library_admin::{
     CollectionDestination, CollectionRule, LibraryAdminService, LibraryDeleteIntent,
+    validate_source_libraries,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -45,8 +49,8 @@ use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::parse_media_id;
 use crate::routes::access::{UserAccessContext, require_admin};
 use crate::routes::images::library_primary_image_tags;
-use crate::routes::library::emby_date;
 use crate::state::ApiState;
+use emby_catalog::presentation::emby_date;
 
 const DEFAULT_PREVIEW_LIMIT: i64 = 24;
 const MAX_PREVIEW_LIMIT: i64 = 100;
@@ -137,22 +141,6 @@ pub(crate) fn config_to_dto(config: &VirtualLibraryConfig) -> VirtualLibraryConf
             .collect(),
         external_list_id: config.external_list_id.map(|id| id.to_string()),
     }
-}
-
-pub(crate) fn parse_positive_ids(values: &[String], field_name: &str) -> Result<Vec<i64>, String> {
-    let mut ids = Vec::with_capacity(values.len());
-    for raw in values {
-        let trimmed = raw.trim();
-        let id = trimmed
-            .parse::<i64>()
-            .ok()
-            .filter(|&id| id > 0)
-            .ok_or_else(|| {
-                format!("Invalid {field_name} ID '{raw}': must be a positive integer")
-            })?;
-        ids.push(id);
-    }
-    Ok(ids)
 }
 
 fn validate_external_id_inputs(values: &[String]) -> Result<(), String> {
@@ -287,34 +275,6 @@ fn build_smart_collection_dto(
     }
 }
 
-pub(crate) fn resolve_overview_update(raw: Option<&str>) -> (Option<&str>, bool) {
-    match raw {
-        Some(ov) => {
-            let trimmed = ov.trim();
-            if trimmed.is_empty() {
-                (None, true)
-            } else {
-                (Some(trimmed), true)
-            }
-        }
-        None => (None, false),
-    }
-}
-
-pub(crate) fn parse_optional_adopt_collection_id(raw: Option<&str>) -> ApiResult<Option<i64>> {
-    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    let id = trimmed
-        .parse::<i64>()
-        .ok()
-        .filter(|&id| id > 0)
-        .ok_or_else(|| {
-            ApiError::ValidationError(format!("无效的合集 ID '{trimmed}'：必须为正整数"))
-        })?;
-    Ok(Some(id))
-}
-
 async fn collection_primary_image_tags(
     state: &ApiState,
     collection_ids: &[i64],
@@ -330,30 +290,6 @@ async fn collection_primary_image_tags(
     )
     .await?;
     Ok(rows.into_iter().collect())
-}
-
-pub(crate) async fn validate_source_libraries(
-    state: &ApiState,
-    source_ids: &[i64],
-) -> ApiResult<()> {
-    if source_ids.is_empty() {
-        return Ok(());
-    }
-    let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
-    let by_id: HashMap<i64, &LibraryRow> = libraries.iter().map(|lib| (lib.id, lib)).collect();
-    for &source_id in source_ids {
-        let Some(target) = by_id.get(&source_id) else {
-            return Err(ApiError::ValidationError(format!(
-                "来源媒体库 {source_id} 不存在"
-            )));
-        };
-        if target.is_virtual() {
-            return Err(ApiError::ValidationError(format!(
-                "来源媒体库不能引用虚拟媒体库 ({source_id})"
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn validate_upsert_fields(
@@ -625,7 +561,7 @@ async fn delete_smart_collection_target_locked(
     state
         .media_cache
         .invalidate_media_resource_kind(collection_id);
-    crate::routes::images::remove_unreferenced_image_paths(state, &removed_images).await;
+    emby_app::image_store::remove_unreferenced_image_paths(state, &removed_images).await;
     state.media_cache.invalidate_media_read_cache().await;
     Ok(())
 }
@@ -794,7 +730,7 @@ async fn create_virtual_library(
     let (name, collection_type, config) =
         validate_upsert_fields(&body.name, &body.collection_type, &body.config)?;
     validate_output_mode_config(output_mode, &config)?;
-    validate_source_libraries(&state, &config.source_library_ids).await?;
+    validate_source_libraries(&state.db, &config.source_library_ids).await?;
 
     match output_mode {
         VirtualOutputModeDto::VirtualLibrary => {
@@ -839,7 +775,7 @@ async fn update_virtual_library(
         ));
     }
     validate_output_mode_config(output_mode, &config)?;
-    validate_source_libraries(&state, &config.source_library_ids).await?;
+    validate_source_libraries(&state.db, &config.source_library_ids).await?;
 
     let dto = match (existing, output_mode) {
         (ExistingRuleTarget::VirtualLibrary(lib), VirtualOutputModeDto::VirtualLibrary) => {
@@ -968,6 +904,7 @@ async fn preview_virtual_library(
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<VirtualLibraryPreviewRequest>,
 ) -> ApiResult<Json<VirtualLibraryPreviewResponse>> {
+    let pool = &state.db;
     require_admin(&auth)?;
     let raw_type = body.collection_type.trim().to_ascii_lowercase();
     let collection_type = if raw_type.is_empty() {
@@ -986,7 +923,7 @@ async fn preview_virtual_library(
             "外部榜单驱动的虚拟媒体库请通过 /Linlang/ExternalLists 接口管理".into(),
         ));
     }
-    validate_source_libraries(&state, &config.source_library_ids).await?;
+    validate_source_libraries(pool, &config.source_library_ids).await?;
 
     let access = UserAccessContext::load(&state, auth.user_id).await?;
     let limit = body
@@ -1015,7 +952,7 @@ async fn preview_virtual_library(
     )
     .await?;
 
-    let result = emby_db::repo::items::query_items(&state.db, &query).await?;
+    let result = emby_db::repo::items::query_items(pool, &query).await?;
     let items = result
         .items
         .into_iter()

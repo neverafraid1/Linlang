@@ -410,7 +410,7 @@ pub(super) async fn clear_taxonomy_auto_image(
     image_type: &str,
 ) -> ApiResult<()> {
     if owner_type == "Genre" && image_type.eq_ignore_ascii_case("Primary") {
-        crate::routes::taxonomy::clear_genre_auto_primary(state, owner_id).await?;
+        emby_catalog::taxonomy::clear_genre_auto_primary(&state.db, owner_id).await?;
     }
     Ok(())
 }

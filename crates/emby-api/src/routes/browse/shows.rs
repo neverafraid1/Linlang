@@ -255,7 +255,9 @@ fn virtual_episode_dto(state: &ApiState, row: VirtualEpisode) -> BaseItemDto {
         name: entry.name,
         server_id: Some(state.config.server_id.clone()),
         overview: entry.overview,
-        premiere_date: entry.premiere_date.map(crate::routes::library::emby_date),
+        premiere_date: entry
+            .premiere_date
+            .map(emby_catalog::presentation::emby_date),
         production_year: entry.production_year,
         index_number: Some(entry.episode_number),
         parent_index_number: Some(entry.season_number),

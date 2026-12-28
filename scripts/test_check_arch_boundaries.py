@@ -34,7 +34,7 @@ W0_DEPENDENCIES = {
     "emby-metadata": ("emby-core", "emby-db", "emby-scanner"),
     "emby-clouddrive": (),
     "emby-playback": ("emby-core", "emby-db", "emby-dto"),
-    "emby-catalog": ("emby-core", "emby-db"),
+    "emby-catalog": ("emby-core", "emby-db", "emby-dto"),
     "emby-app": (
         "emby-catalog",
         "emby-clouddrive",
@@ -1104,7 +1104,7 @@ jobs:
 
     def check_w1_workspace_edges(self, snapshot: dict) -> None:
         self.assertEqual(len(snapshot["production_packages"]), 13)
-        self.assertEqual(len(snapshot["production_edges"]), 41)
+        self.assertEqual(len(snapshot["production_edges"]), 42)
         self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
         integration = "emby-integration-tests"
         self.assertCountEqual(snapshot["test_packages"][integration], W0_TEST_DEPENDENCIES)
@@ -2048,6 +2048,20 @@ fn f() {{
                 for line, key in ((3, imported), (4, qualified), (5, bare)):
                     detail = f"{key} (found {expected[key]}, allowed 0)"
                     self.assert_b15_diagnostic(output, path, line, "b15-route-edge", detail)
+
+    def test_b15_mutual_router_references_cannot_be_baselined(self) -> None:
+        self.write_b15_workspace()
+        self.write(f"{ROUTES}/items/mod.rs", "fn item() { super::images::image(); }")
+        self.write_b15_baseline()
+        baseline = self.root / B15_BASELINE
+        initial = baseline.read_bytes()
+        self.write(f"{ROUTES}/images/mod.rs", "fn image() { super::items::item(); }")
+        for write in (False, True):
+            with self.subTest(write=write):
+                problems = self.guard.b15_violations(self.root, write_baseline=write)
+                self.assertEqual([detail for _, _, rule, detail in problems
+                                  if rule == "b15-mutual-routers"], ["images <-> items"])
+                self.assertEqual(baseline.read_bytes(), initial)
 
     def test_b15_route_edges_ignore_same_router_helpers(self) -> None:
         self.write_b15_workspace()
@@ -3016,7 +3030,7 @@ path = "external.rs"
 
         self.assertEqual(len(snapshot["production_packages"]), 13)
         self.assertCountEqual(snapshot["production_packages"], W0_DEPENDENCIES)
-        self.assertEqual(len(snapshot["production_edges"]), 41)
+        self.assertEqual(len(snapshot["production_edges"]), 42)
         self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
         audit = snapshot["manual_audit"]
         self.assertIsInstance(audit["limitations"], list)
@@ -3045,15 +3059,7 @@ path = "external.rs"
             source, target, symbol = key.split(" / ")
             self.assertTrue(symbol, key)
             pairs.add((source, target))
-        for left, right in (
-            ("items", "sessions"), ("items", "taxonomy"), ("items", "images"),
-            ("items", "external_lists"), ("external_lists", "virtual_libraries"),
-            ("images", "taxonomy"), ("images", "external_lists"), ("images", "library"),
-            ("virtual_libraries", "library"),
-        ):
-            with self.subTest(left=left, right=right):
-                self.assertIn((left, right), pairs)
-                self.assertIn((right, left), pairs)
+        self.assertFalse({(a, b) for a, b in pairs if (b, a) in pairs})
         self.assertEqual(list(self.guard.b15_violations(root)), [])
 
     def test_clean_workspace(self) -> None:

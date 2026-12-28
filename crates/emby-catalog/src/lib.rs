@@ -2,8 +2,14 @@
 use std::time::Duration;
 
 pub mod access;
+pub mod item_dto;
 pub mod library_admin;
 pub mod media;
+pub mod people;
+pub mod presentation;
+pub mod projection;
+pub mod taxonomy;
+pub mod user_data;
 
 pub use access::AuthorizationCache;
 pub use media::MediaReadCache;

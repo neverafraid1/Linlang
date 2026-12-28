@@ -419,7 +419,7 @@ pub(super) async fn apply_shared_items_query_filters(
         let resolved_studios: Vec<String> = all_studios
             .into_iter()
             .filter(|name| {
-                let hex_id = crate::routes::taxonomy::taxonomy_id("Studio", name);
+                let hex_id = emby_catalog::taxonomy::taxonomy_id("Studio", name);
                 let numeric_id = stable_numeric_id(&format!("studio:{name}")).to_string();
                 studio_id_tokens
                     .iter()

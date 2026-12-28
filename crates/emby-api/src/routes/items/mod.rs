@@ -6,7 +6,7 @@ mod dto;
 mod hierarchy;
 mod parent;
 mod people;
-mod projection;
+use emby_catalog::projection;
 mod query;
 mod update;
 mod user_data;
@@ -32,9 +32,7 @@ pub use hierarchy::{
     next_up_global_episode_rows, next_up_global_scoped_episode_rows,
     next_up_global_scoped_episode_rows_projected,
 };
-pub(crate) use hierarchy::{
-    ListUserData, can_use_lite_projection_for, sort_media_rows_by_requested_ids,
-};
+pub(crate) use hierarchy::{can_use_lite_projection_for, sort_media_rows_by_requested_ids};
 pub use parent::apply_parent_or_library_filter;
 pub(crate) use parent::{ResolvedParent, apply_parent_or_library_filter_detailed};
 pub use people::{

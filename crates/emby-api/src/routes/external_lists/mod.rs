@@ -38,17 +38,19 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::catalog::ItemListOptions;
+use crate::catalog::rules::{
+    parse_optional_adopt_collection_id, parse_positive_ids, resolve_overview_update,
+};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::routes::access::{UserAccessContext, can_access_library, require_admin};
-use crate::routes::items::{
-    ItemListOptions, ListUserData, apply_image_options_to_values, default_user_data_json,
-};
-use crate::routes::library::{emby_date, stable_tag};
-use crate::routes::virtual_libraries::{
-    parse_optional_adopt_collection_id, parse_positive_ids, resolve_overview_update,
-    validate_source_libraries,
-};
 use crate::state::ApiState;
+use emby_catalog::library_admin::validate_source_libraries;
+use emby_catalog::presentation::{emby_date, stable_tag};
+use emby_catalog::{
+    projection::apply_image_options_to_values,
+    user_data::{ListUserData, default_user_data_json},
+};
 
 const MAX_PINNED_ITEMS: usize = 100;
 const MAX_ITEMS_CAP: i32 = 500;

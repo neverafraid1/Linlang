@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+mod catalog;
 pub mod error;
 pub use error::{ApiError, ApiResult};
 

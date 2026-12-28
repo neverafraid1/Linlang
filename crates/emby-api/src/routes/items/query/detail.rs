@@ -12,6 +12,7 @@ pub(in crate::routes::items) async fn get_user_item(
     Path((user_id_str, id_str)): Path<(String, String)>,
     Query(detail_query): Query<UserItemDetailQuery>,
 ) -> ApiResult<Response> {
+    let pool = &state.db;
     let user_id = authorized_item_path_user_id(&auth, &user_id_str)?;
     let requested_fields = detail_query
         .fields
@@ -78,9 +79,14 @@ pub(in crate::routes::items) async fn get_user_item(
             .into_response());
         }
         MediaResourceKind::Genre => {
-            let genre = crate::routes::taxonomy::genre_detail_item_by_id(&state, resource_id, true)
-                .await?
-                .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
+            let genre = emby_catalog::taxonomy::genre_detail_item_by_id(
+                pool,
+                &state.config.server_id,
+                resource_id,
+                true,
+            )
+            .await?
+            .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
             return Ok(Json(genre).into_response());
         }
     };
@@ -89,7 +95,7 @@ pub(in crate::routes::items) async fn get_user_item(
     // locks, and both levels of cache fills.
     let user_cache_epoch = state.media_cache.user_media_read_cache_epoch(user_id);
     let cache_epoch = user_cache_epoch.0;
-    let row = emby_db::repo::items::get_by_id(&state.db, item_id)
+    let row = emby_db::repo::items::get_by_id(pool, item_id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
     let access = UserAccessContext::load(&state, user_id).await?;

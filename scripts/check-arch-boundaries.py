@@ -96,7 +96,7 @@ B15_ALLOWED_INTERNAL = {
     "emby-metadata": {"emby-core", "emby-db", "emby-scanner"},
     "emby-clouddrive": frozenset(),
     "emby-playback": {"emby-core", "emby-db", "emby-dto"},
-    "emby-catalog": {"emby-core", "emby-db"},
+    "emby-catalog": {"emby-core", "emby-db", "emby-dto"},
     "emby-app": {
         "emby-catalog",
         "emby-clouddrive",
@@ -2489,7 +2489,7 @@ CATALOG_PLAYBACK_MODULES = {
     "videos", "media_info", "subtitles", "encoding", "direct_link", "range", "playback_reporting",
     "scrobble", "users", "devices", "cover_generator", "image_store", "media_read", "bif",
     "item_dto", "library_helpers", "resource_ids", "smart_collections", "track_selection",
-    "user_helpers", "media_io",
+    "user_helpers", "media_io", "catalog",
 }
 
 
@@ -2628,7 +2628,18 @@ def b15_violations(root: Path, *, write_baseline: bool = False):
         return
 
     uses, routes, candidates = scan_sources(root, fields)
+    # A refreshed reference budget must never legitimize mutual router imports.
+    pairs = {}
+    for key, sites in routes.items():
+        source, target, _ = key.split(" / ")
+        pairs.setdefault((source, target), sites[0])
+    mutual = [(a, b) for a, b in pairs if a < b and (b, a) in pairs]
+    for a, b in sorted(mutual):
+        path, line = pairs[a, b]
+        yield path, line, "b15-mutual-routers", f"{a} <-> {b}"
     if write_baseline:
+        if mutual:
+            return
         edges = {edge for edge, _, _ in declarations}
         snapshot = b15_snapshot(edges, fields, uses, routes, candidates)
         if not valid_b15_snapshot(snapshot):

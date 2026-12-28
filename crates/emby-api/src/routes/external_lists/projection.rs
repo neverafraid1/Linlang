@@ -200,7 +200,7 @@ fn attach_virtual_detail_fields(
         .map(|name| {
             json!({
                 "Name": name,
-                "Id": emby_app::item_dto::stable_numeric_id(&format!("genre:{name}")),
+                "Id": emby_catalog::item_dto::stable_numeric_id(&format!("genre:{name}")),
             })
         })
         .collect();

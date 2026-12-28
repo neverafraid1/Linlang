@@ -273,7 +273,7 @@ pub(super) fn restore_item_credits(
                 id: Some(id.to_owned()),
                 ..Default::default()
             };
-            emby_app::item_dto::rewrite_person_public_id(&mut unprojected);
+            emby_catalog::item_dto::rewrite_person_public_id(&mut unprojected);
             Some((unprojected.id?, id))
         })
         .collect();

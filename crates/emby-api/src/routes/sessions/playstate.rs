@@ -923,12 +923,13 @@ async fn set_item_played(
     id_str: String,
     played: bool,
 ) -> ApiResult<impl IntoResponse> {
+    let pool = &state.db;
     let user_id = parse_user_uuid(&user_id_str)?;
     let item_id = parse_session_media_id(&state, &id_str).await?;
     require_user_scope(&auth, user_id, "update")?;
     let item = require_item_access(&state, user_id, item_id).await?;
     let target_ids = if matches!(item.r#type.as_str(), "Series" | "Season") {
-        let mut ids = emby_db::repo::items::get_item_tree_ids(&state.db, item_id).await?;
+        let mut ids = emby_db::repo::items::get_item_tree_ids(pool, item_id).await?;
         if !ids.contains(&item_id) {
             ids.push(item_id);
         }
@@ -941,14 +942,13 @@ async fn set_item_played(
         let lifecycle_lock = state.playback.lifecycle_lock(&auth.session_id);
         let _lifecycle_guard = lifecycle_lock.lock().await;
         if played {
-            emby_db::repo::playstate::mark_played_many(&state.db, user_id, &target_ids, now)
-                .await?;
+            emby_db::repo::playstate::mark_played_many(pool, user_id, &target_ids, now).await?;
         } else {
-            emby_db::repo::playstate::mark_unplayed_many(&state.db, user_id, &target_ids).await?;
+            emby_db::repo::playstate::mark_unplayed_many(pool, user_id, &target_ids).await?;
         }
         sync_cached_session_played_state(&state, &auth.session_id, user_id, &target_ids, played);
     }
-    if let Ok(active_rows) = emby_db::repo::sessions::get_active(&state.db).await {
+    if let Ok(active_rows) = emby_db::repo::sessions::get_active(pool).await {
         for row in active_rows {
             if row.id != auth.session_id
                 && (row.user_id == Some(user_id)
@@ -989,7 +989,7 @@ async fn set_item_played(
             played,
             occurred_at: now,
         });
-    let data = build_user_item_data_json(&state, user_id, item_id).await?;
+    let data = emby_catalog::user_data::build_user_item_data_json(pool, user_id, item_id).await?;
     Ok(Json(data))
 }
 
@@ -1103,20 +1103,6 @@ pub(super) async fn update_user_data(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(crate) async fn build_user_item_data_json(
-    state: &ApiState,
-    user_id: Uuid,
-    item_id: i64,
-) -> ApiResult<Value> {
-    let Some(row) = emby_db::repo::playstate::get(&state.db, user_id, item_id).await? else {
-        return Ok(crate::routes::items::default_user_data_json());
-    };
-    let runtime_ticks = emby_db::repo::items::get_by_id(&state.db, item_id)
-        .await?
-        .and_then(|item| item.run_time_ticks);
-    Ok(crate::routes::items::user_data_json(&row, runtime_ticks))
-}
-
 fn trigger_clouddrive_prefetch_start(
     state: &ApiState,
     session_id: &str,
@@ -1209,12 +1195,20 @@ fn item_media_streams(
     row: &emby_db::models::MediaItemRow,
 ) -> Vec<emby_dto::media_source::MediaStream> {
     let stored_streams: Vec<emby_dto::media_source::MediaStream> =
-        emby_app::item_dto::decode_jsonb_or_default(row.id, "media_streams", &row.media_streams);
+        emby_catalog::item_dto::decode_jsonb_or_default(
+            row.id,
+            "media_streams",
+            &row.media_streams,
+        );
     if !stored_streams.is_empty() {
         return crate::routes::items::normalize_media_streams(stored_streams);
     }
     let stored_sources: Vec<emby_dto::media_source::MediaSourceInfo> =
-        emby_app::item_dto::decode_jsonb_or_default(row.id, "media_sources", &row.media_sources);
+        emby_catalog::item_dto::decode_jsonb_or_default(
+            row.id,
+            "media_sources",
+            &row.media_sources,
+        );
     stored_sources
         .into_iter()
         .find(|source| !source.media_streams.is_empty())

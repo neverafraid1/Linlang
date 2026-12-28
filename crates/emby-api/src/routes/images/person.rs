@@ -51,7 +51,7 @@ pub(crate) async fn serve_person_image(
         let record = match find_person_record_for_user(state, user_id, person_id).await {
             Ok(Some(record)) => record,
             Ok(None) => return (StatusCode::NOT_FOUND, "Image not found").into_response(),
-            Err(error) => return error.into_response(),
+            Err(error) => return crate::ApiError::from(error).into_response(),
         };
         if let (Some(path), Some(tag)) = (
             record.image_path.as_deref(),

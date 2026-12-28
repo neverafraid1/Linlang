@@ -800,7 +800,7 @@ mod tests {
         assert_eq!(result, Err("Asset response is not an image"));
     }
 
-    use crate::sample_media_row;
+    use emby_db::sample_media_row;
 
     #[test]
     fn artwork_lock_detection_honors_lockdata_and_case_insensitive_images_field() {

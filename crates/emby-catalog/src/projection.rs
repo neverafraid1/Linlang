@@ -1,6 +1,6 @@
 //! Emby response field projection and image-limit shaping.
 
-use emby_app::item_dto::is_video_like;
+use crate::item_dto::{is_video_like, row_to_dto_with_server_id};
 use emby_dto::base_item::BaseItemDto;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -40,7 +40,7 @@ pub fn project_items_with_image_options(
 
 type AllowedKeys = HashMap<(ItemProjection, String, bool), HashSet<&'static str>>;
 
-pub(super) fn project_values(
+pub fn project_values(
     items: impl Iterator<Item = (Value, ItemProjection)>,
     fields: Option<&str>,
     enable_images: Option<bool>,
@@ -172,7 +172,7 @@ fn parse_requested_image_types(enable_image_types: Option<&str>) -> Option<HashS
     })
 }
 
-pub(super) fn apply_image_type_options_parsed(
+fn apply_image_type_options_parsed(
     object: &mut Map<String, Value>,
     requested_types: Option<&HashSet<String>>,
     image_type_limit: Option<i32>,
@@ -219,20 +219,20 @@ pub(super) fn apply_image_type_options_parsed(
     }
 }
 
-pub(super) fn clear_image_array(object: &mut Map<String, Value>, key: &str) {
+fn clear_image_array(object: &mut Map<String, Value>, key: &str) {
     if object.contains_key(key) {
         object.insert(key.into(), json!([]));
     }
 }
 
-pub(super) fn truncate_image_array(object: &mut Map<String, Value>, key: &str, limit: usize) {
+fn truncate_image_array(object: &mut Map<String, Value>, key: &str, limit: usize) {
     let Some(values) = object.get_mut(key).and_then(Value::as_array_mut) else {
         return;
     };
     values.truncate(limit);
 }
 
-pub(super) fn remove_direct_image_references(object: &mut Map<String, Value>) {
+fn remove_direct_image_references(object: &mut Map<String, Value>) {
     for key in [
         "PrimaryImageTag",
         "PrimaryImageItemId",
@@ -356,7 +356,7 @@ const DETAIL_EXTRA_KEYS: &[&str] = &[
     "Genres",
 ];
 
-pub(super) fn projection_keys(
+pub fn projection_keys(
     projection: ItemProjection,
     fields: Option<&str>,
     item_type: &str,
@@ -465,7 +465,7 @@ pub(super) fn projection_keys(
     keys
 }
 
-pub(super) fn add_browse_type_keys(
+fn add_browse_type_keys(
     keys: &mut HashSet<&'static str>,
     item_type: &str,
     include_user_data: bool,
@@ -498,7 +498,7 @@ pub(super) fn add_browse_type_keys(
     }
 }
 
-pub(super) fn requested_fields(fields: Option<&str>) -> HashSet<String> {
+pub fn requested_fields(fields: Option<&str>) -> HashSet<String> {
     fields
         .unwrap_or_default()
         .split(',')
@@ -508,10 +508,7 @@ pub(super) fn requested_fields(fields: Option<&str>) -> HashSet<String> {
         .collect()
 }
 
-pub(super) fn add_requested_field_keys(
-    keys: &mut HashSet<&'static str>,
-    requested: &HashSet<String>,
-) {
+fn add_requested_field_keys(keys: &mut HashSet<&'static str>, requested: &HashSet<String>) {
     for field in requested {
         add_keys(keys, requested_field_keys(field));
     }
@@ -605,11 +602,11 @@ fn requested_field_keys(field: &str) -> &'static [&'static str] {
     }
 }
 
-pub(super) fn add_keys(keys: &mut HashSet<&'static str>, names: &[&'static str]) {
+fn add_keys(keys: &mut HashSet<&'static str>, names: &[&'static str]) {
     keys.extend(names.iter().copied());
 }
 
-pub(super) fn normalize_projection_keys(keys: &mut HashSet<&'static str>, item_type: &str) {
+fn normalize_projection_keys(keys: &mut HashSet<&'static str>, item_type: &str) {
     if item_type != "Series" {
         keys.remove("AirDays");
         keys.remove("AirTime");
@@ -643,7 +640,7 @@ pub(super) fn normalize_projection_keys(keys: &mut HashSet<&'static str>, item_t
     }
 }
 
-pub(super) fn is_image_key(key: &str) -> bool {
+fn is_image_key(key: &str) -> bool {
     matches!(
         key,
         "ImageTags"
@@ -663,11 +660,11 @@ pub(super) fn is_image_key(key: &str) -> bool {
     )
 }
 
-pub(super) fn remove_image_keys(keys: &mut HashSet<&'static str>) {
+fn remove_image_keys(keys: &mut HashSet<&'static str>) {
     keys.retain(|key| !is_image_key(key));
 }
 
-pub(super) fn ensure_projected_defaults(
+fn ensure_projected_defaults(
     object: &mut Map<String, Value>,
     allowed: &HashSet<&'static str>,
     item_type: &str,
@@ -709,12 +706,270 @@ pub(super) fn ensure_projected_defaults(
     }
 }
 
-pub(super) fn apply_projection_overrides(
+fn apply_projection_overrides(
     object: &mut Map<String, Value>,
     projection: ItemProjection,
     item_type: &str,
 ) {
     if matches!(projection, ItemProjection::Ancestor) && matches!(item_type, "Season" | "Series") {
         object.insert("CanDelete".into(), Value::Bool(true));
+    }
+}
+
+/// Browse and search list DTOs intentionally expose only their representative
+/// version. Emby sends the complete version set from detail and PlaybackInfo,
+/// not from an Items collection response.
+pub fn rows_to_list_dtos_with_server_id(
+    rows: Vec<emby_db::models::MediaItemRow>,
+    server_id: Option<&str>,
+    projection: ItemProjection,
+    fields: Option<&str>,
+) -> Vec<BaseItemDto> {
+    let mut allowed_cache: HashMap<String, HashSet<&'static str>> = HashMap::new();
+    rows.into_iter()
+        .map(|row| {
+            let allowed = allowed_cache
+                .entry(row.r#type.clone())
+                .or_insert_with(|| projection_keys(projection, fields, &row.r#type, true));
+            row_to_list_dto_with_allowed(row, server_id, allowed)
+        })
+        .collect()
+}
+
+/// List routes project a small subset of a media item's data after building a
+/// DTO.  Do not deserialize the large JSON columns (streams, chapters, cast,
+/// and taxonomy data) when that projection cannot return them.  Detail and
+/// playback routes deliberately use [`row_to_dto_with_server_id`] directly so
+/// they retain the complete media description.
+fn row_to_list_dto_with_allowed(
+    mut row: emby_db::models::MediaItemRow,
+    server_id: Option<&str>,
+    allowed: &HashSet<&'static str>,
+) -> BaseItemDto {
+    let empty_array = || Value::Array(Vec::new());
+    let empty_object = || Value::Object(Map::new());
+
+    if !allowed.contains("People") {
+        row.people = empty_array();
+    }
+    if !allowed.contains("Chapters") {
+        row.chapters = empty_array();
+    }
+    if !allowed.contains("ProviderIds") {
+        row.provider_ids = empty_object();
+    }
+    if !allowed.contains("Genres") && !allowed.contains("GenreItems") {
+        row.genres = empty_array();
+    }
+    if !allowed.contains("Studios") {
+        row.studios = empty_array();
+    }
+    if !allowed.contains("Tags") && !allowed.contains("TagItems") {
+        row.tags = empty_array();
+    }
+    if !allowed.contains("ExternalUrls") {
+        row.external_urls = empty_array();
+    }
+    if !allowed.contains("RemoteTrailers") {
+        row.remote_trailers = empty_array();
+    }
+    if !allowed.contains("LockedFields") {
+        row.locked_fields = empty_array();
+    }
+
+    // Sources also supply canonical runtime, size, bitrate, and container
+    // values.  Retain them whenever any such field can reach the response.
+    let needs_media_description = [
+        "MediaSources",
+        "MediaStreams",
+        "RunTimeTicks",
+        "Size",
+        "Bitrate",
+        "Container",
+    ]
+    .iter()
+    .any(|key| allowed.contains(key));
+    if !needs_media_description {
+        row.media_sources = empty_array();
+        row.media_streams = empty_array();
+    }
+
+    row_to_dto_with_server_id(row, server_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn movie_browse_only_includes_optional_identity_fields_when_requested() {
+        let keys = projection_keys(ItemProjection::Browse, None, "Movie", false);
+        assert!(keys.contains("MediaType"));
+        assert!(!keys.contains("UserData"));
+        assert!(!keys.contains("ParentId"));
+        assert!(!keys.contains("ProviderIds"));
+        assert!(keys.contains("RunTimeTicks"));
+        assert!(!keys.contains("PresentationUniqueKey"));
+
+        let requested = projection_keys(
+            ItemProjection::Browse,
+            Some("ParentId,ProviderIds,PresentationUniqueKey"),
+            "Movie",
+            false,
+        );
+        assert!(requested.contains("ParentId"));
+        assert!(requested.contains("ProviderIds"));
+        assert!(requested.contains("PresentationUniqueKey"));
+
+        let technical = projection_keys(
+            ItemProjection::Browse,
+            Some("Guid,VideoCodec,AudioCodec,AverageFrameRate,RealFrameRate"),
+            "Movie",
+            false,
+        );
+        for key in [
+            "Guid",
+            "VideoCodec",
+            "AudioCodec",
+            "AverageFrameRate",
+            "RealFrameRate",
+        ] {
+            assert!(technical.contains(key), "missing {key}");
+        }
+    }
+
+    #[test]
+    fn series_and_season_provider_ids_require_an_explicit_field() {
+        for item_type in ["Series", "Season"] {
+            let default_keys = projection_keys(ItemProjection::Browse, None, item_type, false);
+            assert!(!default_keys.contains("ProviderIds"));
+            let requested_keys = projection_keys(
+                ItemProjection::Browse,
+                Some("ProviderIds"),
+                item_type,
+                false,
+            );
+            assert!(requested_keys.contains("ProviderIds"));
+        }
+    }
+
+    #[test]
+    fn user_episode_browse_includes_navigation_and_user_state() {
+        let keys = projection_keys(ItemProjection::Browse, None, "Episode", true);
+        for key in [
+            "UserData",
+            "IndexNumber",
+            "ParentIndexNumber",
+            "SeasonId",
+            "SeasonName",
+            "SeriesId",
+            "SeriesName",
+            "ParentThumbImageTag",
+            "ParentThumbItemId",
+        ] {
+            assert!(keys.contains(key), "missing {key}");
+        }
+        assert!(!keys.contains("PremiereDate"));
+        assert!(!keys.contains("RunTimeTicks"));
+    }
+
+    #[test]
+    fn show_episode_browse_includes_premiere_date_and_runtime() {
+        let keys = projection_keys(ItemProjection::ShowBrowse, None, "Episode", true);
+        assert!(keys.contains("PremiereDate"));
+        assert!(keys.contains("RunTimeTicks"));
+    }
+
+    #[test]
+    fn episode_browse_ignores_runtime_ticks_like_reference() {
+        let browse = projection_keys(
+            ItemProjection::Browse,
+            Some("RuntimeTicks"),
+            "Episode",
+            true,
+        );
+        assert!(!browse.contains("RunTimeTicks"));
+
+        let show_browse = projection_keys(
+            ItemProjection::ShowBrowse,
+            Some("RunTimeTicks"),
+            "Episode",
+            true,
+        );
+        assert!(show_browse.contains("RunTimeTicks"));
+    }
+
+    #[test]
+    fn projection_preserves_field_aliases_and_episode_exceptions() {
+        let fields = Some("Size, BasicSyncInfo, Tagline, Runtime, PrimaryImageAspectRatio");
+        let latest = projection_keys(ItemProjection::Latest, fields, "Episode", false);
+        assert!(latest.contains("SupportsSync"));
+        assert!(latest.contains("Taglines"));
+        assert!(latest.contains("RunTimeTicks"));
+        assert!(!latest.contains("Size"));
+        assert!(!latest.contains("PrimaryImageAspectRatio"));
+        let suggestions = projection_keys(ItemProjection::Suggestions, fields, "Episode", false);
+        assert!(suggestions.contains("PrimaryImageAspectRatio"));
+        assert!(suggestions.contains("PremiereDate"));
+        assert!(!suggestions.contains("UserData"));
+        let ancestor = projection_keys(ItemProjection::Ancestor, fields, "Episode", true);
+        assert!(!ancestor.contains("SupportsSync"));
+        assert!(!ancestor.contains("UserData"));
+    }
+
+    #[test]
+    fn media_stream_request_includes_emby_companion_fields() {
+        let keys = projection_keys(ItemProjection::Browse, Some("MediaStreams"), "Movie", true);
+        for key in [
+            "MediaStreams",
+            "MediaSources",
+            "Size",
+            "Container",
+            "RunTimeTicks",
+            "Bitrate",
+        ] {
+            assert!(keys.contains(key), "missing {key}");
+        }
+    }
+
+    #[test]
+    fn series_search_includes_reference_search_fields_without_chapters() {
+        let keys = projection_keys(ItemProjection::Search, Some("Chapters"), "Series", true);
+        assert!(keys.contains("ProviderIds"));
+        assert!(keys.contains("RunTimeTicks"));
+        assert!(!keys.contains("Chapters"));
+    }
+
+    #[test]
+    fn detail_projection_keeps_emby_core_rating_fields_without_requesting_them() {
+        let keys = projection_keys(ItemProjection::Detail, Some("ShareLevel"), "Movie", true);
+        for key in [
+            "CommunityRating",
+            "CriticRating",
+            "OfficialRating",
+            "ProductionLocations",
+        ] {
+            assert!(keys.contains(key), "missing {key}");
+        }
+    }
+
+    #[test]
+    fn person_detail_projection_does_not_leak_generic_media_fields() {
+        let keys = projection_keys(ItemProjection::Detail, None, "Person", true);
+        for key in [
+            "DateModified",
+            "SortName",
+            "ForcedSortName",
+            "Overview",
+            "PremiereDate",
+            "ProductionLocations",
+            "ProductionYear",
+            "PresentationUniqueKey",
+            "ProviderIds",
+        ] {
+            assert!(keys.contains(key), "missing person detail key {key}");
+        }
+        for key in ["Chapters", "MediaSources", "MediaStreams", "Path", "People"] {
+            assert!(!keys.contains(key), "leaked media detail key {key}");
+        }
     }
 }

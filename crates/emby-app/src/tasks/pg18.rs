@@ -15,7 +15,7 @@ use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, coop};
 use tokio::time::timeout;
 
 use super::tests::{settlement_sqlstate, task_test_config};
@@ -2133,9 +2133,14 @@ async fn claim_batch_run(
     Ok(run)
 }
 
-// There is no await between the two receiver checks. Drop the waiting receiver
-// synchronously when the first permit sends its command.
-fn drop_receiver_on_first_send(mut commands: mpsc::Receiver<TaskCommand>) {
+async fn arrange_receiver_drop(mut commands: mpsc::Receiver<TaskCommand>, close_on_send: bool) {
+    if !close_on_send {
+        drop(commands);
+        return;
+    }
+
+    // There is no await between the two receiver checks. Drop the waiting
+    // receiver synchronously when the first permit sends its command.
     struct DropOnSend(Mutex<Option<mpsc::Receiver<TaskCommand>>>);
 
     impl std::task::Wake for DropOnSend {
@@ -2144,11 +2149,41 @@ fn drop_receiver_on_first_send(mut commands: mpsc::Receiver<TaskCommand>) {
         }
     }
 
+    // Reproduce a depleted budget at registration. Bound the loop by
+    // Tokio's u8 budget so an unconstrained test fails instead of spinning.
+    for _ in 0..u8::MAX {
+        if !coop::has_budget_remaining() {
+            break;
+        }
+        coop::consume_budget().await;
+    }
+    assert!(!coop::has_budget_remaining());
+
     let receiver = Arc::new(DropOnSend(Mutex::new(None)));
     let waker = std::task::Waker::from(receiver.clone());
     let mut cx = std::task::Context::from_waker(&waker);
-    assert!(commands.poll_recv(&mut cx).is_pending());
+    // With no cooperative budget, recv can yield before installing our waker.
+    // Exempt just the one poll that registers it on the empty channel.
+    let recv = coop::unconstrained(commands.recv());
+    assert!(std::pin::pin!(recv).poll(&mut cx).is_pending());
     *lock_unpoisoned(&receiver.0) = Some(commands);
+}
+
+async fn pause_before_locked_retry(
+    service: &TaskService,
+    blocker_pid: i32,
+    key: &str,
+    started_at: DateTime<Utc>,
+) -> anyhow::Result<oneshot::Sender<()>> {
+    // A retry temporarily removes its guard from the map. Pause the next pass
+    // so the pending-run check observes the retained entry between attempts.
+    let (retry_ready, resume) = service.arm_retry_worker_gate();
+    timeout(SUPERVISOR_TIMEOUT, retry_ready).await??;
+    assert!(!tasks::has_blocked_lock_waiter(service.db(), blocker_pid).await?);
+    assert_eq!(assert_running_task(service, key).await?, started_at);
+    assert_eq!(service.pending_undelivered_count(), 1);
+    assert!(service.has_pending_run(key, started_at));
+    Ok(resume)
 }
 
 async fn check_closed_receiver_batch(
@@ -2173,33 +2208,26 @@ async fn check_closed_receiver_batch(
     let blocker = emby_db::begin_tx(service.db()).await?;
     assert!(tasks::lock_task_by_key_tx(&blocker, key_a).await?);
     let blocker_pid = blocker.backend_pid().await?;
-    if close_on_send {
-        drop_receiver_on_first_send(commands);
-        assert!(!service.sender().is_closed());
-    } else {
-        drop(commands);
-    }
+    // Hold the pool's other connection until the batch is dropped. The row lock
+    // alone cannot suspend a NOWAIT settlement.
+    let spare = emby_db::begin_tx(service.db()).await?;
+    arrange_receiver_drop(commands, close_on_send).await;
+    assert_eq!(service.sender().is_closed(), !close_on_send);
 
     let mut batch = Box::pin(service.enqueue_or_settle_batch(vec![run_a, run_b], permits));
     assert!(futures_util::poll!(&mut batch).is_pending());
     assert!(service.sender().is_closed());
+    assert_eq!(service.settlement_attempt_count(), 1);
     assert_eq!(service.pending_undelivered_count(), 2);
     assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
     drop(batch);
     assert_eq!(service.pending_undelivered_count(), 2);
     assert!(service.has_pending_run(key_a, started_a));
     assert!(service.has_pending_run(key_b, started_b));
+    spare.rollback().await?;
 
     wait_for_unblocked_run(&service, key_b, started_b).await?;
-    // A retry temporarily removes its guard from the map. Pause the next pass
-    // so the pending-run check observes the retained entry between attempts.
-    let (retry_ready, resume_retry) = service.arm_retry_worker_gate();
-    timeout(SUPERVISOR_TIMEOUT, retry_ready).await??;
-    assert!(!tasks::has_blocked_lock_waiter(service.db(), blocker_pid).await?);
-    assert_eq!(assert_running_task(&service, key_a).await?, started_a);
-    assert_eq!(service.pending_undelivered_count(), 1);
-    assert!(service.has_pending_run(key_a, started_a));
-
+    let resume_retry = pause_before_locked_retry(&service, blocker_pid, key_a, started_a).await?;
     blocker.rollback().await?;
     resume_and_drain_settlements(&service, resume_retry).await;
     let result = terminal_result(&state, &service, key_a).await?;
@@ -2213,7 +2241,7 @@ async fn check_closed_receiver_batch(
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn closed_receiver_batch_registers_all_runs_before_first_settlement_await()
 -> anyhow::Result<()> {
-    with_lock_test_tasks(6, async |state, key_a, key_b| {
+    with_lock_test_tasks(2, async |state, key_a, key_b| {
         check_closed_receiver_batch(state.clone(), key_a, key_b, false).await?;
         check_closed_receiver_batch(state, key_a, key_b, true).await
     })

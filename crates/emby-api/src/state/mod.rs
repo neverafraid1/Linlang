@@ -1,5 +1,6 @@
 //! Extended application state for emby-api, wrapping AppState with TranscodeManager.
 
+pub(crate) mod branding;
 mod image_scheduler;
 pub(crate) use image_scheduler::*;
 mod sessions;

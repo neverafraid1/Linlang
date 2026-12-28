@@ -355,7 +355,7 @@ pub(super) async fn refresh_library_config(
         .await?
         .ok_or_else(|| ApiError::NotFound("Library unavailable".into()))?;
     let options =
-        crate::routes::system::effective_library_options(&library.options, &library.r#type);
+        emby_core::library_options::effective_library_options(&library.options, &library.r#type);
     let mut cfg = metadata_provider_config(state, &options).await?;
     cfg.library_name = Some(library.name);
     Ok((options, cfg))
@@ -410,7 +410,7 @@ pub(super) async fn item_library_options(
 
     Ok(library
         .map(|(options, collection_type)| {
-            crate::routes::system::effective_library_options(&options, &collection_type)
+            emby_core::library_options::effective_library_options(&options, &collection_type)
         })
         .unwrap_or_else(|| json!({})))
 }

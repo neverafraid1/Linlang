@@ -1,9 +1,7 @@
 //! Pixel operations for resolved image plans. Each render owns its resize buffers.
 
-use super::plan::{DEFAULT_JPEG_QUALITY, RenderImageFormat, RenderPlan, ResizeGeometry};
-use super::{
-    format_from_content_type, format_to_mime, library_fallback_primary_image_tag, stable_tag,
-};
+use crate::image_store::format_from_content_type;
+use emby_catalog::{libraries::library_fallback_primary_image_tag, presentation::stable_tag};
 use emby_metadata::images::decode_image_with_limits;
 use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
 use image::{
@@ -11,7 +9,94 @@ use image::{
 };
 use std::io::Cursor;
 
-pub(super) fn resize_dynamic_image(
+pub const DEFAULT_JPEG_QUALITY: u8 = 90;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderImageFormat {
+    Jpeg,
+    Png,
+    WebP,
+}
+
+impl RenderImageFormat {
+    pub fn from_request(requested: Option<&str>, source_mime: &str) -> Self {
+        requested
+            .and_then(|value| Self::from_extension(&value.trim().to_ascii_lowercase()))
+            .or_else(|| Self::from_source_mime(source_mime))
+            .unwrap_or(Self::Jpeg)
+    }
+
+    pub fn from_source_mime(source_mime: &str) -> Option<Self> {
+        format_from_content_type(source_mime).and_then(Self::from_extension)
+    }
+
+    fn from_extension(extension: &str) -> Option<Self> {
+        match extension {
+            "jpg" | "jpeg" => Some(Self::Jpeg),
+            "png" => Some(Self::Png),
+            "webp" => Some(Self::WebP),
+            _ => None,
+        }
+    }
+
+    pub fn mime(self) -> &'static str {
+        match self {
+            Self::Jpeg => "image/jpeg",
+            Self::Png => "image/png",
+            Self::WebP => "image/webp",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpg",
+            Self::Png => "png",
+            Self::WebP => "webp",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeGeometry {
+    Fit { width: u32, height: u32 },
+    Fill { width: u32, height: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderPlan {
+    Original,
+    EncodeOnly {
+        format: RenderImageFormat,
+        jpeg_quality: Option<u8>,
+    },
+    Resize {
+        geometry: ResizeGeometry,
+        format: RenderImageFormat,
+        jpeg_quality: Option<u8>,
+    },
+}
+
+impl RenderPlan {
+    pub fn output_mime(self, original: &'static str) -> &'static str {
+        match self {
+            Self::Original => original,
+            Self::EncodeOnly { format, .. } | Self::Resize { format, .. } => format.mime(),
+        }
+    }
+}
+
+pub fn format_to_mime(format: &str) -> &'static str {
+    match format.to_lowercase().as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        _ => "image/jpeg",
+    }
+}
+
+pub fn resize_dynamic_image(
     src: DynamicImage,
     geometry: ResizeGeometry,
 ) -> Result<DynamicImage, ImageError> {
@@ -54,7 +139,7 @@ fn composite_over_black(image: &DynamicImage) -> RgbImage {
     })
 }
 
-pub(super) fn encode_dynamic_image(
+pub fn encode_dynamic_image(
     image: &DynamicImage,
     format: RenderImageFormat,
     jpeg_quality: Option<u8>,
@@ -83,7 +168,7 @@ pub(super) fn encode_dynamic_image(
     Ok((output, format.mime()))
 }
 
-pub(super) fn render_dynamic_image_with_plan(
+pub fn render_dynamic_image_with_plan(
     image: DynamicImage,
     plan: RenderPlan,
 ) -> Result<(Vec<u8>, &'static str), ImageError> {
@@ -105,7 +190,7 @@ pub(super) fn render_dynamic_image_with_plan(
     }
 }
 
-pub(super) fn render_bytes_with_plan(
+pub fn render_bytes_with_plan(
     source: Vec<u8>,
     source_mime: &str,
     plan: RenderPlan,
@@ -121,7 +206,7 @@ pub(super) fn render_bytes_with_plan(
     render_dynamic_image_with_plan(image, plan)
 }
 
-pub(super) fn build_library_placeholder_image(library_id: i64) -> DynamicImage {
+pub fn build_library_placeholder_image(library_id: i64) -> DynamicImage {
     let tag = library_fallback_primary_image_tag(library_id);
     let bytes = tag.as_bytes();
     let width = 512;
@@ -154,7 +239,7 @@ pub(super) fn build_library_placeholder_image(library_id: i64) -> DynamicImage {
     DynamicImage::ImageRgba8(img)
 }
 
-pub(super) fn build_person_placeholder_image(seed: &str) -> DynamicImage {
+pub fn build_person_placeholder_image(seed: &str) -> DynamicImage {
     let tag = stable_tag(seed);
     let bytes = tag.as_bytes();
     let width = 300;

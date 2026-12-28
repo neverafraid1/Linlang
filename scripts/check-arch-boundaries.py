@@ -2489,7 +2489,7 @@ CATALOG_PLAYBACK_MODULES = {
     "videos", "media_info", "subtitles", "encoding", "direct_link", "range", "playback_reporting",
     "scrobble", "users", "devices", "cover_generator", "image_store", "media_read", "bif",
     "item_dto", "library_helpers", "resource_ids", "smart_collections", "track_selection",
-    "user_helpers", "media_io", "catalog",
+    "user_helpers", "media_io", "catalog", "artwork", "session", "delivery", "activity", "encoder",
 }
 
 
@@ -2503,6 +2503,8 @@ def cleanup_wave(key: str) -> str:
 
     package, module = parts[:2]
     domain = module.removeprefix("routes::").split("::")[0]
+    if package == "emby-api" and module == "state::branding":
+        return "W3"
     if ((package == "emby-db" and module.startswith("repo::tasks"))
             or (package == "linlang-server" and domain == "scheduled_tasks")
             or parts[:3] == ["linlang-server", "workers", "start_scheduled_task_runner"]

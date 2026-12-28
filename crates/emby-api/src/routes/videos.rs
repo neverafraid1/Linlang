@@ -27,11 +27,6 @@ pub fn router() -> Router<ApiState> {
             "/Videos/{id}/AlternateSources/Delete",
             post(remove_alternate_sources),
         )
-        // ActiveEncodings DELETE 已合并到 streaming.rs
-        .route(
-            "/Videos/ActiveEncodings/Delete",
-            post(crate::routes::streaming::cancel_active_encodings_handler),
-        )
 }
 
 #[derive(Deserialize, Default)]

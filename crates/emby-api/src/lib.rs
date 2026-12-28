@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 
 pub mod access;
+mod artwork;
 mod catalog;
 mod delivery;
 mod encoder;
@@ -12,9 +13,12 @@ pub(crate) mod media_io;
 pub mod middleware;
 pub mod query;
 mod range;
+mod ratings;
 pub mod router;
 pub mod routes;
+mod session;
 pub mod state;
+mod subtitles;
 
 pub use emby_app::types::{BackupStatus, EMBY_COMPAT_VERSION, ServerControl, emby_date};
 pub use emby_app::user_helpers;

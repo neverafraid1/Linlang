@@ -13,7 +13,7 @@ use emby_app::runtime::WsMessage;
 use emby_playback::progress::PlaybackProgressUpdate;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use uuid::Uuid;
 
@@ -29,12 +29,6 @@ use emby_dto::session::{PlaybackProgressInfo, QueueItem};
 use emby_playback::PlaybackReportKind;
 
 pub(crate) use emby_app::types::EMBY_COMPAT_VERSION;
-pub(super) const SESSION_STATE_KEY: &str = "LinlangSessionState";
-pub(super) const PLAY_QUEUE_STATE_KEY: &str = "PlayQueue";
-pub(super) const ADDITIONAL_USERS_STATE_KEY: &str = "AdditionalUsers";
-pub(super) const PLAYER_STATE_KEY: &str = "PlayerState";
-pub(super) const CURRENT_PLAYLIST_ITEM_ID_KEY: &str = "CurrentPlaylistItemId";
-
 mod api_keys;
 mod control;
 mod playstate;
@@ -48,7 +42,7 @@ use control::*;
 use playstate::*;
 use runtime::*;
 
-pub(crate) use runtime::{load_now_playing_items, session_player_state, subscribe_sessions};
+use crate::session::*;
 
 pub fn router() -> Router<ApiState> {
     Router::new()
@@ -115,14 +109,6 @@ pub fn router() -> Router<ApiState> {
             "/Users/{user_id}/Items/{id}/UserData",
             post(update_user_data),
         )
-}
-
-pub(super) fn stable_numeric_id(value: &str) -> i64 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    value.hash(&mut h);
-    (h.finish() & 0x7fff_ffff) as i64
 }
 
 pub(super) fn canonical_session_id(value: &str) -> String {

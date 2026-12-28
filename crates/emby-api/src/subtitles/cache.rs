@@ -86,7 +86,7 @@ async fn read_bounded_subtitle_bytes(path: &str) -> ApiResult<Vec<u8>> {
     Ok(data)
 }
 
-pub(super) async fn read_subtitle_payload(
+pub(crate) async fn read_subtitle_payload(
     path: &str,
     request: SubtitleRequest,
 ) -> ApiResult<(Vec<u8>, &'static str)> {

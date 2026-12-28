@@ -1,4 +1,9 @@
 use super::*;
+use crate::subtitles::{
+    extract_embedded_subtitle_to_cache, is_text_subtitle_stream, read_subtitle_payload,
+    subtitle_output_format,
+};
+use emby_media::subtitle::{HlsSubtitleSegment as HlsSubtitleWindow, apply_subtitle_window};
 use std::time::Duration;
 
 #[test]

@@ -3065,8 +3065,9 @@ path = "external.rs"
                     self.assertGreater(count, 0, site)
         for symbol in ("parse_user_uuid", "require_user_scope"):
             self.assertNotIn(f"sessions / users / {symbol}", snapshot["route_edges"])
+        self.assertTrue(snapshot["state_uses"])
         for section in ("state_uses", "route_edges"):
-            self.assertTrue(snapshot[section])
+            self.assertIsInstance(snapshot[section], dict)
             for key, entry in snapshot[section].items():
                 self.assertGreater(entry["count"], 0, key)
                 self.assertTrue(entry["wave"], key)

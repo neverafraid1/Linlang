@@ -37,8 +37,8 @@ use uuid::Uuid;
 
 use crate::access::require_admin;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::routes::sessions::load_now_playing_items;
 use crate::state::ApiState;
+use emby_app::sessions::load_now_playing_items;
 
 #[derive(Clone)]
 struct ReportState {
@@ -702,7 +702,7 @@ async fn emby_session_list(
     require_admin(&auth)?;
     let rows = state.active_sessions_snapshot().await?;
     let (user_names, image_tags) = load_user_lookup(&state.db).await?;
-    let items_map = load_now_playing_items(&state, &rows).await?;
+    let items_map = load_now_playing_items(&state.db, &rows).await?;
     let now = Utc::now();
 
     let payload: Vec<Value> = rows
@@ -740,7 +740,7 @@ async fn emby_session_list(
                 .get("IconUrl")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
-            let play_state = crate::routes::sessions::session_player_state(&s);
+            let play_state = crate::session::session_player_state(&s);
             let transcoding_info = Some(s.device_id.as_str())
                 .filter(|d| !d.trim().is_empty())
                 .and_then(|dev_id| {

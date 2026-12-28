@@ -3,7 +3,9 @@
 //! Supports conversion between SRT, ASS/SSA, and WebVTT formats.
 //! All conversions preserve timestamps and text content.
 
+mod timing;
 use crate::error::{MediaError, MediaResult};
+pub use timing::{SubtitleWindow, apply_subtitle_window, apply_vtt_timestamp_map};
 
 use crate::command::HlsClock;
 

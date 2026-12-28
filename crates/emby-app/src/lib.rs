@@ -7,6 +7,7 @@ pub use error::{AppError, AppResult};
 
 pub use emby_catalog::access;
 pub mod activity;
+pub mod artwork;
 pub mod backup;
 pub mod bif;
 pub mod clouddrive;
@@ -23,6 +24,7 @@ pub mod playback_reporting;
 pub mod posterizarr;
 pub mod resource_ids;
 pub mod scrobble;
+pub mod sessions;
 pub mod smart_collections;
 pub mod tasks;
 pub mod temp_file;

@@ -9,7 +9,7 @@ use emby_db::repo::images;
 use std::io::{self, ErrorKind};
 use std::sync::Arc;
 
-pub(super) async fn list_item_images(
+pub(crate) async fn list_item_images(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
@@ -161,7 +161,7 @@ pub(super) async fn image_info_dimensions(row: &ImageRow) -> Option<(i32, i32)> 
 }
 
 #[derive(Deserialize)]
-pub(super) struct ItemImagePath {
+pub(crate) struct ItemImagePath {
     id: String,
     image_type: String,
     #[serde(default)]
@@ -173,7 +173,7 @@ pub(super) struct ItemImagePath {
     // Emby also sends playback percentages and unplayed counts, which we ignore.
 }
 
-pub(super) async fn serve_item_image(
+pub(crate) async fn serve_item_image(
     method: Method,
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,

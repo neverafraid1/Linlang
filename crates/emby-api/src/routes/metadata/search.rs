@@ -39,7 +39,7 @@ pub(super) async fn get_remote_search_image(
         Some(url) if !url.trim().is_empty() => url,
         _ => return (StatusCode::BAD_REQUEST, "ImageUrl required").into_response(),
     };
-    crate::routes::images::proxy_remote_image_response(&state, &url).await
+    crate::artwork::proxy_remote_image_response(&state, &url).await
 }
 
 pub(super) async fn search_remote(

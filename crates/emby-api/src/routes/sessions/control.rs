@@ -229,23 +229,6 @@ pub(super) fn normalize_enum_value(value: &str) -> String {
         .collect()
 }
 
-pub(super) fn json_field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
-    value
-        .as_object()?
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value)
-}
-
-pub(super) fn json_string(value: Option<&Value>) -> Option<String> {
-    match value? {
-        Value::String(value) => (!value.is_empty()).then(|| value.clone()),
-        Value::Number(value) => Some(value.to_string()),
-        Value::Bool(value) => Some(value.to_string()),
-        _ => None,
-    }
-}
-
 pub(super) fn json_i64(value: Option<&Value>) -> Option<i64> {
     match value? {
         Value::Number(value) => value
@@ -279,35 +262,6 @@ pub(super) fn json_bool(value: Option<&Value>) -> Option<bool> {
             _ => None,
         },
         _ => None,
-    }
-}
-
-pub(super) fn json_string_vec(value: Option<&Value>) -> Vec<String> {
-    match value {
-        Some(Value::Array(values)) => values
-            .iter()
-            .filter_map(|value| json_string(Some(value)))
-            .collect(),
-        Some(Value::String(value)) => value
-            .split(',')
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// Unlike capability lists, playlist IDs are positional. Empty slots must
-/// survive parsing, JSON storage and reading the queue back.
-pub(super) fn playlist_id_slots(value: Option<&Value>) -> Vec<String> {
-    match value {
-        Some(Value::Array(ids)) => ids
-            .iter()
-            .map(|id| json_string(Some(id)).unwrap_or_default())
-            .collect(),
-        Some(Value::String(ids)) => ids.split(',').map(|id| id.trim().to_owned()).collect(),
-        _ => Vec::new(),
     }
 }
 

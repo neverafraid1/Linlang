@@ -1,83 +1,17 @@
 //! Resolve the representation before opening or decoding the source image.
 
-use super::{ImageQuery, format_from_content_type, quoted_etag};
+use super::{ImageQuery, quoted_etag};
 use crate::middleware::etag::if_none_match_matches;
 use axum::{
     body::Body,
     http::{HeaderMap, StatusCode, header},
     response::Response,
 };
+use emby_app::artwork::{DEFAULT_JPEG_QUALITY, RenderImageFormat, RenderPlan, ResizeGeometry};
 use sha2::{Digest, Sha256};
 
 pub(super) const IMAGE_CACHE_CONTROL_IMMUTABLE: &str = "public, max-age=31536000, immutable";
 pub(super) const IMAGE_CACHE_CONTROL_REVALIDATE: &str = "public, max-age=0, must-revalidate";
-pub(super) const DEFAULT_JPEG_QUALITY: u8 = 90;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RenderImageFormat {
-    Jpeg,
-    Png,
-    WebP,
-}
-
-impl RenderImageFormat {
-    pub(super) fn from_request(requested: Option<&str>, source_mime: &str) -> Self {
-        requested
-            .and_then(|value| Self::from_extension(&value.trim().to_ascii_lowercase()))
-            .or_else(|| Self::from_source_mime(source_mime))
-            .unwrap_or(Self::Jpeg)
-    }
-
-    pub(super) fn from_source_mime(source_mime: &str) -> Option<Self> {
-        format_from_content_type(source_mime).and_then(Self::from_extension)
-    }
-
-    fn from_extension(extension: &str) -> Option<Self> {
-        match extension {
-            "jpg" | "jpeg" => Some(Self::Jpeg),
-            "png" => Some(Self::Png),
-            "webp" => Some(Self::WebP),
-            _ => None,
-        }
-    }
-
-    pub(super) fn mime(self) -> &'static str {
-        match self {
-            Self::Jpeg => "image/jpeg",
-            Self::Png => "image/png",
-            Self::WebP => "image/webp",
-        }
-    }
-
-    pub(super) fn extension(self) -> &'static str {
-        match self {
-            Self::Jpeg => "jpg",
-            Self::Png => "png",
-            Self::WebP => "webp",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ResizeGeometry {
-    Fit { width: u32, height: u32 },
-    Fill { width: u32, height: u32 },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RenderPlan {
-    Original,
-    EncodeOnly {
-        format: RenderImageFormat,
-        jpeg_quality: Option<u8>,
-    },
-    Resize {
-        geometry: ResizeGeometry,
-        format: RenderImageFormat,
-        jpeg_quality: Option<u8>,
-    },
-}
-
 pub(super) fn query_has_dimension_bounds(q: &ImageQuery) -> bool {
     [q.width, q.height, q.max_width, q.max_height]
         .into_iter()

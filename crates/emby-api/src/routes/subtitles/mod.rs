@@ -1,20 +1,18 @@
 //! SubtitleService route handlers.
 
 mod attachments;
-mod cache;
-mod extraction;
 mod management;
 mod provider;
-mod timing;
 
 use attachments::*;
-use cache::*;
-use extraction::*;
 use management::*;
 use provider::*;
-use timing::*;
 
 use crate::error::{ApiError, ApiResult};
+use crate::subtitles::{
+    SubtitleRequest, cached_extraction, extraction_command, match_media_source,
+    serve_resolved_subtitle, subtitle_io_error_response,
+};
 use axum::{
     Json, Router,
     body::Body,
@@ -24,25 +22,12 @@ use axum::{
     routing::{delete, get, post},
 };
 use emby_app::runtime::non_empty_config_value;
-use emby_core::concurrency::lock_unpoisoned;
-pub(super) use emby_media::subtitle::HlsSubtitleSegment as HlsSubtitleWindow;
 use emby_media::{
     command::HlsClock,
-    process::media_command,
-    strm::redact_media_urls_in_text,
-    subtitle::{
-        IndexedSubtitleCues, SubtitleFormat, convert_file, embedded_delivery_extension,
-        format_vtt_timestamp, subtitle_mime,
-    },
+    subtitle::{SubtitleWindow, subtitle_mime},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-    sync::{Arc, LazyLock, Mutex as StdMutex},
-    time::SystemTime,
-};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
@@ -121,43 +106,6 @@ struct SubtitleStreamQuery {
         deserialize_with = "crate::query::empty_i64_as_none"
     )]
     vtt_timestamp_map: Option<i64>,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct SubtitleWindow {
-    start_ticks: Option<i64>,
-    end_ticks: Option<i64>,
-    copy_timestamps: bool,
-    vtt_time_map_mpegts: Option<u64>,
-}
-
-pub(super) enum SubtitleRequest {
-    Direct {
-        format: String,
-        window: SubtitleWindow,
-    },
-    Hls(HlsSubtitleWindow),
-}
-
-impl SubtitleRequest {
-    fn format(&self) -> &str {
-        match self {
-            Self::Direct { format, .. } => format,
-            Self::Hls(_) => "vtt",
-        }
-    }
-
-    fn render_direct(
-        format: String,
-        window: SubtitleWindow,
-        path: &str,
-        data: Vec<u8>,
-    ) -> ApiResult<(Vec<u8>, &'static str)> {
-        let data = convert_file(data, path, &format)?;
-        let data = apply_subtitle_window(data, &format, window);
-        let data = apply_vtt_timestamp_map(data, &format, window);
-        Ok((data, subtitle_mime(&format)))
-    }
 }
 
 impl SubtitleStreamQuery {
@@ -265,72 +213,6 @@ async fn serve_subtitle(
         window,
     };
     serve_resolved_subtitle(state, &row, source, index, request, include_body).await
-}
-
-pub(super) async fn serve_resolved_subtitle(
-    state: &ApiState,
-    row: &emby_db::models::MediaItemRow,
-    source: Option<&Value>,
-    index: i32,
-    request: SubtitleRequest,
-    include_body: bool,
-) -> Response {
-    let path = match resolve_subtitle_path(state, row, source, index, request.format()).await {
-        Ok(path) => path,
-        Err(error) => return error.into_response(),
-    };
-    serve_subtitle_file(&path, request, include_body).await
-}
-
-pub(super) async fn serve_subtitle_file(
-    path: &str,
-    request: SubtitleRequest,
-    include_body: bool,
-) -> Response {
-    let (data, mime) = match read_subtitle_payload(path, request).await {
-        Ok(payload) => payload,
-        Err(ApiError::IoError(error)) => {
-            return subtitle_io_error_response(path, "Subtitle file not found", error);
-        }
-        Err(error) => return error.into_response(),
-    };
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, mime)
-        .header(header::CONTENT_LENGTH, data.len())
-        .body(if include_body {
-            Body::from(data)
-        } else {
-            Body::empty()
-        })
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-}
-
-pub(super) fn selected_media_source<'a>(
-    media_sources: &'a Value,
-    canonical_primary_id: &str,
-    requested_id: &str,
-) -> Option<&'a Value> {
-    let sources = media_sources.as_array()?;
-    sources
-        .iter()
-        .find(|source| source.get("Id").and_then(Value::as_str) == Some(requested_id))
-        .or_else(|| {
-            (requested_id == canonical_primary_id)
-                .then(|| sources.first())
-                .flatten()
-        })
-}
-
-/// The canonical ID is valid even if no independent source JSON was persisted.
-pub(super) fn match_media_source<'a>(
-    sources: &'a Value,
-    item_id: i64,
-    requested: &str,
-) -> Option<Option<&'a Value>> {
-    let primary = format!("mediasource_{item_id}");
-    let source = selected_media_source(sources, &primary, requested);
-    (source.is_some() || requested == primary).then_some(source)
 }
 
 /// Boolean form for callers that only validate a source identifier.

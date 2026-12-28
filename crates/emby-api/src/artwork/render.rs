@@ -6,17 +6,6 @@ use std::io::{self, ErrorKind};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
-pub(crate) fn format_to_mime(format: &str) -> &'static str {
-    match format.to_lowercase().as_str() {
-        "jpg" | "jpeg" => "image/jpeg",
-        "png" => "image/png",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "bmp" => "image/bmp",
-        _ => "image/jpeg",
-    }
-}
-
 pub(super) fn quoted_etag(tag: &str) -> String {
     format!("\"{tag}\"")
 }
@@ -189,15 +178,6 @@ pub(super) fn shared_render_error_response(path: &str, error: SharedRenderError)
         SharedRenderError::InvalidData(message) | SharedRenderError::Failed(message) => {
             tracing::warn!(path, error = %message, "Cannot render image");
             (StatusCode::INTERNAL_SERVER_ERROR, "Failed to render image").into_response()
-        }
-    }
-}
-
-impl RenderPlan {
-    pub(super) fn output_mime(self, original: &'static str) -> &'static str {
-        match self {
-            Self::Original => original,
-            Self::EncodeOnly { format, .. } | Self::Resize { format, .. } => format.mime(),
         }
     }
 }

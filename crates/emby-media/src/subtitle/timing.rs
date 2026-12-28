@@ -1,6 +1,14 @@
-use super::*;
+use super::format_vtt_timestamp;
 
-pub(super) fn apply_vtt_timestamp_map(
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SubtitleWindow {
+    pub start_ticks: Option<i64>,
+    pub end_ticks: Option<i64>,
+    pub copy_timestamps: bool,
+    pub vtt_time_map_mpegts: Option<u64>,
+}
+
+pub fn apply_vtt_timestamp_map(
     data: Vec<u8>,
     requested_format: &str,
     window: SubtitleWindow,
@@ -69,7 +77,7 @@ struct SubtitleTimestampShape {
     fraction_digits: usize,
 }
 
-pub(super) fn apply_subtitle_window(
+pub fn apply_subtitle_window(
     data: Vec<u8>,
     requested_format: &str,
     window: SubtitleWindow,

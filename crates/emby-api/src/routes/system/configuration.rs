@@ -663,7 +663,7 @@ pub(super) async fn update_configuration(
     )
     .await?;
     if staged.branding_updated {
-        crate::routes::misc::invalidate_branding_cache(&state);
+        crate::state::branding::invalidate_branding_cache(&state);
     }
 
     staged.apply_live_limits(&state)?;

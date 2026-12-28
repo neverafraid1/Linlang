@@ -60,7 +60,7 @@ pub(super) async fn serve_user_image(
             let mime = img
                 .format
                 .as_deref()
-                .map(crate::routes::images::format_to_mime)
+                .map(emby_app::artwork::format_to_mime)
                 .unwrap_or("image/jpeg");
             let mut builder = axum::response::Response::builder()
                 .status(StatusCode::OK)

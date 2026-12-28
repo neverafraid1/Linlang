@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) async fn resolve_subtitle_path(
+pub(crate) async fn resolve_subtitle_path(
     state: &ApiState,
     row: &emby_db::models::MediaItemRow,
     source: Option<&Value>,
@@ -42,7 +42,7 @@ pub(super) async fn resolve_subtitle_path(
     Ok(path.to_string_lossy().into_owned())
 }
 
-pub(super) async fn extract_embedded_subtitle_to_cache(
+pub(crate) async fn extract_embedded_subtitle_to_cache(
     state: &ApiState,
     row: &emby_db::models::MediaItemRow,
     index: i32,
@@ -98,7 +98,7 @@ pub(super) async fn extract_embedded_subtitle_to_cache(
     .await
 }
 
-pub(super) fn is_text_subtitle_stream(stream: &Value) -> bool {
+pub(crate) fn is_text_subtitle_stream(stream: &Value) -> bool {
     stream
         .get("Codec")
         .and_then(Value::as_str)
@@ -106,7 +106,7 @@ pub(super) fn is_text_subtitle_stream(stream: &Value) -> bool {
         .is_some()
 }
 
-pub(super) fn subtitle_output_format(
+pub(crate) fn subtitle_output_format(
     format: &str,
 ) -> ApiResult<(&'static str, &'static str, &'static str)> {
     SubtitleFormat::from_extension(format)
@@ -114,7 +114,7 @@ pub(super) fn subtitle_output_format(
         .ok_or_else(|| ApiError::ValidationError(format!("Unsupported subtitle format: {format}")))
 }
 
-pub(super) fn subtitle_io_error_response(
+pub(crate) fn subtitle_io_error_response(
     path: &str,
     not_found_message: &'static str,
     error: std::io::Error,
@@ -128,7 +128,7 @@ pub(super) fn subtitle_io_error_response(
     )
 }
 
-pub(super) fn extraction_command(state: &ApiState) -> tokio::process::Command {
+pub(crate) fn extraction_command(state: &ApiState) -> tokio::process::Command {
     let mut command = media_command(&state.config.ffmpeg_path);
     command
         .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"])
@@ -136,7 +136,7 @@ pub(super) fn extraction_command(state: &ApiState) -> tokio::process::Command {
     command
 }
 
-pub(super) async fn cached_extraction(
+pub(crate) async fn cached_extraction(
     state: &ApiState,
     row: &emby_db::models::MediaItemRow,
     folder: &str,

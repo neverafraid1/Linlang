@@ -11,7 +11,7 @@ mod policy;
 mod progressive;
 mod resolve;
 
-pub(crate) use active_encodings::*;
+use active_encodings::*;
 use bif::*;
 use hls_manifest::*;
 use hls_playlist::*;
@@ -31,7 +31,7 @@ use axum::{
     extract::{ConnectInfo, Extension, OriginalUri, Path, Query, RawQuery, State},
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use emby_media::{
     command::{HlsClock, TranscodeParams},
@@ -48,8 +48,8 @@ use crate::media_io::container_to_mime;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::range::RangePlan;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
-use crate::routes::subtitles::{self, SubtitleRequest};
 use crate::state::ApiState;
+use crate::subtitles::{self, SubtitleRequest};
 
 fn query_token(auth: &AuthenticatedUser) -> String {
     urlencoding::encode(&auth.token).into_owned()
@@ -129,6 +129,10 @@ pub fn router() -> Router<ApiState> {
             get(stream_container).head(stream_container_head),
         )
         // Active encodings
+        .route(
+            "/Videos/ActiveEncodings/Delete",
+            post(cancel_active_encodings_handler),
+        )
         .route(
             "/Videos/ActiveEncodings",
             get(list_active_encodings)

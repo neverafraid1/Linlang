@@ -17,12 +17,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use crate::access::{emby_object_ref_error, parse_emby_query_user_id};
+use crate::artwork::{ImageQuery, StoredImageOutcome, serve_person_image, serve_stored_image_row};
 use crate::catalog::params::{catalog_cache_key_fragment, empty_items_value, favorite_filter};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::parse_optional_parent_id;
-use crate::routes::images::{
-    ImageQuery, StoredImageOutcome, serve_person_image, serve_stored_image_row,
-};
 use crate::state::ApiState;
 use emby_catalog::taxonomy::{
     genre_base_item, genre_detail_item, genre_primary_tags, taxonomy_detail_item, taxonomy_id,

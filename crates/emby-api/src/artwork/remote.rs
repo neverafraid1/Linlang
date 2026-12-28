@@ -67,7 +67,7 @@ async fn delete_owned_image(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) async fn upload_image(
+pub(crate) async fn upload_image(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, image_type)): Path<(String, String)>,
@@ -76,7 +76,7 @@ pub(super) async fn upload_image(
     save_uploaded_image(&state, &auth, &id, &image_type, None, body).await
 }
 
-pub(super) async fn upload_image_by_index(
+pub(crate) async fn upload_image_by_index(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, image_type, index)): Path<(String, String, i32)>,
@@ -85,7 +85,7 @@ pub(super) async fn upload_image_by_index(
     save_uploaded_image(&state, &auth, &id, &image_type, Some(index), body).await
 }
 
-pub(super) async fn delete_image(
+pub(crate) async fn delete_image(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, image_type)): Path<(String, String)>,
@@ -93,7 +93,7 @@ pub(super) async fn delete_image(
     delete_owned_image(&state, &auth, &id, &image_type, None).await
 }
 
-pub(super) async fn delete_image_by_index(
+pub(crate) async fn delete_image_by_index(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, image_type, index)): Path<(String, String, i32)>,
@@ -101,7 +101,7 @@ pub(super) async fn delete_image_by_index(
     delete_owned_image(&state, &auth, &id, &image_type, Some(index)).await
 }
 
-pub(super) async fn delete_image_post(
+pub(crate) async fn delete_image_post(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, image_type)): Path<(String, String)>,
@@ -110,7 +110,7 @@ pub(super) async fn delete_image_post(
     delete_owned_image(&state, &auth, &id, &image_type, q.index).await
 }
 
-pub(super) async fn update_image_index(
+pub(crate) async fn update_image_index(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, image_type, index)): Path<(String, String, i32)>,
@@ -137,7 +137,7 @@ pub(super) async fn update_image_index(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) async fn update_image_from_url(
+pub(crate) async fn update_image_from_url(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, image_type, index)): Path<(String, String, i32)>,
@@ -417,7 +417,7 @@ pub(super) async fn clear_taxonomy_auto_image(
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
-pub(super) struct RemoteImageQuery {
+pub(crate) struct RemoteImageQuery {
     pub(super) image_url: Option<String>,
 }
 
@@ -465,7 +465,7 @@ pub(crate) async fn proxy_remote_image_response(state: &ApiState, url: &str) -> 
     }
 }
 
-pub(super) async fn get_remote_image(
+pub(crate) async fn get_remote_image(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<RemoteImageQuery>,

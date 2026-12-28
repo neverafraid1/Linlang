@@ -29,7 +29,7 @@ use crate::{
     middleware::auth::{
         AuthenticatedUser, device_is_disabled, user_is_disabled, user_policy_allows_device,
     },
-    routes::sessions::subscribe_sessions,
+    session::subscribe_sessions,
 };
 use tokio::sync::broadcast;
 

@@ -16,9 +16,9 @@ use emby_metadata::{
         AssetIds, PosterizarrFetchResult, PosterizarrImageFetcher, http_client, read_asset,
     },
     provider::MediaType,
-    scraper::ScrapeOptions,
 };
 use emby_scanner::provider_ids::{extract_provider_ids_from_text, strip_provider_id_tags};
+use emby_scraping::scraper::ScrapeOptions;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::watch;
 use tokio_tungstenite::{

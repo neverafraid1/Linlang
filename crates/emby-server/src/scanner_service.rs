@@ -5,6 +5,7 @@ mod ingestion;
 mod post_scan;
 mod recovery;
 
+use emby_core::concurrency::wait_for_shutdown;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
@@ -28,14 +29,14 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
-use crate::metadata_queue::*;
 use crate::mount_guard::*;
+use crate::tv_hierarchy::*;
 use crate::workers::{
     DeletedMediaEvent, MAX_LIBRARY_CHANGED_ITEM_IDS, broadcast_library_changed,
     flush_deleted_media_events, record_deleted_media_event, start_deleted_media_refresher,
-    wait_for_shutdown,
 };
 use emby_scanner::naming::*;
+use emby_scraping::queue::*;
 use hierarchy::{ResolvedTvHierarchy, TvScanHierarchyCache, resolve_tv_episode_hierarchy};
 use ingestion::ScanIngestion;
 
@@ -2977,10 +2978,13 @@ impl LibraryScan {
                 .unwrap_or(false);
 
         let cancel_rx = cancel_rx.unwrap_or_else(|| state.jobs.subscribe_job_shutdown());
-        let (metadata_lang, provider_bundle) =
-            crate::metadata_resume::scan_providers(state, rt, opts, cancel_rx.clone())?;
+        let (metadata_lang, provider_bundle) = emby_scraping::resume::scan_providers(
+            &rt.scrape_settings(&state.providers),
+            opts,
+            cancel_rx.clone(),
+        )?;
         let read_series_local_metadata =
-            emby_metadata::scraper::ScrapeOptions::from_library_options(opts, "Series")
+            emby_scraping::scraper::ScrapeOptions::from_library_options(opts, "Series")
                 .read_local_metadata;
         Ok(Self {
             delete_policy: LibraryDeletePolicy::parse(&lib.options, &lib.paths)?,
@@ -3577,7 +3581,7 @@ async fn remove_deleted_media_cache(
         &cleanup.media_paths,
     )
     .await;
-    if let Err(error) = emby_metadata::images::remove_unreferenced_image_paths(
+    if let Err(error) = emby_app::artwork::remove_unreferenced_image_paths(
         &state.db,
         &config.cache_dir,
         &cleanup.image_paths,

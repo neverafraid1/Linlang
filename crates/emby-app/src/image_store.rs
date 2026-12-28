@@ -404,12 +404,9 @@ pub async fn delete_image_rows(
 /// path. Emby imports are content-addressed, so one file can be referenced by
 /// several entities and by a canonical person record at the same time.
 pub async fn remove_unreferenced_image_paths(state: &AppState, paths: &[String]) {
-    if let Err(error) = emby_metadata::images::remove_unreferenced_image_paths(
-        &state.db,
-        &state.config.cache_dir,
-        paths,
-    )
-    .await
+    if let Err(error) =
+        crate::artwork::remove_unreferenced_image_paths(&state.db, &state.config.cache_dir, paths)
+            .await
     {
         tracing::warn!(%error, "Cannot identify unreferenced cached artwork");
     }

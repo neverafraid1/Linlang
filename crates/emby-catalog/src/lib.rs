@@ -15,6 +15,7 @@ pub mod libraries;
 pub mod library_admin;
 pub mod lists;
 pub mod media;
+pub mod metadata;
 pub mod ordering;
 pub mod people;
 pub mod playlists;

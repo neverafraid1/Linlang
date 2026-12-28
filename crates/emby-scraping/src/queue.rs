@@ -1,0 +1,724 @@
+//! Post-scan metadata work queue and artwork planning.
+
+use std::path::{Path, PathBuf};
+
+use emby_db::models::ScrapeQueueItem;
+use emby_db::repo::scrape_tracking::enqueue_scrape_queue_items;
+use tokio::io::{AsyncBufReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
+use tokio::sync::watch;
+
+// Each axis is ordered by the work required. A duplicate queue entry
+// upgrades either axis independently. Both plans survive a spill to disk.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum MetadataPlan {
+    Skip,
+    LocalSidecars,
+    #[default]
+    Scrape,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum ProbePlan {
+    Skip,
+    #[default]
+    Resolve,
+    Live,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct QueuedMetadataItem {
+    pub id: i64,
+    pub name: String,
+    pub year: Option<i32>,
+    pub item_type: String,
+    pub media_path: Option<PathBuf>,
+    #[serde(default)]
+    pub observed_version_path: Option<String>,
+    pub nfo_path: Option<PathBuf>,
+    pub image_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub mediainfo_sidecar_path: Option<PathBuf>,
+    #[serde(default)]
+    pub sibling_sidecar_checked: bool,
+    #[serde(default)]
+    pub probe: ProbePlan,
+    #[serde(default)]
+    pub force_title_search: bool,
+    #[serde(default)]
+    pub is_new: bool,
+    #[serde(default)]
+    pub metadata: MetadataPlan,
+    /// Specific local artwork paths reported changed by Watcher; ONLY these
+    /// slots may overwrite an existing slot when their content hash differs.
+    #[serde(default)]
+    pub replace_local_image_paths: Vec<PathBuf>,
+}
+
+pub const MAX_IN_MEMORY_METADATA_ITEMS: usize = 2_048;
+
+/// First scans can enqueue hundreds of thousands of rich metadata work items.
+/// Keep hierarchy work in memory for ordering, but spill media-bearing work to
+/// an anonymous temporary file once the bounded hot batch is full.
+pub struct MetadataWorkQueue {
+    hierarchy_items: Vec<QueuedMetadataItem>,
+    hierarchy_indices: std::collections::HashMap<i64, usize>,
+    media_items: Vec<QueuedMetadataItem>,
+    media_indices: std::collections::HashMap<i64, usize>,
+    spool: Option<tokio::fs::File>,
+    spooled_items: usize,
+    captured_ids: Option<Vec<i64>>,
+}
+
+pub struct MetadataWork {
+    pub hierarchy_items: Vec<QueuedMetadataItem>,
+    pub media_items: Vec<QueuedMetadataItem>,
+    pub spool: Option<tokio::fs::File>,
+    pub captured_ids: Option<Vec<i64>>,
+}
+
+impl QueuedMetadataItem {
+    pub fn needs_durable_scrape(&self, has_sources: bool) -> bool {
+        self.metadata == MetadataPlan::Scrape
+            && (has_sources || self.nfo_path.is_some() || !self.image_paths.is_empty())
+    }
+
+    fn durable_scrape(&self, library_id: i64) -> ScrapeQueueItem {
+        ScrapeQueueItem {
+            item_id: self.id,
+            library_id,
+            name: self.name.clone(),
+            item_type: self.item_type.clone(),
+            production_year: self.year,
+            media_path: self
+                .media_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            observed_version_path: self.observed_version_path.clone(),
+            nfo_path: self
+                .nfo_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            image_paths: self
+                .image_paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+            force_title_search: self.force_title_search,
+            is_new: self.is_new,
+            ..Default::default()
+        }
+    }
+}
+
+impl MetadataWork {
+    /// Persist the whole scan before the first provider call, including the
+    /// cold portion of large scans. Rewind for normal probe/notification work.
+    pub async fn persist_scrapes(
+        &mut self,
+        pool: &emby_db::PgPool,
+        library_id: i64,
+        has_sources: bool,
+        cancel: Option<&watch::Receiver<bool>>,
+    ) -> anyhow::Result<()> {
+        let cancelled = || cancel.is_some_and(|rx| *rx.borrow());
+        const BATCH: usize = 256;
+        for chunk in self
+            .hierarchy_items
+            .chunks(BATCH)
+            .chain(self.media_items.chunks(BATCH))
+        {
+            if cancelled() {
+                return Ok(());
+            }
+            let items: Vec<_> = chunk
+                .iter()
+                .filter(|item| item.needs_durable_scrape(has_sources))
+                .map(|item| item.durable_scrape(library_id))
+                .collect();
+            enqueue_scrape_queue_items(pool, &items).await?;
+        }
+        if let Some(file) = &mut self.spool {
+            let mut lines = BufReader::new(&mut *file).lines();
+            let mut batch = Vec::with_capacity(BATCH);
+            while let Some(line) = lines.next_line().await? {
+                if cancelled() {
+                    return Ok(());
+                }
+                let item: QueuedMetadataItem = serde_json::from_str(&line)?;
+                if item.needs_durable_scrape(has_sources) {
+                    batch.push(item.durable_scrape(library_id));
+                }
+                if batch.len() == BATCH {
+                    enqueue_scrape_queue_items(pool, &batch).await?;
+                    batch.clear();
+                }
+            }
+            enqueue_scrape_queue_items(pool, &batch).await?;
+            file.rewind().await?;
+        }
+        Ok(())
+    }
+}
+
+impl MetadataWorkQueue {
+    pub fn new(capture_ids: bool) -> Self {
+        Self {
+            hierarchy_items: Vec::new(),
+            hierarchy_indices: std::collections::HashMap::new(),
+            media_items: Vec::with_capacity(MAX_IN_MEMORY_METADATA_ITEMS),
+            media_indices: std::collections::HashMap::new(),
+            spool: None,
+            spooled_items: 0,
+            captured_ids: capture_ids.then(Vec::new),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.hierarchy_items.is_empty() && self.media_items.is_empty() && self.spooled_items == 0
+    }
+
+    pub async fn push(&mut self, item: QueuedMetadataItem) -> anyhow::Result<()> {
+        if is_tv_hierarchy_metadata_item(&item) {
+            if let Some(&index) = self.hierarchy_indices.get(&item.id) {
+                merge_queued_metadata_item(&mut self.hierarchy_items[index], item);
+                return Ok(());
+            }
+            self.hierarchy_indices
+                .insert(item.id, self.hierarchy_items.len());
+            if let Some(ids) = self.captured_ids.as_mut() {
+                ids.push(item.id);
+            }
+            self.hierarchy_items.push(item);
+            return Ok(());
+        }
+        if let Some(&index) = self.media_indices.get(&item.id) {
+            merge_queued_metadata_item(&mut self.media_items[index], item);
+            return Ok(());
+        }
+        // A full batch may still absorb duplicates. Spill only when the next
+        // distinct media item would exceed the in-memory limit.
+        if self.media_items.len() >= MAX_IN_MEMORY_METADATA_ITEMS {
+            self.spill_media_items().await?;
+        }
+        self.media_indices.insert(item.id, self.media_items.len());
+        if let Some(ids) = self.captured_ids.as_mut() {
+            ids.push(item.id);
+        }
+        self.media_items.push(item);
+        Ok(())
+    }
+
+    async fn spill_media_items(&mut self) -> anyhow::Result<()> {
+        let spool = match &mut self.spool {
+            Some(file) => file,
+            None => {
+                // runtime-guard: allow-blocking(spawn_blocking-metadata-spool)
+                let file = tokio::task::spawn_blocking(tempfile::tempfile).await??;
+                self.spool.insert(tokio::fs::File::from_std(file))
+            }
+        };
+        let mut buffer = Vec::with_capacity(self.media_items.len().saturating_mul(256));
+        for item in &self.media_items {
+            serde_json::to_writer(&mut buffer, item)?;
+            buffer.push(b'\n');
+        }
+        spool.write_all(&buffer).await?;
+        self.spooled_items += self.media_items.len();
+        self.media_items.clear();
+        self.media_indices.clear();
+        Ok(())
+    }
+
+    pub async fn finish(mut self) -> anyhow::Result<MetadataWork> {
+        if let Some(spool) = &mut self.spool {
+            spool.flush().await?;
+            spool.rewind().await?;
+        }
+        Ok(MetadataWork {
+            hierarchy_items: self.hierarchy_items,
+            media_items: self.media_items,
+            spool: self.spool,
+            captured_ids: self.captured_ids,
+        })
+    }
+}
+
+pub fn merge_queued_metadata_item(existing: &mut QueuedMetadataItem, incoming: QueuedMetadataItem) {
+    existing.force_title_search |= incoming.force_title_search;
+    if existing.media_path.is_none() {
+        existing.media_path = incoming.media_path;
+    }
+    if existing.observed_version_path.is_none() {
+        existing.observed_version_path = incoming.observed_version_path;
+    }
+    if existing.nfo_path.is_none() {
+        existing.nfo_path = incoming.nfo_path;
+    }
+    if existing.image_paths.is_empty() {
+        existing.image_paths = incoming.image_paths;
+    } else if !incoming.image_paths.is_empty() {
+        for path in incoming.image_paths {
+            if !existing.image_paths.contains(&path) {
+                existing.image_paths.push(path);
+            }
+        }
+    }
+    if existing.mediainfo_sidecar_path.is_none() {
+        existing.mediainfo_sidecar_path = incoming.mediainfo_sidecar_path;
+    }
+    existing.sibling_sidecar_checked |= incoming.sibling_sidecar_checked;
+    existing.probe = existing.probe.max(incoming.probe);
+    existing.is_new |= incoming.is_new;
+    existing.metadata = existing.metadata.max(incoming.metadata);
+    for path in incoming.replace_local_image_paths {
+        if !existing.replace_local_image_paths.contains(&path) {
+            existing.replace_local_image_paths.push(path);
+        }
+    }
+}
+
+pub fn is_tv_hierarchy_metadata_item(item: &QueuedMetadataItem) -> bool {
+    matches!(item.item_type.as_str(), "Series" | "Season")
+}
+
+fn media_type_for_item_type(item_type: &str) -> emby_metadata::provider::MediaType {
+    match item_type {
+        "Series" => emby_metadata::provider::MediaType::Series,
+        "Season" => emby_metadata::provider::MediaType::Season,
+        "Episode" => emby_metadata::provider::MediaType::Episode,
+        _ => emby_metadata::provider::MediaType::Movie,
+    }
+}
+
+/// Returns `true` if any local sidecar image maps to a known artwork slot
+/// (`Primary`, `Backdrop`, `Logo`, `Thumb`, `Banner`, `Disc`, `Art`) that is
+/// currently empty in the database. Existing slots are never overwritten here.
+pub fn has_empty_local_artwork_slot(
+    item_type: &str,
+    media_path: Option<&Path>,
+    image_tags: &serde_json::Value,
+    backdrop_image_tags: &serde_json::Value,
+    local_image_paths: &[PathBuf],
+) -> bool {
+    if local_image_paths.is_empty() {
+        return false;
+    }
+    let media_type = media_type_for_item_type(item_type);
+    let has_backdrop = backdrop_image_tags
+        .as_array()
+        .is_some_and(|arr| !arr.is_empty());
+    local_image_paths.iter().any(|path| {
+        let Some(slot) = crate::scraper::local_image_type(media_type, media_path, path) else {
+            return false;
+        };
+        if slot == "Backdrop" {
+            !has_backdrop
+        } else {
+            image_tags
+                .get(slot)
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(str::is_empty)
+        }
+    })
+}
+
+#[cfg(test)]
+pub fn item_needs_image_scrape(
+    item_type: &str,
+    image_tags: &serde_json::Value,
+    lib_opts: &serde_json::Value,
+    local_image_paths: &[PathBuf],
+) -> bool {
+    item_needs_image_scrape_with_backdrops(
+        item_type,
+        None,
+        image_tags,
+        &serde_json::Value::Null,
+        lib_opts,
+        local_image_paths,
+    )
+}
+
+pub fn item_needs_image_scrape_with_backdrops(
+    item_type: &str,
+    media_path: Option<&Path>,
+    image_tags: &serde_json::Value,
+    backdrop_image_tags: &serde_json::Value,
+    lib_opts: &serde_json::Value,
+    local_image_paths: &[PathBuf],
+) -> bool {
+    let has_primary = image_tags
+        .get("Primary")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|tag| !tag.is_empty());
+    if has_primary {
+        return has_empty_local_artwork_slot(
+            item_type,
+            media_path,
+            image_tags,
+            backdrop_image_tags,
+            local_image_paths,
+        );
+    }
+    if !local_image_paths.is_empty() {
+        return true;
+    }
+
+    if crate::scraper::matching_type_options(lib_opts, item_type).is_none() {
+        return false;
+    }
+    // Delegate directly to `ScrapeOptions` so partial `ImageOptions` overrides
+    // (e.g. customizing only Backdrop limits) follow the exact same rule as
+    // `scrape_item_full`: unlisted image types retain their Emby defaults, and
+    // only an explicit `Primary` entry with `Limit: 0` disables poster scraping.
+    let scrape_opts = crate::scraper::ScrapeOptions::from_library_options(lib_opts, item_type);
+    if scrape_opts.image_limit("Primary") == 0 {
+        return false;
+    }
+    !scrape_opts.image_fetchers_configured || !scrape_opts.image_fetcher_order.is_empty()
+}
+
+pub fn item_needs_tvdb_crosswalk(
+    item_type: &str,
+    provider_ids: &serde_json::Value,
+    lib_opts: &serde_json::Value,
+    tvdb_available: bool,
+) -> bool {
+    if !tvdb_available || !item_type.eq_ignore_ascii_case("Movie") {
+        return false;
+    }
+    let Some(provider_ids) = provider_ids.as_object() else {
+        return false;
+    };
+    if provider_ids
+        .get("Tvdb")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty())
+    {
+        return false;
+    }
+    let has_stable_identity = ["Tmdb", "Imdb"].iter().any(|provider| {
+        provider_ids
+            .get(*provider)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty())
+    });
+    if !has_stable_identity {
+        return false;
+    }
+
+    let Some(type_options) = crate::scraper::matching_type_options(lib_opts, item_type) else {
+        return true;
+    };
+    let (fetchers, configured) = crate::scraper::configured_fetcher_order(
+        type_options,
+        "MetadataFetcherOrder",
+        "MetadataFetchers",
+    );
+    !configured
+        || fetchers
+            .iter()
+            .any(|fetcher| fetcher.eq_ignore_ascii_case("TheTvDb"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn missing_configured_primary_image_is_requeued() {
+        let options = serde_json::json!({
+            "TypeOptions": [{
+                "Type": "Movie",
+                "ImageFetcherOrder": ["TheMovieDb"],
+                "ImageFetchers": ["TheMovieDb"],
+                "ImageOptions": [{"Type": "Primary", "Limit": 1}]
+            }]
+        });
+
+        assert!(item_needs_image_scrape(
+            "Movie",
+            &serde_json::json!({}),
+            &options,
+            &[],
+        ));
+        assert!(!item_needs_image_scrape(
+            "Movie",
+            &serde_json::json!({"Primary": "existing-tag"}),
+            &options,
+            &[],
+        ));
+        // Even when Primary exists, a full scan notices missing non-Primary local
+        // artwork slots (e.g. fanart.jpg / clearlogo.png) without overwriting existing slots.
+        assert!(item_needs_image_scrape_with_backdrops(
+            "Movie",
+            Some(Path::new("/media/movies/Inception/Inception.mkv")),
+            &serde_json::json!({"Primary": "existing-tag"}),
+            &serde_json::json!([]),
+            &options,
+            &[PathBuf::from("/media/movies/Inception/fanart.jpg")],
+        ));
+        assert!(!item_needs_image_scrape_with_backdrops(
+            "Movie",
+            Some(Path::new("/media/movies/Inception/Inception.mkv")),
+            &serde_json::json!({"Primary": "existing-tag", "Logo": "logo-tag"}),
+            &serde_json::json!(["backdrop-tag"]),
+            &options,
+            &[
+                PathBuf::from("/media/movies/Inception/fanart.jpg"),
+                PathBuf::from("/media/movies/Inception/clearlogo.png"),
+            ],
+        ));
+        assert!(item_needs_image_scrape_with_backdrops(
+            "Movie",
+            Some(Path::new("/media/movies/Inception/Inception.mkv")),
+            &serde_json::json!({"Primary": "existing-tag"}),
+            &serde_json::json!(["backdrop-tag"]),
+            &options,
+            &[
+                PathBuf::from("/media/movies/Inception/fanart.jpg"),
+                PathBuf::from("/media/movies/Inception/clearlogo.png"),
+            ],
+        ));
+    }
+
+    #[test]
+    fn missing_default_primary_image_is_requeued() {
+        // This is the exact default shape returned by Emby's
+        // /Libraries/AvailableOptions endpoint.
+        let options = serde_json::json!({
+            "TypeOptions": [{
+                "Type": "Movie",
+                "ImageFetcherOrder": [],
+                "ImageFetchers": ["TheMovieDb"],
+                "ImageOptions": []
+            }]
+        });
+
+        assert!(item_needs_image_scrape(
+            "Movie",
+            &serde_json::json!({}),
+            &options,
+            &[],
+        ));
+    }
+
+    #[test]
+    fn partial_image_options_for_backdrop_still_keeps_primary_enabled() {
+        let options = serde_json::json!({
+            "TypeOptions": [{
+                "Type": "Movie",
+                "ImageFetcherOrder": ["TheMovieDb"],
+                "ImageFetchers": ["TheMovieDb"],
+                "ImageOptions": [{"Type": "Backdrop", "Limit": 3}]
+            }]
+        });
+
+        assert!(item_needs_image_scrape(
+            "Movie",
+            &serde_json::json!({}),
+            &options,
+            &[],
+        ));
+    }
+
+    #[test]
+    fn disabled_primary_image_is_not_requeued() {
+        let options = serde_json::json!({
+            "TypeOptions": [{
+                "Type": "Movie",
+                "ImageFetcherOrder": ["TheMovieDb"],
+                "ImageOptions": [{"Type": "Primary", "Limit": 0}]
+            }]
+        });
+
+        assert!(!item_needs_image_scrape(
+            "Movie",
+            &serde_json::json!({}),
+            &options,
+            &[],
+        ));
+    }
+
+    #[test]
+    fn explicit_empty_image_fetchers_do_not_requeue_remote_artwork() {
+        let options = serde_json::json!({
+            "TypeOptions": [{
+                "Type": "Movie",
+                "ImageFetchers": [],
+                "ImageFetcherOrder": [],
+                "ImageOptions": []
+            }]
+        });
+
+        let scrape_options = crate::scraper::ScrapeOptions::from_library_options(&options, "Movie");
+        assert!(scrape_options.image_fetchers_configured);
+        assert!(scrape_options.image_fetcher_order.is_empty());
+        assert!(!item_needs_image_scrape(
+            "Movie",
+            &serde_json::json!({}),
+            &options,
+            &[],
+        ));
+    }
+
+    #[test]
+    fn durable_scrape_keeps_the_observed_primary_path_separate_from_discovery() {
+        let item = QueuedMetadataItem {
+            item_type: "Season".into(),
+            media_path: Some("/tv2/Show/S01".into()),
+            observed_version_path: Some("/tv1/Show/S01".into()),
+            ..Default::default()
+        };
+        let scrape = item.durable_scrape(1);
+        assert_eq!(scrape.media_path.as_deref(), Some("/tv2/Show/S01"));
+        assert_eq!(
+            scrape.observed_version_path.as_deref(),
+            Some("/tv1/Show/S01")
+        );
+        let payload = serde_json::to_value(scrape).unwrap();
+        assert!(payload.get("observed_version_path").is_none());
+    }
+
+    #[test]
+    fn hierarchy_metadata_items_are_identified_before_episode_work() {
+        let item = |item_type: &str| QueuedMetadataItem {
+            id: 100,
+            name: item_type.into(),
+            year: None,
+            item_type: item_type.into(),
+            media_path: None,
+            nfo_path: None,
+            image_paths: Vec::new(),
+            mediainfo_sidecar_path: None,
+            sibling_sidecar_checked: false,
+            force_title_search: false,
+            is_new: false,
+            ..Default::default()
+        };
+
+        assert!(is_tv_hierarchy_metadata_item(&item("Series")));
+        assert!(is_tv_hierarchy_metadata_item(&item("Season")));
+        assert!(!is_tv_hierarchy_metadata_item(&item("Episode")));
+        assert!(!is_tv_hierarchy_metadata_item(&item("Movie")));
+    }
+
+    #[tokio::test]
+    async fn metadata_queue_deduplicates_in_constant_time_and_keeps_local_context() {
+        let id = 100_i64;
+        let mut queue = MetadataWorkQueue::new(false);
+
+        queue
+            .push(QueuedMetadataItem {
+                id,
+                name: "Example".into(),
+                metadata: MetadataPlan::Skip,
+                probe: ProbePlan::Live,
+                year: Some(2024),
+                item_type: "Movie".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        queue
+            .push(QueuedMetadataItem {
+                id,
+                name: "Ignored duplicate".into(),
+                item_type: "Movie".into(),
+                media_path: Some(PathBuf::from("/media/example.mkv")),
+                observed_version_path: Some("/media/example.mkv".into()),
+                sibling_sidecar_checked: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(queue.media_items.len(), 1);
+        assert_eq!(queue.media_indices.get(&id), Some(&0));
+        assert_eq!(queue.media_items[0].name, "Example");
+        assert!(queue.media_items[0].needs_durable_scrape(true));
+        assert_eq!(queue.media_items[0].probe, ProbePlan::Live);
+        assert_eq!(
+            queue.media_items[0].media_path,
+            Some(PathBuf::from("/media/example.mkv"))
+        );
+        assert_eq!(
+            queue.media_items[0].observed_version_path.as_deref(),
+            Some("/media/example.mkv")
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_work_queue_creates_spool_lazily_only_on_spill() -> anyhow::Result<()> {
+        let mut queue = MetadataWorkQueue::new(false);
+        assert!(queue.spool.is_none());
+
+        let movie = |index: usize| QueuedMetadataItem {
+            id: index as i64 + 1,
+            name: format!("Movie {index}"),
+            item_type: "Movie".into(),
+            ..Default::default()
+        };
+        for index in 0..MAX_IN_MEMORY_METADATA_ITEMS {
+            queue.push(movie(index)).await?;
+        }
+        queue.push(movie(0)).await?;
+        assert!(queue.spool.is_none());
+        assert_eq!(queue.spooled_items, 0);
+
+        queue.push(movie(MAX_IN_MEMORY_METADATA_ITEMS)).await?;
+        assert!(queue.spool.is_some());
+        assert_eq!(queue.spooled_items, MAX_IN_MEMORY_METADATA_ITEMS);
+        assert_eq!(queue.media_items.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn metadata_queue_spills_large_media_batches_to_anonymous_storage() {
+        let mut queue = MetadataWorkQueue::new(true);
+        for index in 0..=MAX_IN_MEMORY_METADATA_ITEMS {
+            queue
+                .push(QueuedMetadataItem {
+                    id: index as i64 + 10,
+                    name: format!("Movie {index}"),
+                    item_type: "Movie".into(),
+                    observed_version_path: Some(format!("/media/{index}.mkv")),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(queue.spooled_items, MAX_IN_MEMORY_METADATA_ITEMS);
+        assert_eq!(queue.media_items.len(), 1);
+        let work = queue.finish().await.unwrap();
+        assert_eq!(work.captured_ids.as_ref().map(Vec::len), Some(2_049));
+
+        let mut lines = BufReader::new(work.spool.unwrap()).lines();
+        let first: QueuedMetadataItem =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(first.name, "Movie 0");
+        assert_eq!(first.observed_version_path.as_deref(), Some("/media/0.mkv"));
+    }
+}

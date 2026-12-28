@@ -1,37 +1,39 @@
 //! Replay interrupted scans and deferred scrapes, one bounded page at a time.
 
+use crate::scraper::ScrapeSources;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use emby_app::AppResult;
-use emby_app::metadata_scrape::{ScrapeMode, ScrapeRequest};
-use emby_app::runtime::AppState;
-use emby_app::runtime::RuntimeConfig;
+use crate::execution::ScrapeError;
+type ScrapeResult<T> = Result<T, ScrapeError>;
+use crate::execution::ScrapeMode;
+use crate::execution::ScrapeService;
+use crate::scraper::ScrapeOutcome;
+use crate::scraper::ScrapeRequest;
+use crate::settings::ScrapeSettings;
 use emby_core::concurrency::KeyedAsyncLocks;
 use emby_core::library_options::effective_library_options;
 use emby_db::models::{LibraryRow, ScrapeQueueItem};
 use emby_db::repo::{libraries, scrape_tracking};
 use emby_metadata::provider::ProviderBundle;
-use emby_metadata::scraper::ScrapeOutcome;
 use serde_json::Value;
 use tokio::sync::watch;
 use tracing::warn;
 
-use crate::workers::wait_for_shutdown;
+use emby_core::concurrency::wait_for_shutdown;
 
 // Separate from discovery locks: live scans own their queue during enrichment,
 // while replay yields between items so it cannot block a scan for a whole page.
-pub(crate) static LIBRARY_SCRAPES: LazyLock<KeyedAsyncLocks<i64>> =
+pub static LIBRARY_SCRAPES: LazyLock<KeyedAsyncLocks<i64>> =
     LazyLock::new(KeyedAsyncLocks::default);
 
-pub(crate) fn scan_providers(
-    state: &AppState,
-    rt: &RuntimeConfig,
+pub fn scan_providers(
+    rt: &ScrapeSettings,
     opts: &Value,
     cancel: watch::Receiver<bool>,
-) -> AppResult<(String, ProviderBundle)> {
+) -> ScrapeResult<(String, ProviderBundle)> {
     let language = opts
         .get("PreferredMetadataLanguage")
         .and_then(Value::as_str)
@@ -44,8 +46,9 @@ pub(crate) fn scan_providers(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_uppercase)
-        .unwrap_or_else(|| rt.effective_metadata_country().to_string());
-    let providers = emby_app::metadata_scrape::provider_bundle(state, rt, language, &country)?
+        .unwrap_or_else(|| rt.country.clone());
+    let providers = rt
+        .provider_bundle(language, &country)?
         .with_cancellation(cancel);
     Ok((language.to_owned(), providers))
 }
@@ -90,19 +93,17 @@ async fn wait_for_resume_trigger(
 }
 
 async fn resolve_next_scrape_wait(
-    state: &AppState,
+    service: &ScrapeService,
     shutdown_rx: &mut watch::Receiver<bool>,
     cancelled: &mut watch::Receiver<bool>,
     busy_retry_floor: Duration,
     max_schedule_sleep: Duration,
     error_retry_delay: Duration,
 ) -> Option<Option<Duration>> {
-    let next_due = tokio::select! {
-        biased;
-        _ = wait_for_shutdown(shutdown_rx) => return None,
-        _ = wait_for_shutdown(cancelled) => return None,
-        delay = scrape_tracking::next_due_delay_secs(&state.db) => delay,
-    };
+    if should_stop_resume(cancelled, shutdown_rx) {
+        return None;
+    }
+    let next_due = scrape_tracking::next_due_delay_secs(&service.db).await;
     let sleep_timeout = match next_due {
         Ok(None) => None,
         Ok(Some(delay_secs)) => Some(compute_scrape_resume_wait(
@@ -122,8 +123,8 @@ fn should_stop_resume(cancel: &watch::Receiver<bool>, shutdown_rx: &watch::Recei
     *cancel.borrow() || *shutdown_rx.borrow()
 }
 
-pub(crate) async fn metadata_scrape_resume_worker(
-    state: AppState,
+pub async fn metadata_scrape_resume_worker(
+    service: ScrapeService,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     const INITIAL_BOOT_DELAY: Duration = Duration::from_secs(10);
@@ -131,7 +132,7 @@ pub(crate) async fn metadata_scrape_resume_worker(
     const MAX_SCHEDULE_SLEEP: Duration = Duration::from_secs(3_600);
     const ERROR_RETRY_DELAY: Duration = Duration::from_secs(60);
 
-    let mut cancelled = state.jobs.subscribe_job_shutdown();
+    let mut cancelled = service.shutdown.clone();
     if wait_for_resume_trigger(
         &mut shutdown_rx,
         &mut cancelled,
@@ -150,11 +151,11 @@ pub(crate) async fn metadata_scrape_resume_worker(
         }
         // Enable the wakeup listener before querying PostgreSQL so rows
         // enqueued concurrently with `drain_due` cannot miss a notification.
-        let notified = state.indexing.scrape_queue_notify.notified();
+        let notified = service.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        let drain_result = drain_due(&state, &cancel, &shutdown_rx).await;
+        let drain_result = drain_due(&service, &cancel, &shutdown_rx).await;
         if should_stop_resume(&cancel, &shutdown_rx) {
             if let Err(error) = drain_result {
                 warn!(%error, "Could not finish flushing pending metadata scrapes during shutdown");
@@ -166,7 +167,7 @@ pub(crate) async fn metadata_scrape_resume_worker(
             Some(ERROR_RETRY_DELAY)
         } else {
             let Some(timeout) = resolve_next_scrape_wait(
-                &state,
+                &service,
                 &mut shutdown_rx,
                 &mut cancelled,
                 BUSY_RETRY_FLOOR,
@@ -195,27 +196,26 @@ struct LibraryResumeContext {
     providers: ProviderBundle,
 }
 
-async fn publish_resume_changes(state: &AppState, changed: &mut bool) {
+async fn publish_resume_changes(service: &ScrapeService, changed: &mut bool) {
     if std::mem::take(changed) {
-        state.media_cache.invalidate_media_read_cache().await;
+        service.hooks.invalidate().await;
     }
 }
 
 async fn load_or_build_resume_context<'a>(
-    state: &AppState,
-    rt: &RuntimeConfig,
+    service: &ScrapeService,
+    rt: &ScrapeSettings,
     cancel: &watch::Receiver<bool>,
     contexts: &'a mut HashMap<i64, Option<LibraryResumeContext>>,
     library_id: i64,
-) -> AppResult<Option<&'a LibraryResumeContext>> {
+) -> ScrapeResult<Option<&'a LibraryResumeContext>> {
     match contexts.entry(library_id) {
         std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut().as_ref()),
         std::collections::hash_map::Entry::Vacant(entry) => {
-            let built = match libraries::get_by_id(&state.db, library_id).await? {
+            let built = match libraries::get_by_id(&service.db, library_id).await? {
                 Some(lib) => {
                     let options = effective_library_options(&lib.options, &lib.r#type);
-                    let (language, providers) =
-                        scan_providers(state, rt, &options, cancel.clone())?;
+                    let (language, providers) = scan_providers(rt, &options, cancel.clone())?;
                     Some(LibraryResumeContext {
                         lib,
                         options,
@@ -231,17 +231,17 @@ async fn load_or_build_resume_context<'a>(
 }
 
 async fn drain_due(
-    state: &AppState,
+    service: &ScrapeService,
     cancel: &watch::Receiver<bool>,
     shutdown_rx: &watch::Receiver<bool>,
-) -> AppResult<()> {
-    let rt = state.runtime_config.read().await.clone();
+) -> ScrapeResult<()> {
+    let rt = service.hooks.settings().await;
     let mut contexts = HashMap::<i64, Option<LibraryResumeContext>>::new();
     let mut dirty = false;
     let mut last_flush = Instant::now();
     let mut busy = Vec::new();
     let outcome = drain_due_batches(
-        state,
+        service,
         &rt,
         cancel,
         shutdown_rx,
@@ -251,27 +251,27 @@ async fn drain_due(
         &mut busy,
     )
     .await;
-    publish_resume_changes(state, &mut dirty).await;
+    publish_resume_changes(service, &mut dirty).await;
     outcome
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn drain_due_batches(
-    state: &AppState,
-    rt: &RuntimeConfig,
+    service: &ScrapeService,
+    rt: &ScrapeSettings,
     cancel: &watch::Receiver<bool>,
     shutdown_rx: &watch::Receiver<bool>,
     contexts: &mut HashMap<i64, Option<LibraryResumeContext>>,
     dirty: &mut bool,
     last_flush: &mut Instant,
     busy: &mut Vec<i64>,
-) -> AppResult<()> {
+) -> ScrapeResult<()> {
     loop {
         if should_stop_resume(cancel, shutdown_rx) {
             break;
         }
         let due =
-            scrape_tracking::list_due_scrapes_excluding_libraries(&state.db, 64, busy).await?;
+            scrape_tracking::list_due_scrapes_excluding_libraries(&service.db, 64, busy).await?;
         if due.is_empty() {
             break;
         }
@@ -284,12 +284,12 @@ async fn drain_due_batches(
                 return Ok(());
             }
             let Some(ctx) =
-                load_or_build_resume_context(state, rt, cancel, contexts, library_id).await?
+                load_or_build_resume_context(service, rt, cancel, contexts, library_id).await?
             else {
                 busy.push(library_id);
                 continue;
             };
-            match resume_library(state, ctx, rt, batch, cancel, shutdown_rx).await {
+            match resume_library(service, ctx, rt, batch, cancel, shutdown_rx).await {
                 Ok((finished, changed)) => {
                     if changed {
                         *dirty = true;
@@ -310,7 +310,7 @@ async fn drain_due_batches(
             && !should_stop_resume(cancel, shutdown_rx)
             && last_flush.elapsed() >= RESUME_CACHE_FLUSH_INTERVAL
         {
-            publish_resume_changes(state, dirty).await;
+            publish_resume_changes(service, dirty).await;
             *last_flush = Instant::now();
         }
     }
@@ -318,13 +318,13 @@ async fn drain_due_batches(
 }
 
 async fn resume_library(
-    state: &AppState,
+    service: &ScrapeService,
     ctx: &LibraryResumeContext,
-    rt: &RuntimeConfig,
+    rt: &ScrapeSettings,
     mut batch: Vec<ScrapeQueueItem>,
     cancel: &watch::Receiver<bool>,
     shutdown_rx: &watch::Receiver<bool>,
-) -> Result<(bool, bool), (bool, emby_app::AppError)> {
+) -> Result<(bool, bool), (bool, ScrapeError)> {
     let sources = ctx.providers.scrape_sources();
     let lock = LIBRARY_SCRAPES.lock_for(ctx.lib.id);
     let mut changed = false;
@@ -342,10 +342,8 @@ async fn resume_library(
             finished = false;
             break;
         };
-        let mut opts = emby_metadata::scraper::ScrapeOptions::from_library_options(
-            &ctx.options,
-            &item.item_type,
-        );
+        let mut opts =
+            crate::scraper::ScrapeOptions::from_library_options(&ctx.options, &item.item_type);
         opts.library_name = Some(ctx.lib.name.clone());
         opts.force_title_search = item.force_title_search;
         opts.reuse_existing_canonical = true;
@@ -363,22 +361,22 @@ async fn resume_library(
             proxy_url: rt.http_proxy.as_deref(),
             options: &opts,
         };
-        match emby_app::metadata_scrape::run(request, state, ScrapeMode::Queued, Some(cancel)).await
-        {
+        match service.run(request, ScrapeMode::Queued, Some(cancel)).await {
             Ok(Some(outcome @ (ScrapeOutcome::Updated { .. } | ScrapeOutcome::ReusedExisting))) => {
                 changed = true;
                 if matches!(outcome, ScrapeOutcome::Updated { .. })
                     && matches!(item.item_type.as_str(), "Movie" | "Episode")
-                    && !state.indexing.is_library_import_active(ctx.lib.id)
                 {
-                    state.emit_scrobble_library_items(ctx.lib.id, vec![item.item_id]);
+                    service
+                        .hooks
+                        .identified(ctx.lib.id, vec![item.item_id], true);
                 }
             }
             Ok(_) => {}
             Err(error) => {
                 // A storage failure can leave the row due. Stop this cycle
                 // instead of picking it up again immediately.
-                match scrape_tracking::scrape_queue_item_due(&state.db, item.item_id).await {
+                match scrape_tracking::scrape_queue_item_due(&service.db, item.item_id).await {
                     Ok(true) => return Err((changed, error)),
                     Ok(false) => warn!(item_id = item.item_id, %error, "Resumed scrape failed"),
                     Err(db_err) => return Err((changed, db_err.into())),

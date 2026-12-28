@@ -48,7 +48,7 @@ pub(crate) async fn report_progress(
     key: &str,
     done: i64,
     total: i64,
-    throttle: Option<&crate::workers::ProgressThrottle>,
+    throttle: Option<&emby_core::concurrency::ProgressThrottle>,
 ) {
     let progress = (done as f32 * 100.0 / total.max(1) as f32).min(100.0);
     if throttle.is_none_or(|limit| limit.should_report(progress, done >= total))

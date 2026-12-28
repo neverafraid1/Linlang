@@ -16,7 +16,7 @@ use emby_core::metadata_fields::field_locked;
 
 use crate::provider::{MediaType, MetadataResult, PersonInfo, normalized_search_key};
 
-pub(crate) const TRUSTED_PROVIDERS: [&str; 4] = ["Tmdb", "Tvdb", "Imdb", "Bangumi"];
+pub const TRUSTED_PROVIDERS: [&str; 4] = ["Tmdb", "Tvdb", "Imdb", "Bangumi"];
 
 /// Direct TMDB and TVDB identifiers are positive decimal numbers. A series
 /// lookup with child coordinates is never a direct identifier.
@@ -26,15 +26,15 @@ pub fn is_numeric_provider_id(id: &str) -> bool {
 
 /// A provider route scoped to a series, distinct from the child's own ID.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct HierarchyLookup {
-    pub(crate) external_id: String,
+pub struct HierarchyLookup {
+    pub external_id: String,
     series_id: String,
     season: i32,
     episode: Option<i32>,
 }
 
 impl HierarchyLookup {
-    pub(crate) fn parse(id: &str, media_type: MediaType) -> Option<Self> {
+    pub fn parse(id: &str, media_type: MediaType) -> Option<Self> {
         fn number(part: &str) -> Option<i32> {
             part.parse()
                 .ok()
@@ -60,7 +60,7 @@ impl HierarchyLookup {
         })
     }
 
-    pub(crate) fn verifies(&self, provider: &str, result: &MetadataResult) -> bool {
+    pub fn verifies(&self, provider: &str, result: &MetadataResult) -> bool {
         // TVDB resolves the child through the requested series route and
         // returns only the child ID. Check the parent as well when supplied.
         let series_key = format!("{provider}Series");
@@ -92,7 +92,7 @@ fn canonical_provider_key(key: &str) -> &str {
 
 /// Keep lookup and final merge precedence identical, including for legacy
 /// provider keys whose casing differs from the wire format.
-pub(crate) fn merge_provider_ids(
+pub fn merge_provider_ids(
     target: &mut HashMap<String, String>,
     incoming: &HashMap<String, String>,
 ) {
@@ -101,7 +101,7 @@ pub(crate) fn merge_provider_ids(
     }
 }
 
-pub(crate) fn insert_provider_id(target: &mut HashMap<String, String>, key: &str, value: &str) {
+pub fn insert_provider_id(target: &mut HashMap<String, String>, key: &str, value: &str) {
     let key = canonical_provider_key(key.trim());
     let value = value.trim();
     if !key.is_empty() && !value.is_empty() {
@@ -112,14 +112,14 @@ pub(crate) fn insert_provider_id(target: &mut HashMap<String, String>, key: &str
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum IdentityMatch {
+pub enum IdentityMatch {
     Conflict,
     Unrelated,
     Corroborated,
 }
 
 /// A matching weaker alias cannot cancel a conflict on another trusted ID.
-pub(crate) fn compare_identity(
+pub fn compare_identity(
     known: &HashMap<String, String>,
     candidate: &HashMap<String, String>,
 ) -> IdentityMatch {

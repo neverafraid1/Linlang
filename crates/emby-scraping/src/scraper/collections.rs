@@ -55,7 +55,7 @@ pub async fn sync_library_tmdb_collection(
     language: &str,
     image_language: &str,
     proxy_url: Option<&str>,
-    shared_tmdb: Option<&crate::tmdb::TmdbProvider>,
+    shared_tmdb: Option<&emby_metadata::tmdb::TmdbProvider>,
 ) -> anyhow::Result<()> {
     let movie_ids = emby_db::repo::collections::list_library_movie_version_ids_by_tmdb_collection(
         pool,
@@ -151,7 +151,7 @@ pub async fn sync_library_tmdb_collection(
 async fn refresh_collection_metadata(
     pool: &PgPool,
     collection_id: i64,
-    tmdb: &crate::tmdb::TmdbProvider,
+    tmdb: &emby_metadata::tmdb::TmdbProvider,
     external_id: &str,
     language: &str,
 ) -> anyhow::Result<()> {
@@ -176,7 +176,7 @@ async fn refresh_collection_metadata(
 async fn refresh_collection_images(
     pool: &PgPool,
     collection_id: i64,
-    tmdb: &crate::tmdb::TmdbProvider,
+    tmdb: &emby_metadata::tmdb::TmdbProvider,
     external_id: &str,
     missing: &[&str],
     cache_dir: &Path,

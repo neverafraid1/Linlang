@@ -1,10 +1,6 @@
 //! ItemLookupService + ItemRefreshService + ItemUpdateService + RemoteImageService route handlers.
 
 use crate::ratings::parental_rating_options;
-use std::{
-    path::{Path as FsPath, PathBuf},
-    sync::Arc,
-};
 
 use crate::error::{ApiError, ApiResult};
 use axum::{
@@ -15,16 +11,15 @@ use axum::{
     routing::{get, post},
 };
 use emby_app::runtime::WsMessage;
-use emby_metadata::provider::{MediaType, MetadataProvider, MetadataSearchResult};
-use emby_metadata::scraper::{ScrapeOptions, fetcher_matches};
-use futures_util::{StreamExt, stream};
+use emby_metadata::provider::MetadataSearchResult;
+use emby_scraping::refresh::{metadata_provider_config, refresh_library_config};
+use emby_scraping::scraper::{ScrapeOptions, fetcher_matches};
+use emby_scraping::search::{item_library_options, media_type_from_item_type};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::access::{
-    emby_guid_format_error, emby_object_ref_error, require_admin, require_item_access,
-};
+use crate::access::{emby_guid_format_error, emby_object_ref_error, require_admin};
 use crate::artwork::save_remote_image;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
@@ -253,28 +248,7 @@ pub(super) fn localization_payload(payload: &str) -> Value {
     serde_json::from_str(payload).unwrap_or_else(|_| json!([]))
 }
 
-pub(super) enum MetadataReadResource {
-    Collection(emby_db::models::CollectionRow),
-    Item(Box<emby_db::models::MediaItemRow>),
-}
-
-impl MetadataReadResource {
-    pub(super) fn item_type(&self) -> &str {
-        match self {
-            Self::Collection(_) => "BoxSet",
-            Self::Item(item) => &item.r#type,
-        }
-    }
-
-    pub(super) fn provider_ids(&self) -> std::collections::HashMap<String, String> {
-        let value = match self {
-            Self::Collection(collection) => collection.provider_ids.clone(),
-            Self::Item(item) => item.provider_ids.clone(),
-        };
-        serde_json::from_value(value).unwrap_or_default()
-    }
-}
-
+use emby_catalog::metadata::MetadataReadResource;
 pub(super) fn external_id_infos_for_resource(resource: &MetadataReadResource) -> Vec<Value> {
     external_id_infos_for_item(resource.item_type(), &resource.provider_ids())
 }
@@ -287,17 +261,10 @@ pub(super) async fn find_metadata_read_resource(
     let Some(item_id) = parse_metadata_read_resource_id(id)? else {
         return Ok(None);
     };
-    if let Some(collection) = collection_for_metadata_access(state, auth, item_id).await? {
-        return Ok(Some(MetadataReadResource::Collection(collection)));
-    }
-    if emby_db::repo::items::get_by_id(&state.db, item_id)
-        .await?
-        .is_none()
-    {
-        return Ok(None);
-    }
-    let item = require_item_access(state.catalog_access(), auth.user_id, item_id).await?;
-    Ok(Some(MetadataReadResource::Item(Box::new(item))))
+    Ok(
+        emby_catalog::metadata::find(state.catalog_access(), auth.user_id, auth.is_admin, item_id)
+            .await?,
+    )
 }
 
 pub(super) async fn require_metadata_read_resource(

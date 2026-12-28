@@ -8,6 +8,7 @@ members = [
     "crates/emby-cover-render",
     "crates/emby-scanner",
     "crates/emby-metadata",
+    "crates/emby-scraping",
     "crates/emby-clouddrive",
     "crates/emby-playback",
     "crates/emby-catalog",

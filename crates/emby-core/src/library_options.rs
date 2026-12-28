@@ -132,3 +132,10 @@ fn default_type_option(
         "ImageOptions": [],
     })
 }
+
+pub fn library_option_bool(options: &serde_json::Value, key: &str, default: bool) -> bool {
+    options
+        .get(key)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(default)
+}

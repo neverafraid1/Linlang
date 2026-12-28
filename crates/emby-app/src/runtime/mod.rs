@@ -33,6 +33,7 @@ pub use sessions::*;
 mod jobs;
 pub use jobs::*;
 mod events;
+mod scraping;
 pub use events::*;
 
 const LOCAL_SHARED_SESSION_TTL: Duration = Duration::from_secs(5);

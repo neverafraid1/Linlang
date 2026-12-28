@@ -986,15 +986,16 @@ async fn test_season_scrape_sets_index_number_and_conflicting_nfo_drops_stale_pr
     .await
     .unwrap();
 
-    let opts = emby_metadata::scraper::ScrapeOptions {
+    let opts = emby_scraping::scraper::ScrapeOptions {
         read_local_metadata: true,
         save_local_metadata: false,
         ..Default::default()
     };
-    emby_metadata::scraper::scrape_item_full(
+    emby_scraping::scraper::scrape_item_full(
         &pool,
         &cache_dir,
-        emby_metadata::scraper::ScrapeRequest {
+        &emby_app::artwork::ArtworkStore,
+        emby_scraping::scraper::ScrapeRequest {
             item_id: season_id,
             name: "Season 2",
             year: None,
@@ -1084,10 +1085,11 @@ async fn test_season_scrape_sets_index_number_and_conflicting_nfo_drops_stale_pr
     .await
     .unwrap();
 
-    emby_metadata::scraper::scrape_item_full(
+    emby_scraping::scraper::scrape_item_full(
         &pool,
         &cache_dir,
-        emby_metadata::scraper::ScrapeRequest {
+        &emby_app::artwork::ArtworkStore,
+        emby_scraping::scraper::ScrapeRequest {
             item_id: movie_id,
             name: "Wrong Movie A",
             year: Some(2020),

@@ -188,12 +188,9 @@ impl ContentDeletion {
 
     async fn clean_images(&self, paths: &[String]) {
         if !paths.is_empty()
-            && let Err(error) = emby_metadata::images::remove_unreferenced_image_paths(
-                &self.db,
-                &self.cache_dir,
-                paths,
-            )
-            .await
+            && let Err(error) =
+                crate::artwork::remove_unreferenced_image_paths(&self.db, &self.cache_dir, paths)
+                    .await
         {
             tracing::warn!(%error, "Cannot identify unreferenced cached artwork");
         }

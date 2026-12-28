@@ -7,27 +7,29 @@
 //! and refreshes only missing/placeholder fields using the process-wide
 //! metadata scraping gate.
 
+use crate::scraper::ScrapeSources;
 use std::path::PathBuf;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
 
+use crate::execution::ScrapeMode;
+use crate::execution::ScrapeService;
+use crate::scraper::ScrapeRequest;
+use crate::scraper::{ScrapeOptions, ScrapeOutcome, is_placeholder_episode_title};
 use anyhow::{Result, bail};
-use emby_app::metadata_scrape::{ScrapeMode, ScrapeRequest};
-use emby_app::runtime::AppState;
 use emby_db::repo::{
     items::{CatchUpEpisodeRow, list_recent_episodes_for_catch_up_page},
     libraries, tasks,
 };
 use emby_metadata::provider::ProviderBundle;
-use emby_metadata::scraper::{ScrapeOptions, ScrapeOutcome, is_placeholder_episode_title};
 use futures_util::{StreamExt, stream};
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
-use crate::mount_guard::library_option_bool;
-use crate::workers::ProgressThrottle;
+use emby_core::concurrency::ProgressThrottle;
+use emby_core::library_options::library_option_bool;
 
 const PAGE_SIZE: i64 = 500;
 const MAX_WORK_ITEMS_PER_LIBRARY: usize = 1_000;
@@ -83,15 +85,18 @@ struct CatchUpWorkItem {
 }
 
 /// Run the built-in `RefreshRecentEpisodes` task across enabled TV libraries.
-pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result<()> {
-    let (cancel_rx, _cancel_guard) = state.jobs.register_task_cancellation(task_key);
-    if tasks::is_cancelling(&state.db, task_key).await? {
+pub async fn refresh_recent_episodes(
+    service: &ScrapeService,
+    task_key: &str,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    if tasks::is_cancelling(&service.db, task_key).await? {
         return Ok(());
     }
 
-    let rt = state.runtime_config.read().await.clone();
+    let rt = service.hooks.settings().await;
     let enhancements = rt.enhancements.clone().sanitized();
-    let lookback_days = i32::try_from(enhancements.episode_catch_up_lookback_days).unwrap_or(14);
+    let lookback_days = i32::try_from(enhancements.episode_catch_up_lookback_days)?;
     let refresh_non_chinese = enhancements.episode_catch_up_refresh_non_chinese_titles;
     let concurrency = enhancements.metadata_scrape_concurrency.clamp(1, 16);
     let proxy_url = rt.http_proxy.clone();
@@ -99,9 +104,9 @@ pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result
         .preferred_metadata_language
         .clone()
         .unwrap_or_else(|| "zh-CN".into());
-    let default_country = rt.effective_metadata_country().to_string();
+    let default_country = rt.country.clone();
 
-    let all_libraries = libraries::get_all(&state.db).await?;
+    let all_libraries = libraries::get_all(&service.db).await?;
     let mut work: Vec<CatchUpWorkItem> = Vec::new();
     let mut inspected = 0usize;
 
@@ -143,7 +148,8 @@ pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result
         scrape_opts.refresh_non_chinese_title =
             refresh_non_chinese && lang.to_ascii_lowercase().starts_with("zh");
 
-        let providers = emby_app::metadata_scrape::provider_bundle(state, &rt, &lang, &country)?
+        let providers = rt
+            .provider_bundle(&lang, &country)?
             .with_cancellation(cancel_rx.clone())
             .without_response_cache();
         if !providers.has_effective_sources_for_options(&scrape_opts) {
@@ -155,7 +161,7 @@ pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result
         }
 
         inspected += collect_library_catch_up_work(
-            state,
+            service,
             lib.id,
             lookback_days,
             &lang,
@@ -177,7 +183,7 @@ pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result
             inspected,
             lookback_days, "Catch-up episode refresh found no incomplete recent episodes"
         );
-        tasks::set_progress_by_key(&state.db, task_key, 100.0).await?;
+        tasks::set_progress_by_key(&service.db, task_key, 100.0).await?;
         return Ok(());
     }
 
@@ -190,7 +196,7 @@ pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result
     );
 
     refresh_queued_episodes(
-        state,
+        service,
         task_key,
         work,
         inspected,
@@ -203,7 +209,7 @@ pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result
 
 #[allow(clippy::too_many_arguments)]
 async fn collect_library_catch_up_work(
-    state: &AppState,
+    service: &ScrapeService,
     library_id: i64,
     lookback_days: i32,
     lang: &str,
@@ -222,7 +228,7 @@ async fn collect_library_catch_up_work(
             break;
         }
         let page = list_recent_episodes_for_catch_up_page(
-            &state.db,
+            &service.db,
             library_id,
             lookback_days,
             cursor,
@@ -259,7 +265,7 @@ async fn collect_library_catch_up_work(
 }
 
 async fn refresh_queued_episodes(
-    state: &AppState,
+    service: &ScrapeService,
     task_key: &str,
     work: Vec<CatchUpWorkItem>,
     inspected: usize,
@@ -277,7 +283,7 @@ async fn refresh_queued_episodes(
     let skipped_locked = Arc::new(AtomicUsize::new(0));
     let failed = Arc::new(AtomicUsize::new(0));
     let progress_throttle = ProgressThrottle::new();
-    let pool = state.db.clone();
+    let pool = service.db.clone();
 
     stream::iter(work)
         .map(|item| {
@@ -316,13 +322,9 @@ async fn refresh_queued_episodes(
                     proxy_url: proxy_url.as_deref(),
                     options: &item.scrape_opts,
                 };
-                match emby_app::metadata_scrape::run(
-                    request,
-                    state,
-                    ScrapeMode::CatchUp,
-                    Some(&cancel_rx),
-                )
-                .await
+                match service
+                    .run(request, ScrapeMode::CatchUp, Some(&cancel_rx))
+                    .await
                 {
                     Ok(Some(ScrapeOutcome::Updated { .. })) => {
                         updated.fetch_add(1, Ordering::Relaxed);
@@ -362,7 +364,7 @@ async fn refresh_queued_episodes(
     let skipped_locked_count = skipped_locked.load(Ordering::Relaxed);
     let failed_count = failed.load(Ordering::Relaxed);
     if updated_count > 0 {
-        state.media_cache.invalidate_media_read_cache().await;
+        service.hooks.invalidate().await;
     }
     info!(
         inspected,
@@ -379,7 +381,7 @@ async fn refresh_queued_episodes(
     if failed_count > 0 && updated_count == 0 && no_match_count == 0 {
         bail!("Catch-up episode refresh failed for all {failed_count} attempted episodes");
     }
-    tasks::set_progress_by_key(&state.db, task_key, 100.0).await?;
+    tasks::set_progress_by_key(&service.db, task_key, 100.0).await?;
     Ok(())
 }
 

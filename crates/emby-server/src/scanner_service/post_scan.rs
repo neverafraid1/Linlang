@@ -1,5 +1,6 @@
 //! Background probe, scrape and notification work after scan reconciliation.
 
+use emby_scraping::scraper::ScrapeSources;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -7,20 +8,21 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use emby_app::metadata_scrape::{ScrapeMode, ScrapeRequest};
 use emby_core::concurrency::{lock_unpoisoned, until_cancelled};
 use emby_db::models::MediaItemRow;
 use emby_db::repo::items;
-use emby_metadata::scraper::ScrapeOutcome;
+use emby_scraping::execution::ScrapeMode;
+use emby_scraping::scraper::ScrapeOutcome;
+use emby_scraping::scraper::ScrapeRequest;
 use tokio::io::{AsyncBufReadExt, AsyncSeekExt, BufReader};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use super::{LibraryScan, ScanChanges, scan_is_cancelled};
-use crate::metadata_queue::{MetadataPlan, MetadataWork, ProbePlan, QueuedMetadataItem};
 use crate::mount_guard::library_option_bool;
 use crate::scan_source::media_info_requires_background_probe;
 use crate::{intro_detection, video_previews};
+use emby_scraping::queue::{MetadataPlan, MetadataWork, ProbePlan, QueuedMetadataItem};
 
 const POST_SCAN_LOAD_CHUNK: usize = 256;
 
@@ -379,7 +381,7 @@ impl PostScan {
     async fn process_work(self: &Arc<Self>, mut work: MetadataWork) -> anyhow::Result<()> {
         let state = &self.scan.state;
         let cancel_rx = &self.scan.cancel_rx;
-        let lock = crate::metadata_resume::LIBRARY_SCRAPES.lock_for(self.scan.lib.id);
+        let lock = emby_scraping::resume::LIBRARY_SCRAPES.lock_for(self.scan.lib.id);
         if self.scan.refresh_metadata {
             let Some(guard) = until_cancelled(cancel_rx.as_ref(), lock.lock_owned()).await else {
                 return Ok(());
@@ -650,7 +652,7 @@ impl PostScan {
         let item_type = &queued.item_type;
         let defer_movie_collection_sync = self.defer_movie_collection_sync;
         let mut scrape_opts =
-            emby_metadata::scraper::ScrapeOptions::from_library_options(&self.scan.opts, item_type);
+            emby_scraping::scraper::ScrapeOptions::from_library_options(&self.scan.opts, item_type);
         scrape_opts.library_name = Some(self.scan.lib.name.clone());
         scrape_opts.force_title_search = queued.force_title_search;
         scrape_opts.defer_collection_sync =
@@ -703,13 +705,10 @@ impl PostScan {
             proxy_url: self.scan.proxy_url.as_deref(),
             options: &scrape_opts,
         };
-        match emby_app::metadata_scrape::run(
-            request,
-            state,
-            scrape_mode,
-            self.scan.cancel_rx.as_ref(),
-        )
-        .await
+        match state
+            .scraping()
+            .run(request, scrape_mode, self.scan.cancel_rx.as_ref())
+            .await
         {
             Ok(Some(ScrapeOutcome::Updated {
                 tmdb_collection_id,
@@ -809,7 +808,7 @@ impl PostScan {
             if scan_is_cancelled(&self.scan.cancel_rx) {
                 break;
             }
-            if let Err(error) = emby_metadata::scraper::sync_library_tmdb_collection(
+            if let Err(error) = emby_scraping::scraper::sync_library_tmdb_collection(
                 &self.scan.state.db,
                 lib.id,
                 &collection_tmdb_id,
@@ -841,7 +840,7 @@ mod tests {
     use tokio::sync::{Barrier, watch};
 
     use super::*;
-    use crate::metadata_queue::{MAX_IN_MEMORY_METADATA_ITEMS, MetadataWorkQueue};
+    use emby_scraping::queue::{MAX_IN_MEMORY_METADATA_ITEMS, MetadataWorkQueue};
 
     struct MockRow {
         entity_id: i64,

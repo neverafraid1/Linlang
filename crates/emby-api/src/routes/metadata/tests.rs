@@ -1,4 +1,10 @@
 use super::*;
+use emby_scraping::identify::{
+    ManualProviderIds, include_bangumi_in_scrape_options, is_bangumi_search_result,
+    series_search_ids_for_child_fields,
+};
+use emby_scraping::refresh::{DirCompanionCache, companion_metadata_files_cached};
+use emby_scraping::search::select_remote_search_indices;
 
 #[tokio::test]
 async fn manual_refresh_shares_movie_companions_only_across_versions() -> ApiResult<()> {
@@ -204,7 +210,7 @@ fn series_search_result_requires_complete_child_numbering() {
     ] {
         assert!(matches!(
             series_search_ids_for_child_fields(kind, season, index, &ids),
-            Err(ApiError::ValidationError(_))
+            Err(emby_scraping::execution::ScrapeError::ValidationError(_))
         ));
     }
     assert_eq!(
@@ -218,7 +224,7 @@ fn series_search_result_requires_a_provider_that_can_identify_children() {
     let ids = normalize_manual_identification_provider_ids(&json!({ "Imdb": "tt42" })).unwrap();
     assert!(matches!(
         series_search_ids_for_child_fields("Season", None, Some(1), &ids),
-        Err(ApiError::ValidationError(_))
+        Err(emby_scraping::execution::ScrapeError::ValidationError(_))
     ));
     assert_eq!(
         series_search_ids_for_child_fields("Series", None, None, &ids).unwrap(),
@@ -539,26 +545,6 @@ fn remote_image_provider_ids_resolve_hierarchy_and_movie_tvdb_correctly() {
         Some(5),
     );
     assert_eq!(episode_no_own_tvdb.tvdb_id.as_deref(), Some("81189:1:5"));
-}
-
-#[test]
-fn combine_metadata_search_errors_preserves_single_error_and_avoids_500() {
-    let single_auth = combine_metadata_search_errors(vec![(
-        "TheMovieDb",
-        ApiError::ValidationError("TMDB 认证失败（HTTP 401），请检查 API Key 配置".into()),
-    )]);
-    assert!(matches!(single_auth, ApiError::ValidationError(_)));
-
-    let multi = combine_metadata_search_errors(vec![
-        (
-            "TheMovieDb",
-            ApiError::GatewayTimeout("请求 TMDB 超时".into()),
-        ),
-        ("TheTvDb", ApiError::BadGateway("TVDB 返回异常状态".into())),
-    ]);
-    assert!(matches!(multi, ApiError::BadGateway(_)));
-    let msg = multi.to_string();
-    assert!(msg.contains("TheMovieDb") && msg.contains("TheTvDb"));
 }
 
 #[test]

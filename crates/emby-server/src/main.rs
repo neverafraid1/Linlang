@@ -11,17 +11,18 @@
 
 mod clouddrive_bridge;
 mod discovery;
-mod metadata_queue;
-mod metadata_resume;
+
 mod mount_guard;
 mod scan_source;
 mod scanner_service;
 mod task_adapters;
+mod tv_hierarchy;
 mod workers;
 
 #[cfg(test)]
 mod tests;
 
+use emby_core::concurrency::wait_for_shutdown;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -67,7 +68,7 @@ use crate::workers::{
     prune_rolled_logs, resolve_log_retention_days, start_activity_updater,
     start_daily_maintenance_worker, start_log_retention_worker,
     start_orphaned_image_cache_retention_worker, start_playback_progress_updater,
-    start_rendered_image_cache_retention_worker, wait_for_shutdown,
+    start_rendered_image_cache_retention_worker,
 };
 
 #[cfg(not(target_env = "msvc"))]
@@ -132,7 +133,6 @@ fn disable_transparent_huge_pages() {
     }
 }
 
-mod episode_catch_up;
 mod intro_detection;
 mod media_analysis;
 mod video_previews;
@@ -688,8 +688,8 @@ async fn main() {
         api_state.posterizarr.clone(),
         worker_shutdown_rx.clone(),
     ));
-    let scrape_resume = tokio::spawn(metadata_resume::metadata_scrape_resume_worker(
-        app_state.clone(),
+    let scrape_resume = tokio::spawn(emby_scraping::resume::metadata_scrape_resume_worker(
+        app_state.scraping(),
         worker_shutdown_rx.clone(),
     ));
     let flush_handles = [

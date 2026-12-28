@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
 use crate::mount_guard::configured_library_root_paths;
-use crate::workers::wait_for_shutdown;
+use emby_core::concurrency::wait_for_shutdown;
 
 pub(crate) const DIRECTORY_DELETE_DIRECT_LIMIT: usize = 200;
 const PREFETCH_SWEEP_INTERVAL: Duration = Duration::from_secs(300);

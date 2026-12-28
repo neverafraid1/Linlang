@@ -5,13 +5,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use emby_core::concurrency::{InflightClaimSet, InflightGuard, lock_unpoisoned};
+use emby_db::PgPool;
 use emby_db::repo::people::{PortraitSnapshot, claim_metadata_refreshes};
-use sqlx::PgPool;
 use tokio::sync::mpsc;
 use tracing::warn;
 
 use super::{PersonInfo, refresh_person};
-use crate::tmdb::TmdbProvider;
+use emby_metadata::tmdb::TmdbProvider;
 
 const CAPACITY: usize = 256;
 const WORKERS: usize = 2;

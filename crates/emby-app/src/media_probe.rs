@@ -1,0 +1,102 @@
+use crate::AppResult;
+use emby_media::strm::{MediaSource, resolve_strm_target};
+use emby_scraping::refresh::{ManualProbePort, ProbeOptions};
+use std::path::Path;
+use std::sync::Arc;
+pub async fn media_source_for_probe(
+    row: &emby_db::models::MediaItemRow,
+) -> crate::error::AppResult<Option<emby_media::strm::MediaSource>> {
+    if let Some(target) = row.strm_target() {
+        return Ok(Some(MediaSource::from_resolved_strm_target(target)));
+    }
+
+    let Some(path) = row
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    else {
+        return Ok(None);
+    };
+    if emby_scanner::formats::is_strm_file(Path::new(path)) {
+        let content = emby_media::strm::read_strm_file(Path::new(path))
+            .await
+            .map_err(|error| {
+                crate::error::AppError::InternalError(format!(
+                    "Failed to read STRM file '{path}': {error}"
+                ))
+            })?;
+        return resolve_strm_target(Path::new(path), &content)
+            .map(Some)
+            .ok_or_else(|| crate::error::AppError::ValidationError("STRM file is empty".into()));
+    }
+    Ok(Some(MediaSource::from_resolved_strm_target(path)))
+}
+
+pub(crate) struct ManualProbe {
+    pub db: emby_db::PgPool,
+    pub data_dir: std::path::PathBuf,
+    pub gate: Arc<emby_core::concurrency::DynamicGate>,
+    pub probe_semaphore: Arc<tokio::sync::Semaphore>,
+}
+#[async_trait::async_trait]
+impl ManualProbePort for ManualProbe {
+    async fn probe(
+        &self,
+        row: &emby_db::models::MediaItemRow,
+        options: ProbeOptions,
+    ) -> Result<(), String> {
+        let _permit = self.gate.acquire().await;
+        self.refresh_item_media_info(row, options)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+impl ManualProbe {
+    async fn refresh_item_media_info(
+        &self,
+        row: &emby_db::models::MediaItemRow,
+        options: ProbeOptions,
+    ) -> AppResult<bool> {
+        if !matches!(row.r#type.as_str(), "Movie" | "Episode") {
+            return Ok(false);
+        }
+
+        let Some(source) = media_source_for_probe(row).await? else {
+            return Ok(false);
+        };
+
+        let Some(resolved) =
+            emby_media::probe::resolve_media_probe(emby_media::probe::MediaProbeRequest {
+                intent: if options.force_reprobe {
+                    emby_media::probe::ProbeIntent::ForceRefresh
+                } else {
+                    emby_media::probe::ProbeIntent::ManualRefresh
+                },
+                source: &source,
+                media_path: row.path.as_deref().map(Path::new),
+                data_dir: &self.data_dir,
+                prefer_sidecar: options.prefer_mediainfo_sidecar,
+                persist_mode: options.persist_media_info_mode,
+                allow_live_probe: true,
+                allow_remote_strm_probe: true,
+                remote_strm_interval_ms: 0,
+                probe_semaphore: &self.probe_semaphore,
+                background_cpu_budget: None,
+                background_probe_gate: None,
+                remote_strm_throttle: None,
+                known_sibling_sidecar: None,
+                check_central_sidecar: true,
+                known_local_file_size: None,
+            })
+            .await?
+        else {
+            return Ok(false);
+        };
+        emby_db::repo::items::persist_probed_media(&self.db, row.id, &resolved.to_db_fields())
+            .await?;
+        tracing::info!("Probed media info for '{}'", row.name);
+        Ok(true)
+    }
+}

@@ -1,5 +1,5 @@
 use super::*;
-use crate::provider::ProviderBundle;
+use emby_metadata::provider::ProviderBundle;
 
 /// Per-image-type download constraint from `TypeOptions[].ImageOptions`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,22 +282,19 @@ pub struct ScrapeSource<'a> {
     pub provider: &'a dyn MetadataProvider,
 }
 
-impl ProviderBundle {
-    fn available(&self) -> impl Iterator<Item = &dyn MetadataProvider> {
-        [
-            self.tmdb.as_deref().map(|p| p as &dyn MetadataProvider),
-            self.tvdb.as_deref().map(|p| p as &dyn MetadataProvider),
-            self.fanart.as_deref().map(|p| p as &dyn MetadataProvider),
-            self.bangumi.as_deref().map(|p| p as &dyn MetadataProvider),
-            self.posterizarr
-                .as_deref()
-                .map(|p| p as &dyn MetadataProvider),
-        ]
-        .into_iter()
-        .flatten()
-    }
+pub trait ScrapeSources {
+    fn scrape_sources(&self) -> Vec<ScrapeSource<'_>>;
+    fn manual_sources(&self) -> Vec<ScrapeSource<'_>>;
+    fn has_effective_sources_for_options(&self, options: &ScrapeOptions) -> bool;
+    fn has_effective_sources_for_library(
+        &self,
+        lib_opts: &serde_json::Value,
+        content_type: &str,
+    ) -> bool;
+}
 
-    pub fn scrape_sources(&self) -> Vec<ScrapeSource<'_>> {
+impl ScrapeSources for ProviderBundle {
+    fn scrape_sources(&self) -> Vec<ScrapeSource<'_>> {
         // Preserve scan priorities even when an earlier provider is disabled.
         self.available()
             .map(|provider| {
@@ -316,7 +313,7 @@ impl ProviderBundle {
     }
 
     /// Manual refresh uses provider defaults when the library omits its order.
-    pub fn manual_sources(&self) -> Vec<ScrapeSource<'_>> {
+    fn manual_sources(&self) -> Vec<ScrapeSource<'_>> {
         self.available()
             .map(|provider| ScrapeSource {
                 name: provider.name(),
@@ -326,13 +323,13 @@ impl ProviderBundle {
             .collect()
     }
 
-    pub fn has_effective_sources_for_options(&self, options: &ScrapeOptions) -> bool {
+    fn has_effective_sources_for_options(&self, options: &ScrapeOptions) -> bool {
         let all = self.scrape_sources();
         !ordered_metadata_sources(&all, options, false).is_empty()
             || !ordered_images(&all, options).is_empty()
     }
 
-    pub fn has_effective_sources_for_library(
+    fn has_effective_sources_for_library(
         &self,
         lib_opts: &serde_json::Value,
         content_type: &str,

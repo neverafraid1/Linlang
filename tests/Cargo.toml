@@ -11,6 +11,7 @@ name = "integration"
 path = "integration.rs"
 
 [dependencies]
+emby-scraping = { path = "../crates/emby-scraping" }
 emby-playback = { path = "../crates/emby-playback" }
 emby-app = { path = "../crates/emby-app" }
 anyhow = { workspace = true }

@@ -13,7 +13,7 @@ use emby_db::{
     models::MediaItemRow,
     repo::{items, libraries},
 };
-use emby_metadata::scraper::{ScrapeOptions, ScrapeOutcome};
+use emby_scraping::scraper::ScrapeOptions;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
@@ -49,34 +49,6 @@ struct DispatchPlan {
     check_key: DispatchKey,
     record_keys: Vec<DispatchKey>,
     episode_batch: Option<(EpisodeBatchTarget, i32)>,
-}
-
-pub async fn emit_for_outcome(
-    state: &AppState,
-    item_id: i64,
-    outcome: &ScrapeOutcome,
-    force: bool,
-) {
-    if !matches!(
-        outcome,
-        ScrapeOutcome::Updated {
-            posterizarr_dispatch_needed: true,
-            ..
-        }
-    ) || state.posterizarr_dispatch_tx.is_none()
-    {
-        return;
-    }
-    // A provider match can bind a new version to another entity.
-    if let Ok(Some(row)) = items::get_by_id(&state.db, item_id).await {
-        state.emit_posterizarr_dispatch(PosterizarrDispatchEvent {
-            item_id,
-            entity_id: row.entity_id,
-            library_id: row.library_id,
-            item_type: row.r#type,
-            force,
-        });
-    }
 }
 
 fn admit(

@@ -1,3 +1,4 @@
+use emby_scraping::scraper::ScrapeSources;
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
@@ -13,13 +14,11 @@ use emby_app::posterizarr::{dispatcher, ws_sync};
 use emby_app::runtime::AppState;
 use emby_db::repo::{images, items, libraries};
 use emby_metadata::error::ProviderResult;
-use emby_metadata::{
-    provider::{
-        MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
-        RemoteImageResult,
-    },
-    scraper::{ScrapeOptions, ScrapeOutcome, ScrapeSource, scrape_item_full},
+use emby_metadata::provider::{
+    MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
+    RemoteImageResult,
 };
+use emby_scraping::scraper::{ScrapeOptions, ScrapeOutcome, ScrapeSource, scrape_item_full};
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
 use tokio::{
@@ -467,7 +466,9 @@ impl MetadataProvider for FailingMetadataProvider {
 
 async fn scrape(f: &Fixture, state: &AppState, id: i64) -> Result<ScrapeOutcome> {
     let runtime = state.runtime_config.read().await.clone();
-    let bundle = emby_app::metadata_scrape::provider_bundle(state, &runtime, "en", "US")?;
+    let bundle = runtime
+        .scrape_settings(&state.providers)
+        .provider_bundle("en", "US")?;
     let mut opts = ScrapeOptions::from_library_options(&options(), "Movie");
     opts.library_name = Some("Movies".into());
     let tmdb = MockProvider("TheMovieDb", f);
@@ -489,7 +490,8 @@ async fn scrape(f: &Fixture, state: &AppState, id: i64) -> Result<ScrapeOutcome>
     let outcome = scrape_item_full(
         &state.db,
         &state.config.cache_dir,
-        emby_metadata::scraper::ScrapeRequest {
+        &emby_app::artwork::ArtworkStore,
+        emby_scraping::scraper::ScrapeRequest {
             item_id: id,
             name: "Example",
             year: None,
@@ -504,7 +506,7 @@ async fn scrape(f: &Fixture, state: &AppState, id: i64) -> Result<ScrapeOutcome>
         },
     )
     .await?;
-    dispatcher::emit_for_outcome(state, id, &outcome, false).await;
+    state.scraping().emit_for_outcome(id, &outcome, false).await;
     Ok(outcome)
 }
 
@@ -582,7 +584,9 @@ async fn posterizarr_fast_hit_or_ordered_fallback_and_dispatch() -> Result<()> {
 
         // Provider errors in a Posterizarr + TMDB library must propagate rather than turn into Updated.
         let runtime = state.runtime_config.read().await.clone();
-        let bundle = emby_app::metadata_scrape::provider_bundle(&state, &runtime, "en", "US")?;
+        let bundle = runtime
+            .scrape_settings(&state.providers)
+            .provider_bundle("en", "US")?;
         let tmdb_and_posterizarr = json!({"TypeOptions":[{
             "Type":"Movie",
             "MetadataFetchers":["TheMovieDb"],
@@ -603,7 +607,8 @@ async fn posterizarr_fast_hit_or_ordered_fallback_and_dispatch() -> Result<()> {
             scrape_item_full(
                 &state.db,
                 &state.config.cache_dir,
-                emby_metadata::scraper::ScrapeRequest {
+                &emby_app::artwork::ArtworkStore,
+                emby_scraping::scraper::ScrapeRequest {
                     item_id: hit,
                     name: "Title",
                     year: None,

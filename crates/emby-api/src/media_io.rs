@@ -19,7 +19,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use crate::range::RangePlan;
-use emby_media::strm::{MediaSource, StrmRelayHandler, redact_media_url, resolve_strm_target};
+use emby_media::strm::{StrmRelayHandler, redact_media_url};
 
 use axum::{
     body::Body,
@@ -136,36 +136,6 @@ pub(crate) fn image_render_error_response(path: &str, error: image::ImageError) 
             (StatusCode::INTERNAL_SERVER_ERROR, "Failed to render image").into_response()
         }
     }
-}
-
-pub(crate) async fn media_source_for_probe(
-    row: &emby_db::models::MediaItemRow,
-) -> crate::error::ApiResult<Option<emby_media::strm::MediaSource>> {
-    if let Some(target) = row.strm_target() {
-        return Ok(Some(MediaSource::from_resolved_strm_target(target)));
-    }
-
-    let Some(path) = row
-        .path
-        .as_deref()
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-    else {
-        return Ok(None);
-    };
-    if emby_scanner::formats::is_strm_file(Path::new(path)) {
-        let content = emby_media::strm::read_strm_file(Path::new(path))
-            .await
-            .map_err(|error| {
-                crate::error::ApiError::InternalError(format!(
-                    "Failed to read STRM file '{path}': {error}"
-                ))
-            })?;
-        return resolve_strm_target(Path::new(path), &content)
-            .map(Some)
-            .ok_or_else(|| crate::error::ApiError::ValidationError("STRM file is empty".into()));
-    }
-    Ok(Some(MediaSource::from_resolved_strm_target(path)))
 }
 
 pub(crate) async fn serve_local_media(

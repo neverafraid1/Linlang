@@ -5,14 +5,15 @@ mod provider_tests {
     use std::collections::HashMap;
     use std::path::Path;
 
-    use crate::error::ProviderResult;
     use async_trait::async_trait;
+    use emby_metadata::error::ProviderResult;
 
     use super::{
-        ScrapeOptions, ScrapeSource, clean_title_and_year, image_requirements_satisfied,
-        local_image_type, metadata_result_priority, order_sources, person_id,
+        ScrapeOptions, ScrapeSource, ScrapeSources, clean_title_and_year,
+        image_requirements_satisfied, local_image_type, metadata_result_priority, order_sources,
+        person_id,
     };
-    use crate::provider::{
+    use emby_metadata::provider::{
         MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
         PersonInfo, RemoteImageResult,
     };
@@ -760,15 +761,17 @@ mod provider_tests {
 
     #[test]
     fn provider_bundle_effective_sources_respect_bangumi_opt_in() {
-        let bangumi_only = crate::provider::ProviderBundle {
-            bangumi: Some(std::sync::Arc::new(crate::bangumi::BangumiProvider::new(
-                None,
-                reqwest::Client::new(),
-                std::sync::Arc::new(crate::provider::ProviderRateLimiter::new(
-                    2,
-                    std::time::Duration::ZERO,
-                )),
-            ))),
+        let bangumi_only = emby_metadata::provider::ProviderBundle {
+            bangumi: Some(std::sync::Arc::new(
+                emby_metadata::bangumi::BangumiProvider::new(
+                    None,
+                    reqwest::Client::new(),
+                    std::sync::Arc::new(emby_metadata::provider::ProviderRateLimiter::new(
+                        2,
+                        std::time::Duration::ZERO,
+                    )),
+                ),
+            )),
             ..Default::default()
         };
 
@@ -922,7 +925,7 @@ mod decoupling_unit_tests {
     }
 
     #[test]
-    fn nfo_locks_prevent_remote_backfill_and_merge_with_existing_locks() -> ProviderResult<()> {
+    fn nfo_locks_prevent_remote_backfill_and_merge_with_existing_locks() -> anyhow::Result<()> {
         let local = nfo_to_metadata_result(emby_scanner::nfo::parse_str(
             "<movie><title>Local</title><lockedfields>Overview|Tags</lockedfields></movie>",
         )?);
@@ -952,7 +955,7 @@ mod decoupling_unit_tests {
     }
 
     #[test]
-    fn nfo_person_and_collection_survive_scrape_and_export() -> ProviderResult<()> {
+    fn nfo_person_and_collection_survive_scrape_and_export() -> anyhow::Result<()> {
         let nfo = emby_scanner::nfo::parse_str(
             r#"<movie>
             <country>Japan</country><set><name>Collection</name><tmdbid>55</tmdbid></set>
@@ -1113,6 +1116,7 @@ mod decoupling_unit_tests {
         cache_dir: &'a Path,
     ) -> ScrapeSession<'a> {
         ScrapeSession {
+            artwork: &NoArtwork,
             pool,
             row,
             item_id: row.id,
@@ -1374,10 +1378,10 @@ mod decoupling_unit_tests {
         async fn search(
             &self,
             query: &MetadataSearchQuery,
-        ) -> ProviderResult<Vec<crate::provider::MetadataSearchResult>> {
+        ) -> ProviderResult<Vec<emby_metadata::provider::MetadataSearchResult>> {
             assert_eq!(self.name(), "TheTvDb");
             assert_eq!(query.provider_ids["Tmdb"], "111");
-            Ok(vec![crate::provider::MetadataSearchResult {
+            Ok(vec![emby_metadata::provider::MetadataSearchResult {
                 provider_name: self.name().into(),
                 external_id: "77".into(),
                 name: query.name.clone(),
@@ -1441,6 +1445,7 @@ mod decoupling_unit_tests {
             ..Default::default()
         };
         let mut session = ScrapeSession {
+            artwork: &NoArtwork,
             pool: &pool,
             item_id: row.id,
             row: &row,
@@ -2001,6 +2006,7 @@ mod decoupling_unit_tests {
         let err = scrape_item_full(
             &pool,
             Path::new("."),
+            &NoArtwork,
             ScrapeRequest {
                 item_id: 1,
                 name: "Sample",
@@ -2019,5 +2025,18 @@ mod decoupling_unit_tests {
         .expect_err("closed pool fails initial row load");
         assert!(err.to_string().to_ascii_lowercase().contains("closed"));
         Ok(())
+    }
+}
+
+struct NoArtwork;
+#[async_trait::async_trait]
+impl crate::artwork::ArtworkPort for NoArtwork {
+    async fn remove_unreferenced(
+        &self,
+        _: &emby_db::PgPool,
+        _: &std::path::Path,
+        _: &[String],
+    ) -> emby_db::DbResult<u64> {
+        panic!("unexpected artwork mutation")
     }
 }

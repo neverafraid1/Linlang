@@ -2,12 +2,11 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use emby_app::runtime::AppState;
 use emby_app::runtime::WsMessage;
-use emby_core::concurrency::lock_unpoisoned;
+use emby_core::concurrency::wait_for_shutdown;
 use emby_playback::progress::PlaybackProgressUpdate;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -21,7 +20,7 @@ pub(crate) const MAX_LOG_RETENTION_DAYS: i64 = 90;
 // PostgreSQL is unavailable for an extended period, accepting new unique
 // heartbeats into these collections would otherwise grow memory indefinitely.
 pub(crate) const MAX_PENDING_ACTIVITY_UPDATES: usize = 8192;
-const PROGRESS_UPDATE_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
 pub(crate) const RENDERED_IMAGE_CACHE_RETENTION_DAYS: u64 = 30;
 pub(crate) const NON_IMAGE_CACHE_RETENTION_DAYS: u64 = 30;
 pub(crate) const DEFAULT_ACTIVITY_LOG_RETENTION_DAYS: i64 = 365;
@@ -98,39 +97,6 @@ pub(crate) fn resolve_activity_log_retention_days<E: std::fmt::Display>(
                 "Cannot load activity_log_retention_days from database; skipping activity_log prune"
             );
             None
-        }
-    }
-}
-
-pub(crate) struct ProgressThrottle {
-    last_report: Mutex<(Instant, f32)>,
-}
-
-impl ProgressThrottle {
-    pub(crate) fn new() -> Self {
-        Self {
-            last_report: Mutex::new((Instant::now(), 0.0)),
-        }
-    }
-
-    pub(crate) fn should_report(&self, pct: f32, finished: bool) -> bool {
-        let mut last = lock_unpoisoned(&self.last_report);
-        let (last_at, last_pct) = *last;
-        if finished || pct - last_pct >= 2.0 || last_at.elapsed() >= PROGRESS_UPDATE_MIN_INTERVAL {
-            *last = (Instant::now(), pct);
-            true
-        } else {
-            false
-        }
-    }
-}
-
-/// Resolves once `shutdown_rx` becomes `true` (or its sender is dropped).
-/// Cancel-safe for use inside `tokio::select!`.
-pub(crate) async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
-    while !*shutdown_rx.borrow() {
-        if shutdown_rx.changed().await.is_err() {
-            break;
         }
     }
 }

@@ -45,7 +45,7 @@ pub(crate) fn validate_numeric_external_id<'a>(
 /// Reuse connection pools across scans and short-lived manual refresh
 /// providers. Metadata-provider credentials remain on individual requests;
 /// the cache stores only the proxy/timeout transport configuration.
-pub(crate) fn shared_http_client(
+pub fn shared_http_client(
     proxy_url: Option<&str>,
     timeout: Duration,
 ) -> Result<Client, reqwest::Error> {
@@ -403,7 +403,7 @@ fn split_bilingual_title(title: &str, words: &regex::Regex) -> (String, String) 
     (cjk, latin.join(" "))
 }
 
-pub(crate) const MIN_AUTO_MATCH_SCORE: i32 = 600;
+pub const MIN_AUTO_MATCH_SCORE: i32 = 600;
 
 fn title_score(query: &str, name: &str) -> i32 {
     if query.is_empty() || name.is_empty() {
@@ -434,10 +434,7 @@ fn title_score(query: &str, name: &str) -> i32 {
     0
 }
 
-pub(crate) fn score_search_result(
-    query: &MetadataSearchQuery,
-    result: &MetadataSearchResult,
-) -> i32 {
+pub fn score_search_result(query: &MetadataSearchQuery, result: &MetadataSearchResult) -> i32 {
     let key = normalized_search_key(&query.name);
     let title = [
         result.name.as_str(),

@@ -218,7 +218,9 @@ pub(super) async fn refresh_artwork(
     }
 
     result.changed |= artwork.changed;
-    artwork.commit(pool, session.cache_dir).await?;
+    artwork
+        .commit(pool, session.cache_dir, session.artwork)
+        .await?;
     Ok(result)
 }
 
@@ -326,16 +328,21 @@ impl ArtworkRefresh {
         bytes: &[u8],
         content_type: &str,
     ) {
-        let Ok((width, height)) = crate::images::read_image_dimensions_with_limits(bytes) else {
+        let Ok((width, height)) = emby_metadata::images::read_image_dimensions_with_limits(bytes)
+        else {
             warn!(kind, "Posterizarr returned invalid image dimensions");
             return;
         };
         if width < session.options.image_min_width(kind) {
             return;
         }
-        let Ok(mut stored) =
-            crate::images::store_image_blob(session.cache_dir, bytes, Some(content_type), None)
-                .await
+        let Ok(mut stored) = emby_metadata::images::store_image_blob(
+            session.cache_dir,
+            bytes,
+            Some(content_type),
+            None,
+        )
+        .await
         else {
             warn!(kind, "Cannot store Posterizarr image");
             return;
@@ -345,15 +352,21 @@ impl ArtworkRefresh {
         self.record(session, kind, stored, None).await;
     }
 
-    async fn commit(self, pool: &PgPool, cache_dir: &Path) -> anyhow::Result<()> {
+    async fn commit(
+        self,
+        pool: &PgPool,
+        cache_dir: &Path,
+        store: &dyn crate::artwork::ArtworkPort,
+    ) -> anyhow::Result<()> {
         if self.staged.is_empty() {
             return Ok(());
         }
         let removed_paths =
             emby_db::repo::images::replace_entity_images(pool, self.entity_id, &self.staged)
                 .await?;
-        if let Err(error) =
-            crate::images::remove_unreferenced_image_paths(pool, cache_dir, &removed_paths).await
+        if let Err(error) = store
+            .remove_unreferenced(pool, cache_dir, &removed_paths)
+            .await
         {
             warn!(%error, "Cannot remove replaced item artwork after commit");
         }
@@ -706,7 +719,7 @@ pub(super) async fn upsert_owned_image(
     owner_id: i64,
     index: Option<i32>,
     image: &StagedImage,
-) -> ProviderResult<()> {
+) -> emby_db::DbResult<()> {
     emby_db::repo::images::upsert_owner_image(
         pool,
         owner_type,

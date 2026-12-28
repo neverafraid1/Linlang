@@ -318,8 +318,12 @@ async fn cancellation_aborts_429_wait_and_preserves_shared_cooldown() {
     };
     let job = bundle.clone().with_cancellation(rx);
     let task = tokio::spawn(async move {
-        let sources = job.scrape_sources();
-        let provider = sources[0].provider.tmdb_collection_provider().unwrap();
+        let provider = job
+            .available()
+            .next()
+            .unwrap()
+            .tmdb_collection_provider()
+            .unwrap();
         provider.get_collection_metadata("1", None).await
     });
     assert_eq!(server.finish().await.len(), 1);

@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::workers::wait_for_shutdown;
+use emby_core::concurrency::wait_for_shutdown;
 
 const EMBY_DISCOVERY_REQUEST: &str = "who is embyserver?";
 const MAX_DISCOVERY_DATAGRAM_BYTES: usize = 512;

@@ -30,10 +30,10 @@ use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
 
 use crate::access::{parse_emby_query_user_id, require_item_with_permissions};
-use crate::media_io::media_source_for_probe;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::parse_media_id;
 use crate::state::ApiState;
+use emby_app::media_probe::media_source_for_probe;
 use emby_catalog::item_dto::playback_media_sources_for_row;
 use emby_media::probe::media_info_facts_are_complete;
 

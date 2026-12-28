@@ -43,20 +43,6 @@ impl AppState {
         self
     }
 
-    pub fn emit_posterizarr_dispatch(
-        &self,
-        event: emby_core::posterizarr::PosterizarrDispatchEvent,
-    ) {
-        if let Some(tx) = &self.posterizarr_dispatch_tx
-            && let Err(error) = tx.try_send(event)
-        {
-            tracing::warn!(
-                item_id = error.into_inner().item_id,
-                "Posterizarr queue unavailable"
-            );
-        }
-    }
-
     pub fn broadcast_image_change(&self, item_id: i64) {
         self.broadcast_ws(WsMessage {
             message_type: "LibraryChanged".into(),
@@ -198,7 +184,7 @@ impl PlaybackEvents {
     }
 }
 
-fn send_scrobble(
+pub(super) fn send_scrobble(
     tx: Option<&mpsc::Sender<emby_core::scrobble::ScrobbleEvent>>,
     observers: &DashMap<Uuid, crate::scrobble::PlaybackObserver>,
     event: emby_core::scrobble::ScrobbleEvent,

@@ -1,4 +1,5 @@
 use super::*;
+use emby_scraping::scraper::ScrapeSources;
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
@@ -179,7 +180,9 @@ pub(super) async fn get_remote_images(
     let bangumi_id = resolved_ids.bangumi_id;
 
     let lib_opts = item_library_options(&state.db, item_id).await?;
-    let providers = metadata_provider_config(&state, &lib_opts).await?.providers;
+    let providers = metadata_provider_config(&state.scraping(), &lib_opts)
+        .await?
+        .providers;
     let scrape_opts = ScrapeOptions::from_library_options(&lib_opts, &row.r#type);
     let provider_order = remote_image_provider_order(
         &scrape_opts.image_fetcher_order,
@@ -250,7 +253,7 @@ pub(super) async fn get_collection_remote_images(
     let Some(tmdb_id) = provider_ids.get("Tmdb") else {
         return Ok(remote_images_payload(Vec::new(), query, vec!["TheMovieDb"]));
     };
-    let Some(provider) = metadata_provider_config(state, &Value::Null)
+    let Some(provider) = metadata_provider_config(&state.scraping(), &Value::Null)
         .await?
         .providers
         .tmdb
@@ -549,75 +552,4 @@ pub(super) struct DownloadRemoteImageQuery {
     #[allow(dead_code)]
     pub(super) provider_name: Option<String>,
     pub(super) url: Option<String>,
-}
-
-pub(super) async fn collection_for_metadata_access(
-    state: &ApiState,
-    auth: &AuthenticatedUser,
-    collection_id: i64,
-) -> ApiResult<Option<emby_db::models::CollectionRow>> {
-    let pool = &state.db;
-    let Some(collection) = emby_db::repo::collections::get_by_id(pool, collection_id).await? else {
-        return Ok(None);
-    };
-    if auth.is_admin || collection.user_id == Some(auth.user_id) {
-        return Ok(Some(collection));
-    }
-    if collection.user_id.is_none() {
-        let access =
-            crate::access::UserAccessContext::load(state.catalog_access(), auth.user_id).await?;
-        if access.is_admin {
-            return Ok(Some(collection));
-        }
-        if access.visible_library_ids.is_empty() {
-            return Ok(None);
-        }
-        if let Some(ext_list) =
-            emby_db::repo::external_lists::get_by_target_collection_id(pool, collection_id).await?
-        {
-            if emby_catalog::charts::external_collection_scope(
-                pool,
-                auth.user_id,
-                auth.is_admin,
-                &collection,
-                ext_list.source_library_ids.as_deref(),
-                &access,
-            )
-            .await?
-            .is_some()
-            {
-                return Ok(Some(collection));
-            }
-            return Ok(None);
-        }
-        let browse = emby_db::repo::collections::browse_page(
-            pool,
-            &emby_db::repo::collections::CollectionBrowseQuery {
-                viewer_user_id: auth.user_id,
-                is_admin: false,
-                visible_library_ids: &access.visible_library_ids,
-                policy: access.visibility_policy(),
-                collection_ids: &[collection_id],
-                requested_item_ids: &[],
-                exclude_tokens: &[],
-                include_user_data: false,
-                is_favorite: None,
-                search_term: None,
-                enable_chinese_search: false,
-                enable_pinyin_sort: false,
-                name_starts_with: None,
-                name_starts_with_or_greater: None,
-                name_less_than: None,
-                sort_by: None,
-                sort_order: None,
-                start_index: 0,
-                limit: Some(0),
-            },
-        )
-        .await?;
-        if browse.total_count > 0 {
-            return Ok(Some(collection));
-        }
-    }
-    Ok(None)
 }

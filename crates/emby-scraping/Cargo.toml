@@ -1,0 +1,29 @@
+[package]
+name = "emby-scraping"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+emby-core = { path = "../emby-core" }
+emby-db = { path = "../emby-db" }
+emby-metadata = { path = "../emby-metadata" }
+emby-scanner = { path = "../emby-scanner" }
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+image.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

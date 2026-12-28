@@ -56,9 +56,7 @@ pub enum AppError {
 impl AppError {
     fn database_error(&self) -> Option<&emby_db::DbError> {
         match self {
-            Self::Db(error) | Self::Metadata(emby_metadata::MetadataError::Db(error)) => {
-                Some(error)
-            }
+            Self::Db(error) => Some(error),
             _ => None,
         }
     }

@@ -31,11 +31,13 @@ W0_DEPENDENCIES = {
     "emby-scanner": ("emby-core",),
     "emby-media": ("emby-core", "emby-dto"),
     "emby-cover-render": (),
-    "emby-metadata": ("emby-core", "emby-db", "emby-scanner"),
+    "emby-metadata": ("emby-core",),
+    "emby-scraping": ("emby-core", "emby-db", "emby-scanner", "emby-metadata"),
     "emby-clouddrive": (),
     "emby-playback": ("emby-core", "emby-db", "emby-dto"),
     "emby-catalog": ("emby-core", "emby-db", "emby-dto"),
     "emby-app": (
+        "emby-scraping",
         "emby-catalog",
         "emby-clouddrive",
         "emby-playback",
@@ -43,12 +45,14 @@ W0_DEPENDENCIES = {
         "emby-cover-render",
     ),
     "emby-api": (
+        "emby-scraping",
         "emby-catalog",
         "emby-playback",
         "emby-app", "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner",
         "emby-metadata", "emby-clouddrive",
     ),
     "linlang-server": (
+        "emby-scraping",
         "emby-playback",
         "emby-app", "emby-core", "emby-db", "emby-media", "emby-scanner", "emby-metadata",
         "emby-clouddrive", "emby-api",
@@ -57,7 +61,7 @@ W0_DEPENDENCIES = {
 W0_TEST_DEPENDENCIES = (
     "emby-playback",
     "emby-app", "emby-api", "emby-clouddrive", "emby-core", "emby-db", "emby-media",
-    "emby-metadata", "linlang-server",
+    "emby-metadata", "emby-scraping", "linlang-server",
 )
 W0_PRODUCTION_EDGES = {
     (source, target) for source, targets in W0_DEPENDENCIES.items() for target in targets
@@ -349,7 +353,7 @@ mod tests;""")
                 })
         ledger = {
             "schema_version": 1,
-            "wave": "W3",
+            "wave": "W4",
             "origin_counts": {SCANNER_SERVICE: 2, SERVER_TESTS: 26},
             "additional_tests": [],
             "ci_groups": {
@@ -1103,8 +1107,8 @@ jobs:
         self.write_pg19_config(ledger)
 
     def check_w1_workspace_edges(self, snapshot: dict) -> None:
-        self.assertEqual(len(snapshot["production_packages"]), 13)
-        self.assertEqual(len(snapshot["production_edges"]), 42)
+        self.assertEqual(len(snapshot["production_packages"]), 14)
+        self.assertEqual(len(snapshot["production_edges"]), 47)
         self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
         integration = "emby-integration-tests"
         self.assertCountEqual(snapshot["test_packages"][integration], W0_TEST_DEPENDENCIES)
@@ -1133,7 +1137,7 @@ jobs:
         # writer's schema so a schema error cannot satisfy every negative case.
         ledger["wave"] = snapshot["wave"]
         with self.subTest(case="baseline writer"):
-            self.assertEqual(snapshot["wave"], "W3")
+            self.assertEqual(snapshot["wave"], "W4")
 
         self.write(f"{APP}/src/lib.rs", "mod tasks;")
         self.write(f"{APP}/src/tasks/mod.rs", "#[cfg(test)]\nmod pg19;")
@@ -2992,7 +2996,7 @@ path = "external.rs"
         self.assertTrue(path.is_file(), path)
         raw = path.read_bytes().decode("utf-8")
         ledger = json.loads(raw)
-        self.assertEqual(ledger["wave"], "W3")
+        self.assertEqual(ledger["wave"], "W4")
         self.assertEqual(raw, json.dumps(ledger, sort_keys=True, ensure_ascii=False, indent=2) + "\n")
         self.assertNotIn(str(root), raw)
         self.assertNotRegex(raw, r'"(?:/|[A-Za-z]:[\\/])')
@@ -3051,7 +3055,7 @@ path = "external.rs"
         self.assertTrue(path.is_file(), path)
         raw = path.read_bytes().decode("utf-8")
         snapshot = json.loads(raw)
-        self.assertEqual(snapshot["wave"], "W3")
+        self.assertEqual(snapshot["wave"], "W4")
         self.assertEqual(raw, json.dumps(snapshot, sort_keys=True, ensure_ascii=False, indent=2) + "\n")
         self.assertNotIn(str(root), raw)
         self.assertNotRegex(raw, r'"(?:/|[A-Za-z]:[\\/])')
@@ -3064,9 +3068,9 @@ path = "external.rs"
             self.assertEqual(len(fields), count)
             self.assertCountEqual(snapshot["state_fields"][name], fields)
 
-        self.assertEqual(len(snapshot["production_packages"]), 13)
+        self.assertEqual(len(snapshot["production_packages"]), 14)
         self.assertCountEqual(snapshot["production_packages"], W0_DEPENDENCIES)
-        self.assertEqual(len(snapshot["production_edges"]), 42)
+        self.assertEqual(len(snapshot["production_edges"]), 47)
         self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
         audit = snapshot["manual_audit"]
         self.assertIsInstance(audit["limitations"], list)
@@ -3247,7 +3251,7 @@ db = { package = "sqlx", version = "0.9" }
     def test_all_lower_crates_reject_upward_dependencies(self) -> None:
         for crate in (
             "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner",
-            "emby-metadata", "emby-clouddrive", "emby-cover-render",
+            "emby-metadata", "emby-scraping", "emby-clouddrive", "emby-cover-render",
         ):
             path = f"crates/{crate}/Cargo.toml"
             for package in ("emby-app", "emby-api", "linlang-server"):

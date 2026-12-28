@@ -71,6 +71,28 @@ pub struct ProviderBundle {
 }
 
 impl ProviderBundle {
+    pub fn available(&self) -> impl Iterator<Item = &dyn crate::provider::MetadataProvider> {
+        [
+            self.tmdb
+                .as_deref()
+                .map(|p| p as &dyn crate::provider::MetadataProvider),
+            self.tvdb
+                .as_deref()
+                .map(|p| p as &dyn crate::provider::MetadataProvider),
+            self.fanart
+                .as_deref()
+                .map(|p| p as &dyn crate::provider::MetadataProvider),
+            self.bangumi
+                .as_deref()
+                .map(|p| p as &dyn crate::provider::MetadataProvider),
+            self.posterizarr
+                .as_deref()
+                .map(|p| p as &dyn crate::provider::MetadataProvider),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
     pub fn new(config: ProviderConfig<'_>, resources: ProviderResources) -> ProviderResult<Self> {
         let client = metadata_http_client(config.proxy_url)?;
         let tmdb = credential(config.tmdb_api_key).map(|key| {
@@ -191,11 +213,7 @@ mod tests {
     fn bundle_preserves_provider_order_and_shares_only_process_resources() -> anyhow::Result<()> {
         let resources = resources();
         let bundle = ProviderBundle::new(config(), resources.clone())?;
-        let names: Vec<_> = bundle
-            .scrape_sources()
-            .into_iter()
-            .map(|s| s.name)
-            .collect();
+        let names: Vec<_> = bundle.available().map(|s| s.name()).collect();
         assert_eq!(
             names,
             ["TheMovieDb", "TheTvDb", "FanArt", "Bangumi", "Posterizarr"]
@@ -244,9 +262,9 @@ mod tests {
             ..config()
         };
         let bundle = ProviderBundle::new(cfg, resources())?;
-        let sources = bundle.scrape_sources();
+        let sources: Vec<_> = bundle.available().collect();
         assert_eq!(sources.len(), 1);
-        assert_eq!(sources[0].name, "Bangumi");
+        assert_eq!(sources[0].name(), "Bangumi");
         Ok(())
     }
 

@@ -33,10 +33,6 @@ pub enum MetadataError {
 
     #[error("I/O 错误: {0}")]
     IoError(#[from] std::io::Error),
-    #[error(transparent)]
-    Db(#[from] emby_db::DbError),
-    #[error(transparent)]
-    Scanner(#[from] emby_scanner::ScannerError),
 }
 
 impl MetadataError {
@@ -49,10 +45,7 @@ impl MetadataError {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::TransientGateway(_) | Self::GatewayTimeout(_) | Self::RateLimited(_) => true,
-            Self::Db(error) => error.is_retryable_db_error(),
-            Self::IoError(error) | Self::Scanner(emby_scanner::ScannerError::IoError(error)) => {
-                is_transient_io(error.kind())
-            }
+            Self::IoError(error) => is_transient_io(error.kind()),
             _ => false,
         }
     }

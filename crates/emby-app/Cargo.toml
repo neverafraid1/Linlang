@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+emby-scraping = { path = "../emby-scraping" }
 async-trait.workspace = true
 redis.workspace = true
 emby-catalog = { path = "../emby-catalog" }

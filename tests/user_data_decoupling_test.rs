@@ -11,7 +11,7 @@ use emby_metadata::provider::{
     MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
     RemoteImageResult,
 };
-use emby_metadata::scraper::{ScrapeOptions, ScrapeOutcome, ScrapeSource, scrape_item_full};
+use emby_scraping::scraper::{ScrapeOptions, ScrapeOutcome, ScrapeSource, scrape_item_full};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
@@ -1220,7 +1220,8 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
     let out1 = scrape_item_full(
         &pool,
         cache_dir.path(),
-        emby_metadata::scraper::ScrapeRequest {
+        &emby_app::artwork::ArtworkStore,
+        emby_scraping::scraper::ScrapeRequest {
             item_id: v1_id,
             name: "Inception",
             year: Some(2010),
@@ -1254,7 +1255,8 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
     let out2 = scrape_item_full(
         &pool,
         cache_dir.path(),
-        emby_metadata::scraper::ScrapeRequest {
+        &emby_app::artwork::ArtworkStore,
+        emby_scraping::scraper::ScrapeRequest {
             item_id: v2_id,
             name: "Inception",
             year: Some(2010),
@@ -1295,7 +1297,8 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
     let out3 = scrape_item_full(
         &pool,
         cache_dir.path(),
-        emby_metadata::scraper::ScrapeRequest {
+        &emby_app::artwork::ArtworkStore,
+        emby_scraping::scraper::ScrapeRequest {
             item_id: v3_id,
             name: "Interstellar",
             year: Some(2014),
@@ -1333,7 +1336,8 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
     let out4 = scrape_item_full(
         &pool,
         cache_dir.path(),
-        emby_metadata::scraper::ScrapeRequest {
+        &emby_app::artwork::ArtworkStore,
+        emby_scraping::scraper::ScrapeRequest {
             item_id: v4_id,
             name: "Inception",
             year: Some(2010),
@@ -1372,7 +1376,8 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
     let out5 = scrape_item_full(
         &pool,
         cache_dir.path(),
-        emby_metadata::scraper::ScrapeRequest {
+        &emby_app::artwork::ArtworkStore,
+        emby_scraping::scraper::ScrapeRequest {
             item_id: v5_id,
             name: "Inception",
             year: Some(2010),
@@ -1430,7 +1435,8 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
     let ep1_out = scrape_item_full(
         &pool,
         cache_dir.path(),
-        emby_metadata::scraper::ScrapeRequest {
+        &emby_app::artwork::ArtworkStore,
+        emby_scraping::scraper::ScrapeRequest {
             item_id: ep1_id,
             name: "S01E01",
             year: None,
@@ -1466,7 +1472,8 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
     let ep2_out = scrape_item_full(
         &pool,
         cache_dir.path(),
-        emby_metadata::scraper::ScrapeRequest {
+        &emby_app::artwork::ArtworkStore,
+        emby_scraping::scraper::ScrapeRequest {
             item_id: ep2_id,
             name: "S01E01",
             year: None,
@@ -1515,7 +1522,8 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
         scrape_item_full(
             &pool,
             cache_dir.path(),
-            emby_metadata::scraper::ScrapeRequest {
+            &emby_app::artwork::ArtworkStore,
+            emby_scraping::scraper::ScrapeRequest {
                 item_id: p1_id,
                 name: "Parallel Film",
                 year: Some(2010),
@@ -1532,7 +1540,8 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
         scrape_item_full(
             &pool,
             cache_dir.path(),
-            emby_metadata::scraper::ScrapeRequest {
+            &emby_app::artwork::ArtworkStore,
+            emby_scraping::scraper::ScrapeRequest {
                 item_id: p2_id,
                 name: "Parallel Film",
                 year: Some(2010),
@@ -2420,7 +2429,8 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
     scrape_item_full(
         &pool,
         cache_dir.path(),
-        emby_metadata::scraper::ScrapeRequest {
+        &emby_app::artwork::ArtworkStore,
+        emby_scraping::scraper::ScrapeRequest {
             item_id: m_a_id,
             name: "Movie A",
             year: Some(2020),
@@ -2455,7 +2465,8 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
     let out_b = scrape_item_full(
         &pool,
         cache_dir.path(),
-        emby_metadata::scraper::ScrapeRequest {
+        &emby_app::artwork::ArtworkStore,
+        emby_scraping::scraper::ScrapeRequest {
             item_id: m_b_id,
             name: "Movie B",
             year: Some(2021),
@@ -2543,7 +2554,8 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
     scrape_item_full(
         &pool,
         cache_dir.path(),
-        emby_metadata::scraper::ScrapeRequest {
+        &emby_app::artwork::ArtworkStore,
+        emby_scraping::scraper::ScrapeRequest {
             item_id: manual_id,
             name: "Film",
             year: Some(2020),
@@ -2581,7 +2593,8 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
     scrape_item_full(
         &pool,
         cache_dir.path(),
-        emby_metadata::scraper::ScrapeRequest {
+        &emby_app::artwork::ArtworkStore,
+        emby_scraping::scraper::ScrapeRequest {
             item_id: manual_id,
             name: "Film",
             year: Some(2020),
@@ -2619,7 +2632,8 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
     scrape_item_full(
         &pool,
         cache_dir.path(),
-        emby_metadata::scraper::ScrapeRequest {
+        &emby_app::artwork::ArtworkStore,
+        emby_scraping::scraper::ScrapeRequest {
             item_id: evan_id,
             name: "Evan Almighty",
             year: Some(2007),
@@ -2649,7 +2663,8 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
     let bruce_out = scrape_item_full(
         &pool,
         cache_dir.path(),
-        emby_metadata::scraper::ScrapeRequest {
+        &emby_app::artwork::ArtworkStore,
+        emby_scraping::scraper::ScrapeRequest {
             item_id: bruce_id,
             name: "Bruce Almighty",
             year: Some(2003),
@@ -2687,7 +2702,8 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
     let nfo_refresh_out = scrape_item_full(
         &pool,
         cache_dir.path(),
-        emby_metadata::scraper::ScrapeRequest {
+        &emby_app::artwork::ArtworkStore,
+        emby_scraping::scraper::ScrapeRequest {
             item_id: m_a_id,
             name: "Movie A",
             year: Some(2020),
@@ -3269,7 +3285,8 @@ async fn round2_identity_absorption_protection_series_reset_and_single_episode_r
     scrape_item_full(
         &pool,
         cache_dir.path(),
-        emby_metadata::scraper::ScrapeRequest {
+        &emby_app::artwork::ArtworkStore,
+        emby_scraping::scraper::ScrapeRequest {
             item_id: id_111,
             name: "Real 111",
             year: Some(2020),
@@ -3315,7 +3332,8 @@ async fn round2_identity_absorption_protection_series_reset_and_single_episode_r
     scrape_item_full(
         &pool,
         cache_dir.path(),
-        emby_metadata::scraper::ScrapeRequest {
+        &emby_app::artwork::ArtworkStore,
+        emby_scraping::scraper::ScrapeRequest {
             item_id: id_222,
             name: "Manual 222",
             year: Some(2020),
@@ -4906,7 +4924,8 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
         scrape_item_full(
             &pool,
             cache_dir.path(),
-            emby_metadata::scraper::ScrapeRequest {
+            &emby_app::artwork::ArtworkStore,
+            emby_scraping::scraper::ScrapeRequest {
                 item_id: ma_id,
                 name: "Movie Path A",
                 year: Some(2020),
@@ -4964,7 +4983,8 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
         let out_c = scrape_item_full(
             &pool,
             cache_dir.path(),
-            emby_metadata::scraper::ScrapeRequest {
+            &emby_app::artwork::ArtworkStore,
+            emby_scraping::scraper::ScrapeRequest {
                 item_id: mc_id,
                 name: "New Copy",
                 year: Some(2020),

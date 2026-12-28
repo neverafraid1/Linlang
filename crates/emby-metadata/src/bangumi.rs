@@ -285,7 +285,7 @@ pub struct BangumiProvider {
 }
 
 impl BangumiProvider {
-    pub(crate) fn new(
+    pub fn new(
         access_token: Option<String>,
         client: reqwest::Client,
         rate_limiter: Arc<ProviderRateLimiter>,

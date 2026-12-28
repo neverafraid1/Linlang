@@ -435,3 +435,18 @@ mod tests {
         assert_eq!(mime, "image/gif");
     }
 }
+
+mod cleanup;
+pub use cleanup::remove_unreferenced_image_paths;
+pub struct ArtworkStore;
+#[async_trait::async_trait]
+impl emby_scraping::artwork::ArtworkPort for ArtworkStore {
+    async fn remove_unreferenced(
+        &self,
+        pool: &emby_db::PgPool,
+        cache_dir: &std::path::Path,
+        paths: &[String],
+    ) -> emby_db::DbResult<u64> {
+        remove_unreferenced_image_paths(pool, cache_dir, paths).await
+    }
+}

@@ -76,7 +76,7 @@
       },
       "emby-app / media_cleanup / commit_removal": {
         "unresolved state.authorization": 1,
-        "unresolved state.db": 4,
+        "unresolved state.db": 3,
         "unresolved state.indexing": 3
       },
       "emby-app / media_cleanup / prune_empty_item_parent_dirs": {
@@ -203,6 +203,10 @@
       "emby-scanner"
     ],
     [
+      "emby-api",
+      "emby-scraping"
+    ],
+    [
       "emby-app",
       "emby-catalog"
     ],
@@ -243,6 +247,10 @@
       "emby-scanner"
     ],
     [
+      "emby-app",
+      "emby-scraping"
+    ],
+    [
       "emby-catalog",
       "emby-core"
     ],
@@ -271,14 +279,6 @@
       "emby-core"
     ],
     [
-      "emby-metadata",
-      "emby-db"
-    ],
-    [
-      "emby-metadata",
-      "emby-scanner"
-    ],
-    [
       "emby-playback",
       "emby-core"
     ],
@@ -293,6 +293,22 @@
     [
       "emby-scanner",
       "emby-core"
+    ],
+    [
+      "emby-scraping",
+      "emby-core"
+    ],
+    [
+      "emby-scraping",
+      "emby-db"
+    ],
+    [
+      "emby-scraping",
+      "emby-metadata"
+    ],
+    [
+      "emby-scraping",
+      "emby-scanner"
     ],
     [
       "linlang-server",
@@ -329,6 +345,10 @@
     [
       "linlang-server",
       "emby-scanner"
+    ],
+    [
+      "linlang-server",
+      "emby-scraping"
     ]
   ],
   "production_packages": [
@@ -344,6 +364,7 @@
     "emby-metadata",
     "emby-playback",
     "emby-scanner",
+    "emby-scraping",
     "linlang-server"
   ],
   "route_edges": {},
@@ -1036,10 +1057,6 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::items::people / apply_person_filters / AppState / db": {
-      "count": 2,
-      "wave": "W3"
-    },
     "emby-api / routes::items::query / execute_items_query / AppState / config": {
       "count": 3,
       "wave": "W3"
@@ -1129,7 +1146,7 @@
       "wave": "W3"
     },
     "emby-api / routes::items::update / update_item_handler / AppState / db": {
-      "count": 8,
+      "count": 5,
       "wave": "W3"
     },
     "emby-api / routes::items::update / update_item_handler / AppState / media_cache": {
@@ -1324,30 +1341,6 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::metadata / find_metadata_read_resource / AppState / db": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::governance / list_metadata_issues / AppState / db": {
-      "count": 3,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::governance / retry_failed / AppState / db": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::governance / retry_failed / AppState / indexing": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::refresh / metadata_provider_config / AppState / jobs": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::refresh / metadata_provider_config / AppState / runtime_config": {
-      "count": 1,
-      "wave": "W4"
-    },
     "emby-api / routes::metadata::refresh / refresh_collection / AppState / db": {
       "count": 2,
       "wave": "W4"
@@ -1356,44 +1349,8 @@
       "count": 1,
       "wave": "W4"
     },
-    "emby-api / routes::metadata::refresh / refresh_item_media_info / AppState / budget": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::refresh / refresh_item_media_info / AppState / config": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::refresh / refresh_item_media_info / AppState / db": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::refresh / refresh_item_metadata / AppState / budget": {
-      "count": 1,
-      "wave": "W4"
-    },
     "emby-api / routes::metadata::refresh / refresh_item_metadata / AppState / db": {
-      "count": 4,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::refresh / refresh_item_metadata / AppState / media_cache": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::refresh / refresh_library_config / AppState / db": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::refresh / refresh_one_item_metadata / ApiState / inner": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::refresh / refresh_one_item_metadata / AppState / budget": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::refresh / refresh_one_item_metadata / AppState / db": {
-      "count": 1,
+      "count": 3,
       "wave": "W4"
     },
     "emby-api / routes::metadata::refresh / reset_item_metadata / AppState / db": {
@@ -1401,10 +1358,6 @@
       "wave": "W4"
     },
     "emby-api / routes::metadata::refresh / reset_item_metadata / AppState / media_cache": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::remote_images / collection_for_metadata_access / AppState / db": {
       "count": 1,
       "wave": "W4"
     },
@@ -1420,16 +1373,12 @@
       "count": 2,
       "wave": "W4"
     },
-    "emby-api / routes::metadata::search / apply_search_result / ApiState / inner": {
+    "emby-api / routes::metadata::search / apply_search_result / AppState / db": {
       "count": 2,
       "wave": "W4"
     },
-    "emby-api / routes::metadata::search / apply_search_result / AppState / db": {
-      "count": 6,
-      "wave": "W4"
-    },
     "emby-api / routes::metadata::search / apply_search_result / AppState / media_cache": {
-      "count": 3,
+      "count": 1,
       "wave": "W4"
     },
     "emby-api / routes::metadata::search / search_library_options / AppState / db": {
@@ -2193,7 +2142,7 @@
       "wave": "W3"
     },
     "emby-api / routes::videos / merge_versions / AppState / db": {
-      "count": 3,
+      "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::videos / merge_versions / AppState / media_cache": {
@@ -2769,7 +2718,7 @@
       "wave": "W5"
     },
     "emby-app / emby_migration::engine / finish_cancelled / AppState / db": {
-      "count": 3,
+      "count": 2,
       "wave": "W5"
     },
     "emby-app / emby_migration::engine / finish_cancelled / AppState / media_cache": {
@@ -2829,10 +2778,6 @@
       "wave": "W5"
     },
     "emby-app / emby_migration::media_library / fail_library_early / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::media_library / finish_media_library / AppState / db": {
       "count": 1,
       "wave": "W5"
     },
@@ -3104,30 +3049,6 @@
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / metadata_scrape / eligible / AppState / db": {
-      "count": 3,
-      "wave": "W4"
-    },
-    "emby-app / metadata_scrape / provider_bundle / AppState / providers": {
-      "count": 1,
-      "wave": "W2"
-    },
-    "emby-app / metadata_scrape / run_inner / AppState / budget": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-app / metadata_scrape / run_inner / AppState / config": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-app / metadata_scrape / run_inner / AppState / db": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-app / metadata_scrape / run_inner / AppState / jobs": {
-      "count": 1,
-      "wave": "W4"
-    },
     "emby-app / playback / new / AppState / authorization": {
       "count": 1,
       "wave": "W5"
@@ -3149,14 +3070,6 @@
       "wave": "W5"
     },
     "emby-app / playback / new / AppState / runtime_config": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / posterizarr::dispatcher / emit_for_outcome / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / posterizarr::dispatcher / emit_for_outcome / AppState / posterizarr_dispatch_tx": {
       "count": 1,
       "wave": "W5"
     },
@@ -3217,10 +3130,6 @@
       "wave": "W5"
     },
     "emby-app / runtime::events / broadcast_ws / AppState / ws_broadcast_tx": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / runtime::events / emit_posterizarr_dispatch / AppState / posterizarr_dispatch_tx": {
       "count": 1,
       "wave": "W5"
     },
@@ -3309,6 +3218,50 @@
       "wave": "W5"
     },
     "emby-app / runtime::events / with_webhook_sender / AppState / webhook_tx": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / runtime::scraping / scraping / AppState / budget": {
+      "count": 3,
+      "wave": "W5"
+    },
+    "emby-app / runtime::scraping / scraping / AppState / config": {
+      "count": 2,
+      "wave": "W5"
+    },
+    "emby-app / runtime::scraping / scraping / AppState / db": {
+      "count": 2,
+      "wave": "W5"
+    },
+    "emby-app / runtime::scraping / scraping / AppState / indexing": {
+      "count": 2,
+      "wave": "W5"
+    },
+    "emby-app / runtime::scraping / scraping / AppState / jobs": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / runtime::scraping / scraping / AppState / media_cache": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / runtime::scraping / scraping / AppState / posterizarr_dispatch_tx": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / runtime::scraping / scraping / AppState / providers": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / runtime::scraping / scraping / AppState / runtime_config": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / runtime::scraping / scraping / AppState / scrobble_active_users": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / runtime::scraping / scraping / AppState / scrobble_tx": {
       "count": 1,
       "wave": "W5"
     },
@@ -3600,30 +3553,6 @@
       "count": 1,
       "wave": "W5"
     },
-    "linlang-server / episode_catch_up / collect_library_catch_up_work / AppState / db": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "linlang-server / episode_catch_up / refresh_queued_episodes / AppState / db": {
-      "count": 2,
-      "wave": "W4"
-    },
-    "linlang-server / episode_catch_up / refresh_queued_episodes / AppState / media_cache": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "linlang-server / episode_catch_up / refresh_recent_episodes / AppState / db": {
-      "count": 3,
-      "wave": "W4"
-    },
-    "linlang-server / episode_catch_up / refresh_recent_episodes / AppState / jobs": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "linlang-server / episode_catch_up / refresh_recent_episodes / AppState / runtime_config": {
-      "count": 1,
-      "wave": "W4"
-    },
     "linlang-server / intro_detection / detect_intro_markers_scoped / AppState / budget": {
       "count": 5,
       "wave": "W5"
@@ -3681,48 +3610,12 @@
       "wave": "W5"
     },
     "linlang-server / main / main / AppState / media_cache": {
-      "count": 3,
+      "count": 2,
       "wave": "W5"
     },
     "linlang-server / main / spawn_session_maintenance_worker / AppState / session_cache": {
       "count": 1,
       "wave": "W5"
-    },
-    "linlang-server / metadata_resume / drain_due / AppState / runtime_config": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "linlang-server / metadata_resume / drain_due_batches / AppState / db": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "linlang-server / metadata_resume / load_or_build_resume_context / AppState / db": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "linlang-server / metadata_resume / metadata_scrape_resume_worker / AppState / indexing": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "linlang-server / metadata_resume / metadata_scrape_resume_worker / AppState / jobs": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "linlang-server / metadata_resume / publish_resume_changes / AppState / media_cache": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "linlang-server / metadata_resume / resolve_next_scrape_wait / AppState / db": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "linlang-server / metadata_resume / resume_library / AppState / db": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "linlang-server / metadata_resume / resume_library / AppState / indexing": {
-      "count": 1,
-      "wave": "W4"
     },
     "linlang-server / scanner_service / back_off_event_root / AppState / db": {
       "count": 1,
@@ -3793,6 +3686,10 @@
       "wave": "W5"
     },
     "linlang-server / scanner_service / new / AppState / jobs": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "linlang-server / scanner_service / new / AppState / providers": {
       "count": 1,
       "wave": "W5"
     },
@@ -3996,6 +3893,10 @@
       "count": 1,
       "wave": "W5"
     },
+    "linlang-server / task_adapters / refresh_recent_episodes / AppState / jobs": {
+      "count": 1,
+      "wave": "W5"
+    },
     "linlang-server / video_previews / extract_chapter_marker_images / AppState / config": {
       "count": 3,
       "wave": "W5"
@@ -4071,8 +3972,9 @@
       "emby-media",
       "emby-metadata",
       "emby-playback",
+      "emby-scraping",
       "linlang-server"
     ]
   },
-  "wave": "W3"
+  "wave": "W4"
 }

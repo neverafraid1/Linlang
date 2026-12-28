@@ -230,7 +230,7 @@ async fn probe_media_info_on_demand(
         return Ok(false);
     }
 
-    let Some(source) = crate::media_io::media_source_for_probe(&current).await? else {
+    let Some(source) = media_source_for_probe(&current).await? else {
         return Ok(false);
     };
     let (prefer_sidecar, persist_mode) = {

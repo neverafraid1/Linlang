@@ -20,7 +20,8 @@ use serde_json::{Value, json};
 use tracing::{debug, warn};
 
 use crate::mount_guard::library_option_bool;
-use crate::workers::{MAX_LIBRARY_CHANGED_ITEM_IDS, ProgressThrottle, broadcast_library_changed};
+use crate::workers::{MAX_LIBRARY_CHANGED_ITEM_IDS, broadcast_library_changed};
+use emby_core::concurrency::ProgressThrottle;
 
 const VIDEO_ITEM_TYPES: [&str; 3] = ["Movie", "Episode", "Video"];
 const PREVIEW_QUERY_PAGE_SIZE: i64 = 100;

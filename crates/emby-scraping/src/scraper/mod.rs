@@ -13,24 +13,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use crate::error::{MetadataError, ProviderResult};
 use emby_core::concurrency::KeyedAsyncLocks;
+use emby_metadata::error::{MetadataError, ProviderResult};
 
+use emby_db::PgPool;
 use futures_util::{StreamExt, stream};
-use sqlx::PgPool;
 use tracing::{debug, info, warn};
 
-use crate::images::{StoredImageBlob, download_image};
-use crate::merge::{
-    HierarchyLookup, IdentityMatch, TRUSTED_PROVIDERS, compare_identity, insert_provider_id, merge,
-    merge_provider_ids,
-};
-use crate::posterizarr::{AssetIds, PosterizarrFetchResult, PosterizarrImageFetcher};
-use crate::provider::{
-    EpisodeCatalogEntry, MIN_AUTO_MATCH_SCORE, MediaType, MetadataProvider, MetadataResult,
-    MetadataSearchQuery, MetadataSearchResult, PersonInfo, RemoteImageResult, score_search_result,
-    shared_http_client, title_search_candidates,
-};
 use emby_core::metadata_fields::field_locked;
 use emby_db::models::MediaItemRow;
 use emby_db::repo::{
@@ -44,6 +33,17 @@ use emby_db::repo::{
     },
     people::{PersonMetadataRefresh, PortraitSnapshot, complete_claimed_metadata_refresh},
     scrape_tracking::{ScrapeResult, finish_scrape_attempt, sanitize_scrape_error},
+};
+use emby_metadata::images::{StoredImageBlob, download_image};
+use emby_metadata::merge::{
+    HierarchyLookup, IdentityMatch, TRUSTED_PROVIDERS, compare_identity, insert_provider_id, merge,
+    merge_provider_ids,
+};
+use emby_metadata::posterizarr::{AssetIds, PosterizarrFetchResult, PosterizarrImageFetcher};
+use emby_metadata::provider::{
+    EpisodeCatalogEntry, MIN_AUTO_MATCH_SCORE, MediaType, MetadataProvider, MetadataResult,
+    MetadataSearchQuery, MetadataSearchResult, PersonInfo, RemoteImageResult, score_search_result,
+    shared_http_client, title_search_candidates,
 };
 use emby_scanner::nfo::{NfoMetadata, parse_file};
 use emby_scanner::nfo_writer::{NfoWriteActor, NfoWriteData, nfo_path_for_media_item, write_nfo};
@@ -131,10 +131,11 @@ struct ScrapeSession<'a> {
     media_path: Option<&'a Path>,
     local_image_paths: &'a [PathBuf],
     cache_dir: &'a Path,
+    artwork: &'a dyn crate::artwork::ArtworkPort,
     lang: &'a str,
     proxy_url: Option<&'a str>,
     options: &'a ScrapeOptions,
-    collection_provider: Option<&'a crate::tmdb::TmdbProvider>,
+    collection_provider: Option<&'a emby_metadata::tmdb::TmdbProvider>,
     has_image_providers: bool,
     tvdb_available: bool,
     allow_dedup_reuse: bool,
@@ -169,11 +170,12 @@ fn retryable_scrape_error(error: &anyhow::Error) -> bool {
 pub async fn scrape_item_full(
     pool: &PgPool,
     cache_dir: &Path,
+    artwork: &dyn crate::artwork::ArtworkPort,
     request: ScrapeRequest<'_>,
 ) -> anyhow::Result<ScrapeOutcome> {
     let mut version_id = request.item_id;
     let options = request.options;
-    let result = scrape_version(pool, &mut version_id, cache_dir, request).await;
+    let result = scrape_version(pool, &mut version_id, cache_dir, artwork, request).await;
     if !options.local_sidecar_only {
         let error;
         let status = match &result {
@@ -205,6 +207,7 @@ async fn scrape_version(
     pool: &PgPool,
     version_id: &mut i64,
     cache_dir: &Path,
+    artwork: &dyn crate::artwork::ArtworkPort,
     request: ScrapeRequest<'_>,
 ) -> anyhow::Result<ScrapeOutcome> {
     let ScrapeRequest {
@@ -294,6 +297,7 @@ async fn scrape_version(
         media_path,
         local_image_paths,
         cache_dir,
+        artwork,
         lang,
         proxy_url,
         options,
@@ -919,7 +923,7 @@ impl<'a> SeriesLookup<'a> {
         }
     }
 
-    async fn get(&self) -> ProviderResult<Option<&SeriesContext>> {
+    async fn get(&self) -> emby_db::DbResult<Option<&SeriesContext>> {
         self.row
             .get_or_try_init(|| async {
                 emby_db::repo::items::series_hierarchy(self.pool, self.item_id)
@@ -928,10 +932,13 @@ impl<'a> SeriesLookup<'a> {
             })
             .await
             .map(Option::as_ref)
-            .map_err(Into::into)
     }
 
-    async fn key(&self, media_type: MediaType, provider: &str) -> ProviderResult<Option<String>> {
+    async fn key(
+        &self,
+        media_type: MediaType,
+        provider: &str,
+    ) -> emby_db::DbResult<Option<String>> {
         let Some(row) = self.get().await? else {
             return Ok(None);
         };

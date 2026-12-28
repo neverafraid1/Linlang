@@ -2,7 +2,6 @@
 
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
-use emby_app::metadata_scrape::{ScrapeMode, ScrapeRequest};
 use emby_db::PgPool;
 use emby_db::models::{EntityScrapeState, ScrapeQueueItem};
 use emby_db::repo::{items, libraries, scrape_tracking as tracking, users};
@@ -11,7 +10,9 @@ use emby_metadata::provider::{
     MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
     RemoteImageResult,
 };
-use emby_metadata::scraper::{ScrapeOptions, ScrapeOutcome, ScrapeSource};
+use emby_scraping::execution::ScrapeMode;
+use emby_scraping::scraper::ScrapeRequest;
+use emby_scraping::scraper::{ScrapeOptions, ScrapeOutcome, ScrapeSource};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -161,15 +162,20 @@ async fn scrape_backoff_skips_automatic_work_but_allows_manual_refresh() -> Resu
         options: &options,
     };
     let (_tx, cancel) = tokio::sync::watch::channel(true);
-    let cancelled =
-        emby_app::metadata_scrape::run(request(), &app.state, ScrapeMode::Queued, Some(&cancel))
-            .await?;
+    let cancelled = app
+        .state
+        .scraping()
+        .run(request(), ScrapeMode::Queued, Some(&cancel))
+        .await?;
     assert!(cancelled.is_none());
     assert!(tracking::scrape_queue_item_due(pool, id).await?);
     assert!(history(pool, id).await?.attempted_at.is_none());
 
-    let result =
-        emby_app::metadata_scrape::run(request(), &app.state, ScrapeMode::Queued, None).await?;
+    let result = app
+        .state
+        .scraping()
+        .run(request(), ScrapeMode::Queued, None)
+        .await?;
     assert_eq!(result, Some(ScrapeOutcome::NoMatch));
     let miss = history(pool, id).await?;
     assert_eq!(miss.status.as_deref(), Some("no_match"));
@@ -182,7 +188,9 @@ async fn scrape_backoff_skips_automatic_work_but_allows_manual_refresh() -> Resu
     assert_eq!(tracking::enqueue_scrape_queue_items(pool, jobs).await?, 0);
     for mode in [ScrapeMode::Queued, ScrapeMode::CatchUp] {
         assert!(
-            emby_app::metadata_scrape::run(request(), &app.state, mode, None)
+            app.state
+                .scraping()
+                .run(request(), mode, None)
                 .await?
                 .is_none()
         );
@@ -198,11 +206,7 @@ async fn scrape_backoff_skips_automatic_work_but_allows_manual_refresh() -> Resu
         sources: &sources,
         ..request()
     };
-    assert!(
-        emby_app::metadata_scrape::manual(failing, &app.state, None)
-            .await
-            .is_err()
-    );
+    assert!(app.state.scraping().manual(failing, None).await.is_err());
     let failed = history(pool, id).await?;
     assert_eq!(failed.status.as_deref(), Some("failed"));
     assert_eq!(
@@ -264,7 +268,9 @@ async fn verify_failed_detail_queue(app: &TestApp, lib: i64) -> Result<()> {
             options: &options,
         };
         assert!(
-            emby_app::metadata_scrape::run(request, &app.state, ScrapeMode::Queued, None)
+            app.state
+                .scraping()
+                .run(request, ScrapeMode::Queued, None)
                 .await
                 .is_err()
         );

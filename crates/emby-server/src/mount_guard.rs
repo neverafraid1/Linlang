@@ -437,12 +437,7 @@ impl RealtimeDeleteCircuitBreaker {
     }
 }
 
-pub(crate) fn library_option_bool(options: &serde_json::Value, key: &str, default: bool) -> bool {
-    options
-        .get(key)
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(default)
-}
+pub(crate) use emby_core::library_options::library_option_bool;
 
 pub(crate) fn should_extract_media_info_during_scan(
     skip_enrichment: bool,

@@ -58,7 +58,7 @@ pub(super) async fn enqueue_person_enrichment(
 
 pub(super) async fn refresh_person(
     pool: &PgPool,
-    tmdb_source: &crate::tmdb::TmdbProvider,
+    tmdb_source: &emby_metadata::tmdb::TmdbProvider,
     client: &reqwest::Client,
     cache_dir: &Path,
     language: &str,

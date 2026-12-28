@@ -206,6 +206,22 @@ impl From<emby_scanner::ScannerError> for ApiError {
     }
 }
 
+impl From<emby_scraping::execution::ScrapeError> for ApiError {
+    fn from(e: emby_scraping::execution::ScrapeError) -> Self {
+        use emby_scraping::execution::ScrapeError;
+        match e {
+            ScrapeError::MissingTarget => crate::access::emby_object_ref_error(),
+            ScrapeError::ValidationError(msg) => Self::ValidationError(msg),
+            ScrapeError::IoError(err) => err.into(),
+            ScrapeError::NotFound(msg) => Self::NotFound(msg),
+            ScrapeError::Database(err) => err.into(),
+            ScrapeError::Failed(msg) => Self::InternalError(msg),
+            ScrapeError::Provider(err) => err.into(),
+            ScrapeError::Cancelled => Self::ServiceUnavailable(e.to_string()),
+        }
+    }
+}
+
 impl From<emby_metadata::MetadataError> for ApiError {
     fn from(error: emby_metadata::MetadataError) -> Self {
         use emby_metadata::MetadataError;
@@ -221,8 +237,6 @@ impl From<emby_metadata::MetadataError> for ApiError {
             | MetadataError::Cancelled(inner) => Self::ServiceUnavailable(inner),
             MetadataError::InternalError(inner) => Self::InternalError(inner),
             MetadataError::IoError(inner) => Self::IoError(inner),
-            MetadataError::Db(inner) => inner.into(),
-            MetadataError::Scanner(inner) => inner.into(),
         }
     }
 }

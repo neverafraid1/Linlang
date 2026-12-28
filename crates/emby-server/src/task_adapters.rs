@@ -2,7 +2,7 @@ use emby_app::runtime::AppState;
 use emby_app::tasks::{self, ServerTaskHooks};
 use futures_util::future::BoxFuture;
 
-use crate::{episode_catch_up, intro_detection, video_previews};
+use crate::{intro_detection, video_previews};
 
 pub(crate) struct ServerTaskAdapters {
     state: AppState,
@@ -43,12 +43,11 @@ impl ServerTaskHooks for ServerTaskAdapters {
 
     fn refresh_recent_episodes(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            episode_catch_up::refresh_recent_episodes(
-                &self.state,
-                tasks::REFRESH_RECENT_EPISODES_TASK_KEY,
-            )
-            .await
-            .map_err(|error| error.to_string())
+            let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+            let (cancel, _guard) = self.state.jobs.register_task_cancellation(key);
+            emby_scraping::catch_up::refresh_recent_episodes(&self.state.scraping(), key, cancel)
+                .await
+                .map_err(|error| error.to_string())
         })
     }
 }

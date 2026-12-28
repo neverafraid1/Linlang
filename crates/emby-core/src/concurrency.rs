@@ -20,6 +20,45 @@ pub fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+const PROGRESS_UPDATE_MIN_INTERVAL: Duration = Duration::from_secs(1);
+impl Default for ProgressThrottle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+pub struct ProgressThrottle {
+    last_report: StdMutex<(Instant, f32)>,
+}
+
+impl ProgressThrottle {
+    pub fn new() -> Self {
+        Self {
+            last_report: StdMutex::new((Instant::now(), 0.0)),
+        }
+    }
+
+    pub fn should_report(&self, pct: f32, finished: bool) -> bool {
+        let mut last = lock_unpoisoned(&self.last_report);
+        let (last_at, last_pct) = *last;
+        if finished || pct - last_pct >= 2.0 || last_at.elapsed() >= PROGRESS_UPDATE_MIN_INTERVAL {
+            *last = (Instant::now(), pct);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Resolves once `shutdown_rx` becomes `true` (or its sender is dropped).
+/// Cancel-safe for use inside `tokio::select!`.
+pub async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    while !*shutdown_rx.borrow() {
+        if shutdown_rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 /// Prefer cancellation even when the operation is immediately ready. A sender
 /// dropped without signalling leaves the operation free to finish.
 pub async fn until_cancelled<T>(

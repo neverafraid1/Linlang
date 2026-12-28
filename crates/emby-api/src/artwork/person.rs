@@ -234,7 +234,10 @@ async fn serve_remote_portrait(
     }
 
     let download_guard = if needs_bytes {
-        let download_lock = state.remote_image_download_lock(remote_person_download_key(remote));
+        let download_lock = state
+            .images
+            .remote
+            .remote_image_download_lock(remote_person_download_key(remote));
         let guard = download_lock.lock_owned().await;
         // Another request may have finished before we reached the lock, even
         // restoring a shared blob without changing any of the database fields.
@@ -254,7 +257,11 @@ async fn serve_remote_portrait(
         None
     };
 
-    let download_permit = state.acquire_remote_image_download_permit().await?;
+    let download_permit = state
+        .images
+        .remote
+        .acquire_remote_image_download_permit()
+        .await?;
     let method = if needs_bytes {
         reqwest::Method::GET
     } else {
@@ -355,7 +362,7 @@ async fn request_portrait(
     method: reqwest::Method,
     url: &str,
 ) -> ApiResult<reqwest::Response> {
-    match send_remote_image_request(state, method, url).await {
+    match send_remote_image_request(&state.images.remote, method, url).await {
         Ok(response) if response.status().is_success() => return Ok(response),
         Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => {
             return Err(ApiError::plain_text_status(
@@ -366,7 +373,7 @@ async fn request_portrait(
         Ok(response) => {
             tracing::warn!(status = %response.status(), "Remote portrait request failed");
         }
-        Err(error @ ApiError::ValidationError(_)) => return Err(error),
+        Err(error @ emby_app::AppError::ValidationError(_)) => return Err(error.into()),
         Err(error) => tracing::warn!(%error, "Failed to fetch remote person image"),
     }
     Err(ApiError::plain_text_status(

@@ -122,24 +122,29 @@ impl ResourceBudget {
     }
 }
 impl JobRuntime {
+    pub(crate) fn spawn_owned<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> crate::AppResult<tokio::task::JoinHandle<T>> {
+        let guard = self.track_active_job();
+        if *self.subscribe_job_shutdown().borrow() {
+            return Err(AppError::ServiceUnavailable(
+                "Server is shutting down".into(),
+            ));
+        }
+        Ok(tokio::spawn(async move {
+            let _guard = guard;
+            work.await
+        }))
+    }
     /// Keep the owner through commit and publication when the client disconnects.
     pub async fn run_owned<T: Send + 'static, E: From<AppError> + Send + 'static>(
         &self,
         work: impl Future<Output = Result<T, E>> + Send + 'static,
     ) -> Result<T, E> {
-        // Register before testing shutdown. Either the drain sees the owner,
-        // or the owner observes shutdown and never starts a mutation.
-        let guard = self.track_active_job();
-        let shutdown = self.subscribe_job_shutdown();
-        if *shutdown.borrow() {
-            return Err(AppError::ServiceUnavailable("Server is shutting down".into()).into());
-        }
-        tokio::spawn(async move {
-            let _guard = guard;
-            work.await
-        })
-        .await
-        .map_err(|error| AppError::InternalError(format!("Mutation worker failed: {error}")))?
+        self.spawn_owned(work)?
+            .await
+            .map_err(|error| AppError::InternalError(format!("Mutation worker failed: {error}")))?
     }
 
     pub fn register_job_cancellation(

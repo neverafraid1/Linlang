@@ -1,4 +1,10 @@
-use super::*;
+use emby_core::config::MAX_IMAGE_RENDER_CONCURRENCY;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex as StdMutex},
+};
+use tokio::sync::oneshot;
+use uuid::Uuid;
 
 /// A small, bounded set of image decode lanes with newest-first dispatch per
 /// user and round-robin fairness between users. This keeps a fast scroll
@@ -26,7 +32,7 @@ impl ImageRenderQueue {
     }
 }
 
-pub(crate) struct ImageRenderPermit {
+pub struct ImageRenderPermit {
     scheduler: Arc<ImageRenderScheduler>,
     armed: bool,
 }
@@ -100,7 +106,7 @@ impl ImageRenderScheduler {
     pub(super) async fn acquire(
         self: &Arc<Self>,
         user_id: Uuid,
-    ) -> emby_app::AppResult<ImageRenderPermit> {
+    ) -> crate::AppResult<ImageRenderPermit> {
         let receiver = {
             let mut queue = self
                 .queue
@@ -130,9 +136,7 @@ impl ImageRenderScheduler {
             // `receiver` automatically drops the queued permit and calls
             // `release()`, preventing permanent lane leaks.
             return receiver.await.map_err(|_| {
-                emby_app::AppError::InternalError(
-                    "Image render scheduler stopped unexpectedly".into(),
-                )
+                crate::AppError::InternalError("Image render scheduler stopped unexpectedly".into())
             });
         }
         Ok(ImageRenderPermit {
@@ -179,5 +183,96 @@ impl ImageRenderScheduler {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::poll;
+    type Result = std::result::Result<(), Box<dyn std::error::Error>>;
+    #[tokio::test]
+    async fn image_render_scheduler_prefers_latest_request_without_starving_other_users() -> Result
+    {
+        let scheduler = Arc::new(ImageRenderScheduler::new(1));
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let first = scheduler.acquire(a).await?;
+        let mut oldest = Box::pin(scheduler.acquire(a));
+        let mut other = Box::pin(scheduler.acquire(b));
+        let mut latest = Box::pin(scheduler.acquire(a));
+        assert!(poll!(&mut oldest).is_pending());
+        assert!(poll!(&mut other).is_pending());
+        assert!(poll!(&mut latest).is_pending());
+        drop(first);
+        for mut waiter in [latest, other, oldest] {
+            let std::task::Poll::Ready(permit) = poll!(&mut waiter) else {
+                panic!("wrong waiter order")
+            };
+            drop(permit?);
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn image_render_scheduler_never_discards_a_queued_request() -> Result {
+        let scheduler = Arc::new(ImageRenderScheduler::new(1));
+        let user = Uuid::new_v4();
+        let active = scheduler.acquire(user).await?;
+        let mut waiters = Vec::new();
+        for _ in 0..17 {
+            let mut waiter = Box::pin(scheduler.acquire(user));
+            assert!(poll!(&mut waiter).is_pending());
+            waiters.push(waiter);
+        }
+        drop(active);
+        for mut waiter in waiters.into_iter().rev() {
+            let std::task::Poll::Ready(permit) = poll!(&mut waiter) else {
+                panic!("missing queued waiter")
+            };
+            drop(permit?);
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn image_render_scheduler_allows_its_bounded_parallelism() -> Result {
+        let scheduler = Arc::new(ImageRenderScheduler::new(2));
+        let first = scheduler.acquire(Uuid::new_v4()).await?;
+        let _second = scheduler.acquire(Uuid::new_v4()).await?;
+        let mut third = Box::pin(scheduler.acquire(Uuid::new_v4()));
+        assert!(poll!(&mut third).is_pending());
+        drop(first);
+        assert!(matches!(poll!(&mut third), std::task::Poll::Ready(Ok(_))));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn image_render_scheduler_set_max_concurrent_wakes_waiters_live() -> Result {
+        let scheduler = Arc::new(ImageRenderScheduler::new(1));
+        let _first = scheduler.acquire(Uuid::new_v4()).await?;
+        let mut second = Box::pin(scheduler.acquire(Uuid::new_v4()));
+        assert!(poll!(&mut second).is_pending());
+        scheduler.set_max_concurrent(3);
+        assert!(matches!(poll!(&mut second), std::task::Poll::Ready(Ok(_))));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn image_render_scheduler_recovers_slot_when_granted_waiter_is_cancelled_before_polling()
+    -> Result {
+        let scheduler = Arc::new(ImageRenderScheduler::new(1));
+        let id = Uuid::new_v4();
+        let first = scheduler.acquire(id).await?;
+        let mut doomed = Box::pin(scheduler.acquire(id));
+        assert!(poll!(&mut doomed).is_pending());
+        for _ in 0..100 {
+            let mut cancelled = Box::pin(scheduler.acquire(id));
+            assert!(poll!(&mut cancelled).is_pending());
+        }
+        drop(first);
+        drop(doomed);
+        let mut next = Box::pin(scheduler.acquire(id));
+        assert!(matches!(poll!(&mut next), std::task::Poll::Ready(Ok(_))));
+        let queue = emby_core::concurrency::lock_unpoisoned(&scheduler.queue);
+        assert_eq!(queue.active, 0);
+        assert!(queue.pending.is_empty());
+        Ok(())
     }
 }

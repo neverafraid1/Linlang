@@ -1,3 +1,4 @@
+pub mod manual;
 use std::collections::HashMap;
 
 use emby_db::models::{EntityScrapeState, MediaItemRow};

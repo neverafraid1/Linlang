@@ -10,20 +10,14 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use emby_app::runtime::WsMessage;
-use emby_metadata::provider::MetadataSearchResult;
-use emby_scraping::refresh::{metadata_provider_config, refresh_library_config};
-use emby_scraping::scraper::{ScrapeOptions, fetcher_matches};
-use emby_scraping::search::{item_library_options, media_type_from_item_type};
+use emby_app::metadata::manual::{self, Metadata, RefreshQuery};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 use crate::access::{emby_guid_format_error, emby_object_ref_error, require_admin};
-use crate::artwork::save_remote_image;
+
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
-use crate::state::ApiState;
 
 mod governance;
 mod refresh;
@@ -37,7 +31,7 @@ use refresh::*;
 use remote_images::*;
 use search::*;
 
-pub fn router() -> Router<ApiState> {
+pub fn router() -> Router<Metadata> {
     Router::new()
         .route(
             "/Linlang/Metadata/Issues",
@@ -213,7 +207,7 @@ pub(super) fn external_id_infos_for_item(
 }
 
 pub(super) async fn get_external_id_infos(
-    State(state): State<ApiState>,
+    State(state): State<Metadata>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
@@ -227,7 +221,7 @@ pub(super) async fn get_external_id_infos(
 }
 
 pub(super) async fn get_metadata_editor(
-    State(state): State<ApiState>,
+    State(state): State<Metadata>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
@@ -254,21 +248,18 @@ pub(super) fn external_id_infos_for_resource(resource: &MetadataReadResource) ->
 }
 
 pub(super) async fn find_metadata_read_resource(
-    state: &ApiState,
+    state: &Metadata,
     auth: &AuthenticatedUser,
     id: &str,
 ) -> ApiResult<Option<MetadataReadResource>> {
     let Some(item_id) = parse_metadata_read_resource_id(id)? else {
         return Ok(None);
     };
-    Ok(
-        emby_catalog::metadata::find(state.catalog_access(), auth.user_id, auth.is_admin, item_id)
-            .await?,
-    )
+    Ok(state.find(auth.user_id, auth.is_admin, item_id).await?)
 }
 
 pub(super) async fn require_metadata_read_resource(
-    state: &ApiState,
+    state: &Metadata,
     auth: &AuthenticatedUser,
     id: &str,
 ) -> ApiResult<MetadataReadResource> {
@@ -300,39 +291,4 @@ pub(super) fn parse_metadata_download_resource_id(id: &str) -> ApiResult<i64> {
 
 pub(super) fn parse_metadata_apply_resource_id(id: &str) -> ApiResult<i64> {
     parse_metadata_read_resource_id(id)?.ok_or_else(emby_object_ref_error)
-}
-
-fn broadcast_refresh_failure(state: &ApiState, item_id: i64, error: &impl std::fmt::Display) {
-    state.broadcast_admin_ws(WsMessage {
-        message_type: "MetadataRefreshCompleted".into(),
-        data: json!({
-            "ItemId": item_id.to_string(),
-            "Status": "Failed",
-            "Error": error.to_string(),
-        }),
-        message_id: Uuid::new_v4().to_string(),
-    });
-}
-
-fn broadcast_refresh_success(state: &ApiState, item_id: i64, updated_ids: &[String]) {
-    state.broadcast_ws(WsMessage {
-        message_type: "LibraryChanged".into(),
-        data: json!({
-            "ItemsAdded": [],
-            "ItemsRemoved": [],
-            "ItemsUpdated": updated_ids,
-            "FoldersAddedTo": [],
-            "FoldersRemovedFrom": [],
-            "IsEmpty": false,
-        }),
-        message_id: Uuid::new_v4().to_string(),
-    });
-    state.broadcast_admin_ws(WsMessage {
-        message_type: "MetadataRefreshCompleted".into(),
-        data: json!({
-            "ItemId": item_id.to_string(),
-            "Status": "Completed",
-        }),
-        message_id: Uuid::new_v4().to_string(),
-    });
 }

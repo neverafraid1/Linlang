@@ -1,4 +1,5 @@
 //! Administration of physical libraries, virtual rules and external list targets.
+pub mod edits;
 pub mod folders;
 pub mod lists;
 mod rules;

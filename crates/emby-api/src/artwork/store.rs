@@ -10,7 +10,7 @@ impl ImageStoreContext for ApiState {
     }
 
     async fn validate_image(&self, body: bytes::Bytes) -> emby_app::AppResult<ImageDimensions> {
-        let permit = self.acquire_image_render_permit().await?;
+        let permit = self.images.remote.acquire_image_render_permit().await?;
         emby_app::image_store::validate_and_measure_image(body, permit).await
     }
 }

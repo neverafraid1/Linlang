@@ -208,20 +208,9 @@ impl From<emby_scanner::ScannerError> for ApiError {
 
 impl From<emby_scraping::execution::ScrapeError> for ApiError {
     fn from(e: emby_scraping::execution::ScrapeError) -> Self {
-        use emby_scraping::execution::ScrapeError;
-        match e {
-            ScrapeError::MissingTarget => crate::access::emby_object_ref_error(),
-            ScrapeError::ValidationError(msg) => Self::ValidationError(msg),
-            ScrapeError::IoError(err) => err.into(),
-            ScrapeError::NotFound(msg) => Self::NotFound(msg),
-            ScrapeError::Database(err) => err.into(),
-            ScrapeError::Failed(msg) => Self::InternalError(msg),
-            ScrapeError::Provider(err) => err.into(),
-            ScrapeError::Cancelled => Self::ServiceUnavailable(e.to_string()),
-        }
+        Self::from(emby_app::AppError::from(e))
     }
 }
-
 impl From<emby_metadata::MetadataError> for ApiError {
     fn from(error: emby_metadata::MetadataError) -> Self {
         use emby_metadata::MetadataError;
@@ -288,6 +277,12 @@ impl From<emby_app::AppError> for ApiError {
                     ),
                     retry_after_secs,
                 }
+            }
+            AppError::RemoteImageTimeout => {
+                Self::plain_text_status(StatusCode::GATEWAY_TIMEOUT, error.to_string())
+            }
+            AppError::RemoteImageGateway(message) => {
+                Self::plain_text_status(StatusCode::BAD_GATEWAY, message)
             }
             AppError::Forbidden(reason) => Self::Forbidden(reason),
             AppError::DeletionDenied => Self::PlainText {

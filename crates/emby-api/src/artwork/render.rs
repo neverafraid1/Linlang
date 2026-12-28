@@ -283,7 +283,7 @@ async fn run_inflight_render(
 
     let permit = tokio::select! {
         biased;
-        permit = state.acquire_image_render_permit_for_user(user_id) => permit,
+        permit = state.images.remote.acquire_image_render_permit_for_user(user_id) => permit,
         _ = job.wait_until_cancelled() => return,
     };
     let permit = match permit {

@@ -1,37 +1,19 @@
 use super::*;
 
 #[derive(Clone)]
-pub(super) struct ImageState {
-    remote_image_download_pending: Arc<InflightClaimSet<String>>,
+pub(crate) struct ImageState {
+    pub(crate) remote: emby_app::artwork::remote::RemoteImages,
     rendered_image_memory_cache: Arc<RenderedImageMemoryCache>,
     image_dimension_cache: Arc<ImageDimensionCache>,
     image_target_cache: Arc<ImageTargetCache>,
     inflight_renders: Arc<DashMap<String, Arc<InflightRenderJob>>>,
     rendered_image_disk_write_semaphore: Arc<tokio::sync::Semaphore>,
     rendered_image_disk_write_queue_semaphore: Arc<tokio::sync::Semaphore>,
-
-    /// Coalesces repeated admin requests to download the same artwork before
-    /// they race to overwrite one image row and cache file.
-    remote_image_download_locks: Arc<KeyedAsyncLocks<String>>,
-
-    /// Gives newly visible artwork priority within one user's scrolling burst
-    /// while preserving a small bounded set of decode lanes for the whole
-    /// server.
-    image_render_scheduler: Arc<ImageRenderScheduler>,
-    /// Remote artwork is an administrative/background path. Bound network
-    /// reads and cache writes so a bulk metadata action cannot crowd out
-    /// playback-facing work or create an unbounded upstream burst.
-    remote_image_download_semaphore: Arc<tokio::sync::Semaphore>,
-
-    /// Reuses the connection pool for remote artwork and rebuilds it only
-    /// when an administrator changes the configured HTTP proxy.
-    image_http_client: Arc<ProxyHttpClientCache>,
 }
-
-impl Default for ImageState {
-    fn default() -> Self {
+impl ImageState {
+    pub fn new(remote: emby_app::artwork::remote::RemoteImages) -> Self {
         Self {
-            remote_image_download_pending: Arc::new(InflightClaimSet::new()),
+            remote,
             rendered_image_memory_cache: Arc::new(RenderedImageMemoryCache::new(
                 rendered_image_memory_cache_bytes(),
                 MAX_RENDERED_IMAGE_MEM_ENTRY_BYTES,
@@ -50,15 +32,6 @@ impl Default for ImageState {
             rendered_image_disk_write_queue_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 RENDERED_IMAGE_DISK_WRITE_QUEUE_LIMIT,
             )),
-
-            remote_image_download_locks: Arc::new(KeyedAsyncLocks::default()),
-
-            image_render_scheduler: Arc::new(ImageRenderScheduler::new(
-                default_image_render_concurrency(),
-            )),
-            remote_image_download_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
-
-            image_http_client: Arc::new(ProxyHttpClientCache::new()),
         }
     }
 }
@@ -642,13 +615,6 @@ impl ApiState {
         self
     }
 
-    pub(crate) fn try_claim_remote_image_download(
-        &self,
-        key: String,
-    ) -> Option<InflightGuard<String>> {
-        self.images.remote_image_download_pending.try_claim(key)
-    }
-
     pub(crate) fn get_cached_rendered_image(
         &self,
         canonical_key: &str,
@@ -749,54 +715,7 @@ impl ApiState {
             .ok()
     }
 
-    pub(crate) fn remote_image_download_lock(&self, cache_key: String) -> Arc<Mutex<()>> {
-        self.images.remote_image_download_locks.lock_for(cache_key)
-    }
-
-    pub(crate) async fn acquire_image_render_permit(
-        &self,
-    ) -> emby_app::AppResult<ImageRenderPermit> {
-        self.images
-            .image_render_scheduler
-            .acquire(Uuid::nil())
-            .await
-    }
-
-    pub(crate) async fn acquire_image_render_permit_for_user(
-        &self,
-        user_id: Uuid,
-    ) -> emby_app::AppResult<ImageRenderPermit> {
-        self.images.image_render_scheduler.acquire(user_id).await
-    }
-
-    pub(crate) async fn acquire_remote_image_download_permit(
-        &self,
-    ) -> ApiResult<tokio::sync::SemaphorePermit<'_>> {
-        self.images
-            .remote_image_download_semaphore
-            .acquire()
-            .await
-            .map_err(|_| ApiError::ServiceUnavailable("远程图片下载并发队列暂不可用".into()))
-    }
-
     pub fn set_image_render_concurrency(&self, limit: usize) {
-        self.images
-            .image_render_scheduler
-            .set_max_concurrent(limit.clamp(1, MAX_IMAGE_RENDER_CONCURRENCY));
-    }
-
-    pub(crate) async fn image_http_client(&self) -> ApiResult<reqwest::Client> {
-        // Redirects are followed by the image route only after every target
-        // has passed the same SSRF checks as the original URL.
-        self.images
-            .image_http_client
-            .get_or_build(&self.runtime_config, |builder| {
-                builder
-                    .timeout(Duration::from_secs(60))
-                    .redirect(reqwest::redirect::Policy::none())
-            })
-            .await
-            .map_err(emby_app::AppError::from)
-            .map_err(Into::into)
+        self.images.remote.set_image_render_concurrency(limit)
     }
 }

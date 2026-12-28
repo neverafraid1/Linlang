@@ -123,7 +123,12 @@ async fn render_leader_rechecks_memory_before_waiting_for_a_permit() {
     let root = tempfile::tempdir().unwrap();
     let state = render_test_state(root.path());
     state.set_image_render_concurrency(1);
-    let _permit = state.acquire_image_render_permit().await.unwrap();
+    let _permit = state
+        .images
+        .remote
+        .acquire_image_render_permit()
+        .await
+        .unwrap();
     let key = canonical_v2_cache_key("published", jpeg_plan(16, 16, 8)).unwrap();
     let request = cached_jpeg(&state, &key);
     tokio::pin!(request);
@@ -205,7 +210,7 @@ async fn cancelled_request_keeps_permit_until_blocking_render_finishes() {
     assert!(request.await.unwrap_err().is_cancelled());
 
     // Poll the competing request while the blocking worker is still paused.
-    let next = state.acquire_image_render_permit();
+    let next = state.images.remote.acquire_image_render_permit();
     tokio::pin!(next);
     assert!(futures_util::poll!(next.as_mut()).is_pending());
     resume.send(()).unwrap();
@@ -544,7 +549,12 @@ async fn missing_render_leader_allows_another_owner_to_retry_its_valid_source() 
     // Hold the only render slot until the missing owner leads and both
     // requests are waiting on that exact job.
     state.set_image_render_concurrency(1);
-    let permit = state.acquire_image_render_permit().await.unwrap();
+    let permit = state
+        .images
+        .remote
+        .acquire_image_render_permit()
+        .await
+        .unwrap();
     let wait_for = async |count| {
         while state.inflight_render_queued_waiters(&key) != Some(count) {
             tokio::task::yield_now().await;
@@ -811,7 +821,7 @@ fn cancelled_validation_keeps_permit_until_blocking_decode_finishes() {
         assert!(futures_util::poll!(validation.as_mut()).is_pending());
         drop(validation);
 
-        let next = state.acquire_image_render_permit();
+        let next = state.images.remote.acquire_image_render_permit();
         tokio::pin!(next);
         assert!(futures_util::poll!(next.as_mut()).is_pending());
         resume.send(()).unwrap();
@@ -935,61 +945,6 @@ fn path_and_query_tags_must_all_match_for_immutable_caching() {
             Some(path.trim()).filter(|s| !s.is_empty())
         );
         assert_eq!(image_cache_control_for_query(&q, "current"), expected);
-    }
-}
-
-#[test]
-fn remote_image_ip_filter_blocks_local_and_reserved_networks() {
-    for address in [
-        "127.0.0.1",
-        "10.0.0.1",
-        "172.16.1.1",
-        "192.168.1.1",
-        "169.254.169.254",
-        "100.64.0.1",
-        "192.0.2.1",
-        "::1",
-        "fd00::1",
-        "fe80::1",
-        "::ffff:127.0.0.1",
-    ] {
-        assert!(
-            validate_remote_ip(address.parse().unwrap()).is_err(),
-            "{address} must be rejected"
-        );
-    }
-}
-
-#[test]
-fn remote_image_ip_filter_accepts_public_addresses() {
-    for address in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
-        assert!(
-            validate_remote_ip(address.parse().unwrap()).is_ok(),
-            "{address} must be accepted"
-        );
-    }
-}
-
-#[tokio::test]
-async fn remote_image_url_validator_rejects_private_ipv6_literals_even_with_proxy() {
-    for raw in [
-        "http://[::1]/poster.jpg",
-        "http://[::ffff:127.0.0.1]/poster.jpg",
-        "http://[::ffff:169.254.169.254]/latest/meta-data/",
-        "http://[fe80::1]/poster.jpg",
-        "http://[fd00::1]/poster.jpg",
-        "http://127.0.0.1/poster.jpg",
-        "http://169.254.169.254/latest/meta-data/",
-    ] {
-        let url = reqwest::Url::parse(raw).unwrap();
-        assert!(
-            validate_remote_image_url(&url, true).await.is_err(),
-            "{raw} must be rejected even when HTTP proxy is configured"
-        );
-        assert!(
-            validate_remote_image_url(&url, false).await.is_err(),
-            "{raw} must be rejected without HTTP proxy"
-        );
     }
 }
 

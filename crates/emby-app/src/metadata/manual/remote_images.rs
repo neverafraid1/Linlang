@@ -1,0 +1,498 @@
+use super::*;
+use emby_scraping::scraper::ScrapeSources;
+pub struct RemoteImagesFilter {
+    pub image_type: Option<String>,
+    pub provider_name: Option<String>,
+    pub start_index: Option<i32>,
+    pub limit: Option<i32>,
+}
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct RemoteImageProviderIds {
+    pub(super) tmdb_id: Option<String>,
+    pub(super) tvdb_id: Option<String>,
+    pub(super) fanart_id: Option<String>,
+    pub(super) bangumi_id: Option<String>,
+}
+
+fn non_empty_provider_id(
+    map: &std::collections::HashMap<String, String>,
+    key: &str,
+) -> Option<String> {
+    map.get(key)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+pub(super) fn resolve_remote_image_provider_ids(
+    media_type: emby_metadata::provider::MediaType,
+    item_provider_ids: &std::collections::HashMap<String, String>,
+    series_provider_ids: &std::collections::HashMap<String, String>,
+    parent_index_number: Option<i32>,
+    index_number: Option<i32>,
+) -> RemoteImageProviderIds {
+    use emby_metadata::provider::MediaType;
+
+    let series_tmdb = non_empty_provider_id(item_provider_ids, "TmdbSeries")
+        .or_else(|| non_empty_provider_id(series_provider_ids, "Tmdb"));
+    let series_tvdb = non_empty_provider_id(series_provider_ids, "Tvdb");
+    let series_bangumi = non_empty_provider_id(series_provider_ids, "Bangumi");
+
+    match media_type {
+        MediaType::Movie => {
+            let tmdb_id = non_empty_provider_id(item_provider_ids, "Tmdb");
+            let tvdb_id = non_empty_provider_id(item_provider_ids, "Tvdb");
+            let fanart_id = tmdb_id.clone();
+            let bangumi_id = non_empty_provider_id(item_provider_ids, "Bangumi");
+            RemoteImageProviderIds {
+                tmdb_id,
+                tvdb_id,
+                fanart_id,
+                bangumi_id,
+            }
+        }
+        MediaType::Series => {
+            let tmdb_id = non_empty_provider_id(item_provider_ids, "Tmdb");
+            let tvdb_id = non_empty_provider_id(item_provider_ids, "Tvdb");
+            let fanart_id = tvdb_id.clone();
+            let bangumi_id = non_empty_provider_id(item_provider_ids, "Bangumi");
+            RemoteImageProviderIds {
+                tmdb_id,
+                tvdb_id,
+                fanart_id,
+                bangumi_id,
+            }
+        }
+        MediaType::Season => {
+            let tmdb_id = match (series_tmdb.as_deref(), index_number) {
+                (Some(series_id), Some(season_number)) => {
+                    Some(format!("{series_id}:{season_number}"))
+                }
+                _ => None,
+            };
+            let tvdb_id = non_empty_provider_id(item_provider_ids, "Tvdb").or_else(|| {
+                match (series_tvdb.as_deref(), index_number) {
+                    (Some(series_id), Some(season_number)) => {
+                        Some(format!("{series_id}:{season_number}"))
+                    }
+                    _ => None,
+                }
+            });
+            let fanart_id = series_tvdb.map(|series_id| match index_number {
+                Some(season_number) => format!("{series_id}:{season_number}"),
+                None => series_id,
+            });
+            let bangumi_id =
+                non_empty_provider_id(item_provider_ids, "Bangumi").or_else(|| {
+                    match (series_bangumi.as_deref(), index_number) {
+                        (Some(series_id), Some(season_number)) => {
+                            Some(format!("{series_id}:{season_number}"))
+                        }
+                        _ => None,
+                    }
+                });
+            RemoteImageProviderIds {
+                tmdb_id,
+                tvdb_id,
+                fanart_id,
+                bangumi_id,
+            }
+        }
+        MediaType::Episode => {
+            let tmdb_id = match (series_tmdb.as_deref(), parent_index_number, index_number) {
+                (Some(series_id), Some(season_number), Some(episode_number)) => {
+                    Some(format!("{series_id}:{season_number}:{episode_number}"))
+                }
+                _ => None,
+            };
+            let tvdb_id = non_empty_provider_id(item_provider_ids, "Tvdb").or_else(|| {
+                match (series_tvdb.as_deref(), parent_index_number, index_number) {
+                    (Some(series_id), Some(season_number), Some(episode_number)) => {
+                        Some(format!("{series_id}:{season_number}:{episode_number}"))
+                    }
+                    _ => None,
+                }
+            });
+            let bangumi_id = non_empty_provider_id(item_provider_ids, "Bangumi");
+            RemoteImageProviderIds {
+                tmdb_id,
+                tvdb_id,
+                fanart_id: series_tvdb,
+                bangumi_id,
+            }
+        }
+        MediaType::Person => RemoteImageProviderIds::default(),
+    }
+}
+
+pub async fn images(
+    state: Metadata,
+    resource: MetadataReadResource,
+    q: RemoteImagesFilter,
+) -> AppResult<Value> {
+    let row = match resource {
+        MetadataReadResource::Collection(collection) => {
+            return get_collection_remote_images(&state, &collection, &q).await;
+        }
+        MetadataReadResource::Item(row) => row,
+    };
+    let item_id = row.id;
+
+    let provider_ids: std::collections::HashMap<String, String> =
+        serde_json::from_value(row.provider_ids.clone()).unwrap_or_default();
+    let media_type = media_type_from_item_type(&row.r#type);
+    let series_provider_ids: std::collections::HashMap<String, String> = if matches!(
+        media_type,
+        emby_metadata::provider::MediaType::Season | emby_metadata::provider::MediaType::Episode
+    ) && let Some(series_id) =
+        row.series_id
+    {
+        let ids_value = emby_db::repo::items::get_provider_ids_for_version(&state.db, series_id)
+            .await?
+            .unwrap_or(json!({}));
+        serde_json::from_value(ids_value).unwrap_or_default()
+    } else {
+        std::collections::HashMap::new()
+    };
+    let resolved_ids = resolve_remote_image_provider_ids(
+        media_type,
+        &provider_ids,
+        &series_provider_ids,
+        row.parent_index_number,
+        row.index_number,
+    );
+    let tmdb_id = resolved_ids.tmdb_id;
+    let tvdb_id = resolved_ids.tvdb_id;
+    let fanart_id = resolved_ids.fanart_id;
+    let bangumi_id = resolved_ids.bangumi_id;
+
+    let lib_opts = item_library_options(&state.db, item_id).await?;
+    let providers = metadata_provider_config(&state.service, &lib_opts)
+        .await?
+        .providers;
+    let scrape_opts = ScrapeOptions::from_library_options(&lib_opts, &row.r#type);
+    let provider_order = remote_image_provider_order(
+        &scrape_opts.image_fetcher_order,
+        !scrape_opts.image_fetchers_configured,
+    );
+    let sources = providers.scrape_sources();
+    let provider_filter = q.provider_name.as_deref();
+    let mut images = Vec::new();
+    let mut provider_errors = Vec::new();
+
+    for provider_kind in &provider_order {
+        if provider_filter.is_some_and(|name| !provider_kind.matches(name)) {
+            continue;
+        }
+        let id = match provider_kind {
+            RemoteImageProvider::TheMovieDb => tmdb_id.as_deref(),
+            RemoteImageProvider::TheTvDb => tvdb_id.as_deref(),
+            RemoteImageProvider::FanArt => fanart_id.as_deref(),
+            RemoteImageProvider::Bangumi => bangumi_id.as_deref(),
+        };
+        let name = provider_kind.name();
+        let Some(source) = sources
+            .iter()
+            .find(|source| provider_kind.matches(source.name))
+        else {
+            provider_errors.push(format!("{name} API key is not configured"));
+            continue;
+        };
+        let Some(id) = id else {
+            tracing::debug!(
+                item_id,
+                provider = name,
+                "Skipping remote images without a compatible identifier"
+            );
+            continue;
+        };
+        match source.provider.get_images(id, media_type).await {
+            Ok(found) => images.extend(found),
+            Err(error) => provider_errors.push(format!("{name}: {error}")),
+        }
+    }
+
+    if !provider_errors.is_empty() {
+        // The native server renders the remote-image picker even when an
+        // upstream provider is temporarily unavailable. Surface the failure
+        // in logs but return the successful provider results (or an empty
+        // list) instead of turning a browse request into an API 500.
+        tracing::warn!(item_id = %item_id, errors = %provider_errors.join("; "), "Remote image provider request failed");
+    }
+
+    Ok(remote_images_payload(
+        images,
+        &q,
+        provider_order
+            .iter()
+            .map(|provider| provider.name())
+            .collect(),
+    ))
+}
+
+pub(super) async fn get_collection_remote_images(
+    state: &Metadata,
+    collection: &emby_db::models::CollectionRow,
+    query: &RemoteImagesFilter,
+) -> AppResult<Value> {
+    let provider_ids: std::collections::HashMap<String, String> =
+        serde_json::from_value(collection.provider_ids.clone()).unwrap_or_default();
+    let Some(tmdb_id) = provider_ids.get("Tmdb") else {
+        return Ok(remote_images_payload(Vec::new(), query, vec!["TheMovieDb"]));
+    };
+    let Some(provider) = metadata_provider_config(&state.service, &Value::Null)
+        .await?
+        .providers
+        .tmdb
+    else {
+        return Ok(remote_images_payload(Vec::new(), query, vec!["TheMovieDb"]));
+    };
+    let images = match provider.get_collection_images(tmdb_id).await {
+        Ok(images) => images,
+        Err(error) => {
+            tracing::warn!(collection_id = %collection.id, error = %error, "Collection remote image provider request failed");
+            Vec::new()
+        }
+    };
+    Ok(remote_images_payload(images, query, vec!["TheMovieDb"]))
+}
+
+pub(super) fn remote_images_payload(
+    images: Vec<emby_metadata::provider::RemoteImageResult>,
+    query: &RemoteImagesFilter,
+    providers: Vec<&str>,
+) -> Value {
+    let image_type_filter = query.image_type.as_deref();
+    let matching: Vec<_> = images
+        .iter()
+        .filter(|img| image_type_filter.is_none_or(|t| img.image_type.eq_ignore_ascii_case(t)))
+        .collect();
+    let total = matching.len() as i32;
+    let filtered: Vec<Value> = matching
+        .into_iter()
+        .skip(query.start_index.unwrap_or(0).max(0) as usize)
+        .take(query.limit.unwrap_or(i32::MAX).max(0) as usize)
+        .map(remote_image_info_json)
+        .collect();
+    json!({
+        "Images": filtered,
+        "TotalRecordCount": total,
+        "Providers": providers,
+    })
+}
+
+pub(super) fn remote_image_info_json(img: &emby_metadata::provider::RemoteImageResult) -> Value {
+    let mut result = serde_json::Map::new();
+    result.insert("ProviderName".into(), json!(img.provider_name));
+    result.insert("Url".into(), json!(img.url));
+    result.insert("Type".into(), json!(img.image_type));
+    result.insert(
+        "RatingType".into(),
+        json!(if img.provider_name.eq_ignore_ascii_case("FanArt") {
+            "Likes"
+        } else {
+            "Score"
+        }),
+    );
+    if let Some(url) = &img.thumbnail_url {
+        result.insert("ThumbnailUrl".into(), json!(url));
+    }
+    if let Some(width) = img.width {
+        result.insert("Width".into(), json!(width));
+    }
+    if let Some(height) = img.height {
+        result.insert("Height".into(), json!(height));
+    }
+    if let Some(rating) = img.rating {
+        result.insert("CommunityRating".into(), json!(rating));
+    }
+    if let Some(vote_count) = img.vote_count {
+        result.insert("VoteCount".into(), json!(vote_count));
+    }
+    if let Some(language) = &img.language {
+        result.insert("Language".into(), json!(language));
+        result.insert("DisplayLanguage".into(), json!(language));
+    }
+    Value::Object(result)
+}
+
+pub async fn providers(state: &Metadata, resource: MetadataReadResource) -> AppResult<Value> {
+    let item_type = resource.item_type();
+    let provider_order = match &resource {
+        MetadataReadResource::Collection(_) => vec![RemoteImageProvider::TheMovieDb],
+        MetadataReadResource::Item(row) => {
+            let lib_opts = item_library_options(&state.db, row.id).await?;
+            let scrape_opts = ScrapeOptions::from_library_options(&lib_opts, &row.r#type);
+            remote_image_provider_order(
+                &scrape_opts.image_fetcher_order,
+                !scrape_opts.image_fetchers_configured,
+            )
+        }
+    };
+    Ok(Value::Array(remote_image_provider_descriptors(
+        &provider_order,
+        item_type,
+    )))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RemoteImageProvider {
+    FanArt,
+    TheMovieDb,
+    TheTvDb,
+    Bangumi,
+}
+
+impl RemoteImageProvider {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::FanArt => "FanArt",
+            Self::TheMovieDb => "TheMovieDb",
+            Self::TheTvDb => "TheTVDB",
+            Self::Bangumi => "Bangumi",
+        }
+    }
+
+    pub(super) fn matches(self, configured_name: &str) -> bool {
+        fetcher_matches(configured_name, self.name())
+    }
+}
+
+pub(super) fn remote_image_provider_order(
+    configured_fetchers: &[String],
+    use_default_when_empty: bool,
+) -> Vec<RemoteImageProvider> {
+    if configured_fetchers.is_empty() && use_default_when_empty {
+        return vec![
+            RemoteImageProvider::FanArt,
+            RemoteImageProvider::TheMovieDb,
+            RemoteImageProvider::TheTvDb,
+        ];
+    }
+
+    let mut ordered = Vec::new();
+    for fetcher in configured_fetchers {
+        let Some(provider) = [
+            RemoteImageProvider::FanArt,
+            RemoteImageProvider::TheMovieDb,
+            RemoteImageProvider::TheTvDb,
+            RemoteImageProvider::Bangumi,
+        ]
+        .into_iter()
+        .find(|provider| provider.matches(fetcher)) else {
+            continue;
+        };
+        if !ordered.contains(&provider) {
+            ordered.push(provider);
+        }
+    }
+    ordered
+}
+
+pub(super) fn remote_image_provider_descriptors(
+    providers: &[RemoteImageProvider],
+    item_type: &str,
+) -> Vec<Value> {
+    providers
+        .iter()
+        .filter_map(|provider| {
+            let supported_images = remote_image_supported_types(*provider, item_type)?;
+            Some(json!({
+                "Name": provider.name(),
+                "SupportedImages": supported_images,
+            }))
+        })
+        .collect()
+}
+
+pub(super) fn remote_image_supported_types(
+    provider: RemoteImageProvider,
+    item_type: &str,
+) -> Option<&'static [&'static str]> {
+    match (provider, item_type) {
+        (RemoteImageProvider::FanArt | RemoteImageProvider::Bangumi, "Episode") => None,
+        (RemoteImageProvider::TheMovieDb | RemoteImageProvider::TheTvDb, "Episode") => {
+            Some(&["Primary"])
+        }
+        (RemoteImageProvider::Bangumi, _) => Some(&["Primary"]),
+        (RemoteImageProvider::FanArt, "Season") => {
+            Some(&["Backdrop", "Thumb", "Banner", "Primary"])
+        }
+        (RemoteImageProvider::TheMovieDb, "Season") => Some(&["Primary"]),
+        (RemoteImageProvider::TheTvDb, "Season") => Some(&["Primary", "Banner", "Backdrop"]),
+        (RemoteImageProvider::FanArt, "Series") => {
+            Some(&["Primary", "Thumb", "Art", "Logo", "Backdrop", "Banner"])
+        }
+        (RemoteImageProvider::TheMovieDb, "Series") => Some(&["Primary", "Backdrop", "Logo"]),
+        (RemoteImageProvider::TheTvDb, "Series") => {
+            Some(&["Primary", "Banner", "Backdrop", "Logo", "Art"])
+        }
+        (RemoteImageProvider::FanArt, _) => Some(&[
+            "Primary", "Thumb", "Art", "Logo", "Disc", "Banner", "Backdrop",
+        ]),
+        (RemoteImageProvider::TheMovieDb, _) => Some(&["Primary", "Backdrop", "Logo"]),
+        (RemoteImageProvider::TheTvDb, _) => {
+            Some(&["Primary", "Banner", "Backdrop", "Logo", "Art"])
+        }
+    }
+}
+
+pub enum DownloadOutcome {
+    Accepted,
+    Missing,
+    Busy,
+}
+pub async fn download(
+    state: Metadata,
+    item_id: i64,
+    url: Option<String>,
+    image_type: String,
+    wait: bool,
+) -> AppResult<DownloadOutcome> {
+    let (storage_type, storage_id) =
+        if let Some(item) = emby_db::repo::items::get_by_id(&state.db, item_id).await? {
+            ("Entity", item.entity_id)
+        } else if emby_db::repo::collections::get_by_id(&state.db, item_id)
+            .await?
+            .is_some()
+        {
+            ("Collection", item_id)
+        } else {
+            return Ok(DownloadOutcome::Missing);
+        };
+
+    let url = url.ok_or_else(|| AppError::MissingParameter("url".into()))?;
+    let download_key = format!(
+        "remote-image:{storage_type}:{storage_id}:{}:{url}",
+        image_type.to_ascii_lowercase()
+    );
+    let Some(download_claim) = state.remote.try_claim_remote_image_download(download_key) else {
+        return Ok(DownloadOutcome::Busy);
+    };
+    let jobs = state.jobs.clone();
+    let download = async move {
+        let _download_claim = download_claim;
+        save_remote_image(
+            &state.remote,
+            storage_type,
+            storage_id,
+            &image_type,
+            None,
+            &url,
+        )
+        .await?;
+        state.remote.store.broadcast_image_change(item_id);
+        Ok::<(), AppError>(())
+    };
+
+    if wait {
+        jobs.run_owned(download).await?;
+    } else {
+        jobs.spawn_owned(async move {
+            if let Err(error) = download.await {
+                tracing::warn!(%item_id,%error,"Remote image download failed");
+            }
+        })?;
+    }
+    Ok(DownloadOutcome::Accepted)
+}

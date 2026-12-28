@@ -1,5 +1,7 @@
 //! Pixel operations for resolved image plans. Each render owns its resize buffers.
 
+pub mod remote;
+mod scheduler;
 use crate::image_store::format_from_content_type;
 use emby_catalog::{libraries::library_fallback_primary_image_tag, presentation::stable_tag};
 use emby_metadata::images::decode_image_with_limits;
@@ -7,6 +9,7 @@ use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
 use image::{
     DynamicImage, GenericImageView, ImageError, ImageFormat, RgbImage, codecs::jpeg::JpegEncoder,
 };
+pub use scheduler::ImageRenderPermit;
 use std::io::Cursor;
 
 pub const DEFAULT_JPEG_QUALITY: u8 = 90;

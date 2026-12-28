@@ -1,8 +1,7 @@
 //! Extended application state for emby-api, wrapping AppState with TranscodeManager.
 
 pub(crate) mod branding;
-mod image_scheduler;
-pub(crate) use image_scheduler::*;
+
 mod sessions;
 pub(crate) use sessions::*;
 mod images;
@@ -21,9 +20,8 @@ use emby_core::{
         lock_unpoisoned,
     },
     config::{
-        MAX_IMAGE_RENDER_CONCURRENCY, MAX_ITEM_DTO_CONCURRENCY,
-        MAX_PASSWORD_VERIFICATION_CONCURRENCY, MAX_RENDERED_IMAGE_MEM_ENTRY_BYTES,
-        default_image_render_concurrency, default_item_dto_concurrency,
+        MAX_ITEM_DTO_CONCURRENCY, MAX_PASSWORD_VERIFICATION_CONCURRENCY,
+        MAX_RENDERED_IMAGE_MEM_ENTRY_BYTES, default_item_dto_concurrency,
         default_password_verification_concurrency, rendered_image_memory_cache_bytes,
     },
 };
@@ -36,7 +34,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock},
 };
-use tokio::sync::{Mutex, oneshot, watch};
+use tokio::sync::{Mutex, watch};
 use tracing_subscriber::{EnvFilter, Registry, reload};
 use uuid::Uuid;
 
@@ -163,8 +161,7 @@ pub struct ApiState {
     media_info_probe_pending: Arc<InflightClaimSet<i64>>,
     /// Administrator actions acknowledge before their scraper/download worker
     /// completes. RAII guards keep one worker per target without leaking claims.
-    metadata_refresh_pending: Arc<InflightClaimSet<i64>>,
-    images: Arc<ImageState>,
+    pub(crate) images: Arc<ImageState>,
     /// Collapses concurrent extraction requests for the same cached subtitle
     /// or attachment. This avoids launching multiple FFmpeg processes for a
     /// single cache miss.
@@ -176,7 +173,6 @@ pub struct ApiState {
     /// Manual refresh is an asynchronous administrative operation. Keep the
     /// number of whole refresh trees bounded across requests, not just the
     /// per-series fan-out within one request.
-    metadata_refresh_semaphore: Arc<tokio::sync::Semaphore>,
     /// Bounds CPU-bound Argon2 work so authentication bursts do not occupy
     /// every Tokio worker that serves media APIs. Dynamically resizable live.
     pub(crate) password_verification_gate: Arc<DynamicGate>,
@@ -216,6 +212,7 @@ impl ApiState {
                 inner.db.clone(),
             )),
             webhooks: Arc::new(crate::webhooks::WebhookService::new(&inner)),
+            images: Arc::new(ImageState::new(inner.remote_images())),
             inner,
             tasks: None,
             transcode_manager,
@@ -233,8 +230,7 @@ impl ApiState {
             session_updates: Arc::default(),
             media_info_probe_locks: Arc::new(KeyedAsyncLocks::default()),
             media_info_probe_pending: Arc::new(InflightClaimSet::new()),
-            metadata_refresh_pending: Arc::new(InflightClaimSet::new()),
-            images: Arc::new(ImageState::default()),
+
             media_extraction_locks: Arc::new(KeyedAsyncLocks::default()),
             playback: Arc::default(),
             media_extraction_semaphore: Arc::new(tokio::sync::Semaphore::new(
@@ -242,7 +238,6 @@ impl ApiState {
                     .map(|parallelism| parallelism.get().clamp(1, 4))
                     .unwrap_or(1),
             )),
-            metadata_refresh_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
             password_verification_gate: Arc::new(DynamicGate::new(
                 default_password_verification_concurrency(),
             )),
@@ -337,22 +332,8 @@ impl ApiState {
         self.media_info_probe_pending.try_claim(item_id)
     }
 
-    pub(crate) fn try_claim_metadata_refresh(&self, item_id: i64) -> Option<InflightGuard<i64>> {
-        self.metadata_refresh_pending.try_claim(item_id)
-    }
-
     pub(crate) fn media_extraction_lock(&self, cache_key: String) -> Arc<Mutex<()>> {
         self.media_extraction_locks.lock_for(cache_key)
-    }
-
-    pub(crate) async fn acquire_metadata_refresh_permit(
-        &self,
-    ) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
-        self.metadata_refresh_semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| ApiError::ServiceUnavailable("元数据刷新队列暂不可用".into()))
     }
 
     pub fn set_item_dto_concurrency(&self, limit: usize) {

@@ -6,6 +6,7 @@ use crate::state::SharedRenderError;
 use emby_core::state::MediaResourceKind;
 use emby_db::models::ImageRow;
 use emby_db::repo::images;
+use futures_util::StreamExt;
 use std::io::{self, ErrorKind};
 use std::sync::Arc;
 
@@ -532,7 +533,7 @@ async fn serve_external_list_item_image(
         return Some(not_modified);
     }
 
-    let mut response = proxy_remote_image_response(state, remote_url).await;
+    let mut response = proxy_remote_image_response(&state.images.remote, remote_url).await;
     if response.status() == StatusCode::OK {
         if let Ok(etag_val) = axum::http::HeaderValue::from_str(&quoted_etag(&tag)) {
             response.headers_mut().insert(header::ETAG, etag_val);

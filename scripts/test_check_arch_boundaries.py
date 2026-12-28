@@ -3061,7 +3061,7 @@ path = "external.rs"
         self.assertNotIn(str(root), raw)
         self.assertNotRegex(raw, r'"(?:/|[A-Za-z]:[\\/])')
 
-        for crate, name, count in (("emby-app", "AppState", 24), ("emby-api", "ApiState", 28)):
+        for crate, name, count in (("emby-app", "AppState", 24), ("emby-api", "ApiState", 26)):
             module = "runtime" if name == "AppState" else "state"
             source = (root / "crates" / crate / "src" / module / "mod.rs").read_text(encoding="utf-8")
             body = source.split(f"pub struct {name} {{", 1)[1].split("\n}", 1)[0]

@@ -8,15 +8,17 @@ use axum::{
     response::IntoResponse,
     routing::{delete, post},
 };
+use emby_app::library_admin::{
+    LibraryAdmin,
+    edits::{self, MergeOutcome},
+};
 use serde::Deserialize;
-use std::collections::HashSet;
 
 use crate::access::require_admin;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::resource_ids::{is_well_formed_media_id, resolve_media_item_id_cached};
-use crate::state::ApiState;
+use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 
-pub fn router() -> Router<ApiState> {
+pub fn router() -> Router<LibraryAdmin> {
     Router::new()
         .route("/Videos/MergeVersions", post(merge_versions))
         .route(
@@ -36,67 +38,40 @@ struct MergeVersionsQuery {
 }
 
 async fn merge_versions(
-    State(state): State<ApiState>,
+    State(state): State<LibraryAdmin>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<MergeVersionsQuery>,
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
-    let ids = parse_media_item_id_list(&state, q.ids.as_deref()).await?;
-    if ids.len() < 2 {
-        return Err(ApiError::PlainText {
-            status: StatusCode::BAD_REQUEST,
-            message: "Please supply at least two videos to merge.".into(),
-        });
-    }
-
-    // A manual merge is explicitly a presentation merge. Validate, lock, and
-    // move only the selected playable versions inside one DB transaction so
-    // concurrent metadata updates or deletes cannot cause TOCTOU corruption.
-    let removed_image_paths =
-        match emby_db::repo::items::merge_versions_into_primary(&state.db, ids[0], &ids[1..])
-            .await?
-        {
-            emby_db::repo::items::MergeVersionsResult::Merged(paths) => paths,
-            emby_db::repo::items::MergeVersionsResult::MissingItem(id) => {
-                return Err(ApiError::InternalError(format!(
-                    "Merged item {id} disappeared"
-                )));
-            }
-            emby_db::repo::items::MergeVersionsResult::Incompatible => {
-                return Err(ApiError::PlainText {
-                    status: StatusCode::BAD_REQUEST,
-                    message: "Versions must have the same library and media type.".into(),
-                });
-            }
-        };
-    emby_app::image_store::remove_unreferenced_image_paths(
-        &state.image_store(),
-        &removed_image_paths,
-    )
-    .await;
-    state.media_cache.invalidate_media_read_cache().await;
-
-    Ok(StatusCode::NO_CONTENT)
+    let ids = parse_media_item_id_list(q.ids.as_deref())?;
+    let message = match edits::merge(&state, ids).await? {
+        MergeOutcome::Merged => return Ok(StatusCode::NO_CONTENT),
+        MergeOutcome::TooFew => "Please supply at least two videos to merge.",
+        MergeOutcome::Incompatible => "Versions must have the same library and media type.",
+    };
+    Err(ApiError::PlainText {
+        status: StatusCode::BAD_REQUEST,
+        message: message.into(),
+    })
 }
 
 async fn remove_alternate_sources(
-    State(state): State<ApiState>,
+    State(state): State<LibraryAdmin>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
-    let Some(item_id) = resolve_media_item_id_or_compat_noop(&state, &id).await? else {
-        return Ok(StatusCode::NO_CONTENT);
-    };
-    if emby_db::repo::items::remove_alternate_media_sources(&state.db, item_id).await? {
-        state.media_cache.invalidate_media_read_cache().await;
+    if !is_well_formed_media_id(&id) {
+        return Err(crate::access::emby_guid_format_error());
+    }
+    if let Some(item_id) = parse_media_id(&id) {
+        edits::separate(&state, item_id).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn parse_media_item_id_list(state: &ApiState, ids: Option<&str>) -> ApiResult<Vec<i64>> {
-    let parsed = ids
-        .unwrap_or_default()
+fn parse_media_item_id_list(ids: Option<&str>) -> ApiResult<Vec<i64>> {
+    ids.unwrap_or_default()
         .split(',')
         .map(str::trim)
         .filter(|id| !id.is_empty())
@@ -106,36 +81,7 @@ async fn parse_media_item_id_list(state: &ApiState, ids: Option<&str>) -> ApiRes
                 message: "Unrecognized Guid format.".into(),
             })
         })
-        .collect::<ApiResult<Vec<_>>>()?;
-
-    let existing_ids = emby_db::repo::items::existing_version_ids(&state.db, &parsed)
-        .await?
-        .into_iter()
-        .collect::<HashSet<_>>();
-
-    let mut result = Vec::with_capacity(parsed.len());
-    let mut seen = HashSet::new();
-    for id in parsed {
-        if existing_ids.contains(&id) && seen.insert(id) {
-            result.push(id);
-        }
-    }
-    Ok(result)
-}
-
-async fn resolve_media_item_id_or_compat_noop(
-    state: &ApiState,
-    id: &str,
-) -> ApiResult<Option<i64>> {
-    if !is_well_formed_media_id(id) {
-        return Err(ApiError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Unrecognized Guid format.".into(),
-        });
-    }
-    resolve_media_item_id_cached(&state.resources(), id)
-        .await
-        .map_err(Into::into)
+        .collect()
 }
 
 #[cfg(test)]

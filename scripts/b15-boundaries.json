@@ -90,6 +90,9 @@
         "unresolved state.config": 1,
         "unresolved state.runtime_config": 1
       },
+      "emby-app / artwork::remote / send_remote_image_request": {
+        "unresolved state.runtime_config": 1
+      },
       "emby-app / authentication / authenticate": {
         "unresolved state.db": 2
       },
@@ -568,6 +571,19 @@
         "unresolved state.indexing": 3,
         "unresolved state.runtime_config": 1
       },
+      "emby-app / library_admin::edits / merge": {
+        "unresolved state.db": 2,
+        "unresolved state.images": 1,
+        "unresolved state.media_cache": 1
+      },
+      "emby-app / library_admin::edits / separate": {
+        "unresolved state.db": 1,
+        "unresolved state.media_cache": 1
+      },
+      "emby-app / library_admin::edits / update": {
+        "unresolved state.db": 5,
+        "unresolved state.media_cache": 2
+      },
       "emby-app / library_admin::folders / add_virtual_folder_path": {
         "unresolved state.db": 1,
         "unresolved state.indexing": 1
@@ -650,6 +666,37 @@
       },
       "emby-app / media_cleanup / prune_empty_item_parent_dirs": {
         "unresolved state.db": 1
+      },
+      "emby-app / metadata::manual::refresh / refresh": {
+        "unresolved state.db": 3,
+        "unresolved state.jobs": 1
+      },
+      "emby-app / metadata::manual::refresh / refresh_collection": {
+        "unresolved state.db": 2,
+        "unresolved state.jobs": 1,
+        "unresolved state.media_cache": 1
+      },
+      "emby-app / metadata::manual::refresh / reset": {
+        "unresolved state.db": 1,
+        "unresolved state.media_cache": 1
+      },
+      "emby-app / metadata::manual::remote_images / download": {
+        "unresolved state.db": 2,
+        "unresolved state.jobs": 1
+      },
+      "emby-app / metadata::manual::remote_images / images": {
+        "unresolved state.db": 2
+      },
+      "emby-app / metadata::manual::remote_images / providers": {
+        "unresolved state.db": 1
+      },
+      "emby-app / metadata::manual::search / apply": {
+        "unresolved state.db": 2,
+        "unresolved state.jobs": 1,
+        "unresolved state.media_cache": 1
+      },
+      "emby-app / metadata::manual::search / search_library_options": {
+        "unresolved state.db": 2
       },
       "emby-app / playback / resolve_playback_media_item": {
         "unresolved state.db": 3
@@ -1143,8 +1190,6 @@
       "media_extraction_semaphore",
       "media_info_probe_locks",
       "media_info_probe_pending",
-      "metadata_refresh_pending",
-      "metadata_refresh_semaphore",
       "password_verification_gate",
       "playback",
       "playback_reporting",
@@ -1204,11 +1249,23 @@
       "count": 1,
       "wave": "W3"
     },
+    "emby-api / artwork::person / request_portrait / ApiState / images": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / artwork::person / serve_remote_portrait / ApiState / images": {
+      "count": 2,
+      "wave": "W3"
+    },
     "emby-api / artwork::remote / clear_taxonomy_auto_image / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / artwork::remote / send_remote_image_request / AppState / runtime_config": {
+    "emby-api / artwork::remote / get_remote_image / ApiState / images": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / artwork::remote / update_image_from_url / ApiState / images": {
       "count": 1,
       "wave": "W3"
     },
@@ -1221,6 +1278,10 @@
       "wave": "W3"
     },
     "emby-api / artwork::render / rendered_image_cache_path / AppState / config": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / artwork::render / run_inflight_render / ApiState / images": {
       "count": 1,
       "wave": "W3"
     },
@@ -1245,6 +1306,10 @@
       "wave": "W3"
     },
     "emby-api / artwork::serve / listed_owner_images / AppState / media_cache": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / artwork::serve / serve_external_list_item_image / ApiState / images": {
       "count": 1,
       "wave": "W3"
     },
@@ -1277,6 +1342,10 @@
       "wave": "W3"
     },
     "emby-api / artwork::store / store / ApiState / inner": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / artwork::store / validate_image / ApiState / images": {
       "count": 1,
       "wave": "W3"
     },
@@ -1370,6 +1439,10 @@
     },
     "emby-api / router / build_api_routes / ApiState / clouddrive": {
       "count": 2,
+      "wave": "W5"
+    },
+    "emby-api / router / build_api_routes / ApiState / images": {
+      "count": 1,
       "wave": "W5"
     },
     "emby-api / router / build_api_routes / ApiState / inner": {
@@ -1732,14 +1805,6 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::items::update / update_item_handler / AppState / db": {
-      "count": 5,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::update / update_item_handler / AppState / media_cache": {
-      "count": 2,
-      "wave": "W3"
-    },
     "emby-api / routes::items::user_data / attach_user_data_to_items / AppState / db": {
       "count": 1,
       "wave": "W3"
@@ -1827,50 +1892,6 @@
     "emby-api / routes::media_info::source / source_allows_embedded_subtitle_extraction / ApiState / direct_link": {
       "count": 1,
       "wave": "W3"
-    },
-    "emby-api / routes::metadata::refresh / refresh_collection / AppState / db": {
-      "count": 2,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::refresh / refresh_collection / AppState / media_cache": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::refresh / refresh_item_metadata / AppState / db": {
-      "count": 3,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::refresh / reset_item_metadata / AppState / db": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::refresh / reset_item_metadata / AppState / media_cache": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::remote_images / download_remote_image / AppState / db": {
-      "count": 2,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::remote_images / get_remote_image_providers / AppState / db": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::remote_images / get_remote_images / AppState / db": {
-      "count": 2,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::search / apply_search_result / AppState / db": {
-      "count": 2,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::search / apply_search_result / AppState / media_cache": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-api / routes::metadata::search / search_library_options / AppState / db": {
-      "count": 2,
-      "wave": "W4"
     },
     "emby-api / routes::misc / find_trailers / AppState / config": {
       "count": 1,
@@ -2160,26 +2181,6 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::videos / merge_versions / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::videos / merge_versions / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::videos / parse_media_item_id_list / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::videos / remove_alternate_sources / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::videos / remove_alternate_sources / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / routes::views / get_home_sections / AppState / config": {
       "count": 1,
       "wave": "W3"
@@ -2233,10 +2234,6 @@
       "wave": "W3"
     },
     "emby-api / state / acquire_item_dto_permit / ApiState / item_dto_gate": {
-      "count": 1,
-      "wave": "W2"
-    },
-    "emby-api / state / acquire_metadata_refresh_permit / ApiState / metadata_refresh_semaphore": {
       "count": 1,
       "wave": "W2"
     },
@@ -2320,10 +2317,6 @@
       "count": 1,
       "wave": "W2"
     },
-    "emby-api / state / try_claim_metadata_refresh / ApiState / metadata_refresh_pending": {
-      "count": 1,
-      "wave": "W2"
-    },
     "emby-api / state / validate_log_level / ApiState / log_filter": {
       "count": 1,
       "wave": "W2"
@@ -2392,18 +2385,6 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / state::images / acquire_image_render_permit / ApiState / images": {
-      "count": 1,
-      "wave": "W2"
-    },
-    "emby-api / state::images / acquire_image_render_permit_for_user / ApiState / images": {
-      "count": 1,
-      "wave": "W2"
-    },
-    "emby-api / state::images / acquire_remote_image_download_permit / ApiState / images": {
-      "count": 1,
-      "wave": "W2"
-    },
     "emby-api / state::images / acquire_rendered_image_disk_write_permit / ApiState / images": {
       "count": 1,
       "wave": "W2"
@@ -2432,14 +2413,6 @@
       "count": 1,
       "wave": "W2"
     },
-    "emby-api / state::images / image_http_client / ApiState / images": {
-      "count": 1,
-      "wave": "W2"
-    },
-    "emby-api / state::images / image_http_client / AppState / runtime_config": {
-      "count": 1,
-      "wave": "W2"
-    },
     "emby-api / state::images / insert_cached_rendered_image / ApiState / images": {
       "count": 1,
       "wave": "W2"
@@ -2448,19 +2421,11 @@
       "count": 1,
       "wave": "W2"
     },
-    "emby-api / state::images / remote_image_download_lock / ApiState / images": {
-      "count": 1,
-      "wave": "W2"
-    },
     "emby-api / state::images / set_image_render_concurrency / ApiState / images": {
       "count": 1,
       "wave": "W2"
     },
     "emby-api / state::images / try_acquire_rendered_image_disk_write_queue_permit / ApiState / images": {
-      "count": 1,
-      "wave": "W2"
-    },
-    "emby-api / state::images / try_claim_remote_image_download / ApiState / images": {
       "count": 1,
       "wave": "W2"
     },
@@ -2515,6 +2480,10 @@
     "emby-app / analysis / analysis / AppState / ws_broadcast_tx": {
       "count": 1,
       "wave": "W5"
+    },
+    "emby-app / artwork::remote / remote_images / AppState / runtime_config": {
+      "count": 1,
+      "wave": "W3"
     },
     "emby-app / authentication / accounts / AppState / authorization": {
       "count": 1,
@@ -2727,6 +2696,34 @@
     "emby-app / media_cleanup / new / AppState / ws_broadcast_tx": {
       "count": 1,
       "wave": "W5"
+    },
+    "emby-app / metadata::manual / metadata / AppState / authorization": {
+      "count": 1,
+      "wave": "W4"
+    },
+    "emby-app / metadata::manual / metadata / AppState / db": {
+      "count": 1,
+      "wave": "W4"
+    },
+    "emby-app / metadata::manual / metadata / AppState / jobs": {
+      "count": 1,
+      "wave": "W4"
+    },
+    "emby-app / metadata::manual / metadata / AppState / media_cache": {
+      "count": 1,
+      "wave": "W4"
+    },
+    "emby-app / metadata::manual / metadata / AppState / runtime_config": {
+      "count": 1,
+      "wave": "W4"
+    },
+    "emby-app / metadata::manual / metadata / AppState / ws_admin_broadcast_tx": {
+      "count": 1,
+      "wave": "W4"
+    },
+    "emby-app / metadata::manual / metadata / AppState / ws_broadcast_tx": {
+      "count": 1,
+      "wave": "W4"
     },
     "emby-app / playback / new / AppState / authorization": {
       "count": 1,

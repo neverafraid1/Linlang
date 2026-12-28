@@ -170,10 +170,10 @@ fn build_api_routes(state: &ApiState) -> Router<ApiState> {
         .merge(routes::browse::router())
         .merge(routes::taxonomy::router())
         .merge(routes::streaming::router())
-        .merge(routes::videos::router())
+        .merge(routes::videos::router().with_state(state.library_admin()))
         .merge(routes::images::router())
         .merge(routes::subtitles::router())
-        .merge(routes::metadata::router())
+        .merge(routes::metadata::router().with_state(state.metadata(state.images.remote.clone())))
         .merge(routes::system::router())
         .merge(routes::encoding::router())
         .merge(

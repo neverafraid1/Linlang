@@ -9,15 +9,16 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose};
+use emby_app::artwork::remote::{
+    RemoteImages, read_remote_image_bytes, save_remote_image, send_remote_image_request,
+};
 use emby_metadata::images::{MAX_RENDER_DIMENSION, MAX_STORED_IMAGE_BYTES};
-use futures_util::StreamExt;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::{Value, json};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::{
     io::Read,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Path as FsPath, PathBuf},
 };
 use tokio_util::io::ReaderStream;
@@ -30,11 +31,6 @@ use crate::resource_ids::{
 };
 use crate::state::ApiState;
 use emby_catalog::access::find_person_record_for_user;
-
-/// A remote metadata image should be far smaller than a video asset. Bound
-/// administrator URL imports so a bad upstream cannot allocate unbounded RAM.
-pub(super) const MAX_REMOTE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
-pub(super) const MAX_REMOTE_IMAGE_REDIRECTS: usize = 5;
 
 mod person;
 mod plan;
@@ -49,7 +45,8 @@ mod tests;
 use emby_app::artwork::*;
 use person::*;
 use plan::*;
-use remote::*;
+#[cfg(test)]
+use remote::build_proxied_image_response;
 use render::*;
 use serve::*;
 use store::*;
@@ -61,11 +58,11 @@ use emby_app::image_store::{
 };
 use emby_catalog::libraries::library_fallback_primary_image_tag;
 pub(crate) use person::serve_person_image;
+pub(crate) use remote::proxy_remote_image_response;
 pub(crate) use remote::{
     delete_image, delete_image_by_index, delete_image_post, get_remote_image,
     update_image_from_url, update_image_index, upload_image, upload_image_by_index,
 };
-pub(crate) use remote::{proxy_remote_image_response, save_remote_image};
 pub(crate) use serve::{StoredImageOutcome, serve_stored_image_row};
 pub(crate) use serve::{list_item_images, serve_item_image};
 

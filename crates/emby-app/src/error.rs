@@ -4,6 +4,10 @@ pub type AppResult<T> = Result<T, AppError>;
 
 #[derive(Debug, Error)]
 pub enum AppError {
+    #[error("远程图片下载超时")]
+    RemoteImageTimeout,
+    #[error("{0}")]
+    RemoteImageGateway(String),
     #[error("{0}")]
     Unauthorized(String),
     #[error("Too many password reset attempts")]
@@ -79,5 +83,21 @@ impl AppError {
     pub fn sqlstate_code(&self) -> Option<std::borrow::Cow<'_, str>> {
         self.database_error()
             .and_then(emby_db::DbError::sqlstate_code)
+    }
+}
+
+impl From<emby_scraping::execution::ScrapeError> for AppError {
+    fn from(e: emby_scraping::execution::ScrapeError) -> Self {
+        use emby_scraping::execution::ScrapeError;
+        match e {
+            ScrapeError::MissingTarget => Self::MissingObject,
+            ScrapeError::ValidationError(msg) => Self::ValidationError(msg),
+            ScrapeError::IoError(err) => err.into(),
+            ScrapeError::NotFound(msg) => Self::NotFound(msg),
+            ScrapeError::Database(err) => err.into(),
+            ScrapeError::Failed(msg) => Self::InternalError(msg),
+            ScrapeError::Provider(err) => err.into(),
+            ScrapeError::Cancelled => Self::ServiceUnavailable(e.to_string()),
+        }
     }
 }

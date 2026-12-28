@@ -4,7 +4,7 @@ use super::hierarchy::*;
 use super::people::*;
 use super::projection::*;
 use super::query::*;
-use super::update::restore_item_credits;
+use emby_app::library_admin::edits::restore_item_credits;
 use emby_catalog::feeds::{latest_item_types, requested_resource_positions};
 use emby_catalog::item_dto::{
     normalize_people_for_item, public_person_id, rewrite_person_public_id,

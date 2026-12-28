@@ -11,6 +11,7 @@ workspace = true
 async-trait.workspace = true
 redis.workspace = true
 emby-catalog = { path = "../emby-catalog" }
+emby-clouddrive = { path = "../emby-clouddrive" }
 emby-playback = { path = "../emby-playback" }
 thiserror.workspace = true
 emby-core = { path = "../emby-core" }

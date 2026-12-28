@@ -99,6 +99,10 @@ impl TranscodeManager {
         let mut normalized = candidate_params.clone();
         normalized.input = existing.params.input.clone();
         normalized.source_video_codec = existing.params.source_video_codec.clone();
+        normalized.tracks = existing.params.tracks;
+        if normalized.tracks == crate::playback::plan::TrackInventory::AudioOnly {
+            normalized.hw_accel = None;
+        }
         if !existing.matches_params(normalized) {
             return None;
         }
@@ -201,7 +205,7 @@ impl TranscodeManager {
             .await
             .map_err(|e| MediaError::TranscodeError(format!("Cannot create transcode dir: {e}")))?;
 
-        let args = build_hls_output_args(&params, &output_dir, &storage_id);
+        let (args, plan) = build_hls_output_args(&params, &output_dir, &storage_id);
         debug!("FFmpeg HLS args: {:?}", redacted_ffmpeg_args(&args));
 
         let mut command = media_command(&self.ffmpeg_path);
@@ -224,7 +228,6 @@ impl TranscodeManager {
             spawn_stderr_monitor(stderr, session_id.clone(), "HLS");
         }
 
-        let is_remux_only = is_remux_only_params(&params);
         let generation = Uuid::new_v4();
         let _registration = self.lock_registry();
         let access =
@@ -235,7 +238,7 @@ impl TranscodeManager {
                 session_id: session_id.clone(),
                 access: Arc::clone(&access),
                 generation,
-                is_remux_only,
+                plan: plan.clone(),
                 output_dir: output_dir.clone(),
                 last_access_unix: Arc::new(AtomicI64::new(chrono::Utc::now().timestamp())),
                 completed_at_unix: Arc::new(AtomicI64::new(0)),
@@ -267,7 +270,7 @@ impl TranscodeManager {
                 user_id: parsed_user_id,
                 device_id,
                 item_id,
-                is_remux_only,
+                plan,
                 generation,
             },
             Some(storage_id.clone()),

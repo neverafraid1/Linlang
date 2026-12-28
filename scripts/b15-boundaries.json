@@ -91,6 +91,10 @@
     ],
     [
       "emby-app",
+      "emby-clouddrive"
+    ],
+    [
+      "emby-app",
       "emby-core"
     ],
     [
@@ -848,10 +852,6 @@
     },
     "sessions / library / emby_date": {
       "count": 4,
-      "wave": "W3"
-    },
-    "sessions / streaming / clouddrive_local_media_path": {
-      "count": 1,
       "wave": "W3"
     },
     "sessions / users / parse_user_uuid": {
@@ -1646,6 +1646,10 @@
     },
     "emby-api / routes::direct_link / reload_if_failed_locked / ApiState / direct_link": {
       "count": 3,
+      "wave": "W3"
+    },
+    "emby-api / routes::direct_link / resolve_in_scope / ApiState / clouddrive": {
+      "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::direct_link / resolve_in_scope / ApiState / direct_link": {
@@ -3053,7 +3057,7 @@
       "wave": "W3"
     },
     "emby-api / routes::sessions::playstate / persist_playback_progress / AppState / db": {
-      "count": 2,
+      "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::sessions::playstate / persist_playback_progress / AppState / media_cache": {
@@ -3065,10 +3069,6 @@
       "wave": "W3"
     },
     "emby-api / routes::sessions::playstate / queue_progress / AppState / playback_progress_tx": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / resolve / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
@@ -3233,10 +3233,6 @@
       "wave": "W3"
     },
     "emby-api / routes::streaming::policy / feature_policy_denial / AppState / authorization": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::streaming::progressive / stream_item / ApiState / clouddrive": {
       "count": 1,
       "wave": "W3"
     },
@@ -4653,7 +4649,7 @@
       "wave": "W5"
     },
     "emby-app / runtime::events / emit_scrobble / AppState / scrobble_active_users": {
-      "count": 2,
+      "count": 1,
       "wave": "W5"
     },
     "emby-app / runtime::events / emit_scrobble / AppState / scrobble_tx": {
@@ -4693,6 +4689,10 @@
       "wave": "W5"
     },
     "emby-app / runtime::events / has_deleted_webhook_subscribers / AppState / webhook_tx": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / runtime::events / observe_playback / AppState / scrobble_active_users": {
       "count": 1,
       "wave": "W5"
     },
@@ -5458,5 +5458,5 @@
       "linlang-server"
     ]
   },
-  "wave": "W2"
+  "wave": "W3"
 }

@@ -1175,6 +1175,7 @@ dependencies = [
  "chrono",
  "dashmap",
  "emby-catalog",
+ "emby-clouddrive",
  "emby-core",
  "emby-cover-render",
  "emby-db",

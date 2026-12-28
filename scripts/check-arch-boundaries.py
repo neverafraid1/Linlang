@@ -99,6 +99,7 @@ B15_ALLOWED_INTERNAL = {
     "emby-catalog": {"emby-core"},
     "emby-app": {
         "emby-catalog",
+        "emby-clouddrive",
         "emby-playback",
         "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner", "emby-metadata",
         "emby-cover-render",
@@ -1008,6 +1009,9 @@ def w2_source_violations(crate, src, files):
         forbidden.update({"axum", "sqlx", "redis", "emby_dto", "AppState", "RuntimeConfig"})
     if crate in {"emby-catalog", "emby-playback"}:
         forbidden.update({"AppState", "ApiState", "RuntimeConfig", "RedisCache", "redis", "axum", "sqlx"})
+    if crate == "emby-playback":
+        forbidden.update({"scrobble", "ScrobbleEvent", "ScrobblePlaybackKind", "last_scrobble_report",
+                          "emby_clouddrive", "CloudDriveService", "StatusCode"})
     if not forbidden:
         return
     for path, file in files.items():
@@ -2523,7 +2527,7 @@ def b15_snapshot(edges, fields, uses, routes, candidates):
 
     return {
         "schema_version": 1,
-        "wave": "W2",
+        "wave": "W3",
         "production_packages": sorted(B15_PRODUCTION_MEMBERS),
         "production_edges": sorted([a, b] for a, b in edges if a in B15_PRODUCTION_MEMBERS),
         "test_packages": {
@@ -2553,7 +2557,7 @@ def valid_b15_snapshot(data) -> bool:
     def strings(value):
         return isinstance(value, list) and all(isinstance(s, str) and s for s in value)
 
-    if not isinstance(data, dict) or data.get("wave") != "W2":
+    if not isinstance(data, dict) or data.get("wave") != "W3":
         return False
     if type(data.get("schema_version")) is not int or data["schema_version"] != 1:
         return False
@@ -2627,7 +2631,7 @@ def b15_violations(root: Path, *, write_baseline: bool = False):
         edges = {edge for edge, _, _ in declarations}
         snapshot = b15_snapshot(edges, fields, uses, routes, candidates)
         if not valid_b15_snapshot(snapshot):
-            yield baseline, 1, "b15-baseline", "cannot register retired W1 debt in the W2 baseline"
+            yield baseline, 1, "b15-baseline", "cannot register retired W1 debt in the W3 baseline"
             return
         baseline.parent.mkdir(parents=True, exist_ok=True)
         baseline.write_text(
@@ -3506,7 +3510,7 @@ def pg18_ledger_violations(root: Path):
         yield path, getattr(error, "lineno", 1), PG18_RULE, f"cannot read ledger: {error}"
         return
     if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
-            or data["schema_version"] != 1 or data.get("wave") != "W2"
+            or data["schema_version"] != 1 or data.get("wave") != "W3"
             or not isinstance(data.get("tests"), list) or not isinstance(data.get("ci_groups"), dict)
             or not isinstance(data.get("additional_tests", []), list)
             or not data["ci_groups"] or not isinstance(data.get("excluded_tests", []), list)):

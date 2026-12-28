@@ -20,7 +20,7 @@ impl TranscodeManager {
             ));
         }
         let permit = self.begin_generation(&session_id, &device_id).await?;
-        let args = build_stream_args(&params);
+        let (args, plan) = build_stream_output_args(&params);
         debug!("FFmpeg stream args: {:?}", redacted_ffmpeg_args(&args));
 
         let mut command = media_command(&self.ffmpeg_path);
@@ -42,7 +42,6 @@ impl TranscodeManager {
             spawn_stderr_monitor(stderr, session_id.clone(), "stream");
         }
 
-        let is_remux_only = is_remux_only_params(&params);
         let exit_failed = Arc::new(AtomicBool::new(false));
         let _registration = self.lock_registry();
         let (cancel_tx, exit_rx) = self.track_child(
@@ -52,7 +51,7 @@ impl TranscodeManager {
                 user_id,
                 device_id,
                 item_id,
-                is_remux_only,
+                plan,
                 generation: Uuid::new_v4(),
             },
             None,

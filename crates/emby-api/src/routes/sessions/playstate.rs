@@ -1,14 +1,12 @@
 use super::*;
-use crate::routes::streaming::clouddrive_local_media_path;
 use crate::routes::users::{parse_user_uuid, require_user_scope};
 use axum::routing::MethodRouter;
 use chrono::{DateTime, Utc};
 use emby_app::playback_reporting::PlaybackReportingEvent;
-use emby_core::scrobble::ScrobblePlaybackKind;
-use emby_playback::{PlaybackRuntimeSnapshot, PlaybackTarget, ReportedHeartbeat};
-
-const SCROBBLE_SEEK_THRESHOLD_TICKS: i64 = 30 * 10_000_000;
-const SCROBBLE_KEEPALIVE_INTERVAL: chrono::Duration = chrono::Duration::minutes(15);
+use emby_playback::{
+    HeartbeatPositions, PauseTransition, PlaybackChange, PlaybackEvent, PlaybackRuntimeSnapshot,
+    PlaybackTarget, ReportedHeartbeat,
+};
 
 fn compute_heartbeat_deltas(
     last_paused: &mut Option<bool>,
@@ -184,7 +182,7 @@ fn bind_playback_user(
         target.cached = target
             .cached
             .take()
-            .filter(|active| active.playback_user() == user && !active.completed);
+            .filter(|active| active.playback_user() == user && !active.clock.completed());
         return Ok(user);
     }
     match &target.cached {
@@ -222,7 +220,11 @@ async fn resolve_runtime(
         runtime.series_id = item.as_ref().and_then(|row| row.series_id);
         runtime.run_time_ticks = item.as_ref().and_then(|row| row.run_time_ticks);
         runtime.library_id = item.as_ref().map(|row| row.library_id);
-        runtime.item_path = item.as_ref().and_then(clouddrive_local_media_path);
+        runtime.item_path = item
+            .as_ref()
+            .and_then(|row| row.play_path())
+            .and_then(emby_app::clouddrive::local_media_path)
+            .map(str::to_owned);
         runtime.media_source_id = source.map(str::to_owned);
         runtime.last_audio_stream_index = None;
         runtime.last_subtitle_stream_index = None;
@@ -276,13 +278,12 @@ async fn apply_playback_started(
     if let Some(user_id) = playback_user {
         maybe_remember_track_selections(state, user_id, &mut runtime, report).await;
     }
-    runtime.accept_position(position_ticks, occurred_at);
     let reported_paused = effective_is_paused(report);
-    runtime.last_scrobble_report = Some((
-        position_ticks.unwrap_or(0).max(0),
-        occurred_at,
+    runtime.clock.start(
+        position_ticks,
         reported_paused.unwrap_or(false),
-    ));
+        occurred_at,
+    );
     runtime.reported_heartbeat = playback_user.map(|_| ReportedHeartbeat {
         item_id: resolved_item_id,
         play_session_id: report.play_session_id.clone(),
@@ -313,19 +314,19 @@ async fn apply_playback_started(
             media_source_id: report.media_source_id.clone(),
         });
     if let Some(user_id) = playback_user {
-        state
-            .inner
-            .emit_scrobble(emby_core::scrobble::ScrobbleEvent::Playback {
-                kind: emby_core::scrobble::ScrobblePlaybackKind::Start,
-                user_id,
-                item_id: resolved_item_id,
-                library_id: item_library_id,
-                session_id: auth.session_id.clone(),
-                play_session_id: report.play_session_id.clone(),
-                position_ticks,
-                run_time_ticks: item_runtime,
-                played_to_completion: false,
-            });
+        state.inner.observe_playback(PlaybackEvent {
+            session_id: &auth.session_id,
+            play_session_id: report.play_session_id.as_deref(),
+            user_id,
+            item_id: resolved_item_id,
+            library_id: item_library_id,
+            run_time_ticks: item_runtime,
+            occurred_at,
+            change: PlaybackChange::Started {
+                position: position_ticks,
+                paused: reported_paused.unwrap_or(false),
+            },
+        });
         state
             .inner
             .emit_playback_reporting(PlaybackReportingEvent::Start {
@@ -346,146 +347,13 @@ async fn apply_playback_started(
     Ok(())
 }
 
-fn update_scrobble_progress_decision(
-    last_scrobble_report: &mut Option<(i64, DateTime<Utc>, bool)>,
-    position_ticks: Option<i64>,
-    is_paused: bool,
-    occurred_at: DateTime<Utc>,
-    starting: bool,
-) -> bool {
-    if is_paused {
-        return false;
-    }
-    let Some(current_ticks) = position_ticks.map(|t| t.max(0)) else {
-        return false;
-    };
-    match *last_scrobble_report {
-        None => {
-            *last_scrobble_report = Some((current_ticks, occurred_at, false));
-            starting
-        }
-        Some((prev_ticks, prev_at, prev_paused)) => {
-            let elapsed_ms = (occurred_at - prev_at).num_milliseconds().max(0);
-            let expected_ticks = if prev_paused {
-                prev_ticks
-            } else {
-                prev_ticks.saturating_add(elapsed_ms.saturating_mul(10_000))
-            };
-            let is_seek =
-                current_ticks.abs_diff(expected_ticks) > SCROBBLE_SEEK_THRESHOLD_TICKS as u64;
-            let is_keepalive = (occurred_at - prev_at) >= SCROBBLE_KEEPALIVE_INTERVAL;
-            if is_seek || is_keepalive {
-                *last_scrobble_report = Some((current_ticks, occurred_at, false));
-                true
-            } else {
-                false
-            }
-        }
-    }
-}
-
-/// Only a reported position is a new observation of the playback clock.
-/// The effective position also covers clients that omit ticks on state changes.
-#[derive(Debug, Clone, Copy)]
-struct HeartbeatPositions {
-    reported: Option<i64>,
-    effective: Option<i64>,
-}
-
-impl HeartbeatPositions {
-    fn from_session(
-        reported: Option<i64>,
-        runtime: &PlaybackRuntimeSnapshot,
-        session: Option<(Option<i64>, Option<i64>)>,
-    ) -> Self {
-        let session_ticks = session
-            .filter(|(item_id, _)| *item_id == Some(runtime.item_id))
-            .and_then(|(_, ticks)| ticks);
-        let effective = reported
-            .or_else(|| runtime.last_position.map(|(ticks, _)| ticks))
-            .or(session_ticks)
-            .or_else(|| runtime.last_scrobble_report.map(|(ticks, _, _)| ticks));
-        Self {
-            reported,
-            effective,
-        }
-    }
-
-    async fn resolve(
-        state: &ApiState,
-        session_id: &str,
-        runtime: &PlaybackRuntimeSnapshot,
-        reported: Option<i64>,
-    ) -> Self {
-        let session = if reported.is_none() && runtime.last_position.is_none() {
-            emby_db::repo::sessions::get_by_id(&state.db, session_id)
-                .await
-                .ok()
-                .flatten()
-                .map(|row| (row.now_playing_item_id, row.now_playing_position_ticks))
-        } else {
-            None
-        };
-        Self::from_session(reported, runtime, session)
-    }
-}
-
-fn scrobble_heartbeat(
-    last: &mut Option<(i64, DateTime<Utc>, bool)>,
-    positions: HeartbeatPositions,
-    transition: Option<PauseTransition>,
-    is_paused: bool,
-    occurred_at: DateTime<Utc>,
-    starting: bool,
-) -> Option<(ScrobblePlaybackKind, Option<i64>)> {
-    if let Some(transition) = transition {
-        let paused = transition == PauseTransition::Paused;
-        *last = Some((positions.effective.unwrap_or(0).max(0), occurred_at, paused));
-        let kind = match transition {
-            PauseTransition::Paused => ScrobblePlaybackKind::Pause,
-            PauseTransition::Unpaused => ScrobblePlaybackKind::Unpause,
-        };
-        return Some((kind, positions.effective));
-    }
-
-    let ticks = if starting {
-        positions.effective
-    } else {
-        positions.reported
-    };
-    update_scrobble_progress_decision(last, ticks, is_paused, occurred_at, starting)
-        .then_some((ScrobblePlaybackKind::Progress, ticks))
-}
-
-fn resolve_scrobble_heartbeat_paused(
-    report: &PlaybackProgressInfo,
-    last_scrobble_report: Option<(i64, DateTime<Utc>, bool)>,
-    session_player_paused: Option<bool>,
-) -> bool {
-    if let Some(paused) = effective_is_paused(report) {
-        return paused;
-    }
-    last_scrobble_report
-        .map(|(_, _, paused)| paused)
-        .or(session_player_paused)
-        .unwrap_or(false)
-}
-
-fn cached_session_player_is_paused(state: &ApiState, session_id: &str) -> Option<bool> {
-    let caps = state.cached_session_capabilities(session_id)?;
-    session_state_object(&caps)?
-        .get(PLAYER_STATE_KEY)?
-        .get("IsPaused")?
-        .as_bool()
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn emit_progress_runtime_and_events(
     state: &ApiState,
     auth: &AuthenticatedUser,
     runtime: &mut PlaybackRuntimeSnapshot,
     report: &PlaybackProgressInfo,
-    positions: HeartbeatPositions,
+    heartbeat: (HeartbeatPositions, Option<PauseTransition>),
     client: PlaybackClient,
     occurred_at: DateTime<Utc>,
     starting: bool,
@@ -493,10 +361,9 @@ async fn emit_progress_runtime_and_events(
 ) -> ApiResult<()> {
     let playback_user = runtime.playback_user();
     let item_id = runtime.resolved_item_id;
-    let PlaybackRuntimeUpdate {
-        pause_transition,
-        capabilities_changed,
-    } = update_playback_runtime_state(state, &auth.session_id, report, false).await?;
+    let (positions, pause_transition) = heartbeat;
+    let capabilities_changed =
+        update_playback_runtime_state(state, &auth.session_id, report, false).await?;
     // Always emit a PlaybackReporting progress heartbeat (independent of
     // pause transitions or scrobble state) so continuous uninterrupted playback
     // stays fresh past the 2-minute staleness threshold. Unchanged `(is_paused,
@@ -551,40 +418,23 @@ async fn emit_progress_runtime_and_events(
             });
     }
     if let Some(user_id) = playback_user
-        && !runtime.completed
+        && !runtime.clock.completed()
     {
-        let effective_paused = resolve_scrobble_heartbeat_paused(
-            report,
-            runtime.last_scrobble_report,
-            if runtime.last_scrobble_report.is_none() && effective_is_paused(report).is_none() {
-                cached_session_player_is_paused(state, &auth.session_id)
-            } else {
-                None
-            },
-        );
-        if let Some((kind, position_ticks)) = scrobble_heartbeat(
-            &mut runtime.last_scrobble_report,
-            positions,
-            pause_transition,
-            effective_paused,
+        state.inner.observe_playback(PlaybackEvent {
+            session_id: &auth.session_id,
+            play_session_id: report.play_session_id.as_deref(),
+            user_id,
+            item_id,
+            library_id: runtime.library_id,
+            run_time_ticks: runtime.run_time_ticks,
             occurred_at,
-            starting,
-        ) {
-            state
-                .inner
-                .emit_scrobble(emby_core::scrobble::ScrobbleEvent::Playback {
-                    kind,
-                    user_id,
-                    item_id,
-                    library_id: runtime.library_id,
-                    session_id: auth.session_id.clone(),
-                    play_session_id: report.play_session_id.clone(),
-                    position_ticks,
-                    run_time_ticks: runtime.run_time_ticks,
-                    played_to_completion: pause_transition.is_some()
-                        && report.played_to_completion.unwrap_or(false),
-                });
-        }
+            change: PlaybackChange::Heartbeat {
+                positions,
+                transition: pause_transition,
+                paused: runtime.clock.paused(),
+                starting,
+            },
+        });
     }
     if starting || pause_transition.is_some() || track_changed || capabilities_changed {
         state.invalidate_active_sessions_snapshot();
@@ -606,15 +456,34 @@ async fn apply_playback_stopped(
     }
     // A cached seek is the original observation, even if Stop arrives after
     // a manual reset. An explicit completion is a new observation.
-    let (position_ticks, reported_at) = match (report.position_ticks, report.played_to_completion) {
-        (None, None | Some(false)) => runtime
-            .last_position
-            .map_or((None, occurred_at), |(ticks, at)| (Some(ticks), at)),
-        (position, _) => (position, occurred_at),
-    };
+    let observation = runtime.clock.stop_observation(
+        report.position_ticks,
+        report.played_to_completion == Some(true),
+        occurred_at,
+    );
+    let position_ticks = observation
+        .map(|point| point.ticks)
+        .or(report.position_ticks);
+    let reported_at = observation.map_or(occurred_at, |point| point.observed_at);
+    let played_to_completion = runtime.clock.completed()
+        || emby_db::repo::playstate::is_played_to_completion(
+            report.position_ticks.unwrap_or(0),
+            runtime.run_time_ticks,
+            report.played_to_completion,
+        );
+    // A near-end Start without a subsequent position is not evidence of
+    // completion. The repository also applies the threshold on every write.
+    let inferred_only = report.position_ticks.is_none()
+        && !played_to_completion
+        && emby_db::repo::playstate::is_played_to_completion(
+            position_ticks.unwrap_or(0),
+            runtime.run_time_ticks,
+            None,
+        );
     // The asynchronous writer only accepts positions for the active item.
     // Commit the final position before clearing that predicate.
-    if !runtime.completed
+    if !runtime.clock.completed()
+        && !inferred_only
         && let Some(user_id) = playback_user
     {
         emby_db::repo::playstate::record_playback_progress(
@@ -668,12 +537,6 @@ async fn apply_playback_stopped(
         runtime.play_session_id.clone(),
         runtime.item_path,
     );
-    let played_to_completion = runtime.completed
-        || emby_db::repo::playstate::is_played_to_completion(
-            position_ticks.unwrap_or(0),
-            runtime.run_time_ticks,
-            report.played_to_completion,
-        );
     state
         .inner
         .emit_webhook(emby_core::webhook::WebhookEvent::Playback {
@@ -700,22 +563,22 @@ async fn apply_playback_stopped(
                 occurred_at,
             });
     }
-    if !runtime.completed
+    if !runtime.clock.completed()
         && let Some(user_id) = playback_user
     {
-        state
-            .inner
-            .emit_scrobble(emby_core::scrobble::ScrobbleEvent::Playback {
-                kind: emby_core::scrobble::ScrobblePlaybackKind::Stop,
-                user_id,
-                item_id: runtime.resolved_item_id,
-                library_id: runtime.library_id,
-                session_id: auth.session_id.clone(),
-                play_session_id: runtime.play_session_id,
-                position_ticks,
-                run_time_ticks: runtime.run_time_ticks,
-                played_to_completion,
-            });
+        state.inner.observe_playback(PlaybackEvent {
+            session_id: &auth.session_id,
+            play_session_id: runtime.play_session_id.as_deref(),
+            user_id,
+            item_id: runtime.resolved_item_id,
+            library_id: runtime.library_id,
+            run_time_ticks: runtime.run_time_ticks,
+            occurred_at,
+            change: PlaybackChange::Stopped {
+                position: position_ticks,
+                completed: played_to_completion,
+            },
+        });
     }
     Ok(())
 }
@@ -745,13 +608,20 @@ async fn persist_playback_progress(
     occurred_at: DateTime<Utc>,
     legacy: bool,
     starting: bool,
-) -> ApiResult<HeartbeatPositions> {
-    let positions =
-        HeartbeatPositions::resolve(state, &auth.session_id, runtime, report.position_ticks).await;
-    // A terminal instance can still send heartbeats while the player closes.
-    // Never queue another resume write or replay the completion.
-    if runtime.completed {
-        return Ok(positions);
+) -> ApiResult<(HeartbeatPositions, Option<PauseTransition>)> {
+    let pool = &state.db;
+    let session = if runtime.clock.needs_now_playing(report.position_ticks) {
+        emby_db::repo::sessions::get_by_id(pool, &auth.session_id)
+            .await?
+            .map(|row| (row.now_playing_item_id, row.now_playing_position_ticks))
+    } else {
+        None
+    };
+    let positions = runtime
+        .clock
+        .positions(report.position_ticks, runtime.item_id, session);
+    if runtime.clock.completed() {
+        return Ok((positions, None));
     }
     // A fallback preserves NowPlaying, but cannot advance the timestamp of
     // a resume point or independently indicate completion.
@@ -766,7 +636,7 @@ async fn persist_playback_progress(
     let direct = legacy || (pos > 0 && runtime.user_id != auth.user_id);
     if direct || starting {
         emby_db::repo::sessions::update_now_playing(
-            &state.db,
+            pool,
             &auth.session_id,
             Some(runtime.item_id),
             positions.effective,
@@ -778,7 +648,7 @@ async fn persist_playback_progress(
         && let Some(user_id) = runtime.playback_user()
     {
         emby_db::repo::playstate::record_playback_progress(
-            &state.db,
+            pool,
             user_id,
             runtime.item_id,
             positions.effective.unwrap_or(0),
@@ -806,24 +676,26 @@ async fn persist_playback_progress(
         );
     }
 
-    runtime.accept_position(positions.reported, occurred_at);
+    let transition = runtime
+        .clock
+        .progress(positions, effective_is_paused(report), occurred_at);
     if completed
-        && runtime.complete()
+        && runtime.clock.complete()
         && let Some(user_id) = runtime.playback_user()
     {
-        state
-            .inner
-            .emit_scrobble(emby_core::scrobble::ScrobbleEvent::Playback {
-                kind: emby_core::scrobble::ScrobblePlaybackKind::Stop,
-                user_id,
-                item_id: runtime.resolved_item_id,
-                library_id: runtime.library_id,
-                session_id: auth.session_id.clone(),
-                play_session_id: runtime.play_session_id.clone(),
-                position_ticks: positions.effective,
-                run_time_ticks: runtime.run_time_ticks,
-                played_to_completion: true,
-            });
+        state.inner.observe_playback(PlaybackEvent {
+            session_id: &auth.session_id,
+            play_session_id: runtime.play_session_id.as_deref(),
+            user_id,
+            item_id: runtime.resolved_item_id,
+            library_id: runtime.library_id,
+            run_time_ticks: runtime.run_time_ticks,
+            occurred_at,
+            change: PlaybackChange::Stopped {
+                position: positions.effective,
+                completed: true,
+            },
+        });
     }
     trigger_clouddrive_prefetch_progress(
         state,
@@ -833,7 +705,7 @@ async fn persist_playback_progress(
         pos,
         runtime.run_time_ticks,
     );
-    Ok(positions)
+    Ok((positions, transition))
 }
 
 /// Both endpoint families use the same lifecycle lock and selection rules.
@@ -916,7 +788,7 @@ async fn handle_playback_report(
             apply_playback_started(state, auth, runtime, &report, client, occurred_at).await?;
         }
         PlaybackReportKind::Progress | PlaybackReportKind::Completion => {
-            let positions = persist_playback_progress(
+            let heartbeat = persist_playback_progress(
                 state,
                 auth,
                 &mut runtime,
@@ -938,7 +810,7 @@ async fn handle_playback_report(
                 auth,
                 &mut runtime,
                 &report,
-                positions,
+                heartbeat,
                 client,
                 occurred_at,
                 starting,
@@ -1018,10 +890,9 @@ fn sync_snapshot_played_state(
         return false;
     }
     if played {
-        snapshot.complete();
+        snapshot.clock.complete();
     } else {
-        snapshot.completed = false;
-        snapshot.last_position = None;
+        snapshot.clock.reset();
     }
     true
 }
@@ -1596,11 +1467,10 @@ mod playstate_unit_tests {
             user_id: uid,
             item_id: 100,
             resolved_item_id: 101,
-            last_position: Some((500_000_000, Utc::now())),
-            completed: false,
             ..Default::default()
         };
 
+        snap.clock.start(Some(500_000_000), false, Utc::now());
         assert!(!sync_snapshot_played_state(
             &mut snap,
             Uuid::new_v4(),
@@ -1608,217 +1478,63 @@ mod playstate_unit_tests {
             true
         ));
         assert!(!sync_snapshot_played_state(&mut snap, uid, &[999], true));
-        assert!(!snap.completed);
+        assert!(!snap.clock.completed());
 
         assert!(sync_snapshot_played_state(&mut snap, uid, &[101], true));
-        assert!(snap.completed);
-        assert!(snap.last_position.is_none());
+        assert!(snap.clock.completed());
+        assert!(
+            snap.clock
+                .stop_observation(None, false, Utc::now())
+                .is_none()
+        );
 
         assert!(sync_snapshot_played_state(&mut snap, uid, &[100], false));
-        assert!(!snap.completed);
-        assert!(snap.last_position.is_none());
-    }
-
-    #[test]
-    fn scrobble_progress_decision_detects_seeks_and_15m_keepalive_without_spam() {
-        let t0 = Utc::now();
-        let mut last = Some((0_i64, t0, false));
-
-        // Steady 10s heartbeats within 30s tolerance -> no scrobble spam.
-        assert!(!update_scrobble_progress_decision(
-            &mut last,
-            Some(10 * 10_000_000),
-            false,
-            t0 + chrono::Duration::seconds(10),
-            false,
-        ));
-        assert_eq!(last, Some((0, t0, false)));
-
-        // Forward seek > 30s (at t=+20s, jumped to 5m=300s) -> immediate scrobble!
-        let t_seek = t0 + chrono::Duration::seconds(20);
-        assert!(update_scrobble_progress_decision(
-            &mut last,
-            Some(300 * 10_000_000),
-            false,
-            t_seek,
-            false,
-        ));
-        assert_eq!(last, Some((300 * 10_000_000, t_seek, false)));
-
-        // Paused heartbeat never emits Progress.
-        assert!(!update_scrobble_progress_decision(
-            &mut last,
-            Some(900 * 10_000_000),
-            true,
-            t_seek + chrono::Duration::seconds(10),
-            false,
-        ));
-
-        // 15-minute steady playback keepalive -> emits once and resets baseline.
-        let t_keepalive = t_seek + chrono::Duration::minutes(15);
-        assert!(update_scrobble_progress_decision(
-            &mut last,
-            Some((300 + 15 * 60) * 10_000_000),
-            false,
-            t_keepalive,
-            false,
-        ));
-        assert_eq!(
-            last,
-            Some(((300 + 15 * 60) * 10_000_000, t_keepalive, false))
+        assert!(!snap.clock.completed());
+        assert!(
+            snap.clock
+                .stop_observation(None, false, Utc::now())
+                .is_none()
         );
     }
 
     #[test]
-    fn positionless_heartbeats_only_scrobble_pause_and_resume_with_fallback_ticks() {
-        let t0 = Utc::now();
-        let ticks = 120 * 10_000_000_i64;
-        let mut runtime = PlaybackRuntimeSnapshot {
-            item_id: 42,
-            last_position: Some((ticks, t0)),
-            last_scrobble_report: Some((ticks, t0, false)),
-            ..Default::default()
-        };
-        let mut session = Map::new();
-        for (seconds, paused, expected) in [
-            (31, false, None),
-            (65, false, None),
-            (66, true, Some(ScrobblePlaybackKind::Pause)),
-            (100, true, None),
-            (101, false, Some(ScrobblePlaybackKind::Unpause)),
-            (140, false, None),
+    fn omitted_is_paused_preserves_the_instance_until_explicit_resume() {
+        use emby_dto::enums::ProgressEvent;
+        let mut clock = emby_playback::PlaybackClock::default();
+        let now = DateTime::UNIX_EPOCH;
+        clock.start(None, true, now);
+        for event_name in [
+            None,
+            Some(ProgressEvent::AudioTrackChange),
+            Some(ProgressEvent::TimeUpdate),
         ] {
-            let at = t0 + chrono::Duration::seconds(seconds);
             let report = PlaybackProgressInfo {
-                is_paused: Some(paused),
-                position_ticks: None,
+                event_name,
                 ..Default::default()
             };
-            let positions = HeartbeatPositions::from_session(report.position_ticks, &runtime, None);
-            let transition = write_player_state_runtime(&mut session, &report);
-            let last = &mut runtime.last_scrobble_report;
-            let before = *last;
+            let positions = clock.positions(None, 42, None);
             assert_eq!(
-                scrobble_heartbeat(last, positions, transition, paused, at, false),
-                expected.map(|kind| (kind, Some(ticks)))
+                clock.progress(positions, effective_is_paused(&report), now),
+                None
             );
-            if expected.is_some() {
-                assert_eq!(*last, Some((ticks, at, paused)));
-            } else {
-                assert_eq!(*last, before);
-            }
+            assert!(clock.paused());
         }
-
-        // Without a new time sample, playback still advances from the resume
-        // at t=101. The next real sample is on time, then a seek is reported.
-        for (second, elapsed, seek) in [(141, 40, false), (142, 180, true)] {
-            let reported = Some(ticks + elapsed * 10_000_000_i64);
-            let positions = HeartbeatPositions::from_session(reported, &runtime, None);
-            let event = scrobble_heartbeat(
-                &mut runtime.last_scrobble_report,
-                positions,
-                None,
-                false,
-                t0 + chrono::Duration::seconds(second),
-                false,
-            );
+        for report in [
+            PlaybackProgressInfo {
+                is_paused: Some(false),
+                ..Default::default()
+            },
+            PlaybackProgressInfo {
+                event_name: Some(ProgressEvent::Unpause),
+                ..Default::default()
+            },
+        ] {
+            clock.start(None, true, now);
+            let positions = clock.positions(None, 42, None);
             assert_eq!(
-                event,
-                seek.then_some((ScrobblePlaybackKind::Progress, reported))
+                clock.progress(positions, effective_is_paused(&report), now),
+                Some(PauseTransition::Unpaused)
             );
         }
-    }
-
-    #[test]
-    fn omitted_pause_or_progress_position_falls_back_to_same_item_session_ticks() {
-        let now = Utc::now();
-        let ticks = 50 * 60 * 10_000_000_i64;
-        let mut runtime = PlaybackRuntimeSnapshot {
-            item_id: 42,
-            last_position: Some((ticks, now)),
-            last_scrobble_report: Some((10, now, false)),
-            ..Default::default()
-        };
-        let session = Some((Some(42), Some(100)));
-        let explicit = HeartbeatPositions::from_session(Some(0), &runtime, session);
-        assert_eq!(explicit.reported, Some(0));
-        assert_eq!(explicit.effective, Some(0));
-
-        let omitted = HeartbeatPositions::from_session(None, &runtime, session);
-        assert_eq!(omitted.reported, None);
-        assert_eq!(omitted.effective, Some(ticks));
-        runtime.last_position = None;
-        assert_eq!(
-            HeartbeatPositions::from_session(None, &runtime, session).effective,
-            Some(100)
-        );
-
-        // A stale session for a different item cannot override the scrobble baseline.
-        let other = Some((Some(99), Some(300)));
-        assert_eq!(
-            HeartbeatPositions::from_session(None, &runtime, other).effective,
-            Some(10)
-        );
-        runtime.last_scrobble_report = None;
-        assert_eq!(
-            HeartbeatPositions::from_session(None, &runtime, other).effective,
-            None
-        );
-    }
-
-    #[test]
-    fn omitted_is_paused_heartbeat_preserves_paused_state_until_explicit_resume() {
-        let t0 = Utc::now();
-        let paused_baseline = Some((200 * 10_000_000_i64, t0, true));
-
-        let plain_heartbeat = PlaybackProgressInfo::default();
-        assert!(
-            resolve_scrobble_heartbeat_paused(&plain_heartbeat, paused_baseline, Some(true)),
-            "heartbeat omitting IsPaused and EventName must preserve existing paused state"
-        );
-
-        let track_change = PlaybackProgressInfo {
-            event_name: Some(emby_dto::enums::ProgressEvent::AudioTrackChange),
-            ..Default::default()
-        };
-        assert!(resolve_scrobble_heartbeat_paused(
-            &track_change,
-            paused_baseline,
-            None
-        ));
-
-        let time_update = PlaybackProgressInfo {
-            event_name: Some(emby_dto::enums::ProgressEvent::TimeUpdate),
-            ..Default::default()
-        };
-        assert!(
-            resolve_scrobble_heartbeat_paused(&time_update, paused_baseline, Some(true)),
-            "TimeUpdate heartbeat without IsPaused must preserve paused=true"
-        );
-        assert!(
-            resolve_scrobble_heartbeat_paused(&time_update, None, Some(true)),
-            "TimeUpdate heartbeat without IsPaused must preserve session player paused=true"
-        );
-
-        let unpaused = PlaybackProgressInfo {
-            is_paused: Some(false),
-            event_name: Some(emby_dto::enums::ProgressEvent::TimeUpdate),
-            ..Default::default()
-        };
-        assert!(!resolve_scrobble_heartbeat_paused(
-            &unpaused,
-            paused_baseline,
-            Some(true)
-        ));
-
-        let unpause_event = PlaybackProgressInfo {
-            event_name: Some(emby_dto::enums::ProgressEvent::Unpause),
-            ..Default::default()
-        };
-        assert!(!resolve_scrobble_heartbeat_paused(
-            &unpause_event,
-            paused_baseline,
-            Some(true)
-        ));
     }
 }

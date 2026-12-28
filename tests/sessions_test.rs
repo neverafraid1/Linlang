@@ -1038,6 +1038,34 @@ async fn empty_stop_after_mark_unplayed_preserves_the_reset() {
 #[ignore = "requires PostgreSQL"]
 async fn late_progress_cannot_reopen_explicit_or_threshold_completion() {
     let f = PlaybackFixture::new().await;
+    // Displaying a near-end start is not a new completion observation.
+    f.report(
+        "/Sessions/Playing",
+        json!({
+            "ItemId": f.a, "PlaySessionId": "preview", "PositionTicks": 22_800_000_000_i64
+        }),
+    )
+    .await;
+    for paused in [true, false] {
+        f.report(
+            "/Sessions/Playing/Progress",
+            json!({
+                "PlaySessionId": "preview", "IsPaused": paused
+            }),
+        )
+        .await;
+    }
+    f.report(
+        "/Sessions/Playing/Stopped",
+        json!({"PlaySessionId": "preview"}),
+    )
+    .await;
+    let preview = emby_db::repo::playstate::get(&f.pool, f.user_id, f.a)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!preview.played);
+    assert_eq!(preview.playback_position_ticks, 0);
     for (item, completion) in [
         (f.a, json!({"PlayedToCompletion": true})),
         (f.b, json!({"PositionTicks": 22_800_000_000_i64})),

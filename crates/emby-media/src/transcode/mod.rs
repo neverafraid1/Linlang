@@ -35,33 +35,11 @@ use tokio_util::io::ReaderStream;
 use tracing::{debug, error, warn};
 use uuid::Uuid;
 
-use crate::command::{TranscodeParams, build_hls_output_args, build_stream_args};
+use crate::command::{TranscodeParams, build_hls_output_args, build_stream_output_args};
 use crate::hardware::HardwareAccelerationCapabilities;
+use crate::playback::plan::PlaybackPlan;
 use crate::process::media_command;
 use crate::strm::{redact_media_url, redact_media_urls_in_text};
-
-fn is_remux_only_params(params: &TranscodeParams) -> bool {
-    // Must mirror `command.rs`: `video_codec` `None | Some("copy")` emits
-    // `-c:v copy`, `audio_codec` `Some("copy")` emits `-c:a copy`, and
-    // streaming output always passes `-sn` (no subtitle burn-in).
-    let video_copy = params
-        .video_codec
-        .as_deref()
-        .is_none_or(|c| c.eq_ignore_ascii_case("copy"));
-    let audio_copy = params
-        .audio_codec
-        .as_deref()
-        .is_some_and(|c| c.eq_ignore_ascii_case("copy"));
-    video_copy && audio_copy
-}
-
-fn ffmpeg_play_method(is_remux_only: bool) -> &'static str {
-    if is_remux_only {
-        "DirectStream"
-    } else {
-        "Transcode"
-    }
-}
 
 /// Metadata about an active transcode task.
 #[derive(Debug, Clone)]
@@ -70,7 +48,7 @@ pub struct TranscodeTaskInfo {
     pub user_id: Option<Uuid>,
     pub device_id: String,
     pub item_id: String,
-    pub is_remux_only: bool,
+    pub plan: PlaybackPlan,
     generation: Uuid,
 }
 
@@ -210,7 +188,7 @@ struct HlsOutputInfo {
     session_id: String,
     generation: Uuid,
     access: Arc<HlsAccessContext>,
-    is_remux_only: bool,
+    plan: PlaybackPlan,
     output_dir: PathBuf,
     last_access_unix: Arc<AtomicI64>,
     completed_at_unix: Arc<AtomicI64>,
@@ -434,13 +412,13 @@ impl TranscodeManager {
             if let Some(task) = self.active_tasks.get(ps_id)
                 && matches_device_item(&task.device_id, &task.item_id)
             {
-                return Some(ffmpeg_play_method(task.is_remux_only));
+                return Some(task.plan.play_method());
             }
         } else {
             for entry in self.active_tasks.iter() {
                 let task = entry.value();
                 if matches_device_item(&task.device_id, &task.item_id) {
-                    return Some(ffmpeg_play_method(task.is_remux_only));
+                    return Some(task.plan.play_method());
                 }
             }
         }
@@ -453,7 +431,7 @@ impl TranscodeManager {
                 && (out.completed_at_unix.load(Ordering::Relaxed) == 0
                     || out.completed_successfully.load(Ordering::Relaxed))
             {
-                return Some(ffmpeg_play_method(out.is_remux_only));
+                return Some(out.plan.play_method());
             }
         }
         None

@@ -316,13 +316,6 @@ async fn stream_item(
         )
         .await
         {
-            if response.status() == StatusCode::FOUND
-                && let Some(cd_path) = clouddrive_local_media_path(&row)
-            {
-                state
-                    .clouddrive
-                    .spawn_mark_direct(&auth.session_id, &cd_path, true);
-            }
             return response;
         }
         let direct_content_type =

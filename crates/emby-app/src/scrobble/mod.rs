@@ -6,6 +6,8 @@ mod history;
 mod matching;
 pub mod media_specs;
 mod oauth;
+mod playback;
+pub(crate) use playback::PlaybackObserver;
 pub mod provider;
 mod rate_limit;
 mod response;

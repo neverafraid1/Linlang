@@ -56,15 +56,6 @@ fn query_token(auth: &AuthenticatedUser) -> String {
     urlencoding::encode(&auth.token).into_owned()
 }
 
-/// Direct markers and playback reports must refer to the same local STRM target.
-pub(crate) fn clouddrive_local_media_path(row: &emby_db::models::MediaItemRow) -> Option<String> {
-    row.play_path().and_then(local_clouddrive_target)
-}
-
-fn local_clouddrive_target(path: &str) -> Option<String> {
-    (!is_remote_play_path(path)).then(|| path.to_owned())
-}
-
 fn bitrate_kbps(bits_per_second: Option<u32>) -> Option<u32> {
     bits_per_second.map(|value| value.div_ceil(1_000))
 }

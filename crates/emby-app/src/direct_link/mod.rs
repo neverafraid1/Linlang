@@ -22,22 +22,7 @@ pub enum DirectLinkLoadFailure {
     MalformedJson,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DirectLinkRequestType {
-    Stream,
-    Download,
-    Test,
-}
-
-impl DirectLinkRequestType {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Stream => "stream",
-            Self::Download => "download",
-            Self::Test => "test",
-        }
-    }
-}
+pub use emby_playback::delivery::DirectLinkRequestType;
 
 /// The effective playback path can differ from the stored path of a STRM item.
 #[derive(Clone)]
@@ -101,14 +86,7 @@ impl fmt::Debug for ResolvedDirectLink {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DirectLinkResolution {
-    Disabled,
-    Skipped,
-    Redirect(ResolvedDirectLink),
-    Fallback,
-    Rejected { status: u16, message: String },
-}
+pub type DirectLinkResolution = emby_playback::delivery::DirectLinkResolution<ResolvedDirectLink>;
 
 struct Redirect {
     link: ResolvedDirectLink,

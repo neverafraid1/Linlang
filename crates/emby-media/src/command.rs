@@ -6,12 +6,15 @@
 use std::path::Path;
 
 use crate::hardware::HardwareAcceleration;
+use crate::playback::plan::{Output, PlaybackPlan, TrackInventory, TrackPlan};
 
 /// Parameters for a transcode operation.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TranscodeParams {
     /// Input path or URL
     pub input: String,
+    /// Complete source inventory when the selected input has been probed.
+    pub tracks: TrackInventory,
     /// Target video codec (e.g. "h264", "hevc", "copy")
     pub video_codec: Option<String>,
     /// Target audio codec (e.g. "aac", "ac3", "copy")
@@ -132,6 +135,10 @@ pub fn ffmpeg_container_name(container: &str) -> String {
 ///
 /// Returns a Vec of argument strings ready to pass to `tokio::process::Command`.
 pub fn build_stream_args(params: &TranscodeParams) -> Vec<String> {
+    build_stream_output_args(params).0
+}
+
+pub(crate) fn build_stream_output_args(params: &TranscodeParams) -> (Vec<String>, PlaybackPlan) {
     build_args(params, OutputMode::Pipe)
 }
 
@@ -149,13 +156,14 @@ pub fn build_hls_args(params: &TranscodeParams, output_dir: &Path) -> Vec<String
         output_dir,
         params.play_session_id.as_deref().unwrap_or("default"),
     )
+    .0
 }
 
 pub(crate) fn build_hls_output_args(
     params: &TranscodeParams,
     output_dir: &Path,
     storage_id: &str,
-) -> Vec<String> {
+) -> (Vec<String>, PlaybackPlan) {
     build_args(
         params,
         OutputMode::Hls {
@@ -165,10 +173,18 @@ pub(crate) fn build_hls_output_args(
     )
 }
 
-fn build_args(params: &TranscodeParams, mode: OutputMode<'_>) -> Vec<String> {
+fn build_args(params: &TranscodeParams, mode: OutputMode<'_>) -> (Vec<String>, PlaybackPlan) {
     let mut args: Vec<String> = Vec::new();
     let clock = HlsClock::new(params.start_time_secs, params.hls_timestamp_map);
     let hls = matches!(mode, OutputMode::Hls { .. });
+    let plan = PlaybackPlan::new(
+        params,
+        if hls {
+            Output::Hls
+        } else {
+            Output::Progressive
+        },
+    );
     let seek = if hls {
         clock.start_time_secs()
     } else {
@@ -180,7 +196,7 @@ fn build_args(params: &TranscodeParams, mode: OutputMode<'_>) -> Vec<String> {
         args.extend(["-ss".into(), format!("{start:.3}")]);
     }
 
-    append_hardware_input_args(&mut args, params);
+    append_hardware_input_args(&mut args, params, plan.hardware);
 
     if supports_rw_timeout(&params.input) {
         args.extend(["-rw_timeout".into(), REMOTE_IO_TIMEOUT_MICROS.into()]);
@@ -195,76 +211,7 @@ fn build_args(params: &TranscodeParams, mode: OutputMode<'_>) -> Vec<String> {
     }
     args.extend(["-i".into(), params.input.clone()]);
 
-    // Once any explicit `-map` is present FFmpeg disables automatic stream
-    // selection. Keep the default stream of the other media type when a
-    // client selects only an audio or video index; otherwise an audio-only
-    // selection would silently produce a video-less response (and vice
-    // versa). The trailing `?` keeps audio-only/video-only sources valid.
-    if let Some(vi) = params.video_stream_index {
-        args.extend(["-map".into(), format!("0:{vi}")]);
-    } else if params.audio_stream_index.is_some() {
-        args.extend(["-map".into(), "0:v:0?".into()]);
-    }
-    if let Some(ai) = params.audio_stream_index {
-        args.extend(["-map".into(), format!("0:{ai}")]);
-    } else if params.video_stream_index.is_some() {
-        args.extend(["-map".into(), "0:a:0?".into()]);
-    }
-
-    // Video codec
-    match params.video_codec.as_deref() {
-        Some("copy") | None => {
-            args.extend(["-c:v".into(), "copy".into()]);
-        }
-        Some(codec) => {
-            // Hardware-accelerated encoding
-            let encoder = resolve_video_encoder(codec, params.hw_accel);
-            args.extend(["-c:v".into(), encoder.clone()]);
-            append_software_encoder_options(&mut args, &encoder, params);
-
-            // Resolution scaling
-            if let Some(scale) = video_filter(params) {
-                args.extend(["-vf".into(), scale]);
-            }
-
-            // Video bitrate: in software CRF mode (libx264/libx265 with CRF and
-            // ABR disabled), omit `-b:v` so x264/x265 stay in capped-CRF mode
-            // rather than switching to ABR, while retaining `-maxrate`/`-bufsize`.
-            if let Some(br) = params.video_bitrate {
-                let software_crf_mode = matches!(encoder.as_str(), "libx264" | "libx265")
-                    && !params.video_use_abr_mode.unwrap_or(false)
-                    && params.video_constant_rate_factor.is_some();
-                if !software_crf_mode {
-                    args.extend(["-b:v".into(), format!("{br}k")]);
-                }
-                args.extend(["-maxrate".into(), format!("{}k", br.saturating_mul(2))]);
-                args.extend(["-bufsize".into(), format!("{}k", br.saturating_mul(4))]);
-            }
-        }
-    }
-
-    // Audio codec
-    match params.audio_codec.as_deref() {
-        Some("copy") => {
-            args.extend(["-c:a".into(), "copy".into()]);
-        }
-        Some(codec) => {
-            args.extend(["-c:a".into(), codec.into()]);
-            if let Some(br) = params.audio_bitrate {
-                args.extend(["-b:a".into(), format!("{br}k")]);
-            }
-            if let Some(ch) = params.audio_channels {
-                args.extend(["-ac".into(), ch.to_string()]);
-            }
-            if let Some(sr) = params.audio_sample_rate {
-                args.extend(["-ar".into(), sr.to_string()]);
-            }
-        }
-        None => {
-            args.extend(["-c:a".into(), "aac".into()]);
-            args.extend(["-b:a".into(), "128k".into()]);
-        }
-    }
+    append_track_args(&mut args, params, &plan);
 
     // No subtitle encoding for stream output
     args.extend(["-sn".into()]);
@@ -303,7 +250,7 @@ fn build_args(params: &TranscodeParams, mode: OutputMode<'_>) -> Vec<String> {
     } = mode
     else {
         args.push("pipe:1".into());
-        return args;
+        return (args, plan);
     };
     let seg_duration = params.hls_segment_duration.unwrap_or(6);
     let segment_path = output_dir
@@ -341,7 +288,84 @@ fn build_args(params: &TranscodeParams, mode: OutputMode<'_>) -> Vec<String> {
         playlist_path,
     ]);
 
-    args
+    (args, plan)
+}
+
+fn append_track_args(args: &mut Vec<String>, params: &TranscodeParams, plan: &PlaybackPlan) {
+    // Once any explicit `-map` is present FFmpeg disables automatic stream
+    // selection. Keep the default stream of the other media type when a
+    // client selects only an audio or video index; otherwise an audio-only
+    // selection would silently produce a video-less response (and vice
+    // versa). The trailing `?` keeps audio-only/video-only sources valid.
+    if plan.video != TrackPlan::Absent {
+        if let Some(vi) = params.video_stream_index {
+            args.extend(["-map".into(), format!("0:{vi}")]);
+        } else if params.audio_stream_index.is_some() {
+            args.extend(["-map".into(), "0:v:0?".into()]);
+        }
+    }
+    if plan.audio != TrackPlan::Absent {
+        if let Some(ai) = params.audio_stream_index {
+            args.extend(["-map".into(), format!("0:{ai}")]);
+        } else if params.video_stream_index.is_some() {
+            args.extend(["-map".into(), "0:a:0?".into()]);
+        }
+    }
+
+    // Video codec
+    match &plan.video {
+        TrackPlan::Absent => args.push("-vn".into()),
+        TrackPlan::Copy => {
+            args.extend(["-c:v".into(), "copy".into()]);
+        }
+        TrackPlan::Encode(encoder) => {
+            args.extend(["-c:v".into(), encoder.clone()]);
+            append_software_encoder_options(args, encoder, params);
+
+            // Resolution scaling
+            if let Some(scale) = video_filter(params, plan.hardware) {
+                args.extend(["-vf".into(), scale]);
+            }
+
+            // Video bitrate: in software CRF mode (libx264/libx265 with CRF and
+            // ABR disabled), omit `-b:v` so x264/x265 stay in capped-CRF mode
+            // rather than switching to ABR, while retaining `-maxrate`/`-bufsize`.
+            if let Some(br) = params.video_bitrate {
+                let software_crf_mode = matches!(encoder.as_str(), "libx264" | "libx265")
+                    && !params.video_use_abr_mode.unwrap_or(false)
+                    && params.video_constant_rate_factor.is_some();
+                if !software_crf_mode {
+                    args.extend(["-b:v".into(), format!("{br}k")]);
+                }
+                args.extend(["-maxrate".into(), format!("{}k", br.saturating_mul(2))]);
+                args.extend(["-bufsize".into(), format!("{}k", br.saturating_mul(4))]);
+            }
+        }
+    }
+
+    // Audio codec
+    match &plan.audio {
+        TrackPlan::Absent => args.push("-an".into()),
+        TrackPlan::Copy => {
+            args.extend(["-c:a".into(), "copy".into()]);
+        }
+        TrackPlan::Encode(codec) => {
+            args.extend(["-c:a".into(), codec.clone()]);
+            if params.audio_codec.is_none() {
+                args.extend(["-b:a".into(), "128k".into()]);
+                return;
+            }
+            if let Some(br) = params.audio_bitrate {
+                args.extend(["-b:a".into(), format!("{br}k")]);
+            }
+            if let Some(ch) = params.audio_channels {
+                args.extend(["-ac".into(), ch.to_string()]);
+            }
+            if let Some(sr) = params.audio_sample_rate {
+                args.extend(["-ar".into(), sr.to_string()]);
+            }
+        }
+    }
 }
 
 fn scale_filter(max_width: Option<u32>, max_height: Option<u32>) -> Option<String> {
@@ -355,13 +379,14 @@ fn scale_filter(max_width: Option<u32>, max_height: Option<u32>) -> Option<Strin
     }
 }
 
-fn append_hardware_input_args(args: &mut Vec<String>, params: &TranscodeParams) {
-    let Some(backend) = params.hw_accel else {
+fn append_hardware_input_args(
+    args: &mut Vec<String>,
+    params: &TranscodeParams,
+    hardware: Option<HardwareAcceleration>,
+) {
+    let Some(backend) = hardware else {
         return;
     };
-    if matches!(params.video_codec.as_deref(), None | Some("copy")) {
-        return;
-    }
     let uses_hardware_decoder = params
         .source_video_codec
         .as_deref()
@@ -412,9 +437,12 @@ fn append_hardware_input_args(args: &mut Vec<String>, params: &TranscodeParams) 
     }
 }
 
-fn video_filter(params: &TranscodeParams) -> Option<String> {
+fn video_filter(
+    params: &TranscodeParams,
+    hardware: Option<HardwareAcceleration>,
+) -> Option<String> {
     let scale = scale_filter(params.max_width, params.max_height);
-    let Some(backend) = params.hw_accel else {
+    let Some(backend) = hardware else {
         return scale;
     };
     let source_is_hardware_decodable = params
@@ -484,21 +512,6 @@ fn cuda_scale_filter(max_width: Option<u32>, max_height: Option<u32>, force_nv12
         (None, Some(height)) => format!("scale_cuda=w=-2:h={height}{fmt_suffix}"),
         (None, None) if force_nv12 => "scale_cuda=format=nv12".into(),
         (None, None) => "scale_cuda=passthrough=0".into(),
-    }
-}
-
-/// Resolve the actual FFmpeg encoder name for a given codec + hardware acceleration.
-fn resolve_video_encoder(codec: &str, hw_accel: Option<HardwareAcceleration>) -> String {
-    if let Some(encoder) = hw_accel.and_then(|backend| backend.encoder_for(codec)) {
-        return encoder.into();
-    }
-    match codec {
-        "h264" => "libx264".into(),
-        "hevc" => "libx265".into(),
-        "vp8" => "libvpx".into(),
-        "vp9" => "libvpx-vp9".into(),
-        "av1" => "libaom-av1".into(),
-        other => other.into(),
     }
 }
 
@@ -788,20 +801,6 @@ mod tests {
             args.windows(2)
                 .any(|pair| { pair == ["-hls_flags", "independent_segments+temp_file"] })
         );
-    }
-
-    #[test]
-    fn hw_accel_nvenc() {
-        assert_eq!(
-            resolve_video_encoder("h264", Some(HardwareAcceleration::Nvenc)),
-            "h264_nvenc"
-        );
-        assert_eq!(
-            resolve_video_encoder("hevc", Some(HardwareAcceleration::VideoToolbox)),
-            "hevc_videotoolbox"
-        );
-        assert_eq!(resolve_video_encoder("h264", None), "libx264");
-        assert_eq!(resolve_video_encoder("vp8", None), "libvpx");
     }
 
     #[test]

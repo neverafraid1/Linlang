@@ -11,9 +11,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use emby_app::clouddrive::{CloudDriveObserver, local_media_path};
 use emby_app::direct_link::{
     CONFIG_UNAVAILABLE, DirectLinkContext, DirectLinkLoadFailure, DirectLinkRequestType,
-    DirectLinkResolution, ResolvedDirectLink,
+    ResolvedDirectLink,
 };
 pub use emby_app::direct_link::{DIRECT_LINK_SETTING_KEY, DirectLinkConfig};
 use emby_db::models::MediaItemRow;
@@ -22,6 +23,7 @@ use emby_dto::admin::{
     DirectLinkCacheClearResult, DirectLinkConfigView, DirectLinkLogEntry, DirectLinkNetworkPolicy,
     DirectLinkTestRequest, DirectLinkTestResult, UpdateDirectLinkConfigPayload,
 };
+use emby_playback::delivery::{DeliveryPlan, DirectPlay};
 
 use crate::middleware::auth::{AuthenticatedUser, header_value};
 use crate::resource_ids::parse_media_id;
@@ -308,6 +310,8 @@ async fn redirect_with_setting(
     };
     resolve_in_scope(
         state,
+        &auth.session_id,
+        path,
         context(network),
         lookup_username(state, auth).await,
         config.allow_fallback,
@@ -317,6 +321,8 @@ async fn redirect_with_setting(
 
 async fn resolve_in_scope(
     state: &ApiState,
+    session_id: &str,
+    path: &str,
     mut ctx: DirectLinkContext,
     username: ApiResult<Option<String>>,
     allow_fallback: bool,
@@ -324,7 +330,15 @@ async fn resolve_in_scope(
     match username {
         Ok(Some(name)) => {
             ctx.username = name;
-            resolution_response(state.direct_link.resolve(ctx).await)
+            let intent = ctx.request_type;
+            let resolution = state.direct_link.resolve(ctx).await;
+            let observer = CloudDriveObserver(&state.clouddrive);
+            let local = local_media_path(path).map(|local_media_path| DirectPlay {
+                session_id,
+                local_media_path,
+                observer: &observer,
+            });
+            resolution_response(resolution.into_plan(intent, local))
         }
         Ok(None) => Some(missing_user().into_response()),
         Err(_) => preparation_error(state, ctx, allow_fallback, CONTEXT_UNAVAILABLE),
@@ -337,17 +351,16 @@ fn preparation_error(
     allow_fallback: bool,
     message: &'static str,
 ) -> Option<Response> {
+    let intent = ctx.request_type;
     let resolution = state.direct_link.record_error(ctx, allow_fallback, message);
-    resolution_response(resolution)
+    resolution_response(resolution.into_plan(intent, None))
 }
 
-fn resolution_response(resolution: DirectLinkResolution) -> Option<Response> {
+fn resolution_response(resolution: DeliveryPlan<ResolvedDirectLink>) -> Option<Response> {
     let (status, message) = match resolution {
-        DirectLinkResolution::Redirect(resolved) => return Some(redirect_response(resolved)),
-        DirectLinkResolution::Rejected { status, message } => (status, message),
-        DirectLinkResolution::Disabled
-        | DirectLinkResolution::Skipped
-        | DirectLinkResolution::Fallback => return None,
+        DeliveryPlan::Redirect(resolved) => return Some(redirect_response(resolved)),
+        DeliveryPlan::Rejected { status, message } => (status, message),
+        DeliveryPlan::Continue => return None,
     };
     Some(
         (
@@ -421,11 +434,13 @@ mod tests {
         ] {
             let headers = HashMap::from([(name.into(), value.into())]);
             let error = ResolvedDirectLink::new(url, &headers).unwrap_err();
-            let resolution = DirectLinkResolution::Rejected {
+            let resolution = emby_app::direct_link::DirectLinkResolution::Rejected {
                 status: 502,
                 message: error,
             };
-            let blocked = resolution_response(resolution).ok_or("expected rejection")?;
+            let blocked =
+                resolution_response(resolution.into_plan(DirectLinkRequestType::Stream, None))
+                    .ok_or("expected rejection")?;
             assert_eq!(blocked.status(), StatusCode::BAD_GATEWAY);
             assert_eq!(blocked.headers()[header::CONTENT_TYPE], "text/plain");
             assert!(!blocked.headers().contains_key(header::LOCATION));
@@ -643,9 +658,16 @@ mod tests {
 
             let request = stream_request(&headers);
             let context = build_context(&auth, Some(&item), path, &request, (None, false));
-            let response = resolve_in_scope(&state, context, Ok(None), allow_fallback)
-                .await
-                .ok_or("expected missing user rejection")?;
+            let response = resolve_in_scope(
+                &state,
+                &auth.session_id,
+                path,
+                context,
+                Ok(None),
+                allow_fallback,
+            )
+            .await
+            .ok_or("expected missing user rejection")?;
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
             let body = to_bytes(response.into_body(), 4096).await?;
             let error: Value = serde_json::from_slice(&body)?;

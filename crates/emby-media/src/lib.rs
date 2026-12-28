@@ -6,6 +6,7 @@ pub mod bif;
 pub mod chapters;
 pub mod command;
 pub mod hardware;
+pub mod playback;
 pub mod probe;
 pub mod process;
 pub mod strm;

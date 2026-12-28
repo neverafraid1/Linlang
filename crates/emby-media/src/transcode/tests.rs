@@ -2,6 +2,14 @@ use super::*;
 use std::time::Duration;
 use tokio::process::Command;
 
+fn test_plan(copy_audio: bool) -> PlaybackPlan {
+    let params = TranscodeParams {
+        audio_codec: copy_audio.then(|| "copy".into()),
+        ..Default::default()
+    };
+    PlaybackPlan::new(&params, crate::playback::plan::Output::Hls)
+}
+
 fn test_task(session_id: &str) -> TranscodeTaskInfo {
     TranscodeTaskInfo {
         session_id: session_id.to_string(),
@@ -9,7 +17,7 @@ fn test_task(session_id: &str) -> TranscodeTaskInfo {
         device_id: "test-device".to_string(),
         item_id: "test-item".to_string(),
         generation: Uuid::new_v4(),
-        is_remux_only: false,
+        plan: test_plan(false),
     }
 }
 
@@ -26,7 +34,7 @@ fn active_play_method_prefers_tasks_and_respects_explicit_sessions() {
             "user".into(),
             HlsRequestMetadata::default(),
         ),
-        is_remux_only: true,
+        plan: test_plan(true),
         output_dir: PathBuf::new(),
         last_access_unix: Arc::new(AtomicI64::new(0)),
         completed_at_unix: Arc::new(AtomicI64::new(0)),
@@ -165,7 +173,7 @@ async fn hls_segments_are_scoped_to_their_item_and_output_directory() {
             last_access_unix: Arc::new(AtomicI64::new(0)),
             completed_at_unix: Arc::new(AtomicI64::new(0)),
             completed_successfully: Arc::new(AtomicBool::new(false)),
-            is_remux_only: false,
+            plan: test_plan(false),
         },
     );
 
@@ -302,7 +310,7 @@ async fn matching_hls_playlist_reuses_the_existing_process_output() {
             last_access_unix: Arc::new(AtomicI64::new(0)),
             completed_at_unix: Arc::new(AtomicI64::new(0)),
             completed_successfully: Arc::new(AtomicBool::new(false)),
-            is_remux_only: false,
+            plan: test_plan(false),
         },
     );
     let (exit_tx, _) = watch::channel(false);
@@ -433,7 +441,7 @@ async fn one_reaper_removes_completed_failed_outputs() {
             last_access_unix: Arc::new(AtomicI64::new(1)),
             completed_at_unix: Arc::new(AtomicI64::new(1)),
             completed_successfully: Arc::new(AtomicBool::new(false)),
-            is_remux_only: false,
+            plan: test_plan(false),
         },
     );
 
@@ -473,7 +481,7 @@ async fn reaper_cancels_active_hls_after_segment_inactivity() {
             last_access_unix: Arc::new(AtomicI64::new(1)),
             completed_at_unix: Arc::new(AtomicI64::new(0)),
             completed_successfully: Arc::new(AtomicBool::new(false)),
-            is_remux_only: false,
+            plan: test_plan(false),
         },
     );
     let sessions = DashMap::new();

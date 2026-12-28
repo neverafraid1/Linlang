@@ -69,7 +69,7 @@ async fn assert_stop_preserves_replacement(task: TranscodeTaskInfo, hls_generati
             "test-user".into(),
             HlsRequestMetadata::default(),
         ),
-        is_remux_only: false,
+        plan: test_plan(false),
         output_dir: root.join(id),
         last_access_unix: Arc::new(AtomicI64::new(1)),
         completed_at_unix: Arc::new(AtomicI64::new(0)),
@@ -250,7 +250,7 @@ async fn stop_all_for_device_and_ownership_checks_cover_completed_hls_outputs() 
             last_access_unix: Arc::new(AtomicI64::new(0)),
             completed_at_unix: Arc::new(AtomicI64::new(1)),
             completed_successfully: Arc::new(AtomicBool::new(true)),
-            is_remux_only: false,
+            plan: test_plan(false),
         },
     );
     manager.hls_outputs.insert(
@@ -268,7 +268,7 @@ async fn stop_all_for_device_and_ownership_checks_cover_completed_hls_outputs() 
             last_access_unix: Arc::new(AtomicI64::new(0)),
             completed_at_unix: Arc::new(AtomicI64::new(1)),
             completed_successfully: Arc::new(AtomicBool::new(true)),
-            is_remux_only: false,
+            plan: test_plan(false),
         },
     );
 
@@ -297,7 +297,7 @@ async fn stop_all_for_device_and_ownership_checks_cover_completed_hls_outputs() 
             user_id: None,
             device_id: "device-b".into(),
             item_id: "item-2".into(),
-            is_remux_only: false,
+            plan: test_plan(false),
             generation: generation_b,
         },
     );
@@ -383,6 +383,20 @@ async fn software_fallback_hls_session_reuses_under_global_hw_accel_and_distingu
         .unwrap();
     assert!(handle.exit_rx.wait_for(|done| *done).await.is_ok());
     assert!(!handle.exit_failed.load(Ordering::Acquire));
+
+    let retained = manager
+        .hls_outputs
+        .iter()
+        .find(|entry| entry.session_id == "ps-fb")
+        .unwrap()
+        .plan
+        .clone();
+    assert_eq!(retained.hardware, None);
+    assert_eq!(
+        retained.video,
+        crate::playback::plan::TrackPlan::Encode("libx264".into())
+    );
+    assert_eq!(retained.play_method(), "Transcode");
 
     // Subsequent playlist refresh still requests global HW accel, yet reuses
     // the active software fallback session instead of restarting failing HW.

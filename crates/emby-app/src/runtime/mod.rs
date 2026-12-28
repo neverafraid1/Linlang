@@ -3,7 +3,7 @@ use emby_core::state::FsEvent;
 use emby_playback::progress::PlaybackProgressUpdate;
 pub mod cache;
 use cache::{RedisCache, RedisCacheError};
-use dashmap::{DashMap, DashSet};
+use dashmap::DashMap;
 use emby_core::{
     concurrency::{DynamicGate, RemoteStrmThrottle},
     config::{
@@ -433,11 +433,11 @@ pub struct AppState {
     /// scrobble dispatcher. `None` when scrobbling is not attached.
     pub scrobble_tx: Option<mpsc::Sender<emby_core::scrobble::ScrobbleEvent>>,
 
-    /// Fast-path user set toggled by `ScrobbleState::reload` containing users
+    /// Per-user playback observers maintained by `ScrobbleState::reload` containing users
     /// that currently have at least one enabled Trakt or DuckLog account.
     /// Keeps playback / favorite hot paths DB-free and allocation-free for
     /// users who have not enabled any scrobble integration.
-    scrobble_active_users: Arc<DashSet<Uuid>>,
+    scrobble_active_users: Arc<DashMap<Uuid, crate::scrobble::PlaybackObserver>>,
 
     /// Optional non-blocking coalescing queue feeding the asynchronous
     /// Playback Reporting worker. `None` when playback reporting is not
@@ -533,7 +533,7 @@ impl AppState {
             posterizarr_dispatch_tx: None,
             webhook_has_deleted_subscribers: Arc::new(AtomicBool::new(false)),
             scrobble_tx: None,
-            scrobble_active_users: Arc::new(DashSet::new()),
+            scrobble_active_users: Arc::new(DashMap::new()),
             playback_reporting_queue: None,
             ws_broadcast_tx: Arc::new(ws_broadcast_tx),
             ws_admin_broadcast_tx: Arc::new(ws_admin_broadcast_tx),

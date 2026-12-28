@@ -3,28 +3,6 @@ use crate::routes::range::OUT_OF_RANGE_MESSAGE;
 use emby_media::command::ffmpeg_container_name;
 use serde_json::json;
 
-#[test]
-fn clouddrive_excludes_remote_targets_and_preserves_local_paths() {
-    for remote in [
-        "ftp://example.com/a.mkv",
-        "mms://example.com/a.mkv",
-        "s3://bucket/a.mkv",
-        "http://example.com/a.mkv",
-        "https://example.com/a.mkv",
-        "rtmp://example.com/a.mkv",
-        "rtsp://example.com/a.mkv",
-    ] {
-        assert_eq!(local_clouddrive_target(remote), None, "{remote}");
-    }
-    for local in [
-        "/CloudNAS/movie.mkv",
-        r"C:\media\movie.mkv",
-        r"\\nas\share\movie.mkv",
-    ] {
-        assert_eq!(local_clouddrive_target(local).as_deref(), Some(local));
-    }
-}
-
 #[tokio::test]
 async fn file_and_bif_byte_ranges_match() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;

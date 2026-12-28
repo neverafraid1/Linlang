@@ -10,7 +10,42 @@ use std::{
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+pub mod clock;
+pub mod delivery;
 pub mod progress;
+pub use clock::{HeartbeatPositions, PauseTransition, PlaybackClock, PositionObservation};
+
+/// Immutable notifications emitted after a report has been accepted. Observers
+/// may coalesce them, but cannot change the position or lifecycle decision.
+#[derive(Debug, Clone, Copy)]
+pub enum PlaybackChange {
+    Started {
+        position: Option<i64>,
+        paused: bool,
+    },
+    Heartbeat {
+        positions: HeartbeatPositions,
+        transition: Option<PauseTransition>,
+        paused: bool,
+        starting: bool,
+    },
+    Stopped {
+        position: Option<i64>,
+        completed: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PlaybackEvent<'a> {
+    pub session_id: &'a str,
+    pub play_session_id: Option<&'a str>,
+    pub user_id: Uuid,
+    pub item_id: i64,
+    pub library_id: Option<i64>,
+    pub run_time_ticks: Option<i64>,
+    pub occurred_at: DateTime<Utc>,
+    pub change: PlaybackChange,
+}
 
 const PLAYBACK_ACTIVITY_CACHE_LIMIT: usize = 16_384;
 /// Stale-now-playing cleanup in `main.rs` uses a 2-minute cutoff; keep an
@@ -35,14 +70,12 @@ pub struct PlaybackRuntimeSnapshot {
     pub library_id: Option<i64>,
     pub media_source_id: Option<String>,
     pub play_session_id: Option<String>,
-    pub last_position: Option<(i64, DateTime<Utc>)>,
+    pub clock: PlaybackClock,
     pub reported_heartbeat: Option<ReportedHeartbeat>,
-    pub last_scrobble_report: Option<(i64, DateTime<Utc>, bool)>,
     pub last_audio_stream_index: Option<i32>,
     pub last_subtitle_stream_index: Option<i32>,
     pub run_time_ticks: Option<i64>,
     pub item_path: Option<String>,
-    pub completed: bool,
 }
 
 impl PlaybackRuntimeSnapshot {
@@ -57,21 +90,6 @@ impl PlaybackRuntimeSnapshot {
                 .as_deref()
                 .zip(play_session_id)
                 .is_none_or(|(a, b)| a == b)
-    }
-
-    pub fn accept_position(&mut self, position_ticks: Option<i64>, reported_at: DateTime<Utc>) {
-        if !self.completed
-            && let Some(position) = position_ticks.filter(|pos| *pos > 0)
-        {
-            self.last_position = Some((position, reported_at));
-        }
-    }
-
-    /// Completion supersedes any queued resume point. Only the first report
-    /// for this instance should dispatch a scrobble stop.
-    pub fn complete(&mut self) -> bool {
-        self.last_position = None;
-        !std::mem::replace(&mut self.completed, true)
     }
 }
 
@@ -346,10 +364,19 @@ mod tests {
         let mut runtime = playback_snapshot(101, Some("p"));
         let seek_at = chrono::Utc::now();
         let later = seek_at + chrono::Duration::seconds(1);
-        runtime.accept_position(Some(7_200_000_000), seek_at - chrono::Duration::seconds(1));
-        runtime.accept_position(Some(4_200_000_000), seek_at);
-        runtime.accept_position(None, later);
-        runtime.accept_position(Some(0), later);
+        runtime.clock.start(
+            Some(7_200_000_000),
+            false,
+            seek_at - chrono::Duration::seconds(1),
+        );
+        for (ticks, at) in [
+            (Some(4_200_000_000), seek_at),
+            (None, later),
+            (Some(0), later),
+        ] {
+            let positions = runtime.clock.positions(ticks, 101, None);
+            runtime.clock.progress(positions, None, at);
+        }
         runtime.media_source_id = Some("version1".into());
         let mut session = PlaybackSessionRuntime::default();
         session.activate(runtime, now);
@@ -357,7 +384,13 @@ mod tests {
         for _ in 0..2 {
             let target = session.target(Stop, None, Some("p"), now).unwrap();
             let snapshot = target.cached.unwrap();
-            assert_eq!(snapshot.last_position, Some((4_200_000_000, seek_at)));
+            assert_eq!(
+                snapshot.clock.stop_observation(None, false, later),
+                Some(PositionObservation {
+                    ticks: 4_200_000_000,
+                    observed_at: seek_at
+                })
+            );
         }
         for first_completion in [true, false] {
             let target = session
@@ -365,10 +398,11 @@ mod tests {
                 .unwrap();
             let mut snapshot = target.cached.unwrap();
             assert_eq!(snapshot.media_source_id.as_deref(), Some("version1"));
-            assert_eq!(snapshot.complete(), first_completion);
-            snapshot.accept_position(Some(4_200_000_000), later);
-            assert!(snapshot.completed);
-            assert_eq!(snapshot.last_position, None);
+            assert_eq!(snapshot.clock.complete(), first_completion);
+            let late = snapshot.clock.positions(Some(4_200_000_000), 101, None);
+            snapshot.clock.progress(late, None, later);
+            assert!(snapshot.clock.completed());
+            assert_eq!(snapshot.clock.stop_observation(None, false, later), None);
             session.activate(snapshot, now);
         }
     }

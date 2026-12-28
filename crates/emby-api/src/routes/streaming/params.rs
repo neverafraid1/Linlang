@@ -68,6 +68,16 @@ pub(super) async fn build_transcode_params(
         play_session_id,
     )
     .await;
+    params.tracks = emby_media::playback::plan::TrackInventory::from_probe(
+        &input,
+        &row.media_sources,
+        &row.media_streams,
+        row.video_codec.as_deref(),
+        row.audio_codec.as_deref(),
+    );
+    if params.tracks == emby_media::playback::plan::TrackInventory::AudioOnly {
+        params.hw_accel = None;
+    }
     params.input = input;
     params.source_video_codec = row.video_codec.clone();
     params

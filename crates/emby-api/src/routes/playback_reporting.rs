@@ -756,14 +756,7 @@ async fn emby_session_list(
                                     .as_deref()
                                     .is_none_or(|wanted| task.item_id == wanted)
                         })
-                        .map(|entry| {
-                            let task = entry.value();
-                            json!({
-                                "IsVideoDirect": task.is_remux_only,
-                                "IsAudioDirect": task.is_remux_only,
-                                "TranscodeReasons": [],
-                            })
-                        })
+                        .map(|entry| transcoding_info(&entry.value().plan))
                 })
                 .unwrap_or(Value::Null);
             json!({
@@ -871,6 +864,14 @@ fn top_users(mut rows: Vec<UserActivitySummaryRow>) -> Vec<PlaybackUserRank> {
             last_item_name: row.latest_item_name,
         })
         .collect()
+}
+
+fn transcoding_info(plan: &emby_media::playback::plan::PlaybackPlan) -> Value {
+    json!({
+        "IsVideoDirect": plan.video.is_copy(),
+        "IsAudioDirect": plan.audio.is_copy(),
+        "TranscodeReasons": [],
+    })
 }
 
 fn breakdown(rows: Vec<BreakdownRow>) -> Vec<PlaybackBreakdownItem> {
@@ -1199,6 +1200,20 @@ async fn admin_cleanup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_reports_direct_video_and_encoded_audio_independently() {
+        use emby_media::{
+            command::TranscodeParams,
+            playback::plan::{Output, PlaybackPlan},
+        };
+        let params = TranscodeParams::default();
+        for output in [Output::Progressive, Output::Hls] {
+            let info = transcoding_info(&PlaybackPlan::new(&params, output));
+            assert_eq!(info["IsVideoDirect"], true);
+            assert_eq!(info["IsAudioDirect"], false);
+        }
+    }
 
     #[test]
     fn admin_trend_fills_only_bounded_windows() -> Result<(), Box<dyn std::error::Error>> {

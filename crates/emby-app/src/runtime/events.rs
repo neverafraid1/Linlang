@@ -85,18 +85,29 @@ impl AppState {
 
     pub fn sync_scrobble_active_users(&self, user_ids: impl IntoIterator<Item = Uuid>) {
         let next: std::collections::HashSet<Uuid> = user_ids.into_iter().collect();
-        self.scrobble_active_users.retain(|uid| next.contains(uid));
+        self.scrobble_active_users
+            .retain(|uid, _| next.contains(uid));
         for uid in next {
-            self.scrobble_active_users.insert(uid);
+            self.scrobble_active_users.entry(uid).or_default();
         }
     }
 
     pub fn has_active_scrobble_user(&self, user_id: Uuid) -> bool {
-        self.scrobble_tx.is_some() && self.scrobble_active_users.contains(&user_id)
+        self.scrobble_tx.is_some() && self.scrobble_active_users.contains_key(&user_id)
     }
 
     pub fn has_any_active_scrobble_users(&self) -> bool {
         self.scrobble_tx.is_some() && !self.scrobble_active_users.is_empty()
+    }
+
+    pub fn observe_playback(&self, event: emby_playback::PlaybackEvent<'_>) {
+        let notification = self
+            .scrobble_active_users
+            .get_mut(&event.user_id)
+            .and_then(|mut observer| observer.observe(event));
+        if let Some(notification) = notification {
+            self.emit_scrobble(notification);
+        }
     }
 
     pub fn emit_scrobble(&self, event: emby_core::scrobble::ScrobbleEvent) {
@@ -104,7 +115,7 @@ impl AppState {
             return;
         };
         match event.user_id() {
-            Some(uid) if !self.scrobble_active_users.contains(&uid) => return,
+            Some(uid) if !self.has_active_scrobble_user(uid) => return,
             None if self.scrobble_active_users.is_empty() => return,
             _ => {}
         }

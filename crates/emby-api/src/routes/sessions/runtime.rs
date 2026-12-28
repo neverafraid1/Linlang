@@ -37,12 +37,6 @@ pub(crate) fn session_player_state(row: &emby_db::models::SessionRow) -> Value {
     player_state
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PauseTransition {
-    Paused,
-    Unpaused,
-}
-
 pub(super) fn effective_is_paused(report: &PlaybackProgressInfo) -> Option<bool> {
     if let Some(paused) = report.is_paused {
         return Some(paused);
@@ -57,26 +51,16 @@ pub(super) fn effective_is_paused(report: &PlaybackProgressInfo) -> Option<bool>
 pub(super) fn write_player_state_runtime(
     session_state: &mut Map<String, Value>,
     report: &PlaybackProgressInfo,
-) -> Option<PauseTransition> {
+) {
     let player_state = session_state
         .entry(PLAYER_STATE_KEY.to_string())
         .or_insert_with(|| json!({}));
     let player_state = ensure_json_object(player_state);
-    let was_paused = player_state
-        .get("IsPaused")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let mut transition = None;
     if let Some(value) = report.can_seek {
         player_state.insert("CanSeek".into(), json!(value));
     }
     if let Some(value) = effective_is_paused(report) {
         player_state.insert("IsPaused".into(), json!(value));
-        if !was_paused && value {
-            transition = Some(PauseTransition::Paused);
-        } else if was_paused && !value {
-            transition = Some(PauseTransition::Unpaused);
-        }
     }
     if let Some(value) = report.is_muted {
         player_state.insert("IsMuted".into(), json!(value));
@@ -111,13 +95,6 @@ pub(super) fn write_player_state_runtime(
     if let Some(value) = report.playback_rate {
         player_state.insert("PlaybackRate".into(), json!(value));
     }
-    transition
-}
-
-#[derive(Default)]
-pub(super) struct PlaybackRuntimeUpdate {
-    pub(super) pause_transition: Option<PauseTransition>,
-    pub(super) capabilities_changed: bool,
 }
 
 pub(super) async fn update_playback_runtime_state(
@@ -125,7 +102,7 @@ pub(super) async fn update_playback_runtime_state(
     session_id: &str,
     report: &PlaybackProgressInfo,
     include_current_item_in_queue: bool,
-) -> ApiResult<PlaybackRuntimeUpdate> {
+) -> ApiResult<bool> {
     // Queue IDs are kept as received (clients already send public IDs and
     // `GET /Sessions/PlayQueue` resolves both public IDs and legacy UUIDs at
     // read time), keeping steady-state progress heartbeats completely DB-free.
@@ -138,10 +115,9 @@ pub(super) async fn update_playback_runtime_state(
         // PositionTicks is persisted by the dedicated batched progress writer.
         // Do not read and rewrite the complete capabilities JSON for a normal
         // time-update heartbeat that carries no other session state.
-        return Ok(PlaybackRuntimeUpdate::default());
+        return Ok(false);
     }
     let queue_update = queue.is_some() || playlist_item_id.is_some();
-    let mut transition = None;
     let changed = update_session_runtime_state(state, session_id, |session_state| {
         if let Some(queue) = queue {
             write_play_queue_runtime(session_state, queue);
@@ -152,13 +128,10 @@ pub(super) async fn update_playback_runtime_state(
                 json!(playlist_item_id),
             );
         }
-        transition = write_player_state_runtime(session_state, report);
+        write_player_state_runtime(session_state, report);
     })
     .await?;
-    Ok(PlaybackRuntimeUpdate {
-        pause_transition: transition,
-        capabilities_changed: changed.unwrap_or(queue_update),
-    })
+    Ok(changed.unwrap_or(queue_update))
 }
 
 pub(super) fn normalize_control_command_ids(command: &mut Value) {

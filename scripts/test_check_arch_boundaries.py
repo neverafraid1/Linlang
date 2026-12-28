@@ -37,6 +37,7 @@ W0_DEPENDENCIES = {
     "emby-catalog": ("emby-core",),
     "emby-app": (
         "emby-catalog",
+        "emby-clouddrive",
         "emby-playback",
         "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner", "emby-metadata",
         "emby-cover-render",
@@ -347,7 +348,7 @@ mod tests;""")
                 })
         ledger = {
             "schema_version": 1,
-            "wave": "W2",
+            "wave": "W3",
             "origin_counts": {SCANNER_SERVICE: 2, SERVER_TESTS: 26},
             "additional_tests": [],
             "ci_groups": {
@@ -608,6 +609,16 @@ mod tests {
             "use sqlx::PgPool;",
             "use emby_dto::session;",
             "pub struct AppState {}",
+        ))
+
+    def test_playback_decisions_are_independent_of_observers_and_http(self) -> None:
+        self.write_b15_workspace()
+        self.write_b15_baseline()
+        self.assert_forbidden_rust("crates/emby-playback/src/lib.rs", (
+            "use emby_core::scrobble::ScrobblePlaybackKind;",
+            "struct Clock { last_scrobble_report: i64 }",
+            "use emby_clouddrive::CloudDriveService;",
+            "fn delivery() { let _ = StatusCode::FOUND; }",
         ))
 
     def test_w2_narrow_inputs(self) -> None:
@@ -1092,7 +1103,7 @@ jobs:
 
     def check_w1_workspace_edges(self, snapshot: dict) -> None:
         self.assertEqual(len(snapshot["production_packages"]), 13)
-        self.assertEqual(len(snapshot["production_edges"]), 36)
+        self.assertEqual(len(snapshot["production_edges"]), 37)
         self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
         integration = "emby-integration-tests"
         self.assertCountEqual(snapshot["test_packages"][integration], W0_TEST_DEPENDENCIES)
@@ -1121,7 +1132,7 @@ jobs:
         # writer's schema so a schema error cannot satisfy every negative case.
         ledger["wave"] = snapshot["wave"]
         with self.subTest(case="baseline writer"):
-            self.assertEqual(snapshot["wave"], "W2")
+            self.assertEqual(snapshot["wave"], "W3")
 
         self.write(f"{APP}/src/lib.rs", "mod tasks;")
         self.write(f"{APP}/src/tasks/mod.rs", "#[cfg(test)]\nmod pg18;")
@@ -2939,7 +2950,7 @@ path = "external.rs"
         self.assertTrue(path.is_file(), path)
         raw = path.read_bytes().decode("utf-8")
         ledger = json.loads(raw)
-        self.assertEqual(ledger["wave"], "W2")
+        self.assertEqual(ledger["wave"], "W3")
         self.assertEqual(raw, json.dumps(ledger, sort_keys=True, ensure_ascii=False, indent=2) + "\n")
         self.assertNotIn(str(root), raw)
         self.assertNotRegex(raw, r'"(?:/|[A-Za-z]:[\\/])')
@@ -2989,7 +3000,7 @@ path = "external.rs"
         self.assertTrue(path.is_file(), path)
         raw = path.read_bytes().decode("utf-8")
         snapshot = json.loads(raw)
-        self.assertEqual(snapshot["wave"], "W2")
+        self.assertEqual(snapshot["wave"], "W3")
         self.assertEqual(raw, json.dumps(snapshot, sort_keys=True, ensure_ascii=False, indent=2) + "\n")
         self.assertNotIn(str(root), raw)
         self.assertNotRegex(raw, r'"(?:/|[A-Za-z]:[\\/])')
@@ -3004,7 +3015,7 @@ path = "external.rs"
 
         self.assertEqual(len(snapshot["production_packages"]), 13)
         self.assertCountEqual(snapshot["production_packages"], W0_DEPENDENCIES)
-        self.assertEqual(len(snapshot["production_edges"]), 36)
+        self.assertEqual(len(snapshot["production_edges"]), 37)
         self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
         audit = snapshot["manual_audit"]
         self.assertIsInstance(audit["limitations"], list)

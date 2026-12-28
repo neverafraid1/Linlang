@@ -758,5 +758,5 @@
     "shutdown_settles_claims_still_in_the_event_queue",
     "server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel_webhook"
   ],
-  "wave": "W2"
+  "wave": "W3"
 }

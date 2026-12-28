@@ -2,26 +2,16 @@
 use crate::{ApiError, ApiResult, state::ApiState};
 use emby_app::runtime::WsMessage;
 use emby_app::sessions::SessionDetails;
+pub(crate) use emby_app::sessions::{
+    CURRENT_PLAYLIST_ITEM_ID_KEY, PLAY_QUEUE_STATE_KEY, PLAYER_STATE_KEY,
+    additional_users_from_capabilities, session_state_object, stable_numeric_id,
+};
 use emby_catalog::{
     item_dto::row_to_dto_with_server_id,
     presentation::{emby_date, ensure_json_object},
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use uuid::Uuid;
-pub(crate) const SESSION_STATE_KEY: &str = "LinlangSessionState";
-pub(crate) const PLAY_QUEUE_STATE_KEY: &str = "PlayQueue";
-pub(crate) const ADDITIONAL_USERS_STATE_KEY: &str = "AdditionalUsers";
-pub(crate) const PLAYER_STATE_KEY: &str = "PlayerState";
-pub(crate) const CURRENT_PLAYLIST_ITEM_ID_KEY: &str = "CurrentPlaylistItemId";
-
-pub(crate) fn stable_numeric_id(value: &str) -> i64 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    value.hash(&mut h);
-    (h.finish() & 0x7fff_ffff) as i64
-}
-
 pub(crate) fn json_field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
     value
         .as_object()?
@@ -68,12 +58,6 @@ pub(crate) fn playlist_id_slots(value: Option<&Value>) -> Vec<String> {
     }
 }
 
-pub(crate) fn session_state_object(capabilities: &Value) -> Option<&Map<String, Value>> {
-    capabilities
-        .get(SESSION_STATE_KEY)
-        .and_then(Value::as_object)
-}
-
 pub(crate) fn session_player_state(row: &emby_db::models::SessionRow) -> Value {
     let mut player_state = json!({
         "CanSeek": false,
@@ -117,14 +101,6 @@ pub(crate) fn value_to_string_vec(value: Option<&Value>) -> Vec<String> {
                 })
                 .collect()
         })
-        .unwrap_or_default()
-}
-
-pub(crate) fn additional_users_from_capabilities(capabilities: &Value) -> Vec<Value> {
-    session_state_object(capabilities)
-        .and_then(|state| state.get(ADDITIONAL_USERS_STATE_KEY))
-        .and_then(Value::as_array)
-        .cloned()
         .unwrap_or_default()
 }
 

@@ -1,9 +1,8 @@
 use super::*;
 
 pub(crate) use emby_app::user_helpers::{
-    default_user_configuration, default_user_policy, dummy_password_hash,
-    effective_user_configuration_with_global, effective_user_policy, generate_password_reset_pin,
-    password_hash_for, verify_password,
+    default_user_configuration, default_user_policy, effective_user_configuration_with_global,
+    effective_user_policy, generate_password_reset_pin, password_hash_for,
 };
 
 pub(super) async fn verify_password_off_thread(
@@ -11,14 +10,14 @@ pub(super) async fn verify_password_off_thread(
     password: &str,
     hash: &str,
 ) -> ApiResult<bool> {
-    let _permit = state.acquire_password_verification_permit().await?;
-    let password = password.to_owned();
-    let hash = hash.to_owned();
-    tokio::task::spawn_blocking(move || verify_password(&password, &hash))
-        .await
-        .map_err(|error| {
-            ApiError::InternalError(format!("Password verification task failed: {error}"))
-        })
+    let permit = state.acquire_password_verification_permit().await?;
+    emby_app::authentication::verify_password_off_thread(
+        permit,
+        password.to_owned(),
+        Some(hash.to_owned()),
+    )
+    .await
+    .map_err(Into::into)
 }
 
 pub(super) fn user_prefix(name: &str) -> Option<String> {
@@ -29,6 +28,21 @@ pub(super) fn user_prefix(name: &str) -> Option<String> {
 pub(super) struct UserPrimaryImage {
     pub(super) tag: String,
     pub(super) aspect_ratio: Option<f64>,
+}
+
+impl From<emby_db::repo::images::UserPrimaryImageRow> for UserPrimaryImage {
+    fn from(row: emby_db::repo::images::UserPrimaryImageRow) -> Self {
+        let aspect_ratio = match (row.width, row.height) {
+            (Some(width), Some(height)) if width > 0 && height > 0 => {
+                Some(f64::from(width) / f64::from(height))
+            }
+            _ => None,
+        };
+        Self {
+            tag: row.tag,
+            aspect_ratio,
+        }
+    }
 }
 
 pub(super) enum UserFields {
@@ -118,21 +132,7 @@ pub(super) async fn user_primary_images(
     let rows = emby_db::repo::images::list_user_primary_images(&state.db, user_ids).await?;
     Ok(rows
         .into_iter()
-        .map(|row| {
-            let aspect_ratio = match (row.width, row.height) {
-                (Some(width), Some(height)) if width > 0 && height > 0 => {
-                    Some(f64::from(width) / f64::from(height))
-                }
-                _ => None,
-            };
-            (
-                row.user_id,
-                UserPrimaryImage {
-                    tag: row.tag,
-                    aspect_ratio,
-                },
-            )
-        })
+        .map(|row| (row.user_id, UserPrimaryImage::from(row)))
         .collect())
 }
 

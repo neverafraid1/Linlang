@@ -1,4 +1,5 @@
 use super::*;
+use crate::AppError;
 
 /// Marks a library whose catalogue is being populated by a synchronous
 /// migration. Dropping the HTTP response drops this guard as well, so normal
@@ -121,6 +122,26 @@ impl ResourceBudget {
     }
 }
 impl JobRuntime {
+    /// Keep the owner through commit and publication when the client disconnects.
+    pub async fn run_owned<T: Send + 'static, E: From<AppError> + Send + 'static>(
+        &self,
+        work: impl Future<Output = Result<T, E>> + Send + 'static,
+    ) -> Result<T, E> {
+        // Register before testing shutdown. Either the drain sees the owner,
+        // or the owner observes shutdown and never starts a mutation.
+        let guard = self.track_active_job();
+        let shutdown = self.subscribe_job_shutdown();
+        if *shutdown.borrow() {
+            return Err(AppError::ServiceUnavailable("Server is shutting down".into()).into());
+        }
+        tokio::spawn(async move {
+            let _guard = guard;
+            work.await
+        })
+        .await
+        .map_err(|error| AppError::InternalError(format!("Mutation worker failed: {error}")))?
+    }
+
     pub fn register_job_cancellation(
         &self,
         key: impl Into<String>,

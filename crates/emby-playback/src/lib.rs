@@ -243,6 +243,23 @@ pub struct PlaybackRuntime {
 }
 
 impl PlaybackRuntime {
+    /// Locate owners by the effective playback user, including delegated
+    /// sessions. No map guard escapes into the asynchronous lock acquisition.
+    pub fn sessions_for_items(&self, user: Uuid, items: &[i64]) -> Vec<String> {
+        let items: std::collections::HashSet<_> = items.iter().copied().collect();
+        self.playback_runtimes
+            .iter()
+            .filter(|entry| {
+                entry.active.as_ref().is_some_and(|active| {
+                    active.playback_user() == Some(user)
+                        && (items.contains(&active.item_id)
+                            || items.contains(&active.resolved_item_id))
+                })
+            })
+            .map(|entry| entry.key().clone())
+            .collect()
+    }
+
     pub fn lifecycle_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
         self.playback_lifecycle_locks
             .lock_for(session_id.to_string())

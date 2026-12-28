@@ -10,14 +10,13 @@ use axum::{
     routing::{delete, get, post},
 };
 use emby_app::runtime::WsMessage;
-use emby_playback::progress::PlaybackProgressUpdate;
+use emby_app::sessions::{SessionAction, SessionActor, additional_users_contains};
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use uuid::Uuid;
 
-use crate::access::require_item_access;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::query::admin_page_window;
 use crate::resource_ids::{parse_media_id, resolve_media_item_id_cached};

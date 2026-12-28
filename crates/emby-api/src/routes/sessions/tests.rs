@@ -1,4 +1,5 @@
 use super::*;
+use emby_app::playback::PlayerUpdate;
 
 fn test_auth(user_id: Uuid, is_admin: bool) -> AuthenticatedUser {
     AuthenticatedUser {
@@ -130,8 +131,7 @@ fn position_only_progress_does_not_mutate_session_runtime_state() {
         ..Default::default()
     };
 
-    assert!(play_queue_from_report(&report, false).is_none());
-    assert!(!has_player_state_update(&report));
+    assert!(PlayerUpdate::from_report(&report, PlaybackReportKind::Progress).is_none());
 }
 
 #[test]
@@ -141,7 +141,10 @@ fn playback_start_keeps_a_single_item_queue() {
         ..Default::default()
     };
 
-    let queue = play_queue_from_report(&report, true).expect("start queue");
+    let queue = PlayerUpdate::from_report(&report, PlaybackReportKind::Start)
+        .unwrap()
+        .queue
+        .expect("start queue");
     assert_eq!(queue.item_ids, ["42"]);
 }
 
@@ -203,7 +206,10 @@ fn play_queue_from_report_preserves_client_public_ids_without_rewriting() {
     }))
     .unwrap();
     let report = parse_playback_body(Bytes::from(body)).unwrap();
-    let queue = play_queue_from_report(&report, false).expect("queue must be extracted");
+    let queue = PlayerUpdate::from_report(&report, PlaybackReportKind::Progress)
+        .unwrap()
+        .queue
+        .expect("queue must be extracted");
     assert_eq!(queue.item_ids, vec!["100", "101"]);
     assert_eq!(
         queue.playlist_item_ids,
@@ -215,7 +221,7 @@ fn play_queue_from_report_preserves_client_public_ids_without_rewriting() {
 
 #[test]
 fn partial_queue_reports_preserve_items_and_missing_entry_ids() {
-    let mut stored = Map::new();
+    let mut stored = json!({});
     for value in [
         json!({
             "NowPlayingQueue": [{"Id": 101}, {"Id": 102, "PlaylistItemId": 42}],
@@ -227,10 +233,12 @@ fn partial_queue_reports_preserve_items_and_missing_entry_ids() {
         json!({"PlaylistLength": 5}),
     ] {
         let report = playback_report_from_value(value);
-        let update = play_queue_from_report(&report, false).unwrap();
-        write_play_queue_runtime(&mut stored, update);
+        PlayerUpdate::from_report(&report, PlaybackReportKind::Progress)
+            .unwrap()
+            .apply(&mut stored)
+            .unwrap();
     }
-    let queue = &stored[PLAY_QUEUE_STATE_KEY];
+    let queue = &session_state_object(&stored).unwrap()[PLAY_QUEUE_STATE_KEY];
     assert_eq!(queue["ItemIds"], json!(["101", "102"]));
     assert_eq!(playlist_id_slots(queue.get("PlaylistItemIds")), ["", "42"]);
     assert_eq!(queue["PlaylistIndex"], 1);
@@ -240,7 +248,10 @@ fn partial_queue_reports_preserve_items_and_missing_entry_ids() {
         "NowPlayingQueue": [101, 101],
         "PlaylistItemIds": [null, 73]
     }));
-    let update = play_queue_from_report(&report, false).unwrap();
+    let update = PlayerUpdate::from_report(&report, PlaybackReportKind::Progress)
+        .unwrap()
+        .queue
+        .unwrap();
     assert_eq!(update.playlist_item_ids, ["", "73"]);
 }
 
@@ -253,7 +264,10 @@ fn queue_ids_use_original_slots_and_prefer_inline_values() {
         ],
         "PlaylistItemIds": [10, 11, 12, 13, 14, 15, 16]
     }));
-    let queue = play_queue_from_report(&report, false).unwrap();
+    let queue = PlayerUpdate::from_report(&report, PlaybackReportKind::Progress)
+        .unwrap()
+        .queue
+        .unwrap();
     assert_eq!(queue.item_ids, ["101", "102", "101"]);
     assert_eq!(queue.playlist_item_ids, ["11", "inline", "15"]);
 }
@@ -265,7 +279,10 @@ fn compressed_playlist_ids_do_not_shift_past_invalid_entries() {
             "NowPlayingQueue": [101, null, {"Id": 102, "PlaylistItemId": 42}],
             "PlaylistItemIds": ids
         }));
-        let queue = play_queue_from_report(&report, false).unwrap();
+        let queue = PlayerUpdate::from_report(&report, PlaybackReportKind::Progress)
+            .unwrap()
+            .queue
+            .unwrap();
         assert_eq!(queue.item_ids, ["101", "102"]);
         assert_eq!(queue.playlist_item_ids, ["", "42"]);
     }

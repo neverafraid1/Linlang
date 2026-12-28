@@ -4,8 +4,8 @@ use crate::error::DbResult;
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    ColumnTrait, DbBackend, EntityTrait, FromQueryResult, Order, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, QueryTrait, Statement,
+    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, Order, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Statement,
     prelude::DateTimeWithTimeZone,
     sea_query::{OnConflict, Query},
 };
@@ -45,10 +45,9 @@ fn model_to_row(m: ActivityModel) -> ActivityLogRow {
     }
 }
 
-async fn resolve_activity_user_id(pool: &PgPool, uid: Uuid) -> DbResult<Option<i64>> {
-    let db = orm_db(pool);
+async fn resolve_activity_user_id(db: &impl ConnectionTrait, uid: Uuid) -> DbResult<Option<i64>> {
     if let Some(existing) = ActivityLogUserIds::find_by_id(uid)
-        .one(&db)
+        .one(db)
         .await
         .map_err(orm_err)?
     {
@@ -63,12 +62,12 @@ async fn resolve_activity_user_id(pool: &PgPool, uid: Uuid) -> DbResult<Option<i
             .do_nothing()
             .to_owned(),
     )
-    .exec_without_returning(&db)
+    .exec_without_returning(db)
     .await
     .map_err(orm_err)?;
 
     let resolved = ActivityLogUserIds::find_by_id(uid)
-        .one(&db)
+        .one(db)
         .await
         .map_err(orm_err)?;
     Ok(resolved.map(|r| r.activity_user_id))
@@ -85,12 +84,60 @@ pub async fn insert(
     short_overview: Option<&str>,
     overview: Option<&str>,
 ) -> DbResult<i64> {
+    insert_on(
+        &orm_db(pool),
+        name,
+        log_type,
+        user_id,
+        item_id,
+        severity,
+        short_overview,
+        overview,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_tx(
+    tx: &crate::DbTransaction,
+    name: &str,
+    log_type: &str,
+    user_id: Option<Uuid>,
+    item_id: Option<i64>,
+    severity: &str,
+    short_overview: Option<&str>,
+    overview: Option<&str>,
+) -> DbResult<i64> {
+    insert_on(
+        tx.conn(),
+        name,
+        log_type,
+        user_id,
+        item_id,
+        severity,
+        short_overview,
+        overview,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_on(
+    db: &impl ConnectionTrait,
+    name: &str,
+    log_type: &str,
+    user_id: Option<Uuid>,
+    item_id: Option<i64>,
+    severity: &str,
+    short_overview: Option<&str>,
+    overview: Option<&str>,
+) -> DbResult<i64> {
     let activity_user_id = match user_id {
-        Some(uid) => resolve_activity_user_id(pool, uid).await?,
+        Some(uid) => resolve_activity_user_id(db, uid).await?,
         None => None,
     };
     insert_row(
-        pool,
+        db,
         name,
         log_type,
         user_id,
@@ -115,9 +162,10 @@ pub async fn insert_for_deleted_user(
     short_overview: Option<&str>,
     overview: Option<&str>,
 ) -> DbResult<i64> {
-    let activity_user_id = resolve_activity_user_id(pool, deleted_user_id).await?;
+    let db = orm_db(pool);
+    let activity_user_id = resolve_activity_user_id(&db, deleted_user_id).await?;
     insert_row(
-        pool,
+        &db,
         name,
         log_type,
         None,
@@ -132,7 +180,7 @@ pub async fn insert_for_deleted_user(
 
 #[allow(clippy::too_many_arguments)]
 async fn insert_row(
-    pool: &PgPool,
+    db: &impl ConnectionTrait,
     name: &str,
     log_type: &str,
     user_id: Option<Uuid>,
@@ -142,7 +190,6 @@ async fn insert_row(
     short_overview: Option<&str>,
     overview: Option<&str>,
 ) -> DbResult<i64> {
-    let db = orm_db(pool);
     let inserted = ActivityLog::insert(ActivityActiveModel {
         id: NotSet,
         name: Set(name.to_owned()),
@@ -155,7 +202,7 @@ async fn insert_row(
         short_overview: Set(short_overview.map(str::to_owned)),
         overview: Set(overview.map(str::to_owned)),
     })
-    .exec(&db)
+    .exec(db)
     .await
     .map_err(orm_err)?;
     Ok(inserted.last_insert_id)

@@ -882,10 +882,13 @@ struct PlaybackFixture {
 
 impl PlaybackFixture {
     async fn new() -> Self {
+        Self::from_app(TestApp::spawn().await).await
+    }
+
+    async fn from_app(app: TestApp) -> Self {
         use crate::common::{insert_test_library, insert_test_series_and_episodes, unique_tmdb_id};
 
-        let app = TestApp::spawn().await;
-        let pool = test_pool().await;
+        let pool = app.state.db.clone();
         let name = format!("episode-playback-{}", Uuid::new_v4().simple());
         let library = insert_test_library(&pool, &name, "tvshows").await;
         let (_, episodes) = insert_test_series_and_episodes(
@@ -945,6 +948,160 @@ impl PlaybackFixture {
         .await
         .unwrap()
     }
+}
+
+async fn playback_activity_failure_rolls_back_report_and_retry_commits_once() -> anyhow::Result<()>
+{
+    use sqlx::{Connection, PgConnection};
+
+    // Keep the deliberately failing activity constraint out of other fixtures.
+    let base = crate::common::test_database_url();
+    let mut admin = PgConnection::connect(&base).await?;
+    let name = format!("linlang_report_{}_test", Uuid::new_v4().simple());
+    let mut url = reqwest::Url::parse(&base)?;
+    url.set_path(&name);
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&mut admin)
+        .await?;
+    let result = tokio::spawn(async move {
+        let app = TestApp::spawn_with_database_url(url.to_string()).await;
+        let f = PlaybackFixture::from_app(app).await;
+        check_report_rollback(&f).await?;
+        check_report_session_scope(&f).await
+    })
+    .await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE {name} WITH (FORCE)"
+    )))
+    .execute(&mut admin)
+    .await?;
+    result?
+}
+
+async fn check_report_rollback(f: &PlaybackFixture) -> anyhow::Result<()> {
+    use emby_db::repo::playstate;
+
+    const START: &str = "/Sessions/Playing";
+    const STOP: &str = "/Sessions/Playing/Stopped";
+    f.report(START, json!({"ItemId": f.a, "PlaySessionId": "previous"}))
+        .await;
+    f.report(STOP, json!({"PositionTicks": 600_000_000})).await;
+    let initial = f.session().await;
+    assert_eq!(initial.now_playing_item_id, None);
+    let start = json!({
+        "ItemId": f.a, "PlaySessionId": "retry", "PositionTicks": 300_000_000,
+        "PlaylistItemId": "queued", "IsPaused": true
+    });
+    // The omitted item on both stop attempts must resolve to the same active instance.
+    let stop = json!({"PlaySessionId": "retry", "PositionTicks": 870_000_000});
+    for (path, body, count, position, events) in [
+        (START, start, 2, 600_000_000, 3_i64),
+        (STOP, stop, 2, 870_000_000, 4),
+    ] {
+        let session = f.session().await;
+        let prior = playstate::get(&f.pool, f.user_id, f.a).await?.unwrap();
+        let observation = f.position_observation(f.user_id, f.a).await;
+        sqlx::query(
+            "ALTER TABLE activity_log ADD CONSTRAINT reject_playback \
+             CHECK (type NOT IN ('playback.start', 'playback.stop')) NOT VALID",
+        )
+        .execute(&f.pool)
+        .await?;
+        let failure = f.app.post_auth(path, &f.token).json(&body).send().await?;
+        assert_eq!(failure.status(), 500, "{path}");
+        let unchanged = f.session().await;
+        assert_eq!(unchanged.now_playing_item_id, session.now_playing_item_id);
+        assert_eq!(
+            unchanged.now_playing_position_ticks,
+            session.now_playing_position_ticks
+        );
+        assert_eq!(unchanged.capabilities, session.capabilities);
+        let history = playstate::get(&f.pool, f.user_id, f.a).await?.unwrap();
+        assert_eq!(history.play_count, prior.play_count);
+        assert_eq!(history.last_played_date, prior.last_played_date);
+        assert_eq!(f.position_observation(f.user_id, f.a).await, observation);
+
+        sqlx::query("ALTER TABLE activity_log DROP CONSTRAINT reject_playback")
+            .execute(&f.pool)
+            .await?;
+        f.report(path, body).await;
+        let committed = f.session().await;
+        if path == START {
+            assert_eq!(committed.now_playing_item_id, Some(f.a));
+            assert_eq!(committed.now_playing_position_ticks, Some(300_000_000));
+            assert_ne!(committed.capabilities, initial.capabilities);
+        } else {
+            assert_eq!(committed.now_playing_item_id, None);
+            assert_eq!(committed.now_playing_position_ticks, None);
+            assert_eq!(committed.capabilities, initial.capabilities);
+        }
+        let history = playstate::get(&f.pool, f.user_id, f.a).await?.unwrap();
+        assert_eq!(history.play_count, count);
+        assert_eq!(history.playback_position_ticks, position);
+        let logged: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM activity_log WHERE user_id = $1 AND item_id = $2 \
+             AND type IN ('playback.start', 'playback.stop')",
+        )
+        .bind(f.user_id)
+        .bind(f.a)
+        .fetch_one(&f.pool)
+        .await?;
+        assert_eq!(logged, events);
+    }
+    Ok(())
+}
+
+async fn check_report_session_scope(f: &PlaybackFixture) -> anyhow::Result<()> {
+    use emby_db::repo::playstate::{HistoryWrite, NowPlaying, ReportWrite, commit_report};
+
+    // A second report may already own this session. The guarded stop must
+    // leave both its position and its player capabilities intact.
+    f.report(
+        "/Sessions/Playing",
+        json!({
+            "ItemId": f.b, "PlaySessionId": "next", "PositionTicks": 120_000_000
+        }),
+    )
+    .await;
+    let before = f.session().await;
+    let cleared = json!({});
+    let stale = ReportWrite {
+        session_id: &f.session_id,
+        item_id: f.a,
+        now_playing: NowPlaying::Stop {
+            capabilities: Some(&cleared),
+        },
+        history: None,
+        activity: None,
+    };
+    assert!(!commit_report(&f.pool, stale).await?);
+    let after = f.session().await;
+    assert_eq!(after.now_playing_item_id, Some(f.b));
+    assert_eq!(after.now_playing_position_ticks, Some(120_000_000));
+    assert_eq!(after.capabilities, before.capabilities);
+
+    // A bound API key without a device still owns history even though the
+    // middleware did not insert a session row.
+    let key_report = ReportWrite {
+        session_id: "api-key-without-session",
+        item_id: f.a,
+        now_playing: NowPlaying::Start {
+            position: Some(0),
+            capabilities: None,
+        },
+        history: Some(HistoryWrite::Start {
+            user_id: f.user_id,
+            at: chrono::Utc::now(),
+        }),
+        activity: None,
+    };
+    assert!(!commit_report(&f.pool, key_report).await?);
+    let history = emby_db::repo::playstate::get(&f.pool, f.user_id, f.a)
+        .await?
+        .unwrap();
+    assert_eq!(history.play_count, 3);
+    assert_eq!(history.playback_position_ticks, 870_000_000);
+    Ok(())
 }
 
 #[tokio::test]
@@ -1032,6 +1189,37 @@ async fn empty_stop_after_mark_unplayed_preserves_the_reset() {
     assert!(!saved.played);
     assert_eq!(saved.playback_position_ticks, 0);
     assert!(saved.last_played_date.is_none());
+
+    // Editing UserData during playback must not let an empty Stop
+    // reuse the previous seek or derive completion from it.
+    f.report(
+        "/Sessions/Playing",
+        json!({"ItemId":f.a,"PositionTicks":9_600_000_000_i64}),
+    )
+    .await;
+    f.report(
+        "/Sessions/Playing/Progress",
+        json!({"PositionTicks":9_800_000_000_i64}),
+    )
+    .await;
+    let edited = f
+        .app
+        .post_auth(
+            &format!("/Users/{}/Items/{}/UserData", f.user_id, f.a),
+            &f.token,
+        )
+        .json(&json!({"Played":false,"PlaybackPositionTicks":1_200_000_000_i64}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(edited.status(), 204);
+    f.report("/Sessions/Playing/Stopped", json!({})).await;
+    let saved = emby_db::repo::playstate::get(&f.pool, f.user_id, f.a)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.playback_position_ticks, 1_200_000_000_i64);
+    assert!(!saved.played);
 }
 
 #[tokio::test]
@@ -1158,6 +1346,9 @@ async fn delegated_playback_keeps_its_user_on_omitted_progress_and_stop() {
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn omitted_stop_position_survives_failed_resolution_and_late_progress() {
+    playback_activity_failure_rolls_back_report_and_retry_commits_once()
+        .await
+        .unwrap();
     let f = PlaybackFixture::new().await;
     f.report("/Sessions/Playing", json!({"ItemId": f.a})).await;
     // TestApp has no progress writer. Stop must persist the final seek itself.

@@ -14,10 +14,7 @@ pub struct ActivityLog<'a> {
 
 impl AppState {
     pub fn activity_log(&self) -> ActivityLog<'_> {
-        ActivityLog {
-            db: &self.db,
-            runtime_config: &self.runtime_config,
-        }
+        ActivityLog::new(&self.db, &self.runtime_config)
     }
     pub fn emit_user_change(&self, kind: UserWebhookKind, user_id: Uuid, user_name: String) {
         self.emit_webhook(WebhookEvent::User {
@@ -31,9 +28,74 @@ impl AppState {
         });
     }
 }
-struct ActivityContext {
+pub(crate) struct ActivityContext {
     server_name: String,
     chinese: bool,
+}
+
+impl ActivityContext {
+    fn policy_updated_name(&self, user_name: &str) -> String {
+        if self.chinese {
+            format!("{} 上已为 {user_name} 更新了用户策略", self.server_name)
+        } else {
+            format!(
+                "User policy for {user_name} was updated on {}",
+                self.server_name
+            )
+        }
+    }
+
+    pub(crate) async fn record_login_tx(
+        &self,
+        tx: &emby_db::DbTransaction,
+        user: &emby_db::models::UserRow,
+        client: &crate::authentication::LoginDeviceInfo,
+        provider_initialized: bool,
+    ) -> AppResult<()> {
+        let device = client
+            .device_name
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .or(client.client_name.as_deref())
+            .unwrap_or("Unknown device");
+        let detail = client
+            .remote_end_point
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .map(|remote| format!("{device} {remote}"))
+            .or_else(|| (!device.is_empty()).then(|| device.to_string()));
+        let name = if self.chinese {
+            format!("{} 已在 {} 上被验证", user.name, self.server_name)
+        } else {
+            format!("{} was authenticated on {}", user.name, self.server_name)
+        };
+        emby_db::repo::activity::insert_tx(
+            tx,
+            &name,
+            "user.authenticated",
+            Some(user.id),
+            None,
+            "Info",
+            None,
+            Some(&activity_overview(self, detail.as_deref())),
+        )
+        .await?;
+        // Emby records the login first, then the one-time provider change.
+        if provider_initialized {
+            emby_db::repo::activity::insert_tx(
+                tx,
+                &self.policy_updated_name(&user.name),
+                "user.policyupdated",
+                Some(user.id),
+                None,
+                "Info",
+                None,
+                Some(&activity_overview(self, None)),
+            )
+            .await?;
+        }
+        Ok(())
+    }
 }
 
 fn chinese_time() -> String {
@@ -91,8 +153,12 @@ fn activity_item_name(item: &emby_db::models::MediaItemRow) -> String {
     item.name.clone()
 }
 
-impl ActivityLog<'_> {
-    async fn activity_context(&self) -> AppResult<ActivityContext> {
+impl<'a> ActivityLog<'a> {
+    pub(crate) fn new(db: &'a emby_db::PgPool, runtime_config: &'a RuntimeConfigStore) -> Self {
+        Self { db, runtime_config }
+    }
+
+    pub(crate) async fn activity_context(&self) -> AppResult<ActivityContext> {
         let server_name = self
             .runtime_config
             .read()
@@ -181,16 +247,7 @@ impl ActivityLog<'_> {
         self.record_user_event(
             user_id,
             "user.policyupdated",
-            |context| {
-                if context.chinese {
-                    format!("{} 上已为 {user_name} 更新了用户策略", context.server_name)
-                } else {
-                    format!(
-                        "User policy for {user_name} was updated on {}",
-                        context.server_name
-                    )
-                }
-            },
+            |context| context.policy_updated_name(user_name),
             None,
         )
         .await
@@ -216,50 +273,19 @@ impl ActivityLog<'_> {
         Ok(())
     }
 
-    pub async fn record_user_authenticated(
-        &self,
-        user_id: Uuid,
-        user_name: &str,
-        device_name: Option<&str>,
-        client_name: Option<&str>,
-        remote_end_point: Option<&str>,
-    ) -> AppResult<()> {
-        let device = device_name
-            .filter(|value| !value.trim().is_empty())
-            .or(client_name)
-            .unwrap_or("Unknown device");
-        let detail = remote_end_point
-            .filter(|value| !value.trim().is_empty())
-            .map(|remote| format!("{device} {remote}"))
-            .or_else(|| (!device.is_empty()).then(|| device.to_string()));
-        self.record_user_event(
-            user_id,
-            "user.authenticated",
-            |context| {
-                if context.chinese {
-                    format!("{user_name} 已在 {} 上被验证", context.server_name)
-                } else {
-                    format!("{user_name} was authenticated on {}", context.server_name)
-                }
-            },
-            detail,
-        )
-        .await
-    }
-
-    pub async fn record_playback_event(
+    pub(crate) async fn prepare_playback_activity(
         &self,
         session_id: &str,
         client_name: Option<&str>,
         user_id: Uuid,
         item_id: i64,
         started: bool,
-    ) -> AppResult<()> {
+    ) -> AppResult<Option<emby_db::repo::playstate::PlaybackActivity>> {
         let Some(user) = emby_db::repo::users::get_by_id(self.db, user_id).await? else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(item) = emby_db::repo::items::get_by_id(self.db, item_id).await? else {
-            return Ok(());
+            return Ok(None);
         };
         let session = emby_db::repo::sessions::get_by_id(self.db, session_id).await?;
         let device = session
@@ -280,21 +306,15 @@ impl ActivityLog<'_> {
         } else {
             format!("{} stopped playing {item_name} on {device}", user.name)
         };
-        emby_db::repo::activity::insert(
-            self.db,
-            &name,
-            if started {
+
+        Ok(Some(emby_db::repo::playstate::PlaybackActivity {
+            name,
+            user_id,
+            log_type: if started {
                 "playback.start"
             } else {
                 "playback.stop"
             },
-            Some(user_id),
-            Some(item_id),
-            "Info",
-            None,
-            None,
-        )
-        .await?;
-        Ok(())
+        }))
     }
 }

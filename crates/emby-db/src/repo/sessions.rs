@@ -308,20 +308,26 @@ async fn lock_sessions(
         .map_err(orm_err)
 }
 
+pub struct IssuedSession {
+    pub session_id: String,
+    pub token: String,
+    pub internal_device_id: Option<i64>,
+}
+
+/// Caller holds the user lock. None means a disabled device, requiring rollback.
 /// Resolve reuse under the same locks that protect the write. A logout
 /// committed while waiting cannot supply either a session ID or a token.
-pub async fn login(
-    pool: &PgPool,
+pub async fn login_tx(
+    tx: &crate::DbTransaction,
     user: &crate::models::UserRow,
     device_id: &str,
     device_name: Option<&str>,
     client_name: Option<&str>,
     version: Option<&str>,
     remote_end_point: Option<&str>,
-) -> DbResult<(String, String, Option<i64>)> {
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+) -> DbResult<Option<IssuedSession>> {
+    let tx = tx.conn();
     let user_id = user.id;
-    super::users::touch_login_tx(&tx, user).await?;
     let internal_id = if device_id == "unknown" {
         None
     } else {
@@ -330,7 +336,7 @@ pub async fn login(
             None => serde_json::json!({}),
         };
         let device = super::devices::upsert_session_device_on(
-            &tx,
+            tx,
             device_id,
             device_name,
             client_name,
@@ -343,12 +349,12 @@ pub async fn login(
         )
         .await?;
         if device.is_disabled {
-            return Err(DbError::Conflict("Device disabled during login".into()));
+            return Ok(None);
         }
         Some(device.internal_id)
     };
     let mut ids = lock_sessions(
-        &tx,
+        tx,
         SessionAction::Login {
             user: user_id,
             device: device_id,
@@ -364,7 +370,7 @@ pub async fn login(
                 .order_by_asc(TokenColumn::CreatedAt)
                 .order_by_asc(TokenColumn::Token)
                 .into_tuple::<String>()
-                .one(&tx)
+                .one(tx)
                 .await
                 .map_err(orm_err)?;
             (id, token)
@@ -373,7 +379,7 @@ pub async fn login(
     };
     let token = token.unwrap_or_else(|| Uuid::new_v4().simple().to_string());
     write_session_with_token(
-        &tx,
+        tx,
         &session_id,
         Some(user_id),
         device_id,
@@ -386,8 +392,11 @@ pub async fn login(
         &token,
     )
     .await?;
-    tx.commit().await.map_err(orm_err)?;
-    Ok((session_id, token, internal_id))
+    Ok(Some(IssuedSession {
+        session_id,
+        token,
+        internal_device_id: internal_id,
+    }))
 }
 
 /// Atomically upsert a session row and issue its access token in one transaction.

@@ -219,7 +219,7 @@ pub struct IndexingState {
     /// are enqueued or deferred so an empty queue incurs zero idle wakeups.
     pub scrape_queue_notify: Arc<Notify>,
 }
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct JobRuntime {
     job_cancellations: JobCancellationRegistry,
     active_jobs: ActiveJobTracker,
@@ -374,10 +374,7 @@ impl AppState {
                 library_watchers_notify: Arc::new(Notify::new()),
                 scrape_queue_notify: Arc::new(Notify::new()),
             },
-            jobs: JobRuntime {
-                job_cancellations: JobCancellationRegistry::new(),
-                active_jobs: ActiveJobTracker::new(),
-            },
+            jobs: JobRuntime::default(),
             db,
             search_index_rebuild_running: Arc::new(AtomicBool::new(false)),
             config,

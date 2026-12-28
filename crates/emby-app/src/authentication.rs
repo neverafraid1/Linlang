@@ -1,0 +1,337 @@
+//! Password authentication and issuance of an Emby session.
+use crate::{
+    AppError,
+    runtime::{AppState, SessionCache},
+    user_helpers::{dummy_password_hash, verify_password},
+};
+use emby_core::{
+    concurrency::DynamicGatePermit,
+    webhook::{UserWebhookKind, WebhookEvent},
+};
+use emby_db::{
+    models::UserRow,
+    repo::{images, sessions, users},
+};
+use serde_json::Value;
+use std::time::Duration;
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub struct LoginDeviceInfo {
+    pub device_id: String,
+    pub device_name: Option<String>,
+    pub client_name: Option<String>,
+    pub version: Option<String>,
+    pub remote_end_point: Option<String>,
+}
+
+pub fn user_is_disabled(user: &emby_db::models::UserRow) -> bool {
+    user.is_disabled
+        || user
+            .policy
+            .get("IsDisabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+}
+
+pub fn user_policy_allows_device(policy: &Value, device_id: &str) -> bool {
+    if policy
+        .get("EnableAllDevices")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+    {
+        return true;
+    }
+
+    policy
+        .get("EnabledDevices")
+        .and_then(Value::as_array)
+        .is_some_and(|devices| {
+            devices
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|enabled| enabled == device_id)
+        })
+}
+
+pub enum LoginIdentity {
+    Name(String),
+    Id(Uuid, String),
+}
+
+pub struct Login {
+    pub user: UserRow,
+    pub session: sessions::IssuedSession,
+    pub subtitle_mode: String,
+    pub primary_image: Option<images::UserPrimaryImageRow>,
+}
+
+#[derive(Debug)]
+pub enum LoginError {
+    Limited(Duration),
+    MissingUser,
+    InvalidPassword,
+    DisabledUser,
+    DisabledDevice,
+    DeviceDenied,
+    Service(AppError),
+}
+
+impl From<AppError> for LoginError {
+    fn from(error: AppError) -> Self {
+        Self::Service(error)
+    }
+}
+
+impl From<emby_db::DbError> for LoginError {
+    fn from(error: emby_db::DbError) -> Self {
+        Self::Service(error.into())
+    }
+}
+
+impl LoginDeviceInfo {
+    fn emit(&self, state: &AppState, kind: UserWebhookKind, id: Option<Uuid>, name: &str) {
+        state.emit_webhook(WebhookEvent::User {
+            kind,
+            user_id: id,
+            user_name: name.to_owned(),
+            device_name: self.device_name.clone(),
+            client_name: self.client_name.clone(),
+            device_id: Some(self.device_id.clone()),
+            remote_end_point: self.remote_end_point.clone(),
+        });
+    }
+}
+
+/// Verify on a blocking worker and keep its permit until Argon2 has returned,
+/// including when the requesting connection is dropped.
+pub async fn verify_password_off_thread(
+    permit: DynamicGatePermit,
+    password: String,
+    hash: Option<String>,
+) -> crate::AppResult<bool> {
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        verify_password(
+            &password,
+            hash.as_deref().unwrap_or_else(|| dummy_password_hash()),
+        )
+    })
+    .await
+    .map_err(|error| AppError::InternalError(format!("Password verification task failed: {error}")))
+}
+
+/// The transport supplies its IP limiter. ID-based login also checks the same
+/// account bucket as name-based login before any password verification.
+pub async fn authenticate(
+    state: &AppState,
+    identity: LoginIdentity,
+    password: String,
+    device: &LoginDeviceInfo,
+    permit: DynamicGatePermit,
+    mut check_account: impl FnMut(&str) -> Result<(), Duration>,
+) -> Result<Login, LoginError> {
+    let account = match identity {
+        LoginIdentity::Name(name) => {
+            check_account(&name.to_lowercase()).map_err(LoginError::Limited)?;
+            let Some(row) = users::get_by_name(&state.db, &name).await? else {
+                // Match the cost of rejecting an existing username.
+                verify_password_off_thread(permit, password, None).await?;
+                device.emit(state, UserWebhookKind::AuthenticationFailed, None, &name);
+                return Err(LoginError::MissingUser);
+            };
+            row
+        }
+        LoginIdentity::Id(id, supplied) => {
+            check_account(&id.simple().to_string()).map_err(LoginError::Limited)?;
+            let Some(row) = users::get_by_id(&state.db, id).await? else {
+                device.emit(
+                    state,
+                    UserWebhookKind::AuthenticationFailed,
+                    None,
+                    &supplied,
+                );
+                return Err(LoginError::MissingUser);
+            };
+            check_account(&row.name.to_lowercase()).map_err(LoginError::Limited)?;
+            row
+        }
+    };
+    let result = verify_and_issue(state, &account, password, device, permit).await;
+    if matches!(
+        result,
+        Err(LoginError::InvalidPassword
+            | LoginError::DisabledUser
+            | LoginError::DisabledDevice
+            | LoginError::DeviceDenied)
+    ) {
+        device.emit(
+            state,
+            UserWebhookKind::AuthenticationFailed,
+            Some(account.id),
+            &account.name,
+        );
+    }
+    result
+}
+
+fn initialize_provider(policy: &mut Value) -> crate::AppResult<bool> {
+    const PROVIDER: &str = "Emby.Server.Implementations.Library.DefaultAuthenticationProvider";
+    let object = policy
+        .as_object_mut()
+        .ok_or_else(|| AppError::InternalError("Invalid stored user policy".into()))?;
+    if object
+        .get("AuthenticationProviderId")
+        .and_then(Value::as_str)
+        == Some(PROVIDER)
+    {
+        return Ok(false);
+    }
+    object.insert(
+        "AuthenticationProviderId".into(),
+        Value::String(PROVIDER.into()),
+    );
+    Ok(true)
+}
+
+fn validate_login(
+    user: &UserRow,
+    verified: &UserRow,
+    device: &LoginDeviceInfo,
+) -> Result<(), LoginError> {
+    if user.password_hash != verified.password_hash {
+        return Err(LoginError::InvalidPassword);
+    }
+    if user_is_disabled(user) {
+        return Err(LoginError::DisabledUser);
+    }
+    if !user_policy_allows_device(&user.policy, &device.device_id) {
+        return Err(LoginError::DeviceDenied);
+    }
+    Ok(())
+}
+
+async fn verify_and_issue(
+    state: &AppState,
+    account: &UserRow,
+    password: String,
+    device: &LoginDeviceInfo,
+    permit: DynamicGatePermit,
+) -> Result<Login, LoginError> {
+    if user_is_disabled(account) {
+        return Err(LoginError::DisabledUser);
+    }
+    if !verify_password_off_thread(permit, password, Some(account.password_hash.clone())).await? {
+        return Err(LoginError::InvalidPassword);
+    }
+    // Prepare response and audit data before taking locks. No second pool
+    // connection or runtime lock may be required inside the transaction.
+    let subtitle_mode = state
+        .runtime_config
+        .read()
+        .await
+        .playback_track_preferences
+        .as_ref()
+        .map_err(|error| AppError::from(error.clone()))?
+        .subtitle_mode
+        .clone();
+    let primary_image = images::list_user_primary_images(&state.db, &[account.id])
+        .await?
+        .pop();
+    let context = state.activity_log().activity_context().await?;
+    let epoch = state.session_cache.auth_cache_epoch();
+    let tx = emby_db::begin_tx(&state.db).await?;
+    let mut user = users::lock_for_login(&tx, account.id)
+        .await?
+        .ok_or(LoginError::InvalidPassword)?;
+    validate_login(&user, account, device)?;
+    let initialized = initialize_provider(&mut user.policy)?;
+    users::touch_login_tx(&tx, user.id, initialized.then_some(&user.policy)).await?;
+    let session = sessions::login_tx(
+        &tx,
+        &user,
+        &device.device_id,
+        device.device_name.as_deref(),
+        device.client_name.as_deref(),
+        device.version.as_deref(),
+        device.remote_end_point.as_deref(),
+    )
+    .await?
+    .ok_or(LoginError::DisabledDevice)?;
+    context
+        .record_login_tx(&tx, &user, device, initialized)
+        .await?;
+    tx.commit().await?;
+
+    // A later revocation owns its own transaction. An epoch change suppresses
+    // stale publication without revoking a token another request may now own.
+    publish_login(state, &user, device, &session, initialized, epoch).await;
+    Ok(Login {
+        user,
+        session,
+        subtitle_mode,
+        primary_image,
+    })
+}
+
+async fn publish_login(
+    state: &AppState,
+    user: &UserRow,
+    device: &LoginDeviceInfo,
+    session: &sessions::IssuedSession,
+    initialized: bool,
+    epoch: u64,
+) {
+    if initialized {
+        state
+            .authorization
+            .cache_user_policy_if_current(user.id, user.policy.clone(), epoch)
+            .await;
+    }
+    state
+        .session_cache
+        .cache_session_if_current(
+            &session.token,
+            SessionCache {
+                session_id: session.session_id.clone(),
+                user_id: user.id,
+                user_name: Some(user.name.clone()),
+                device_id: device.device_id.clone(),
+                is_admin: user.policy.get("IsAdministrator").and_then(Value::as_bool) == Some(true),
+                is_api_key: false,
+                client_name: device.client_name.clone(),
+                device_name: device.device_name.clone(),
+            },
+            epoch,
+        )
+        .await;
+    device.emit(
+        state,
+        UserWebhookKind::Authenticated,
+        Some(user.id),
+        &user.name,
+    );
+    if initialized {
+        state.emit_user_change(UserWebhookKind::PolicyUpdated, user.id, user.name.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_initialization_is_lossless_and_audited_once() {
+        let mut policy =
+            serde_json::json!({ "IsAdministrator": true, "EnabledDevices": ["phone"] });
+        assert!(initialize_provider(&mut policy).unwrap());
+        let initialized = policy.clone();
+        assert!(!initialize_provider(&mut policy).unwrap());
+        assert_eq!(policy, initialized);
+        assert_eq!(policy["EnabledDevices"], serde_json::json!(["phone"]));
+        assert_eq!(policy["IsAdministrator"], true);
+        let mut malformed = serde_json::json!([]);
+        assert!(initialize_provider(&mut malformed).is_err());
+        assert_eq!(malformed, serde_json::json!([]));
+    }
+}

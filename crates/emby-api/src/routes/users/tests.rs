@@ -1,4 +1,5 @@
 use super::*;
+use emby_app::user_helpers::verify_password;
 use emby_app::user_helpers::{effective_user_configuration, preserve_private_user_configuration};
 
 #[tokio::test]
@@ -6,20 +7,28 @@ async fn client_disconnect_does_not_abandon_committed_authorization_changes() {
     let (committed, ready) = tokio::sync::oneshot::channel();
     let (release, resume) = tokio::sync::oneshot::channel();
     let (evicted, done) = tokio::sync::oneshot::channel();
-    let jobs = emby_core::jobs::ActiveJobTracker::new();
-    let request = tokio::spawn(complete_authorization_change(jobs.track(), async move {
-        committed.send(()).unwrap();
-        resume.await.unwrap();
-        evicted.send(()).unwrap();
-        Ok(StatusCode::NO_CONTENT)
-    }));
+    let jobs = emby_app::runtime::JobRuntime::default();
+    let owner = jobs.clone();
+    let request = tokio::spawn(async move {
+        owner
+            .run_owned(async move {
+                committed.send(()).unwrap();
+                resume.await.unwrap();
+                evicted.send(()).unwrap();
+                Ok::<_, ApiError>(StatusCode::NO_CONTENT)
+            })
+            .await
+    });
     ready.await.unwrap();
     request.abort();
     assert!(request.await.unwrap_err().is_cancelled());
-    assert_eq!(jobs.active_count(), 1);
+    assert!(!jobs.wait_for_active_jobs(std::time::Duration::ZERO).await);
     release.send(()).unwrap();
     done.await.unwrap();
-    assert!(jobs.wait_for_drain(std::time::Duration::from_secs(1)).await);
+    assert!(
+        jobs.wait_for_active_jobs(std::time::Duration::from_secs(1))
+            .await
+    );
 }
 
 #[test]

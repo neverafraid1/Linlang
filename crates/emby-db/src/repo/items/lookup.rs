@@ -886,7 +886,7 @@ pub async fn list_episode_intros(pool: &PgPool) -> DbResult<Vec<(i64, String, i6
 
 // Deletion and playstate use the same denormalized scope. Following arbitrary
 // links recursively would expand that scope when folder relationships are corrupt.
-fn item_tree(item_id: i64) -> SelectStatement {
+pub(super) fn item_tree(item_id: i64) -> SelectStatement {
     let mut query = versions();
     query.cond_where(
         Condition::any()

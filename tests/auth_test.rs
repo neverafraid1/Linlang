@@ -161,6 +161,24 @@ async fn test_full_auth_flow() {
     );
 }
 
+async fn login_for_session_lock_test(
+    pool: &sqlx::PgPool,
+    id: uuid::Uuid,
+    device: &str,
+) -> (String, String) {
+    let tx = emby_db::begin_tx(pool).await.unwrap();
+    let user = emby_db::repo::users::lock_for_login(&tx, id)
+        .await
+        .unwrap()
+        .unwrap();
+    let session = emby_db::repo::sessions::login_tx(&tx, &user, device, None, None, None, None)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+    (session.session_id, session.token)
+}
+
 #[tokio::test]
 #[ignore = "requires running PostgreSQL (run with --include-ignored)"]
 async fn user_insert_policy_revocation_logout_and_delete_are_atomic() {
@@ -205,10 +223,6 @@ async fn user_insert_policy_revocation_logout_and_delete_are_atomic() {
     .await
     .unwrap();
     let device_id = format!("login-{user_id}");
-    let user = emby_db::repo::users::get_by_id(&pool, user_id)
-        .await
-        .unwrap()
-        .unwrap();
     let session_1 = format!("sess-1-{}", uuid::Uuid::new_v4().simple());
     let token_1 = format!("tok-1-{}", uuid::Uuid::new_v4().simple());
     emby_db::repo::sessions::upsert_with_access_token(
@@ -233,9 +247,7 @@ async fn user_insert_policy_revocation_logout_and_delete_are_atomic() {
             .is_some()
     );
 
-    let reused = emby_db::repo::sessions::login(&pool, &user, &device_id, None, None, None, None)
-        .await
-        .unwrap();
+    let reused = login_for_session_lock_test(&pool, user_id, &device_id).await;
     assert_eq!(reused.0, session_1);
     assert_eq!(reused.1, token_1);
 
@@ -260,9 +272,7 @@ async fn user_insert_policy_revocation_logout_and_delete_are_atomic() {
     let login = tokio::spawn({
         let pool = pool.clone();
         let device_id = device_id.clone();
-        async move {
-            emby_db::repo::sessions::login(&pool, &user, &device_id, None, None, None, None).await
-        }
+        async move { login_for_session_lock_test(&pool, user_id, &device_id).await }
     });
     let (_, waiting) = crate::common::wait_for_blocked_query(&mut barrier, logout_pid)
         .await
@@ -273,7 +283,7 @@ async fn user_insert_policy_revocation_logout_and_delete_are_atomic() {
     );
     barrier.commit().await.unwrap();
     logout.await.unwrap().unwrap();
-    let (new_id, new_token, _) = login.await.unwrap().unwrap();
+    let (new_id, new_token) = login.await.unwrap();
     assert_ne!(new_id, session_1);
     assert_ne!(new_token, token_1);
     assert_eq!(
@@ -700,6 +710,92 @@ async fn test_auth_policy_disabled_sync_public_user_id_login_and_device_rejectio
     let _ = emby_db::repo::users::delete(&pool, admin_id).await;
 }
 
+async fn assert_login_audits_atomic(app: &TestApp, pool: &sqlx::PgPool) {
+    let name = "login-audit";
+    let device = "login-audit-device";
+    let policy = serde_json::json!({ "EnableAllDevices": true });
+    let uid = emby_db::repo::users::insert(pool, name, "", &policy, &serde_json::json!({}))
+        .await
+        .unwrap();
+    let by_id = format!("/Users/{uid}/Authenticate");
+    // Fail the second audit write after the first one and token insertion.
+    sqlx::query(
+        "ALTER TABLE activity_log ADD CONSTRAINT fail_first_login_audit CHECK (type <> 'user.policyupdated') NOT VALID",
+    ).execute(pool).await.unwrap();
+    for path in ["/Users/AuthenticateByName", by_id.as_str()] {
+        let failed = app
+            .post(path)
+            .header("X-Emby-Device-Id", device)
+            .json(&serde_json::json!({ "Username": name, "Pw": "" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(failed.status(), 500);
+        let user = emby_db::repo::users::get_by_id(pool, uid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(user.policy, policy);
+        assert!(user.last_login_at.is_none());
+        assert!(
+            app.state
+                .authorization
+                .cached_user_policy(uid)
+                .await
+                .is_none()
+        );
+        assert!(
+            emby_db::repo::devices::find_by_identifier(pool, device)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let no_writes: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS(SELECT FROM sessions WHERE user_id = $1)
+             AND NOT EXISTS(SELECT FROM activity_log WHERE user_id = $1)
+             AND NOT EXISTS(SELECT FROM activity_log_user_ids WHERE user_id = $1)",
+        )
+        .bind(uid)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(no_writes);
+    }
+    sqlx::query("ALTER TABLE activity_log DROP CONSTRAINT fail_first_login_audit")
+        .execute(pool)
+        .await
+        .unwrap();
+    let (token, sid) = app.authenticate(name, device).await;
+    let second: serde_json::Value = app
+        .post(&by_id)
+        .header("X-Emby-Device-Id", device)
+        .json(&serde_json::json!({ "Pw": "" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(second["AccessToken"], token);
+    assert_eq!(second["SessionInfo"]["Id"], sid);
+    let events: Vec<String> =
+        sqlx::query_scalar("SELECT type FROM activity_log WHERE user_id = $1 ORDER BY id")
+            .bind(uid)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        events,
+        [
+            "user.authenticated",
+            "user.policyupdated",
+            "user.authenticated"
+        ]
+    );
+}
+
 /// Regression test on a fresh isolated database covering:
 /// - `/Setup/Status` and `/Setup/InitialAdmin` first-run lifecycle
 /// - Refusing self-deletion (`DELETE /Users/{self}`)
@@ -767,6 +863,8 @@ async fn test_last_active_administrator_cannot_be_deleted_demoted_or_disabled() 
                 .await
                 .unwrap();
             assert_eq!(duplicate_setup.status(), 409);
+
+            assert_login_audits_atomic(&app, &pool).await;
 
             // Authenticate sole_admin
             let login: serde_json::Value = app

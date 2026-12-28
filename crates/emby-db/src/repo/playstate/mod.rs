@@ -8,6 +8,7 @@ mod local;
 mod read;
 pub(super) mod rekey;
 pub(super) mod remote;
+mod report;
 
 pub use import::{
     ImportedUserItemData, MergeImportedUserDataStats, WatchStateSnapshot,
@@ -23,3 +24,4 @@ pub use read::{
     get_resume_item_page, get_resume_item_page_projected,
 };
 pub use remote::{RemoteResumeUpdate, RemoteUnwatchedUpdate, RemoteWatchedUpdate};
+pub use report::{HistoryWrite, NowPlaying, PlaybackActivity, ReportWrite, commit_report};

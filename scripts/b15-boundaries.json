@@ -74,15 +74,47 @@
         "unresolved state.config": 1,
         "unresolved state.db": 2
       },
-      "emby-app / media_cleanup / delete": {
+      "emby-app / media_cleanup / commit_removal": {
+        "unresolved state.authorization": 1,
         "unresolved state.db": 4,
-        "unresolved state.media_cache": 4
+        "unresolved state.indexing": 3
       },
-      "emby-app / media_cleanup / paths": {
-        "unresolved state.db": 2
+      "emby-app / media_cleanup / prune_empty_item_parent_dirs": {
+        "unresolved state.db": 1
       },
-      "emby-app / media_cleanup / version": {
+      "emby-app / playback / resolve_playback_media_item": {
         "unresolved state.db": 3
+      },
+      "emby-app / playback::publish / queue_progress": {
+        "unresolved state.playback_progress_tx": 1
+      },
+      "emby-app / playback::publish / resolve_reporting_play_method": {
+        "unresolved state.transcode_manager": 1
+      },
+      "emby-app / playback::publish / trigger_clouddrive_prefetch_progress": {
+        "unresolved state.clouddrive": 1
+      },
+      "emby-app / playback::publish / trigger_clouddrive_prefetch_start": {
+        "unresolved state.clouddrive": 1
+      },
+      "emby-app / playback::publish / trigger_clouddrive_prefetch_stopped": {
+        "unresolved state.clouddrive": 1
+      },
+      "emby-app / playback::tracks / compute_default_selected_tracks": {
+        "unresolved state.db": 1
+      },
+      "emby-app / playback::tracks / load_effective_track_preferences": {
+        "unresolved state.db": 1,
+        "unresolved state.runtime_config": 1
+      },
+      "emby-app / playback::tracks / load_item_track_context": {
+        "unresolved state.db": 1
+      },
+      "emby-app / playback::tracks / persist_reported_tracks": {
+        "unresolved state.db": 1
+      },
+      "emby-app / playback::user_data / sync_cached_session_played_state": {
+        "unresolved state.playback": 3
       },
       "emby-app / posterizarr / config": {
         "call result .config": 1
@@ -341,8 +373,6 @@
       "posterizarr_config_update_lock",
       "scrobble",
       "server_control_tx",
-      "session_capabilities",
-      "session_runtime_locks",
       "session_updates",
       "software_encoder_settings",
       "strm_relay",
@@ -1638,7 +1668,15 @@
       "count": 2,
       "wave": "W3"
     },
-    "emby-api / routes::sessions::control / add_session_user / AppState / db": {
+    "emby-api / routes::sessions::control / apply_session_action / ApiState / session_updates": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / routes::sessions::control / apply_session_action / AppState / db": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / routes::sessions::control / apply_session_action / AppState / jobs": {
       "count": 1,
       "wave": "W3"
     },
@@ -1654,176 +1692,36 @@
       "count": 3,
       "wave": "W3"
     },
-    "emby-api / routes::sessions::control / update_capabilities / AppState / db": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::control / update_full_capabilities / AppState / db": {
+    "emby-api / routes::sessions::playstate / playback_service / ApiState / clouddrive": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::sessions::playstate / apply_playback_started / ApiState / inner": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / apply_playback_started / ApiState / playback": {
+    "emby-api / routes::sessions::playstate / playback_service / ApiState / inner": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::sessions::playstate / apply_playback_started / AppState / db": {
+    "emby-api / routes::sessions::playstate / playback_service / ApiState / playback": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::sessions::playstate / apply_playback_started / AppState / media_cache": {
+    "emby-api / routes::sessions::playstate / playback_service / ApiState / session_updates": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::sessions::playstate / apply_playback_stopped / ApiState / inner": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / apply_playback_stopped / ApiState / playback": {
+    "emby-api / routes::sessions::playstate / playback_service / ApiState / transcode_manager": {
       "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / apply_playback_stopped / ApiState / transcode_manager": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / apply_playback_stopped / AppState / db": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / apply_playback_stopped / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / compute_default_selected_tracks / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / emit_progress_runtime_and_events / ApiState / inner": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / handle_playback_report / ApiState / playback": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / load_effective_track_preferences / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / load_effective_track_preferences / AppState / runtime_config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / load_item_track_context / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / persist_playback_progress / ApiState / inner": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / persist_playback_progress / ApiState / playback": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / persist_playback_progress / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / persist_playback_progress / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / persist_reported_tracks / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / ping_playback / ApiState / inner": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / queue_progress / AppState / playback_progress_tx": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / replace_now_playing / ApiState / playback": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / replace_now_playing / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / resolve_playback_media_item / AppState / db": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / resolve_reporting_play_method / ApiState / transcode_manager": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / set_item_played / ApiState / inner": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / set_item_played / ApiState / playback": {
-      "count": 2,
       "wave": "W3"
     },
     "emby-api / routes::sessions::playstate / set_item_played / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::sessions::playstate / set_item_played / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / sync_cached_session_played_state / ApiState / playback": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / trigger_clouddrive_prefetch_progress / ApiState / clouddrive": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / trigger_clouddrive_prefetch_start / ApiState / clouddrive": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / trigger_clouddrive_prefetch_stopped / ApiState / clouddrive": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / update_user_data / ApiState / inner": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / update_user_data / AppState / db": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::playstate / update_user_data / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / routes::sessions::runtime / require_session_control / AppState / db": {
-      "count": 2,
+      "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::sessions::runtime / send_session_ws_message / AppState / session_cache": {
       "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::runtime / update_session_capabilities_value / AppState / db": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions::runtime / update_session_runtime_state / AppState / db": {
-      "count": 2,
       "wave": "W3"
     },
     "emby-api / routes::setup / create_initial_administrator / AppState / db": {
@@ -2094,56 +1992,16 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::users::auth / authenticate_by_name / ApiState / login_rate_limiter": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::users::auth / authenticate_by_name / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::users::auth / authenticate_user_by_id / ApiState / login_rate_limiter": {
+    "emby-api / routes::users::auth / authenticate / ApiState / login_rate_limiter": {
       "count": 3,
       "wave": "W3"
     },
-    "emby-api / routes::users::auth / authenticate_user_by_id / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::users::auth / complete_user_authentication / ApiState / inner": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::users::auth / complete_user_authentication / ApiState / login_rate_limiter": {
-      "count": 5,
-      "wave": "W3"
-    },
-    "emby-api / routes::users::auth / complete_user_authentication / AppState / config": {
+    "emby-api / routes::users::auth / authenticate / AppState / config": {
       "count": 2,
       "wave": "W3"
     },
-    "emby-api / routes::users::auth / complete_user_authentication / AppState / db": {
-      "count": 5,
-      "wave": "W3"
-    },
-    "emby-api / routes::users::auth / complete_user_authentication / AppState / session_cache": {
-      "count": 6,
-      "wave": "W3"
-    },
-    "emby-api / routes::users::auth / create_login_session / AppState / db": {
+    "emby-api / routes::users::auth / authenticate / AppState / jobs": {
       "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::users::auth / emit_authentication_failed_for_device / ApiState / inner": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::users::auth / ensure_default_authentication_provider / AppState / authorization": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::users::auth / ensure_default_authentication_provider / AppState / db": {
-      "count": 2,
       "wave": "W3"
     },
     "emby-api / routes::users::auth / login_session_info_json / AppState / config": {
@@ -2162,8 +2020,12 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::users::auth / verify_post_password_login_access / ApiState / login_rate_limiter": {
-      "count": 3,
+    "emby-api / routes::users::auth / resolve_login_client / AppState / db": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / routes::users::auth / resolve_login_client / AppState / runtime_config": {
+      "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::users::crud / change_password / AppState / db": {
@@ -2738,14 +2600,6 @@
       "count": 1,
       "wave": "W2"
     },
-    "emby-api / state::sessions / cache_session_capabilities / ApiState / session_capabilities": {
-      "count": 4,
-      "wave": "W2"
-    },
-    "emby-api / state::sessions / cached_session_capabilities / ApiState / session_capabilities": {
-      "count": 1,
-      "wave": "W2"
-    },
     "emby-api / state::sessions / drop / AppState / session_cache": {
       "count": 1,
       "wave": "W2"
@@ -2762,10 +2616,6 @@
       "count": 1,
       "wave": "W2"
     },
-    "emby-api / state::sessions / session_runtime_lock / ApiState / session_runtime_locks": {
-      "count": 1,
-      "wave": "W2"
-    },
     "emby-app / activity / activity_log / AppState / db": {
       "count": 1,
       "wave": "W3"
@@ -2773,6 +2623,30 @@
     "emby-app / activity / activity_log / AppState / runtime_config": {
       "count": 1,
       "wave": "W3"
+    },
+    "emby-app / authentication / authenticate / AppState / db": {
+      "count": 2,
+      "wave": "W5"
+    },
+    "emby-app / authentication / publish_login / AppState / authorization": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / authentication / publish_login / AppState / session_cache": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / authentication / verify_and_issue / AppState / db": {
+      "count": 2,
+      "wave": "W5"
+    },
+    "emby-app / authentication / verify_and_issue / AppState / runtime_config": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / authentication / verify_and_issue / AppState / session_cache": {
+      "count": 1,
+      "wave": "W5"
     },
     "emby-app / backup / backups_dir / AppState / config": {
       "count": 1,
@@ -3198,31 +3072,35 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-app / media_cleanup / apply_removal / AppState / indexing": {
+    "emby-app / media_cleanup / new / AppState / authorization": {
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / media_cleanup / commit_removal / AppState / config": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / media_cleanup / commit_removal / AppState / db": {
-      "count": 3,
-      "wave": "W5"
-    },
-    "emby-app / media_cleanup / commit_removal / AppState / indexing": {
+    "emby-app / media_cleanup / new / AppState / config": {
       "count": 2,
       "wave": "W5"
     },
-    "emby-app / media_cleanup / commit_removal / AppState / media_cache": {
-      "count": 2,
-      "wave": "W5"
-    },
-    "emby-app / media_cleanup / prepare_removals / AppState / db": {
+    "emby-app / media_cleanup / new / AppState / db": {
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / media_cleanup / prune_empty_item_parent_dirs / AppState / db": {
+    "emby-app / media_cleanup / new / AppState / indexing": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / media_cleanup / new / AppState / jobs": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / media_cleanup / new / AppState / media_cache": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / media_cleanup / new / AppState / webhook_tx": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / media_cleanup / new / AppState / ws_broadcast_tx": {
       "count": 1,
       "wave": "W5"
     },
@@ -3249,6 +3127,30 @@
     "emby-app / metadata_scrape / run_inner / AppState / jobs": {
       "count": 1,
       "wave": "W4"
+    },
+    "emby-app / playback / new / AppState / authorization": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / playback / new / AppState / db": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / playback / new / AppState / jobs": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / playback / new / AppState / media_cache": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / playback / new / AppState / playback_progress_tx": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / playback / new / AppState / runtime_config": {
+      "count": 1,
+      "wave": "W5"
     },
     "emby-app / posterizarr::dispatcher / emit_for_outcome / AppState / db": {
       "count": 1,
@@ -3318,10 +3220,6 @@
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / runtime::events / emit_playback_reporting / AppState / playback_reporting_queue": {
-      "count": 1,
-      "wave": "W5"
-    },
     "emby-app / runtime::events / emit_posterizarr_dispatch / AppState / posterizarr_dispatch_tx": {
       "count": 1,
       "wave": "W5"
@@ -3370,7 +3268,19 @@
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / runtime::events / observe_playback / AppState / scrobble_active_users": {
+    "emby-app / runtime::events / playback_events / AppState / playback_reporting_queue": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / runtime::events / playback_events / AppState / scrobble_active_users": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / runtime::events / playback_events / AppState / scrobble_tx": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / runtime::events / playback_events / AppState / webhook_tx": {
       "count": 1,
       "wave": "W5"
     },

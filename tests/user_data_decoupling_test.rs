@@ -6013,13 +6013,17 @@ async fn scanner_skips_renamed_versions_and_replaces_paths_atomically() {
         .execute(&mut *writer)
         .await
         .unwrap();
+    let pinned = emby_db::repo::libraries::get_by_id(&pool, lib)
+        .await
+        .unwrap()
+        .unwrap();
     let stale = [
         (first, Some(initial.clone())),
         (second, Some(missing.clone())),
     ];
     let ((), result) = tokio::join!(
         commit_after_peer_blocks(writer),
-        items::delete_planned_versions(&pool, lib, &stale)
+        items::stage_planned_versions(&pool, &pinned, &stale, items::RemovalScope::Group(entity))
     );
     assert!(matches!(result, Err(emby_db::DbError::Conflict(_))));
     assert!(items::get_by_id(&pool, second).await.unwrap().is_some());

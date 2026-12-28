@@ -28,6 +28,71 @@ async fn test_delete_items_requires_auth() {
     let app = TestApp::spawn().await;
     let resp = app.delete("/Items?Ids=some-id").send().await.unwrap();
     assert_eq!(resp.status(), 401);
+    check_deletion_revalidates_before_unlink(&app).await;
+}
+
+async fn check_deletion_revalidates_before_unlink(app: &TestApp) {
+    use crate::common::{empty_media_insert, wait_for_blocked_query};
+    use emby_db::repo::{items, libraries, users};
+    use serde_json::json;
+    let pool = test_pool().await;
+    let root = tempfile::tempdir().unwrap();
+    let old = root.path().join("old.mkv");
+    let new = root.path().join("new.mkv");
+    tokio::fs::write(&old, b"old").await.unwrap();
+    tokio::fs::write(&new, b"new").await.unwrap();
+    let name = format!("delete-{}", uuid::Uuid::new_v4());
+    let library = libraries::insert(&pool, &name, "movies", &json!([root.path()]), &json!({}))
+        .await
+        .unwrap();
+    let policy = json!({"IsAdministrator":true,"IsDisabled":false,"EnableAllDevices":true,"EnableAllFolders":true,"EnableContentDeletion":true});
+    let uid = users::insert(&pool, &name, "", &policy, &json!({}))
+        .await
+        .unwrap();
+    let token = app.authenticate_token(&name, &name).await;
+    let mut movie = empty_media_insert(name, "Movie", library);
+    movie.path = Some(old.to_string_lossy().into_owned());
+    let id = items::insert(&pool, &movie).await.unwrap();
+    let preview: serde_json::Value = app
+        .get_auth(&format!("/Items/{id}/DeleteInfo"), &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preview["Paths"], json!([old]));
+    let mut writer = pool.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar(
+        "UPDATE media_versions SET path=$2 WHERE id=$1 RETURNING pg_backend_pid()",
+    )
+    .bind(id)
+    .bind(new.to_str().unwrap())
+    .fetch_one(&mut *writer)
+    .await
+    .unwrap();
+    let (result, ()) = tokio::join!(
+        app.delete_auth(&format!("/Items/{id}"), &token).send(),
+        async {
+            wait_for_blocked_query(&mut writer, pid).await.unwrap();
+            assert!(old.exists() && new.exists());
+            writer.commit().await.unwrap();
+        }
+    );
+    assert_eq!(result.unwrap().status(), 409);
+    assert!(old.exists() && new.exists());
+    assert_eq!(
+        app.post_auth(&format!("/Items/{id}/DeleteVersion"), &token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert!(old.exists() && !new.exists());
+    assert!(items::get_by_id(&pool, id).await.unwrap().is_none());
+    libraries::delete(&pool, library).await.unwrap();
+    users::delete(&pool, uid).await.unwrap();
 }
 
 /// GET /Items/{Id} with invalid UUID and no auth → 401 (auth checked first)

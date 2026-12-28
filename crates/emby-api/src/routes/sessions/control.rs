@@ -358,7 +358,7 @@ pub(super) async fn get_sessions(
     // Session details contain device and playback information. Match the
     // access rule used by WebSocket updates and remote-control endpoints
     // before converting rows (which can require related-item lookups).
-    rows.retain(|row| can_access_session(&auth, row));
+    rows.retain(|row| actor(&auth).can_access(row));
 
     if let Some(uid) = q.controllable_by_user_id.as_deref() {
         let requested_user_id = Uuid::parse_str(uid).ok();
@@ -384,21 +384,27 @@ pub(super) async fn get_sessions(
     Ok(Json(session_rows_to_emby_json(&state, &rows).await?))
 }
 
+async fn apply_session_action(
+    state: &ApiState,
+    auth: &AuthenticatedUser,
+    id: &str,
+    action: SessionAction,
+) -> ApiResult<StatusCode> {
+    state
+        .session_updates
+        .apply(&state.db, &state.jobs, actor(auth), id, action)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub(super) async fn update_capabilities(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<CapabilitiesQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let session_id = canonical_session_id(q.id.as_deref().unwrap_or(&auth.session_id));
-    let runtime_lock = state.session_runtime_lock(&session_id);
-    let _runtime_guard = runtime_lock.lock().await;
-    let Some(_) = emby_db::repo::sessions::get_by_id(&state.db, &session_id).await? else {
-        return Ok(StatusCode::NO_CONTENT);
-    };
-    let row = require_session_control(&state, &auth, &session_id).await?;
-    let mut caps = row.capabilities;
-    let previous_caps = caps.clone();
-    let root = ensure_json_object(&mut caps);
+
+    let mut root = serde_json::Map::new();
     if let Some(values) = comma_list(q.playable_media_types.as_deref()) {
         root.insert("PlayableMediaTypes".into(), json!(values));
     }
@@ -411,13 +417,8 @@ pub(super) async fn update_capabilities(
     if let Some(value) = q.supports_sync {
         root.insert("SupportsSync".into(), json!(value));
     }
-    if caps == previous_caps {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    emby_db::repo::sessions::update_capabilities(&state.db, &session_id, &caps).await?;
-    state.cache_session_capabilities(&session_id, caps.into());
-    state.invalidate_active_sessions_snapshot();
-    Ok(StatusCode::NO_CONTENT)
+
+    apply_session_action(&state, &auth, &session_id, SessionAction::Patch(root)).await
 }
 
 pub(super) async fn update_full_capabilities(
@@ -427,15 +428,9 @@ pub(super) async fn update_full_capabilities(
     body: Option<Json<Value>>,
 ) -> ApiResult<impl IntoResponse> {
     let session_id = canonical_session_id(q.id.as_deref().unwrap_or(&auth.session_id));
-    if emby_db::repo::sessions::get_by_id(&state.db, &session_id)
-        .await?
-        .is_some()
-    {
-        require_session_control(&state, &auth, &session_id).await?;
-    }
+
     let body = body.map(|Json(value)| value).unwrap_or_else(|| json!({}));
-    update_session_capabilities_value(&state, &session_id, body).await?;
-    Ok(StatusCode::NO_CONTENT)
+    apply_session_action(&state, &auth, &session_id, SessionAction::Replace(body)).await
 }
 
 pub(super) async fn get_play_queue(
@@ -471,7 +466,7 @@ pub(super) async fn get_play_queue(
     if let Some(device_id) = q.device_id.as_deref() {
         rows.retain(|row| row.device_id == device_id);
     }
-    rows.retain(|row| can_access_session(&auth, row));
+    rows.retain(|row| actor(&auth).can_access(row));
 
     let queues: Vec<_> = rows.iter().map(play_queue_runtime).collect();
     let mut item_ids: Vec<i64> = queues
@@ -669,37 +664,10 @@ pub(super) async fn add_session_user(
     Path((id, user_id)): Path<(String, String)>,
 ) -> ApiResult<impl IntoResponse> {
     let id = canonical_session_id(&id);
-    let row = require_session_control(&state, &auth, &id).await?;
     let user_id =
         Uuid::parse_str(&user_id).map_err(|_| ApiError::NotFound("User not found".into()))?;
-    let Some(user) = emby_db::repo::users::get_by_id(&state.db, user_id).await? else {
-        return Err(ApiError::NotFound("User not found".into()));
-    };
-    if row.user_id.is_none() || row.user_id == Some(user_id) {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    let user_id_string = user.id.simple().to_string();
-    let user_name = user.name.clone();
-    let user_internal_id = stable_numeric_id(&user_id_string);
-    let _ = update_session_runtime_state(&state, &id, |session_state| {
-        let mut users = session_state
-            .get(ADDITIONAL_USERS_STATE_KEY)
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        users.retain(|entry| {
-            entry.get("UserId").and_then(Value::as_str) != Some(user_id_string.as_str())
-        });
-        users.push(json!({
-            "UserId": user_id_string,
-            "UserName": user_name,
-            "UserInternalId": user_internal_id,
-        }));
-        session_state.insert(ADDITIONAL_USERS_STATE_KEY.into(), json!(users));
-    })
-    .await?;
-    state.invalidate_active_sessions_snapshot();
-    Ok(StatusCode::NO_CONTENT)
+
+    apply_session_action(&state, &auth, &id, SessionAction::AddUser(user_id)).await
 }
 
 pub(super) async fn remove_session_user(
@@ -708,29 +676,11 @@ pub(super) async fn remove_session_user(
     Path((id, user_id)): Path<(String, String)>,
 ) -> ApiResult<impl IntoResponse> {
     let id = canonical_session_id(&id);
-    require_session_control(&state, &auth, &id).await?;
     let user_id =
         Uuid::parse_str(&user_id).map_err(|_| ApiError::NotFound("User not found".into()))?;
-    let _ = update_session_runtime_state(&state, &id, |session_state| {
-        let mut users = session_state
-            .get(ADDITIONAL_USERS_STATE_KEY)
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        users.retain(|entry| {
-            entry
-                .get("UserId")
-                .and_then(Value::as_str)
-                .and_then(|value| Uuid::parse_str(value).ok())
-                != Some(user_id)
-        });
-        session_state.insert(ADDITIONAL_USERS_STATE_KEY.into(), json!(users));
-    })
-    .await?;
-    state.invalidate_active_sessions_snapshot();
-    Ok(StatusCode::NO_CONTENT)
-}
 
+    apply_session_action(&state, &auth, &id, SessionAction::RemoveUser(user_id)).await
+}
 #[cfg(test)]
 mod session_id_canonicalization_tests {
     use super::canonical_session_id;

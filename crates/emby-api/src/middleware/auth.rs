@@ -17,7 +17,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use emby_app::runtime::AppState;
-use serde_json::{Value, json};
+use serde_json::json;
 use tracing::debug;
 use uuid::Uuid;
 
@@ -420,36 +420,9 @@ fn disabled_user_response() -> Response {
         .into_response()
 }
 
-pub(crate) fn user_is_disabled(user: &emby_db::models::UserRow) -> bool {
-    user.is_disabled
-        || user
-            .policy
-            .get("IsDisabled")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-}
+pub(crate) use emby_app::authentication::{user_is_disabled, user_policy_allows_device};
 
 pub(crate) const DEVICE_ACCESS_DENIED_MESSAGE: &str = "You've not been granted access to connect from this device. Please ask your server administrator to grant you the appropriate access.";
-
-pub(crate) fn user_policy_allows_device(policy: &Value, device_id: &str) -> bool {
-    if policy
-        .get("EnableAllDevices")
-        .and_then(Value::as_bool)
-        .unwrap_or(true)
-    {
-        return true;
-    }
-
-    policy
-        .get("EnabledDevices")
-        .and_then(Value::as_array)
-        .is_some_and(|devices| {
-            devices
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|enabled| enabled == device_id)
-        })
-}
 
 fn invalid_or_expired_access_token_response() -> Response {
     ApiError::PlainText {

@@ -1,109 +1,202 @@
 //! Preflight all local files before deleting media and publishing catalog changes.
 use crate::library_helpers::LibraryRoots;
 use crate::runtime::WsMessage;
+use crate::runtime::{IndexingState, JobRuntime};
 use crate::{AppError, AppResult, runtime::AppState};
 use emby_catalog::{
     access::{policy_allows, require_item_row_access},
     removal::MediaRemoval,
 };
+use emby_core::webhook::WebhookEvent;
+use emby_db::{
+    PgPool,
+    models::LibraryRow,
+    repo::{collections, items, playlists},
+};
 use emby_media::strm::{MediaSource, read_strm_file, resolve_strm_target};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::{
     io::ErrorKind,
     path::{Path as FsPath, PathBuf},
 };
+use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
-async fn require_content_deletion(state: &AppState, user_id: Uuid) -> AppResult<()> {
-    // An unbound API key is administrator-authenticated for most routes, but
-    // Emby still requires a real user with content deletion enabled here.
-    if user_id.is_nil()
-        || !policy_allows(state.catalog_access(), user_id, "EnableContentDeletion").await?
-    {
-        return Err(AppError::DeletionDenied);
-    }
-    Ok(())
+
+#[derive(Clone, Copy)]
+pub enum DeletionAction {
+    Item(i64),
+    Version {
+        id: Option<i64>,
+        delete_parent: bool,
+    },
+    Preview(Option<i64>),
 }
 
-pub struct ContentDeletion(AppState);
+enum Plan {
+    Collection(i64),
+    Playlist(i64),
+    Media(MediaRemoval),
+}
+
+#[derive(Clone)]
+pub struct ContentDeletion {
+    db: PgPool,
+    authorization: emby_catalog::AuthorizationCache,
+    media_cache: emby_catalog::MediaReadCache,
+    indexing: IndexingState,
+    jobs: JobRuntime,
+    cache_dir: PathBuf,
+    data_dir: PathBuf,
+    webhook: Option<mpsc::Sender<WebhookEvent>>,
+    websocket: Arc<broadcast::Sender<String>>,
+}
+
 impl ContentDeletion {
-    pub fn new(state: AppState) -> Self {
-        Self(state)
+    pub fn new(state: &AppState) -> Self {
+        Self {
+            db: state.db.clone(),
+            authorization: state.authorization.clone(),
+            media_cache: state.media_cache.clone(),
+            indexing: state.indexing.clone(),
+            jobs: state.jobs.clone(),
+            cache_dir: state.config.cache_dir.clone(),
+            data_dir: state.config.data_dir.clone(),
+            webhook: state
+                .webhook_tx
+                .clone()
+                .filter(|_| state.has_deleted_webhook_subscribers()),
+            websocket: state.ws_broadcast_tx.clone(),
+        }
     }
-    pub async fn version(
+
+    pub async fn delete_items(&self, user_id: Uuid, is_admin: bool, ids: &[i64]) -> AppResult<()> {
+        for &id in ids {
+            self.execute(user_id, is_admin, DeletionAction::Item(id))
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn execute(
         &self,
         user_id: Uuid,
-        item_id: Option<i64>,
-        delete_parent: bool,
-    ) -> AppResult<()> {
-        let state = &self.0;
-        require_content_deletion(state, user_id).await?;
-        let Some(item_id) = item_id else {
-            return Ok(());
-        };
-        let Some(item) = emby_db::repo::items::get_by_id(&state.db, item_id).await? else {
-            return Ok(());
-        };
-        require_item_row_access(state.catalog_access(), user_id, &item).await?;
-        let removal = if delete_parent {
-            MediaRemoval::group(&state.db, item).await?
-        } else {
-            MediaRemoval::tree(&state.db, &item).await?
-        };
-        apply_removal(state, removal).await
-    }
-    pub async fn paths(&self, user_id: Uuid, uid: Option<i64>) -> AppResult<Option<Vec<String>>> {
-        let state = &self.0;
-        require_content_deletion(state, user_id).await?;
-
-        let uid = uid.ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
-        let Some(row) = emby_db::repo::items::get_by_id(&state.db, uid).await? else {
+        is_admin: bool,
+        action: DeletionAction,
+    ) -> AppResult<Option<Vec<String>>> {
+        let epoch = self.authorization.visible_library_ids_epoch();
+        let Some(plan) = self.plan(user_id, is_admin, action).await? else {
             return Ok(None);
         };
-        require_item_row_access(state.catalog_access(), user_id, &row).await?;
-        Ok(Some(
-            MediaRemoval::tree(&state.db, &row)
-                .await?
-                .paths()
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-        ))
-    }
-    pub async fn delete(&self, user_id: Uuid, is_admin: bool, item_id: i64) -> AppResult<()> {
-        let state = &self.0;
-        if let Some(collection) = emby_db::repo::collections::get_by_id(&state.db, item_id).await? {
-            if !is_admin && collection.user_id != Some(user_id) {
-                return Err(AppError::Forbidden(
-                    "Cannot manage another user's collection".into(),
-                ));
-            }
-            use emby_db::repo::collections::{DeleteCollectionOutcome, delete_if_unmanaged};
-            let removed_images = match delete_if_unmanaged(&state.db, item_id).await? {
-                DeleteCollectionOutcome::Deleted(paths) => paths,
-                DeleteCollectionOutcome::Managed => {
-                    return Err(AppError::Conflict(
-                    "This collection is managed by Smart Curation; delete its rule in Smart Curation instead".into(),
-                ));
-                }
-                DeleteCollectionOutcome::NotFound => return Ok(()),
+        if let DeletionAction::Preview(_) = action {
+            let Plan::Media(media) = plan else {
+                return Err(AppError::DeletionDenied);
             };
-            state.media_cache.invalidate_media_resource_kind(item_id);
-            state.media_cache.invalidate_media_read_cache().await;
-            crate::image_store::remove_unreferenced_image_paths(state, &removed_images).await;
-            return Ok(());
+            return Ok(Some(media.paths().into_iter().map(str::to_owned).collect()));
         }
-        if let Some(playlist) = emby_db::repo::playlists::get_by_id(&state.db, item_id).await? {
-            if !is_admin && playlist.user_id != user_id {
-                return Err(AppError::Forbidden(
-                    "Cannot access another user's playlist".into(),
-                ));
+        let owner = self.clone();
+        self.jobs
+            .run_owned(async move { owner.commit(plan, epoch).await })
+            .await?;
+        Ok(None)
+    }
+
+    async fn plan(
+        &self,
+        user_id: Uuid,
+        is_admin: bool,
+        action: DeletionAction,
+    ) -> AppResult<Option<Plan>> {
+        let (id, group) = match action {
+            DeletionAction::Item(id) => {
+                if let Some(row) = collections::get_by_id(&self.db, id).await? {
+                    if !is_admin && row.user_id != Some(user_id) {
+                        return Err(AppError::Forbidden(
+                            "Cannot manage another user's collection".into(),
+                        ));
+                    }
+                    return Ok(Some(Plan::Collection(id)));
+                }
+                if let Some(row) = playlists::get_by_id(&self.db, id).await? {
+                    if !is_admin && row.user_id != user_id {
+                        return Err(AppError::Forbidden(
+                            "Cannot access another user's playlist".into(),
+                        ));
+                    }
+                    return Ok(Some(Plan::Playlist(id)));
+                }
+                (Some(id), false)
             }
-            emby_db::repo::playlists::delete(&state.db, item_id).await?;
-            state.media_cache.invalidate_media_resource_kind(item_id);
-            state.media_cache.invalidate_media_read_cache().await;
-            return Ok(());
+            DeletionAction::Version { id, delete_parent } => (id, delete_parent),
+            DeletionAction::Preview(id) => (id, false),
+        };
+        let access = emby_catalog::access::AccessService {
+            db: &self.db,
+            authorization: &self.authorization,
+        };
+        if user_id.is_nil() || !policy_allows(access, user_id, "EnableContentDeletion").await? {
+            return Err(AppError::DeletionDenied);
         }
-        self.version(user_id, Some(item_id), false).await
+        let Some(id) = id else {
+            if matches!(action, DeletionAction::Preview(_)) {
+                return Err(AppError::ValidationError("Invalid item ID".into()));
+            }
+            return Ok(None);
+        };
+        let Some(row) = items::get_by_id(&self.db, id).await? else {
+            return Ok(None);
+        };
+        require_item_row_access(access, user_id, &row).await?;
+        let media = if group {
+            MediaRemoval::group(&self.db, row).await?
+        } else {
+            MediaRemoval::tree(&self.db, &row).await?
+        };
+        Ok(Some(Plan::Media(media)))
+    }
+
+    async fn commit(&self, plan: Plan, epoch: u64) -> AppResult<()> {
+        let (ids, images) = match plan {
+            Plan::Collection(id) => {
+                use collections::DeleteCollectionOutcome;
+                let images = match collections::delete_if_unmanaged(&self.db, id).await? {
+                    DeleteCollectionOutcome::Deleted(paths) => paths,
+                    DeleteCollectionOutcome::Managed => return Err(AppError::Conflict(
+                        "This collection is managed by Smart Curation; delete its rule in Smart Curation instead".into(),
+                    )),
+                    DeleteCollectionOutcome::NotFound => return Ok(()),
+                };
+                (vec![id], images)
+            }
+            Plan::Playlist(id) => {
+                playlists::delete(&self.db, id).await?;
+                (vec![id], Vec::new())
+            }
+            Plan::Media(media) => return commit_removal(self, media, epoch).await,
+        };
+        self.invalidate(&ids).await;
+        self.clean_images(&images).await;
+        Ok(())
+    }
+
+    async fn invalidate(&self, ids: &[i64]) {
+        for &id in ids {
+            self.media_cache.invalidate_media_resource_kind(id);
+        }
+        self.media_cache.invalidate_media_read_cache().await;
+    }
+
+    async fn clean_images(&self, paths: &[String]) {
+        if !paths.is_empty()
+            && let Err(error) = emby_metadata::images::remove_unreferenced_image_paths(
+                &self.db,
+                &self.cache_dir,
+                paths,
+            )
+            .await
+        {
+            tracing::warn!(%error, "Cannot identify unreferenced cached artwork");
+        }
     }
 }
 
@@ -197,7 +290,10 @@ async fn prepare_deep_strm_target_file(strm_path: &str) -> AppResult<Option<Path
         tracing::warn!(strm_path = %strm_path.display(), target = %target.display(), "Skipping non-regular STRM target during deep deletion");
         return Ok(None);
     }
-    Ok(Some(target))
+    let parent = tokio::fs::canonicalize(target.parent().ok_or(AppError::DeletionDenied)?).await?;
+    Ok(Some(
+        parent.join(target.file_name().ok_or(AppError::DeletionDenied)?),
+    ))
 }
 
 #[cfg(test)]
@@ -232,23 +328,6 @@ impl Drop for PendingRemoval<'_> {
     }
 }
 
-async fn apply_removal(state: &AppState, plan: MediaRemoval) -> AppResult<()> {
-    let library_id = plan.library_id;
-    let paths = plan.paths();
-    // Validate every wrapper before deleting a target. This avoids the
-    // previously possible partial deletion when a later wrapper was outside
-    // its library root or otherwise could not be inspected.
-    let (wrapper_files, deep_targets) = prepare_removals(state, library_id, &paths).await?;
-    let locks = lock_removals(&state.indexing, &wrapper_files, &deep_targets).await;
-    let owner = state.clone();
-    tokio::spawn(async move {
-        let _locks = locks;
-        commit_removal(&owner, plan, wrapper_files, deep_targets).await
-    })
-    .await
-    .map_err(|error| AppError::InternalError(format!("Deletion worker failed: {error}")))?
-}
-
 async fn lock_removals(
     indexing: &crate::runtime::IndexingState,
     wrappers: &[PathBuf],
@@ -270,37 +349,19 @@ async fn lock_removals(
     locks
 }
 
-async fn commit_removal(
-    state: &AppState,
-    plan: MediaRemoval,
-    wrapper_files: Vec<PathBuf>,
-    deep_targets: Vec<PathBuf>,
-) -> AppResult<()> {
+async fn commit_removal(state: &ContentDeletion, plan: MediaRemoval, epoch: u64) -> AppResult<()> {
     let library_id = plan.library_id;
-    // Filesystem and PostgreSQL cannot share one transaction. The complete
-    // preflight above makes predictable failures happen before any target is
-    // removed; unexpected runtime failures rollback suppression markers and are
-    // logged with enough context to repair manually.
-    let mut pending = PendingRemoval {
-        indexing: &state.indexing,
-        library_id,
-        paths: Vec::new(),
-    };
-    for path in &deep_targets {
-        pending.remove(path, "deep STRM target").await?;
-    }
-    for path in &wrapper_files {
-        pending.remove(path, "item file").await?;
-    }
-    prune_empty_item_parent_dirs(state, library_id, &wrapper_files).await;
-
-    let deleted_summaries: Vec<emby_core::webhook::DeletedItemSummary> = if state
-        .has_deleted_webhook_subscribers()
-        && !state.indexing.is_library_import_active(library_id)
-    {
-        let item_ids: Vec<_> = plan.versions.iter().map(|v| v.0).collect();
-        match emby_db::repo::items::get_by_ids(&state.db, &item_ids).await {
-            Ok(rows) => rows
+    let library = emby_db::repo::libraries::get_by_id(&state.db, library_id)
+        .await?
+        .ok_or(AppError::DeletionDenied)?;
+    let paths = plan.paths();
+    let files = prepare_removals(&library, &paths).await?;
+    let _locks = lock_removals(&state.indexing, &files.wrappers, &files.targets).await;
+    let summaries =
+        if state.webhook.is_some() && !state.indexing.is_library_import_active(library_id) {
+            let ids: Vec<_> = plan.versions.iter().map(|v| v.0).collect();
+            items::get_by_ids(&state.db, &ids)
+                .await?
                 .iter()
                 .filter(|row| {
                     matches!(
@@ -309,63 +370,81 @@ async fn commit_removal(
                     )
                 })
                 .map(emby_db::models::MediaItemRow::to_deleted_webhook_summary)
-                .collect(),
-            Err(error) => {
-                tracing::warn!(%library_id, %error, "Failed to load item snapshots for library.deleted webhook");
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-    let cleanup =
-        emby_db::repo::items::delete_planned_versions(&state.db, library_id, &plan.versions)
-            .await?;
-    // The catalog has committed. Keep suppressing the resulting watcher events.
-    pending.paths.clear();
-    for id in &cleanup.version_ids {
-        state.media_cache.invalidate_media_resource_kind(*id);
+    // No additional pool checkout while the transaction holds the rows.
+    let staged =
+        items::stage_planned_versions(&state.db, &library, &plan.versions, plan.scope).await?;
+    files.revalidate(&library, &paths).await?;
+    if state.authorization.visible_library_ids_epoch() != epoch {
+        return Err(AppError::Conflict(
+            "Media access changed during deletion".into(),
+        ));
     }
-    let config = &state.config;
+    let mut pending = PendingRemoval {
+        indexing: &state.indexing,
+        library_id,
+        paths: Vec::new(),
+    };
+    for path in &files.targets {
+        pending.remove(path, "deep STRM target").await?;
+    }
+    for path in &files.wrappers {
+        pending.remove(path, "item file").await?;
+    }
+    let cleanup = staged.commit().await.inspect_err(|error| {
+        tracing::error!(%library_id, %error, "Catalog commit failed after file removal");
+    })?;
+    pending.paths.clear();
+    // Invalidate after refreshing the materialized counts. A failed refresh
+    // still must not skip notifications or cleanup for a committed deletion.
+    let counts = items::refresh_library_item_counts(&state.db, library_id).await;
+    state.invalidate(&cleanup.version_ids).await;
+    if !summaries.is_empty()
+        && let Some(tx) = &state.webhook
+        && let Err(error) = tx.try_send(WebhookEvent::LibraryDeleted {
+            library_id,
+            items: summaries,
+        })
+    {
+        tracing::warn!(%error, "Cannot publish library.deleted");
+    }
+    let message = WsMessage {
+        message_type: "LibraryChanged".into(),
+        data: json!({
+            "ItemsAdded": [],
+            "ItemsRemoved": cleanup.version_ids.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "ItemsUpdated": [],
+            "FoldersAddedTo": [],
+            "FoldersRemovedFrom": [],
+            "IsEmpty": false,
+        }),
+        message_id: Uuid::new_v4().to_string(),
+    };
+    if let Ok(json) = serde_json::to_string(&message) {
+        let _ = state.websocket.send(json);
+    }
+    prune_empty_item_parent_dirs(state, library_id, &files.wrappers).await;
     emby_media::artifacts::remove_deleted_media_artifacts(
         emby_media::artifacts::ArtifactDirs {
-            cache_dir: &config.cache_dir,
-            data_dir: &config.data_dir,
+            cache_dir: &state.cache_dir,
+            data_dir: &state.data_dir,
         },
         &cleanup.version_ids,
         &cleanup.media_paths,
     )
     .await;
-    crate::image_store::remove_unreferenced_image_paths(state, &cleanup.image_paths).await;
-    if !cleanup.version_ids.is_empty() {
-        emby_db::repo::items::refresh_library_item_counts(&state.db, library_id).await?;
-        tracing::info!(library_id = %library_id, version_count = cleanup.version_ids.len(), deep_target_count = deep_targets.len(), "Deleted media versions");
-        state.media_cache.invalidate_media_read_cache().await;
-        if !deleted_summaries.is_empty() {
-            state.emit_webhook(emby_core::webhook::WebhookEvent::LibraryDeleted {
-                library_id,
-                items: deleted_summaries,
-            });
-        }
-        state.broadcast_ws(WsMessage {
-            message_type: "LibraryChanged".into(),
-            data: json!({
-                "ItemsAdded": [],
-                "ItemsRemoved": cleanup.version_ids.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                "ItemsUpdated": [],
-                "FoldersAddedTo": [],
-                "FoldersRemovedFrom": [],
-                "IsEmpty": false,
-            }),
-            message_id: Uuid::new_v4().to_string(),
-        });
-    }
+    state.clean_images(&cleanup.image_paths).await;
+    counts?;
+    tracing::info!(%library_id, version_count = cleanup.version_ids.len(), deep_target_count = files.targets.len(), "Deleted media versions");
     Ok(())
 }
 
 async fn prune_empty_item_parent_dirs(
-    state: &AppState,
+    state: &ContentDeletion,
     library_id: i64,
     deleted_files: &[PathBuf],
 ) {
@@ -378,16 +457,33 @@ async fn prune_empty_item_parent_dirs(
     roots.prune_empty_parent_dirs(deleted_files).await;
 }
 
-async fn prepare_removals(
-    state: &AppState,
-    library_id: i64,
-    paths: &[&str],
-) -> AppResult<(Vec<PathBuf>, Vec<PathBuf>)> {
-    // Read roots and destructive policy once for the entire batch. Mixed
-    // snapshots could authorize a path using a different library policy.
-    let library = emby_db::repo::libraries::get_by_id(&state.db, library_id)
-        .await?
-        .ok_or(AppError::DeletionDenied)?;
+#[derive(PartialEq, Eq)]
+struct PreparedFiles {
+    wrappers: Vec<PathBuf>,
+    targets: Vec<PathBuf>,
+    identities: Vec<FileIdentity>,
+}
+
+#[derive(PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    length: u64,
+    modified: std::time::SystemTime,
+}
+
+impl PreparedFiles {
+    async fn revalidate(&self, library: &LibraryRow, paths: &[&str]) -> AppResult<()> {
+        if *self != prepare_removals(library, paths).await? {
+            return Err(AppError::Conflict("Files changed during deletion".into()));
+        }
+        Ok(())
+    }
+}
+
+async fn prepare_removals(library: &LibraryRow, paths: &[&str]) -> AppResult<PreparedFiles> {
     let deep = deep_delete_setting(&library.options)?;
     let mut roots = Vec::new();
     for raw in library.paths.as_array().ok_or(AppError::DeletionDenied)? {
@@ -423,7 +519,25 @@ async fn prepare_removals(
     deep_targets.sort_unstable();
     deep_targets.dedup();
 
-    Ok((wrapper_files, deep_targets))
+    let mut identities = Vec::with_capacity(wrapper_files.len() + deep_targets.len());
+    for path in wrapper_files.iter().chain(&deep_targets) {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let metadata = tokio::fs::symlink_metadata(path).await?;
+        identities.push(FileIdentity {
+            #[cfg(unix)]
+            device: metadata.dev(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+            length: metadata.len(),
+            modified: metadata.modified()?,
+        });
+    }
+    Ok(PreparedFiles {
+        wrappers: wrapper_files,
+        targets: deep_targets,
+        identities,
+    })
 }
 
 fn deep_delete_setting(options: &Value) -> AppResult<bool> {
@@ -442,6 +556,80 @@ fn deep_delete_setting(options: &Value) -> AppResult<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn deletion_owner_outlives_the_request_and_drains_during_shutdown() {
+        use std::time::Duration;
+        let state = crate::runtime::tests::test_state();
+        let service = ContentDeletion::new(&state);
+        let worker = service.clone();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let request = tokio::spawn(async move {
+            worker
+                .jobs
+                .run_owned(async move {
+                    entered.send(()).unwrap();
+                    released.await.unwrap();
+                    Ok::<_, AppError>(())
+                })
+                .await
+        });
+        started.await.unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        state
+            .jobs
+            .cancel_all_jobs(emby_core::jobs::CancelReason::ServerShutdown);
+        assert!(!state.jobs.wait_for_active_jobs(Duration::ZERO).await);
+        assert!(matches!(
+            service
+                .jobs
+                .run_owned::<(), AppError>(async { panic!("late deletion") })
+                .await,
+            Err(AppError::ServiceUnavailable(_))
+        ));
+        release.send(()).unwrap();
+        assert!(
+            state
+                .jobs
+                .wait_for_active_jobs(Duration::from_secs(1))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn deep_delete_rejects_a_retargeted_wrapper_after_waiting_for_ownership() {
+        let root = tempfile::tempdir().unwrap();
+        let wrapper = root.path().join("film.strm");
+        let before = root.path().join("before.mkv");
+        let after = root.path().join("after.mkv");
+        for path in [&before, &after] {
+            tokio::fs::write(path, b"media").await.unwrap();
+        }
+        let library = LibraryRow {
+            id: 2,
+            name: "test".into(),
+            r#type: "movies".into(),
+            paths: json!([root.path()]),
+            options: json!({"LinlangDeepDelete":true}),
+            created_at: chrono::Utc::now(),
+            last_scan_at: None,
+        };
+        let paths = [wrapper.to_str().unwrap()];
+        tokio::fs::write(&wrapper, before.to_str().unwrap())
+            .await
+            .unwrap();
+        let plan = prepare_removals(&library, &paths).await.unwrap();
+        tokio::fs::write(&wrapper, after.to_str().unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(
+            plan.revalidate(&library, &paths).await,
+            Err(AppError::Conflict(_))
+        ));
+        assert!(before.exists() && after.exists() && wrapper.exists());
+    }
+
     #[test]
     fn deep_delete_requires_a_boolean() {
         assert!(deep_delete_setting(&Value::Null).is_err());

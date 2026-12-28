@@ -11,7 +11,25 @@ pub struct WsMessage {
     pub message_id: String,
 }
 
+/// Playback reports use these bounded sinks and the live scrobble observers.
+#[derive(Clone)]
+pub(crate) struct PlaybackEvents {
+    webhook_tx: Option<mpsc::Sender<emby_core::webhook::WebhookEvent>>,
+    scrobble_tx: Option<mpsc::Sender<emby_core::scrobble::ScrobbleEvent>>,
+    scrobble_active_users: Arc<DashMap<Uuid, crate::scrobble::PlaybackObserver>>,
+    playback_reporting_queue: Option<crate::playback_reporting::PlaybackReportingQueue>,
+}
+
 impl AppState {
+    pub(crate) fn playback_events(&self) -> PlaybackEvents {
+        PlaybackEvents {
+            webhook_tx: self.webhook_tx.clone(),
+            scrobble_tx: self.scrobble_tx.clone(),
+            scrobble_active_users: Arc::clone(&self.scrobble_active_users),
+            playback_reporting_queue: self.playback_reporting_queue.clone(),
+        }
+    }
+
     pub fn with_log_broadcast(mut self, log_broadcast_tx: Arc<broadcast::Sender<String>>) -> Self {
         self.log_broadcast_tx = log_broadcast_tx;
         self
@@ -74,15 +92,6 @@ impl AppState {
         self
     }
 
-    pub fn emit_playback_reporting(
-        &self,
-        event: crate::playback_reporting::PlaybackReportingEvent,
-    ) {
-        if let Some(queue) = self.playback_reporting_queue.as_ref() {
-            let _ = queue.enqueue(event);
-        }
-    }
-
     pub fn sync_scrobble_active_users(&self, user_ids: impl IntoIterator<Item = Uuid>) {
         let next: std::collections::HashSet<Uuid> = user_ids.into_iter().collect();
         self.scrobble_active_users
@@ -100,39 +109,12 @@ impl AppState {
         self.scrobble_tx.is_some() && !self.scrobble_active_users.is_empty()
     }
 
-    pub fn observe_playback(&self, event: emby_playback::PlaybackEvent<'_>) {
-        let notification = self
-            .scrobble_active_users
-            .get_mut(&event.user_id)
-            .and_then(|mut observer| observer.observe(event));
-        if let Some(notification) = notification {
-            self.emit_scrobble(notification);
-        }
-    }
-
     pub fn emit_scrobble(&self, event: emby_core::scrobble::ScrobbleEvent) {
-        let Some(tx) = self.scrobble_tx.as_ref() else {
-            return;
-        };
-        match event.user_id() {
-            Some(uid) if !self.has_active_scrobble_user(uid) => return,
-            None if self.scrobble_active_users.is_empty() => return,
-            _ => {}
-        }
-        let kind = event.kind_label();
-        if let Err(error) = tx.try_send(event) {
-            match error {
-                mpsc::error::TrySendError::Full(_) => {
-                    tracing::warn!(event = kind, "Scrobble event queue full; dropping event");
-                }
-                mpsc::error::TrySendError::Closed(_) => {
-                    tracing::debug!(
-                        event = kind,
-                        "Scrobble event channel closed; skipping event"
-                    );
-                }
-            }
-        }
+        send_scrobble(
+            self.scrobble_tx.as_ref(),
+            &self.scrobble_active_users,
+            event,
+        );
     }
 
     pub fn emit_scrobble_library_items(&self, library_id: i64, item_ids: Vec<i64>) {
@@ -161,23 +143,7 @@ impl AppState {
     }
 
     pub fn emit_webhook(&self, event: emby_core::webhook::WebhookEvent) {
-        let Some(tx) = self.webhook_tx.as_ref() else {
-            return;
-        };
-        let event_id = event.event_id();
-        if let Err(error) = tx.try_send(event) {
-            match error {
-                mpsc::error::TrySendError::Full(_) => {
-                    tracing::warn!(event = event_id, "Webhook event queue full; dropping event");
-                }
-                mpsc::error::TrySendError::Closed(_) => {
-                    tracing::debug!(
-                        event = event_id,
-                        "Webhook event channel closed; skipping event"
-                    );
-                }
-            }
-        }
+        send_webhook(self.webhook_tx.as_ref(), event);
     }
 
     /// 向所有 WebSocket 客户端广播消息
@@ -191,6 +157,95 @@ impl AppState {
     pub fn broadcast_admin_ws(&self, msg: WsMessage) {
         if let Ok(json) = serde_json::to_string(&msg) {
             let _ = self.ws_admin_broadcast_tx.send(json);
+        }
+    }
+}
+
+impl PlaybackEvents {
+    pub(crate) fn emit_playback_reporting(
+        &self,
+        event: crate::playback_reporting::PlaybackReportingEvent,
+    ) {
+        if let Some(queue) = self.playback_reporting_queue.as_ref() {
+            let _ = queue.enqueue(event);
+        }
+    }
+
+    pub(crate) fn observe_playback(&self, event: emby_playback::PlaybackEvent<'_>) {
+        let notification = self
+            .scrobble_active_users
+            .get_mut(&event.user_id)
+            .and_then(|mut observer| observer.observe(event));
+        if let Some(notification) = notification {
+            self.emit_scrobble(notification);
+        }
+    }
+
+    pub(crate) fn has_active_scrobble_user(&self, user_id: Uuid) -> bool {
+        self.scrobble_tx.is_some() && self.scrobble_active_users.contains_key(&user_id)
+    }
+
+    pub(crate) fn emit_scrobble(&self, event: emby_core::scrobble::ScrobbleEvent) {
+        send_scrobble(
+            self.scrobble_tx.as_ref(),
+            &self.scrobble_active_users,
+            event,
+        );
+    }
+
+    pub(crate) fn emit_webhook(&self, event: emby_core::webhook::WebhookEvent) {
+        send_webhook(self.webhook_tx.as_ref(), event);
+    }
+}
+
+fn send_scrobble(
+    tx: Option<&mpsc::Sender<emby_core::scrobble::ScrobbleEvent>>,
+    observers: &DashMap<Uuid, crate::scrobble::PlaybackObserver>,
+    event: emby_core::scrobble::ScrobbleEvent,
+) {
+    let Some(tx) = tx else {
+        return;
+    };
+    match event.user_id() {
+        Some(uid) if !observers.contains_key(&uid) => return,
+        None if observers.is_empty() => return,
+        _ => {}
+    }
+    let kind = event.kind_label();
+    if let Err(error) = tx.try_send(event) {
+        match error {
+            mpsc::error::TrySendError::Full(_) => {
+                tracing::warn!(event = kind, "Scrobble event queue full; dropping event");
+            }
+            mpsc::error::TrySendError::Closed(_) => {
+                tracing::debug!(
+                    event = kind,
+                    "Scrobble event channel closed; skipping event"
+                );
+            }
+        }
+    }
+}
+
+fn send_webhook(
+    tx: Option<&mpsc::Sender<emby_core::webhook::WebhookEvent>>,
+    event: emby_core::webhook::WebhookEvent,
+) {
+    let Some(tx) = tx else {
+        return;
+    };
+    let event_id = event.event_id();
+    if let Err(error) = tx.try_send(event) {
+        match error {
+            mpsc::error::TrySendError::Full(_) => {
+                tracing::warn!(event = event_id, "Webhook event queue full; dropping event");
+            }
+            mpsc::error::TrySendError::Closed(_) => {
+                tracing::debug!(
+                    event = event_id,
+                    "Webhook event channel closed; skipping event"
+                );
+            }
         }
     }
 }

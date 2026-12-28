@@ -292,38 +292,6 @@ pub async fn update_policy(pool: &PgPool, id: Uuid, policy: &JsonValue) -> DbRes
         .map(|_| ())
 }
 
-/// Atomically set `policy.AuthenticationProviderId` in PostgreSQL without
-/// overwriting any other concurrent `policy` JSONB fields.
-pub async fn ensure_authentication_provider_id(
-    pool: &PgPool,
-    id: Uuid,
-    provider_id: &str,
-) -> DbResult<Option<UserRow>> {
-    let updated = Users::update_many()
-        .col_expr(
-            Column::Policy,
-            Expr::cust_with_values(
-                "jsonb_set( \
-                    CASE WHEN jsonb_typeof(policy) = 'object' THEN policy ELSE '{}'::jsonb END, \
-                    '{AuthenticationProviderId}', \
-                    to_jsonb($1::text), \
-                    true \
-                )",
-                [provider_id.to_owned()],
-            ),
-        )
-        .filter(Column::Id.eq(id))
-        .filter(Expr::cust_with_values(
-            "(jsonb_typeof(policy) <> 'object' \
-              OR policy->>'AuthenticationProviderId' IS DISTINCT FROM $1)",
-            [provider_id.to_owned()],
-        ))
-        .exec_with_returning(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
-    Ok(updated.into_iter().next().map(model_to_row))
-}
-
 enum UserJsonUpdate<'a> {
     Policy(&'a JsonValue),
     Configuration(&'a JsonValue, Option<&'a str>),
@@ -510,23 +478,32 @@ where
     Ok(updated.is_some())
 }
 
-/// Claim the user before the device and sessions. PostgreSQL rechecks the
-/// verified credentials and policy after any concurrent writer commits.
-pub(super) async fn touch_login_tx(tx: &DatabaseTransaction, user: &UserRow) -> DbResult<()> {
-    let result = Users::update_many()
+/// Reload the verified account under the first lock in the login transaction.
+pub async fn lock_for_login(tx: &crate::DbTransaction, id: Uuid) -> DbResult<Option<UserRow>> {
+    Users::find_by_id(id)
+        .lock_exclusive()
+        .one(tx.conn())
+        .await
+        .map(|row| row.map(model_to_row))
+        .map_err(orm_err)
+}
+
+/// The caller decides whether this login also initializes the provider.
+pub async fn touch_login_tx(
+    tx: &crate::DbTransaction,
+    id: Uuid,
+    policy: Option<&JsonValue>,
+) -> DbResult<()> {
+    let mut update = Users::update_many()
         .col_expr(Column::LastLoginAt, Expr::current_timestamp())
         .col_expr(Column::LastActivityAt, Expr::current_timestamp())
-        .filter(Column::Id.eq(user.id))
-        .filter(Column::IsDisabled.eq(false))
-        .filter(Column::PasswordHash.eq(user.password_hash.as_str()))
-        .filter(Column::Policy.eq(user.policy.clone()))
-        .exec(tx)
-        .await
-        .map_err(orm_err)?;
-    if result.rows_affected != 1 {
-        return Err(crate::DbError::Conflict(
-            "Credentials or policy changed during login".into(),
-        ));
+        .filter(Column::Id.eq(id));
+    if let Some(policy) = policy {
+        update = update.col_expr(Column::Policy, Expr::val(policy.clone()));
+    }
+    let changed = update.exec(tx.conn()).await.map_err(orm_err)?;
+    if changed.rows_affected != 1 {
+        return Err(crate::DbError::NotFound(format!("User {id} not found")));
     }
     Ok(())
 }

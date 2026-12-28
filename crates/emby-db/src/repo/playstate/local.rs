@@ -131,34 +131,46 @@ pub async fn record_playback_progress(
         return Ok(());
     };
     with_locked_version_key(pool, item_id, async move |tx, data_key| {
-        let reported_at = Some(reported_at.fixed_offset());
-        UserItemData::insert(user_item_data::ActiveModel {
-            user_id: Set(user_id),
-            data_key: Set(data_key),
-            playback_position_ticks: Set(position_ticks),
-            played: Set(played),
-            last_played_date: Set(reported_at),
-            playback_position_updated_at: Set(reported_at),
-            ..Default::default()
-        })
-        .on_conflict(
-            user_item_conflict()
-                .update_columns([
-                    Column::PlaybackPositionTicks,
-                    Column::Played,
-                    Column::PlaybackPositionUpdatedAt,
-                    Column::HideFromResume,
-                ])
-                .value(Column::LastPlayedDate, Expr::cust(FIRST_PLAYED_DATE))
-                .action_and_where(Expr::cust(FRESH_PROGRESS))
-                .to_owned(),
-        )
-        .exec_without_returning(tx)
-        .await
-        .map_err(orm_err)?;
-        Ok(())
+        record_playback_progress_on(tx, user_id, data_key, position_ticks, played, reported_at)
+            .await
     })
     .await
+}
+
+pub(super) async fn record_playback_progress_on(
+    tx: &DatabaseTransaction,
+    user_id: Uuid,
+    data_key: String,
+    position_ticks: i64,
+    played: bool,
+    reported_at: DateTime<Utc>,
+) -> DbResult<()> {
+    let reported_at = Some(reported_at.fixed_offset());
+    UserItemData::insert(user_item_data::ActiveModel {
+        user_id: Set(user_id),
+        data_key: Set(data_key),
+        playback_position_ticks: Set(position_ticks),
+        played: Set(played),
+        last_played_date: Set(reported_at),
+        playback_position_updated_at: Set(reported_at),
+        ..Default::default()
+    })
+    .on_conflict(
+        user_item_conflict()
+            .update_columns([
+                Column::PlaybackPositionTicks,
+                Column::Played,
+                Column::PlaybackPositionUpdatedAt,
+                Column::HideFromResume,
+            ])
+            .value(Column::LastPlayedDate, Expr::cust(FIRST_PLAYED_DATE))
+            .action_and_where(Expr::cust(FRESH_PROGRESS))
+            .to_owned(),
+    )
+    .exec_without_returning(tx)
+    .await
+    .map_err(orm_err)?;
+    Ok(())
 }
 
 pub type PlaybackProgressUpdate = (
@@ -324,7 +336,7 @@ const MIN_RESUME_POSITION_SECONDS: i64 = 10;
 // crossing the configured boundary.
 const MAX_RESUME_PERCENT: i128 = 90;
 
-fn normalized_playback_state(
+pub(super) fn normalized_playback_state(
     position_ticks: i64,
     run_time_ticks: Option<i64>,
     played_to_completion: Option<bool>,
@@ -379,36 +391,45 @@ pub async fn record_playback_started(
     started_at: DateTime<Utc>,
 ) -> DbResult<()> {
     with_locked_version_key(pool, item_id, async move |tx, data_key| {
-        let started_at = Some(started_at.fixed_offset());
-        UserItemData::insert(user_item_data::ActiveModel {
-            user_id: Set(user_id),
-            data_key: Set(data_key),
-            play_count: Set(1),
-            last_played_date: Set(started_at),
-            playback_position_updated_at: Set(started_at),
-            ..Default::default()
-        })
-        .on_conflict(user_item_conflict()
-            .value(Column::PlayCount, Expr::cust("user_item_data.play_count + 1"))
-            .value(Column::LastPlayedDate, Expr::cust(
-                "CASE WHEN user_item_data.playback_position_updated_at > EXCLUDED.playback_position_updated_at
-                      THEN user_item_data.last_played_date
-                      ELSE GREATEST(user_item_data.last_played_date, EXCLUDED.last_played_date) END"
-            ))
-            .value(Column::PlaybackPositionUpdatedAt, Expr::cust(
-                "GREATEST(user_item_data.playback_position_updated_at, EXCLUDED.playback_position_updated_at)"
-            ))
-            .value(Column::HideFromResume, Expr::cust(
-                "CASE WHEN user_item_data.playback_position_updated_at > EXCLUDED.playback_position_updated_at
-                      THEN user_item_data.hide_from_resume ELSE FALSE END"
-            ))
-            .action_and_where(Expr::cust(format!("{FRESH_PROGRESS} OR user_item_data.last_played_date IS NOT NULL")))
-            .to_owned())
-        .exec_without_returning(tx)
-        .await.map_err(orm_err)?;
-        Ok(())
+        record_playback_started_on(tx, user_id, data_key, started_at).await
     })
     .await
+}
+
+pub(super) async fn record_playback_started_on(
+    tx: &DatabaseTransaction,
+    user_id: Uuid,
+    data_key: String,
+    started_at: DateTime<Utc>,
+) -> DbResult<()> {
+    let started_at = Some(started_at.fixed_offset());
+    UserItemData::insert(user_item_data::ActiveModel {
+        user_id: Set(user_id),
+        data_key: Set(data_key),
+        play_count: Set(1),
+        last_played_date: Set(started_at),
+        playback_position_updated_at: Set(started_at),
+        ..Default::default()
+    })
+    .on_conflict(user_item_conflict()
+        .value(Column::PlayCount, Expr::cust("user_item_data.play_count + 1"))
+        .value(Column::LastPlayedDate, Expr::cust(
+            "CASE WHEN user_item_data.playback_position_updated_at > EXCLUDED.playback_position_updated_at
+                  THEN user_item_data.last_played_date
+                  ELSE GREATEST(user_item_data.last_played_date, EXCLUDED.last_played_date) END"
+        ))
+        .value(Column::PlaybackPositionUpdatedAt, Expr::cust(
+            "GREATEST(user_item_data.playback_position_updated_at, EXCLUDED.playback_position_updated_at)"
+        ))
+        .value(Column::HideFromResume, Expr::cust(
+            "CASE WHEN user_item_data.playback_position_updated_at > EXCLUDED.playback_position_updated_at
+                  THEN user_item_data.hide_from_resume ELSE FALSE END"
+        ))
+        .action_and_where(Expr::cust(format!("{FRESH_PROGRESS} OR user_item_data.last_played_date IS NOT NULL")))
+        .to_owned())
+    .exec_without_returning(tx)
+    .await.map_err(orm_err)?;
+    Ok(())
 }
 
 async fn locked_user_version_keys(

@@ -13,10 +13,10 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
-use emby_app::media_cleanup::ContentDeletion;
+use emby_app::media_cleanup::{ContentDeletion, DeletionAction};
 impl axum::extract::FromRef<ApiState> for ContentDeletion {
     fn from_ref(state: &ApiState) -> Self {
-        Self::new(state.inner.clone())
+        Self::new(&state.inner)
     }
 }
 use serde::Deserialize;
@@ -28,7 +28,9 @@ pub(super) async fn delete_item(
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     let uid = parse_item_resource_id(&id)?;
-    deletion.delete(auth.user_id, auth.is_admin, uid).await?;
+    deletion
+        .execute(auth.user_id, auth.is_admin, DeletionAction::Item(uid))
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -49,7 +51,14 @@ pub(super) async fn delete_item_version(
     Query(q): Query<DeleteVersionQuery>,
 ) -> ApiResult<impl IntoResponse> {
     deletion
-        .version(auth.user_id, parse_media_id(&id), q.delete_parent)
+        .execute(
+            auth.user_id,
+            auth.is_admin,
+            DeletionAction::Version {
+                id: parse_media_id(&id),
+                delete_parent: q.delete_parent,
+            },
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -61,7 +70,7 @@ pub(super) async fn get_delete_info(
 ) -> ApiResult<impl IntoResponse> {
     let uid = parse_media_id(&id);
     let paths = deletion
-        .paths(auth.user_id, uid)
+        .execute(auth.user_id, auth.is_admin, DeletionAction::Preview(uid))
         .await?
         .ok_or_else(emby_object_ref_error)?;
     Ok(Json(json!({ "Paths": paths })))
@@ -75,9 +84,9 @@ pub(super) async fn bulk_delete_items(
     Query(q): Query<BulkMediaIdsQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let ids = csv_media_ids(q.ids.as_deref())?;
-    for id in ids {
-        deletion.delete(auth.user_id, auth.is_admin, id).await?;
-    }
+    deletion
+        .delete_items(auth.user_id, auth.is_admin, &ids)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -109,8 +118,8 @@ pub(super) async fn bulk_delete_items_post(
             })
             .collect::<ApiResult<Vec<_>>>()?
     };
-    for id in ids {
-        deletion.delete(auth.user_id, auth.is_admin, id).await?;
-    }
+    deletion
+        .delete_items(auth.user_id, auth.is_admin, &ids)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }

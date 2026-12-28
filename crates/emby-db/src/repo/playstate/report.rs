@@ -1,0 +1,243 @@
+//! Commit the synchronous effects of a single accepted playback report.
+use super::local::{
+    normalized_playback_state, record_playback_progress_on, record_playback_started_on,
+};
+use crate::{
+    DbError, DbResult, DbTransaction, PgPool, begin_tx,
+    entities::sessions::{Column, Entity as Sessions},
+    orm::orm_err,
+    repo::{
+        activity, locks::pin_users_ordered,
+        user_data_key::resolve_single_version_data_key_locked_in_tx,
+    },
+};
+use chrono::{DateTime, Utc};
+use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, sea_query::Expr};
+use serde_json::Value;
+use uuid::Uuid;
+
+pub struct ReportWrite<'a> {
+    pub session_id: &'a str,
+    pub item_id: i64,
+    pub now_playing: NowPlaying<'a>,
+    pub history: Option<HistoryWrite>,
+    pub activity: Option<PlaybackActivity>,
+}
+
+pub enum NowPlaying<'a> {
+    Start {
+        position: Option<i64>,
+        capabilities: Option<&'a Value>,
+    },
+    Stop {
+        capabilities: Option<&'a Value>,
+    },
+    Progress {
+        /// None preserves both fields. Some(None) assigns the item without a position.
+        replace: Option<Option<i64>>,
+        capabilities: Option<&'a Value>,
+    },
+}
+
+pub enum HistoryWrite {
+    Start {
+        user_id: Uuid,
+        at: DateTime<Utc>,
+    },
+    Progress {
+        user_id: Uuid,
+        position: i64,
+        duration: Option<i64>,
+        completed: Option<bool>,
+        at: DateTime<Utc>,
+    },
+}
+
+pub struct PlaybackActivity {
+    pub name: String,
+    pub log_type: &'static str,
+    pub user_id: Uuid,
+}
+
+struct HistoryChange {
+    user_id: Uuid,
+    at: DateTime<Utc>,
+    // Only a Start increments play count. Progress carries the normalized
+    // (position, played) pair used by both single and batch persistence.
+    progress: Option<(i64, bool)>,
+}
+
+impl HistoryWrite {
+    fn prepare(self) -> Option<HistoryChange> {
+        let (user_id, at, progress) = match self {
+            Self::Start { user_id, at } => (user_id, at, None),
+            Self::Progress {
+                user_id,
+                position,
+                duration,
+                completed,
+                at,
+            } => (
+                user_id,
+                at,
+                Some(normalized_playback_state(position, duration, completed)?),
+            ),
+        };
+        Some(HistoryChange {
+            user_id,
+            at,
+            progress,
+        })
+    }
+}
+
+impl NowPlaying<'_> {
+    fn is_empty(&self) -> bool {
+        matches!(
+            self,
+            Self::Progress {
+                replace: None,
+                capabilities: None
+            }
+        )
+    }
+
+    async fn apply(self, tx: &DbTransaction, session_id: &str, item_id: i64) -> DbResult<bool> {
+        if self.is_empty() {
+            return Ok(false);
+        }
+        let mut update = Sessions::update_many().filter(Column::Id.eq(session_id));
+        let (replacement, capabilities) = match self {
+            Self::Start {
+                position,
+                capabilities,
+            } => (Some((Some(item_id), position)), capabilities),
+            Self::Progress {
+                replace,
+                capabilities,
+            } => (
+                replace.map(|position| (Some(item_id), position)),
+                capabilities,
+            ),
+            Self::Stop { capabilities } => {
+                // A delayed stop must never clear the next item's queue or player state.
+                update = update.filter(
+                    Condition::any()
+                        .add(Column::NowPlayingItemId.is_null())
+                        .add(Column::NowPlayingItemId.eq(item_id)),
+                );
+                (Some((None, None)), capabilities)
+            }
+        };
+        if let Some((item, position)) = replacement {
+            update = update
+                .col_expr(Column::NowPlayingItemId, Expr::val(item))
+                .col_expr(Column::NowPlayingPositionTicks, Expr::val(position))
+                .col_expr(Column::LastActivityDate, Expr::current_timestamp());
+        }
+        if let Some(caps) = capabilities {
+            update = update.col_expr(Column::Capabilities, Expr::val(caps.clone()));
+        }
+        Ok(update.exec(tx.conn()).await.map_err(orm_err)?.rows_affected > 0)
+    }
+}
+
+/// Returns whether the session row changed. API keys may have no session row,
+/// and a delegated history owner need not be the authenticated session owner.
+pub async fn commit_report(pool: &PgPool, report: ReportWrite<'_>) -> DbResult<bool> {
+    let ReportWrite {
+        session_id,
+        item_id,
+        now_playing,
+        history,
+        activity,
+    } = report;
+    let history = history.and_then(HistoryWrite::prepare);
+    if now_playing.is_empty() && history.is_none() && activity.is_none() {
+        return Ok(false);
+    }
+    let tx = begin_tx(pool).await?;
+    // Follow the batch writer's lock order: version, entity, users, history.
+    // Pin activity owners before touching sessions to avoid inverting login
+    // and user-deletion transactions, which take the user lock first.
+    let key = if history.is_some() {
+        resolve_single_version_data_key_locked_in_tx(&tx, item_id).await?
+    } else {
+        None
+    };
+    let history = history.zip(key);
+    let users: Vec<_> = history
+        .iter()
+        .map(|(change, _)| change.user_id)
+        .chain(activity.iter().map(|event| event.user_id))
+        .collect();
+    let pinned = pin_users_ordered(tx.conn(), &users).await?;
+    if let Some(missing) = users.iter().find(|user| !pinned.contains(user)) {
+        return Err(DbError::NotFound(format!("User {missing} not found")));
+    }
+    if let Some((change, key)) = history {
+        match change.progress {
+            Some((position, played)) => {
+                record_playback_progress_on(
+                    tx.conn(),
+                    change.user_id,
+                    key,
+                    position,
+                    played,
+                    change.at,
+                )
+                .await?;
+            }
+            None => record_playback_started_on(tx.conn(), change.user_id, key, change.at).await?,
+        }
+    }
+    let updated = now_playing.apply(&tx, session_id, item_id).await?;
+    if let Some(event) = activity {
+        activity::insert_tx(
+            &tx,
+            &event.name,
+            event.log_type,
+            Some(event.user_id),
+            Some(item_id),
+            "Info",
+            None,
+            None,
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn empty_or_non_resumable_heartbeats_never_open_a_transaction() {
+        let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        pool.close().await;
+        for history in [
+            None,
+            Some(HistoryWrite::Progress {
+                user_id: Uuid::new_v4(),
+                position: 1,
+                duration: Some(72_000_000_000),
+                completed: None,
+                at: DateTime::UNIX_EPOCH,
+            }),
+        ] {
+            let report = ReportWrite {
+                session_id: "session",
+                item_id: 7,
+                now_playing: NowPlaying::Progress {
+                    replace: None,
+                    capabilities: None,
+                },
+                history,
+                activity: None,
+            };
+            assert!(!commit_report(&pool, report).await.unwrap());
+        }
+    }
+}

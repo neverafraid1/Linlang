@@ -33,7 +33,7 @@ pub async fn delete(pool: &PgPool, id: i64) -> DbResult<DeletedMediaCleanup> {
 /// being no surviving version.  Keeping all three deletion stages in the same
 /// transaction avoids both per-file commits and transient orphan rows.
 pub async fn delete_many(pool: &PgPool, ids: &[i64]) -> DbResult<DeletedMediaCleanup> {
-    delete_candidates(&orm_db(pool), ids, None, None).await
+    delete_candidates(&orm_db(pool), ids, None).await
 }
 
 /// Only reconcile paths that still match the scanner's snapshot after locking.
@@ -47,22 +47,45 @@ pub async fn delete_many_matching_paths(
         .iter()
         .map(|(id, path)| (*id, Some(path.as_str())))
         .collect();
-    delete_candidates(&orm_db(pool), &ids, Some(&paths), None).await
+    delete_candidates(&orm_db(pool), &ids, Some(&paths)).await
 }
 
-/// A user deletion includes pathless folders. Unlike scanner reconciliation,
-/// a changed path or library invalidates the operation for the entire group.
-pub async fn delete_planned_versions(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemovalScope {
+    Version(i64),
+    Tree { root: i64, entity_id: i64 },
+    Group(i64),
+}
+
+/// All DB mutations have been checked and executed in the transaction.
+/// Dropping before commit rolls back the catalog if a filesystem operation fails.
+pub struct StagedDeletion {
+    tx: DatabaseTransaction,
+    cleanup: DeletedMediaCleanup,
+}
+
+impl StagedDeletion {
+    pub async fn commit(self) -> DbResult<DeletedMediaCleanup> {
+        self.tx.commit().await.map_err(orm_err)?;
+        Ok(self.cleanup)
+    }
+}
+
+pub async fn stage_planned_versions(
     pool: &PgPool,
-    library_id: i64,
+    library: &crate::models::LibraryRow,
     versions: &[(i64, Option<String>)],
-) -> DbResult<DeletedMediaCleanup> {
+    scope: RemovalScope,
+) -> DbResult<StagedDeletion> {
     let ids: Vec<_> = versions.iter().map(|v| v.0).collect();
+    if ids.is_empty() {
+        return Err(DbError::Conflict("Media no longer exists".into()));
+    }
     let paths = versions
         .iter()
         .map(|(id, path)| (*id, path.as_deref()))
         .collect();
-    delete_candidates(&orm_db(pool), &ids, Some(&paths), Some(library_id)).await
+    stage_candidates(&orm_db(pool), &ids, Some(&paths), Some((library, scope))).await
 }
 
 type ExpectedPaths<'a> = HashSet<(i64, Option<&'a str>)>;
@@ -71,30 +94,77 @@ async fn delete_candidates(
     db: &DatabaseConnection,
     ids: &[i64],
     paths: Option<&ExpectedPaths<'_>>,
-    library_id: Option<i64>,
 ) -> DbResult<DeletedMediaCleanup> {
     if ids.is_empty() {
         return Ok(DeletedMediaCleanup::default());
     }
+    stage_candidates(db, ids, paths, None).await?.commit().await
+}
+
+async fn stage_candidates(
+    db: &DatabaseConnection,
+    ids: &[i64],
+    paths: Option<&ExpectedPaths<'_>>,
+    expected: Option<(&crate::models::LibraryRow, RemovalScope)>,
+) -> DbResult<StagedDeletion> {
     loop {
         let tx = db.begin().await.map_err(orm_err)?;
-        pin_version_libraries(&tx, ids, None).await?;
+        if let Some((library, _)) = expected {
+            // Pin the destructive policy before version, presentation and entity locks.
+            let current = crate::entities::libraries::Entity::find_by_id(library.id)
+                .lock_shared()
+                .one(&tx)
+                .await
+                .map_err(orm_err)?;
+            if current
+                .is_none_or(|row| row.paths != library.paths || row.options != library.options)
+            {
+                return Err(DbError::Conflict("Library changed during deletion".into()));
+            }
+        } else {
+            pin_version_libraries(&tx, ids, None).await?;
+        }
         let deletion = lock_deletion_versions(&tx, ids, paths, &[]).await?;
-        if let Some(library) = library_id
+        if let Some((library, _)) = expected
             && (deletion.targets.len() != ids.len()
-                || deletion.versions.iter().any(|v| v.library_id != library))
+                || deletion.versions.iter().any(|v| v.library_id != library.id))
         {
-            return Err(crate::DbError::Conflict(
-                "Media changed during deletion".into(),
-            ));
+            return Err(DbError::Conflict("Media changed during deletion".into()));
         }
         if !deletion.lock_parents(&tx, None, Vec::new()).await? {
             tx.rollback().await.map_err(orm_err)?;
             continue;
         }
+        if let Some((library, scope)) = expected {
+            let same_members = match scope {
+                RemovalScope::Version(entity_id) => {
+                    ids.len() == 1 && deletion.targets[0].1 == entity_id
+                }
+                RemovalScope::Group(entity_id) => {
+                    deletion.versions.len() == ids.len()
+                        && deletion
+                            .versions
+                            .iter()
+                            .all(|row| row.entity_id == entity_id)
+                }
+                RemovalScope::Tree { root, entity_id } => {
+                    let mut query = crate::repo::items::lookup::item_tree(root);
+                    query
+                        .column((MediaVersions, VerCol::Id))
+                        .and_where(VerCol::LibraryId.eq(library.id))
+                        .order_by((MediaVersions, VerCol::Id), Order::Asc);
+                    deletion.targets.contains(&(root, entity_id))
+                        && fetch_values::<i64>(&tx, &query).await? == ids
+                }
+            };
+            if !same_members {
+                return Err(DbError::Conflict(
+                    "Media group changed during deletion".into(),
+                ));
+            }
+        }
         let cleanup = deletion.execute(&tx).await?;
-        tx.commit().await.map_err(orm_err)?;
-        return Ok(cleanup);
+        return Ok(StagedDeletion { tx, cleanup });
     }
 }
 

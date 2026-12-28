@@ -74,7 +74,7 @@ docker build --build-arg BUILD_MODE=debug \
   -t ghcr.io/neverafraid1/linlang:latest .
 ```
 
-贡献规范见根目录 `AGENTS.md`。
+工程宪法见 [`docs/engineering-constitution.md`](./engineering-constitution.md)，贡献规范见根目录 `AGENTS.md`。
 
 ## 封面字体与授权文件
 

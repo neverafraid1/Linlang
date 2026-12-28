@@ -12,9 +12,10 @@ use super::{
     invalidate_version_media_info, probe_metadata, remove_deleted_media_cache,
     resolve_tv_episode_hierarchy,
 };
-use crate::media_parser::*;
 use crate::metadata_queue::*;
 use crate::mount_guard::ScanReadError;
+use crate::scan_source::*;
+use emby_scanner::naming::*;
 
 pub(super) struct ScanIngestion {
     // A sorted vector avoids retaining an additional hash table for full scans.

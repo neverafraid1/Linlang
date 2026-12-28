@@ -11,10 +11,10 @@
 
 mod clouddrive_bridge;
 mod discovery;
-mod media_parser;
 mod metadata_queue;
 mod metadata_resume;
 mod mount_guard;
+mod scan_source;
 mod scanner_service;
 mod task_adapters;
 mod workers;

@@ -1,5 +1,38 @@
 use super::*;
 
+#[tokio::test]
+async fn manual_refresh_shares_movie_companions_only_across_versions() -> ApiResult<()> {
+    let dir = tempfile::tempdir()?;
+    let file = |name: &str| dir.path().join(name);
+    for name in [
+        "Film.1080p.mkv",
+        "Film.2160p.mkv",
+        "movie.nfo",
+        "poster.jpg",
+        "Film.1080p.nfo",
+    ] {
+        tokio::fs::write(file(name), []).await?;
+    }
+    let cache = DirCompanionCache::default();
+    for (name, nfo) in [
+        ("Film.1080p.mkv", "Film.1080p.nfo"),
+        ("Film.2160p.mkv", "movie.nfo"),
+    ] {
+        let result = companion_metadata_files_cached(Some(&file(name)), "Movie", &cache).await?;
+        assert_eq!(result, (Some(file(nfo)), vec![file("poster.jpg")]));
+    }
+    assert_eq!(cache.lock().await.len(), 1);
+    tokio::fs::write(file("Other.mkv"), []).await?;
+    let result = companion_metadata_files_cached(
+        Some(&file("Film.2160p.mkv")),
+        "Movie",
+        &DirCompanionCache::default(),
+    )
+    .await?;
+    assert_eq!(result, (None, Vec::new()));
+    Ok(())
+}
+
 #[test]
 fn person_remote_search_omits_movie_only_fields() {
     let result = MetadataSearchResult {

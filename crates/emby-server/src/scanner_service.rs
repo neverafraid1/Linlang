@@ -28,7 +28,6 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
-use crate::media_parser::*;
 use crate::metadata_queue::*;
 use crate::mount_guard::*;
 use crate::workers::{
@@ -36,6 +35,7 @@ use crate::workers::{
     flush_deleted_media_events, record_deleted_media_event, start_deleted_media_refresher,
     wait_for_shutdown,
 };
+use emby_scanner::naming::*;
 use hierarchy::{ResolvedTvHierarchy, TvScanHierarchyCache, resolve_tv_episode_hierarchy};
 use ingestion::ScanIngestion;
 

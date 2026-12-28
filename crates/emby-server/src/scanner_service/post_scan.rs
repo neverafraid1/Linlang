@@ -17,9 +17,9 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use super::{LibraryScan, ScanChanges, scan_is_cancelled};
-use crate::media_parser::media_info_requires_background_probe;
 use crate::metadata_queue::{MetadataPlan, MetadataWork, ProbePlan, QueuedMetadataItem};
 use crate::mount_guard::library_option_bool;
+use crate::scan_source::media_info_requires_background_probe;
 use crate::{intro_detection, video_previews};
 
 const POST_SCAN_LOAD_CHUNK: usize = 256;

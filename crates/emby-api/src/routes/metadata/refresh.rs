@@ -416,31 +416,23 @@ pub(super) async fn item_library_options(
 }
 
 pub(super) type DirCompanionCache =
-    Arc<tokio::sync::Mutex<std::collections::HashMap<PathBuf, Arc<CachedDirCompanions>>>>;
-
-pub(super) struct CachedDirCompanions {
-    index: CompanionIndex,
-    media_file_count: usize,
-}
+    Arc<tokio::sync::Mutex<std::collections::HashMap<PathBuf, Arc<CompanionIndex>>>>;
 
 async fn load_dir_companions(
     dir: &FsPath,
     cache: &DirCompanionCache,
-) -> ApiResult<Arc<CachedDirCompanions>> {
+) -> ApiResult<Arc<CompanionIndex>> {
     if let Some(existing) = cache.lock().await.get(dir).cloned() {
         return Ok(existing);
     }
 
     let mut paths = Vec::new();
-    let mut media_file_count = 0usize;
+    let mut media = Vec::new();
 
     let mut entries = match tokio::fs::read_dir(dir).await {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let empty = Arc::new(CachedDirCompanions {
-                index: CompanionIndex::new(paths),
-                media_file_count,
-            });
+            let empty = Arc::new(CompanionIndex::for_directory(&media, paths));
             cache
                 .lock()
                 .await
@@ -466,10 +458,11 @@ async fn load_dir_companions(
         let path = entry.path();
         let is_file = match entry.file_type().await {
             Ok(ft) if ft.is_file() => true,
-            Ok(ft) if ft.is_symlink() => tokio::fs::metadata(&path)
-                .await
-                .map(|m| m.is_file())
-                .unwrap_or(false),
+            Ok(ft) if ft.is_symlink() => match tokio::fs::metadata(&path).await {
+                Ok(metadata) => metadata.is_file(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(ApiError::IoError(error)),
+            },
             Ok(_) => false,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
@@ -483,7 +476,7 @@ async fn load_dir_companions(
             continue;
         }
         if emby_scanner::formats::is_media_file(&path) {
-            media_file_count += 1;
+            media.push(path);
             continue;
         }
         if emby_scanner::formats::is_nfo_file(&path) || emby_scanner::formats::is_image_file(&path)
@@ -492,10 +485,7 @@ async fn load_dir_companions(
         }
     }
 
-    let listing = Arc::new(CachedDirCompanions {
-        index: CompanionIndex::new(paths),
-        media_file_count,
-    });
+    let listing = Arc::new(CompanionIndex::for_directory(&media, paths));
     cache
         .lock()
         .await
@@ -536,34 +526,12 @@ pub(super) async fn companion_metadata_files_cached(
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or_default()
-            .to_ascii_lowercase();
+            .to_owned();
         (parent, stem)
     };
 
     let listing = load_dir_companions(dir, cache).await?;
-    let nfo_path = match item_type {
-        // Episodes MUST ONLY consume their own episode-stem NFO; binding
-        // `tvshow.nfo` or `season.nfo` would corrupt episode metadata and
-        // collapse multiple episodes onto one entity.
-        "Episode" => listing.index.nfo(&media_stem),
-        "Series" => listing.index.nfo("tvshow"),
-        "Season" => listing.index.nfo("season"),
-        _ => listing.index.nfo(&media_stem).or_else(|| {
-            (listing.media_file_count <= 1)
-                .then(|| listing.index.nfo("movie"))
-                .flatten()
-        }),
-    };
-
-    let allow_shared_dir_images = match item_type {
-        "Episode" => false,
-        "Series" | "Season" => true,
-        _ => listing.media_file_count <= 1,
-    };
-    let image_paths = listing
-        .index
-        .refresh_images(&media_stem, allow_shared_dir_images);
-    Ok((nfo_path, image_paths))
+    Ok(listing.refresh_metadata(&media_stem, item_type))
 }
 
 pub(super) async fn refresh_collection(

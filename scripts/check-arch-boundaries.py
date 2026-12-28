@@ -918,7 +918,7 @@ DB_TASK_POLICY = {
 }
 SERVER_ENGINES = {
     "scanner_service", "workers", "task_adapters", "clouddrive_bridge", "discovery",
-    "episode_catch_up", "intro_detection", "media_analysis", "media_parser", "metadata_queue",
+    "episode_catch_up", "intro_detection", "media_analysis", "media_parser", "scan_source", "metadata_queue",
     "metadata_resume", "mount_guard", "video_previews", "scheduled_tasks",
 }
 

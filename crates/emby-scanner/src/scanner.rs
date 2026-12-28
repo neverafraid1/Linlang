@@ -469,17 +469,9 @@ async fn emit_discovered_directory_items(
     if media_files.is_empty() {
         return true;
     }
-    let single_media_in_dir = media_files.len() == 1;
-    let directory_movie_nfo_is_shared = directory_contains_one_movie(&media_files);
-    let companion_index = CompanionIndex::new(companion_files);
+    let companion_index = CompanionIndex::for_directory(&media_files, companion_files);
     for media_path in media_files {
-        let item = build_discovered_item(
-            dir,
-            media_path,
-            &companion_index,
-            single_media_in_dir,
-            directory_movie_nfo_is_shared,
-        );
+        let item = build_discovered_item(dir, media_path, &companion_index);
         if sender.send(item).await.is_err() {
             return false;
         }
@@ -626,8 +618,6 @@ fn build_discovered_item(
     dir: &Path,
     media_path: PathBuf,
     companion_index: &CompanionIndex,
-    single_media_in_dir: bool,
-    directory_movie_nfo_is_shared: bool,
 ) -> DiscoveredItem {
     let stem = media_path
         .file_stem()
@@ -635,20 +625,8 @@ fn build_discovered_item(
         .unwrap_or("");
 
     let normalized_stem = stem.to_ascii_lowercase();
-    let nfo_path = companion_index
-        .nfo_by_stem
-        .get(&normalized_stem)
-        .or_else(|| {
-            // A movie.nfo describes the movie directory, not an individual
-            // release file. Keep it attached when the directory contains
-            // multiple versions of the same movie. Never attach tvshow.nfo
-            // or season.nfo to an episode file; those belong strictly to
-            // synthetic Series/Season folders.
-            directory_movie_nfo_is_shared
-                .then(|| companion_index.nfo_by_stem.get("movie"))
-                .flatten()
-        })
-        .cloned();
+    let episode = is_tv_episode_in_directory(dir, stem, companion_index);
+    let (nfo_path, image_paths) = companion_index.file_metadata(&normalized_stem, episode, false);
 
     let mut subtitle_paths = companion_index
         .subtitles_by_stem
@@ -663,10 +641,6 @@ fn build_discovered_item(
     ));
     subtitle_paths.sort_unstable();
     subtitle_paths.dedup();
-
-    let shared = (single_media_in_dir || directory_movie_nfo_is_shared)
-        && !is_tv_episode_in_directory(dir, stem, companion_index);
-    let image_paths = companion_index.images_for(&normalized_stem, shared, false);
 
     let file_name_lower = media_path
         .file_name()
@@ -777,28 +751,11 @@ fn is_tv_episode_in_directory(dir: &Path, media_stem: &str, companions: &Compani
     if companions.nfo_by_stem.contains_key("movie") {
         return false;
     }
-    is_season_directory_path(dir) || looks_like_episode_stem(media_stem)
-}
-
-fn is_season_directory_path(dir: &Path) -> bool {
-    static SEASON_DIR_RE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?ix)^(?:
-                (?:
-                    season[\s._-]*[0-9]{1,4}
-                    |第[\s._-]*[0-9一二三四五六七八九十百零〇两兩]+[\s._-]*季
-                )(?:[\s._-]+.*|[(（][0-9]+[)）])?
-                |s[0-9]{1,4}
-            )$",
-        )
-        .ok()
-    });
-    let Some(name) = dir.file_name().and_then(|n| n.to_str()).map(str::trim) else {
-        return false;
-    };
-    name.eq_ignore_ascii_case("special")
-        || name.eq_ignore_ascii_case("specials")
-        || SEASON_DIR_RE.as_ref().is_some_and(|re| re.is_match(name))
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(crate::naming::parse_season_directory)
+        .is_some()
+        || looks_like_episode_stem(media_stem)
 }
 
 fn looks_like_episode_stem(stem: &str) -> bool {
@@ -839,6 +796,7 @@ fn is_mediainfo_sidecar_file(path: &Path) -> bool {
 }
 
 pub struct CompanionIndex {
+    one_movie: bool,
     nfo_by_stem: HashMap<String, PathBuf>,
     subtitles_by_stem: BTreeMap<String, Vec<PathBuf>>,
     images_by_stem: BTreeMap<String, Vec<PathBuf>>,
@@ -846,8 +804,9 @@ pub struct CompanionIndex {
 }
 
 impl CompanionIndex {
-    pub fn new(paths: Vec<PathBuf>) -> Self {
+    pub fn for_directory(media: &[PathBuf], paths: Vec<PathBuf>) -> Self {
         let mut index = Self {
+            one_movie: directory_contains_one_movie(media),
             nfo_by_stem: HashMap::new(),
             subtitles_by_stem: BTreeMap::new(),
             images_by_stem: BTreeMap::new(),
@@ -882,9 +841,28 @@ impl CompanionIndex {
         self.nfo_by_stem.get(&stem.to_ascii_lowercase()).cloned()
     }
 
-    /// Manual refresh accepts custom artwork suffixes and folder-specific aliases.
-    pub fn refresh_images(&self, stem: &str, shared: bool) -> Vec<PathBuf> {
-        self.images_for(&stem.to_ascii_lowercase(), shared, true)
+    /// A folder NFO or poster belongs to the film, including all its versions.
+    /// Episodes consume only companions named after the episode file.
+    fn file_metadata(
+        &self,
+        stem: &str,
+        episode: bool,
+        manual: bool,
+    ) -> (Option<PathBuf>, Vec<PathBuf>) {
+        let shared = self.one_movie && !episode;
+        let nfo = self
+            .nfo(stem)
+            .or_else(|| shared.then(|| self.nfo("movie")).flatten());
+        (nfo, self.images_for(stem, shared, manual))
+    }
+
+    /// Manual refresh knows the stored type and additionally accepts custom image suffixes.
+    pub fn refresh_metadata(&self, stem: &str, item_type: &str) -> (Option<PathBuf>, Vec<PathBuf>) {
+        match item_type {
+            "Series" => (self.nfo("tvshow"), self.images_for("", true, true)),
+            "Season" => (self.nfo("season"), self.images_for("", true, true)),
+            _ => self.file_metadata(&stem.to_ascii_lowercase(), item_type == "Episode", true),
+        }
     }
 
     fn images_for(&self, stem: &str, shared: bool, manual: bool) -> Vec<PathBuf> {
@@ -917,71 +895,30 @@ impl CompanionIndex {
 }
 
 fn directory_contains_one_movie(media_files: &[PathBuf]) -> bool {
-    let Some(identities) = media_files
-        .iter()
-        .map(|path| {
-            path.file_stem()
-                .and_then(|stem| stem.to_str())
-                .map(canonical_version_stem)
-        })
-        .collect::<Option<Vec<_>>>()
-    else {
+    use emby_core::media_name::{
+        extract_provider_ids_from_text, is_movie_segment, movie_release_signature,
+    };
+    let [first, rest @ ..] = media_files else {
         return false;
     };
-    let mut identities = identities.into_iter();
-    let Some(first) = identities.next() else {
+    if rest.is_empty() {
+        return true;
+    }
+    // Never discard a conflicting year, provider tag or part number when
+    // deciding whether the directory poster may be applied to every file.
+    let identity = |path: &Path| {
+        let stem = path.file_stem()?.to_str()?;
+        if is_movie_segment(stem) {
+            return None;
+        }
+        let signature = movie_release_signature(stem);
+        (!signature.0.is_empty()).then(|| (signature, extract_provider_ids_from_text(stem)))
+    };
+    let Some(expected) = identity(first) else {
         return false;
     };
-    !first.is_empty() && identities.all(|identity| identity == first)
-}
-
-fn canonical_version_stem(stem: &str) -> String {
-    let tokens: Vec<String> = stem
-        .split(|character: char| !character.is_alphanumeric())
-        .filter(|token| !token.is_empty())
-        .map(str::to_lowercase)
-        .collect();
-    let end = tokens
-        .iter()
-        .position(|token| is_version_marker(token))
-        .unwrap_or(tokens.len());
-    tokens[..end].join(" ")
-}
-
-fn is_version_marker(token: &str) -> bool {
-    matches!(
-        token,
-        "4k" | "8k"
-            | "uhd"
-            | "hdr"
-            | "hdr10"
-            | "dv"
-            | "dovi"
-            | "dolbyvision"
-            | "bluray"
-            | "bdrip"
-            | "bdremux"
-            | "remux"
-            | "web"
-            | "webdl"
-            | "webrip"
-            | "hdtv"
-            | "x264"
-            | "x265"
-            | "h264"
-            | "h265"
-            | "hevc"
-            | "av1"
-            | "directors"
-            | "director"
-            | "theatrical"
-            | "extended"
-    ) || token.strip_suffix('p').is_some_and(|height| {
-        matches!(
-            height,
-            "480" | "576" | "720" | "1080" | "1440" | "2160" | "4320"
-        )
-    })
+    rest.iter()
+        .all(|file| identity(file).as_ref() == Some(&expected))
 }
 
 fn companions_with_prefix<F>(
@@ -1074,6 +1011,30 @@ mod tests {
     }
 
     #[test]
+    fn shared_movie_companions_require_one_release_for_scan_and_refresh() {
+        for (first, second, shared) in [
+            ("Dune (2021) - 1080p", "Dune (2021) - 4K", true),
+            ("Dune (2021)", "Dune (1984)", false),
+            ("Film.1080p {tmdb-1}", "Film.2160p {tmdb-2}", false),
+            ("Movie.Part1", "Movie.Part2", false),
+            ("Film.1080p", "Different.2160p", false),
+        ] {
+            let media = [first, second].map(|stem| PathBuf::from(format!("{stem}.mkv")));
+            let index = CompanionIndex::for_directory(
+                &media,
+                vec!["movie.nfo".into(), "poster.jpg".into()],
+            );
+            for (path, stem) in media.into_iter().zip([first, second]) {
+                let scanned = build_discovered_item(Path::new("."), path, &index);
+                let refreshed = index.refresh_metadata(stem, "Movie");
+                assert_eq!(refreshed.0.is_some(), shared, "{stem}");
+                assert_eq!(!refreshed.1.is_empty(), shared, "{stem}");
+                assert_eq!((scanned.nfo_path, scanned.image_paths), refreshed, "{stem}");
+            }
+        }
+    }
+
+    #[test]
     fn hidden_detection() {
         assert!(is_hidden(Path::new("/media/.hidden")));
         assert!(!is_hidden(Path::new("/media/movie")));
@@ -1082,7 +1043,8 @@ mod tests {
 
     #[test]
     fn manual_refresh_keeps_episode_artwork_separate_from_shared_folder_art() {
-        let index = CompanionIndex::new(
+        let index = CompanionIndex::for_directory(
+            &[PathBuf::from("ep01.mkv")],
             [
                 "EP01.NFO",
                 "EP01.custom.jpg",
@@ -1097,11 +1059,11 @@ mod tests {
         assert_eq!(index.nfo("ep01"), Some(PathBuf::from("EP01.NFO")));
         assert_eq!(index.nfo("ep02"), None);
         assert_eq!(
-            index.refresh_images("ep01", false),
+            index.refresh_metadata("ep01", "Episode").1,
             [PathBuf::from("EP01.custom.jpg")]
         );
         assert_eq!(
-            index.refresh_images("ep02", true),
+            index.refresh_metadata("", "Series").1,
             [PathBuf::from("folder.png")]
         );
         let poster = Path::new("Season01-poster.tbn");
@@ -1111,7 +1073,8 @@ mod tests {
 
     #[test]
     fn subtitle_companion_matching_is_case_insensitive_and_boundary_aware() {
-        let index = CompanionIndex::new(
+        let index = CompanionIndex::for_directory(
+            &[],
             [
                 "movie.en.srt",
                 "电影.zh-CN.srt",
@@ -1125,7 +1088,7 @@ mod tests {
             ("Movie.mkv", "movie.en.srt"),
             ("电影.mkv", "电影.zh-CN.srt"),
         ] {
-            let item = build_discovered_item(Path::new("."), media.into(), &index, false, false);
+            let item = build_discovered_item(Path::new("."), media.into(), &index);
             assert_eq!(item.subtitle_paths, [PathBuf::from(expected)]);
         }
     }
@@ -1682,7 +1645,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let root = temp_dir.path();
 
-        // 1. Movie folder starting with "S-21 ..." without movie.nfo must NOT match SEASON_DIR_RE.
+        // 1. Movie folder starting with "S-21 ..." without movie.nfo must not be treated as a season.
         let s21_dir = root.join("S-21 The Khmer Rouge Killing Machine (2003)");
         std::fs::create_dir_all(&s21_dir).unwrap();
         std::fs::write(

@@ -5,11 +5,13 @@ use std::path::Path;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use super::*;
-use crate::media_parser::*;
 use crate::metadata_queue::*;
 use crate::mount_guard::*;
+use crate::scan_source::*;
 use crate::scanner_service::*;
 use crate::workers::*;
+use emby_scanner::naming::*;
+use emby_scanner::provider_ids::{movie_release_signature, replace_separator_dots};
 
 #[test]
 fn redacting_broadcast_writer_redacts_secrets_before_broadcast() -> anyhow::Result<()> {

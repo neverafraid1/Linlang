@@ -12,18 +12,16 @@ use axum::{
     routing::{get, post},
 };
 use emby_app::clouddrive::{CloudDriveObserver, local_media_path};
-use emby_app::direct_link::{
-    CONFIG_UNAVAILABLE, DirectLinkContext, DirectLinkLoadFailure, DirectLinkRequestType,
-    ResolvedDirectLink,
-};
-pub use emby_app::direct_link::{DIRECT_LINK_SETTING_KEY, DirectLinkConfig};
 use emby_db::models::MediaItemRow;
-use emby_db::repo::{settings, users::get_name_by_id};
+use emby_db::repo::users::get_name_by_id;
 use emby_dto::admin::{
     DirectLinkCacheClearResult, DirectLinkConfigView, DirectLinkLogEntry, DirectLinkNetworkPolicy,
     DirectLinkTestRequest, DirectLinkTestResult, UpdateDirectLinkConfigPayload,
 };
 use emby_playback::delivery::{DeliveryPlan, DirectPlay};
+use emby_playback::direct_link::{
+    CONFIG_UNAVAILABLE, DirectLinkContext, DirectLinkRequestType, ResolvedDirectLink,
+};
 
 use crate::middleware::auth::{AuthenticatedUser, header_value};
 use crate::resource_ids::parse_media_id;
@@ -46,51 +44,12 @@ pub fn router() -> Router<ApiState> {
         .route("/Linlang/DirectLink/Cache/Clear", post(clear_cache))
 }
 
-// Retry under the same lock as updates. A delayed read must never replace a newer save.
-async fn reload_if_failed_locked(
-    state: &ApiState,
-    read: impl Future<Output = emby_db::DbResult<Option<String>>>,
-) -> Result<(), DirectLinkLoadFailure> {
-    if state.direct_link.load_failure().is_none() {
-        return Ok(());
-    }
-    match read.await {
-        Ok(raw) => state
-            .direct_link
-            .apply_persisted(raw.as_deref())
-            .map_err(|_| DirectLinkLoadFailure::MalformedJson),
-        Err(_) => {
-            let failure = DirectLinkLoadFailure::DatabaseUnavailable;
-            state.direct_link.mark_load_failed(failure);
-            Err(failure)
-        }
-    }
-}
-
-async fn ensure_config_loaded(
-    state: &ApiState,
-    read: impl Future<Output = emby_db::DbResult<Option<String>>>,
-) -> ApiResult<()> {
-    if state.direct_link.load_failure().is_some() {
-        let _guard = state.direct_link_config_update_lock.lock().await;
-        reload_if_failed_locked(state, read)
-            .await
-            .map_err(config_unavailable)?;
-    }
-    Ok(())
-}
-
-fn config_unavailable(failure: DirectLinkLoadFailure) -> ApiError {
-    tracing::error!(?failure, "{CONFIG_UNAVAILABLE}");
-    ApiError::ServiceUnavailable(CONFIG_UNAVAILABLE.into())
-}
-
 async fn get_config(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<Json<DirectLinkConfigView>> {
     require_admin(&auth)?;
-    ensure_config_loaded(&state, settings::get(&state.db, DIRECT_LINK_SETTING_KEY)).await?;
+    state.direct_link.ensure_loaded(&state.db).await?;
     Ok(Json(state.direct_link.config_view()))
 }
 
@@ -100,39 +59,7 @@ async fn update_config(
     Json(patch): Json<UpdateDirectLinkConfigPayload>,
 ) -> ApiResult<Json<DirectLinkConfigView>> {
     require_admin(&auth)?;
-    let _update_guard = state.direct_link_config_update_lock.lock().await;
-    let loaded =
-        reload_if_failed_locked(&state, settings::get(&state.db, DIRECT_LINK_SETTING_KEY)).await;
-    let next = merge_config_update(&state, loaded, patch)?;
-    let serialized = serde_json::to_string(&next).map_err(|error| {
-        ApiError::InternalError(format!("Failed to serialize direct-link config: {error}"))
-    })?;
-    settings::set(&state.db, DIRECT_LINK_SETTING_KEY, &serialized).await?;
-    state.direct_link.apply_config(next);
-    Ok(Json(state.direct_link.config_view()))
-}
-
-fn merge_config_update(
-    state: &ApiState,
-    loaded: Result<(), DirectLinkLoadFailure>,
-    patch: UpdateDirectLinkConfigPayload,
-) -> ApiResult<DirectLinkConfig> {
-    let replacement = patch.enabled == Some(false)
-        || patch
-            .resolver_url
-            .as_deref()
-            .is_some_and(|url| !url.trim().is_empty());
-    let current = match loaded {
-        Ok(()) => state.direct_link.config(),
-        // Never merge a partial credential edit into an unreadable configuration.
-        Err(DirectLinkLoadFailure::MalformedJson) if replacement => DirectLinkConfig::default(),
-        Err(failure) => return Err(config_unavailable(failure)),
-    };
-    let next = current.merge_update(patch)?;
-    if next.library_ids.iter().any(|&id| id <= 0) {
-        return Err(ApiError::ValidationError("Invalid library ID".into()));
-    }
-    Ok(next)
+    Ok(Json(state.direct_link.update(&state.db, patch).await?))
 }
 
 fn parse_request_type(value: Option<&str>) -> ApiResult<DirectLinkRequestType> {
@@ -178,7 +105,7 @@ async fn test_resolve(
     Json(req): Json<DirectLinkTestRequest>,
 ) -> ApiResult<Json<DirectLinkTestResult>> {
     require_admin(&auth)?;
-    ensure_config_loaded(&state, settings::get(&state.db, DIRECT_LINK_SETTING_KEY)).await?;
+    state.direct_link.ensure_loaded(&state.db).await?;
     let request_type = parse_request_type(req.request_type.as_deref())?;
     let (path, item) = test_source(&state, &req).await?;
     let request = DirectLinkRequest {
@@ -268,7 +195,7 @@ pub(crate) async fn try_direct_link_redirect(
     path: &str,
     request: DirectLinkRequest<'_>,
 ) -> Option<Response> {
-    let read = settings::get(&state.db, DIRECT_LINK_SETTING_KEY);
+    let read = state.direct_link.ensure_loaded(&state.db);
     redirect_with_setting(state, auth, item, path, request, read).await
 }
 
@@ -278,10 +205,10 @@ async fn redirect_with_setting(
     item: &MediaItemRow,
     path: &str,
     request: DirectLinkRequest<'_>,
-    read: impl Future<Output = emby_db::DbResult<Option<String>>>,
+    read: impl Future<Output = emby_playback::PlaybackResult<()>>,
 ) -> Option<Response> {
     let context = |network| build_context(auth, Some(item), path, &request, network);
-    if ensure_config_loaded(state, read).await.is_err() {
+    if read.await.is_err() {
         return preparation_error(state, context((None, false)), false, CONFIG_UNAVAILABLE);
     }
     let config = state.direct_link.config();
@@ -418,6 +345,7 @@ mod tests {
     use emby_app::runtime::AppState;
     use emby_core::config::AppConfig;
     use emby_media::transcode::TranscodeManager;
+    use emby_playback::direct_link::{DirectLinkConfig, DirectLinkLoadFailure};
     use serde_json::{Value, json};
     use std::{collections::HashMap, sync::Arc};
     use tower::ServiceExt;
@@ -434,7 +362,7 @@ mod tests {
         ] {
             let headers = HashMap::from([(name.into(), value.into())]);
             let error = ResolvedDirectLink::new(url, &headers).unwrap_err();
-            let resolution = emby_app::direct_link::DirectLinkResolution::Rejected {
+            let resolution = emby_playback::direct_link::DirectLinkResolution::Rejected {
                 status: 502,
                 message: error,
             };
@@ -711,23 +639,26 @@ mod tests {
         // Only replace the setting read. The closed pool still exercises the All
         // policy's socket fallback, and the admin API key needs no user row.
         let retry = |raw| {
-            let read = std::future::ready(Ok(raw));
+            let read = state
+                .direct_link
+                .ensure_loaded_with(std::future::ready(Ok(raw)));
             redirect_with_setting(&state, &auth, &item, path, stream_request(&headers), read)
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let strict = json!({
-            "Enabled": true, "AllowFallback": false, "NetworkPolicy": "all",
-            "ResolverUrl": format!("http://{}/resolve", listener.local_addr()?)
-        });
+        let strict = serde_json::to_string(&DirectLinkConfig {
+            enabled: true,
+            allow_fallback: false,
+            network_policy: DirectLinkNetworkPolicy::All,
+            resolver_url: format!("http://{}/resolve", listener.local_addr()?),
+            ..Default::default()
+        })?;
         let target = "https://cdn.example/a";
         let resolver = Router::new().route(
             "/resolve",
             post(move || async move { Json(json!({"url": target})) }),
         );
         let task = tokio::spawn(async move { axum::serve(listener, resolver).await });
-        let recovered = retry(Some(strict.to_string()))
-            .await
-            .ok_or("missing redirect")?;
+        let recovered = retry(Some(strict)).await.ok_or("missing redirect")?;
         task.abort();
         assert_eq!(recovered.status(), StatusCode::FOUND);
         assert_eq!(recovered.headers()[header::LOCATION], target);
@@ -749,43 +680,6 @@ mod tests {
         assert!(retry(None).await.is_none());
         assert_eq!(state.direct_link.load_failure(), None);
         assert!(!state.direct_link.config().enabled);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn malformed_policy_requires_explicit_replacement() -> ApiResult<()> {
-        let (_, state) = test_router(true).await?;
-        let failure = DirectLinkLoadFailure::MalformedJson;
-        state.direct_link.mark_load_failed(failure);
-        let merge = |patch| merge_config_update(&state, Err(failure), patch);
-        let patch = UpdateDirectLinkConfigPayload {
-            auth_token: Some("replacement".into()),
-            ..Default::default()
-        };
-        assert!(matches!(
-            merge(patch.clone()),
-            Err(ApiError::ServiceUnavailable(_))
-        ));
-        let fresh = UpdateDirectLinkConfigPayload {
-            enabled: Some(true),
-            resolver_url: Some("https://resolver.example/resolve".into()),
-            expected_resolver_origin: Some(String::new()),
-            ..patch
-        };
-        assert!(matches!(
-            merge(UpdateDirectLinkConfigPayload {
-                expected_resolver_origin: Some("https://old.example".into()),
-                ..fresh.clone()
-            }),
-            Err(ApiError::Conflict(_))
-        ));
-        assert!(merge(fresh)?.enabled);
-        let disabled = merge(UpdateDirectLinkConfigPayload {
-            enabled: Some(false),
-            ..Default::default()
-        })?;
-        assert!(!disabled.enabled);
-        assert_eq!(state.direct_link.load_failure(), Some(failure));
         Ok(())
     }
 

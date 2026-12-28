@@ -230,6 +230,22 @@ impl From<emby_core::DomainError> for ApiError {
     }
 }
 
+impl From<emby_playback::PlaybackError> for ApiError {
+    fn from(error: emby_playback::PlaybackError) -> Self {
+        use emby_playback::PlaybackError;
+        match error {
+            PlaybackError::Conflict(inner) => Self::Conflict(inner),
+            PlaybackError::ValidationError(inner) => Self::ValidationError(inner),
+            PlaybackError::InternalError(inner) => Self::InternalError(inner),
+            PlaybackError::DirectLinkUnavailable => {
+                Self::ServiceUnavailable(emby_playback::direct_link::CONFIG_UNAVAILABLE.into())
+            }
+            PlaybackError::Db(inner) => inner.into(),
+            PlaybackError::Domain(inner) => inner.into(),
+        }
+    }
+}
+
 impl From<emby_app::AppError> for ApiError {
     fn from(error: emby_app::AppError) -> Self {
         use emby_app::AppError;

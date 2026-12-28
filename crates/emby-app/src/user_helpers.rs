@@ -2,6 +2,9 @@
 
 use crate::error::{AppError, AppResult};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
+use emby_playback::track_selection::{
+    has_explicit_custom_subtitle_mode, resolve_effective_subtitle_mode, sanitize_subtitle_mode,
+};
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 use uuid::Uuid;
@@ -170,44 +173,6 @@ pub const LINLANG_TRACK_PREFERENCE_CONFIG_KEYS: [&str; 6] = [
     "LinlangCustomSubtitleMode",
 ];
 
-fn non_empty_subtitle_mode(user_config: &Value) -> Option<String> {
-    user_config
-        .get("SubtitleMode")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|mode| !mode.is_empty())
-        .map(crate::runtime::sanitize_subtitle_mode)
-}
-
-/// Returns whether a stored user configuration carries an explicit per-user
-/// `SubtitleMode` override rather than inheriting the server global default.
-pub fn has_explicit_custom_subtitle_mode(user_config: &Value) -> bool {
-    match user_config
-        .get("LinlangCustomSubtitleMode")
-        .and_then(Value::as_bool)
-    {
-        Some(custom) => custom,
-        None => non_empty_subtitle_mode(user_config).is_some_and(|mode| mode != "Smart"),
-    }
-}
-
-/// Resolves the effective `SubtitleMode` consistently for both User API
-/// responses and `PlaybackInfo` track selection.
-pub fn resolve_effective_subtitle_mode(user_config: &Value, global_mode: &str) -> String {
-    let fallback = crate::runtime::sanitize_subtitle_mode(global_mode);
-    match user_config
-        .get("LinlangCustomSubtitleMode")
-        .and_then(Value::as_bool)
-    {
-        Some(true) => non_empty_subtitle_mode(user_config).unwrap_or(fallback),
-        Some(false) => fallback,
-        None => match non_empty_subtitle_mode(user_config) {
-            Some(mode) if mode != "Smart" => mode,
-            _ => fallback,
-        },
-    }
-}
-
 pub fn effective_user_configuration(configuration: &Value) -> Value {
     apply_user_defaults(
         default_user_configuration(),
@@ -304,7 +269,7 @@ fn extract_subtitle_override_context(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|mode| !mode.is_empty())
-        .map(crate::runtime::sanitize_subtitle_mode);
+        .map(sanitize_subtitle_mode);
     SubtitleOverrideContext {
         prev_effective_mode,
         prev_custom,

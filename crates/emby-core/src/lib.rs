@@ -9,6 +9,7 @@ pub mod jobs;
 pub mod library_options;
 pub mod media_info;
 pub mod metadata_fields;
+pub mod outbound;
 pub mod playback_reporting;
 pub mod posterizarr;
 pub mod redaction;

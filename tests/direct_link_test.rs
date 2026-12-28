@@ -10,8 +10,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use emby_api::routes::direct_link::{DIRECT_LINK_SETTING_KEY, DirectLinkConfig};
 use emby_db::repo::{items, settings, users};
+use emby_playback::direct_link::{DIRECT_LINK_SETTING_KEY, DirectLinkConfig};
 use reqwest::RequestBuilder;
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, PgPool};

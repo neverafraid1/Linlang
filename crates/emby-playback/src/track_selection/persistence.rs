@@ -1,7 +1,7 @@
 use super::*;
 
 async fn persist_reported_track_fingerprint(
-    state: &crate::runtime::AppState,
+    pool: &emby_db::PgPool,
     user_id: uuid::Uuid,
     item_id: i64,
     series_id: Option<i64>,
@@ -22,7 +22,7 @@ async fn persist_reported_track_fingerprint(
         }
     };
     if let Err(error) = emby_db::repo::track_selections::upsert_for_item_and_series(
-        &state.db, user_id, item_id, series_id, track_type, &selection,
+        pool, user_id, item_id, series_id, track_type, &selection,
     )
     .await
     {
@@ -38,7 +38,7 @@ async fn persist_reported_track_fingerprint(
 }
 
 pub async fn persist_track_selections(
-    state: &crate::runtime::AppState,
+    pool: &emby_db::PgPool,
     user_id: uuid::Uuid,
     item_id: i64,
     series_id: Option<i64>,
@@ -65,7 +65,31 @@ pub async fn persist_track_selections(
         } else {
             continue;
         };
-        persist_reported_track_fingerprint(state, user_id, item_id, series_id, label, &fingerprint)
+        persist_reported_track_fingerprint(pool, user_id, item_id, series_id, label, &fingerprint)
             .await;
     }
+}
+
+pub async fn load_track_selection_context(
+    pool: &emby_db::PgPool,
+    user_id: uuid::Uuid,
+    row: &emby_db::models::MediaItemRow,
+    global_track_prefs: &PlaybackTrackPreferences,
+) -> emby_db::DbResult<(EffectiveTrackPreferences, RememberedTracks)> {
+    let user_config = emby_db::repo::users::get_by_id(pool, user_id)
+        .await?
+        .map(|user| user.configuration)
+        .unwrap_or_else(|| serde_json::json!({}));
+    let effective_prefs = EffectiveTrackPreferences::resolve(global_track_prefs, &user_config);
+    let remembered = if effective_prefs.remember_audio_selections
+        || effective_prefs.remember_subtitle_selections
+    {
+        let remembered_rows =
+            emby_db::repo::track_selections::get_for_playback(pool, user_id, row.id, row.series_id)
+                .await?;
+        RememberedTracks::from_rows(&remembered_rows)
+    } else {
+        RememberedTracks::from_rows(&[])
+    };
+    Ok((effective_prefs, remembered))
 }

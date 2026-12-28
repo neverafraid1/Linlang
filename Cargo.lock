@@ -1249,6 +1249,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "url",
  "uuid",
 ]
 
@@ -1378,7 +1379,15 @@ dependencies = [
  "chrono",
  "dashmap",
  "emby-core",
+ "emby-db",
+ "emby-dto",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

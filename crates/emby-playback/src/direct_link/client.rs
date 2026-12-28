@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use emby_core::{concurrency::lock_unpoisoned, redaction::redact_log_text};
 use emby_dto::admin::{DirectLinkConfigView, DirectLinkLogEntry, DirectLinkTestResult};
-use reqwest::{Client, Response, StatusCode};
+use reqwest::{Client, Response};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -33,6 +33,7 @@ struct Snapshot {
 pub struct DirectLinkService {
     client: Option<Client>,
     active: Mutex<Arc<Snapshot>>,
+    pub(super) policy_updates: tokio::sync::Mutex<()>,
     logs: Mutex<VecDeque<DirectLinkLogEntry>>,
 }
 
@@ -52,6 +53,7 @@ impl DirectLinkService {
         Self {
             client,
             active: Mutex::default(),
+            policy_updates: tokio::sync::Mutex::new(()),
             logs: Mutex::default(),
         }
     }
@@ -196,10 +198,10 @@ impl DirectLinkService {
             .send()
             .await
             .map_err(request_error)?;
-        match response.status() {
-            StatusCode::NO_CONTENT => Ok(None),
-            StatusCode::OK => decode(config, &read_body(response).await?),
-            status => Err(format!("Resolver returned HTTP {}", status.as_u16())),
+        match response.status().as_u16() {
+            204 => Ok(None),
+            200 => decode(config, &read_body(response).await?),
+            status => Err(format!("Resolver returned HTTP {status}")),
         }
     }
 
@@ -378,7 +380,7 @@ mod tests {
 
     struct MockResolver {
         url: String,
-        requests: mpsc::UnboundedReceiver<String>,
+        requests: mpsc::Receiver<String>,
         task: JoinHandle<()>,
     }
 
@@ -414,10 +416,10 @@ mod tests {
     }
 
     impl MockResolver {
-        async fn start(status: u16, body: &str, delay_ms: u64) -> Self {
+        async fn start(status: u16, body: &str, withhold_response: bool) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let (tx, requests) = mpsc::unbounded_channel();
+            let (tx, requests) = mpsc::channel(256);
             // Chunked responses exercise the size limit without a Content-Length hint.
             let response = match status {
                 0 => String::new(), // Close the socket without returning an HTTP response.
@@ -435,9 +437,11 @@ mod tests {
                     let tx = tx.clone();
                     tokio::spawn(async move {
                         let request = read_request(&mut socket).await.unwrap();
-                        let _ = tx.send(request);
-                        if delay_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        let _ = tx.send(request).await;
+                        if withhold_response {
+                            // Exercise the client's own deadline. Wait for its socket to close.
+                            let _ = socket.read(&mut [0_u8; 1]).await;
+                            return;
                         }
                         let _ = socket.write_all(response.as_bytes()).await;
                     });
@@ -464,7 +468,7 @@ mod tests {
     #[tokio::test]
     async fn posts_verified_context_and_logs_transparent_redacted_redirects() {
         let body = json!({"url": SIGNED_URL, "ttl_seconds": 600, "headers": {"X-Test": "ok"}});
-        let mut mock = MockResolver::start(200, &body.to_string(), 0).await;
+        let mut mock = MockResolver::start(200, &body.to_string(), false).await;
         let service = DirectLinkService::new();
         service.apply_config(mock.config());
         let expected = DirectLinkResolution::Redirect(
@@ -523,8 +527,15 @@ mod tests {
             message: CONFIG_UNAVAILABLE.into(),
         };
         assert_eq!(service.resolve(context()).await, blocked);
-        let strict = r#"{"Enabled":true,"AllowFallback":false,"TimeoutMs":1}"#;
-        service.apply_persisted(Some(strict)).unwrap();
+        let strict = serde_json::to_string(&DirectLinkConfig {
+            enabled: true,
+            resolver_url: "https://resolver.example/".into(),
+            allow_fallback: false,
+            timeout_ms: 500,
+            ..Default::default()
+        })
+        .unwrap();
+        service.apply_persisted(Some(&strict)).unwrap();
         assert_eq!(service.load_failure(), None);
         assert!(service.config().enabled && !service.config().allow_fallback);
         assert_eq!(service.config().timeout_ms, 500);
@@ -546,7 +557,7 @@ mod tests {
     #[tokio::test]
     async fn ranges_share_cache_and_in_flight_requests_only_within_one_account() {
         let body = json!({"url": SIGNED_URL, "ttl_seconds": 600});
-        let mock = MockResolver::start(200, &body.to_string(), 80).await;
+        let mock = MockResolver::start(200, &body.to_string(), false).await;
         let service = DirectLinkService::new();
         service.apply_config(mock.config());
         let range = |user_id, start| DirectLinkContext {
@@ -574,7 +585,7 @@ mod tests {
     #[tokio::test]
     async fn four_simultaneous_ranges_share_one_uncached_post() {
         let body = json!({"url": SIGNED_URL, "ttl_seconds": 0});
-        let mock = MockResolver::start(200, &body.to_string(), 80).await;
+        let mock = MockResolver::start(200, &body.to_string(), false).await;
         let service = DirectLinkService::new();
         service.apply_config(mock.config());
         let requests = (0..4).map(|start| {
@@ -583,12 +594,12 @@ mod tests {
                 ..context()
             })
         });
-        let results = tokio::time::timeout(
-            Duration::from_secs(5),
-            futures_util::future::join_all(requests),
-        )
-        .await
-        .unwrap();
+        // Poll all four requests before yielding to the mock listener.
+        let mut requests = Box::pin(futures_util::future::join_all(requests));
+        assert!(futures_util::poll!(&mut requests).is_pending());
+        let results = tokio::time::timeout(Duration::from_secs(5), requests)
+            .await
+            .unwrap();
         for result in results {
             assert!(
                 matches!(result, DirectLinkResolution::Redirect(link) if link.location.to_str().unwrap() == SIGNED_URL)
@@ -601,7 +612,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_failures_coalesce_and_hit_short_negative_cache_until_cleared() {
-        let mock = MockResolver::start(500, "", 80).await;
+        let mock = MockResolver::start(500, "", false).await;
         let service = DirectLinkService::new();
         service.apply_config(mock.config());
         let (first, second) = tokio::join!(service.resolve(context()), service.resolve(context()));
@@ -624,8 +635,13 @@ mod tests {
         assert!(service.logs().iter().all(|log| log.outcome == "error"));
     }
 
-    async fn check_policies(status: u16, body: &str, delay_ms: u64, explicit_fallback: bool) {
-        let mock = MockResolver::start(status, body, delay_ms).await;
+    async fn check_policies(
+        status: u16,
+        body: &str,
+        withhold_response: bool,
+        explicit_fallback: bool,
+    ) {
+        let mock = MockResolver::start(status, body, withhold_response).await;
         let service = DirectLinkService::new();
         for allow_fallback in [true, false] {
             service.apply_config(DirectLinkConfig {
@@ -665,13 +681,13 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_fallback_caches_negatively_for_fallback_ranges_and_respects_policy() {
-        check_policies(204, "", 0, true).await;
+        check_policies(204, "", false, true).await;
         for body in [
             r#"{"fallback":true,"url":"https://ignored"}"#,
             r#"{"url":""}"#,
             "{}",
         ] {
-            check_policies(200, body, 0, true).await;
+            check_policies(200, body, false, true).await;
         }
     }
 
@@ -685,7 +701,7 @@ mod tests {
             "https://example.com/secret\u{7f}",
             &format!("https://example.com/{}", "x".repeat(8192)),
         ] {
-            check_policies(200, &json!({"url": url}).to_string(), 0, false).await;
+            check_policies(200, &json!({"url": url}).to_string(), false, false).await;
         }
         for header in [
             "sEt-Cookie",
@@ -699,28 +715,28 @@ mod tests {
             "X-Bad\r\n",
         ] {
             let body = json!({"url": SIGNED_URL, "headers": {(header): "secret"}});
-            check_policies(200, &body.to_string(), 0, false).await;
+            check_policies(200, &body.to_string(), false, false).await;
         }
         let body = json!({"url": SIGNED_URL, "headers": {"X-Test": "secret\r\nBad: value"}});
-        check_policies(200, &body.to_string(), 0, false).await;
+        check_policies(200, &body.to_string(), false, false).await;
     }
 
     #[tokio::test]
     async fn invalid_bodies_status_redirects_and_timeouts_short_cache_only_on_fallback() {
-        check_policies(200, "{malformed secret", 0, false).await;
+        check_policies(200, "{malformed secret", false, false).await;
         check_policies(
             200,
             r#"{"url":"https://cdn.example/video","headers":{"Location":"override"}}"#,
-            0,
+            false,
             false,
         )
         .await;
-        check_policies(200, r#"["https://example.com",600,false,{}]"#, 0, false).await;
-        check_policies(200, &format!("{{}}{}", " ".repeat(65_535)), 0, false).await;
-        check_policies(0, "", 0, false).await;
-        check_policies(500, "", 0, false).await;
-        check_policies(302, "", 0, false).await;
-        check_policies(200, "{}", 1000, false).await;
+        check_policies(200, r#"["https://example.com",600,false,{}]"#, false, false).await;
+        check_policies(200, &format!("{{}}{}", " ".repeat(65_535)), false, false).await;
+        check_policies(0, "", false, false).await;
+        check_policies(500, "", false, false).await;
+        check_policies(302, "", false, false).await;
+        check_policies(200, "{}", true, false).await;
     }
 
     #[tokio::test]
@@ -729,7 +745,7 @@ mod tests {
         url.push_str(&"x".repeat(8192 - url.len()));
         let mut body = json!({"url": url, "ttl_seconds": u64::MAX}).to_string();
         body.push_str(&" ".repeat(65_536 - body.len()));
-        let mock = MockResolver::start(200, &body, 0).await;
+        let mock = MockResolver::start(200, &body, false).await;
         let service = DirectLinkService::new();
         service.apply_config(mock.config());
         let result = service.test_resolve(context()).await;
@@ -743,7 +759,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_and_skipped_requests_never_call_the_resolver_or_log() {
-        let mock = MockResolver::start(500, "", 0).await;
+        let mock = MockResolver::start(500, "", false).await;
         let service = DirectLinkService::new();
         for allow_fallback in [true, false] {
             let cfg = DirectLinkConfig {
@@ -793,7 +809,7 @@ mod tests {
             "url": "https://cdn.example.com:8443/secret?x=secret",
             "ttl_seconds": 600
         });
-        let mut mock = MockResolver::start(200, &body.to_string(), 0).await;
+        let mut mock = MockResolver::start(200, &body.to_string(), false).await;
         let service = DirectLinkService::new();
         let mut config = mock.config();
         config
@@ -818,7 +834,7 @@ mod tests {
         service.test_resolve(context()).await;
         assert_eq!(service.clear_cache(), 0);
 
-        let invalid = MockResolver::start(200, r#"{"url":"file:///secret"}"#, 0).await;
+        let invalid = MockResolver::start(200, r#"{"url":"file:///secret"}"#, false).await;
         service.apply_config(invalid.config());
         let result = service.test_resolve(context()).await;
         assert!(!result.ok);
@@ -830,7 +846,7 @@ mod tests {
     #[tokio::test]
     async fn config_change_and_clear_invalidate_even_pending_lookups() {
         let body = json!({"url": SIGNED_URL});
-        let mock = MockResolver::start(200, &body.to_string(), 30).await;
+        let mock = MockResolver::start(200, &body.to_string(), false).await;
         let service = DirectLinkService::new();
         service.apply_config(mock.config());
         for update in [false, true] {
@@ -858,7 +874,7 @@ mod tests {
     #[tokio::test]
     async fn log_keeps_only_200_newest_entries_and_strips_source_queries() {
         let body = json!({"url": SIGNED_URL});
-        let mock = MockResolver::start(200, &body.to_string(), 0).await;
+        let mock = MockResolver::start(200, &body.to_string(), false).await;
         let service = DirectLinkService::new();
         service.apply_config(mock.config());
         for index in 0..201 {
@@ -883,7 +899,7 @@ mod tests {
         let raw_cjk =
             "https://cdn.example.com/电影/流浪地球2.mkv?filename=流浪地球2.mkv&sign=secret";
         let body = json!({"url": raw_cjk, "ttl_seconds": 60});
-        let mock = MockResolver::start(200, &body.to_string(), 0).await;
+        let mock = MockResolver::start(200, &body.to_string(), false).await;
         let service = DirectLinkService::new();
         service.apply_config(mock.config());
         let resolution = service.resolve(context()).await;
@@ -909,7 +925,7 @@ mod tests {
         // Already-valid ASCII presigned URLs stay byte-for-byte verbatim.
         let ascii_signed = "https://cdn.example.com/a%2fb?sig=A+B%3d&z=1";
         let ascii_mock =
-            MockResolver::start(200, &json!({"url": ascii_signed}).to_string(), 0).await;
+            MockResolver::start(200, &json!({"url": ascii_signed}).to_string(), false).await;
         service.apply_config(ascii_mock.config());
         let DirectLinkResolution::Redirect(ascii_link) = service.resolve(context()).await else {
             panic!("expected ASCII redirect");
@@ -919,6 +935,12 @@ mod tests {
         // Non-ASCII URLs that expand past MAX_URL_BYTES after percent-encoding fail cleanly.
         let oversized_cjk = format!("https://cdn.example.com/{}", "中".repeat(1000));
         assert!(oversized_cjk.len() <= MAX_URL_BYTES);
-        check_policies(200, &json!({"url": oversized_cjk}).to_string(), 0, false).await;
+        check_policies(
+            200,
+            &json!({"url": oversized_cjk}).to_string(),
+            false,
+            false,
+        )
+        .await;
     }
 }

@@ -33,7 +33,7 @@ W0_DEPENDENCIES = {
     "emby-cover-render": (),
     "emby-metadata": ("emby-core", "emby-db", "emby-scanner"),
     "emby-clouddrive": (),
-    "emby-playback": ("emby-core",),
+    "emby-playback": ("emby-core", "emby-db", "emby-dto"),
     "emby-catalog": ("emby-core",),
     "emby-app": (
         "emby-catalog",
@@ -1103,7 +1103,7 @@ jobs:
 
     def check_w1_workspace_edges(self, snapshot: dict) -> None:
         self.assertEqual(len(snapshot["production_packages"]), 13)
-        self.assertEqual(len(snapshot["production_edges"]), 37)
+        self.assertEqual(len(snapshot["production_edges"]), 39)
         self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
         integration = "emby-integration-tests"
         self.assertCountEqual(snapshot["test_packages"][integration], W0_TEST_DEPENDENCIES)
@@ -3005,7 +3005,7 @@ path = "external.rs"
         self.assertNotIn(str(root), raw)
         self.assertNotRegex(raw, r'"(?:/|[A-Za-z]:[\\/])')
 
-        for crate, name, count in (("emby-app", "AppState", 23), ("emby-api", "ApiState", 34)):
+        for crate, name, count in (("emby-app", "AppState", 23), ("emby-api", "ApiState", 33)):
             module = "runtime" if name == "AppState" else "state"
             source = (root / "crates" / crate / "src" / module / "mod.rs").read_text(encoding="utf-8")
             body = source.split(f"pub struct {name} {{", 1)[1].split("\n}", 1)[0]
@@ -3015,7 +3015,7 @@ path = "external.rs"
 
         self.assertEqual(len(snapshot["production_packages"]), 13)
         self.assertCountEqual(snapshot["production_packages"], W0_DEPENDENCIES)
-        self.assertEqual(len(snapshot["production_edges"]), 37)
+        self.assertEqual(len(snapshot["production_edges"]), 39)
         self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
         audit = snapshot["manual_audit"]
         self.assertIsInstance(audit["limitations"], list)

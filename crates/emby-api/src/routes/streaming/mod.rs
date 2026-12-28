@@ -33,11 +33,11 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use emby_app::direct_link::DirectLinkRequestType;
 use emby_media::{
     command::{HlsClock, TranscodeParams},
     strm::is_remote_target as is_remote_play_path,
 };
+use emby_playback::direct_link::DirectLinkRequestType;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio_util::io::ReaderStream;

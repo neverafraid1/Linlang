@@ -8,8 +8,19 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+thiserror.workspace = true
 emby-core = { path = "../emby-core" }
+emby-db = { path = "../emby-db" }
+emby-dto = { path = "../emby-dto" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
 chrono.workspace = true
 dashmap.workspace = true
 tokio.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+emby-db = { path = "../emby-db", features = ["test-support"] }
+futures-util.workspace = true

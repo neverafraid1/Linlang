@@ -10,9 +10,6 @@
       "emby-app / backup / run_restore": {
         "unresolved state.server_control_tx": 2
       },
-      "emby-app / direct_link::client / config": {
-        "call result .config": 1
-      },
       "emby-app / image_store / save_image_bytes_inner": {
         "app_state() return type": 1,
         "unresolved state.config": 1,
@@ -37,6 +34,9 @@
         "app_state() return type": 1
       },
       "emby-clouddrive / service / config": {
+        "call result .config": 1
+      },
+      "emby-playback / direct_link::client / config": {
         "call result .config": 1
       }
     },
@@ -156,6 +156,14 @@
     [
       "emby-playback",
       "emby-core"
+    ],
+    [
+      "emby-playback",
+      "emby-db"
+    ],
+    [
+      "emby-playback",
+      "emby-dto"
     ],
     [
       "emby-scanner",
@@ -1266,7 +1274,6 @@
       "backup_operation",
       "clouddrive",
       "direct_link",
-      "direct_link_config_update_lock",
       "emby_migration_semaphore",
       "images",
       "inner",
@@ -1608,16 +1615,8 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::direct_link / ensure_config_loaded / ApiState / direct_link": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::direct_link / ensure_config_loaded / ApiState / direct_link_config_update_lock": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / routes::direct_link / get_config / ApiState / direct_link": {
-      "count": 1,
+      "count": 2,
       "wave": "W3"
     },
     "emby-api / routes::direct_link / get_config / AppState / db": {
@@ -1632,20 +1631,12 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::direct_link / merge_config_update / ApiState / direct_link": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / routes::direct_link / preparation_error / ApiState / direct_link": {
       "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::direct_link / redirect_with_setting / ApiState / direct_link": {
       "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::direct_link / reload_if_failed_locked / ApiState / direct_link": {
-      "count": 3,
       "wave": "W3"
     },
     "emby-api / routes::direct_link / resolve_in_scope / ApiState / clouddrive": {
@@ -1657,7 +1648,7 @@
       "wave": "W3"
     },
     "emby-api / routes::direct_link / test_resolve / ApiState / direct_link": {
-      "count": 1,
+      "count": 2,
       "wave": "W3"
     },
     "emby-api / routes::direct_link / test_resolve / AppState / db": {
@@ -1668,20 +1659,20 @@
       "count": 1,
       "wave": "W3"
     },
+    "emby-api / routes::direct_link / try_direct_link_redirect / ApiState / direct_link": {
+      "count": 1,
+      "wave": "W3"
+    },
     "emby-api / routes::direct_link / try_direct_link_redirect / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::direct_link / update_config / ApiState / direct_link": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::direct_link / update_config / ApiState / direct_link_config_update_lock": {
       "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::direct_link / update_config / AppState / db": {
-      "count": 2,
+      "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::display / display_response_id / AppState / config": {
@@ -2512,10 +2503,6 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::media_info::playback / load_track_selection_context / AppState / db": {
-      "count": 2,
-      "wave": "W3"
-    },
     "emby-api / routes::media_info::source / is_managed_subtitle_path / ApiState / direct_link": {
       "count": 1,
       "wave": "W3"
@@ -3061,6 +3048,10 @@
       "wave": "W3"
     },
     "emby-api / routes::sessions::playstate / persist_playback_progress / AppState / media_cache": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / routes::sessions::playstate / persist_reported_tracks / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
@@ -4904,10 +4895,6 @@
       "count": 1,
       "wave": "W2"
     },
-    "emby-app / track_selection::persistence / persist_reported_track_fingerprint / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-app / user_helpers / update_configuration / AppState / db": {
       "count": 1,
       "wave": "W3"
@@ -5436,11 +5423,11 @@
       "count": 1,
       "wave": "W5"
     },
-    "linlang-server / workers / flush_playback_progress / AppState / db": {
-      "count": 2,
+    "linlang-server / workers / start_playback_progress_updater / AppState / db": {
+      "count": 1,
       "wave": "W5"
     },
-    "linlang-server / workers / flush_playback_progress / AppState / media_cache": {
+    "linlang-server / workers / start_playback_progress_updater / AppState / media_cache": {
       "count": 1,
       "wave": "W5"
     }

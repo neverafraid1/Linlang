@@ -8,7 +8,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use emby_app::direct_link::DirectLinkRequestType;
+use emby_playback::direct_link::DirectLinkRequestType;
 
 use super::query::parse_item_resource_id;
 use crate::middleware::auth::AuthenticatedUser;

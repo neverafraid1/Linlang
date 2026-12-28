@@ -23,7 +23,7 @@ pub(super) fn resolve_subtitle_mode(
     global: &PlaybackTrackPreferences,
     user_config: &Value,
 ) -> String {
-    crate::user_helpers::resolve_effective_subtitle_mode(user_config, &global.subtitle_mode)
+    resolve_effective_subtitle_mode(user_config, &global.subtitle_mode)
 }
 
 pub(super) fn resolve_audio_language_order(

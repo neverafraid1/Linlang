@@ -13,8 +13,6 @@ pub use emby_dto::admin::{WebhookDeliveryRecord, WebhookTestResult};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::IpAddr;
-use std::str::FromStr;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{RwLock, mpsc, watch};
@@ -1523,47 +1521,8 @@ async fn deliver_once(
     )
 }
 
-fn is_blocked_metadata_ipv4(v4: std::net::Ipv4Addr) -> bool {
-    let octets = v4.octets();
-    octets == [169, 254, 169, 254] || octets == [169, 254, 170, 2]
-}
-
 pub fn validate_webhook_url(raw: &str) -> Result<reqwest::Url, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Webhook URL is required".to_string());
-    }
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|_| "Webhook URL must be a valid http:// or https:// URL".to_string())?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("Webhook URL must use http:// or https://".to_string());
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("Webhook URL must not contain embedded credentials".to_string());
-    }
-    let Some(host) = parsed.host_str() else {
-        return Err("Webhook URL must include a host".to_string());
-    };
-    let lower_host = host
-        .trim_matches(['[', ']'])
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if lower_host == "metadata.google.internal" {
-        return Err("Webhook URL target host is not allowed".to_string());
-    }
-    if let Ok(ip) = IpAddr::from_str(&lower_host) {
-        let blocked = match ip {
-            IpAddr::V4(v4) => is_blocked_metadata_ipv4(v4),
-            IpAddr::V6(v6) => {
-                v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
-                    || v6.to_ipv4_mapped().is_some_and(is_blocked_metadata_ipv4)
-            }
-        };
-        if blocked {
-            return Err("Webhook URL target metadata IP is not allowed".to_string());
-        }
-    }
-    Ok(parsed)
+    emby_core::outbound::validate_http_url(raw).map_err(|reason| format!("Webhook URL {reason}"))
 }
 
 pub fn validate_custom_headers(

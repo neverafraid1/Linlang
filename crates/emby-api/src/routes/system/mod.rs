@@ -20,8 +20,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use emby_app::runtime::PLAYBACK_TRACK_PREFERENCES_SETTING_KEY;
-use emby_app::runtime::PlaybackTrackPreferences;
 use emby_app::runtime::non_empty_config_value;
 use emby_core::{
     config::{
@@ -35,6 +33,8 @@ use emby_core::{
     },
     linlang_version,
 };
+use emby_playback::track_selection::PLAYBACK_TRACK_PREFERENCES_SETTING_KEY;
+use emby_playback::track_selection::PlaybackTrackPreferences;
 use serde::Deserialize;
 use serde_json::{Value, json};
 

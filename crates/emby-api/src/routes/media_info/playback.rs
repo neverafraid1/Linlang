@@ -29,9 +29,10 @@ pub(super) async fn build_playback_info_inner(
         && (video_transcoding_allowed || audio_transcoding_allowed || remuxing_allowed);
 
     let play_session_id = uuid::Uuid::new_v4().to_string();
+    let pool = &state.db;
     let mut version_rows = match row.r#type.as_str() {
         "Movie" | "Episode" => {
-            emby_db::repo::items::get_by_entity_ids(&state.db, &[row.entity_id]).await?
+            emby_db::repo::items::get_by_entity_ids(pool, &[row.entity_id]).await?
         }
         _ => vec![row.clone()],
     };
@@ -64,7 +65,7 @@ pub(super) async fn build_playback_info_inner(
         )
     };
     let (effective_prefs, remembered) =
-        load_track_selection_context(state, user_id, &row, &global_track_prefs).await?;
+        load_track_selection_context(pool, user_id, &row, &global_track_prefs).await?;
     let source_ctx = PlaybackSourceConfigContext {
         fallback_item_id: id,
         play_session_id: &play_session_id,
@@ -78,7 +79,9 @@ pub(super) async fn build_playback_info_inner(
         video_transcoding_allowed,
         audio_transcoding_allowed,
     };
-    use emby_app::track_selection::{ClassifiedTracks, SelectedTracks, persist_track_selections};
+    use emby_playback::track_selection::{
+        ClassifiedTracks, SelectedTracks, load_track_selection_context, persist_track_selections,
+    };
     let remember = q.is_playback == Some(true)
         && ((q.audio_stream_index.is_some() && effective_prefs.remember_audio_selections)
             || (q.subtitle_stream_index.is_some() && effective_prefs.remember_subtitle_selections));
@@ -121,7 +124,7 @@ pub(super) async fn build_playback_info_inner(
                 }),
             };
             persist_track_selections(
-                state,
+                pool,
                 user_id,
                 row.id,
                 row.series_id,
@@ -151,39 +154,4 @@ pub(super) struct PlaybackSourceConfigContext<'a> {
     pub(super) allow_transcoding: bool,
     pub(super) video_transcoding_allowed: bool,
     pub(super) audio_transcoding_allowed: bool,
-}
-
-async fn load_track_selection_context(
-    state: &ApiState,
-    user_id: uuid::Uuid,
-    row: &emby_db::models::MediaItemRow,
-    global_track_prefs: &emby_app::runtime::PlaybackTrackPreferences,
-) -> ApiResult<(
-    emby_app::track_selection::EffectiveTrackPreferences,
-    emby_app::track_selection::RememberedTracks,
-)> {
-    let user_config = emby_db::repo::users::get_by_id(&state.db, user_id)
-        .await?
-        .map(|user| user.configuration)
-        .unwrap_or_else(|| json!({}));
-    let effective_prefs = emby_app::track_selection::EffectiveTrackPreferences::resolve(
-        global_track_prefs,
-        &user_config,
-    );
-    let remembered = if effective_prefs.remember_audio_selections
-        || effective_prefs.remember_subtitle_selections
-    {
-        let remembered_rows = emby_db::repo::track_selections::get_for_playback(
-            &state.db,
-            user_id,
-            row.id,
-            row.series_id,
-        )
-        .await
-        .unwrap_or_default();
-        emby_app::track_selection::RememberedTracks::from_rows(&remembered_rows)
-    } else {
-        emby_app::track_selection::RememberedTracks::from_rows(&[])
-    };
-    Ok((effective_prefs, remembered))
 }

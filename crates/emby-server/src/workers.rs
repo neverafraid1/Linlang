@@ -21,8 +21,6 @@ pub(crate) const MAX_LOG_RETENTION_DAYS: i64 = 90;
 // PostgreSQL is unavailable for an extended period, accepting new unique
 // heartbeats into these collections would otherwise grow memory indefinitely.
 pub(crate) const MAX_PENDING_ACTIVITY_UPDATES: usize = 8192;
-pub(crate) const MAX_PENDING_PLAYBACK_PROGRESS_UPDATES: usize = 4096;
-pub(crate) const PLAYBACK_PROGRESS_SLOT_COUNT: u64 = 30;
 const PROGRESS_UPDATE_MIN_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const RENDERED_IMAGE_CACHE_RETENTION_DAYS: u64 = 30;
 pub(crate) const NON_IMAGE_CACHE_RETENTION_DAYS: u64 = 30;
@@ -978,67 +976,20 @@ pub(crate) fn start_activity_updater(
     handle
 }
 
-/// Persists only the latest progress position per session. Sessions are
-/// deterministically spread over thirty one-second slots, avoiding a periodic
-/// write spike while keeping each active resume position at most ~30 seconds
-/// behind. Playback stop remains synchronous, and the database predicate keeps
-/// a delayed batch from resurrecting a stopped or switched session.
 pub(crate) fn start_playback_progress_updater(
-    mut rx: mpsc::Receiver<PlaybackProgressUpdate>,
+    rx: mpsc::Receiver<PlaybackProgressUpdate>,
     state: AppState,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
-    let handle = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(1));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut pending: std::collections::HashMap<String, PlaybackProgressUpdate> =
-            std::collections::HashMap::new();
-        let mut slot = 0;
-
-        loop {
-            tokio::select! {
-                _ = wait_for_shutdown(&mut shutdown_rx) => {
-                    while let Ok(update) = rx.try_recv() {
-                        if pending.len() < MAX_PENDING_PLAYBACK_PROGRESS_UPDATES
-                            || pending.contains_key(&update.session_id)
-                        {
-                            pending.insert(update.session_id.clone(), update);
-                        }
-                    }
-                    flush_playback_progress(&state, &mut pending, None).await;
-                    break;
-                }
-                update = rx.recv() => match update {
-                    Some(update) => {
-                        let was_empty = pending.is_empty();
-                        if pending.len() >= MAX_PENDING_PLAYBACK_PROGRESS_UPDATES
-                            && !pending.contains_key(&update.session_id)
-                        {
-                            // Progress is lossy and the client will report
-                            // again. Do not turn queue saturation into one
-                            // multi-thousand-row emergency write spike.
-                            debug!(session_id = %update.session_id, "playback progress buffer full; dropping new session heartbeat");
-                            continue;
-                        }
-                        pending.insert(update.session_id.clone(), update);
-                        if was_empty {
-                            interval.reset();
-                        }
-                    }
-                    None => {
-                        flush_playback_progress(&state, &mut pending, None).await;
-                        break;
-                    }
-                },
-                _ = interval.tick(), if !pending.is_empty() => {
-                    flush_playback_progress(&state, &mut pending, Some(slot)).await;
-                    slot = (slot + 1) % PLAYBACK_PROGRESS_SLOT_COUNT;
-                },
-            }
-        }
-    });
-    info!("Playback progress updater started (30 one-second write slots)");
-    handle
+    let pool = state.db;
+    let cache = state.media_cache;
+    tokio::spawn(async move {
+        emby_playback::progress::run(&pool, rx, wait_for_shutdown(&mut shutdown_rx), |users| {
+            let cache = &cache;
+            async move { cache.invalidate_users_media_read_cache(&users).await }
+        })
+        .await;
+    })
 }
 
 pub(crate) fn broadcast_library_changed(
@@ -1222,88 +1173,6 @@ pub(crate) async fn flush_deleted_media_events(
         let removed = library_changed_item_ids(&batch.item_ids, batch.change_count);
         broadcast_library_changed(state, &[], &removed, &[], &folder_ids);
     }
-}
-
-pub(crate) async fn flush_playback_progress(
-    state: &AppState,
-    pending: &mut std::collections::HashMap<String, PlaybackProgressUpdate>,
-    slot: Option<u64>,
-) {
-    if pending.is_empty() {
-        return;
-    }
-    let selected_session_ids: Vec<String> = pending
-        .keys()
-        .filter(|session_id| slot.is_none_or(|slot| playback_progress_slot(session_id) == slot))
-        .cloned()
-        .collect();
-    if selected_session_ids.is_empty() {
-        return;
-    }
-    let selected: Vec<PlaybackProgressUpdate> = selected_session_ids
-        .iter()
-        .filter_map(|session_id| pending.get(session_id).cloned())
-        .collect();
-    let session_updates: Vec<(String, i64, i64)> = selected
-        .iter()
-        .map(|update| {
-            (
-                update.session_id.clone(),
-                update.item_id,
-                update.position_ticks,
-            )
-        })
-        .collect();
-    let resume_updates: Vec<emby_db::repo::playstate::PlaybackProgressUpdate> = selected
-        .iter()
-        .filter(|update| !update.user_id.is_nil())
-        .map(|update| {
-            (
-                update.session_id.clone(),
-                update.user_id,
-                update.item_id,
-                update.position_ticks,
-                update.run_time_ticks,
-                update.played_to_completion,
-                update.reported_at,
-            )
-        })
-        .collect();
-    let session_result =
-        emby_db::repo::sessions::update_now_playing_positions_batch(&state.db, &session_updates)
-            .await;
-    let resume_result =
-        emby_db::repo::playstate::record_playback_progress_batch(&state.db, &resume_updates).await;
-    match (session_result, resume_result) {
-        (Ok(_), Ok(affected_users)) => {
-            for session_id in selected_session_ids {
-                pending.remove(&session_id);
-            }
-            state
-                .media_cache
-                .invalidate_users_media_read_cache(&affected_users)
-                .await;
-            debug!(
-                count = selected.len(),
-                "playback_progress_updater: persisted latest positions"
-            );
-        }
-        (session_result, resume_result) => {
-            if let Err(error) = session_result {
-                warn!("playback_progress_updater: session update failed, will retry: {error}");
-            }
-            if let Err(error) = resume_result {
-                warn!("playback_progress_updater: resume update failed, will retry: {error}");
-            }
-        }
-    }
-}
-
-pub(crate) fn playback_progress_slot(session_id: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    session_id.hash(&mut hasher);
-    hasher.finish() % PLAYBACK_PROGRESS_SLOT_COUNT
 }
 
 pub(crate) async fn flush_session_activity(

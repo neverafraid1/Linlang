@@ -1,7 +1,7 @@
 use super::*;
 
 pub(crate) fn path_matches_enabled_direct_link(
-    config: &emby_app::direct_link::DirectLinkConfig,
+    config: &emby_playback::direct_link::DirectLinkConfig,
     library_id: Option<i64>,
     path: &str,
 ) -> bool {
@@ -68,7 +68,7 @@ pub(super) fn configure_media_source_for_playback(
     source: &mut MediaSourceInfo,
     ctx: &PlaybackSourceConfigContext<'_>,
     allow_embedded_extraction: bool,
-    selected: emby_app::track_selection::SelectedTracks,
+    selected: emby_playback::track_selection::SelectedTracks,
 ) {
     let source_item_id = source
         .item_id

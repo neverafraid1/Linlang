@@ -244,9 +244,7 @@ pub struct ApiState {
     /// monitor status, and playback prefetch coordinator).
     pub clouddrive: Arc<CloudDriveService>,
     /// Shared resolver configuration, redirect cache and recent resolution logs.
-    pub direct_link: Arc<emby_app::direct_link::DirectLinkService>,
-    /// Keep concurrent admin updates in the same order in the database and in memory.
-    pub(crate) direct_link_config_update_lock: Arc<Mutex<()>>,
+    pub direct_link: Arc<emby_playback::direct_link::DirectLinkService>,
     pub posterizarr: Arc<emby_app::posterizarr::PosterizarrService>,
     pub(crate) posterizarr_config_update_lock: Arc<Mutex<()>>,
     /// Built-in Emby-compatible Webhook configuration cache, test sender, and
@@ -338,8 +336,7 @@ impl ApiState {
             transcode_manager,
             strm_relay: StrmRelayHandler::new(),
             clouddrive: CloudDriveService::new(CloudDriveConfig::default()),
-            direct_link: Arc::new(emby_app::direct_link::DirectLinkService::new()),
-            direct_link_config_update_lock: Arc::default(),
+            direct_link: Arc::new(emby_playback::direct_link::DirectLinkService::new()),
             posterizarr: Arc::default(),
             posterizarr_config_update_lock: Arc::default(),
             webhooks: Arc::new(crate::webhooks::WebhookService::new()),

@@ -95,7 +95,7 @@ B15_ALLOWED_INTERNAL = {
     "emby-cover-render": set(),
     "emby-metadata": {"emby-core", "emby-db", "emby-scanner"},
     "emby-clouddrive": frozenset(),
-    "emby-playback": {"emby-core"},
+    "emby-playback": {"emby-core", "emby-db", "emby-dto"},
     "emby-catalog": {"emby-core"},
     "emby-app": {
         "emby-catalog",

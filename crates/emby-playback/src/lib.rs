@@ -10,9 +10,14 @@ use std::{
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+pub mod error;
+pub use error::{PlaybackError, PlaybackResult};
+
 pub mod clock;
 pub mod delivery;
+pub mod direct_link;
 pub mod progress;
+pub mod track_selection;
 pub use clock::{HeartbeatPositions, PauseTransition, PlaybackClock, PositionObservation};
 
 /// Immutable notifications emitted after a report has been accepted. Observers

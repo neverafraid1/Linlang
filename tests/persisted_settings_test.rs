@@ -3,10 +3,11 @@
 use crate::common::{TestApp, test_database_url};
 use anyhow::Result;
 use emby_app::cover_generator::COVER_GENERATOR_SETTING_KEY;
-use emby_app::runtime::{ENHANCEMENTS_SETTING_KEY, PLAYBACK_TRACK_PREFERENCES_SETTING_KEY};
+use emby_app::runtime::ENHANCEMENTS_SETTING_KEY;
 use emby_clouddrive::{CLOUDDRIVE_SETTING_KEY, CloudDriveConfig};
 use emby_core::playback_reporting::PLAYBACK_REPORTING_SETTING_KEY;
 use emby_db::repo::settings;
+use emby_playback::track_selection::PLAYBACK_TRACK_PREFERENCES_SETTING_KEY;
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
 
@@ -108,6 +109,57 @@ async fn check_cloud_merge(app: &TestApp, token: &str) -> Result<()> {
     Ok(())
 }
 
+async fn check_direct_link_merge(app: &TestApp, token: &str) -> Result<()> {
+    use emby_playback::direct_link::{DIRECT_LINK_SETTING_KEY as KEY, DirectLinkConfig};
+    const ROUTE: &str = "/Linlang/DirectLink/Config";
+    let pool = &app.state.db;
+    let stored = DirectLinkConfig {
+        resolver_url: "https://resolver.example/".into(),
+        auth_token: "kept".into(),
+        allow_fallback: false,
+        ..Default::default()
+    };
+    settings::set(pool, KEY, &serde_json::to_string(&stored)?).await?;
+    app.post_auth(ROUTE, token)
+        .json(&json!({"TimeoutMs": 4500}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let saved = settings::get(pool, KEY).await?.unwrap();
+    let config = DirectLinkConfig::parse_json_str(&saved)?;
+    assert_eq!(
+        config,
+        DirectLinkConfig {
+            timeout_ms: 4500,
+            ..stored
+        }
+    );
+
+    let mut invalid = serde_json::to_value(config)?;
+    invalid["TimeoutMs"] = json!(1);
+    let raw = invalid.to_string();
+    settings::set(pool, KEY, &raw).await?;
+    for patch in [
+        json!({"Enabled": false}),
+        json!({"ResolverUrl": "https://new.example/"}),
+        json!({"AuthToken": "replacement"}),
+    ] {
+        let response = app.post_auth(ROUTE, token).json(&patch).send().await?;
+        assert_eq!(response.status(), 503);
+        assert_eq!(
+            settings::get(pool, KEY).await?.as_deref(),
+            Some(raw.as_str())
+        );
+    }
+    assert_eq!(app.get_auth(ROUTE, token).send().await?.status(), 503);
+    settings::set(pool, KEY, &saved).await?;
+    app.get_auth(ROUTE, token)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
+}
+
 async fn check_track_preferences(app: &TestApp, token: &str) -> Result<()> {
     let pool = &app.state.db;
     let tracks = PLAYBACK_TRACK_PREFERENCES_SETTING_KEY;
@@ -139,7 +191,7 @@ async fn check_track_preferences(app: &TestApp, token: &str) -> Result<()> {
         settings::get(pool, tracks).await?.as_deref(),
         Some(malformed)
     );
-    let replacement = emby_app::runtime::PlaybackTrackPreferences {
+    let replacement = emby_playback::track_selection::PlaybackTrackPreferences {
         audio_language_order: vec!["jpn".into()],
         ..Default::default()
     };
@@ -173,6 +225,7 @@ async fn check_track_preferences(app: &TestApp, token: &str) -> Result<()> {
 }
 
 async fn check_corrupt_settings(app: &TestApp, token: &str) -> Result<()> {
+    check_direct_link_merge(app, token).await?;
     check_track_preferences(app, token).await?;
     let pool = &app.state.db;
     let live = app.state.clouddrive.config();

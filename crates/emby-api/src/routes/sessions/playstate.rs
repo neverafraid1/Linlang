@@ -1175,7 +1175,7 @@ struct ItemTrackContext {
 async fn load_effective_track_preferences(
     state: &ApiState,
     user_id: Uuid,
-) -> Option<emby_app::track_selection::EffectiveTrackPreferences> {
+) -> Option<emby_playback::track_selection::EffectiveTrackPreferences> {
     let user = match emby_db::repo::users::get_by_id(&state.db, user_id).await {
         Ok(Some(user)) => user,
         Ok(None) => return None,
@@ -1198,7 +1198,7 @@ async fn load_effective_track_preferences(
         }
     };
     Some(
-        emby_app::track_selection::EffectiveTrackPreferences::resolve(
+        emby_playback::track_selection::EffectiveTrackPreferences::resolve(
             &global_prefs,
             &user.configuration,
         ),
@@ -1259,25 +1259,24 @@ async fn compute_default_selected_tracks(
     state: &ApiState,
     user_id: Uuid,
     ctx: &ItemTrackContext,
-    effective_prefs: &emby_app::track_selection::EffectiveTrackPreferences,
-) -> emby_app::track_selection::SelectedTracks {
+    effective_prefs: &emby_playback::track_selection::EffectiveTrackPreferences,
+) -> emby_db::DbResult<emby_playback::track_selection::SelectedTracks> {
     let remembered_rows = emby_db::repo::track_selections::get_for_playback(
         &state.db,
         user_id,
         ctx.item_id,
         ctx.series_id,
     )
-    .await
-    .unwrap_or_default();
-    let remembered = emby_app::track_selection::RememberedTracks::from_rows(&remembered_rows);
-    emby_app::track_selection::select_default_tracks(
+    .await?;
+    let remembered = emby_playback::track_selection::RememberedTracks::from_rows(&remembered_rows);
+    Ok(emby_playback::track_selection::select_default_tracks(
         &ctx.streams,
         ctx.media_path.as_deref(),
         effective_prefs,
         &remembered,
         None,
         None,
-    )
+    ))
 }
 
 async fn persist_reported_tracks(
@@ -1287,14 +1286,14 @@ async fn persist_reported_tracks(
     audio_index: Option<i32>,
     subtitle_index: Option<i32>,
 ) {
-    emby_app::track_selection::persist_track_selections(
-        state,
+    emby_playback::track_selection::persist_track_selections(
+        &state.db,
         user_id,
         ctx.item_id,
         ctx.series_id,
         &ctx.streams,
         ctx.media_path.as_deref(),
-        emby_app::track_selection::SelectedTracks {
+        emby_playback::track_selection::SelectedTracks {
             audio_index,
             subtitle_index,
         },
@@ -1343,8 +1342,20 @@ async fn maybe_remember_track_selections(
     let check_audio_initial = audio_index.is_some() && audio_initial;
     let check_subtitle_initial = subtitle_index.is_some() && subtitle_initial;
     if check_audio_initial || check_subtitle_initial {
-        let default_selected =
-            compute_default_selected_tracks(state, user_id, &ctx, &effective_prefs).await;
+        let default_selected = match compute_default_selected_tracks(
+            state,
+            user_id,
+            &ctx,
+            &effective_prefs,
+        )
+        .await
+        {
+            Ok(selected) => selected,
+            Err(error) => {
+                tracing::warn!(%user_id, %error, "Skipping track memory update after failed selection read");
+                return;
+            }
+        };
         if check_audio_initial && audio_index == default_selected.audio_index {
             audio_index = None;
         }

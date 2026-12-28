@@ -113,6 +113,7 @@ futures-util = "0.3"
 async-stream = "0.3"
 
 # URL encoding & temp files
+url = "2"
 urlencoding = "2"
 tempfile = "3"
 

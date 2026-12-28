@@ -3,6 +3,7 @@
 mod cache;
 mod client;
 mod config;
+mod policy;
 
 use reqwest::header::{HeaderMap, HeaderValue};
 use std::collections::HashMap;
@@ -22,7 +23,7 @@ pub enum DirectLinkLoadFailure {
     MalformedJson,
 }
 
-pub use emby_playback::delivery::DirectLinkRequestType;
+pub use crate::delivery::DirectLinkRequestType;
 
 /// The effective playback path can differ from the stored path of a STRM item.
 #[derive(Clone)]
@@ -86,7 +87,7 @@ impl fmt::Debug for ResolvedDirectLink {
     }
 }
 
-pub type DirectLinkResolution = emby_playback::delivery::DirectLinkResolution<ResolvedDirectLink>;
+pub type DirectLinkResolution = crate::delivery::DirectLinkResolution<ResolvedDirectLink>;
 
 struct Redirect {
     link: ResolvedDirectLink,

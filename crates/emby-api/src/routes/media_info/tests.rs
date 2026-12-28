@@ -66,7 +66,7 @@ fn playback_info_suppresses_embedded_delivery_url_when_extraction_disabled() {
 
 #[test]
 fn embedded_extraction_guard_rejects_clouddrive_mounts_and_302_direct_link_rules() {
-    let dl_cfg = emby_app::direct_link::DirectLinkConfig {
+    let dl_cfg = emby_playback::direct_link::DirectLinkConfig {
         enabled: true,
         resolver_url: "http://127.0.0.1:8097/resolve".into(),
         library_ids: vec![7],
@@ -92,7 +92,7 @@ fn embedded_extraction_guard_rejects_clouddrive_mounts_and_302_direct_link_rules
 
     // Unscoped `WanOnly` 302 rules must NOT treat every local disk path as
     // 302-managed, whereas unscoped `All` or explicitly scoped `WanOnly` does.
-    let unscoped_wan = emby_app::direct_link::DirectLinkConfig {
+    let unscoped_wan = emby_playback::direct_link::DirectLinkConfig {
         enabled: true,
         resolver_url: "http://127.0.0.1:8097/resolve".into(),
         network_policy: emby_dto::admin::DirectLinkNetworkPolicy::WanOnly,
@@ -104,7 +104,7 @@ fn embedded_extraction_guard_rejects_clouddrive_mounts_and_302_direct_link_rules
         Some(1),
         "/srv/local/Movie.mkv"
     ));
-    let unscoped_all = emby_app::direct_link::DirectLinkConfig {
+    let unscoped_all = emby_playback::direct_link::DirectLinkConfig {
         network_policy: emby_dto::admin::DirectLinkNetworkPolicy::All,
         ..unscoped_wan
     };
@@ -197,7 +197,7 @@ fn transcoding_url_maps_only_audio_tracks_of_the_selected_source() {
         ..Default::default()
     };
     let audio_index = |source: &MediaSourceInfo, requested| {
-        use emby_app::track_selection::{EffectiveTrackPreferences, select_default_tracks};
+        use emby_playback::track_selection::{EffectiveTrackPreferences, select_default_tracks};
         select_default_tracks(
             &source.media_streams,
             source.path.as_deref(),
@@ -436,7 +436,7 @@ fn playback_urls_are_derived_from_this_request() {
         &mut source,
         &ctx,
         false,
-        emby_app::track_selection::SelectedTracks {
+        emby_playback::track_selection::SelectedTracks {
             audio_index: Some(2),
             subtitle_index: None,
         },

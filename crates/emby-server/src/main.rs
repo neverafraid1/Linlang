@@ -29,7 +29,6 @@ use std::time::Duration;
 
 use emby_api::router::build_service;
 use emby_api::state::ApiState;
-use emby_app::direct_link::{DIRECT_LINK_SETTING_KEY, DirectLinkLoadFailure, DirectLinkService};
 use emby_app::runtime::AppState;
 use emby_app::runtime::cache::RedisCache;
 use emby_app::tasks::{TaskScheduler, TaskSupervisor};
@@ -51,6 +50,9 @@ use emby_core::{
 };
 use emby_db::pool::{create_pool, run_migrations};
 use emby_media::transcode::TranscodeManager;
+use emby_playback::direct_link::{
+    DIRECT_LINK_SETTING_KEY, DirectLinkLoadFailure, DirectLinkService,
+};
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{error, info, warn};
 use tracing_appender::{non_blocking::WorkerGuard, rolling};

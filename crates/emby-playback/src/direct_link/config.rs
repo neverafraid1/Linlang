@@ -1,23 +1,24 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::error::{AppError, AppResult};
+use crate::error::{PlaybackError, PlaybackResult};
 use emby_dto::admin::{
     DirectLinkConfigView, DirectLinkNetworkPolicy, UpdateDirectLinkConfigPayload,
 };
 use reqwest::Url;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::Error as _};
 
 pub const DIRECT_LINK_SETTING_KEY: &str = "linlang_direct_link_v1";
 
 /// Persist the full configuration only in server settings. Use to_view for admin responses.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase", default)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub struct DirectLinkConfig {
     pub enabled: bool,
     pub resolver_url: String,
     pub auth_token: String,
+    #[serde(deserialize_with = "unique_headers")]
     pub custom_headers: HashMap<String, String>,
     pub timeout_ms: u64,
     pub default_cache_ttl_seconds: u64,
@@ -27,6 +28,34 @@ pub struct DirectLinkConfig {
     pub allow_fallback: bool,
     pub library_ids: Vec<i64>,
     pub path_prefixes: Vec<String>,
+}
+
+// A plain HashMap silently discards earlier credentials for duplicate keys.
+fn unique_headers<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<HashMap<String, String>, D::Error> {
+    struct Headers;
+    impl<'de> serde::de::Visitor<'de> for Headers {
+        type Value = HashMap<String, String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a map with unique header names")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut headers = HashMap::new();
+            while let Some((name, value)) = map.next_entry::<String, String>()? {
+                if headers.insert(name, value).is_some() {
+                    return Err(A::Error::custom("Duplicate resolver header"));
+                }
+            }
+            Ok(headers)
+        }
+    }
+    de.deserialize_map(Headers)
 }
 
 impl Default for DirectLinkConfig {
@@ -59,11 +88,77 @@ impl fmt::Debug for DirectLinkConfig {
 
 impl DirectLinkConfig {
     pub fn parse_json_str(raw: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str::<Self>(raw).map(Self::sanitized)
+        let invalid = || serde_json::Error::custom("Malformed persisted direct-link configuration");
+        if !raw.trim_start().starts_with('{') {
+            return Err(invalid());
+        }
+        let config: Self = serde_json::from_str(raw)?;
+        if config != config.clone().sanitized()
+            || ((config.enabled || !config.resolver_url.is_empty())
+                && http_url(&config.resolver_url).is_err())
+        {
+            return Err(invalid());
+        }
+        config.validate_scope_and_headers().map_err(|_| invalid())?;
+        Ok(config)
     }
 
-    pub fn from_json_str(raw: &str) -> Self {
-        Self::parse_json_str(raw).unwrap_or_default()
+    fn validate_scope_and_headers(&self) -> Result<(), String> {
+        if self.library_ids.iter().any(|&id| id <= 0) {
+            return Err("Invalid library ID".into());
+        }
+        self.request_headers().map(|_| ())
+    }
+
+    // Only validate fields that are independent of the stored origin and
+    // credentials here. The complete policy is validated under the row lock.
+    pub(super) fn validate_patch(patch: &UpdateDirectLinkConfigPayload) -> PlaybackResult<()> {
+        if let Some(ids) = &patch.library_ids {
+            for id in ids {
+                library_id(id).map_err(PlaybackError::ValidationError)?;
+            }
+        }
+        if let Some(url) = patch
+            .resolver_url
+            .as_deref()
+            .map(|url| url.trim_matches(' '))
+            && (!url.is_empty() || patch.enabled == Some(true))
+        {
+            http_url(url).map_err(PlaybackError::ValidationError)?;
+        }
+        if patch.clear_custom_headers != Some(true)
+            && let Some(headers) = &patch.custom_headers
+        {
+            checked_headers(headers, false).map_err(PlaybackError::ValidationError)?;
+        }
+        if patch.clear_auth_token != Some(true)
+            && patch
+                .auth_token
+                .as_deref()
+                .is_some_and(|token| token.contains(char::is_control))
+        {
+            return Err(PlaybackError::ValidationError(
+                "Invalid resolver authentication token".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Every setting, including the fate of both secrets, must be explicit
+    /// when the stored policy cannot be decoded.
+    pub(super) fn is_full_replacement(patch: &UpdateDirectLinkConfigPayload) -> bool {
+        patch.enabled.is_some()
+            && patch.resolver_url.is_some()
+            && (patch.auth_token.is_some() || patch.clear_auth_token == Some(true))
+            && (patch.custom_headers.is_some() || patch.clear_custom_headers == Some(true))
+            && patch.timeout_ms.is_some()
+            && patch.default_cache_ttl_seconds.is_some()
+            && patch.max_cache_ttl_seconds.is_some()
+            && patch.network_policy.is_some()
+            && patch.enable_for_download.is_some()
+            && patch.allow_fallback.is_some()
+            && patch.library_ids.is_some()
+            && patch.path_prefixes.is_some()
     }
 
     pub fn resolver_origin(&self) -> String {
@@ -93,7 +188,7 @@ impl DirectLinkConfig {
         self
     }
 
-    pub fn merge_update(&self, patch: UpdateDirectLinkConfigPayload) -> AppResult<Self> {
+    pub fn merge_update(&self, patch: UpdateDirectLinkConfigPayload) -> PlaybackResult<Self> {
         if let Some(expected) = patch.expected_resolver_origin.as_deref().map(str::trim) {
             let current = self.resolver_origin();
             let matches = if expected.is_empty() {
@@ -102,14 +197,15 @@ impl DirectLinkConfig {
                 http_url(expected).is_ok_and(|url| url.origin().ascii_serialization() == current)
             };
             if !matches {
-                return Err(AppError::Conflict(
+                return Err(PlaybackError::Conflict(
                     "Direct-link resolver origin has changed on the server; \
                      refresh and reconcile before saving"
                         .into(),
                 ));
             }
         }
-        self.merge_fields(patch).map_err(AppError::ValidationError)
+        self.merge_fields(patch)
+            .map_err(PlaybackError::ValidationError)
     }
 
     fn merge_fields(&self, patch: UpdateDirectLinkConfigPayload) -> Result<Self, String> {
@@ -155,7 +251,7 @@ impl DirectLinkConfig {
             library_ids: match patch.library_ids {
                 Some(ids) => ids
                     .iter()
-                    .map(|id| id.trim().parse::<i64>().map_err(|_| "Invalid library ID"))
+                    .map(|id| library_id(id))
                     .collect::<Result<_, _>>()?,
                 None => self.library_ids.clone(),
             },
@@ -164,7 +260,7 @@ impl DirectLinkConfig {
                 .unwrap_or_else(|| self.path_prefixes.clone()),
         }
         .sanitized();
-        next.request_headers()?;
+        next.validate_scope_and_headers()?;
         Ok(next)
     }
 
@@ -248,6 +344,15 @@ impl DirectLinkConfig {
     }
 }
 
+fn library_id(value: &str) -> Result<i64, String> {
+    value
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| "Invalid library ID".into())
+}
+
 fn merge_secret<T: Clone + Default>(
     stored: &T,
     supplied: Option<T>,
@@ -276,7 +381,7 @@ pub(super) fn http_url(raw: &str) -> Result<Url, String> {
     {
         return Err("Invalid HTTP or HTTPS URL".into());
     }
-    crate::webhooks::validate_webhook_url(raw)
+    emby_core::outbound::validate_http_url(raw).map_err(|reason| format!("Resolver URL {reason}"))
 }
 
 pub(super) fn checked_headers(
@@ -329,9 +434,42 @@ mod tests {
     }
 
     #[test]
+    fn persisted_policy_rejects_partial_lossy_and_ambiguous_settings() {
+        let original = serde_json::to_value(configured()).unwrap();
+        for (field, value) in [
+            ("Typo", serde_json::json!(false)),
+            ("ResolverUrl", serde_json::json!("http://169.254.169.254/")),
+            ("ResolverUrl", serde_json::json!("")),
+            ("AuthToken", serde_json::json!("secret ")),
+            ("TimeoutMs", serde_json::json!(499)),
+            ("DefaultCacheTtlSeconds", serde_json::json!(86401)),
+            ("MaxCacheTtlSeconds", serde_json::json!(10)),
+            ("PathPrefixes", serde_json::json!(["/media", " "])),
+            ("LibraryIds", serde_json::json!([0])),
+            ("CustomHeaders", serde_json::json!({"Host":"x"})),
+            ("CustomHeaders", serde_json::json!({"X":"1","x":"2"})),
+        ] {
+            let mut broken = original.clone();
+            broken[field] = value;
+            assert!(
+                DirectLinkConfig::parse_json_str(&broken.to_string()).is_err(),
+                "{field}"
+            );
+        }
+        let duplicate = original
+            .to_string()
+            .replace(r#""X-Z":"header-secret""#, r#""X-Z":"a","X-Z":"b""#);
+        assert!(DirectLinkConfig::parse_json_str(&duplicate).is_err());
+        let mut partial = original;
+        partial.as_object_mut().unwrap().remove("AllowFallback");
+        assert!(DirectLinkConfig::parse_json_str(&partial.to_string()).is_err());
+        assert!(DirectLinkConfig::parse_json_str("{}").is_err());
+    }
+
+    #[test]
     fn persisted_defaults_limits_and_redacted_views() {
         assert!(DirectLinkConfig::parse_json_str("{").is_err());
-        let defaults = DirectLinkConfig::from_json_str("{");
+        let defaults = DirectLinkConfig::default();
         assert!(!defaults.enabled);
         assert!(defaults.enable_for_download && defaults.allow_fallback);
         assert_eq!(defaults.network_policy, DirectLinkNetworkPolicy::WanOnly);
@@ -349,7 +487,7 @@ mod tests {
             })
             .unwrap();
         let stored = serde_json::to_string(&config).unwrap();
-        assert_eq!(DirectLinkConfig::from_json_str(&stored), config);
+        assert_eq!(DirectLinkConfig::parse_json_str(&stored).unwrap(), config);
         let view = config.to_view(4);
         assert_eq!(view.timeout_ms, 500);
         assert_eq!(view.default_cache_ttl_seconds, 86_400);
@@ -402,7 +540,7 @@ mod tests {
         ] {
             assert!(matches!(
                 current.merge_update(patch(expected)),
-                Err(AppError::Conflict(_))
+                Err(PlaybackError::Conflict(_))
             ));
         }
     }

@@ -79,12 +79,35 @@ const BACKUP_DIRECTORIES: [BackupDirectorySpec; 4] = [
 
 #[derive(Clone)]
 pub struct BackupContext {
-    pub app: AppState,
+    db: emby_db::PgPool,
+    config: Arc<AppConfig>,
+    jobs: crate::runtime::JobRuntime,
+    caches: crate::runtime::CacheInvalidation,
     pub status: Arc<StdMutex<BackupStatus>>,
     pub server_control_tx: Option<watch::Sender<ServerControl>>,
 }
 
+impl AppState {
+    pub fn backups(
+        &self,
+        status: Arc<StdMutex<BackupStatus>>,
+        server_control_tx: Option<watch::Sender<ServerControl>>,
+    ) -> BackupContext {
+        BackupContext {
+            db: self.db.clone(),
+            config: self.config.clone(),
+            jobs: self.jobs.clone(),
+            caches: self.caches(),
+            status,
+            server_control_tx,
+        }
+    }
+}
 impl BackupContext {
+    pub fn can_control_server(&self) -> bool {
+        self.server_control_tx.is_some()
+    }
+
     pub fn status_snapshot(&self) -> BackupStatus {
         lock_status(&self.status).clone()
     }
@@ -94,7 +117,7 @@ impl BackupContext {
     }
 
     fn check_shutdown(&self) -> AppResult<()> {
-        if *self.app.jobs.subscribe_job_shutdown().borrow() {
+        if *self.jobs.subscribe_job_shutdown().borrow() {
             return Err(AppError::ServiceUnavailable(
                 "Server is shutting down".into(),
             ));
@@ -126,7 +149,7 @@ struct ReplacedDirectory {
     previous: Option<PathBuf>,
 }
 
-pub async fn list_backups(app: &AppState) -> AppResult<Vec<BackupFile>> {
+pub async fn list_backups(app: &BackupContext) -> AppResult<Vec<BackupFile>> {
     let backup_dir = backups_dir(app);
     tokio::fs::create_dir_all(&backup_dir).await?;
     let mut entries = tokio::fs::read_dir(&backup_dir).await?;
@@ -224,7 +247,7 @@ pub fn spawn_backup_job(context: BackupContext) -> AppResult<BackupStatus> {
 }
 
 pub async fn spawn_restore_job(context: BackupContext, name: String) -> AppResult<BackupStatus> {
-    let archive = backup_path(&context.app, &name)?;
+    let archive = backup_path(&context, &name)?;
     tokio::fs::metadata(&archive)
         .await
         .map_err(|error| match error.kind() {
@@ -238,7 +261,7 @@ pub async fn spawn_restore_job(context: BackupContext, name: String) -> AppResul
         "Validating backup before restore",
     )?;
     // Register before spawning so a simultaneous shutdown waits for the worker.
-    let active = context.app.jobs.track_active_job();
+    let active = context.jobs.track_active_job();
     tokio::spawn(async move {
         let _active = active;
         run_restore(context, name, guard).await;
@@ -290,9 +313,9 @@ async fn remove_staging(path: &Path) {
 
 /// Creates an archive while the caller holds the backup operation guard.
 pub async fn create_backup(state: &BackupContext) -> AppResult<()> {
-    let config = &state.app.config;
+    let config = &state.config;
     let params = PgConnectionParams::parse(&config.database_url)?;
-    let backups = backups_dir(&state.app);
+    let backups = backups_dir(state);
     tokio::fs::create_dir_all(&backups).await?;
     let name = new_backup_name("linlang");
     let archive = backups.join(&name);
@@ -372,11 +395,11 @@ pub async fn restore_backup(
     restart: &mut bool,
 ) -> AppResult<()> {
     *restart = false;
-    let archive = backup_path(&state.app, name)?;
-    let params = PgConnectionParams::parse(&state.app.config.database_url)?;
+    let archive = backup_path(state, name)?;
+    let params = PgConnectionParams::parse(&state.config.database_url)?;
     state.set_message("Validating backup archive");
     inspect_archive(&archive).await?;
-    let backups = backups_dir(&state.app);
+    let backups = backups_dir(state);
     let staging = StagingDirectory::create(&backups, "restore").await?;
     let result = async {
         extract_archive(&archive, &staging.path).await?;
@@ -398,9 +421,9 @@ async fn restore_verified_backup(
     restart: &mut bool,
 ) -> AppResult<()> {
     state.check_shutdown()?;
-    let mut point = RestorePoint::create(&backups_dir(&state.app)).await?;
+    let mut point = RestorePoint::create(&backups_dir(state)).await?;
     state.set_message("Entering restore maintenance window");
-    state.app.db.close().await;
+    state.db.close().await;
     // Until the first schema reset, a failed rollback dump only requires reopening the pool.
     *restart = true;
     state.set_message("Creating a pre-restore database rollback point");
@@ -415,7 +438,7 @@ async fn restore_verified_backup(
         run_database_restore(params, incoming).await?;
         state.set_message("Replacing configuration, artwork and managed subtitles");
         point
-            .replace_directories(&state.app.config, &staging.join("data"))
+            .replace_directories(&state.config, &staging.join("data"))
             .await
     }
     .await;
@@ -429,7 +452,7 @@ async fn restore_verified_backup(
     }
 
     state.set_message("Invalidating shared caches");
-    state.app.invalidate_all_caches().await.map_err(|_| {
+    state.caches.invalidate_all_caches().await.map_err(|_| {
         AppError::InternalError(format!(
             "Restore applied but Redis invalidation failed. Clear stale keys before restarting. Recovery files retained at {}",
             point.root.display()
@@ -440,7 +463,7 @@ async fn restore_verified_backup(
     Ok(())
 }
 
-pub fn backups_dir(app: &AppState) -> PathBuf {
+pub fn backups_dir(app: &BackupContext) -> PathBuf {
     app.config.data_dir.join(BACKUP_DIR_NAME)
 }
 
@@ -453,7 +476,7 @@ pub fn new_upload_name() -> String {
     new_backup_name("uploaded")
 }
 
-pub fn backup_path(app: &AppState, name: &str) -> AppResult<PathBuf> {
+pub fn backup_path(app: &BackupContext, name: &str) -> AppResult<PathBuf> {
     validate_backup_name(name)?;
     Ok(backups_dir(app).join(name))
 }

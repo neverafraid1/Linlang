@@ -66,7 +66,7 @@ pub(super) async fn create_api_key(
     let key = uuid::Uuid::new_v4().to_string().replace('-', "");
     let name = q.app.unwrap_or_else(|| "API Key".into());
     let peer_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
-    let ip_address = crate::access::resolve_request_ip_string(&state, &headers, peer_ip)
+    let ip_address = crate::access::resolve_request_ip_string(&state.accounts(), &headers, peer_ip)
         .await
         .unwrap_or_default();
     let server_name = state

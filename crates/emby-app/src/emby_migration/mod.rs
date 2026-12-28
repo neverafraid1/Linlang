@@ -23,7 +23,60 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
-use crate::runtime::AppState;
+#[derive(Clone)]
+pub struct MigrationService {
+    db: emby_db::PgPool,
+    server_id: String,
+    cache_dir: std::path::PathBuf,
+    jobs: crate::runtime::JobRuntime,
+    indexing: crate::runtime::IndexingState,
+    media_cache: emby_catalog::MediaReadCache,
+    authorization: emby_catalog::AuthorizationCache,
+    images: crate::image_store::ImageStore,
+    admin_ws: Arc<tokio::sync::broadcast::Sender<String>>,
+    playback_reporting: Arc<PlaybackReportingState>,
+    permit: Arc<Semaphore>,
+}
+impl crate::runtime::AppState {
+    pub fn migration_service(
+        &self,
+        playback_reporting: Arc<PlaybackReportingState>,
+    ) -> MigrationService {
+        MigrationService {
+            db: self.db.clone(),
+            server_id: self.config.server_id.clone(),
+            cache_dir: self.config.cache_dir.clone(),
+            jobs: self.jobs.clone(),
+            indexing: self.indexing.clone(),
+            media_cache: self.media_cache.clone(),
+            authorization: self.authorization.clone(),
+            images: self.image_store(),
+            admin_ws: self.ws_admin_broadcast_tx.clone(),
+            playback_reporting,
+            permit: self.import_permit.clone(),
+        }
+    }
+}
+impl MigrationService {
+    pub fn try_begin_emby_migration(&self) -> AppResult<OwnedSemaphorePermit> {
+        self.permit
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| AppError::ValidationError("An Emby migration is already running".into()))
+    }
+    async fn invalidate_all_visible_library_ids(&self) {
+        self.authorization
+            .invalidate_all_visible_library_ids()
+            .await;
+        self.media_cache.invalidate_media_read_cache().await;
+    }
+    fn broadcast_admin_ws(&self, msg: crate::runtime::WsMessage) {
+        if let Ok(json) = serde_json::to_string(&msg) {
+            let _ = self.admin_ws.send(json);
+        }
+    }
+}
+
 use emby_core::{jobs::CancelReason, redaction::redact_log_text};
 use emby_db::repo::{
     import_jobs,
@@ -298,13 +351,12 @@ pub async fn populate_missing_locations(libraries: &mut [SourceLibrary]) {
 }
 
 pub async fn preview_source(
-    state: &AppState,
-    playback_reporting: &PlaybackReportingState,
+    state: &MigrationService,
     request: EmbyMigrationPreviewRequest,
 ) -> AppResult<MigrationPreview> {
     let source = SourceEmby::new(&request.server_url, &request.api_key)?;
     let mut preview = source.preview_with_images().await?;
-    reject_self_source_server(&preview.server_id, &state.config.server_id)?;
+    reject_self_source_server(&preview.server_id, &state.server_id)?;
     populate_missing_locations(&mut preview.libraries).await;
     let existing_users = emby_db::repo::users::list_migration_targets(&state.db)
         .await?
@@ -323,7 +375,8 @@ pub async fn preview_source(
         })
         .collect();
     preview.existing_users = existing_users;
-    preview.current_playback_retention_days = playback_reporting.get_config().await.retention_days;
+    preview.current_playback_retention_days =
+        state.playback_reporting.get_config().await.retention_days;
     Ok(preview)
 }
 
@@ -385,7 +438,10 @@ fn import_scope(request: &MigrationRequest) -> AppResult<&'static str> {
     })
 }
 
-async fn validate_user_mappings(state: &AppState, request: &MigrationRequest) -> AppResult<()> {
+async fn validate_user_mappings(
+    state: &MigrationService,
+    request: &MigrationRequest,
+) -> AppResult<()> {
     let selected_user_set: HashSet<&str> = request.user_ids.iter().map(String::as_str).collect();
     let mut seen_source_users = HashSet::new();
     let mut seen_target_users = HashSet::new();
@@ -494,15 +550,14 @@ async fn validate_effective_user_targets(
 /// Acquire the host's exclusive migration permit only after validation. The
 /// supervisor holds it and the job guards until all terminal writes finish.
 pub async fn start_import_job(
-    state: &AppState,
+    state: &MigrationService,
     request: MigrationRequest,
-    acquire_permit: impl FnOnce() -> AppResult<OwnedSemaphorePermit>,
 ) -> AppResult<EmbyImportAccepted> {
     let scope = import_scope(&request)?;
     validate_user_mappings(state, &request).await?;
     let source = SourceEmby::new(&request.server_url, &request.api_key)?;
     let mappings = validate_path_mappings(request.path_mappings.clone())?;
-    let permit = acquire_permit()?;
+    let permit = state.try_begin_emby_migration()?;
     let job_id = Uuid::new_v4();
     let active_job = state.jobs.track_active_job();
     let (cancel_rx, cancel_guard) = state
@@ -538,7 +593,10 @@ pub async fn start_import_job(
     })
 }
 
-pub async fn cancel_import_job(state: &AppState, job_id: Uuid) -> AppResult<EmbyImportAccepted> {
+pub async fn cancel_import_job(
+    state: &MigrationService,
+    job_id: Uuid,
+) -> AppResult<EmbyImportAccepted> {
     if state
         .jobs
         .cancel_job(&format!("import:{job_id}"), CancelReason::UserRequested)
@@ -617,7 +675,7 @@ fn job_details(
     })
 }
 
-pub async fn list_import_jobs(state: &AppState) -> AppResult<Vec<EmbyImportJob>> {
+pub async fn list_import_jobs(state: &MigrationService) -> AppResult<Vec<EmbyImportJob>> {
     let jobs = import_jobs::list(&state.db).await?;
     let job_ids: Vec<_> = jobs.iter().map(|job| job.id).collect();
     let mut libraries_by_job = HashMap::<Uuid, Vec<_>>::new();
@@ -635,7 +693,7 @@ pub async fn list_import_jobs(state: &AppState) -> AppResult<Vec<EmbyImportJob>>
         .collect()
 }
 
-pub async fn delete_import_job(state: &AppState, job_id: Uuid) -> AppResult<()> {
+pub async fn delete_import_job(state: &MigrationService, job_id: Uuid) -> AppResult<()> {
     let deleted = import_jobs::delete_finished(&state.db, job_id).await?;
     if !deleted {
         return Err(AppError::NotFound(

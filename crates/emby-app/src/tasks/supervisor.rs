@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::TaskContext;
 use crate::error::AppError;
-use crate::runtime::AppState;
 use emby_core::jobs::CancelReason;
 use emby_core::webhook::{TaskWebhookKind, WebhookEvent};
 use emby_db::repo::tasks::RowLockMode;
@@ -15,7 +15,7 @@ use tracing::{error, warn};
 use super::execution::TaskExecution;
 use super::service::{ClaimedTask, deadline_after, should_emit_supervised_webhook};
 use super::{
-    ScanHandle, ServerTaskHooks, TaskCommand, TaskCompletion, TaskCompletionStatus, TaskService,
+    BackgroundTaskHooks, ScanHandle, TaskCommand, TaskCompletion, TaskCompletionStatus, TaskService,
 };
 use crate::scrobble::ScrobbleState;
 
@@ -26,7 +26,7 @@ impl TaskSupervisor {
         service: TaskService,
         mut rx: mpsc::Receiver<TaskCommand>,
         scan: Arc<dyn ScanHandle>,
-        hooks: Arc<dyn ServerTaskHooks>,
+        hooks: Arc<dyn BackgroundTaskHooks>,
         scrobble: Arc<ScrobbleState>,
         mut shutdown: watch::Receiver<bool>,
     ) -> JoinHandle<()> {
@@ -57,7 +57,7 @@ impl TaskSupervisor {
                 let key = cmd.task_key;
                 let worker = execution
                     .clone()
-                    .run(service.app_state().clone(), key.clone());
+                    .run(service.context().clone(), key.clone());
                 tokio::spawn(async move {
                     let mut shutdown_rx = service.subscribe_job_shutdown();
                     let outcome = run_scheduled_worker(
@@ -96,13 +96,13 @@ impl TaskSupervisor {
     }
 }
 
-pub(super) fn emit_task_completion_webhook(state: &AppState, completion: TaskCompletion) {
+pub(super) fn emit_task_completion_webhook(state: &TaskContext, completion: TaskCompletion) {
     let kind = match completion.status {
         TaskCompletionStatus::Completed => TaskWebhookKind::Completed,
         TaskCompletionStatus::Failed => TaskWebhookKind::Failed,
         TaskCompletionStatus::Cancelled => TaskWebhookKind::Cancelled,
     };
-    state.emit_webhook(WebhookEvent::ScheduledTask {
+    state.events.emit_webhook(WebhookEvent::ScheduledTask {
         kind,
         task_id: completion.id,
         task_name: completion.name,
@@ -237,7 +237,7 @@ async fn finish_scheduled_task(
             if let Some(completion) = completion
                 && should_emit_supervised_webhook(reason, snapshot.preserve_user_stop, &completion)
             {
-                emit_task_completion_webhook(service.app_state(), completion);
+                emit_task_completion_webhook(service.context(), completion);
             }
             // A retry can observe an idle row after an earlier commit lost its acknowledgement.
             service.notify();

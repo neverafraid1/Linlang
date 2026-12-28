@@ -272,7 +272,7 @@ pub(crate) use emby_catalog::SearchSortFlags;
 pub struct ApiState {
     /// Core application state (DB, config, sessions, etc.)
     pub inner: AppState,
-    tasks: Option<emby_app::tasks::TaskService>,
+    pub(crate) tasks: Option<emby_app::tasks::TaskService>,
     /// Transcode manager for FFmpeg operations
     pub transcode_manager: Arc<TranscodeManager>,
     /// Process-wide HTTP client for remote STRM relay.  Reqwest clients own
@@ -296,7 +296,7 @@ pub struct ApiState {
     pub playback_reporting: Arc<crate::playback_reporting::PlaybackReportingState>,
     /// Optional process-control channel installed by the server binary.
     /// Test routers and embedded callers deliberately leave this unset.
-    server_control_tx: Option<watch::Sender<ServerControl>>,
+    pub(crate) server_control_tx: Option<watch::Sender<ServerControl>>,
     /// Runtime-reloadable tracing filter installed by the server binary.
     log_filter: Option<LogFilterHandle>,
     active_session_snapshot: Arc<Mutex<ActiveSessionSnapshot>>,
@@ -339,7 +339,6 @@ pub struct ApiState {
     pub(crate) software_encoder_settings: Arc<crate::encoder::EncoderCache>,
     /// A complete Emby migration can scan many files and download many cached
     /// images. Only one request may perform that work at a time.
-    emby_migration_semaphore: Arc<tokio::sync::Semaphore>,
     /// Full archive generation and recovery are filesystem and database-wide
     /// operations and therefore run one at a time.
     pub(crate) backup_operation: Arc<StdMutex<BackupStatus>>,
@@ -361,6 +360,7 @@ impl ApiState {
             software_encoder_settings: Arc::new(crate::encoder::EncoderCache::new(
                 inner.db.clone(),
             )),
+            webhooks: Arc::new(crate::webhooks::WebhookService::new(&inner)),
             inner,
             tasks: None,
             transcode_manager,
@@ -369,7 +369,6 @@ impl ApiState {
             direct_link: Arc::new(emby_playback::direct_link::DirectLinkService::new()),
             posterizarr: Arc::default(),
             posterizarr_config_update_lock: Arc::default(),
-            webhooks: Arc::new(crate::webhooks::WebhookService::new()),
             scrobble: Arc::new(crate::scrobble::ScrobbleState::new()),
             playback_reporting: Arc::new(
                 crate::playback_reporting::PlaybackReportingState::default(),
@@ -396,7 +395,6 @@ impl ApiState {
             item_dto_gate: Arc::new(DynamicGate::new(default_item_dto_concurrency())),
             video_codec_info: Arc::new(tokio::sync::OnceCell::new()),
 
-            emby_migration_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
             backup_operation: Arc::new(StdMutex::new(BackupStatus::default())),
             login_rate_limiter: Arc::new(LoginRateLimiter::default()),
         }
@@ -439,17 +437,6 @@ impl ApiState {
     ) -> Self {
         self.playback_reporting = playback_reporting;
         self
-    }
-
-    pub(crate) fn try_begin_emby_migration(
-        &self,
-    ) -> emby_app::AppResult<tokio::sync::OwnedSemaphorePermit> {
-        self.emby_migration_semaphore
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| {
-                emby_app::AppError::ValidationError("An Emby migration is already running".into())
-            })
     }
 
     pub fn validate_log_level(&self, value: &str) -> Result<&'static str, String> {

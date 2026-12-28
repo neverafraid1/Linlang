@@ -1,5 +1,7 @@
 //! Emby user ID parsing, shared access checks and client network classification.
 
+use emby_app::authentication::Accounts;
+#[cfg(test)]
 use emby_app::runtime::ClientNetworkConfig;
 use std::net::IpAddr;
 
@@ -38,9 +40,10 @@ pub(crate) async fn require_server_feature(
     if auth.is_admin {
         return Ok(());
     }
-    let name = emby_db::repo::users::get_by_id(&state.db, auth.user_id)
+    let name = state
+        .accounts()
+        .user_name(auth.user_id)
         .await?
-        .map(|user| user.name)
         .unwrap_or_else(|| "Unknown".into());
     Err(ApiError::PlainText {
         status: StatusCode::FORBIDDEN,
@@ -157,36 +160,21 @@ pub(crate) fn resolve_client_ip_with_networks(
     peer_ip
 }
 
-pub(crate) async fn client_network_settings_for_app_state(
-    state: &emby_app::runtime::AppState,
-) -> ApiResult<(bool, Vec<String>)> {
-    network_settings(&state.db, &state.runtime_config).await
-}
-async fn network_settings(
-    db: &emby_db::PgPool,
-    runtime_config: &emby_app::runtime::RuntimeConfigStore,
-) -> ApiResult<(bool, Vec<String>)> {
-    if let Some(cached) = runtime_config.read().await.client_network.clone() {
-        return Ok((cached.is_behind_proxy, cached.local_networks));
-    }
-    let settings = emby_db::repo::settings::get_all(db).await?;
-    let config = ClientNetworkConfig::from_settings(&settings);
-    runtime_config.write().await.client_network = Some(config.clone());
+async fn network_settings(state: &Accounts) -> ApiResult<(bool, Vec<String>)> {
+    let config = state.network_settings().await?;
     Ok((config.is_behind_proxy, config.local_networks))
 }
-
 pub(super) async fn client_network_settings(state: &ApiState) -> ApiResult<(bool, Vec<String>)> {
-    client_network_settings_for_app_state(state).await
+    network_settings(&state.accounts()).await
 }
 
 pub(crate) async fn resolve_request_ip_string(
-    state: &emby_app::runtime::AppState,
+    state: &Accounts,
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
 ) -> Option<String> {
-    let (is_behind_proxy, local_networks) = client_network_settings_for_app_state(state)
-        .await
-        .unwrap_or((false, Vec::new()));
+    let (is_behind_proxy, local_networks) =
+        network_settings(state).await.unwrap_or((false, Vec::new()));
     resolve_client_ip_with_networks(headers, peer_ip, is_behind_proxy, &local_networks)
         .map(|ip| ip.to_canonical().to_string())
 }
@@ -196,7 +184,7 @@ pub(crate) async fn resolve_client_network(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
 ) -> (Option<IpAddr>, bool) {
-    resolve_client_network_checked(&state.db, &state.runtime_config, headers, peer_ip)
+    resolve_client_network_checked(&state.accounts(), headers, peer_ip)
         .await
         .unwrap_or_else(|_| {
             // Without settings, trust only the socket peer and the built-in LAN ranges.
@@ -206,12 +194,11 @@ pub(crate) async fn resolve_client_network(
 }
 
 pub(crate) async fn resolve_client_network_checked(
-    db: &emby_db::PgPool,
-    runtime_config: &emby_app::runtime::RuntimeConfigStore,
+    state: &Accounts,
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
 ) -> ApiResult<(Option<IpAddr>, bool)> {
-    let (is_behind_proxy, local_networks) = network_settings(db, runtime_config).await?;
+    let (is_behind_proxy, local_networks) = network_settings(state).await?;
     let client_ip =
         resolve_client_ip_with_networks(headers, peer_ip, is_behind_proxy, &local_networks)
             .map(|ip| ip.to_canonical());

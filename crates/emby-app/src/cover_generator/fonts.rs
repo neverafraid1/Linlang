@@ -707,7 +707,7 @@ pub async fn delete_custom_font(data_dir: &Path, raw_filename_or_id: &str) -> Ap
     }
 }
 
-pub async fn cleanup_deleted_font_references(state: &AppState, font_id: &str) -> AppResult<()> {
+pub async fn cleanup_deleted_font_references(state: &ImageStore, font_id: &str) -> AppResult<()> {
     save_config(state, |cfg| {
         let mut changed = false;
 

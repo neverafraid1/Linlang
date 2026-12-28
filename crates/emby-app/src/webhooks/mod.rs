@@ -3,6 +3,7 @@
 pub mod catalog;
 pub mod dispatcher;
 pub mod payload;
+mod settings;
 
 pub use catalog::{
     NOTIFIER_KEY, NotificationCategoryInfo, NotificationSampleInfo, NotificationSamplePart,

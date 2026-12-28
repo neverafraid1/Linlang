@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use crate::error::{AppError, AppResult};
-use crate::runtime::AppState;
+use crate::image_store::ImageStore;
 use chrono::Utc;
 use emby_core::concurrency::KeyedAsyncLocks;
 use emby_core::virtual_library::VirtualLibraryConfig;

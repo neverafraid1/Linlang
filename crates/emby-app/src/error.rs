@@ -4,6 +4,8 @@ pub type AppResult<T> = Result<T, AppError>;
 
 #[derive(Debug, Error)]
 pub enum AppError {
+    #[error("Scrobble account binding changed")]
+    StaleScrobbleBinding,
     #[error("Item cannot be deleted")]
     DeletionDenied,
     #[error("{0}")]
@@ -32,7 +34,11 @@ pub enum AppError {
     #[error("I/O 错误: {0}")]
     IoError(#[from] std::io::Error),
     #[error("Unrecognized Guid format.")]
-    InvalidBifId,
+    InvalidMediaId,
+    #[error("Object reference not set to an instance of an object.")]
+    MissingObject,
+    #[error("Value cannot be null. (Parameter '{0}')")]
+    MissingParameter(String),
     #[error("The specified path does not exist: {0}.")]
     LibraryPathMissing(String),
     #[error("找不到文件 “{0}” 。")]

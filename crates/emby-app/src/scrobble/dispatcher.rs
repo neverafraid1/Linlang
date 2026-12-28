@@ -4,7 +4,7 @@
 //! coalescing, adjacent batch coalescing for manual history/favorites,
 //! queue-full critical event protection, and best-effort shutdown draining.
 
-use crate::runtime::AppState;
+use super::ScrobbleContext;
 use chrono::{DateTime, Utc};
 use emby_core::scrobble::{ScrobbleEvent, ScrobblePlaybackKind};
 use emby_db::repo::scrobble::ScrobbleMediaTarget;
@@ -88,7 +88,7 @@ impl QueuedWork {
 
 /// Spawns the background real-time scrobble dispatcher.
 pub fn start_scrobble_dispatcher(
-    app_state: AppState,
+    app_state: ScrobbleContext,
     scrobble_state: Arc<ScrobbleState>,
     mut rx: mpsc::Receiver<ScrobbleEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -232,7 +232,7 @@ async fn wait_for_optional_deadline(deadline: Option<tokio::time::Instant>) {
 }
 
 async fn run_post_scrape_library_sync(
-    app_state: AppState,
+    app_state: ScrobbleContext,
     scrobble_state: Arc<ScrobbleState>,
     batch: LibrarySyncBatch,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -272,7 +272,7 @@ fn record_library_items_for_debounce(
 }
 
 fn spawn_ready_account_tasks(
-    app_state: &AppState,
+    app_state: &ScrobbleContext,
     scrobble_state: &Arc<ScrobbleState>,
     queues: &mut HashMap<AccountKey, VecDeque<QueuedWork>>,
     in_flight_accounts: &mut HashSet<AccountKey>,
@@ -628,7 +628,7 @@ fn pop_next_batch(
 }
 
 async fn deliver_batch(
-    app_state: &AppState,
+    app_state: &ScrobbleContext,
     scrobble_state: &ScrobbleState,
     key: AccountKey,
     batch: WorkBatch,
@@ -699,7 +699,7 @@ async fn deliver_batch(
 
 #[allow(clippy::too_many_arguments)]
 async fn deliver_playback(
-    app_state: &AppState,
+    app_state: &ScrobbleContext,
     scrobble_state: &ScrobbleState,
     policy: &CachedAccountPolicy,
     kind: ScrobblePlaybackKind,
@@ -808,7 +808,7 @@ fn playback_action_path(kind: ScrobblePlaybackKind) -> &'static str {
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_playback_scrobble_outcome(
-    app_state: &AppState,
+    app_state: &ScrobbleContext,
     scrobble_state: &ScrobbleState,
     policy: &CachedAccountPolicy,
     kind: ScrobblePlaybackKind,
@@ -891,7 +891,7 @@ fn should_deliver_multi_episode_completion_tail(
 }
 
 async fn deliver_multi_episode_completion_tail(
-    app_state: &AppState,
+    app_state: &ScrobbleContext,
     scrobble_state: &ScrobbleState,
     policy: &CachedAccountPolicy,
     target: &ScrobbleMediaTarget,
@@ -951,7 +951,7 @@ async fn deliver_multi_episode_completion_tail(
 }
 
 async fn deliver_playstate_batch(
-    app_state: &AppState,
+    app_state: &ScrobbleContext,
     scrobble_state: &ScrobbleState,
     policy: &CachedAccountPolicy,
     played: bool,
@@ -1061,7 +1061,7 @@ async fn deliver_playstate_batch(
 }
 
 async fn deliver_favorites_batch(
-    app_state: &AppState,
+    app_state: &ScrobbleContext,
     scrobble_state: &ScrobbleState,
     policy: &CachedAccountPolicy,
     is_favorite: bool,
@@ -1159,7 +1159,7 @@ async fn deliver_favorites_batch(
 }
 
 async fn record_delivery_status(
-    app_state: &AppState,
+    app_state: &ScrobbleContext,
     policy: &CachedAccountPolicy,
     error: Option<&str>,
 ) {
@@ -1177,7 +1177,7 @@ async fn record_delivery_status(
 }
 
 async fn record_delivery_failure(
-    app_state: &AppState,
+    app_state: &ScrobbleContext,
     scrobble_state: &ScrobbleState,
     policy: &CachedAccountPolicy,
     action: &str,

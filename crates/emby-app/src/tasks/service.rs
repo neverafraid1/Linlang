@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use super::TaskContext;
 use crate::error::{AppError, AppResult};
-use crate::runtime::AppState;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use emby_core::jobs::{
@@ -53,7 +53,7 @@ pub struct TaskService {
 }
 
 struct TaskServiceInner {
-    state: AppState,
+    state: TaskContext,
     tx: mpsc::Sender<TaskCommand>,
     notify: Notify,
     claimed: DashMap<String, ClaimedTask>,
@@ -308,7 +308,7 @@ pub(super) async fn wait_for_stop(
 }
 
 impl TaskService {
-    pub fn channel(state: AppState, capacity: usize) -> (Self, mpsc::Receiver<TaskCommand>) {
+    pub fn channel(state: TaskContext, capacity: usize) -> (Self, mpsc::Receiver<TaskCommand>) {
         assert!(
             capacity > 0,
             "TaskService channel capacity must be greater than zero"
@@ -337,7 +337,7 @@ impl TaskService {
         (Self { inner }, commands)
     }
 
-    pub(crate) fn app_state(&self) -> &AppState {
+    pub(super) fn context(&self) -> &TaskContext {
         &self.inner.state
     }
 
@@ -799,7 +799,7 @@ impl TaskService {
         if let Some(completion) = completion
             && write.should_emit_webhook(&completion)
         {
-            super::supervisor::emit_task_completion_webhook(self.app_state(), completion);
+            super::supervisor::emit_task_completion_webhook(self.context(), completion);
         }
         // A previous attempt may have committed the next run time and lost the acknowledgement.
         self.notify();

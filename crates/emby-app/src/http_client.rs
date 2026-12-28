@@ -1,5 +1,5 @@
 use crate::error::AppError;
-use crate::runtime::AppState;
+use crate::runtime::RuntimeConfigStore;
 use tokio::sync::RwLock;
 
 struct CachedHttpClient {
@@ -34,11 +34,10 @@ impl ProxyHttpClientCache {
 
     pub async fn get_or_build(
         &self,
-        state: &AppState,
+        runtime: &RuntimeConfigStore,
         configure: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
     ) -> Result<reqwest::Client, ProxyClientBuildError> {
-        let proxy = state
-            .runtime_config
+        let proxy = runtime
             .read()
             .await
             .http_proxy

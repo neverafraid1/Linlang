@@ -266,7 +266,7 @@ pub enum ConfigurationUpdate<'a> {
 }
 
 pub async fn update_configuration(
-    state: &crate::runtime::AppState,
+    state: &crate::authentication::Accounts,
     uid: Uuid,
     name: Option<&str>,
     update: ConfigurationUpdate<'_>,

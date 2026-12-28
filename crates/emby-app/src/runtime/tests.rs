@@ -200,7 +200,7 @@ async fn visible_library_ids_reject_fills_started_before_invalidation() {
     );
 
     let before_global_invalidation = reader.authorization.global_cache_epoch();
-    state.invalidate_all_caches().await.unwrap();
+    state.caches().invalidate_all_caches().await.unwrap();
     assert!(reader.authorization.global_cache_epoch() > before_global_invalidation);
     reader
         .authorization

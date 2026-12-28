@@ -1,7 +1,35 @@
 //! Content-addressed artwork storage and ownership.
 
 use crate::error::{AppError, AppResult};
-use crate::runtime::AppState;
+use std::sync::Arc;
+#[derive(Clone)]
+pub struct ImageStore {
+    pub(crate) db: emby_db::PgPool,
+    pub(crate) media_cache: emby_catalog::MediaReadCache,
+    cache_dir: Arc<std::path::Path>,
+    data_dir: Arc<std::path::Path>,
+    ws: Arc<tokio::sync::broadcast::Sender<String>>,
+}
+impl crate::runtime::AppState {
+    pub fn image_store(&self) -> ImageStore {
+        ImageStore {
+            db: self.db.clone(),
+            media_cache: self.media_cache.clone(),
+            cache_dir: self.config.cache_dir.as_path().into(),
+            data_dir: self.config.data_dir.as_path().into(),
+            ws: self.ws_broadcast_tx.clone(),
+        }
+    }
+}
+impl ImageStore {
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
+    }
+    pub fn broadcast_image_change(&self, id: i64) {
+        crate::runtime::broadcast_library_changed(&self.ws, &[], &[], &[id.to_string()], &[]);
+    }
+}
+
 use bytes::Bytes;
 use emby_metadata::images::{
     MAX_STORED_IMAGE_BYTES, StoredImageBlob, decode_image_with_limits,
@@ -15,16 +43,16 @@ pub type ImageDimensions = (Option<i32>, Option<i32>);
 /// Interactive callers schedule decodes on their shared render queue. Acquire
 /// a slot only after the content tag check has ruled out an unchanged image.
 pub trait ImageStoreContext: Sync {
-    fn app_state(&self) -> &AppState;
+    fn store(&self) -> ImageStore;
     fn validate_image(
         &self,
         body: Bytes,
     ) -> impl Future<Output = AppResult<ImageDimensions>> + Send;
 }
 
-impl ImageStoreContext for AppState {
-    fn app_state(&self) -> &AppState {
-        self
+impl ImageStoreContext for ImageStore {
+    fn store(&self) -> ImageStore {
+        self.clone()
     }
 
     async fn validate_image(&self, body: Bytes) -> AppResult<ImageDimensions> {
@@ -198,7 +226,7 @@ pub async fn save_uploaded_image_bytes(
 /// reads dimensions without decompressing full RGB pixels or contending with
 /// the interactive `image_render_concurrency` lane limit.
 pub async fn save_imported_image_bytes(
-    state: &AppState,
+    state: &ImageStore,
     owner_type: &'static str,
     owner_id: i64,
     image_type: &str,
@@ -220,7 +248,7 @@ pub async fn save_imported_image_bytes(
 }
 
 pub async fn save_imported_image_with_tag(
-    state: &AppState,
+    state: &ImageStore,
     owner_type: &'static str,
     owner_id: i64,
     image_type: &str,
@@ -252,7 +280,7 @@ async fn save_image_bytes_inner(
 ) -> AppResult<String> {
     validate_image_payload(input.bytes())?;
     let header_only = matches!(input, ImageInput::Imported(_));
-    let state = context.app_state();
+    let state = &context.store();
     let image_type = canonical_image_type(image_type);
     let image_type = image_type.as_str();
     let index = index.or_else(|| (image_type != "Backdrop").then_some(0));
@@ -273,7 +301,7 @@ async fn save_image_bytes_inner(
     };
     let (stored, (width, height)) = match store_changed_image(
         context,
-        &state.config.cache_dir,
+        &state.cache_dir,
         existing.as_ref(),
         input,
         content_type,
@@ -327,7 +355,7 @@ pub async fn save_user_image_bytes(
     content_type: Option<&str>,
 ) -> AppResult<()> {
     validate_image_payload(body)?;
-    let state = context.app_state();
+    let state = &context.store();
     let image_type = canonical_image_type(image_type);
     let image_type = image_type.as_str();
     let index = index.into().unwrap_or(0);
@@ -336,7 +364,7 @@ pub async fn save_user_image_bytes(
             .await?;
     let StoredImage::Updated(stored, (width, height)) = store_changed_image(
         context,
-        &state.config.cache_dir,
+        &state.cache_dir,
         existing.as_ref(),
         ImageInput::Upload(Bytes::copy_from_slice(body)),
         content_type,
@@ -368,7 +396,7 @@ pub async fn save_user_image_bytes(
 }
 
 pub async fn delete_image_rows(
-    state: &AppState,
+    state: &ImageStore,
     owner_type: &'static str,
     owner_id: i64,
     image_type: &str,
@@ -403,17 +431,16 @@ pub async fn delete_image_rows(
 /// Removes cached artwork only after every database owner has released the
 /// path. Emby imports are content-addressed, so one file can be referenced by
 /// several entities and by a canonical person record at the same time.
-pub async fn remove_unreferenced_image_paths(state: &AppState, paths: &[String]) {
+pub async fn remove_unreferenced_image_paths(state: &ImageStore, paths: &[String]) {
     if let Err(error) =
-        crate::artwork::remove_unreferenced_image_paths(&state.db, &state.config.cache_dir, paths)
-            .await
+        crate::artwork::remove_unreferenced_image_paths(&state.db, &state.cache_dir, paths).await
     {
         tracing::warn!(%error, "Cannot identify unreferenced cached artwork");
     }
 }
 
 async fn image_storage_owner(
-    state: &AppState,
+    state: &ImageStore,
     owner_type: &'static str,
     owner_id: i64,
 ) -> AppResult<(&'static str, i64)> {
@@ -427,7 +454,7 @@ async fn image_storage_owner(
 }
 
 pub async fn cleanup_missing_image_record(
-    state: &AppState,
+    state: &ImageStore,
     owner_type: &'static str,
     image: &emby_db::models::ImageRow,
 ) {

@@ -272,6 +272,7 @@ impl From<emby_app::AppError> for ApiError {
         match error {
             AppError::NotFound(inner) => Self::NotFound(inner),
             AppError::Conflict(inner) => Self::Conflict(inner),
+            AppError::StaleScrobbleBinding => ScrobbleClientError::StaleBinding.into(),
             AppError::ValidationError(inner) => Self::ValidationError(inner),
             AppError::BadGateway(inner) => Self::BadGateway(inner),
             AppError::GatewayTimeout(inner) => Self::GatewayTimeout(inner),
@@ -283,7 +284,12 @@ impl From<emby_app::AppError> for ApiError {
                 status: StatusCode::BAD_REQUEST,
                 message: "Item cannot be deleted".into(),
             },
-            AppError::InvalidBifId => {
+            AppError::MissingObject => crate::access::emby_object_ref_error(),
+            AppError::MissingParameter(parameter) => Self::plain_text_status(
+                StatusCode::BAD_REQUEST,
+                format!("Value cannot be null. (Parameter '{parameter}')"),
+            ),
+            AppError::InvalidMediaId => {
                 Self::plain_text_status(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
             }
             AppError::LibraryPathMissing(_) => {
@@ -387,7 +393,7 @@ mod tests {
     async fn compatibility_errors_keep_status_and_plain_text() {
         use emby_app::AppError;
         for (error, status, body) in [
-            (AppError::InvalidBifId, 500, "Unrecognized Guid format."),
+            (AppError::InvalidMediaId, 500, "Unrecognized Guid format."),
             (
                 AppError::LibraryPathMissing("a".into()),
                 400,

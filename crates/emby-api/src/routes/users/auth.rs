@@ -181,13 +181,8 @@ async fn resolve_login_client(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<(Option<String>, Option<IpAddr>)> {
     let peer_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
-    let (client_ip, is_lan) = crate::access::resolve_client_network_checked(
-        &state.db,
-        &state.runtime_config,
-        headers,
-        peer_ip,
-    )
-    .await?;
+    let (client_ip, is_lan) =
+        crate::access::resolve_client_network_checked(&state.accounts(), headers, peer_ip).await?;
     let remote_end_point = client_ip.map(|ip| ip.to_string());
     let rate_limit_ip = client_ip.filter(|_| !is_lan);
     Ok((remote_end_point, rate_limit_ip))
@@ -238,7 +233,7 @@ async fn authenticate(
     state.jobs.clone().run_owned(async move {
         let mut account_key = String::new();
         let result = authentication::authenticate(
-            &state, identity, password, &device, permit,
+            &state.accounts(), identity, password, &device, permit,
             |key| {
                 key.clone_into(&mut account_key);
                 rate_limit_ip.map_or(Ok(()), |ip| state.login_rate_limiter.check(ip, key))

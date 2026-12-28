@@ -50,7 +50,7 @@ fn missing(id: i64) -> AppError {
     AppError::NotFound(format!("External list {id} not found"))
 }
 
-async fn load(state: &AppState, id: i64) -> AppResult<ExternalListRow> {
+async fn load(state: &LibraryAdmin, id: i64) -> AppResult<ExternalListRow> {
     external_lists::get_by_id(&state.db, id)
         .await?
         .ok_or_else(|| missing(id))
@@ -68,7 +68,10 @@ impl From<ExternalListRow> for ListOutcome {
 }
 
 /// A deleted list returns its last snapshot. Only explicit cancellation returns None.
-pub async fn execute(state: &AppState, action: ListAction<'_>) -> AppResult<Option<ListOutcome>> {
+pub async fn execute(
+    state: &LibraryAdmin,
+    action: ListAction<'_>,
+) -> AppResult<Option<ListOutcome>> {
     use ListAction::*;
     if let Create { input, .. } | Update { input, .. } = &action
         && let Some(ids) = input.source_library_ids.as_deref()
@@ -130,13 +133,12 @@ pub async fn execute(state: &AppState, action: ListAction<'_>) -> AppResult<Opti
     }
 }
 
-async fn invalidate_targets(state: &AppState) {
+async fn invalidate_targets(state: &LibraryAdmin) {
     state.invalidate_all_visible_library_ids().await;
-    state.media_cache.invalidate_media_read_cache().await;
 }
 
 async fn create(
-    state: &AppState,
+    state: &LibraryAdmin,
     input: &ListInput,
     output_mode: &str,
     adopt_col_id: Option<i64>,
@@ -180,7 +182,7 @@ async fn create(
 }
 
 async fn update(
-    state: &AppState,
+    state: &LibraryAdmin,
     existing: &ExternalListRow,
     input: &ListInput,
     (overview, update_overview): (Option<&str>, bool),
@@ -236,7 +238,7 @@ async fn update(
     Ok(updated)
 }
 
-async fn remove(state: &AppState, list_id: i64, delete_target: bool) -> AppResult<()> {
+async fn remove(state: &LibraryAdmin, list_id: i64, delete_target: bool) -> AppResult<()> {
     let deleted = LibraryAdminService::new(&state.db)
         .remove_external_list(list_id, delete_target)
         .await?
@@ -252,7 +254,7 @@ async fn remove(state: &AppState, list_id: i64, delete_target: bool) -> AppResul
     if let Some(col_id) = deleted.removed_collection_id {
         state.media_cache.invalidate_media_resource_kind(col_id);
         crate::image_store::remove_unreferenced_image_paths(
-            state,
+            &state.images,
             &deleted.removed_collection_images,
         )
         .await;

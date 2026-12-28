@@ -40,7 +40,8 @@ pub(in crate::routes::items) async fn get_user_item(
         }
         return Err(ApiError::NotFound(format!("Item {id_str} not found")));
     };
-    let Some(kind) = resolve_media_resource_kind_cached(&state.inner, resource_id).await? else {
+    let Some(kind) = resolve_media_resource_kind_cached(&state.resources(), resource_id).await?
+    else {
         if let Some(virtual_item) = emby_catalog::charts::virtual_item_detail_json(
             state.catalog_access(),
             server_id,

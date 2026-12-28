@@ -10,15 +10,17 @@ use axum::{
 use emby_app::emby_migration::{SourceEmby, test_support::*};
 use emby_app::runtime::AppState;
 use emby_core::{config::AppConfig, jobs::CancelReason};
-use emby_media::transcode::TranscodeManager;
+
 use reqwest::Url;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::{ApiState, AuthenticatedUser, router};
+use super::{AuthenticatedUser, MigrationService, router};
 
-async fn migration_router(is_admin: bool) -> Result<(Router, ApiState), ApiError> {
+async fn migration_router(
+    is_admin: bool,
+) -> Result<(Router, MigrationService, emby_app::runtime::JobRuntime), ApiError> {
     let config = AppConfig {
         database_url: "postgres://localhost/unused".into(),
         database_max_connections: 2,
@@ -39,10 +41,9 @@ async fn migration_router(is_admin: bool) -> Result<(Router, ApiState), ApiError
     let pool =
         emby_db::PgPool::connect_lazy(&config.database_url).map_err(emby_db::DbError::from)?;
     pool.close().await;
-    let transcode = TranscodeManager::new(config.ffmpeg_path.clone(), config.transcode_dir.clone());
     let (fs_tx, _fs_rx) = tokio::sync::mpsc::channel(1);
     let (app, _, _) = AppState::new(pool, config, fs_tx, None);
-    let state = ApiState::new(app, Arc::new(transcode));
+    let state = app.migration_service(Arc::default());
     let auth = AuthenticatedUser {
         user_id: Uuid::new_v4(),
         user_name: None,
@@ -54,12 +55,12 @@ async fn migration_router(is_admin: bool) -> Result<(Router, ApiState), ApiError
         session_id: String::new(),
     };
     let routes = router().with_state(state.clone()).layer(Extension(auth));
-    Ok((routes, state))
+    Ok((routes, state, app.jobs))
 }
 
 #[tokio::test]
 async fn all_migration_routes_require_admin() -> Result<(), Box<dyn std::error::Error>> {
-    let (routes, _) = migration_router(false).await?;
+    let (routes, _, _) = migration_router(false).await?;
     let root = "/Linlang/Import/Emby";
     let id = Uuid::new_v4();
     for (method, uri) in [
@@ -83,7 +84,7 @@ async fn all_migration_routes_require_admin() -> Result<(), Box<dyn std::error::
 
 #[tokio::test]
 async fn import_validates_defaults_before_permit() -> Result<(), Box<dyn std::error::Error>> {
-    let (routes, state) = migration_router(true).await?;
+    let (routes, state, _) = migration_router(true).await?;
     let _permit = state.try_begin_emby_migration()?;
     let mut payload = json!({"ServerUrl": "http://localhost", "ApiKey": "key"});
     for expected in [
@@ -106,12 +107,9 @@ async fn import_validates_defaults_before_permit() -> Result<(), Box<dyn std::er
 
 #[tokio::test]
 async fn cancel_returns_accepted_and_signals_the_job() -> Result<(), Box<dyn std::error::Error>> {
-    let (routes, state) = migration_router(true).await?;
+    let (routes, _, jobs) = migration_router(true).await?;
     let id = Uuid::new_v4();
-    let (rx, _guard) = state
-        .inner
-        .jobs
-        .register_job_cancellation(format!("import:{id}"));
+    let (rx, _guard) = jobs.register_job_cancellation(format!("import:{id}"));
     let request = Request::post(format!("/Linlang/Import/Emby/{id}/Cancel")).body(Body::empty())?;
     let response = routes.oneshot(request).await?;
     assert_eq!(response.status(), StatusCode::ACCEPTED);

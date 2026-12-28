@@ -8,6 +8,7 @@ pub struct TaskWiring {
 }
 
 pub fn build_task_wiring(state: &AppState) -> TaskWiring {
-    let (service, commands) = TaskService::channel(state.clone(), DEFAULT_TASK_QUEUE_CAPACITY);
+    let (service, commands) =
+        TaskService::channel(state.task_context(), DEFAULT_TASK_QUEUE_CAPACITY);
     TaskWiring { service, commands }
 }

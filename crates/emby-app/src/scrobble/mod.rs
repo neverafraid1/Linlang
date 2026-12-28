@@ -29,3 +29,34 @@ pub use sync::{
     ExportSyncReport, ImportSyncReport, LibrarySyncBatch, SyncDirection, export_user,
     import_newly_identified_items, import_user, run_scheduled_provider_sync,
 };
+
+mod accounts;
+pub use accounts::ScrobbleAccounts;
+#[derive(Clone)]
+pub struct ScrobbleContext {
+    pub(crate) db: emby_db::PgPool,
+    pub(crate) media_cache: emby_catalog::MediaReadCache,
+    pub(crate) authorization: emby_catalog::AuthorizationCache,
+    pub(crate) runtime_config: std::sync::Arc<crate::runtime::RuntimeConfigStore>,
+    pub(crate) scrobble_active_users:
+        std::sync::Arc<dashmap::DashMap<uuid::Uuid, PlaybackObserver>>,
+}
+impl ScrobbleContext {
+    fn catalog_access(&self) -> emby_catalog::access::AccessService<'_> {
+        emby_catalog::access::AccessService {
+            db: &self.db,
+            authorization: &self.authorization,
+        }
+    }
+    pub(super) fn sync_scrobble_active_users(
+        &self,
+        user_ids: impl IntoIterator<Item = uuid::Uuid>,
+    ) {
+        let next: std::collections::HashSet<uuid::Uuid> = user_ids.into_iter().collect();
+        self.scrobble_active_users
+            .retain(|uid, _| next.contains(uid));
+        for uid in next {
+            self.scrobble_active_users.entry(uid).or_default();
+        }
+    }
+}

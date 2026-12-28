@@ -11,16 +11,9 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use emby_core::webhook::UserWebhookKind;
-use emby_db::repo::users::InitialAdminCreateResult;
+use emby_app::authentication::Accounts;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use tracing::{info, warn};
-
-use crate::state::ApiState;
-use emby_app::user_helpers::{default_user_configuration, default_user_policy, password_hash_for};
-
-pub fn router() -> Router<ApiState> {
+pub fn router() -> Router<Accounts> {
     Router::new()
         .route("/Setup/Status", get(get_setup_status))
         .route("/Setup/InitialAdmin", post(create_initial_administrator))
@@ -39,27 +32,14 @@ struct InitialAdminBody {
     password: Option<String>,
 }
 
-#[derive(Clone)]
-struct SetupStatusState {
-    db: emby_db::PgPool,
-}
-
-impl axum::extract::FromRef<ApiState> for SetupStatusState {
-    fn from_ref(state: &ApiState) -> Self {
-        Self {
-            db: state.db.clone(),
-        }
-    }
-}
-
-async fn get_setup_status(State(state): State<SetupStatusState>) -> ApiResult<impl IntoResponse> {
+async fn get_setup_status(State(state): State<Accounts>) -> ApiResult<impl IntoResponse> {
     Ok(Json(SetupStatus {
-        needs_initial_admin: !emby_db::repo::users::exists_any(&state.db).await?,
+        needs_initial_admin: state.needs_initial_admin().await?,
     }))
 }
 
 async fn create_initial_administrator(
-    State(state): State<ApiState>,
+    State(state): State<Accounts>,
     Json(body): Json<InitialAdminBody>,
 ) -> ApiResult<impl IntoResponse> {
     let username = body
@@ -79,45 +59,11 @@ async fn create_initial_administrator(
         ));
     }
 
-    let password_hash = password_hash_for(password)?;
-    let policy = default_user_policy();
-    let mut policy = policy.as_object().cloned().unwrap_or_default();
-    policy.insert("IsAdministrator".into(), Value::Bool(true));
-    policy.insert("EnableContentDownloading".into(), Value::Bool(true));
-    let policy = Value::Object(policy);
-    let configuration = default_user_configuration();
-
-    let user_id = match emby_db::repo::users::create_initial_admin(
-        &state.db,
-        username,
-        &password_hash,
-        &policy,
-        &configuration,
-    )
-    .await?
-    {
-        InitialAdminCreateResult::Created(id) => id,
-        InitialAdminCreateResult::AlreadyInitialized => {
-            return Err(ApiError::PlainText {
-                status: StatusCode::CONFLICT,
-                message: "Initial setup has already been completed.".into(),
-            });
-        }
-        InitialAdminCreateResult::DuplicateUsername => {
-            return Err(ApiError::ValidationError(format!(
-                "User '{username}' already exists"
-            )));
-        }
-    };
-
-    if let Err(error) = state
-        .activity_log()
-        .record_user_created(user_id, username)
-        .await
-    {
-        warn!(%error, "Initial administrator was created, but the activity event could not be recorded");
+    if !state.create_initial_admin(username, password).await? {
+        return Err(ApiError::PlainText {
+            status: StatusCode::CONFLICT,
+            message: "Initial setup has already been completed.".into(),
+        });
     }
-    state.emit_user_change(UserWebhookKind::Created, user_id, username.to_string());
-    info!(username, "Created initial Linlang administrator");
     Ok(StatusCode::NO_CONTENT)
 }

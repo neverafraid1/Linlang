@@ -1,5 +1,5 @@
 use crate::runtime::AppState;
-use crate::tasks::{self, ServerTaskHooks};
+use crate::tasks::{self, BackgroundTaskHooks};
 use futures_util::future::BoxFuture;
 
 use super::{Analysis, intro as intro_detection, previews as video_previews};
@@ -18,7 +18,7 @@ impl AppState {
     }
 }
 
-impl ServerTaskHooks for BackgroundJobs {
+impl BackgroundTaskHooks for BackgroundJobs {
     fn detect_markers(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             let key = tasks::INTRO_MARKERS_TASK_KEY;

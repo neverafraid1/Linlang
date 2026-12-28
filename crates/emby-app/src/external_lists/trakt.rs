@@ -211,7 +211,7 @@ fn non_empty_trimmed_string(value: Option<String>) -> Option<String> {
 }
 
 pub(super) async fn resolve_trakt_credentials(
-    state: &AppState,
+    state: &LibraryAdmin,
 ) -> AppResult<TraktRuntimeCredentials> {
     let db_client_id = match non_empty_trimmed_string(
         emby_db::repo::settings::get(&state.db, "trakt_client_id").await?,

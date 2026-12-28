@@ -76,7 +76,7 @@ struct RuntimeSyncSnapshot {
     http_proxy: Option<String>,
 }
 
-async fn load_runtime_sync_snapshot(state: &AppState) -> RuntimeSyncSnapshot {
+async fn load_runtime_sync_snapshot(state: &LibraryAdmin) -> RuntimeSyncSnapshot {
     let (tmdb_api_key, tmdb_api_base_override, preferred_language, http_proxy) = {
         let rt = state.runtime_config.read().await;
         (
@@ -98,7 +98,7 @@ async fn load_runtime_sync_snapshot(state: &AppState) -> RuntimeSyncSnapshot {
 }
 
 async fn sync_external_list_inner(
-    state: &AppState,
+    state: &LibraryAdmin,
     list: &ExternalListRow,
     snap: &mut RuntimeSyncSnapshot,
     cancel_rx: Option<&watch::Receiver<bool>>,
@@ -217,7 +217,7 @@ async fn sync_external_list_inner(
 /// Compute membership before the edit transaction. Publication checks that
 /// the list we matched against is still current, including upstream identity.
 pub(super) async fn local_matches(
-    state: &AppState,
+    state: &LibraryAdmin,
     list: &ExternalListRow,
 ) -> AppResult<external_lists::LocalMatches> {
     let pool = &state.db;
@@ -244,7 +244,7 @@ pub(super) async fn local_matches(
 }
 
 pub(super) async fn run_locked(
-    state: &AppState,
+    state: &LibraryAdmin,
     list: &ExternalListRow,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> AppResult<Option<ListOutcome>> {
@@ -283,7 +283,7 @@ pub(super) async fn run_locked(
 }
 
 pub async fn sync_due_external_lists_cancelable(
-    state: &AppState,
+    state: &LibraryAdmin,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> AppResult<(usize, usize)> {
     let due_lists = external_lists::list_due_for_refresh(&state.db, Utc::now()).await?;

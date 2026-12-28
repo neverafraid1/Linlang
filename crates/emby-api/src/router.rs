@@ -137,16 +137,17 @@ pub(crate) async fn normalize_json_content_type(mut response: Response) -> Respo
     response
 }
 
-fn build_api_routes() -> Router<ApiState> {
+fn build_api_routes(state: &ApiState) -> Router<ApiState> {
+    let libraries = state.library_admin();
     Router::new()
         .merge(routes::users::router())
-        .merge(routes::setup::router())
+        .merge(routes::setup::router().with_state(state.accounts()))
         .merge(routes::sessions::router())
         .merge(routes::items::router())
-        .merge(routes::library::router())
-        .merge(routes::virtual_libraries::router())
-        .merge(routes::external_lists::router())
-        .merge(routes::cover_generator::router())
+        .merge(routes::library::router().with_state(libraries.clone()))
+        .merge(routes::virtual_libraries::router().with_state(libraries.clone()))
+        .merge(routes::external_lists::router().with_state(libraries.clone()))
+        .merge(routes::cover_generator::router().with_state(state.image_store()))
         .merge(routes::browse::router())
         .merge(routes::taxonomy::router())
         .merge(routes::streaming::router())
@@ -156,12 +157,23 @@ fn build_api_routes() -> Router<ApiState> {
         .merge(routes::metadata::router())
         .merge(routes::system::router())
         .merge(routes::encoding::router())
-        .merge(routes::enhancements::router())
+        .merge(
+            routes::enhancements::router().with_state(routes::enhancements::EnhancementRoutes {
+                service: state.enhancements(),
+                tasks: state.tasks.clone(),
+            }),
+        )
         .merge(routes::clouddrive::router())
         .merge(routes::direct_link::router())
         .merge(routes::posterizarr::router())
-        .merge(routes::emby_migration::router())
-        .merge(routes::backup::router())
+        .merge(
+            routes::emby_migration::router()
+                .with_state(state.migration_service(state.playback_reporting.clone())),
+        )
+        .merge(routes::backup::router().with_state(state.backups(
+            state.backup_operation.clone(),
+            state.server_control_tx.clone(),
+        )))
         .merge(routes::playlists::router())
         .merge(routes::collections::router())
         .merge(routes::devices::router())
@@ -169,8 +181,13 @@ fn build_api_routes() -> Router<ApiState> {
         .merge(routes::views::router())
         .merge(routes::media_info::router())
         .merge(routes::environment::router())
-        .merge(routes::notifications::router())
-        .merge(routes::scrobble::router())
+        .merge(routes::notifications::router().with_state(state.webhooks.clone()))
+        .merge(
+            routes::scrobble::router().with_state(emby_app::scrobble::ScrobbleAccounts {
+                context: state.scrobble_context(),
+                scrobble: state.scrobble.clone(),
+            }),
+        )
         .merge(routes::playback_reporting::router())
         .merge(routes::misc::router())
         .merge(routes::websocket::router())
@@ -184,7 +201,7 @@ pub fn build_service(state: ApiState) -> NormalizeEmbyPath<Router> {
 
 pub fn build_router(state: ApiState) -> Router {
     // ── API 路由（带认证中间件和 state）─────────────────────────────
-    let api_routes = build_api_routes();
+    let api_routes = build_api_routes(&state);
 
     let mut api_router: Router = Router::new()
         .merge(api_routes.clone())
@@ -202,7 +219,7 @@ pub fn build_router(state: ApiState) -> Router {
             crate::query::omit_empty_query_parameters,
         ))
         .layer(middleware::from_fn_with_state(
-            state.inner.clone(),
+            state.accounts(),
             crate::middleware::auth::auth_middleware,
         ))
         .layer(
@@ -332,9 +349,11 @@ pub(crate) async fn fallback_handler(OriginalUri(uri): OriginalUri, method: Meth
 mod tests {
     use super::*;
 
-    #[test]
-    fn api_routes_build_without_conflicts() {
-        let _routes = build_api_routes();
+    #[tokio::test]
+    async fn api_routes_build_without_conflicts() {
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::test_state(root.path());
+        let _routes = build_api_routes(&state);
     }
 
     #[tokio::test]

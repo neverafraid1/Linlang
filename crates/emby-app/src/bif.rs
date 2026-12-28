@@ -1,7 +1,21 @@
 //! Library access checks and cached BIF preview lookup.
 
 use crate::error::{AppError, AppResult};
-use crate::runtime::AppState;
+#[derive(Clone)]
+pub struct PreviewAssets {
+    db: emby_db::PgPool,
+    authorization: emby_catalog::AuthorizationCache,
+    cache_dir: std::path::PathBuf,
+}
+impl crate::runtime::AppState {
+    pub fn preview_assets(&self) -> PreviewAssets {
+        PreviewAssets {
+            db: self.db.clone(),
+            authorization: self.authorization.clone(),
+            cache_dir: self.config.cache_dir.clone(),
+        }
+    }
+}
 use uuid::Uuid;
 
 pub use emby_media::bif::{BifAsset, BifFrame, BifManifest, empty_bif_bytes};
@@ -13,40 +27,46 @@ use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 /// full FFmpeg extraction: Emby's BifService serves an empty set until an
 /// asset already exists.
 pub async fn cached_bif_asset(
-    state: &AppState,
+    state: &PreviewAssets,
     row: &emby_db::models::MediaItemRow,
     requested_width: Option<i32>,
 ) -> Option<BifAsset> {
-    emby_media::bif::cached_bif_asset_for_item(&state.config.cache_dir, row.id, requested_width)
-        .await
+    emby_media::bif::cached_bif_asset_for_item(&state.cache_dir, row.id, requested_width).await
 }
 
 /// Resolves an item for BIF reads. Emby accepts well-formed but unknown item
 /// IDs and returns an empty BIF/thumbnail set; only a non-numeric identifier
 /// is a parsing error.
 pub async fn accessible_bif_item(
-    state: &AppState,
+    state: &PreviewAssets,
     user_id: Uuid,
     id: &str,
 ) -> AppResult<Option<emby_db::models::MediaItemRow>> {
     let Some(item_id) = parse_bif_item_id(id)? else {
         return Ok(None);
     };
-    item_if_accessible(state.catalog_access(), user_id, item_id)
-        .await
-        .map_err(Into::into)
+    item_if_accessible(
+        emby_catalog::access::AccessService {
+            db: &state.db,
+            authorization: &state.authorization,
+        },
+        user_id,
+        item_id,
+    )
+    .await
+    .map_err(Into::into)
 }
 
 fn parse_bif_item_id(id: &str) -> AppResult<Option<i64>> {
     if !is_well_formed_media_id(id) {
-        return Err(AppError::InvalidBifId);
+        return Err(AppError::InvalidMediaId);
     }
     Ok(parse_media_id(id))
 }
 
 /// Look up a streamable BIF. A cache miss must never start a transcode.
 pub async fn accessible_bif_asset(
-    state: &AppState,
+    state: &PreviewAssets,
     user_id: Uuid,
     id: &str,
     requested_width: Option<i32>,
@@ -69,7 +89,7 @@ mod tests {
         }
         assert!(matches!(
             parse_bif_item_id("invalid"),
-            Err(AppError::InvalidBifId)
+            Err(AppError::InvalidMediaId)
         ));
     }
 }

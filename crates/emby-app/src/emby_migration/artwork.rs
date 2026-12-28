@@ -2,7 +2,7 @@ use super::*;
 use crate::image_store::save_imported_image_bytes;
 
 pub(super) async fn import_artwork(
-    state: &AppState,
+    state: &MigrationService,
     source: &SourceEmby,
     source_item: &Value,
     owner_type: &'static str,
@@ -25,7 +25,7 @@ pub(super) async fn import_artwork(
                 .await?
             {
                 save_imported_image_bytes(
-                    state,
+                    &state.images,
                     owner_type,
                     owner_id,
                     &image_type,
@@ -91,7 +91,7 @@ pub fn image_descriptors(item: &Value) -> Vec<(String, i32)> {
 }
 
 pub(super) async fn import_library_artwork(
-    state: &AppState,
+    state: &MigrationService,
     source: &SourceEmby,
     source_library: &SourceLibrary,
     library_id: i64,
@@ -109,7 +109,7 @@ pub(super) async fn import_library_artwork(
         .await?
     {
         save_imported_image_bytes(
-            state,
+            &state.images,
             "Library",
             library_id,
             "Primary",
@@ -126,7 +126,7 @@ pub(super) async fn import_library_artwork(
 /// libraries and the system `boxsets` collection library. Returns `false` when
 /// cancelled so the caller exits immediately without marking the library done.
 pub(super) async fn import_library_artwork_stage(
-    state: &AppState,
+    state: &MigrationService,
     source: &SourceEmby,
     source_library: &SourceLibrary,
     library_id: i64,

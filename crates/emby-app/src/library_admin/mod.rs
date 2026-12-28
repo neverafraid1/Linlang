@@ -1,0 +1,39 @@
+//! Administration of physical libraries, virtual rules and external list targets.
+pub mod folders;
+pub mod lists;
+mod rules;
+pub mod virtual_libraries;
+
+#[derive(Clone)]
+pub struct LibraryAdmin {
+    pub(crate) db: emby_db::PgPool,
+    pub(crate) authorization: emby_catalog::AuthorizationCache,
+    pub(crate) media_cache: emby_catalog::MediaReadCache,
+    pub(crate) images: crate::image_store::ImageStore,
+    pub(crate) indexing: crate::runtime::IndexingState,
+    pub(crate) runtime_config: std::sync::Arc<crate::runtime::RuntimeConfigStore>,
+    pub(crate) providers: emby_metadata::provider::ProviderResources,
+    pub(crate) server_id: String,
+}
+impl LibraryAdmin {
+    pub(crate) fn catalog_access(&self) -> emby_catalog::access::AccessService<'_> {
+        emby_catalog::access::AccessService {
+            db: &self.db,
+            authorization: &self.authorization,
+        }
+    }
+    pub(crate) async fn invalidate_all_visible_library_ids(&self) {
+        self.authorization
+            .invalidate_all_visible_library_ids()
+            .await;
+        self.media_cache.invalidate_media_read_cache().await;
+    }
+    /// Publish deletion only after the catalog transaction has committed.
+    pub async fn library_removed(&self, removed: emby_catalog::library_admin::DeletedLibrary) {
+        self.media_cache.invalidate_media_resource_kind(removed.id);
+        self.invalidate_all_visible_library_ids().await;
+        self.indexing.notify_library_watchers();
+        crate::image_store::remove_unreferenced_image_paths(&self.images, &removed.image_paths)
+            .await;
+    }
+}

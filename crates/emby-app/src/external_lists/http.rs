@@ -200,10 +200,10 @@ pub fn redact_error_secrets(message: &str, secrets: &[&str]) -> String {
     sanitized
 }
 
-pub(super) async fn http_client(state: &AppState) -> AppResult<reqwest::Client> {
+pub(super) async fn http_client(state: &LibraryAdmin) -> AppResult<reqwest::Client> {
     let client = EXTERNAL_LIST_HTTP_CLIENT
         .get_or_init(ProxyHttpClientCache::new)
-        .get_or_build(state, |builder| {
+        .get_or_build(&state.runtime_config, |builder| {
             builder
                 .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
                 .redirect(reqwest::redirect::Policy::none())

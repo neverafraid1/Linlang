@@ -7,7 +7,19 @@
 //! eliminating the historical `UUID <-> public_id` translation middleware.
 
 use crate::error::{AppError, AppResult};
-use crate::runtime::AppState;
+#[derive(Clone)]
+pub struct ResourceLookup {
+    db: emby_db::PgPool,
+    media_cache: emby_catalog::MediaReadCache,
+}
+impl crate::runtime::AppState {
+    pub fn resources(&self) -> ResourceLookup {
+        ResourceLookup {
+            db: self.db.clone(),
+            media_cache: self.media_cache.clone(),
+        }
+    }
+}
 use emby_core::state::MediaResourceKind;
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use std::fmt;
@@ -50,18 +62,25 @@ pub fn parse_optional_parent_id(raw: Option<&str>) -> AppResult<Option<i64>> {
 /// `/Items/{id}/Images/{type}`, `DELETE /Items/{id}`) can dispatch directly
 /// without probing unrelated tables on every request.
 pub async fn resolve_media_resource_kind_cached(
-    state: &AppState,
+    state: &ResourceLookup,
+    id: i64,
+) -> AppResult<Option<MediaResourceKind>> {
+    resource_kind(&state.db, &state.media_cache, id).await
+}
+pub(crate) async fn resource_kind(
+    db: &emby_db::PgPool,
+    cache: &emby_catalog::MediaReadCache,
     id: i64,
 ) -> AppResult<Option<MediaResourceKind>> {
     if id <= 0 || matches!(id, 1..=3) {
         return Ok(None);
     }
-    if let Some(kind) = state.media_cache.cached_media_resource_kind(id) {
+    if let Some(kind) = cache.cached_media_resource_kind(id) {
         return Ok(Some(kind));
     }
-    let resolved = emby_db::repo::resource_ids::resolve_resource_kind(&state.db, id).await?;
+    let resolved = emby_db::repo::resource_ids::resolve_resource_kind(db, id).await?;
     if let Some(kind) = resolved {
-        state.media_cache.cache_media_resource_kind(id, kind);
+        cache.cache_media_resource_kind(id, kind);
     }
     Ok(resolved)
 }
@@ -69,7 +88,10 @@ pub async fn resolve_media_resource_kind_cached(
 /// Parses and verifies that `token` refers to a `MediaVersion` row (rejecting
 /// libraries, playlists, collections, people, and genres even though all share
 /// one monotonic sequence).
-pub async fn resolve_media_item_id_cached(state: &AppState, token: &str) -> AppResult<Option<i64>> {
+pub async fn resolve_media_item_id_cached(
+    state: &ResourceLookup,
+    token: &str,
+) -> AppResult<Option<i64>> {
     let Some(id) = parse_media_id(token) else {
         return Ok(None);
     };

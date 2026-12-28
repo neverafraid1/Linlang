@@ -117,7 +117,7 @@ pub(super) fn canonical_session_id(value: &str) -> String {
 }
 
 pub(super) async fn parse_session_media_id(state: &ApiState, id: &str) -> ApiResult<i64> {
-    resolve_media_item_id_cached(&state.inner, id)
+    resolve_media_item_id_cached(&state.resources(), id)
         .await?
         .ok_or_else(|| ApiError::ValidationError("Invalid item ID".into()))
 }

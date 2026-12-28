@@ -2,7 +2,7 @@ use super::fonts::load_cover_fonts_for_text;
 use super::*;
 
 pub async fn preview_target_cover(
-    state: &AppState,
+    state: &ImageStore,
     params: CoverOverrideParams,
 ) -> AppResult<RenderedCover> {
     let descriptor = resolve_target_descriptor(state, &params.target_key).await?;
@@ -12,7 +12,7 @@ pub async fn preview_target_cover(
 }
 
 pub(super) async fn render_for_descriptor(
-    state: &AppState,
+    state: &ImageStore,
     descriptor: &TargetDescriptor,
     mut cfg: CoverGeneratorConfig,
     overrides: Option<&CoverOverrideParams>,
@@ -67,7 +67,7 @@ pub(super) async fn render_for_descriptor(
 
     let font = resolved.font;
     let english_font = resolved.english_font;
-    let data_dir = state.config.data_dir.clone();
+    let data_dir = state.data_dir().to_owned();
     let spec = CoverRenderSpec {
         template: resolved.template,
         aspect_ratio: resolved.aspect_ratio,
@@ -117,7 +117,7 @@ impl CoverOverrideParams {
 }
 
 pub async fn generate_and_apply_cover(
-    state: &AppState,
+    state: &ImageStore,
     params: GenerateCoverParams,
 ) -> AppResult<GeneratedCoverOutcome> {
     let (kind, id) = parse_target_key_checked(&params.overrides.target_key)?;
@@ -140,7 +140,7 @@ pub async fn generate_and_apply_cover(
 }
 
 pub(crate) async fn apply_rendered_cover(
-    state: &AppState,
+    state: &ImageStore,
     descriptor: &TargetDescriptor,
     rendered: RenderedCover,
     save_overrides: Option<&CoverOverrideParams>,

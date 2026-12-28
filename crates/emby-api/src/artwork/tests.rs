@@ -74,35 +74,7 @@ fn test_jpeg(width: u32, height: u32) -> Vec<u8> {
     output
 }
 
-fn render_test_state(root: &FsPath) -> ApiState {
-    use emby_app::runtime::AppState;
-    use emby_core::config::AppConfig;
-    use emby_media::transcode::TranscodeManager;
-    use std::sync::Arc;
-
-    let config = AppConfig {
-        database_url: "postgres://localhost/unused".into(),
-        database_max_connections: 1,
-        redis_url: None,
-        redis_key_prefix: "test".into(),
-        server_host: "127.0.0.1".into(),
-        server_port: 0,
-        ffmpeg_path: "ffmpeg".into(),
-        ffprobe_path: "ffprobe".into(),
-        transcode_dir: root.into(),
-        cache_dir: root.into(),
-        config_dir: root.into(),
-        data_dir: root.into(),
-        server_id: "render-test".into(),
-        web_dir: None,
-    };
-    let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
-    let transcode = TranscodeManager::new(config.ffmpeg_path.clone(), config.transcode_dir.clone());
-    let (tx, _rx) = tokio::sync::mpsc::channel(1);
-    let (app, _, _) = AppState::new(pool, config, tx, None);
-    ApiState::new(app, Arc::new(transcode))
-        .with_rendered_image_memory_cache_budget(64 * 1024 * 1024)
-}
+use crate::test_state as render_test_state;
 
 fn jpeg_plan(width: u32, height: u32, max_width: u32) -> RenderPlan {
     let query = ImageQuery {

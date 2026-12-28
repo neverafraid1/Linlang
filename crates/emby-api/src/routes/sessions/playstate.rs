@@ -31,7 +31,7 @@ async fn extract_request_ip(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Option<String> {
     let peer_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
-    crate::access::resolve_request_ip_string(state, headers, peer_ip).await
+    crate::access::resolve_request_ip_string(&state.accounts(), headers, peer_ip).await
 }
 
 fn extract_request_device_name(headers: &axum::http::HeaderMap) -> Option<String> {

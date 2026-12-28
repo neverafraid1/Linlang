@@ -3701,7 +3701,7 @@ fn startup_distinguishes_missing_config_from_a_failed_read_or_corruption() {
 #[cfg(test)]
 #[tokio::test]
 async fn marker_detection_propagates_cancellation_check_failure() -> anyhow::Result<()> {
-    use emby_app::tasks::{self, ServerTaskHooks};
+    use emby_app::tasks::{self, BackgroundTaskHooks};
     let state = shutdown_test_state()?;
     state.db.close().await;
     let check = emby_db::repo::tasks::is_cancelling(&state.db, tasks::INTRO_MARKERS_TASK_KEY).await;

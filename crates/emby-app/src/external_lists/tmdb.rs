@@ -184,7 +184,7 @@ pub(super) fn apply_tmdb_auth(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn fetch_tmdb_list_items(
-    state: &AppState,
+    state: &LibraryAdmin,
     client: &reqwest::Client,
     list: &ExternalListRow,
     tmdb_api_key: Option<&str>,
@@ -364,7 +364,7 @@ struct TmdbItemEnrichment {
 
 #[allow(clippy::too_many_arguments)]
 async fn fetch_tmdb_item_enrichment(
-    state: &AppState,
+    state: &LibraryAdmin,
     client: &reqwest::Client,
     tmdb_api_key: &str,
     tmdb_api_base_override: Option<&str>,
@@ -437,7 +437,7 @@ async fn fetch_tmdb_item_enrichment(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn enrich_missing_mdblist_items(
-    state: &AppState,
+    state: &LibraryAdmin,
     client: &reqwest::Client,
     list_id: i64,
     effective_library_ids: &[i64],

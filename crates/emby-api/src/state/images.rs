@@ -790,7 +790,7 @@ impl ApiState {
         // has passed the same SSRF checks as the original URL.
         self.images
             .image_http_client
-            .get_or_build(&self.inner, |builder| {
+            .get_or_build(&self.runtime_config, |builder| {
                 builder
                     .timeout(Duration::from_secs(60))
                     .redirect(reqwest::redirect::Policy::none())

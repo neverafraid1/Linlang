@@ -53,7 +53,7 @@ async fn person_image_exists(name: &str, path: &str) -> AppResult<bool> {
 }
 
 pub(super) async fn prepare_people(
-    state: &AppState,
+    state: &MigrationService,
     source: &SourceEmby,
     source_people: HashMap<String, &Value>,
     source_server_id: &str,
@@ -221,7 +221,7 @@ pub(super) async fn prepare_people(
                             .is_some_and(|old_path| old_path != new_path)
                         && let Some(old_path) = row.image_path.clone()
                     {
-                        remove_unreferenced_image_paths(&state, &[old_path]).await;
+                        remove_unreferenced_image_paths(&state.images, &[old_path]).await;
                     }
                     let complete = fetched && row.is_some() && (!has_primary_image || image_tag.is_some());
                     let final_tag = image_tag.or_else(|| {
@@ -335,11 +335,11 @@ pub(super) fn provider_id<'a>(provider_ids: &'a Value, provider: &str) -> Option
 }
 
 pub(super) async fn save_person_image(
-    state: &AppState,
+    state: &MigrationService,
     image: &DownloadedImage,
 ) -> AppResult<(String, String)> {
     let stored = emby_metadata::images::store_image_blob(
-        &state.config.cache_dir,
+        &state.cache_dir,
         &image.bytes,
         image.content_type.as_deref(),
         None,

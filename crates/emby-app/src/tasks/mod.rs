@@ -1,4 +1,24 @@
 mod catalog;
+#[derive(Clone)]
+pub struct TaskContext {
+    db: emby_db::PgPool,
+    jobs: crate::runtime::JobRuntime,
+    events: crate::runtime::LibraryEvents,
+    library: crate::library_admin::LibraryAdmin,
+    scrobble: crate::scrobble::ScrobbleContext,
+}
+impl crate::runtime::AppState {
+    pub fn task_context(&self) -> TaskContext {
+        TaskContext {
+            db: self.db.clone(),
+            jobs: self.jobs.clone(),
+            events: self.library_events(),
+            library: self.library_admin(),
+            scrobble: self.scrobble_context(),
+        }
+    }
+}
+
 mod execution;
 mod scheduler;
 mod service;
@@ -20,7 +40,7 @@ pub use catalog::{
 pub use emby_db::repo::tasks::{
     CancelTaskResult, ScheduledTaskRow, TaskCompletion, TaskCompletionStatus,
 };
-pub use execution::{ScanHandle, ServerTaskHooks};
+pub use execution::{BackgroundTaskHooks, ScanHandle};
 pub use scheduler::TaskScheduler;
 pub use service::{DEFAULT_TASK_QUEUE_CAPACITY, StartTaskResult, TaskCommand, TaskService};
 pub use supervisor::TaskSupervisor;

@@ -166,7 +166,7 @@ fn merge_source_user_item_states(
 /// (including favorite BoxSets) for one resolved user.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn sync_user_data_for_user(
-    state: &AppState,
+    state: &MigrationService,
     source: &SourceEmby,
     user: &ResolvedMigrationUser,
     source_server_id: &str,
@@ -306,7 +306,7 @@ pub(super) async fn sync_user_data_for_user(
 }
 
 async fn sync_favorite_collections(
-    state: &AppState,
+    state: &MigrationService,
     source: &SourceEmby,
     user: &ResolvedMigrationUser,
     source_server_id: &str,
@@ -367,7 +367,7 @@ async fn sync_favorite_collections(
 
 #[allow(clippy::too_many_arguments)]
 async fn sync_single_playlist_for_user(
-    state: &AppState,
+    state: &MigrationService,
     source: &SourceEmby,
     user: &ResolvedMigrationUser,
     pl: &SourcePlaylistSummary,
@@ -495,7 +495,7 @@ async fn sync_single_playlist_for_user(
 /// accidental overwrite or incomplete source fetches.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn sync_playlists_for_user(
-    state: &AppState,
+    state: &MigrationService,
     source: &SourceEmby,
     user: &ResolvedMigrationUser,
     source_server_id: &str,
@@ -646,7 +646,7 @@ fn extract_episode_series_name_fallback(item_type: &str, item_name: &str) -> Opt
 /// closed date windows, using a duration-independent idempotency fingerprint.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn sync_playback_history_for_user(
-    state: &AppState,
+    state: &MigrationService,
     source: &SourceEmby,
     user: &ResolvedMigrationUser,
     source_server_id: &str,

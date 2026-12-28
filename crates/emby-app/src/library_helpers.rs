@@ -278,7 +278,7 @@ pub fn virtual_folder_library_options(
 }
 
 pub async fn ensure_system_boxsets_library_for_state(
-    state: &crate::runtime::AppState,
+    state: &crate::library_admin::LibraryAdmin,
 ) -> AppResult<Option<emby_db::models::LibraryRow>> {
     let (row, created) = emby_db::repo::libraries::ensure_system_boxsets_library(&state.db).await?;
     if let Some(ref lib) = row
@@ -294,7 +294,7 @@ pub async fn ensure_system_boxsets_library_for_state(
 }
 
 pub async fn load_visible_libraries(
-    state: &crate::runtime::AppState,
+    state: &crate::library_admin::LibraryAdmin,
     user_id: uuid::Uuid,
 ) -> AppResult<Vec<emby_db::models::LibraryRow>> {
     let _ = ensure_system_boxsets_library_for_state(state).await?;

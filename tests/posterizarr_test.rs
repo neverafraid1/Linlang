@@ -522,7 +522,7 @@ async fn posterizarr_fast_hit_or_ordered_fallback_and_dispatch() -> Result<()> {
         let state = f.app.state.inner.clone().with_posterizarr_dispatch(tx);
         let (stop, shutdown) = watch::channel(false);
         let worker = tokio::spawn(dispatcher::run(
-            state.clone(),
+            state.db.clone(),
             Arc::clone(&f.app.state.posterizarr),
             rx,
             shutdown,
@@ -648,7 +648,7 @@ async fn posterizarr_asset_updated_respects_scope_and_lock() -> Result<()> {
         let (stop, shutdown) = watch::channel(false);
         let service = Arc::clone(&f.app.state.posterizarr);
         let worker = tokio::spawn(ws_sync::run(
-            f.app.state.inner.clone(),
+            f.app.state.inner.image_store(),
             service.clone(),
             shutdown,
         ));

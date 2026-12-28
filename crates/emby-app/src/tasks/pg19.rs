@@ -21,7 +21,7 @@ use tokio::time::timeout;
 
 use super::tests::{settlement_sqlstate, task_test_config};
 use super::{
-    ScanHandle, ServerTaskHooks, StartTaskResult, TaskCommand, TaskService, TaskSupervisor,
+    BackgroundTaskHooks, ScanHandle, StartTaskResult, TaskCommand, TaskService, TaskSupervisor,
 };
 use crate::scrobble::ScrobbleState;
 
@@ -44,7 +44,7 @@ async fn task_test_state(
     mpsc::Receiver<FsEvent>,
 )> {
     let (state, fs_events) = task_app_state().await?;
-    let (service, commands) = TaskService::channel(state.clone(), task_capacity);
+    let (service, commands) = TaskService::channel(state.task_context(), task_capacity);
     Ok((state, service, commands, fs_events))
 }
 
@@ -162,13 +162,14 @@ async fn prune_fails_on_corrupt_retention_and_skips_disabled_retention() -> anyh
         r#"{"RetentionDays":90,"Unknown":0}"#,
     ] {
         settings::set(&state.db, key, raw).await?;
-        let result = prune_playback_history(&state, CLEAN_PLAYBACK_REPORTING_TASK_KEY).await;
+        let result =
+            prune_playback_history(&state.task_context(), CLEAN_PLAYBACK_REPORTING_TASK_KEY).await;
         assert!(matches!(result, Err(error) if error.contains("Malformed persisted playback")));
         assert_eq!(settings::get(&state.db, key).await?.as_deref(), Some(raw));
     }
     settings::set(&state.db, key, r#"{"RetentionDays":0}"#).await?;
     assert!(
-        prune_playback_history(&state, CLEAN_PLAYBACK_REPORTING_TASK_KEY)
+        prune_playback_history(&state.task_context(), CLEAN_PLAYBACK_REPORTING_TASK_KEY)
             .await
             .is_ok()
     );
@@ -177,7 +178,7 @@ async fn prune_fails_on_corrupt_retention_and_skips_disabled_retention() -> anyh
 
     settings::apply_batch(&state.db, &[(key, None)]).await?;
     let expired = history::insert_activity(&state.db, &old_play).await?;
-    prune_playback_history(&state, CLEAN_PLAYBACK_REPORTING_TASK_KEY)
+    prune_playback_history(&state.task_context(), CLEAN_PLAYBACK_REPORTING_TASK_KEY)
         .await
         .map_err(anyhow::Error::msg)?;
     assert!(!history::delete_activity(&state.db, expired).await?);
@@ -196,6 +197,7 @@ async fn corrupt_cover_settings_block_patches_and_rendered_tag_writeback() -> an
     use emby_dto::admin::UpdateCoverGeneratorConfigRequest;
 
     let (state, _events) = task_app_state().await?;
+    let state = state.image_store();
     let key = COVER_GENERATOR_SETTING_KEY;
     assert_eq!(load_config(&state).await?, CoverGeneratorConfig::default());
     let patch = UpdateCoverGeneratorConfigRequest {
@@ -264,9 +266,11 @@ async fn corrupt_enhancements_preserve_managed_schedule_and_runtime() -> anyhow:
     let key = ENHANCEMENTS_SETTING_KEY;
     assert!(settings::get(&state.db, key).await?.is_none());
     let enable = json!({"EnableEpisodeCatchUp": true});
-    apply_enhancements_update(&state, &service, Some(enable), vec![]).await?;
+    apply_enhancements_update(&state.enhancements(), &service, Some(enable), vec![]).await?;
     let patch = json!({"MediaInfoConcurrency": 8});
-    let saved = apply_enhancements_update(&state, &service, Some(patch.clone()), vec![]).await?;
+    let saved =
+        apply_enhancements_update(&state.enhancements(), &service, Some(patch.clone()), vec![])
+            .await?;
     assert!(saved.global.enable_episode_catch_up);
     assert_eq!(saved.global.media_info_concurrency, 8);
     let before = idle_task(&service, id).await?;
@@ -283,7 +287,9 @@ async fn corrupt_enhancements_preserve_managed_schedule_and_runtime() -> anyhow:
         r#"{"MarkerDetectionConcurrency":5}"#,
     ] {
         settings::set(&state.db, key, raw).await?;
-        let result = apply_enhancements_update(&state, &service, Some(patch.clone()), vec![]).await;
+        let result =
+            apply_enhancements_update(&state.enhancements(), &service, Some(patch.clone()), vec![])
+                .await;
         assert!(matches!(result, Err(AppError::InternalError(_))));
         assert_eq!(settings::get(&state.db, key).await?.as_deref(), Some(raw));
         let live = state.runtime_config.read().await.enhancements.clone();
@@ -309,7 +315,8 @@ async fn enhancement_save_rolls_back_when_catch_up_definition_is_missing() -> an
     let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
     tasks::delete_by_keys(&state.db, &[key]).await?;
     let patch = json!({"EnableEpisodeCatchUp": true});
-    let result = apply_enhancements_update(&state, &service, Some(patch), vec![]).await;
+    let result =
+        apply_enhancements_update(&state.enhancements(), &service, Some(patch), vec![]).await;
     assert!(matches!(result, Err(AppError::InternalError(msg)) if msg.contains(key)));
     assert!(tasks::get_by_key(&state.db, key).await?.is_none());
     assert!(
@@ -736,7 +743,7 @@ async fn receiver_dropped_during_persistence_settles_committed_run() -> anyhow::
     assert_cancelled_run(&manual_state, &manual_service, id).await?;
     assert_cancelled_run(&state, &service, "due").await?;
 
-    let (fresh_service, mut fresh_commands) = TaskService::channel(manual_state.clone(), 1);
+    let (fresh_service, mut fresh_commands) = TaskService::channel(manual_state.task_context(), 1);
     assert!(matches!(
         fresh_service.dispatch_by_id(id).await?,
         StartTaskResult::Started
@@ -832,7 +839,7 @@ async fn failed_undelivered_settlement_retains_ownership_until_recovery() -> any
     assert_eq!(manual_service.pending_undelivered_count(), 0);
     assert!(!manual_state.jobs.cancel_running_task(key));
     assert_no_claims(&manual_state, &manual_service).await;
-    let (fresh_service, mut fresh_commands) = TaskService::channel(manual_state.clone(), 1);
+    let (fresh_service, mut fresh_commands) = TaskService::channel(manual_state.task_context(), 1);
     assert!(matches!(
         fresh_service.dispatch_by_id(id).await?,
         StartTaskResult::Started
@@ -868,7 +875,7 @@ async fn failed_undelivered_settlement_retains_ownership_until_recovery() -> any
     assert!(!state.jobs.cancel_running_task("due"));
     assert_no_claims(&state, &service).await;
 
-    let (fresh_service, mut fresh_commands) = TaskService::channel(state.clone(), 1);
+    let (fresh_service, mut fresh_commands) = TaskService::channel(state.task_context(), 1);
     tasks::initialize_next_runs_with(fresh_service.db(), super::triggers::initial_run).await?;
     let (_stop, mut shutdown) = watch::channel(false);
     fresh_service.dispatch_due_tasks(&mut shutdown).await?;
@@ -950,7 +957,7 @@ async fn operational_retry_recovers_undelivered_run_without_manual_call() -> any
     let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
     dispatch_with_failed_settlement(&service, commands, id, Dispatch::Manual, &failures).await?;
     assert_automatic_recovery(&state, &service, id).await?;
-    let (fresh_service, mut fresh_commands) = TaskService::channel(state.clone(), 1);
+    let (fresh_service, mut fresh_commands) = TaskService::channel(state.task_context(), 1);
     assert!(matches!(
         fresh_service.dispatch_by_id(id).await?,
         StartTaskResult::Started
@@ -964,7 +971,7 @@ async fn operational_retry_recovers_undelivered_run_without_manual_call() -> any
     dispatch_with_failed_settlement(&service, commands, "due", Dispatch::Scheduled, &failures)
         .await?;
     assert_automatic_recovery(&state, &service, "due").await?;
-    let (fresh_service, mut fresh_commands) = TaskService::channel(state.clone(), 1);
+    let (fresh_service, mut fresh_commands) = TaskService::channel(state.task_context(), 1);
     tasks::initialize_next_runs_with(fresh_service.db(), super::triggers::initial_run).await?;
     let (_stop, mut shutdown) = watch::channel(false);
     fresh_service.dispatch_due_tasks(&mut shutdown).await?;
@@ -1002,7 +1009,7 @@ async fn stale_settlement_retry_does_not_cancel_newer_run() -> anyhow::Result<()
     .context("missing run 1 cancellation")?;
     idle_task(&stale_service, id).await?;
 
-    let (fresh_service, mut fresh_commands) = TaskService::channel(state.clone(), 1);
+    let (fresh_service, mut fresh_commands) = TaskService::channel(state.task_context(), 1);
     assert!(matches!(
         fresh_service.dispatch_by_id(id).await?,
         StartTaskResult::Started
@@ -1112,7 +1119,7 @@ async fn late_failed_settlement_does_not_overwrite_newer_pending_run() -> anyhow
     assert!(!state.jobs.cancel_running_task(key));
     assert_no_claims(&state, &service).await;
 
-    let (fresh_service, mut fresh_commands) = TaskService::channel(state, 1);
+    let (fresh_service, mut fresh_commands) = TaskService::channel(state.task_context(), 1);
     assert!(matches!(
         fresh_service.dispatch_by_id(id).await?,
         StartTaskResult::Started
@@ -1238,7 +1245,7 @@ async fn supervisor_state_with_capacity(capacity: usize) -> anyhow::Result<Super
 fn supervisor_channels(state: AppState, capacity: usize) -> SupervisorTestState {
     let (webhooks, events) = mpsc::channel(8);
     let state = state.with_webhook_sender(webhooks);
-    let (service, commands) = TaskService::channel(state.clone(), capacity);
+    let (service, commands) = TaskService::channel(state.task_context(), capacity);
     (state, service, commands, events)
 }
 
@@ -1273,7 +1280,7 @@ impl FakeServer {
     }
 }
 
-impl ServerTaskHooks for FakeServer {
+impl BackgroundTaskHooks for FakeServer {
     fn detect_markers(&self) -> BoxFuture<'_, Result<(), String>> {
         self.complete(super::INTRO_MARKERS_TASK_KEY)
     }
@@ -2507,7 +2514,7 @@ fn restart_after_shutdown(
     );
     let restarted =
         restarted.with_webhook_sender(state.webhook_tx.clone().context("missing webhook sender")?);
-    let (service, commands) = TaskService::channel(restarted.clone(), 1);
+    let (service, commands) = TaskService::channel(restarted.task_context(), 1);
     Ok((restarted, service, commands))
 }
 
@@ -2887,7 +2894,7 @@ async fn check_pre_db_stop_timeout(
     started_at: DateTime<Utc>,
     server: Option<&FakeServer>,
 ) -> anyhow::Result<()> {
-    let state = service.app_state();
+    let state = service.context();
     let (before_db, resume_stop) = service.arm_before_cancel_db_gate();
     let canceller = service.clone();
     let task_id = id.to_owned();

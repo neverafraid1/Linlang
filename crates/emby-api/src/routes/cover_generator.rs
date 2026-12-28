@@ -27,14 +27,15 @@ use emby_dto::admin::cover_generator::{
 use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 
-use crate::{access::require_admin, middleware::auth::AuthenticatedUser, state::ApiState};
+use crate::{access::require_admin, middleware::auth::AuthenticatedUser};
+use emby_app::image_store::ImageStore;
 
 /// Allow headroom above `MAX_FONT_FILE_BYTES` (25 MiB) for multipart boundaries
 /// or base64 JSON encoding while strictly bounding request memory.
 const MAX_FONT_UPLOAD_BODY_BYTES: usize = 35 * 1024 * 1024;
 const MAX_FILENAME_FIELD_BYTES: usize = 512;
 
-pub fn router() -> Router<ApiState> {
+pub fn router() -> Router<ImageStore> {
     let font_routes = Router::new()
         .route(
             "/Linlang/CoverGenerator/Fonts",
@@ -77,30 +78,30 @@ struct JsonFontUploadPayload {
 }
 
 async fn get_config(
-    State(state): State<ApiState>,
+    State(state): State<ImageStore>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<Json<CoverGeneratorConfigResponse>> {
     require_admin(&auth)?;
     let cfg = load_config(&state).await?;
     let targets = list_targets(&state, &cfg).await?;
-    let fonts = list_available_cover_fonts(&state.config.data_dir).await?;
+    let fonts = list_available_cover_fonts(state.data_dir()).await?;
     Ok(Json(build_config_response(&cfg, targets, fonts)))
 }
 
 async fn update_config(
-    State(state): State<ApiState>,
+    State(state): State<ImageStore>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<UpdateCoverGeneratorConfigRequest>,
 ) -> ApiResult<Json<CoverGeneratorConfigResponse>> {
     require_admin(&auth)?;
     let cfg = save_updated_config(&state, body).await?;
     let targets = list_targets(&state, &cfg).await?;
-    let fonts = list_available_cover_fonts(&state.config.data_dir).await?;
+    let fonts = list_available_cover_fonts(state.data_dir()).await?;
     Ok(Json(build_config_response(&cfg, targets, fonts)))
 }
 
 async fn preview_cover(
-    State(state): State<ApiState>,
+    State(state): State<ImageStore>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<CoverPreviewRequest>,
 ) -> ApiResult<Response> {
@@ -131,7 +132,7 @@ async fn preview_cover(
 }
 
 async fn generate_cover(
-    State(state): State<ApiState>,
+    State(state): State<ImageStore>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<CoverGenerateRequest>,
 ) -> ApiResult<Json<CoverGenerateResponse>> {
@@ -142,7 +143,7 @@ async fn generate_cover(
 }
 
 async fn generate_batch(
-    State(state): State<ApiState>,
+    State(state): State<ImageStore>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<CoverBatchGenerateRequest>,
 ) -> ApiResult<Json<CoverBatchGenerateResponse>> {
@@ -152,35 +153,35 @@ async fn generate_batch(
 }
 
 async fn list_fonts(
-    State(state): State<ApiState>,
+    State(state): State<ImageStore>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<Json<Vec<CoverFontInfoDto>>> {
     require_admin(&auth)?;
-    let fonts = list_available_cover_fonts(&state.config.data_dir).await?;
+    let fonts = list_available_cover_fonts(state.data_dir()).await?;
     Ok(Json(fonts.into_iter().map(font_info_to_dto).collect()))
 }
 
 async fn upload_font(
-    State(state): State<ApiState>,
+    State(state): State<ImageStore>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<FontUploadQuery>,
     request: Request,
 ) -> ApiResult<Json<CoverFontUploadResponse>> {
     require_admin(&auth)?;
     let (filename, bytes) = extract_font_upload(&query, request).await?;
-    let saved = save_custom_font(&state.config.data_dir, &filename, bytes).await?;
+    let saved = save_custom_font(state.data_dir(), &filename, bytes).await?;
     Ok(Json(CoverFontUploadResponse {
         font: font_info_to_dto(saved),
     }))
 }
 
 async fn delete_font(
-    State(state): State<ApiState>,
+    State(state): State<ImageStore>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(filename): Path<String>,
 ) -> ApiResult<StatusCode> {
     require_admin(&auth)?;
-    let deleted_font_id = delete_custom_font(&state.config.data_dir, &filename).await?;
+    let deleted_font_id = delete_custom_font(state.data_dir(), &filename).await?;
     cleanup_deleted_font_references(&state, &deleted_font_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

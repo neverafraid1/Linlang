@@ -261,7 +261,7 @@ fn synthetic_folder_defaults(library_id: i64) -> items::MediaItemInsert {
 }
 
 async fn match_direct_series(
-    state: &AppState,
+    state: &MigrationService,
     library_id: i64,
     source_server_id: &str,
     source_series_id: Option<&str>,
@@ -393,7 +393,7 @@ struct EpisodeHierarchy {
 
 #[allow(clippy::too_many_arguments)]
 async fn ensure_direct_episode_hierarchy(
-    state: &AppState,
+    state: &MigrationService,
     library_id: i64,
     source_item: &Value,
     target_path: &Path,
@@ -545,7 +545,7 @@ async fn ensure_direct_episode_hierarchy(
 
 #[allow(clippy::too_many_arguments)]
 pub(in crate::emby_migration) async fn import_new_physical_item(
-    state: &AppState,
+    state: &MigrationService,
     library_id: i64,
     source_item: &Value,
     target_path: &str,

@@ -190,6 +190,6 @@ pub(super) async fn delete_user_image_inner(
     }
     let paths =
         emby_db::repo::images::delete_user_images(&state.db, uid, image_type, index).await?;
-    emby_app::image_store::remove_unreferenced_image_paths(state, &paths).await;
+    emby_app::image_store::remove_unreferenced_image_paths(&state.image_store(), &paths).await;
     Ok(StatusCode::NO_CONTENT)
 }

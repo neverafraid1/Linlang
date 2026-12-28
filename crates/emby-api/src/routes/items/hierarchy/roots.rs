@@ -211,7 +211,7 @@ pub(in crate::routes::items) async fn root_folder_items(
     image_type_limit: Option<i32>,
 ) -> ApiResult<(Vec<Value>, i32)> {
     let requested_fields = requested_fields(fields);
-    let libraries = load_visible_libraries(state, visibility_user_id).await?;
+    let libraries = load_visible_libraries(&state.library_admin(), visibility_user_id).await?;
     let total = libraries.len();
     let start = start_index.max(0) as usize;
     let take = limit
@@ -455,7 +455,7 @@ pub(in crate::routes::items) async fn root_library_summary(
     state: &ApiState,
     user_id: Uuid,
 ) -> ApiResult<(usize, String)> {
-    let libs = load_visible_libraries(state, user_id).await?;
+    let libs = load_visible_libraries(&state.library_admin(), user_id).await?;
     let date_created = libs
         .iter()
         .map(|lib| lib.created_at)

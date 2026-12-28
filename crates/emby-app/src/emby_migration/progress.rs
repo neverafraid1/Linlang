@@ -3,7 +3,7 @@ use super::*;
 /// Persists `emby_import_jobs` progress (including structured `SummaryJson`)
 /// BEFORE broadcasting the matching `EmbyMigrationProgress` WebSocket event.
 pub(super) struct ProgressReporter<'a> {
-    pub(super) state: &'a AppState,
+    pub(super) state: &'a MigrationService,
     pub(super) job_id: Uuid,
     pub(super) progress: MigrationProgress,
     pub(super) pending_hierarchy: PendingHierarchy,
@@ -12,7 +12,7 @@ pub(super) struct ProgressReporter<'a> {
 }
 
 impl<'a> ProgressReporter<'a> {
-    pub(super) fn new(state: &'a AppState, job_id: Uuid) -> Self {
+    pub(super) fn new(state: &'a MigrationService, job_id: Uuid) -> Self {
         Self {
             state,
             job_id,
@@ -107,7 +107,7 @@ impl<'a> ProgressReporter<'a> {
     }
 }
 
-pub(super) async fn fail_job_and_broadcast(state: &AppState, job_id: Uuid, reason: &str) {
+pub(super) async fn fail_job_and_broadcast(state: &MigrationService, job_id: Uuid, reason: &str) {
     let reason = sanitized_display(reason, MAX_DETAIL_CHARS);
     if let Err(update_error) = import_jobs::mark_failed(&state.db, job_id, &reason).await {
         tracing::error!(%job_id, %update_error, "Cannot mark Emby import job as failed");

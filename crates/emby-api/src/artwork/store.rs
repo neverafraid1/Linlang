@@ -1,12 +1,12 @@
 use super::*;
+use emby_app::image_store::ImageStore;
 use emby_app::image_store::{ImageDimensions, ImageStoreContext};
-use emby_app::runtime::AppState;
 
 pub(super) use emby_catalog::presentation::stable_tag;
 
 impl ImageStoreContext for ApiState {
-    fn app_state(&self) -> &AppState {
-        &self.inner
+    fn store(&self) -> ImageStore {
+        self.inner.image_store()
     }
 
     async fn validate_image(&self, body: bytes::Bytes) -> emby_app::AppResult<ImageDimensions> {
@@ -17,7 +17,7 @@ impl ImageStoreContext for ApiState {
 
 pub(super) async fn resolve_image_owner_result(state: &ApiState, id: i64) -> ApiResult<ImageOwner> {
     let not_found = || ApiError::NotFound(format!("Item or library {id} not found"));
-    match resolve_media_resource_kind_cached(&state.inner, id).await? {
+    match resolve_media_resource_kind_cached(&state.resources(), id).await? {
         Some(emby_core::state::MediaResourceKind::MediaVersion) => {
             let entity_id = emby_db::repo::items::entity_id_for_version(&state.db, id)
                 .await?
@@ -73,7 +73,7 @@ pub(super) async fn require_image_owner_access(
     is_admin: bool,
     id: i64,
 ) -> ApiResult<ImageOwner> {
-    let kind = resolve_media_resource_kind_cached(&state.inner, id).await?;
+    let kind = resolve_media_resource_kind_cached(&state.resources(), id).await?;
     require_image_owner_access_for_kind(state, user_id, is_admin, id, kind).await
 }
 

@@ -74,7 +74,9 @@ impl<'a> ResolvedParent<'a> {
     async fn kind(&self, state: &ApiState, id: i64) -> ApiResult<Option<MediaResourceKind>> {
         let kind = self
             .kind
-            .get_or_try_init(|| resolve_media_resource_kind_cached(&state.inner, id))
+            .get_or_try_init(|| async {
+                resolve_media_resource_kind_cached(&state.resources(), id).await
+            })
             .await?;
         Ok(*kind)
     }

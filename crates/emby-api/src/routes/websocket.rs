@@ -237,14 +237,14 @@ async fn is_ws_auth_still_active(
     if auth.token.is_empty() {
         return false;
     }
-    if device_is_disabled(&state.inner, device_id)
+    if device_is_disabled(&state.accounts(), device_id)
         .await
         .unwrap_or(true)
     {
         return false;
     }
     if device_id != auth.device_id
-        && device_is_disabled(&state.inner, &auth.device_id)
+        && device_is_disabled(&state.accounts(), &auth.device_id)
             .await
             .unwrap_or(true)
     {

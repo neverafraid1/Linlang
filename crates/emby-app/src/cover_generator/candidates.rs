@@ -2,7 +2,7 @@ use super::*;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn collect_target_posters(
-    state: &AppState,
+    state: &ImageStore,
     target: &TargetDescriptor,
     mode: CoverSelectionMode,
     pinned: &[i64],

@@ -5,9 +5,8 @@
         "unresolved state.direct_link": 1
       },
       "emby-api / delivery / redirect_with_setting": {
-        "unresolved state.db": 2,
-        "unresolved state.direct_link": 1,
-        "unresolved state.runtime_config": 1
+        "unresolved state.db": 1,
+        "unresolved state.direct_link": 1
       },
       "emby-api / delivery / resolve_in_scope": {
         "unresolved state.clouddrive": 1,
@@ -26,8 +25,23 @@
       "emby-api / routes::encoding::inventory / video_codec_info": {
         "unresolved state.video_codec_info": 1
       },
-      "emby-api / routes::setup / get_setup_status": {
-        "unresolved state.db": 1
+      "emby-api / routes::scrobble / clear_logs": {
+        "unresolved state.scrobble": 1
+      },
+      "emby-api / routes::scrobble / get_logs": {
+        "unresolved state.scrobble": 1
+      },
+      "emby-api / routes::scrobble / poll_device_code": {
+        "unresolved state.scrobble": 3
+      },
+      "emby-api / routes::scrobble / start_device_code": {
+        "unresolved state.scrobble": 1
+      },
+      "emby-api / routes::scrobble / trigger_export": {
+        "unresolved state.scrobble": 1
+      },
+      "emby-api / routes::scrobble / trigger_import": {
+        "unresolved state.scrobble": 1
       },
       "emby-api / routes::streaming::hls_playlist / hls_media_playlist": {
         "call result .authorization": 1,
@@ -60,18 +74,284 @@
         "unresolved state.config": 1,
         "unresolved state.runtime_config": 1
       },
+      "emby-app / authentication / authenticate": {
+        "unresolved state.db": 2
+      },
+      "emby-app / authentication / publish_login": {
+        "unresolved state.authorization": 1,
+        "unresolved state.session_cache": 1
+      },
+      "emby-app / authentication / verify_and_issue": {
+        "unresolved state.db": 2,
+        "unresolved state.runtime_config": 1,
+        "unresolved state.session_cache": 1
+      },
+      "emby-app / authentication::token / device_is_disabled": {
+        "unresolved state.db": 1,
+        "unresolved state.session_cache": 3
+      },
+      "emby-app / authentication::token / upsert_device_info": {
+        "unresolved state.db": 1
+      },
+      "emby-app / backup / backups_dir": {
+        "unresolved app.config": 1
+      },
+      "emby-app / backup / create_backup": {
+        "unresolved state.config": 1
+      },
+      "emby-app / backup / restore_backup": {
+        "unresolved state.config": 1
+      },
+      "emby-app / backup / restore_verified_backup": {
+        "unresolved state.config": 1,
+        "unresolved state.db": 1
+      },
       "emby-app / backup / run_restore": {
         "unresolved state.server_control_tx": 2
       },
+      "emby-app / bif / accessible_bif_item": {
+        "unresolved state.authorization": 1,
+        "unresolved state.db": 1
+      },
+      "emby-app / cover_generator::artwork / read_local_entity_posters": {
+        "unresolved state.db": 1
+      },
+      "emby-app / cover_generator::batch / generate_batch_covers": {
+        "unresolved state.db": 2
+      },
+      "emby-app / cover_generator::batch / inspect_live_batch_guard": {
+        "unresolved state.db": 1
+      },
+      "emby-app / cover_generator::candidates / collect_target_posters": {
+        "unresolved state.db": 1
+      },
+      "emby-app / cover_generator::config / load_config": {
+        "unresolved state.db": 1
+      },
+      "emby-app / cover_generator::config / save_config": {
+        "unresolved state.db": 1
+      },
+      "emby-app / cover_generator::render / apply_rendered_cover": {
+        "unresolved state.media_cache": 1
+      },
+      "emby-app / cover_generator::targets / list_targets": {
+        "unresolved state.db": 4
+      },
+      "emby-app / cover_generator::targets / resolve_target_descriptor": {
+        "unresolved state.db": 2
+      },
+      "emby-app / emby_migration / cancel_import_job": {
+        "unresolved state.db": 1,
+        "unresolved state.jobs": 1
+      },
+      "emby-app / emby_migration / delete_import_job": {
+        "unresolved state.db": 1
+      },
+      "emby-app / emby_migration / list_import_jobs": {
+        "unresolved state.db": 2
+      },
+      "emby-app / emby_migration / preview_source": {
+        "unresolved state.db": 1,
+        "unresolved state.playback_reporting": 1
+      },
+      "emby-app / emby_migration / start_import_job": {
+        "unresolved state.db": 1,
+        "unresolved state.jobs": 2
+      },
+      "emby-app / emby_migration / validate_user_mappings": {
+        "unresolved state.db": 2
+      },
+      "emby-app / emby_migration::artwork / import_artwork": {
+        "unresolved state.images": 1
+      },
+      "emby-app / emby_migration::artwork / import_library_artwork": {
+        "unresolved state.images": 1
+      },
+      "emby-app / emby_migration::collections / import_collection_library": {
+        "unresolved state.db": 2
+      },
+      "emby-app / emby_migration::collections / import_single_collection": {
+        "unresolved state.db": 1
+      },
+      "emby-app / emby_migration::engine / begin_import_job": {
+        "unresolved state.db": 1
+      },
+      "emby-app / emby_migration::engine / finish_cancelled": {
+        "unresolved state.db": 2,
+        "unresolved state.media_cache": 1
+      },
+      "emby-app / emby_migration::engine / finish_import_job": {
+        "unresolved state.media_cache": 1
+      },
+      "emby-app / emby_migration::engine / prepare_import_job": {
+        "unresolved state.db": 1
+      },
+      "emby-app / emby_migration::engine / run_import_job": {
+        "unresolved state.jobs": 1
+      },
+      "emby-app / emby_migration::engine / validate_import_job_selection": {
+        "unresolved state.db": 1
+      },
+      "emby-app / emby_migration::mapping / imported_library_id_map": {
+        "unresolved state.db": 1
+      },
+      "emby-app / emby_migration::mapping / upsert_imported_library": {
+        "unresolved state.db": 3,
+        "unresolved state.indexing": 2
+      },
+      "emby-app / emby_migration::mapping::hierarchy / ensure_direct_episode_hierarchy": {
+        "unresolved state.db": 4
+      },
+      "emby-app / emby_migration::mapping::hierarchy / import_new_physical_item": {
+        "unresolved state.db": 1
+      },
+      "emby-app / emby_migration::mapping::hierarchy / match_direct_series": {
+        "unresolved state.db": 3
+      },
+      "emby-app / emby_migration::mapping::media_info / import_media_info": {
+        "unresolved state.db": 1
+      },
+      "emby-app / emby_migration::mapping::metadata / import_source_item": {
+        "unresolved state.db": 2
+      },
+      "emby-app / emby_migration::media_library / fail_library_early": {
+        "unresolved state.db": 1
+      },
+      "emby-app / emby_migration::media_library / import_item": {
+        "unresolved state.db": 1
+      },
+      "emby-app / emby_migration::media_library / import_media_page_item": {
+        "unresolved state.db": 1
+      },
+      "emby-app / emby_migration::media_library / page_targets": {
+        "unresolved state.db": 1
+      },
+      "emby-app / emby_migration::media_library / prepare_media_target": {
+        "unresolved state.db": 1
+      },
+      "emby-app / emby_migration::people / prepare_people": {
+        "unresolved state.db": 3,
+        "unresolved state.images": 1
+      },
+      "emby-app / emby_migration::progress / fail_job_and_broadcast": {
+        "unresolved state.db": 1
+      },
+      "emby-app / emby_migration::progress / finish_library": {
+        "unresolved state.db": 2
+      },
+      "emby-app / emby_migration::progress / report_progress": {
+        "unresolved state.db": 1
+      },
+      "emby-app / emby_migration::resolver / resolve_media_batch": {
+        "unresolved state.db": 5
+      },
+      "emby-app / emby_migration::user_sync / sync_favorite_collections": {
+        "unresolved state.db": 2,
+        "unresolved state.media_cache": 2
+      },
+      "emby-app / emby_migration::user_sync / sync_playback_history_for_user": {
+        "unresolved state.db": 3
+      },
+      "emby-app / emby_migration::user_sync / sync_single_playlist_for_user": {
+        "unresolved state.db": 2
+      },
+      "emby-app / emby_migration::user_sync / sync_user_data_for_user": {
+        "unresolved state.db": 1,
+        "unresolved state.media_cache": 1
+      },
+      "emby-app / emby_migration::users / import_user": {
+        "unresolved state.db": 4
+      },
+      "emby-app / emby_migration::users / import_user_image": {
+        "unresolved state.images": 1
+      },
+      "emby-app / enhancements / apply_enhancements_update": {
+        "unresolved state.budget": 1,
+        "unresolved state.db": 1,
+        "unresolved state.indexing": 1,
+        "unresolved state.media_cache": 1,
+        "unresolved state.runtime_config": 2
+      },
+      "emby-app / enhancements / load_enhancements_payload": {
+        "unresolved state.db": 1
+      },
+      "emby-app / enhancements / trigger_search_index_rebuild": {
+        "unresolved state.db": 1,
+        "unresolved state.jobs": 1,
+        "unresolved state.media_cache": 1,
+        "unresolved state.search_index_rebuild_running": 1
+      },
+      "emby-app / external_lists::http / http_client": {
+        "unresolved state.runtime_config": 1
+      },
+      "emby-app / external_lists::service / create": {
+        "unresolved state.db": 2,
+        "unresolved state.media_cache": 1
+      },
+      "emby-app / external_lists::service / execute": {
+        "unresolved state.db": 2,
+        "unresolved state.indexing": 1,
+        "unresolved state.media_cache": 1
+      },
+      "emby-app / external_lists::service / load": {
+        "unresolved state.db": 1
+      },
+      "emby-app / external_lists::service / remove": {
+        "unresolved state.db": 1,
+        "unresolved state.images": 1,
+        "unresolved state.media_cache": 1
+      },
+      "emby-app / external_lists::service / update": {
+        "unresolved state.db": 1
+      },
+      "emby-app / external_lists::sync / load_runtime_sync_snapshot": {
+        "unresolved state.runtime_config": 1
+      },
+      "emby-app / external_lists::sync / local_matches": {
+        "unresolved state.db": 1
+      },
+      "emby-app / external_lists::sync / run_locked": {
+        "unresolved state.db": 1,
+        "unresolved state.media_cache": 1
+      },
+      "emby-app / external_lists::sync / sync_due_external_lists_cancelable": {
+        "unresolved state.db": 1
+      },
+      "emby-app / external_lists::sync / sync_external_list_inner": {
+        "unresolved state.db": 1,
+        "unresolved state.media_cache": 1
+      },
+      "emby-app / external_lists::tmdb / enrich_missing_mdblist_items": {
+        "unresolved state.db": 1
+      },
+      "emby-app / external_lists::tmdb / fetch_tmdb_item_enrichment": {
+        "unresolved state.providers": 1
+      },
+      "emby-app / external_lists::tmdb / fetch_tmdb_list_items": {
+        "unresolved state.providers": 1
+      },
+      "emby-app / external_lists::trakt / resolve_trakt_credentials": {
+        "unresolved state.db": 3
+      },
+      "emby-app / image_store / cleanup_missing_image_record": {
+        "unresolved state.db": 1,
+        "unresolved state.media_cache": 1
+      },
+      "emby-app / image_store / delete_image_rows": {
+        "unresolved state.db": 2,
+        "unresolved state.media_cache": 2
+      },
+      "emby-app / image_store / image_storage_owner": {
+        "unresolved state.db": 1
+      },
+      "emby-app / image_store / remove_unreferenced_image_paths": {
+        "unresolved state.db": 1
+      },
       "emby-app / image_store / save_image_bytes_inner": {
-        "app_state() return type": 1,
-        "unresolved state.config": 1,
         "unresolved state.db": 3,
         "unresolved state.media_cache": 1
       },
       "emby-app / image_store / save_user_image_bytes": {
-        "app_state() return type": 1,
-        "unresolved state.config": 1,
         "unresolved state.db": 2
       },
       "emby-app / indexing / back_off_event_root": {
@@ -207,6 +487,81 @@
         "unresolved state.indexing": 3,
         "unresolved state.runtime_config": 1
       },
+      "emby-app / library_admin::folders / add_virtual_folder_path": {
+        "unresolved state.db": 1,
+        "unresolved state.indexing": 1
+      },
+      "emby-app / library_admin::folders / build_virtual_folder_items": {
+        "unresolved state.db": 3
+      },
+      "emby-app / library_admin::folders / create_virtual_folder": {
+        "unresolved state.db": 1,
+        "unresolved state.indexing": 1
+      },
+      "emby-app / library_admin::folders / delete_virtual_folder": {
+        "unresolved state.db": 1
+      },
+      "emby-app / library_admin::folders / enqueue_library_refresh": {
+        "unresolved state.indexing": 1
+      },
+      "emby-app / library_admin::folders / get_media_folders": {
+        "unresolved state.db": 1
+      },
+      "emby-app / library_admin::folders / get_physical_paths": {
+        "unresolved state.db": 1
+      },
+      "emby-app / library_admin::folders / get_selectable_folders": {
+        "unresolved state.db": 1
+      },
+      "emby-app / library_admin::folders / media_updated": {
+        "unresolved state.indexing": 1
+      },
+      "emby-app / library_admin::folders / refresh_library": {
+        "unresolved state.db": 1
+      },
+      "emby-app / library_admin::folders / remove_virtual_folder_path": {
+        "unresolved state.db": 1,
+        "unresolved state.indexing": 1
+      },
+      "emby-app / library_admin::folders / rename_virtual_folder": {
+        "unresolved state.db": 1,
+        "unresolved state.indexing": 1,
+        "unresolved state.media_cache": 1
+      },
+      "emby-app / library_admin::folders / update_library_options": {
+        "unresolved state.db": 1,
+        "unresolved state.indexing": 1
+      },
+      "emby-app / library_admin::folders / update_virtual_folder_path": {
+        "unresolved state.db": 1,
+        "unresolved state.indexing": 1
+      },
+      "emby-app / library_admin::folders / virtual_folder_by_id": {
+        "unresolved state.db": 1
+      },
+      "emby-app / library_admin::lists / list_external_lists": {
+        "unresolved state.db": 2
+      },
+      "emby-app / library_admin::lists / row_to_dto_with_overview": {
+        "unresolved state.db": 1
+      },
+      "emby-app / library_admin::virtual_libraries / collection_primary_image_tags": {
+        "unresolved state.db": 1
+      },
+      "emby-app / library_admin::virtual_libraries / list_virtual_libraries": {
+        "unresolved state.db": 1
+      },
+      "emby-app / library_admin::virtual_libraries / preview_virtual_library": {
+        "unresolved state.db": 1
+      },
+      "emby-app / library_admin::virtual_libraries / save_rule": {
+        "unresolved state.db": 1
+      },
+      "emby-app / library_helpers / ensure_system_boxsets_library_for_state": {
+        "unresolved state.db": 1,
+        "unresolved state.indexing": 1,
+        "unresolved state.media_cache": 1
+      },
       "emby-app / media_cleanup / commit_removal": {
         "unresolved state.authorization": 1,
         "unresolved state.db": 3,
@@ -252,17 +607,166 @@
       "emby-app / posterizarr / config": {
         "call result .config": 1
       },
+      "emby-app / posterizarr::ws_sync / apply": {
+        "unresolved state.db": 2,
+        "unresolved state.media_cache": 1
+      },
+      "emby-app / posterizarr::ws_sync / resolve": {
+        "unresolved state.db": 2
+      },
+      "emby-app / posterizarr::ws_sync / resolve_asset_ids": {
+        "unresolved state.db": 2
+      },
+      "emby-app / resource_ids / resolve_media_resource_kind_cached": {
+        "unresolved state.db": 1,
+        "unresolved state.media_cache": 1
+      },
+      "emby-app / scrobble::accounts / disconnect": {
+        "unresolved state.db": 1
+      },
+      "emby-app / scrobble::accounts / status": {
+        "unresolved state.db": 2
+      },
+      "emby-app / scrobble::accounts / update_options": {
+        "unresolved state.db": 4,
+        "unresolved state.media_cache": 1
+      },
+      "emby-app / scrobble::client / http_client": {
+        "unresolved state.runtime_config": 1
+      },
+      "emby-app / scrobble::client / load_enabled_account": {
+        "unresolved state.db": 1
+      },
+      "emby-app / scrobble::client / refresh_account_token": {
+        "unresolved state.db": 3
+      },
+      "emby-app / scrobble::dispatcher / deliver_favorites_batch": {
+        "unresolved app_state.db": 1
+      },
+      "emby-app / scrobble::dispatcher / deliver_playback": {
+        "unresolved app_state.db": 1
+      },
+      "emby-app / scrobble::dispatcher / deliver_playstate_batch": {
+        "unresolved app_state.db": 1
+      },
+      "emby-app / scrobble::dispatcher / record_delivery_status": {
+        "unresolved app_state.db": 1
+      },
+      "emby-app / scrobble::oauth / poll_device_flow": {
+        "unresolved state.db": 1
+      },
+      "emby-app / scrobble::state / reload": {
+        "unresolved app_state.db": 1
+      },
+      "emby-app / scrobble::sync / export_user": {
+        "unresolved app_state.db": 5
+      },
+      "emby-app / scrobble::sync / import_newly_identified_for_account": {
+        "unresolved app_state.db": 1,
+        "unresolved app_state.media_cache": 1
+      },
+      "emby-app / scrobble::sync / import_newly_identified_items": {
+        "unresolved app_state.db": 1
+      },
+      "emby-app / scrobble::sync / import_resume": {
+        "unresolved state.db": 1
+      },
+      "emby-app / scrobble::sync / import_user": {
+        "unresolved app_state.db": 4,
+        "unresolved app_state.media_cache": 1
+      },
+      "emby-app / scrobble::sync / import_watched": {
+        "unresolved state.db": 1
+      },
+      "emby-app / scrobble::sync / run_scheduled_provider_sync": {
+        "unresolved app_state.db": 2
+      },
+      "emby-app / scrobble::sync / stage_watched": {
+        "unresolved state.db": 1
+      },
+      "emby-app / smart_collections::service / collection_removed": {
+        "unresolved state.images": 1,
+        "unresolved state.media_cache": 2
+      },
+      "emby-app / smart_collections::service / execute": {
+        "unresolved state.db": 4,
+        "unresolved state.media_cache": 1
+      },
+      "emby-app / smart_collections::service / load": {
+        "unresolved state.db": 2
+      },
+      "emby-app / smart_collections::service / save_collection": {
+        "unresolved state.db": 5,
+        "unresolved state.media_cache": 2
+      },
+      "emby-app / smart_collections::service / save_library": {
+        "unresolved state.db": 4,
+        "unresolved state.media_cache": 1
+      },
       "emby-app / streaming::segments / epochs": {
         "call result .authorization": 1
       },
-      "emby-app / tasks::service / try_settle_guarded": {
-        "app_state() return type": 1
+      "emby-app / tasks::execution / prune_playback_history": {
+        "unresolved task_state.db": 2
       },
-      "emby-app / tasks::supervisor / finish_scheduled_task": {
-        "app_state() return type": 1
+      "emby-app / tasks::execution / register_task_unless_cancelling": {
+        "unresolved state.db": 1,
+        "unresolved state.jobs": 1
       },
-      "emby-app / tasks::supervisor / spawn": {
-        "app_state() return type": 1
+      "emby-app / tasks::execution / run": {
+        "unresolved state.scrobble": 1
+      },
+      "emby-app / tasks::execution / run_refresh_external_lists_task": {
+        "unresolved state.db": 1
+      },
+      "emby-app / tasks::service / begin_shutdown": {
+        "unresolved state.jobs": 1
+      },
+      "emby-app / tasks::service / db": {
+        "unresolved state.db": 1
+      },
+      "emby-app / tasks::service / enter_db_cancel": {
+        "unresolved state.jobs": 1
+      },
+      "emby-app / tasks::service / is_stopping": {
+        "unresolved state.jobs": 1
+      },
+      "emby-app / tasks::service / record_user_cancel": {
+        "unresolved state.jobs": 1
+      },
+      "emby-app / tasks::service / register_run": {
+        "unresolved state.jobs": 2
+      },
+      "emby-app / tasks::service / shutdown_snapshot": {
+        "unresolved state.jobs": 1
+      },
+      "emby-app / tasks::service / subscribe_job_shutdown": {
+        "unresolved state.jobs": 1
+      },
+      "emby-app / user_helpers / update_configuration": {
+        "unresolved state.db": 1,
+        "unresolved state.media_cache": 1,
+        "unresolved state.runtime_config": 1,
+        "unresolved state.session_cache": 1
+      },
+      "emby-app / webhooks::dispatcher / current_server_name": {
+        "unresolved state.runtime_config": 1
+      },
+      "emby-app / webhooks::dispatcher / enqueue_new_items": {
+        "unresolved state.db": 1
+      },
+      "emby-app / webhooks::dispatcher / enqueue_playback_event": {
+        "unresolved state.db": 3
+      },
+      "emby-app / webhooks::dispatcher / enqueue_user_data_event": {
+        "unresolved state.db": 2
+      },
+      "emby-app / webhooks::settings / build_test_config": {
+        "unresolved state.db": 1
+      },
+      "emby-app / webhooks::settings / resolve_library_ids": {
+        "unresolved state.db": 1,
+        "unresolved state.media_cache": 1
       },
       "emby-app / workers / broadcast_library_changed": {
         "unresolved state.ws_broadcast_tx": 1
@@ -533,7 +1037,6 @@
       "backup_operation",
       "clouddrive",
       "direct_link",
-      "emby_migration_semaphore",
       "images",
       "inner",
       "item_dto_gate",
@@ -565,6 +1068,7 @@
       "budget",
       "config",
       "db",
+      "import_permit",
       "indexing",
       "jobs",
       "log_broadcast_tx",
@@ -587,26 +1091,6 @@
     ]
   },
   "state_uses": {
-    "emby-api / access / client_network_settings_for_app_state / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / access / client_network_settings_for_app_state / AppState / runtime_config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / access / require_server_feature / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / access / resolve_client_network / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / access / resolve_client_network / AppState / runtime_config": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / artwork::person / clear_missing_portrait / AppState / db": {
       "count": 1,
       "wave": "W3"
@@ -659,10 +1143,6 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / artwork::serve / list_item_images / ApiState / inner": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / artwork::serve / listed_owner_images / AppState / db": {
       "count": 1,
       "wave": "W3"
@@ -672,10 +1152,6 @@
       "wave": "W3"
     },
     "emby-api / artwork::serve / serve_external_list_item_image / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / artwork::serve / serve_image / ApiState / inner": {
       "count": 1,
       "wave": "W3"
     },
@@ -691,14 +1167,6 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / artwork::store / app_state / ApiState / inner": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / artwork::store / require_image_owner_access / ApiState / inner": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / artwork::store / require_image_owner_access_for_kind / AppState / db": {
       "count": 1,
       "wave": "W3"
@@ -707,11 +1175,11 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / artwork::store / resolve_image_owner_result / ApiState / inner": {
+    "emby-api / artwork::store / resolve_image_owner_result / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / artwork::store / resolve_image_owner_result / AppState / db": {
+    "emby-api / artwork::store / store / ApiState / inner": {
       "count": 1,
       "wave": "W3"
     },
@@ -771,10 +1239,6 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / catalog::parent / kind / ApiState / inner": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / catalog::parent / library / AppState / db": {
       "count": 1,
       "wave": "W3"
@@ -803,59 +1267,31 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / delivery / from / AppState / runtime_config": {
+    "emby-api / router / build_api_routes / ApiState / backup_operation": {
       "count": 1,
-      "wave": "W3"
+      "wave": "W5"
     },
-    "emby-api / middleware::auth / auth_middleware / AppState / db": {
+    "emby-api / router / build_api_routes / ApiState / playback_reporting": {
       "count": 1,
-      "wave": "W2"
+      "wave": "W5"
     },
-    "emby-api / middleware::auth / auth_middleware / AppState / session_cache": {
-      "count": 5,
-      "wave": "W2"
-    },
-    "emby-api / middleware::auth / authenticate_api_key / AppState / db": {
-      "count": 3,
-      "wave": "W2"
-    },
-    "emby-api / middleware::auth / authenticate_api_key / AppState / session_cache": {
-      "count": 3,
-      "wave": "W2"
-    },
-    "emby-api / middleware::auth / authenticate_stored_session / AppState / db": {
-      "count": 2,
-      "wave": "W2"
-    },
-    "emby-api / middleware::auth / authenticate_stored_session / AppState / session_cache": {
-      "count": 2,
-      "wave": "W2"
-    },
-    "emby-api / middleware::auth / device_is_disabled / AppState / db": {
+    "emby-api / router / build_api_routes / ApiState / scrobble": {
       "count": 1,
-      "wave": "W2"
+      "wave": "W5"
     },
-    "emby-api / middleware::auth / device_is_disabled / AppState / session_cache": {
-      "count": 3,
-      "wave": "W2"
-    },
-    "emby-api / middleware::auth / upsert_device_info / AppState / db": {
+    "emby-api / router / build_api_routes / ApiState / server_control_tx": {
       "count": 1,
-      "wave": "W2"
+      "wave": "W5"
     },
-    "emby-api / router / build_router / ApiState / inner": {
+    "emby-api / router / build_api_routes / ApiState / tasks": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-api / router / build_api_routes / ApiState / webhooks": {
       "count": 1,
       "wave": "W5"
     },
     "emby-api / router / build_router / AppState / config": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::backup / backup_context / ApiState / backup_operation": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::backup / backup_context / ApiState / inner": {
       "count": 1,
       "wave": "W5"
     },
@@ -875,19 +1311,11 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::browse / get_similar_items / ApiState / inner": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / routes::browse / get_similar_items / AppState / db": {
       "count": 2,
       "wave": "W3"
     },
     "emby-api / routes::browse / get_similar_items / AppState / redis": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::browse / get_thumbnail_set / ApiState / inner": {
       "count": 1,
       "wave": "W3"
     },
@@ -979,26 +1407,6 @@
       "count": 1,
       "wave": "W5"
     },
-    "emby-api / routes::cover_generator / delete_font / AppState / config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::cover_generator / get_config / AppState / config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::cover_generator / list_fonts / AppState / config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::cover_generator / update_config / AppState / config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::cover_generator / upload_font / AppState / config": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / routes::devices / delete_device / ApiState / transcode_manager": {
       "count": 1,
       "wave": "W3"
@@ -1087,30 +1495,6 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::emby_migration / cancel_job / ApiState / inner": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::emby_migration / delete_job / ApiState / inner": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::emby_migration / import / ApiState / inner": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::emby_migration / list_jobs / ApiState / inner": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::emby_migration / preview / ApiState / inner": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::emby_migration / preview / ApiState / playback_reporting": {
-      "count": 1,
-      "wave": "W5"
-    },
     "emby-api / routes::encoding / from_ref / ApiState / software_encoder_settings": {
       "count": 1,
       "wave": "W3"
@@ -1133,30 +1517,6 @@
     },
     "emby-api / routes::encoding::ffmpeg_options / get_ffmpeg_options / AppState / config": {
       "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::enhancements / get_enhancements / ApiState / inner": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::enhancements / rebuild_search_index / ApiState / inner": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::enhancements / update_enhancements / ApiState / inner": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::external_lists::admin / list_external_lists / AppState / db": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::external_lists::admin / row_to_dto_with_overview / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::external_lists::admin / run_action / ApiState / inner": {
-      "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::items::delete / from_ref / ApiState / inner": {
@@ -1267,10 +1627,6 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::items::query::detail / get_user_item / ApiState / inner": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / routes::items::query::detail / get_user_item / AppState / config": {
       "count": 2,
       "wave": "W3"
@@ -1327,10 +1683,6 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::items::user_data / resolve_favorite_resource / ApiState / inner": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / routes::items::user_data / resolve_favorite_resource / AppState / db": {
       "count": 2,
       "wave": "W3"
@@ -1344,102 +1696,6 @@
       "wave": "W3"
     },
     "emby-api / routes::items::user_data / set_favorite_item / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / add_virtual_folder_path / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / add_virtual_folder_path / AppState / indexing": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / build_virtual_folder_items / AppState / db": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / create_virtual_folder / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / create_virtual_folder / AppState / indexing": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / delete_virtual_folder / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / enqueue_library_refresh / AppState / indexing": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / get_media_folders / AppState / config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / get_media_folders / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / get_physical_paths / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / get_selectable_folders / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / media_updated / AppState / indexing": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / refresh_library / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / remove_virtual_folder_path / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / remove_virtual_folder_path / AppState / indexing": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / rename_virtual_folder / ApiState / inner": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / rename_virtual_folder / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / rename_virtual_folder / AppState / indexing": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / rename_virtual_folder / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / update_library_options / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / update_library_options / AppState / indexing": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / update_virtual_folder_path / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / update_virtual_folder_path / AppState / indexing": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / virtual_folder_by_id / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
@@ -1555,78 +1811,6 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::notifications / admin_test_webhook / ApiState / inner": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::notifications / admin_test_webhook / ApiState / webhooks": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::notifications / build_test_config / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::notifications / clear_webhook_deliveries / ApiState / webhooks": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::notifications / delete_configured_notification / ApiState / inner": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::notifications / delete_configured_notification / ApiState / webhooks": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::notifications / delete_configured_notification / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::notifications / get_webhook_sample / AppState / config": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::notifications / get_webhook_sample / AppState / runtime_config": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::notifications / list_configured_notifications / AppState / db": {
-      "count": 2,
-      "wave": "W5"
-    },
-    "emby-api / routes::notifications / list_webhook_deliveries / ApiState / webhooks": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::notifications / resolve_library_ids / ApiState / inner": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::notifications / save_configured_notification / ApiState / inner": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::notifications / save_configured_notification / ApiState / webhooks": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::notifications / save_configured_notification / AppState / db": {
-      "count": 2,
-      "wave": "W5"
-    },
-    "emby-api / routes::notifications / send_admin_notification / ApiState / inner": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::notifications / test_notification_service / ApiState / inner": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::notifications / test_notification_service / ApiState / webhooks": {
-      "count": 1,
-      "wave": "W5"
-    },
     "emby-api / routes::playback_reporting / emby_session_list / ApiState / transcode_manager": {
       "count": 1,
       "wave": "W3"
@@ -1662,82 +1846,6 @@
     "emby-api / routes::posterizarr / from_ref / AppState / runtime_config": {
       "count": 1,
       "wave": "W5"
-    },
-    "emby-api / routes::scrobble / clear_logs / ApiState / scrobble": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::scrobble / disconnect_account / ApiState / inner": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::scrobble / disconnect_account / ApiState / scrobble": {
-      "count": 5,
-      "wave": "W3"
-    },
-    "emby-api / routes::scrobble / disconnect_account / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::scrobble / get_logs / ApiState / scrobble": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::scrobble / get_status / ApiState / scrobble": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::scrobble / get_status / AppState / db": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::scrobble / poll_device_code / ApiState / inner": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::scrobble / poll_device_code / ApiState / scrobble": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "emby-api / routes::scrobble / start_device_code / ApiState / inner": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::scrobble / start_device_code / ApiState / scrobble": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::scrobble / trigger_export / ApiState / inner": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::scrobble / trigger_export / ApiState / scrobble": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::scrobble / trigger_import / ApiState / inner": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::scrobble / trigger_import / ApiState / scrobble": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::scrobble / update_options / ApiState / inner": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::scrobble / update_options / ApiState / scrobble": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::scrobble / update_options / AppState / db": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "emby-api / routes::sessions / parse_session_media_id / ApiState / inner": {
-      "count": 1,
-      "wave": "W3"
     },
     "emby-api / routes::sessions::api_keys / api_key_to_json / AppState / config": {
       "count": 2,
@@ -1830,14 +1938,6 @@
     "emby-api / routes::sessions::runtime / send_session_ws_message / AppState / session_cache": {
       "count": 1,
       "wave": "W3"
-    },
-    "emby-api / routes::setup / create_initial_administrator / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::setup / from_ref / AppState / db": {
-      "count": 1,
-      "wave": "W5"
     },
     "emby-api / routes::streaming::active_encodings / from_ref / ApiState / transcode_manager": {
       "count": 1,
@@ -2127,14 +2227,6 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::users::auth / resolve_login_client / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::users::auth / resolve_login_client / AppState / runtime_config": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / routes::users::crud / change_password / AppState / db": {
       "count": 2,
       "wave": "W3"
@@ -2153,10 +2245,6 @@
     },
     "emby-api / routes::users::crud / create_user / AppState / db": {
       "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::users::crud / delete_user / ApiState / inner": {
-      "count": 2,
       "wave": "W3"
     },
     "emby-api / routes::users::crud / delete_user / ApiState / scrobble": {
@@ -2251,10 +2339,6 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::users::crud / update_user_policy / ApiState / inner": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / routes::users::crud / update_user_policy / ApiState / scrobble": {
       "count": 1,
       "wave": "W3"
@@ -2319,10 +2403,6 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::videos / resolve_media_item_id_or_compat_noop / ApiState / inner": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / routes::views / get_home_sections / AppState / config": {
       "count": 1,
       "wave": "W3"
@@ -2375,22 +2455,6 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::virtual_libraries / collection_primary_image_tags / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::virtual_libraries / list_virtual_libraries / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::virtual_libraries / preview_virtual_library / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::virtual_libraries / save_rule / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / routes::websocket / handle_socket / AppState / session_cache": {
       "count": 1,
       "wave": "W5"
@@ -2401,10 +2465,6 @@
     },
     "emby-api / routes::websocket / handle_socket / AppState / ws_broadcast_tx": {
       "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::websocket / is_ws_auth_still_active / ApiState / inner": {
-      "count": 2,
       "wave": "W5"
     },
     "emby-api / routes::websocket / is_ws_auth_still_active / AppState / db": {
@@ -2524,10 +2584,6 @@
       "wave": "W2"
     },
     "emby-api / state / task_service / ApiState / tasks": {
-      "count": 1,
-      "wave": "W2"
-    },
-    "emby-api / state / try_begin_emby_migration / ApiState / emby_migration_semaphore": {
       "count": 1,
       "wave": "W2"
     },
@@ -2651,7 +2707,7 @@
       "count": 1,
       "wave": "W2"
     },
-    "emby-api / state::images / image_http_client / ApiState / inner": {
+    "emby-api / state::images / image_http_client / AppState / runtime_config": {
       "count": 1,
       "wave": "W2"
     },
@@ -2723,14 +2779,6 @@
       "count": 1,
       "wave": "W2"
     },
-    "emby-app / activity / activity_log / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / activity / activity_log / AppState / runtime_config": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-app / analysis / analysis / AppState / budget": {
       "count": 1,
       "wave": "W5"
@@ -2759,435 +2807,123 @@
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / authentication / authenticate / AppState / db": {
+    "emby-app / authentication / accounts / AppState / authorization": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / authentication / accounts / AppState / db": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / authentication / accounts / AppState / media_cache": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / authentication / accounts / AppState / runtime_config": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / authentication / accounts / AppState / session_cache": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / backup / backups / AppState / config": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / backup / backups / AppState / db": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / backup / backups / AppState / jobs": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / bif / preview_assets / AppState / authorization": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-app / bif / preview_assets / AppState / config": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-app / bif / preview_assets / AppState / db": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-app / emby_migration / migration_service / AppState / authorization": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / emby_migration / migration_service / AppState / config": {
       "count": 2,
       "wave": "W5"
     },
-    "emby-app / authentication / publish_login / AppState / authorization": {
+    "emby-app / emby_migration / migration_service / AppState / db": {
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / authentication / publish_login / AppState / session_cache": {
+    "emby-app / emby_migration / migration_service / AppState / import_permit": {
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / authentication / verify_and_issue / AppState / db": {
-      "count": 2,
-      "wave": "W5"
-    },
-    "emby-app / authentication / verify_and_issue / AppState / runtime_config": {
+    "emby-app / emby_migration / migration_service / AppState / indexing": {
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / authentication / verify_and_issue / AppState / session_cache": {
+    "emby-app / emby_migration / migration_service / AppState / jobs": {
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / backup / backups_dir / AppState / config": {
+    "emby-app / emby_migration / migration_service / AppState / media_cache": {
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / backup / check_shutdown / AppState / jobs": {
+    "emby-app / emby_migration / migration_service / AppState / ws_admin_broadcast_tx": {
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / backup / create_backup / AppState / config": {
+    "emby-app / enhancements / enhancements / AppState / budget": {
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / backup / restore_backup / AppState / config": {
+    "emby-app / enhancements / enhancements / AppState / db": {
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / backup / restore_verified_backup / AppState / config": {
+    "emby-app / enhancements / enhancements / AppState / indexing": {
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / backup / restore_verified_backup / AppState / db": {
+    "emby-app / enhancements / enhancements / AppState / jobs": {
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / backup / spawn_restore_job / AppState / jobs": {
+    "emby-app / enhancements / enhancements / AppState / media_cache": {
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / bif / cached_bif_asset / AppState / config": {
+    "emby-app / enhancements / enhancements / AppState / runtime_config": {
       "count": 1,
-      "wave": "W3"
+      "wave": "W5"
     },
-    "emby-app / cover_generator::artwork / read_local_entity_posters / AppState / db": {
+    "emby-app / enhancements / enhancements / AppState / search_index_rebuild_running": {
       "count": 1,
-      "wave": "W3"
+      "wave": "W5"
     },
-    "emby-app / cover_generator::batch / generate_batch_covers / AppState / db": {
+    "emby-app / image_store / image_store / AppState / config": {
       "count": 2,
       "wave": "W3"
     },
-    "emby-app / cover_generator::batch / inspect_live_batch_guard / AppState / db": {
+    "emby-app / image_store / image_store / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-app / cover_generator::candidates / collect_target_posters / AppState / db": {
+    "emby-app / image_store / image_store / AppState / media_cache": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-app / cover_generator::config / load_config / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / cover_generator::config / save_config / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / cover_generator::render / apply_rendered_cover / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / cover_generator::render / render_for_descriptor / AppState / config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / cover_generator::targets / list_targets / AppState / db": {
-      "count": 4,
-      "wave": "W3"
-    },
-    "emby-app / cover_generator::targets / resolve_target_descriptor / AppState / db": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-app / emby_migration / cancel_import_job / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration / cancel_import_job / AppState / jobs": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration / delete_import_job / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration / list_import_jobs / AppState / db": {
-      "count": 2,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration / preview_source / AppState / config": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration / preview_source / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration / start_import_job / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration / start_import_job / AppState / jobs": {
-      "count": 2,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration / validate_user_mappings / AppState / db": {
-      "count": 2,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::collections / import_collection_library / AppState / db": {
-      "count": 2,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::collections / import_single_collection / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::engine / begin_import_job / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::engine / finish_cancelled / AppState / db": {
-      "count": 2,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::engine / finish_cancelled / AppState / media_cache": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::engine / finish_import_job / AppState / media_cache": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::engine / import_preview / AppState / config": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::engine / prepare_import_job / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::engine / run_import_job / AppState / jobs": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::engine / validate_import_job_selection / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::mapping / imported_library_id_map / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::mapping / upsert_imported_library / AppState / db": {
-      "count": 3,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::mapping / upsert_imported_library / AppState / indexing": {
-      "count": 2,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::mapping::hierarchy / ensure_direct_episode_hierarchy / AppState / db": {
-      "count": 4,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::mapping::hierarchy / import_new_physical_item / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::mapping::hierarchy / match_direct_series / AppState / db": {
-      "count": 3,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::mapping::media_info / import_media_info / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::mapping::metadata / import_source_item / AppState / db": {
-      "count": 2,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::media_library / fail_library_early / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::media_library / import_item / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::media_library / import_media_page_item / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::media_library / page_targets / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::media_library / prepare_media_target / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::people / prepare_people / AppState / db": {
-      "count": 3,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::people / save_person_image / AppState / config": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::progress / fail_job_and_broadcast / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::progress / finish_library / AppState / db": {
-      "count": 2,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::progress / report_progress / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::resolver / resolve_media_batch / AppState / db": {
-      "count": 5,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::user_sync / sync_favorite_collections / AppState / db": {
-      "count": 2,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::user_sync / sync_favorite_collections / AppState / media_cache": {
-      "count": 2,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::user_sync / sync_playback_history_for_user / AppState / db": {
-      "count": 3,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::user_sync / sync_single_playlist_for_user / AppState / db": {
-      "count": 2,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::user_sync / sync_user_data_for_user / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::user_sync / sync_user_data_for_user / AppState / media_cache": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / emby_migration::users / import_user / AppState / db": {
-      "count": 4,
-      "wave": "W5"
-    },
-    "emby-app / enhancements / apply_enhancements_update / AppState / budget": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / enhancements / apply_enhancements_update / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / enhancements / apply_enhancements_update / AppState / indexing": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / enhancements / apply_enhancements_update / AppState / media_cache": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / enhancements / apply_enhancements_update / AppState / runtime_config": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / enhancements / apply_enhancements_update / AppState / system_config_update_lock": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / enhancements / load_enhancements_payload / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / enhancements / trigger_search_index_rebuild / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / enhancements / trigger_search_index_rebuild / AppState / media_cache": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / enhancements / trigger_search_index_rebuild / AppState / search_index_rebuild_running": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / external_lists::service / create / AppState / db": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-app / external_lists::service / create / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / external_lists::service / execute / AppState / db": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-app / external_lists::service / execute / AppState / indexing": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / external_lists::service / execute / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / external_lists::service / invalidate_targets / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / external_lists::service / load / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / external_lists::service / remove / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / external_lists::service / remove / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / external_lists::service / update / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / external_lists::sync / load_runtime_sync_snapshot / AppState / runtime_config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / external_lists::sync / local_matches / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / external_lists::sync / run_locked / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / external_lists::sync / run_locked / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / external_lists::sync / sync_due_external_lists_cancelable / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / external_lists::sync / sync_external_list_inner / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / external_lists::sync / sync_external_list_inner / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / external_lists::tmdb / enrich_missing_mdblist_items / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / external_lists::tmdb / fetch_tmdb_item_enrichment / AppState / providers": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / external_lists::tmdb / fetch_tmdb_list_items / AppState / providers": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / external_lists::trakt / resolve_trakt_credentials / AppState / db": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "emby-app / http_client / get_or_build / AppState / runtime_config": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / image_store / cleanup_missing_image_record / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / image_store / cleanup_missing_image_record / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / image_store / delete_image_rows / AppState / db": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-app / image_store / delete_image_rows / AppState / media_cache": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-app / image_store / image_storage_owner / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / image_store / remove_unreferenced_image_paths / AppState / config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / image_store / remove_unreferenced_image_paths / AppState / db": {
+    "emby-app / image_store / image_store / AppState / ws_broadcast_tx": {
       "count": 1,
       "wave": "W3"
     },
@@ -3226,18 +2962,6 @@
     "emby-app / indexing / indexer / AppState / ws_broadcast_tx": {
       "count": 1,
       "wave": "W5"
-    },
-    "emby-app / library_helpers / ensure_system_boxsets_library_for_state / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / library_helpers / ensure_system_boxsets_library_for_state / AppState / indexing": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / library_helpers / ensure_system_boxsets_library_for_state / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
     },
     "emby-app / media_cleanup / new / AppState / authorization": {
       "count": 1,
@@ -3295,40 +3019,12 @@
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / posterizarr::dispatcher / item / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / posterizarr::dispatcher / payload / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / posterizarr::dispatcher / representative / AppState / db": {
-      "count": 2,
-      "wave": "W5"
-    },
-    "emby-app / posterizarr::ws_sync / apply / AppState / db": {
-      "count": 2,
-      "wave": "W5"
-    },
-    "emby-app / posterizarr::ws_sync / apply / AppState / media_cache": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / posterizarr::ws_sync / resolve / AppState / db": {
-      "count": 2,
-      "wave": "W5"
-    },
-    "emby-app / posterizarr::ws_sync / resolve_asset_ids / AppState / db": {
-      "count": 2,
-      "wave": "W5"
-    },
-    "emby-app / resource_ids / resolve_media_resource_kind_cached / AppState / db": {
+    "emby-app / resource_ids / resources / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-app / resource_ids / resolve_media_resource_kind_cached / AppState / media_cache": {
-      "count": 2,
+    "emby-app / resource_ids / resources / AppState / media_cache": {
+      "count": 1,
       "wave": "W3"
     },
     "emby-app / runtime / catalog_access / AppState / authorization": {
@@ -3339,12 +3035,32 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-app / runtime / library_removed / AppState / indexing": {
+    "emby-app / runtime / library_admin / AppState / authorization": {
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / runtime / library_removed / AppState / media_cache": {
-      "count": 2,
+    "emby-app / runtime / library_admin / AppState / config": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / runtime / library_admin / AppState / db": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / runtime / library_admin / AppState / indexing": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / runtime / library_admin / AppState / media_cache": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / runtime / library_admin / AppState / providers": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / runtime / library_admin / AppState / runtime_config": {
+      "count": 1,
       "wave": "W5"
     },
     "emby-app / runtime::events / broadcast_admin_ws / AppState / ws_admin_broadcast_tx": {
@@ -3415,12 +3131,24 @@
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / runtime::events / set_deleted_webhook_subscribers / AppState / webhook_has_deleted_subscribers": {
+    "emby-app / runtime::events / scrobble_context / AppState / authorization": {
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / runtime::events / sync_scrobble_active_users / AppState / scrobble_active_users": {
-      "count": 2,
+    "emby-app / runtime::events / scrobble_context / AppState / db": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / runtime::events / scrobble_context / AppState / media_cache": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / runtime::events / scrobble_context / AppState / runtime_config": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / runtime::events / scrobble_context / AppState / scrobble_active_users": {
+      "count": 1,
       "wave": "W5"
     },
     "emby-app / runtime::events / with_log_broadcast / AppState / log_broadcast_tx": {
@@ -3487,23 +3215,23 @@
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / runtime::sessions / invalidate_all_caches / AppState / authorization": {
+    "emby-app / runtime::sessions / caches / AppState / authorization": {
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / runtime::sessions / invalidate_all_caches / AppState / media_cache": {
+    "emby-app / runtime::sessions / caches / AppState / media_cache": {
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / runtime::sessions / invalidate_all_caches / AppState / redis": {
+    "emby-app / runtime::sessions / caches / AppState / redis": {
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / runtime::sessions / invalidate_all_caches / AppState / runtime_config": {
+    "emby-app / runtime::sessions / caches / AppState / runtime_config": {
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / runtime::sessions / invalidate_all_caches / AppState / session_cache": {
+    "emby-app / runtime::sessions / caches / AppState / session_cache": {
       "count": 1,
       "wave": "W5"
     },
@@ -3527,215 +3255,27 @@
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / scrobble::client / load_enabled_account / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / scrobble::client / refresh_account_token / AppState / db": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "emby-app / scrobble::dispatcher / deliver_favorites_batch / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / scrobble::dispatcher / deliver_playback / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / scrobble::dispatcher / deliver_playstate_batch / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / scrobble::dispatcher / record_delivery_status / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / scrobble::oauth / poll_device_flow / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / scrobble::state / reload / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / scrobble::sync / export_user / AppState / db": {
-      "count": 5,
-      "wave": "W3"
-    },
-    "emby-app / scrobble::sync / import_newly_identified_for_account / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / scrobble::sync / import_newly_identified_for_account / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / scrobble::sync / import_newly_identified_items / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / scrobble::sync / import_resume / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / scrobble::sync / import_user / AppState / db": {
-      "count": 4,
-      "wave": "W3"
-    },
-    "emby-app / scrobble::sync / import_user / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / scrobble::sync / import_watched / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / scrobble::sync / run_scheduled_provider_sync / AppState / db": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-app / scrobble::sync / stage_watched / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / smart_collections::service / collection_removed / AppState / media_cache": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-app / smart_collections::service / execute / AppState / db": {
-      "count": 4,
-      "wave": "W3"
-    },
-    "emby-app / smart_collections::service / execute / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / smart_collections::service / load / AppState / db": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-app / smart_collections::service / save_collection / AppState / db": {
-      "count": 5,
-      "wave": "W3"
-    },
-    "emby-app / smart_collections::service / save_collection / AppState / media_cache": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-app / smart_collections::service / save_library / AppState / db": {
-      "count": 4,
-      "wave": "W3"
-    },
-    "emby-app / smart_collections::service / save_library / AppState / media_cache": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "emby-app / tasks::execution / prune_playback_history / AppState / db": {
-      "count": 2,
-      "wave": "W2"
-    },
-    "emby-app / tasks::execution / register_task_unless_cancelling / AppState / db": {
+    "emby-app / tasks / task_context / AppState / db": {
       "count": 1,
       "wave": "W2"
     },
-    "emby-app / tasks::execution / register_task_unless_cancelling / AppState / jobs": {
+    "emby-app / tasks / task_context / AppState / jobs": {
       "count": 1,
       "wave": "W2"
     },
-    "emby-app / tasks::execution / run_refresh_external_lists_task / AppState / db": {
-      "count": 1,
-      "wave": "W2"
-    },
-    "emby-app / tasks::execution / run_refresh_external_lists_task / AppState / media_cache": {
-      "count": 1,
-      "wave": "W2"
-    },
-    "emby-app / tasks::service / begin_shutdown / AppState / jobs": {
-      "count": 1,
-      "wave": "W2"
-    },
-    "emby-app / tasks::service / db / AppState / db": {
-      "count": 1,
-      "wave": "W2"
-    },
-    "emby-app / tasks::service / enter_db_cancel / AppState / jobs": {
-      "count": 1,
-      "wave": "W2"
-    },
-    "emby-app / tasks::service / is_stopping / AppState / jobs": {
-      "count": 1,
-      "wave": "W2"
-    },
-    "emby-app / tasks::service / record_user_cancel / AppState / jobs": {
-      "count": 1,
-      "wave": "W2"
-    },
-    "emby-app / tasks::service / register_run / AppState / jobs": {
-      "count": 2,
-      "wave": "W2"
-    },
-    "emby-app / tasks::service / shutdown_snapshot / AppState / jobs": {
-      "count": 1,
-      "wave": "W2"
-    },
-    "emby-app / tasks::service / subscribe_job_shutdown / AppState / jobs": {
-      "count": 1,
-      "wave": "W2"
-    },
-    "emby-app / user_helpers / update_configuration / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / user_helpers / update_configuration / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / user_helpers / update_configuration / AppState / runtime_config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / user_helpers / update_configuration / AppState / session_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / webhooks::dispatcher / current_server_name / AppState / runtime_config": {
+    "emby-app / webhooks::dispatcher / new / AppState / config": {
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / webhooks::dispatcher / enqueue_new_items / AppState / config": {
+    "emby-app / webhooks::dispatcher / new / AppState / db": {
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / webhooks::dispatcher / enqueue_new_items / AppState / db": {
+    "emby-app / webhooks::dispatcher / new / AppState / media_cache": {
       "count": 1,
       "wave": "W5"
     },
-    "emby-app / webhooks::dispatcher / enqueue_playback_event / AppState / db": {
-      "count": 3,
-      "wave": "W5"
-    },
-    "emby-app / webhooks::dispatcher / enqueue_user_data_event / AppState / db": {
-      "count": 2,
-      "wave": "W5"
-    },
-    "emby-app / webhooks::dispatcher / flush_series_group / AppState / config": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / webhooks::dispatcher / flush_series_group / AppState / db": {
-      "count": 3,
-      "wave": "W5"
-    },
-    "emby-app / webhooks::dispatcher / handle_event / AppState / config": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / webhooks::dispatcher / reload / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-app / webhooks::dispatcher / send_test / AppState / config": {
+    "emby-app / webhooks::dispatcher / new / AppState / runtime_config": {
       "count": 1,
       "wave": "W5"
     },

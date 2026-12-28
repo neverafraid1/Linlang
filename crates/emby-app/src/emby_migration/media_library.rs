@@ -2,7 +2,7 @@ use super::*;
 use crate::library_helpers::validate_library_paths;
 
 async fn fail_library_early(
-    state: &AppState,
+    state: &MigrationService,
     job_id: Uuid,
     source_library: &SourceLibrary,
     progress_message: String,
@@ -41,7 +41,7 @@ impl MediaItemInfo {
 }
 
 struct MediaTarget<'a> {
-    state: &'a AppState,
+    state: &'a MigrationService,
     library_id: i64,
     source_server_id: &'a str,
     mappings: &'a [PathMapping],
@@ -199,7 +199,7 @@ impl MediaTarget<'_> {
 }
 
 async fn resolve_media_target_paths(
-    state: &AppState,
+    state: &MigrationService,
     source_library: &SourceLibrary,
     mappings: &[PathMapping],
     job_id: Uuid,
@@ -250,7 +250,7 @@ async fn resolve_media_target_paths(
 }
 
 async fn prepare_media_target<'a>(
-    state: &'a AppState,
+    state: &'a MigrationService,
     source_library: &SourceLibrary,
     source_server_id: &'a str,
     mappings: &'a [PathMapping],

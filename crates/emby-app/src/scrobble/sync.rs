@@ -12,7 +12,7 @@
 //!   actually succeeded, and omits `If-None-Match` on `force_full = true` and
 //!   on Push Diff reads.
 
-use crate::runtime::AppState;
+use super::ScrobbleContext;
 use chrono::{DateTime, Utc};
 use emby_core::concurrency::InflightGuard;
 use emby_db::DbResult;
@@ -59,7 +59,7 @@ fn claim_sync(
 }
 
 fn sync_request<'a>(
-    state: &'a AppState,
+    state: &'a ScrobbleContext,
     provider: ScrobbleProvider,
     account: &UserScrobbleAccountRow,
 ) -> ScrobbleRequestContext<'a> {
@@ -86,7 +86,7 @@ async fn sync_access(
 
 /// Imports watched states and resume progress for one `(user_id, provider)`.
 pub async fn import_user(
-    app_state: &AppState,
+    app_state: &ScrobbleContext,
     scrobble_state: &ScrobbleState,
     user_id: Uuid,
     provider: ScrobbleProvider,
@@ -543,7 +543,7 @@ impl ImportRun<'_> {
 /// Exports missing local watched movies/episodes (and optional Trakt Collection)
 /// to the remote provider via Diff + rate-limited 100-item chunks.
 pub async fn export_user(
-    app_state: &AppState,
+    app_state: &ScrobbleContext,
     scrobble_state: &ScrobbleState,
     user_id: Uuid,
     provider: ScrobbleProvider,
@@ -808,7 +808,7 @@ impl LibrarySyncBatch {
 /// Pull only categories needed by newly identified versions. No incremental
 /// cursors, conditional fetches or reverse unmarks. Return only unfinished work.
 pub async fn import_newly_identified_items(
-    app_state: &AppState,
+    app_state: &ScrobbleContext,
     scrobble_state: &ScrobbleState,
     batch: impl Into<LibrarySyncBatch>,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -845,7 +845,7 @@ trait LibraryImporter: Send {
 }
 
 struct PostScrapeImporter<'a> {
-    app: &'a AppState,
+    app: &'a ScrobbleContext,
     scrobble: &'a ScrobbleState,
 }
 
@@ -953,7 +953,7 @@ async fn import_for_single_account(
 }
 
 async fn import_newly_identified_for_account(
-    app_state: &AppState,
+    app_state: &ScrobbleContext,
     scrobble_state: &ScrobbleState,
     binding: LibraryAccount,
     version_ids: &mut Vec<i64>,
@@ -1179,7 +1179,7 @@ pub enum SyncDirection {
 }
 
 pub async fn run_scheduled_provider_sync(
-    app_state: &AppState,
+    app_state: &ScrobbleContext,
     scrobble_state: &ScrobbleState,
     provider: ScrobbleProvider,
     task_key: &str,

@@ -1,7 +1,7 @@
 use super::*;
 
 pub async fn generate_batch_covers(
-    state: &AppState,
+    state: &ImageStore,
     target_keys: Option<Vec<String>>,
     force: bool,
     cancel_rx: Option<watch::Receiver<bool>>,
@@ -68,7 +68,7 @@ fn select_batch_targets(
 }
 
 async fn process_single_batch_target(
-    state: &AppState,
+    state: &ImageStore,
     target: CoverTargetSummary,
     force: bool,
     cancel_rx: Option<&watch::Receiver<bool>>,
@@ -192,7 +192,7 @@ async fn process_single_batch_target(
 }
 
 async fn inspect_live_batch_guard(
-    state: &AppState,
+    state: &ImageStore,
     target: &CoverTargetSummary,
 ) -> AppResult<(CoverGeneratorConfig, bool, Option<String>, bool)> {
     let cfg = load_config(state).await?;

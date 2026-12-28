@@ -18,7 +18,8 @@ use super::supervisor::{
     TASK_COMPLETION_RETRY_DELAYS, retry_task_completion_write, run_scheduled_worker,
 };
 use super::{
-    REFRESH_LIBRARY_TASK_KEY, ScanHandle, ServerTaskHooks, TaskCommand, TaskScheduler, TaskService,
+    BackgroundTaskHooks, REFRESH_LIBRARY_TASK_KEY, ScanHandle, TaskCommand, TaskScheduler,
+    TaskService,
 };
 use crate::scrobble::ScrobbleState;
 
@@ -59,7 +60,7 @@ pub(super) async fn closed_lazy_task_service(
     let config = task_test_config(url.into());
     let (fs_tx, _fs_events) = mpsc::channel(1);
     let (state, _, _) = AppState::new(pool, config, fs_tx, None);
-    let (service, commands) = TaskService::channel(state.clone(), capacity);
+    let (service, commands) = TaskService::channel(state.task_context(), capacity);
     Ok((state, service, commands))
 }
 
@@ -73,7 +74,7 @@ async fn failed_cancellation_check_never_starts_library_scan() -> anyhow::Result
         }
     }
 
-    impl ServerTaskHooks for UnexpectedWorker {
+    impl BackgroundTaskHooks for UnexpectedWorker {
         fn detect_markers(&self) -> BoxFuture<'_, Result<(), String>> {
             panic!("unexpected marker detection")
         }
@@ -94,7 +95,7 @@ async fn failed_cancellation_check_never_starts_library_scan() -> anyhow::Result
         scrobble: Arc::new(ScrobbleState::new()),
     };
     let result = execution
-        .run(state.clone(), REFRESH_LIBRARY_TASK_KEY.into())
+        .run(state.task_context(), REFRESH_LIBRARY_TASK_KEY.into())
         .await;
     assert!(matches!(
         result,
@@ -111,7 +112,7 @@ async fn task_service_rejects_zero_capacity() {
         Ok(fixture) => fixture,
         Err(error) => panic!("failed to create task test state: {error}"),
     };
-    let _ = TaskService::channel(state, 0);
+    let _ = TaskService::channel(state.task_context(), 0);
 }
 
 #[test]

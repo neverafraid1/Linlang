@@ -325,7 +325,7 @@ impl CandidateIndex<'_> {
 /// 5. Trusted external `DeferredProviderKey` (ONLY when local DB has no match and canonical key is NOT `entity:*`)
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_media_batch(
-    state: &AppState,
+    state: &MigrationService,
     source_server_id: &str,
     descriptors: &[SourceMediaDescriptor],
     mappings: &[PathMapping],

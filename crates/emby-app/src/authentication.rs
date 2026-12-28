@@ -1,7 +1,7 @@
 //! Password authentication and issuance of an Emby session.
 use crate::{
     AppError,
-    runtime::{AppState, SessionCache},
+    runtime::{LibraryEvents, RuntimeConfigStore, SessionCache, SessionRegistry},
     user_helpers::{dummy_password_hash, verify_password},
 };
 use emby_core::{
@@ -15,6 +15,29 @@ use emby_db::{
 use serde_json::Value;
 use std::time::Duration;
 use uuid::Uuid;
+mod token;
+pub use token::{RequestDeviceInfo, TokenError, device_is_disabled};
+#[derive(Clone)]
+pub struct Accounts {
+    pub(crate) db: emby_db::PgPool,
+    pub(crate) runtime_config: std::sync::Arc<RuntimeConfigStore>,
+    pub(crate) events: LibraryEvents,
+    pub(crate) session_cache: SessionRegistry,
+    pub(crate) media_cache: emby_catalog::MediaReadCache,
+    authorization: emby_catalog::AuthorizationCache,
+}
+impl crate::runtime::AppState {
+    pub fn accounts(&self) -> Accounts {
+        Accounts {
+            db: self.db.clone(),
+            runtime_config: self.runtime_config.clone(),
+            events: self.library_events(),
+            session_cache: self.session_cache.clone(),
+            media_cache: self.media_cache.clone(),
+            authorization: self.authorization.clone(),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct LoginDeviceInfo {
@@ -90,8 +113,8 @@ impl From<emby_db::DbError> for LoginError {
 }
 
 impl LoginDeviceInfo {
-    fn emit(&self, state: &AppState, kind: UserWebhookKind, id: Option<Uuid>, name: &str) {
-        state.emit_webhook(WebhookEvent::User {
+    fn emit(&self, state: &Accounts, kind: UserWebhookKind, id: Option<Uuid>, name: &str) {
+        state.events.emit_webhook(WebhookEvent::User {
             kind,
             user_id: id,
             user_name: name.to_owned(),
@@ -124,7 +147,7 @@ pub async fn verify_password_off_thread(
 /// The transport supplies its IP limiter. ID-based login also checks the same
 /// account bucket as name-based login before any password verification.
 pub async fn authenticate(
-    state: &AppState,
+    state: &Accounts,
     identity: LoginIdentity,
     password: String,
     device: &LoginDeviceInfo,
@@ -212,7 +235,7 @@ fn validate_login(
 }
 
 async fn verify_and_issue(
-    state: &AppState,
+    state: &Accounts,
     account: &UserRow,
     password: String,
     device: &LoginDeviceInfo,
@@ -275,7 +298,7 @@ async fn verify_and_issue(
 }
 
 async fn publish_login(
-    state: &AppState,
+    state: &Accounts,
     user: &UserRow,
     device: &LoginDeviceInfo,
     session: &sessions::IssuedSession,

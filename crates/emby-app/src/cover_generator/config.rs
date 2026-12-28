@@ -1,6 +1,6 @@
 use super::*;
 
-pub async fn load_config(state: &AppState) -> AppResult<CoverGeneratorConfig> {
+pub async fn load_config(state: &ImageStore) -> AppResult<CoverGeneratorConfig> {
     let raw = emby_db::repo::settings::get(&state.db, COVER_GENERATOR_SETTING_KEY).await?;
     parse_persisted_config(raw.as_deref())
 }
@@ -26,7 +26,7 @@ pub(super) fn parse_persisted_config(raw: Option<&str>) -> AppResult<CoverGenera
 /// Re-read and validate under the row lock even if rendering started with a
 /// valid snapshot. A failed edit cannot replace the original settings.
 pub(super) async fn save_config(
-    state: &AppState,
+    state: &ImageStore,
     edit: impl FnOnce(&mut CoverGeneratorConfig) -> AppResult<bool>,
 ) -> AppResult<CoverGeneratorConfig> {
     let _guard = config_lock().lock().await;
@@ -47,7 +47,7 @@ pub(super) async fn save_config(
 }
 
 pub async fn update_config(
-    state: &AppState,
+    state: &ImageStore,
     req: UpdateCoverGeneratorConfigRequest,
 ) -> AppResult<CoverGeneratorConfig> {
     save_config(state, |cfg| {

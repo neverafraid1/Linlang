@@ -2,7 +2,7 @@
 //! batching, per-endpoint FIFO ordered HTTP delivery, retries, and ring log.
 
 use crate::error::AppResult;
-use crate::runtime::AppState;
+use crate::runtime::{LibraryEvents, RuntimeConfigStore};
 use chrono::Utc;
 use emby_core::webhook::{
     DeletedItemSummary, ItemUserDataWebhookKind, PlaybackWebhookKind, TaskWebhookKind,
@@ -192,21 +192,25 @@ struct ConfigSnapshot {
 }
 
 pub struct WebhookService {
+    pub(super) db: emby_db::PgPool,
+    pub(super) media_cache: emby_catalog::MediaReadCache,
+    runtime_config: Arc<RuntimeConfigStore>,
+    server_id: String,
+    events: LibraryEvents,
     configs: Arc<RwLock<ConfigSnapshot>>,
     deliveries: Arc<StdMutex<VecDeque<WebhookDeliveryRecord>>>,
     http_client: Arc<ProxyHttpClientCache>,
     auth_fail_seen: Arc<StdMutex<HashMap<String, Instant>>>,
 }
 
-impl Default for WebhookService {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl WebhookService {
-    pub fn new() -> Self {
+    pub fn new(state: &crate::runtime::AppState) -> Self {
         Self {
+            db: state.db.clone(),
+            runtime_config: state.runtime_config.clone(),
+            media_cache: state.media_cache.clone(),
+            server_id: state.config.server_id.clone(),
+            events: state.library_events(),
             configs: Arc::new(RwLock::new(ConfigSnapshot::default())),
             deliveries: Arc::new(StdMutex::new(VecDeque::with_capacity(
                 DELIVERY_LOG_CAPACITY,
@@ -216,32 +220,40 @@ impl WebhookService {
         }
     }
 
-    pub async fn reload(&self, state: &AppState) -> AppResult<()> {
-        let rows = emby_db::repo::notifications::list_enabled_webhooks(&state.db).await?;
-        let mut endpoints = HashMap::new();
-        let mut has_deleted = false;
-        for row in &rows {
-            if let Some(cfg) = WebhookConfig::from_row(row)
-                && validate_webhook_url(&cfg.url).is_ok()
-            {
-                if cfg.event_ids.contains("library.deleted") {
-                    has_deleted = true;
+    pub async fn reload(&self) -> AppResult<()> {
+        // If a newer reload published while this read was in flight, its
+        // snapshot may already include another edit. Read again before publishing.
+        loop {
+            let before = self.configs.read().await.generation;
+            let rows = emby_db::repo::notifications::list_enabled_webhooks(&self.db).await?;
+            let mut endpoints = HashMap::new();
+            let mut has_deleted = false;
+            for row in &rows {
+                if let Some(cfg) = WebhookConfig::from_row(row)
+                    && validate_webhook_url(&cfg.url).is_ok()
+                {
+                    if cfg.event_ids.contains("library.deleted") {
+                        has_deleted = true;
+                    }
+                    endpoints.insert(cfg.id, Arc::new(cfg));
                 }
-                endpoints.insert(cfg.id, Arc::new(cfg));
             }
+            let count = endpoints.len();
+            {
+                let mut guard = self.configs.write().await;
+                if guard.generation != before {
+                    continue;
+                }
+                guard.generation = guard.generation.wrapping_add(1).max(1);
+                guard.endpoints = endpoints;
+                self.events.set_deleted_webhook_subscribers(has_deleted);
+            }
+            debug!(
+                count,
+                has_deleted, "Reloaded enabled webhook configurations"
+            );
+            return Ok(());
         }
-        let count = endpoints.len();
-        {
-            let mut guard = self.configs.write().await;
-            guard.generation = guard.generation.wrapping_add(1).max(1);
-            guard.endpoints = endpoints;
-        }
-        state.set_deleted_webhook_subscribers(has_deleted);
-        debug!(
-            count,
-            has_deleted, "Reloaded enabled webhook configurations"
-        );
-        Ok(())
     }
 
     async fn active_configs_with_gen(&self) -> (u64, Vec<Arc<WebhookConfig>>) {
@@ -264,6 +276,12 @@ impl WebhookService {
         guard.endpoints.get(&endpoint_id).cloned()
     }
 
+    pub async fn sample(&self, multipart: bool) -> super::NotificationSampleInfo {
+        super::build_sample_payload(multipart, &current_server_name(self).await, &self.server_id)
+    }
+    pub fn notify_admin(&self, event: WebhookEvent) {
+        self.events.emit_webhook(event);
+    }
     pub fn deliveries(&self) -> Vec<WebhookDeliveryRecord> {
         let guard = self
             .deliveries
@@ -291,9 +309,9 @@ impl WebhookService {
         guard.push_front(record);
     }
 
-    async fn http_client(&self, state: &AppState) -> AppResult<reqwest::Client> {
+    async fn http_client(&self) -> AppResult<reqwest::Client> {
         self.http_client
-            .get_or_build(state, |builder| {
+            .get_or_build(&self.runtime_config, |builder| {
                 builder
                     .timeout(HTTP_TIMEOUT)
                     .redirect(reqwest::redirect::Policy::none())
@@ -304,7 +322,7 @@ impl WebhookService {
 
     /// Synchronously delivers a single `system.webhooktest` notification
     /// (without retries) and records the outcome in the delivery ring log.
-    pub async fn send_test(&self, state: &AppState, config: &WebhookConfig) -> WebhookTestResult {
+    pub(super) async fn send_test(&self, config: &WebhookConfig) -> WebhookTestResult {
         if let Err(err) = validate_webhook_url(&config.url) {
             return webhook_test_failure(err);
         }
@@ -312,13 +330,13 @@ impl WebhookService {
             return webhook_test_failure(err);
         }
 
-        let client = match self.http_client(state).await {
+        let client = match self.http_client().await {
             Ok(client) => client,
             Err(err) => return webhook_test_failure(err.to_string()),
         };
 
-        let server_name = current_server_name(state).await;
-        let payload = build_test_payload(&server_name, &state.config.server_id);
+        let server_name = current_server_name(self).await;
+        let payload = build_test_payload(&server_name, &self.server_id);
         let record = deliver_once(&client, config, &payload, false).await;
         let result = WebhookTestResult {
             ok: record.success,
@@ -359,12 +377,11 @@ impl WebhookService {
     /// - bounded global HTTP concurrency (`MAX_CONCURRENT_DELIVERIES`)
     pub fn spawn_dispatcher(
         self: Arc<Self>,
-        state: AppState,
         mut rx: mpsc::Receiver<WebhookEvent>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> JoinHandle<()> {
         tokio::spawn(async move {
-            if let Err(error) = self.reload(&state).await {
+            if let Err(error) = self.reload().await {
                 warn!(%error, "Failed to load initial webhook configurations");
             }
 
@@ -381,32 +398,32 @@ impl WebhookService {
                     _ = wait_for_shutdown(&mut shutdown_rx) => {
                         // Drain already-queued events quickly without blocking shutdown.
                         while let Ok(ev) = rx.try_recv() {
-                            self.handle_event(&state, ev, &mut pending_groups, &mut per_endpoint_queues).await;
+                            self.handle_event(ev, &mut pending_groups, &mut per_endpoint_queues).await;
                         }
                         if !pending_groups.is_empty() {
                             let all_keys: Vec<_> = pending_groups.keys().copied().collect();
                             for key in all_keys {
                                 if let Some(group) = pending_groups.remove(&key) {
-                                    self.flush_series_group(&state, group, &mut per_endpoint_queues).await;
+                                    self.flush_series_group(group, &mut per_endpoint_queues).await;
                                 }
                             }
                         }
                         let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-                        self.pump_deliveries(&state, &mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight_tasks, &mut inflight).await;
+                        self.pump_deliveries(&mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight_tasks, &mut inflight).await;
                         while !inflight.is_empty() {
                             match tokio::time::timeout_at(drain_deadline, inflight.join_next_with_id()).await {
                                 Ok(Some(Ok((task_id, (endpoint_id, record))))) => {
                                     inflight_tasks.remove(&task_id);
                                     inflight_endpoints.remove(&endpoint_id);
                                     self.record_delivery(record);
-                                    self.pump_deliveries(&state, &mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight_tasks, &mut inflight).await;
+                                    self.pump_deliveries(&mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight_tasks, &mut inflight).await;
                                 }
                                 Ok(Some(Err(error))) => {
                                     if let Some(endpoint_id) = inflight_tasks.remove(&error.id()) {
                                         inflight_endpoints.remove(&endpoint_id);
                                     }
                                     warn!(%error, "Webhook delivery task failed during shutdown drain");
-                                    self.pump_deliveries(&state, &mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight_tasks, &mut inflight).await;
+                                    self.pump_deliveries(&mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight_tasks, &mut inflight).await;
                                 }
                                 Ok(None) | Err(_) => break,
                             }
@@ -417,8 +434,8 @@ impl WebhookService {
                         let Some(event) = maybe_event else {
                             break;
                         };
-                        self.handle_event(&state, event, &mut pending_groups, &mut per_endpoint_queues).await;
-                        self.pump_deliveries(&state, &mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight_tasks, &mut inflight).await;
+                        self.handle_event(event, &mut pending_groups, &mut per_endpoint_queues).await;
+                        self.pump_deliveries(&mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight_tasks, &mut inflight).await;
                     }
                     _ = async {
                         if let Some(deadline) = next_deadline {
@@ -435,10 +452,10 @@ impl WebhookService {
                             .collect();
                         for key in due_keys {
                             if let Some(group) = pending_groups.remove(&key) {
-                                self.flush_series_group(&state, group, &mut per_endpoint_queues).await;
+                                self.flush_series_group(group, &mut per_endpoint_queues).await;
                             }
                         }
-                        self.pump_deliveries(&state, &mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight_tasks, &mut inflight).await;
+                        self.pump_deliveries(&mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight_tasks, &mut inflight).await;
                     }
                     Some(joined) = inflight.join_next_with_id(), if !inflight.is_empty() => {
                         match joined {
@@ -454,7 +471,7 @@ impl WebhookService {
                                 warn!(%error, "Webhook delivery worker task failed");
                             }
                         }
-                        self.pump_deliveries(&state, &mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight_tasks, &mut inflight).await;
+                        self.pump_deliveries(&mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight_tasks, &mut inflight).await;
                     }
                 }
             }
@@ -464,7 +481,6 @@ impl WebhookService {
 
     async fn pump_deliveries(
         &self,
-        state: &AppState,
         per_endpoint_queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
         inflight_endpoints: &mut HashSet<Uuid>,
         inflight_tasks: &mut HashMap<tokio::task::Id, Uuid>,
@@ -491,7 +507,7 @@ impl WebhookService {
                 continue;
             };
 
-            let client = match self.http_client(state).await {
+            let client = match self.http_client().await {
                 Ok(client) => client,
                 Err(error) => {
                     warn!(endpoint = %config.friendly_name, %error, "Skipping webhook delivery: HTTP client unavailable");
@@ -518,7 +534,6 @@ impl WebhookService {
 
     async fn handle_event(
         &self,
-        state: &AppState,
         event: WebhookEvent,
         pending_groups: &mut HashMap<(Uuid, i64, i64), PendingSeriesGroup>,
         per_endpoint_queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
@@ -527,8 +542,8 @@ impl WebhookService {
         if configs.is_empty() {
             return;
         }
-        let server_name = current_server_name(state).await;
-        let server_id = &state.config.server_id;
+        let server_name = current_server_name(self).await;
+        let server_id = &self.server_id;
 
         match event {
             WebhookEvent::LibraryNew {
@@ -536,7 +551,7 @@ impl WebhookService {
                 item_ids,
             } => {
                 enqueue_new_items(
-                    state,
+                    self,
                     library_id,
                     item_ids,
                     (config_gen, configs),
@@ -581,7 +596,7 @@ impl WebhookService {
                 media_source_id,
             } => {
                 enqueue_playback_event(
-                    state,
+                    self,
                     (config_gen, configs),
                     &server_name,
                     server_id,
@@ -608,7 +623,7 @@ impl WebhookService {
                 is_favorite,
             } => {
                 enqueue_user_data_event(
-                    state,
+                    self,
                     (config_gen, configs),
                     &server_name,
                     server_id,
@@ -748,7 +763,6 @@ impl WebhookService {
 
     async fn flush_series_group(
         &self,
-        state: &AppState,
         group: PendingSeriesGroup,
         per_endpoint_queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
     ) {
@@ -768,12 +782,12 @@ impl WebhookService {
             );
             return;
         }
-        let server_name = current_server_name(state).await;
-        let server_id = &state.config.server_id;
+        let server_name = current_server_name(self).await;
+        let server_id = &self.server_id;
 
         if group.item_ids.len() == 1 {
             if let Ok(Some(row)) =
-                emby_db::repo::items::get_by_id(&state.db, group.item_ids[0]).await
+                emby_db::repo::items::get_by_id(&self.db, group.item_ids[0]).await
             {
                 let payload = build_library_new_item_payload(&row, &server_name, server_id);
                 enqueue_single(
@@ -787,7 +801,7 @@ impl WebhookService {
         }
 
         let count = group.item_ids.len();
-        let series_row = emby_db::repo::items::get_by_id(&state.db, group.series_id)
+        let series_row = emby_db::repo::items::get_by_id(&self.db, group.series_id)
             .await
             .ok()
             .flatten();
@@ -810,7 +824,7 @@ impl WebhookService {
                 payload,
             );
         } else if let Ok(Some(first)) =
-            emby_db::repo::items::get_by_id(&state.db, group.item_ids[0]).await
+            emby_db::repo::items::get_by_id(&self.db, group.item_ids[0]).await
         {
             let payload = build_library_new_item_payload(&first, &server_name, server_id);
             enqueue_single(
@@ -825,7 +839,7 @@ impl WebhookService {
 
 #[allow(clippy::too_many_arguments)]
 async fn enqueue_playback_event(
-    state: &AppState,
+    state: &WebhookService,
     (config_gen, configs): (u64, Vec<Arc<WebhookConfig>>),
     server_name: &str,
     server_id: &str,
@@ -887,7 +901,7 @@ async fn enqueue_playback_event(
 
 #[allow(clippy::too_many_arguments)]
 async fn enqueue_user_data_event(
-    state: &AppState,
+    state: &WebhookService,
     (config_gen, configs): (u64, Vec<Arc<WebhookConfig>>),
     server_name: &str,
     server_id: &str,
@@ -933,7 +947,7 @@ async fn enqueue_user_data_event(
 }
 
 async fn enqueue_new_items(
-    state: &AppState,
+    state: &WebhookService,
     library_id: i64,
     item_ids: Vec<i64>,
     (config_gen, configs): (u64, Vec<Arc<WebhookConfig>>),
@@ -941,7 +955,7 @@ async fn enqueue_new_items(
     pending_groups: &mut HashMap<(Uuid, i64, i64), PendingSeriesGroup>,
     per_endpoint_queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
 ) {
-    let server_id = &state.config.server_id;
+    let server_id = &state.server_id;
     let matching: Vec<Arc<WebhookConfig>> = configs
         .into_iter()
         .filter(|c| c.matches_event("library.new", None, Some(library_id), None))
@@ -1091,7 +1105,7 @@ async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
     }
 }
 
-async fn current_server_name(state: &AppState) -> String {
+async fn current_server_name(state: &WebhookService) -> String {
     state
         .runtime_config
         .read()

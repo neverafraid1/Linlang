@@ -7,7 +7,7 @@
 //!
 //! Public endpoints (no auth required) are whitelisted.
 
-use crate::error::{ApiError, ApiResult};
+use crate::error::ApiError;
 use axum::{
     Json,
     body::Body,
@@ -16,10 +16,12 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+pub(crate) use emby_app::authentication::device_is_disabled;
+use emby_app::authentication::{Accounts, RequestDeviceInfo, TokenError};
+#[cfg(test)]
 use emby_app::runtime::AppState;
 use serde_json::json;
 use tracing::debug;
-use uuid::Uuid;
 
 /// Information about the authenticated user, injected into request extensions.
 #[derive(Debug, Clone)]
@@ -35,7 +37,7 @@ pub struct AuthenticatedUser {
 }
 
 /// Parsed Emby authorization header fields.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct EmbyAuthHeader {
     pub(crate) token: Option<String>,
     pub(crate) device_id: Option<String>,
@@ -221,33 +223,6 @@ pub(crate) fn header_value(headers: &HeaderMap, names: &[&str]) -> Option<String
     })
 }
 
-#[derive(Debug, Clone)]
-struct RequestDeviceInfo {
-    device_id: String,
-    client_name: Option<String>,
-    device_name: Option<String>,
-    version: Option<String>,
-    remote_end_point: Option<String>,
-    has_client_identity: bool,
-    has_client_endpoint: bool,
-}
-
-fn fnv1a64(seed: u64, input: &[u8]) -> u64 {
-    let mut hash = seed;
-    for byte in input {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100_0000_01b3);
-    }
-    hash
-}
-
-fn api_key_session_id(token: &str, device_id: &str) -> String {
-    let input = format!("linlang-api-key-session:{token}:{device_id}");
-    let first = fnv1a64(0xcbf2_9ce4_8422_2325, input.as_bytes());
-    let second = fnv1a64(0xaf63_bd4c_8601_b7df, input.as_bytes());
-    format!("{first:016x}{second:016x}")
-}
-
 /// Extract token from request (header or query param).
 #[cfg(test)]
 fn extract_token(req: &Request<Body>) -> Option<String> {
@@ -323,7 +298,10 @@ fn request_device_id(headers: &HeaderMap, header: &ParsedHeader) -> Option<Strin
 #[cfg(test)]
 fn extract_device_info(req: &Request<Body>, is_behind_proxy: bool) -> RequestDeviceInfo {
     extract_device_info_with_networks(
-        req,
+        req.headers(),
+        req.extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|ci| ci.0.ip()),
         is_behind_proxy,
         &[],
         parse_emby_auth_headers(req.headers()),
@@ -331,12 +309,12 @@ fn extract_device_info(req: &Request<Body>, is_behind_proxy: bool) -> RequestDev
 }
 
 fn extract_device_info_with_networks(
-    req: &Request<Body>,
+    headers: &HeaderMap,
+    peer_ip: Option<std::net::IpAddr>,
     is_behind_proxy: bool,
     local_networks: &[String],
     parsed: EmbyAuthHeader,
 ) -> RequestDeviceInfo {
-    let headers = req.headers();
     let header_device_id = header_value(headers, &["X-Emby-Device-Id", "X-MediaBrowser-Device-Id"]);
     let header_client = header_value(headers, &["X-Emby-Client", "X-MediaBrowser-Client"]);
     let header_device_name = header_value(
@@ -347,10 +325,6 @@ fn extract_device_info_with_networks(
         headers,
         &["X-Emby-Client-Version", "X-MediaBrowser-Client-Version"],
     );
-    let peer_ip = req
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|ci| ci.0.ip());
     let remote_end_point = crate::access::resolve_client_ip_with_networks(
         headers,
         peer_ip,
@@ -380,22 +354,6 @@ fn extract_device_info_with_networks(
         has_client_identity,
         has_client_endpoint,
     }
-}
-
-pub(crate) async fn device_is_disabled(state: &AppState, device_id: &str) -> ApiResult<bool> {
-    if device_id == "unknown" {
-        return Ok(false);
-    }
-    if let Some(disabled) = state.session_cache.cached_device_disabled(device_id).await {
-        return Ok(disabled);
-    }
-    let epoch = state.session_cache.auth_cache_epoch();
-    let disabled = emby_db::repo::devices::is_disabled(&state.db, device_id).await?;
-    state
-        .session_cache
-        .cache_device_disabled_if_current(device_id.to_string(), disabled, epoch)
-        .await;
-    Ok(disabled)
 }
 
 fn disabled_device_response() -> Response {
@@ -432,39 +390,8 @@ fn invalid_or_expired_access_token_response() -> Response {
     .into_response()
 }
 
-async fn upsert_device_info(
-    state: &AppState,
-    user_id: Uuid,
-    user_name: Option<&str>,
-    device: &RequestDeviceInfo,
-) -> ApiResult<()> {
-    if device.device_id == "unknown" {
-        return Ok(());
-    }
-    let user_id = (!user_id.is_nil()).then_some(user_id);
-    let options = match device.remote_end_point.as_deref() {
-        Some(ip) => json!({ "IpAddress": ip }),
-        None => json!({}),
-    };
-    emby_db::repo::devices::upsert_session_device(
-        &state.db,
-        &device.device_id,
-        device.device_name.as_deref(),
-        device.client_name.as_deref(),
-        device.version.as_deref(),
-        user_id,
-        user_name,
-        &options,
-        device.has_client_identity,
-        device.has_client_endpoint,
-    )
-    .await?;
-    Ok(())
-}
-
-/// Axum middleware function for authentication.
 pub async fn auth_middleware(
-    State(state): State<AppState>,
+    State(state): State<Accounts>,
     mut req: Request<Body>,
     next: Next,
 ) -> Response {
@@ -500,364 +427,55 @@ pub async fn auth_middleware(
 
     tracing::debug!(%path, "auth_middleware: authenticating request");
 
-    // Look up session in cache first (fast path).
-    // Multiple automation tools may share one API key with distinct `DeviceId`
-    // headers; look up the per-(token, device_id) API-key cache whenever the
-    // primary token slot holds a different device so steady-state multi-device
-    // API key traffic hits memory without thrashing PostgreSQL.
-    let cached = match state.session_cache.cached_session(&token).await {
-        Some(s) if s.is_api_key => {
-            let req_device_id =
-                request_device_id(req.headers(), &parsed).unwrap_or_else(|| "unknown".into());
-            if req_device_id == s.device_id {
-                Some(s)
-            } else {
-                state
-                    .session_cache
-                    .cached_api_key_session(&token, &req_device_id)
-                    .await
-            }
-        }
-        None => {
-            let req_device_id =
-                request_device_id(req.headers(), &parsed).unwrap_or_else(|| "unknown".into());
-            state
-                .session_cache
-                .cached_api_key_session(&token, &req_device_id)
-                .await
-        }
-        other => other,
-    };
-
-    if let Some(s) = cached {
-        let session_id = s.session_id;
-        let user_id = s.user_id;
-        let cached_user_name = s.user_name;
-        let is_admin = s.is_admin;
-        let is_api_key = s.is_api_key;
-        let device_id = s.device_id;
-        let cached_client = s.client_name;
-
-        match device_is_disabled(&state, &device_id).await {
-            Ok(true) => return disabled_device_response(),
-            Err(error) => return error.into_response(),
-            Ok(false) => {}
-        }
-
-        // A session is inserted only after its user and device policy have
-        // been checked. User policy changes evict all of that user's cached
-        // sessions, so the steady-state playback path needs no user query.
-        req.extensions_mut().insert(AuthenticatedUser {
-            user_id,
-            user_name: cached_user_name,
-            is_admin,
-            is_api_key,
-            device_id: device_id.clone(),
-            client_name: cached_client,
-            token: token.clone(),
-            session_id: session_id.clone(),
-        });
-
-        // The device was registered when the session entered the cache. Keep
-        // segment requests read/write-free and batch only session activity.
-        // Segment and image requests can arrive far faster than the 30-second
-        // activity flush. A full bounded queue only drops a duplicate touch;
-        // it must never backpressure media delivery or grow without bound.
-        if !is_api_key || device_id != "unknown" {
-            let _ = state.session_cache.activity_tx.try_send(session_id);
-        }
-
-        return next.run(req).await;
-    }
-
-    let auth_epoch = state.session_cache.auth_cache_epoch();
-    let parsed = parsed
-        .into_inner()
-        .unwrap_or_else(|| parse_emby_auth_headers(req.headers()));
-    match emby_db::repo::api_keys::get_by_key(&state.db, &token).await {
-        Ok(Some(key)) => {
-            authenticate_api_key(&state, req, next, token, key, auth_epoch, parsed).await
-        }
-        Ok(None) => authenticate_stored_session(&state, req, next, token, auth_epoch, parsed).await,
-        Err(error) => crate::ApiError::from(error).into_response(),
-    }
-}
-
-async fn authenticate_api_key(
-    state: &AppState,
-    mut req: Request<Body>,
-    next: Next,
-    token: String,
-    api_key: emby_db::models::ApiKeyRow,
-    auth_epoch: u64,
-    parsed: EmbyAuthHeader,
-) -> Response {
-    // API key auth — treat as admin if no user_id
-    let user_id = api_key.user_id.unwrap_or(uuid::Uuid::nil());
-    let user_row = if user_id.is_nil() {
-        None
-    } else {
-        match emby_db::repo::users::get_by_id(&state.db, user_id).await {
-            Ok(Some(user)) => Some(user),
-            Ok(None) => {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({
-                        "error_code": "Unauthorized",
-                        "message": "The API key user no longer exists."
-                    })),
-                )
-                    .into_response();
-            }
-            Err(error) => return crate::ApiError::from(error).into_response(),
-        }
-    };
-    if user_row.as_ref().is_some_and(user_is_disabled) {
-        return disabled_user_response();
-    }
-    let is_admin = user_id.is_nil()
-        || user_row
-            .as_ref()
-            .map(|u| {
-                u.policy
-                    .get("IsAdministrator")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false);
-    let (is_behind_proxy, local_networks) =
-        crate::access::client_network_settings_for_app_state(state)
-            .await
-            .unwrap_or((false, Vec::new()));
-    let mut request_device =
-        extract_device_info_with_networks(&req, is_behind_proxy, &local_networks, parsed);
-    let raw_req_device_id = request_device.device_id.clone();
-    if request_device.device_id == "unknown"
-        && let Some(reported_device_id) = api_key.reported_device_id.as_deref()
-    {
-        request_device.device_id = reported_device_id.to_string();
-    }
-    if request_device.client_name.is_none() {
-        request_device.client_name = Some(api_key.name.clone());
-    }
-    if request_device.device_name.is_none() {
-        request_device.device_name = api_key.device_name.clone();
-    }
-    if request_device.version.is_none() {
-        request_device.version = Some(api_key.app_version.clone());
-    }
-    if request_device.remote_end_point.is_none() && !api_key.ip_address.is_empty() {
-        request_device.remote_end_point = Some(api_key.ip_address.clone());
-    }
-    match device_is_disabled(state, &request_device.device_id).await {
-        Ok(true) => return disabled_device_response(),
-        Err(error) => return error.into_response(),
-        Ok(false) => {}
-    }
-    if user_row
-        .as_ref()
-        .is_some_and(|user| !user_policy_allows_device(&user.policy, &request_device.device_id))
-    {
-        return invalid_or_expired_access_token_response();
-    }
-    let user_name = user_row.as_ref().map(|row| row.name.as_str());
-    if let Err(error) = upsert_device_info(state, user_id, user_name, &request_device).await {
-        return error.into_response();
-    }
-    let session_id = api_key_session_id(&token, &request_device.device_id);
-    if request_device.device_id != "unknown"
-        && let Err(error) = emby_db::repo::sessions::insert(
-            &state.db,
-            &session_id,
-            (!user_id.is_nil()).then_some(user_id),
-            &request_device.device_id,
-            request_device.device_name.as_deref(),
-            request_device.client_name.as_deref(),
-            request_device.version.as_deref(),
-            request_device.version.as_deref(),
-            request_device.remote_end_point.as_deref(),
-            &json!({}),
-        )
-        .await
-    {
-        return crate::ApiError::from(error).into_response();
-    }
-    if let Err(error) = emby_db::repo::api_keys::touch_last_used(&state.db, &token).await {
-        return crate::ApiError::from(error).into_response();
-    }
-
-    let user_name_owned = user_name.map(str::to_owned);
-    let session_cache = emby_app::runtime::SessionCache {
-        session_id: session_id.clone(),
-        user_id,
-        user_name: user_name_owned.clone(),
-        device_id: request_device.device_id.clone(),
-        is_admin,
-        is_api_key: true,
-        client_name: request_device.client_name.clone(),
-        device_name: request_device.device_name.clone(),
-    };
-    state
-        .session_cache
-        .cache_session_if_current(&token, session_cache.clone(), auth_epoch)
-        .await;
-    state
-        .session_cache
-        .cache_api_key_session_if_current(
+    let headers = req.headers();
+    let peer_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let result = state
+        .authenticate_token(
             &token,
-            &request_device.device_id,
-            session_cache.clone(),
-            auth_epoch,
-        )
-        .await;
-    if raw_req_device_id != request_device.device_id {
-        state
-            .session_cache
-            .cache_api_key_session_if_current(&token, &raw_req_device_id, session_cache, auth_epoch)
-            .await;
-    }
-
-    req.extensions_mut().insert(AuthenticatedUser {
-        user_id,
-        user_name: user_name_owned,
-        is_admin,
-        is_api_key: true,
-        device_id: request_device.device_id,
-        client_name: request_device.client_name,
-        token,
-        session_id,
-    });
-
-    next.run(req).await
-}
-
-async fn authenticate_stored_session(
-    state: &AppState,
-    mut req: Request<Body>,
-    next: Next,
-    token: String,
-    auth_epoch: u64,
-    parsed: EmbyAuthHeader,
-) -> Response {
-    let session_row = match emby_db::repo::sessions::get_by_token(&state.db, &token).await {
-        Ok(Some(session)) if session.is_active => session,
-        Ok(_) => return invalid_or_expired_access_token_response(),
-        Err(error) => return crate::ApiError::from(error).into_response(),
-    };
-    let _ = state
-        .session_cache
-        .activity_tx
-        .try_send(session_row.id.clone());
-
-    // Load user to get admin status and device owner metadata.
-    let session_user_id = session_row.user_id.unwrap_or_else(uuid::Uuid::nil);
-    let user_row = match session_row.user_id {
-        Some(user_id) => match emby_db::repo::users::get_by_id(&state.db, user_id).await {
-            Ok(Some(user)) => Some(user),
-            Ok(None) => {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({
-                        "error_code": "Unauthorized",
-                        "message": "The session user no longer exists."
-                    })),
-                )
-                    .into_response();
-            }
-            Err(error) => return crate::ApiError::from(error).into_response(),
-        },
-        None => None,
-    };
-    if user_row.as_ref().is_some_and(user_is_disabled) {
-        return disabled_user_response();
-    }
-    if user_row
-        .as_ref()
-        .is_some_and(|user| !user_policy_allows_device(&user.policy, &session_row.device_id))
-    {
-        return invalid_or_expired_access_token_response();
-    }
-    match device_is_disabled(state, &session_row.device_id).await {
-        Ok(true) => return disabled_device_response(),
-        Err(error) => return error.into_response(),
-        Ok(false) => {}
-    }
-    let is_admin = user_row
-        .as_ref()
-        .map(|u| {
-            u.policy
-                .get("IsAdministrator")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        })
-        .unwrap_or(false);
-
-    let user_name_owned = user_row.as_ref().map(|row| row.name.clone());
-    // Cache the session
-    state
-        .session_cache
-        .cache_session_if_current(
-            &token,
-            emby_app::runtime::SessionCache {
-                session_id: session_row.id.clone(),
-                user_id: session_user_id,
-                user_name: user_name_owned.clone(),
-                device_id: session_row.device_id.clone(),
-                is_admin,
-                is_api_key: false,
-                client_name: session_row.client_name.clone(),
-                device_name: session_row.device_name.clone(),
+            || request_device_id(headers, &parsed),
+            |proxy, networks| {
+                let auth = parsed
+                    .get()
+                    .cloned()
+                    .unwrap_or_else(|| parse_emby_auth_headers(headers));
+                extract_device_info_with_networks(headers, peer_ip, proxy, networks, auth)
             },
-            auth_epoch,
         )
         .await;
-
-    let (is_behind_proxy, local_networks) =
-        crate::access::client_network_settings_for_app_state(state)
-            .await
-            .unwrap_or((false, Vec::new()));
-    let mut request_device =
-        extract_device_info_with_networks(&req, is_behind_proxy, &local_networks, parsed);
-    request_device.device_id = session_row.device_id.clone();
-    if request_device.client_name.is_none() {
-        request_device.client_name = session_row.client_name.clone();
-    }
-    if request_device.device_name.is_none() {
-        request_device.device_name = session_row.device_name.clone();
-    }
-    if request_device.version.is_none() {
-        request_device.version = session_row
-            .app_version
-            .clone()
-            .or_else(|| session_row.client_version.clone());
-    }
-    if request_device.remote_end_point.is_none() {
-        request_device.remote_end_point = session_row.remote_end_point.clone();
-    }
-    if let Err(error) = upsert_device_info(
-        state,
-        session_user_id,
-        user_row.as_ref().map(|row| row.name.as_str()),
-        &request_device,
-    )
-    .await
-    {
-        return error.into_response();
-    }
+    let session = match result {
+        Ok(session) => session,
+        Err(TokenError::DeviceDisabled) => return disabled_device_response(),
+        Err(TokenError::UserDisabled) => return disabled_user_response(),
+        Err(TokenError::Invalid) => return invalid_or_expired_access_token_response(),
+        Err(TokenError::Service(error)) => return ApiError::from(error).into_response(),
+        Err(reason @ (TokenError::MissingKeyOwner | TokenError::MissingSessionOwner)) => {
+            let message = if matches!(reason, TokenError::MissingKeyOwner) {
+                "The API key user no longer exists."
+            } else {
+                "The session user no longer exists."
+            };
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error_code":"Unauthorized","message":message})),
+            )
+                .into_response();
+        }
+    };
     req.extensions_mut().insert(AuthenticatedUser {
-        user_id: session_user_id,
-        user_name: user_name_owned,
-        is_admin,
-        is_api_key: false,
-        device_id: session_row.device_id,
-        client_name: session_row.client_name.or(request_device.client_name),
+        user_id: session.user_id,
+        user_name: session.user_name,
+        is_admin: session.is_admin,
+        is_api_key: session.is_api_key,
+        device_id: session.device_id,
+        client_name: session.client_name,
         token,
-        session_id: session_row.id,
+        session_id: session.session_id,
     });
-
     next.run(req).await
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -963,7 +581,10 @@ mod tests {
         let (state, _activity_rx, _progress_rx) = AppState::new(pool, config, fs_tx, None);
         let app = Router::new()
             .route("/Items", get(|| async { StatusCode::OK }))
-            .layer(middleware::from_fn_with_state(state, auth_middleware));
+            .layer(middleware::from_fn_with_state(
+                state.accounts(),
+                auth_middleware,
+            ));
 
         let token = "密钥测试令牌";
         let request = Request::builder()

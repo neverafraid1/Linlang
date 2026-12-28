@@ -17,7 +17,7 @@ pub(crate) async fn list_item_images(
     let Some(request_id) = parse_media_id(&id) else {
         return list_person_images(&state, auth.user_id, &id).await;
     };
-    if resolve_media_resource_kind_cached(&state.inner, request_id).await?
+    if resolve_media_resource_kind_cached(&state.resources(), request_id).await?
         == Some(MediaResourceKind::Person)
     {
         return list_person_images(&state, auth.user_id, &id).await;
@@ -217,7 +217,7 @@ pub(super) async fn serve_image(
         return serve_unresolved_item_image(state, user_id, id, include_body, &q, request_headers)
             .await;
     };
-    let kind = match resolve_media_resource_kind_cached(&state.inner, item_id).await {
+    let kind = match resolve_media_resource_kind_cached(&state.resources(), item_id).await {
         Ok(Some(MediaResourceKind::Person)) => {
             return serve_unresolved_item_image(
                 state,
@@ -435,7 +435,7 @@ impl ItemImageRequest<'_> {
         {
             StoredImageOutcome::Served(response) => Some(response),
             StoredImageOutcome::Missing => {
-                cleanup_missing_image_record(self.state, owner_type, img).await;
+                cleanup_missing_image_record(&self.state.image_store(), owner_type, img).await;
                 None
             }
         }

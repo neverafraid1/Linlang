@@ -526,7 +526,7 @@ pub(super) async fn download_remote_image(
     let download = async move {
         let _download_claim = download_claim;
         save_remote_image(&state, storage_type, storage_id, &image_type, None, &url).await?;
-        state.broadcast_image_change(item_id);
+        state.image_store().broadcast_image_change(item_id);
         Ok::<(), ApiError>(())
     };
     if query.wait {

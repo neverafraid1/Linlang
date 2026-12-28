@@ -329,12 +329,13 @@ async fn get_thumbnail_set(
         Ok(width) => width,
         Err(error) => return error.into_response(),
     };
-    let item = match crate::bif::accessible_bif_item(&state, auth.user_id, &id).await {
-        Ok(Some(item)) => item,
-        Ok(None) => return Json(json!({ "Thumbnails": [] })).into_response(),
-        Err(error) => return crate::ApiError::from(error).into_response(),
-    };
-    let thumbnails: Vec<_> = crate::bif::cached_bif_asset(&state.inner, &item, width)
+    let item =
+        match crate::bif::accessible_bif_item(&state.preview_assets(), auth.user_id, &id).await {
+            Ok(Some(item)) => item,
+            Ok(None) => return Json(json!({ "Thumbnails": [] })).into_response(),
+            Err(error) => return crate::ApiError::from(error).into_response(),
+        };
+    let thumbnails: Vec<_> = crate::bif::cached_bif_asset(&state.preview_assets(), &item, width)
         .await
         .into_iter()
         .flat_map(|asset| asset.manifest.thumbnails)
@@ -372,7 +373,7 @@ async fn get_similar_items(
     let user_id = user_id_from_query(&auth, q.user_id.as_deref())?;
     let uid = match parse_media_id(&id) {
         Some(uid) => {
-            if resolve_media_resource_kind_cached(&state.inner, uid).await?
+            if resolve_media_resource_kind_cached(&state.resources(), uid).await?
                 == Some(MediaResourceKind::Person)
             {
                 return Ok(Json(empty_items_value()));

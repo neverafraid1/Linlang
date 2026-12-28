@@ -819,11 +819,7 @@ fn postgres_dump_restore_and_automatic_rollback() {
         );
         settings::set(&pool, key, "before failure").await.unwrap();
         let (app, _, _) = AppState::new(pool, config, tokio::sync::mpsc::channel(1).0, None);
-        let state = BackupContext {
-            app,
-            status: Arc::default(),
-            server_control_tx: None,
-        };
+        let state = app.backups(Arc::default(), None);
         assert_corrupt_dump_fails_before_maintenance(&state, dir.path()).await;
         assert_data_only_restore_rolls_back(&state, &params, dir.path()).await;
 
@@ -838,21 +834,21 @@ fn postgres_dump_restore_and_automatic_rollback() {
 
 async fn assert_corrupt_dump_fails_before_maintenance(state: &BackupContext, root: &Path) {
     let staging = root.join("corrupt");
-    let backups = backups_dir(&state.app);
+    let backups = backups_dir(state);
     tokio::fs::create_dir_all(&backups).await.unwrap();
     tokio::fs::create_dir(&staging).await.unwrap();
     tokio::fs::write(staging.join("database.dump"), b"invalid")
         .await
         .unwrap();
     let name = "corrupt.tar.gz";
-    create_archive(&state.app.config, &staging, &backups.join(name))
+    create_archive(&state.config, &staging, &backups.join(name))
         .await
         .unwrap();
     let mut restart = false;
     let error = restore_backup(state, name, &mut restart).await.unwrap_err();
     assert!(matches!(error, AppError::ValidationError(message) if message.contains("dump")));
     assert!(!restart);
-    assert!(!state.app.db.is_closed());
+    assert!(!state.db.is_closed());
     let mut files = tokio::fs::read_dir(&backups).await.unwrap();
     while let Some(file) = files.next_entry().await.unwrap() {
         assert_eq!(file.file_name(), name);
@@ -872,13 +868,13 @@ async fn assert_data_only_restore_rolls_back(
     command.args(["--data-only", "--table=public.server_settings"]);
     run_command(&mut command, "pg_dump").await.unwrap();
     let name = "data-only.tar.gz";
-    let archive = backups_dir(&state.app).join(name);
-    create_archive(&state.app.config, &staging, &archive)
+    let archive = backups_dir(state).join(name);
+    create_archive(&state.config, &staging, &archive)
         .await
         .unwrap();
     let mut restart = false;
     let error = restore_backup(state, name, &mut restart).await.unwrap_err();
     assert!(error.to_string().contains("pg_restore exited"), "{error}");
-    assert!(state.app.db.is_closed());
+    assert!(state.db.is_closed());
     assert!(restart, "rollback failed: {error}");
 }

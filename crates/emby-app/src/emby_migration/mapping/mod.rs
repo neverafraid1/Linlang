@@ -434,7 +434,7 @@ fn find_existing_library_for_import<'a>(
 }
 
 pub(super) async fn upsert_imported_library(
-    state: &AppState,
+    state: &MigrationService,
     source: &SourceLibrary,
     paths: &[String],
     options: &Value,
@@ -522,7 +522,7 @@ pub(super) fn lookup_source_library_target(
 }
 
 pub(super) async fn imported_library_id_map(
-    state: &AppState,
+    state: &MigrationService,
     server_id: &str,
 ) -> AppResult<HashMap<String, i64>> {
     let mut result = HashMap::new();

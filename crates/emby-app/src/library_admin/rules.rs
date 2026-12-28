@@ -1,5 +1,5 @@
 //! Input parsing shared by virtual libraries and external charts.
-use crate::{ApiError, ApiResult};
+use crate::{AppError, AppResult};
 
 pub(crate) fn parse_positive_ids(values: &[String], field_name: &str) -> Result<Vec<i64>, String> {
     let mut ids = Vec::with_capacity(values.len());
@@ -31,7 +31,7 @@ pub(crate) fn resolve_overview_update(raw: Option<&str>) -> (Option<&str>, bool)
     }
 }
 
-pub(crate) fn parse_optional_adopt_collection_id(raw: Option<&str>) -> ApiResult<Option<i64>> {
+pub(crate) fn parse_optional_adopt_collection_id(raw: Option<&str>) -> AppResult<Option<i64>> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -40,7 +40,7 @@ pub(crate) fn parse_optional_adopt_collection_id(raw: Option<&str>) -> ApiResult
         .ok()
         .filter(|&id| id > 0)
         .ok_or_else(|| {
-            ApiError::ValidationError(format!("无效的合集 ID '{trimmed}'：必须为正整数"))
+            AppError::ValidationError(format!("无效的合集 ID '{trimmed}'：必须为正整数"))
         })?;
     Ok(Some(id))
 }

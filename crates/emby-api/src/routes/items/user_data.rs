@@ -65,7 +65,7 @@ pub(super) async fn resolve_favorite_resource(
     id: &str,
 ) -> ApiResult<FavoriteResource> {
     let item_id = parse_item_resource_id(id)?;
-    match resolve_media_resource_kind_cached(&state.inner, item_id).await? {
+    match resolve_media_resource_kind_cached(&state.resources(), item_id).await? {
         Some(MediaResourceKind::Person) => {
             let access =
                 crate::access::UserAccessContext::load(state.catalog_access(), user_id).await?;

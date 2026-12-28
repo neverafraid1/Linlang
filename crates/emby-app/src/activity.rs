@@ -1,8 +1,5 @@
 //! User and playback activity log shared by setup, account and session services.
-use crate::{
-    AppResult,
-    runtime::{AppState, RuntimeConfigStore},
-};
+use crate::{AppResult, authentication::Accounts, runtime::RuntimeConfigStore};
 use chrono::{Datelike, FixedOffset, Timelike, Weekday};
 use emby_core::webhook::{UserWebhookKind, WebhookEvent};
 use uuid::Uuid;
@@ -12,12 +9,12 @@ pub struct ActivityLog<'a> {
     runtime_config: &'a RuntimeConfigStore,
 }
 
-impl AppState {
+impl Accounts {
     pub fn activity_log(&self) -> ActivityLog<'_> {
         ActivityLog::new(&self.db, &self.runtime_config)
     }
     pub fn emit_user_change(&self, kind: UserWebhookKind, user_id: Uuid, user_name: String) {
-        self.emit_webhook(WebhookEvent::User {
+        self.events.emit_webhook(WebhookEvent::User {
             kind,
             user_id: Some(user_id),
             user_name,

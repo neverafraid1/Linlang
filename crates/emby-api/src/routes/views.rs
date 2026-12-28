@@ -293,7 +293,7 @@ async fn get_library_display_preferences(
 ) -> ApiResult<impl IntoResponse> {
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     require_user_view_scope(&auth, user_id)?;
-    let _ = ensure_system_boxsets_library_for_state(&state).await?;
+    let _ = ensure_system_boxsets_library_for_state(&state.library_admin()).await?;
     let configuration = user_configuration(&state, user_id).await?;
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let allowed: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
@@ -369,7 +369,7 @@ async fn update_library_display_preferences(
 ) -> ApiResult<impl IntoResponse> {
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     require_user_view_scope(&auth, user_id)?;
-    let _ = ensure_system_boxsets_library_for_state(&state).await?;
+    let _ = ensure_system_boxsets_library_for_state(&state.library_admin()).await?;
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let allowed: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
     let selected = parse_library_display_ids(body.ordered_views, "OrderedViews", &allowed)?;
@@ -442,7 +442,7 @@ async fn ordered_user_view_libraries(
     Vec<i64>,
     UserAccessContext,
 )> {
-    let _ = ensure_system_boxsets_library_for_state(state).await?;
+    let _ = ensure_system_boxsets_library_for_state(&state.library_admin()).await?;
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let configuration = user_configuration(state, user_id).await?;
     let allowed: HashSet<i64> = access.visible_library_ids.iter().copied().collect();

@@ -120,7 +120,7 @@ fn build_context(
 
 pub(crate) struct DeliveryState {
     db: emby_db::PgPool,
-    runtime_config: std::sync::Arc<emby_app::runtime::RuntimeConfigStore>,
+    accounts: emby_app::authentication::Accounts,
     direct_link: std::sync::Arc<emby_playback::direct_link::DirectLinkService>,
     clouddrive: std::sync::Arc<emby_clouddrive::CloudDriveService>,
 }
@@ -128,7 +128,7 @@ impl From<&ApiState> for DeliveryState {
     fn from(state: &ApiState) -> Self {
         Self {
             db: state.db.clone(),
-            runtime_config: state.runtime_config.clone(),
+            accounts: state.accounts(),
             direct_link: state.direct_link.clone(),
             clouddrive: state.clouddrive.clone(),
         }
@@ -166,13 +166,7 @@ async fn redirect_with_setting(
     }
     let peer = request.peer_ip();
     let wan_only = config.network_policy == DirectLinkNetworkPolicy::WanOnly;
-    let network = match resolve_client_network_checked(
-        &state.db,
-        &state.runtime_config,
-        request.headers,
-        peer,
-    )
-    .await
+    let network = match resolve_client_network_checked(&state.accounts, request.headers, peer).await
     {
         Ok((_, true)) if wan_only => return None,
         Ok(network) => network,

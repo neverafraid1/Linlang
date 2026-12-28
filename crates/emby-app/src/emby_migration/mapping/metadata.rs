@@ -116,7 +116,7 @@ pub(in crate::emby_migration) struct MetadataTarget {
 }
 
 pub(in crate::emby_migration) async fn import_source_item(
-    state: &AppState,
+    state: &MigrationService,
     source_item: &Value,
     target: MetadataTarget,
     mappings: &[PathMapping],

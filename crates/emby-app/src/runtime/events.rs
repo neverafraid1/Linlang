@@ -28,6 +28,10 @@ pub struct LibraryEvents {
     scrobble_active_users: Arc<DashMap<Uuid, crate::scrobble::PlaybackObserver>>,
 }
 impl LibraryEvents {
+    pub(crate) fn set_deleted_webhook_subscribers(&self, enabled: bool) {
+        self.webhook_has_deleted_subscribers
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
     pub fn has_any_active_scrobble_users(&self) -> bool {
         self.scrobble_tx.is_some() && !self.scrobble_active_users.is_empty()
     }
@@ -96,17 +100,6 @@ impl AppState {
         self
     }
 
-    pub fn broadcast_image_change(&self, item_id: i64) {
-        self.broadcast_ws(WsMessage {
-            message_type: "LibraryChanged".into(),
-            data: serde_json::json!({
-                "ItemsAdded": [], "ItemsRemoved": [], "ItemsUpdated": [item_id.to_string()],
-                "FoldersAddedTo": [], "FoldersRemovedFrom": [], "IsEmpty": false,
-            }),
-            message_id: uuid::Uuid::new_v4().to_string(),
-        });
-    }
-
     pub fn with_webhook_sender(
         mut self,
         webhook_tx: mpsc::Sender<emby_core::webhook::WebhookEvent>,
@@ -131,15 +124,15 @@ impl AppState {
         self
     }
 
-    pub fn sync_scrobble_active_users(&self, user_ids: impl IntoIterator<Item = Uuid>) {
-        let next: std::collections::HashSet<Uuid> = user_ids.into_iter().collect();
-        self.scrobble_active_users
-            .retain(|uid, _| next.contains(uid));
-        for uid in next {
-            self.scrobble_active_users.entry(uid).or_default();
+    pub fn scrobble_context(&self) -> crate::scrobble::ScrobbleContext {
+        crate::scrobble::ScrobbleContext {
+            db: self.db.clone(),
+            media_cache: self.media_cache.clone(),
+            authorization: self.authorization.clone(),
+            runtime_config: self.runtime_config.clone(),
+            scrobble_active_users: self.scrobble_active_users.clone(),
         }
     }
-
     pub fn has_active_scrobble_user(&self, user_id: Uuid) -> bool {
         self.scrobble_tx.is_some() && self.scrobble_active_users.contains_key(&user_id)
     }
@@ -160,8 +153,8 @@ impl AppState {
     }
 
     pub fn set_deleted_webhook_subscribers(&self, enabled: bool) {
-        self.webhook_has_deleted_subscribers
-            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        self.library_events()
+            .set_deleted_webhook_subscribers(enabled);
     }
 
     pub fn emit_webhook(&self, event: emby_core::webhook::WebhookEvent) {

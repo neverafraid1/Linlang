@@ -197,14 +197,14 @@ impl RemotePortrait {
         match result {
             ConditionalLocalImageUpdate::Updated(previous) => {
                 if let Some(old_path) = previous.filter(|old| old != &path) {
-                    remove_unreferenced_image_paths(state, &[old_path]).await;
+                    remove_unreferenced_image_paths(&state.image_store(), &[old_path]).await;
                 }
                 Ok(true)
             }
             ConditionalLocalImageUpdate::Stale => {
                 // Shared blobs are reclaimed by the pruner after its grace
                 // period. Never unlink a path another writer may be adopting.
-                remove_unreferenced_image_paths(state, &[path]).await;
+                remove_unreferenced_image_paths(&state.image_store(), &[path]).await;
                 Ok(false)
             }
         }

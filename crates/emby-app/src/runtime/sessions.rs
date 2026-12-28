@@ -723,6 +723,25 @@ impl AppState {
             .await;
     }
 
+    pub fn caches(&self) -> CacheInvalidation {
+        CacheInvalidation {
+            session_cache: self.session_cache.clone(),
+            authorization: self.authorization.clone(),
+            media_cache: self.media_cache.clone(),
+            runtime_config: self.runtime_config.clone(),
+            redis: self.redis.clone(),
+        }
+    }
+}
+#[derive(Clone)]
+pub struct CacheInvalidation {
+    session_cache: SessionRegistry,
+    authorization: emby_catalog::AuthorizationCache,
+    media_cache: emby_catalog::MediaReadCache,
+    runtime_config: Arc<RuntimeConfigStore>,
+    redis: Option<RedisCache>,
+}
+impl CacheInvalidation {
     pub async fn invalidate_all_caches(&self) -> Result<(), RedisCacheError> {
         self.session_cache.clear_local();
         self.authorization

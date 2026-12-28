@@ -2,7 +2,7 @@ use super::*;
 
 #[derive(Clone, Copy)]
 pub(super) struct ImportContext<'a> {
-    pub(super) state: &'a AppState,
+    pub(super) state: &'a MigrationService,
     pub(super) source: &'a SourceEmby,
     pub(super) source_server_id: &'a str,
     pub(super) mappings: &'a [PathMapping],
@@ -52,7 +52,7 @@ async fn finish_cancelled(reporter: &mut ProgressReporter<'_>, reason: CancelRea
 }
 
 async fn begin_import_job(
-    state: &AppState,
+    state: &MigrationService,
     job_id: Uuid,
     cancel_rx: &ImportCancellation,
     reporter: &mut ProgressReporter<'_>,
@@ -93,7 +93,7 @@ async fn begin_import_job(
 }
 
 pub(super) async fn run_import_job(
-    state: AppState,
+    state: MigrationService,
     source: SourceEmby,
     request: MigrationRequest,
     mappings: Vec<PathMapping>,
@@ -154,7 +154,7 @@ async fn import_preview(
             return None;
         }
     };
-    let own_id = &reporter.state.config.server_id;
+    let own_id = &reporter.state.server_id;
     if let Err(error) = reject_self_source_server(&source_preview.server_id, own_id) {
         reporter.fail(error.to_string()).await;
         return None;
@@ -184,7 +184,7 @@ struct PreparedImportJob<'a> {
 }
 
 async fn validate_import_job_selection<'a>(
-    state: &AppState,
+    state: &MigrationService,
     source_preview: &'a MigrationPreview,
     request: &MigrationRequest,
     reporter: &mut ProgressReporter<'_>,
@@ -228,7 +228,7 @@ async fn validate_import_job_selection<'a>(
 }
 
 async fn prepare_import_job<'a>(
-    state: &AppState,
+    state: &MigrationService,
     source_preview: &'a MigrationPreview,
     request: &MigrationRequest,
     job_id: Uuid,
@@ -290,7 +290,7 @@ async fn prepare_import_job<'a>(
     })
 }
 
-async fn finish_import_job(state: &AppState, reporter: &mut ProgressReporter<'_>) {
+async fn finish_import_job(state: &MigrationService, reporter: &mut ProgressReporter<'_>) {
     state.invalidate_all_visible_library_ids().await;
     state.media_cache.invalidate_media_read_cache().await;
     reporter.progress.phase = "complete".into();
@@ -313,7 +313,7 @@ async fn finish_import_job(state: &AppState, reporter: &mut ProgressReporter<'_>
 }
 
 async fn execute_import_job(
-    state: &AppState,
+    state: &MigrationService,
     source: &SourceEmby,
     request: &MigrationRequest,
     mappings: &[PathMapping],

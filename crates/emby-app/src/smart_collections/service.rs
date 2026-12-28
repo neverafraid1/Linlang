@@ -3,7 +3,7 @@ use super::sync::{
     evaluate_smart_collection_matched_ids, lock_smart_collection_sync,
     parse_smart_collection_config, sync_smart_collection_members_locked,
 };
-use crate::{AppError, AppResult, runtime::AppState};
+use crate::{AppError, AppResult, library_admin::LibraryAdmin};
 use emby_catalog::library_admin::{
     CollectionDestination, CollectionRule, LibraryAdminService, LibraryDeleteIntent,
     validate_source_libraries,
@@ -47,7 +47,7 @@ pub enum RuleAction<'a> {
 
 /// Updates use the loaded snapshot to preserve the original output mode and
 /// let the transaction reject a rule changed during evaluation.
-pub async fn load(state: &AppState, id: i64) -> AppResult<RuleTarget> {
+pub async fn load(state: &LibraryAdmin, id: i64) -> AppResult<RuleTarget> {
     if let Some(library) = libraries::get_by_id(&state.db, id).await? {
         if library.virtual_library_config()?.is_none() {
             return Err(AppError::ValidationError("目标媒体库不是虚拟媒体库".into()));
@@ -67,7 +67,7 @@ pub async fn load(state: &AppState, id: i64) -> AppResult<RuleTarget> {
 
 /// Delete returns the removed snapshot. Sync always reads the current rule
 /// under the same per-collection guard as publication and conversion.
-pub async fn execute(state: &AppState, action: RuleAction<'_>) -> AppResult<RuleTarget> {
+pub async fn execute(state: &LibraryAdmin, action: RuleAction<'_>) -> AppResult<RuleTarget> {
     match action {
         RuleAction::Save {
             existing,
@@ -135,7 +135,7 @@ pub(super) async fn sync_rule(
 }
 
 async fn save_library(
-    state: &AppState,
+    state: &LibraryAdmin,
     existing: Option<&RuleTarget>,
     input: RuleInput<'_>,
 ) -> AppResult<RuleTarget> {
@@ -170,7 +170,6 @@ async fn save_library(
             .media_cache
             .cache_media_resource_kind(id, MediaResourceKind::Library);
         state.invalidate_all_visible_library_ids().await;
-        state.media_cache.invalidate_media_read_cache().await;
         return libraries::get_by_id(&state.db, id)
             .await?
             .map(RuleTarget::VirtualLibrary)
@@ -179,12 +178,11 @@ async fn save_library(
             });
     };
     state.invalidate_all_visible_library_ids().await;
-    state.media_cache.invalidate_media_read_cache().await;
     Ok(RuleTarget::VirtualLibrary(library))
 }
 
 async fn save_collection(
-    state: &AppState,
+    state: &LibraryAdmin,
     existing: Option<&RuleTarget>,
     input: RuleInput<'_>,
     adopt: Option<i64>,
@@ -235,8 +233,8 @@ async fn reload_collection(pool: &emby_db::PgPool, id: i64) -> AppResult<RuleTar
         .ok_or_else(|| AppError::NotFound(format!("Smart collection {id} not found")))
 }
 
-async fn collection_removed(state: &AppState, id: i64, images: &[String]) {
+async fn collection_removed(state: &LibraryAdmin, id: i64, images: &[String]) {
     state.media_cache.invalidate_media_resource_kind(id);
     state.media_cache.invalidate_media_read_cache().await;
-    crate::image_store::remove_unreferenced_image_paths(state, images).await;
+    crate::image_store::remove_unreferenced_image_paths(&state.images, images).await;
 }

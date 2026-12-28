@@ -1,7 +1,7 @@
 use super::*;
 
 pub async fn list_targets(
-    state: &AppState,
+    state: &ImageStore,
     cfg: &CoverGeneratorConfig,
 ) -> AppResult<Vec<CoverTargetSummary>> {
     let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
@@ -97,7 +97,7 @@ pub(super) fn build_target_summary(
 }
 
 pub async fn resolve_target_descriptor(
-    state: &AppState,
+    state: &ImageStore,
     raw_target_key: &str,
 ) -> AppResult<TargetDescriptor> {
     let (kind, id) = parse_target_key_checked(raw_target_key)?;

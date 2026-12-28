@@ -1,5 +1,5 @@
 //! Device authorization, polling backoff, and revocation.
-use crate::runtime::AppState;
+use super::ScrobbleContext;
 use dashmap::mapref::entry::Entry;
 use emby_dto::admin::ScrobbleDevicePollStatus as PollStatus;
 use reqwest::StatusCode;
@@ -48,7 +48,7 @@ impl ScrobbleClient {
 
     pub async fn start_device_flow(
         &self,
-        state: &AppState,
+        state: &ScrobbleContext,
         user_id: Uuid,
         provider: ScrobbleProvider,
     ) -> Result<DeviceCodeStartDto, ScrobbleClientError> {
@@ -135,7 +135,7 @@ impl ScrobbleClient {
 
     pub async fn poll_device_flow(
         &self,
-        state: &AppState,
+        state: &ScrobbleContext,
         user_id: Uuid,
         provider: ScrobbleProvider,
     ) -> Result<DevicePollResultDto, ScrobbleClientError> {
@@ -324,7 +324,7 @@ impl ScrobbleClient {
     /// Best-effort token revocation on disconnect (errors are logged, never block disconnect).
     pub async fn revoke_token_best_effort(
         &self,
-        state: &AppState,
+        state: &ScrobbleContext,
         provider: ScrobbleProvider,
         access_token: &str,
     ) {
@@ -370,7 +370,7 @@ impl ScrobbleClient {
 
     async fn fetch_username_with_token(
         &self,
-        state: &AppState,
+        state: &ScrobbleContext,
         provider: ScrobbleProvider,
         access_token: &str,
     ) -> Result<Option<String>, ScrobbleClientError> {

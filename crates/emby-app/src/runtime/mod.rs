@@ -245,6 +245,7 @@ pub struct AppState {
     pub budget: ResourceBudget,
     pub indexing: IndexingState,
     pub jobs: JobRuntime,
+    pub(crate) import_permit: Arc<tokio::sync::Semaphore>,
     pub providers: emby_metadata::provider::ProviderResources,
 
     /// Shared with runtime_config so scanner recovery and administrative saves
@@ -307,15 +308,18 @@ impl AppState {
         }
     }
 
-    /// Publish deletion only after the catalog transaction has committed.
-    pub async fn library_removed(&self, removed: emby_catalog::library_admin::DeletedLibrary) {
-        self.media_cache.invalidate_media_resource_kind(removed.id);
-        self.invalidate_all_visible_library_ids().await;
-        self.media_cache.invalidate_media_read_cache().await;
-        self.indexing.notify_library_watchers();
-        crate::image_store::remove_unreferenced_image_paths(self, &removed.image_paths).await;
+    pub fn library_admin(&self) -> crate::library_admin::LibraryAdmin {
+        crate::library_admin::LibraryAdmin {
+            db: self.db.clone(),
+            authorization: self.authorization.clone(),
+            media_cache: self.media_cache.clone(),
+            images: self.image_store(),
+            indexing: self.indexing.clone(),
+            runtime_config: self.runtime_config.clone(),
+            providers: self.providers.clone(),
+            server_id: self.config.server_id.clone(),
+        }
     }
-
     pub fn new(
         db: PgPool,
         config: AppConfig,
@@ -379,6 +383,7 @@ impl AppState {
                 scrape_queue_notify: Arc::new(Notify::new()),
             },
             jobs: JobRuntime::default(),
+            import_permit: Arc::new(tokio::sync::Semaphore::new(1)),
             db,
             search_index_rebuild_running: Arc::new(AtomicBool::new(false)),
             config,

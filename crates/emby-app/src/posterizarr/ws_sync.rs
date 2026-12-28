@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::error::AppResult;
-use crate::runtime::AppState;
+use crate::image_store::ImageStore;
 use emby_db::{
     models::{LibraryRow, MediaItemRow},
     repo::{
@@ -204,7 +204,7 @@ fn media_type_for_item(item_type: &str) -> Option<MediaType> {
     }
 }
 
-async fn resolve(state: &AppState, event: &Event) -> AppResult<Option<Target>> {
+async fn resolve(state: &ImageStore, event: &Event) -> AppResult<Option<Target>> {
     let folder = folder_basename(&event.folder_name);
     let title = strip_provider_id_tags(folder);
     let ids = extract_provider_ids_from_text(folder);
@@ -260,7 +260,7 @@ async fn resolve(state: &AppState, event: &Event) -> AppResult<Option<Target>> {
     Ok(None)
 }
 
-async fn resolve_asset_ids(state: &AppState, event: &Event, target: &Target) -> AssetIds {
+async fn resolve_asset_ids(state: &ImageStore, event: &Event, target: &Target) -> AssetIds {
     let folder = folder_basename(&event.folder_name);
     let extracted = extract_provider_ids_from_text(folder);
     let mut tmdb = extracted
@@ -373,7 +373,7 @@ fn is_item_artwork_locked(row: &MediaItemRow) -> bool {
 }
 
 async fn apply(
-    state: &AppState,
+    state: &ImageStore,
     service: &PosterizarrService,
     cfg: &Arc<PosterizarrConfig>,
     fetcher: &PosterizarrImageFetcher,
@@ -455,7 +455,7 @@ async fn apply(
 }
 
 async fn session(
-    state: &AppState,
+    state: &ImageStore,
     service: &PosterizarrService,
     config: &Arc<PosterizarrConfig>,
 ) -> Result<(), &'static str> {
@@ -520,7 +520,7 @@ async fn session(
 }
 
 async fn connect_loop(
-    state: &AppState,
+    state: &ImageStore,
     service: &PosterizarrService,
     config: Arc<PosterizarrConfig>,
 ) {
@@ -541,7 +541,7 @@ async fn connect_loop(
 }
 
 pub async fn run(
-    state: AppState,
+    state: ImageStore,
     service: Arc<PosterizarrService>,
     mut stop: watch::Receiver<bool>,
 ) {

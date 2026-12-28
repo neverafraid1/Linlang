@@ -1,16 +1,5 @@
 //! Admin CRUD, sync and presets for external lists.
-
-mod admin;
-use admin::*;
-use std::collections::{HashMap, HashSet};
-
-use crate::access::require_admin;
-use crate::catalog::rules::{
-    parse_optional_adopt_collection_id, parse_positive_ids, resolve_overview_update,
-};
-use crate::error::{ApiError, ApiResult};
-use crate::middleware::auth::AuthenticatedUser;
-use crate::state::ApiState;
+use crate::{access::require_admin, error::ApiResult, middleware::auth::AuthenticatedUser};
 use axum::{
     Json, Router,
     extract::{Extension, Path, Query, State},
@@ -18,22 +7,16 @@ use axum::{
     response::IntoResponse,
     routing::{get, post, put},
 };
-use emby_app::external_lists::{normalize_trakt_list_source, validate_trakt_chart_collection_type};
-use emby_catalog::presentation::emby_date;
-use emby_core::virtual_library::VirtualLibraryConfig;
-use emby_db::models::ExternalListRow;
-use emby_dto::admin::{
-    CreateExternalListRequest, ExternalListDto, ExternalListListResponse,
-    ExternalListOutputModeDto, ExternalListPresetDto, ExternalListPresetsResponse,
-    ExternalListProviderDto, ExternalListSyncResponse, UpdateExternalListRequest,
-};
+use emby_app::library_admin::{LibraryAdmin, lists as admin};
 use serde::Deserialize;
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+pub(super) struct DeleteExternalListQuery {
+    #[serde(alias = "deleteTarget", alias = "delete_target")]
+    delete_target: Option<bool>,
+}
 
-const MAX_PINNED_ITEMS: usize = 100;
-const MAX_ITEMS_CAP: i32 = 500;
-const MAX_REFRESH_HOURS: i32 = 720;
-
-pub fn router() -> Router<ApiState> {
+pub fn router() -> Router<LibraryAdmin> {
     Router::new()
         .route(
             "/Linlang/ExternalLists",
@@ -52,6 +35,60 @@ pub fn router() -> Router<ApiState> {
             post(sync_external_list_handler),
         )
 }
+async fn list_external_lists(
+    State(state): State<LibraryAdmin>,
+    Extension(auth): Extension<AuthenticatedUser>,
+) -> ApiResult<Json<ExternalListListResponse>> {
+    require_admin(&auth)?;
+    Ok(Json(admin::list_external_lists(&state).await?))
+}
+async fn create_external_list(
+    State(state): State<LibraryAdmin>,
+    Extension(auth): Extension<AuthenticatedUser>,
+    Json(body): Json<CreateExternalListRequest>,
+) -> ApiResult<Json<ExternalListDto>> {
+    require_admin(&auth)?;
+    Ok(Json(admin::create_external_list(&state, body).await?))
+}
+async fn update_external_list(
+    State(state): State<LibraryAdmin>,
+    Extension(auth): Extension<AuthenticatedUser>,
+    Path(id_str): Path<String>,
+    Json(body): Json<UpdateExternalListRequest>,
+) -> ApiResult<Json<ExternalListDto>> {
+    require_admin(&auth)?;
+    Ok(Json(
+        admin::update_external_list(&state, id_str, body).await?,
+    ))
+}
+async fn delete_external_list(
+    State(state): State<LibraryAdmin>,
+    Extension(auth): Extension<AuthenticatedUser>,
+    Path(id_str): Path<String>,
+    Query(q): Query<DeleteExternalListQuery>,
+) -> ApiResult<impl IntoResponse> {
+    require_admin(&auth)?;
+    admin::delete_external_list(&state, id_str, q.delete_target.unwrap_or(true)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn sync_external_list_handler(
+    State(state): State<LibraryAdmin>,
+    Extension(auth): Extension<AuthenticatedUser>,
+    Path(id_str): Path<String>,
+) -> ApiResult<Json<ExternalListSyncResponse>> {
+    require_admin(&auth)?;
+    Ok(Json(
+        admin::sync_external_list_handler(&state, id_str).await?,
+    ))
+}
+async fn get_external_list_presets(
+    Extension(auth): Extension<AuthenticatedUser>,
+) -> ApiResult<Json<ExternalListPresetsResponse>> {
+    require_admin(&auth)?;
+    Ok(Json(admin::get_external_list_presets()?))
+}
 
-#[cfg(test)]
-mod tests;
+use emby_dto::admin::{
+    CreateExternalListRequest, ExternalListDto, ExternalListListResponse,
+    ExternalListPresetsResponse, ExternalListSyncResponse, UpdateExternalListRequest,
+};

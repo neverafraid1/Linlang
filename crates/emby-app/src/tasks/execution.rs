@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
+use super::TaskContext;
 use crate::error::{AppError, AppResult};
-use crate::runtime::AppState;
 use crate::runtime::TaskCancellationGuard;
 use emby_db::repo::tasks;
 use futures_util::future::BoxFuture;
@@ -21,7 +21,7 @@ pub trait ScanHandle: Send + Sync {
     ) -> BoxFuture<'_, Result<(), String>>;
 }
 
-pub trait ServerTaskHooks: Send + Sync {
+pub trait BackgroundTaskHooks: Send + Sync {
     fn detect_markers(&self) -> BoxFuture<'_, Result<(), String>>;
     fn refresh_chapter_images(&self) -> BoxFuture<'_, Result<(), String>>;
     fn refresh_recent_episodes(&self) -> BoxFuture<'_, Result<(), String>>;
@@ -30,12 +30,12 @@ pub trait ServerTaskHooks: Send + Sync {
 #[derive(Clone)]
 pub(super) struct TaskExecution {
     pub scan: Arc<dyn ScanHandle>,
-    pub hooks: Arc<dyn ServerTaskHooks>,
+    pub hooks: Arc<dyn BackgroundTaskHooks>,
     pub scrobble: Arc<ScrobbleState>,
 }
 
 impl TaskExecution {
-    pub(super) async fn run(self, state: AppState, key: String) -> Result<(), String> {
+    pub(super) async fn run(self, state: TaskContext, key: String) -> Result<(), String> {
         let key = key.as_str();
         let (provider, direction) = match key {
             super::REFRESH_LIBRARY_TASK_KEY => {
@@ -76,7 +76,7 @@ impl TaskExecution {
             return Ok(());
         };
         run_scheduled_provider_sync(
-            &state,
+            &state.scrobble,
             &self.scrobble,
             provider,
             key,
@@ -88,7 +88,7 @@ impl TaskExecution {
 }
 
 async fn register_task_unless_cancelling(
-    state: &AppState,
+    state: &TaskContext,
     key: &str,
 ) -> AppResult<Option<(watch::Receiver<bool>, TaskCancellationGuard)>> {
     let registration = state.jobs.register_task_cancellation(key);
@@ -102,7 +102,10 @@ fn cancellation_check_error(err: AppError) -> String {
     format!("Failed to check scheduled task cancellation state: {err}")
 }
 
-async fn run_refresh_external_lists_task(state: &AppState, task_key: &str) -> Result<(), String> {
+async fn run_refresh_external_lists_task(
+    state: &TaskContext,
+    task_key: &str,
+) -> Result<(), String> {
     let Some((cancel_rx, _cancel_guard)) = register_task_unless_cancelling(state, task_key)
         .await
         .map_err(cancellation_check_error)?
@@ -110,14 +113,17 @@ async fn run_refresh_external_lists_task(state: &AppState, task_key: &str) -> Re
         return Ok(());
     };
     let (succeeded, failed) =
-        crate::external_lists::sync_due_external_lists_cancelable(state, Some(&cancel_rx))
+        crate::external_lists::sync_due_external_lists_cancelable(&state.library, Some(&cancel_rx))
             .await
             .map_err(|err| format!("Failed to sync due external lists: {err}"))?;
     if *cancel_rx.borrow() {
         return Ok(());
     }
-    match crate::smart_collections::refresh_all_smart_collections(&state.db, &state.media_cache)
-        .await
+    match crate::smart_collections::refresh_all_smart_collections(
+        &state.db,
+        &state.library.media_cache,
+    )
+    .await
     {
         Ok(refreshed) if refreshed > 0 => {
             info!(
@@ -139,7 +145,10 @@ async fn run_refresh_external_lists_task(state: &AppState, task_key: &str) -> Re
     Ok(())
 }
 
-async fn run_refresh_library_covers_task(state: &AppState, task_key: &str) -> Result<(), String> {
+async fn run_refresh_library_covers_task(
+    state: &TaskContext,
+    task_key: &str,
+) -> Result<(), String> {
     let Some((cancel_rx, _cancel_guard)) = register_task_unless_cancelling(state, task_key)
         .await
         .map_err(cancellation_check_error)?
@@ -147,7 +156,7 @@ async fn run_refresh_library_covers_task(state: &AppState, task_key: &str) -> Re
         return Ok(());
     };
     let outcome = crate::cover_generator::generate_batch_covers(
-        state,
+        &state.library.images,
         None,
         false,
         Some(cancel_rx.clone()),
@@ -184,7 +193,7 @@ async fn run_refresh_library_covers_task(state: &AppState, task_key: &str) -> Re
 }
 
 pub(super) async fn prune_playback_history(
-    task_state: &AppState,
+    task_state: &TaskContext,
     task_key: &str,
 ) -> Result<(), String> {
     let Some((cancel_rx, _cancel_guard)) = register_task_unless_cancelling(task_state, task_key)

@@ -6,9 +6,9 @@ use std::{
 };
 
 use crate::error::{AppError, AppResult};
-use crate::runtime::AppState;
 use dashmap::DashMap;
 use emby_core::posterizarr::PosterizarrDispatchEvent;
+use emby_db::PgPool;
 use emby_db::{
     models::MediaItemRow,
     repo::{items, libraries},
@@ -229,7 +229,7 @@ impl DispatchLoop {
 
     async fn handle_event(
         &mut self,
-        state: &AppState,
+        pool: &PgPool,
         service: &PosterizarrService,
         stop: &mut watch::Receiver<bool>,
         event: PosterizarrDispatchEvent,
@@ -242,7 +242,7 @@ impl DispatchLoop {
         }
         let mut plan = tokio::select! {
             _ = stop.changed() => return false,
-            res = payload(state, &event, cfg.dispatch_episodes) => match res {
+            res = payload(pool, &event, cfg.dispatch_episodes) => match res {
                 Ok(plan) => plan,
                 Err(_) => {
                     service.record(
@@ -273,7 +273,7 @@ impl DispatchLoop {
                     &mut self.rx,
                     &self.seen,
                     start,
-                    |candidate| async move { payload(state, &candidate, true).await },
+                    |candidate| async move { payload(pool, &candidate, true).await },
                 ) => ids,
             };
             for item_id in unavailable {
@@ -315,17 +315,14 @@ impl DispatchLoop {
 }
 
 pub async fn run(
-    state: AppState,
+    pool: PgPool,
     service: Arc<PosterizarrService>,
     rx: mpsc::Receiver<PosterizarrDispatchEvent>,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut runner = DispatchLoop::new(rx);
     while let Some(event) = runner.next_event(&mut stop).await {
-        if !runner
-            .handle_event(&state, &service, &mut stop, event)
-            .await
-        {
+        if !runner.handle_event(&pool, &service, &mut stop, event).await {
             break;
         }
     }
@@ -335,20 +332,20 @@ fn unavailable() -> AppError {
     AppError::NotFound("Missing media identity".into())
 }
 
-async fn item(state: &AppState, id: Option<i64>, library: i64) -> AppResult<MediaItemRow> {
-    items::get_by_id(&state.db, id.ok_or_else(unavailable)?)
+async fn item(pool: &PgPool, id: Option<i64>, library: i64) -> AppResult<MediaItemRow> {
+    items::get_by_id(pool, id.ok_or_else(unavailable)?)
         .await?
         .filter(|row| row.library_id == library)
         .ok_or_else(unavailable)
 }
 
 async fn payload(
-    state: &AppState,
+    pool: &PgPool,
     event: &PosterizarrDispatchEvent,
     dispatch_episodes: bool,
 ) -> AppResult<DispatchPlan> {
-    let row = item(state, Some(event.item_id), event.library_id).await?;
-    let lib = libraries::get_by_id(&state.db, row.library_id)
+    let row = item(pool, Some(event.item_id), event.library_id).await?;
+    let lib = libraries::get_by_id(pool, row.library_id)
         .await?
         .ok_or_else(unavailable)?;
     if row.is_locked()
@@ -373,19 +370,19 @@ async fn payload(
             episode_batch: None,
         });
     }
-    let episode = representative(state, &row).await?;
+    let episode = representative(pool, &row).await?;
     let series_id = if row.r#type == "Series" {
         Some(row.id)
     } else {
         row.series_id.or(episode.series_id)
     };
-    let series = item(state, series_id, row.library_id).await?;
+    let series = item(pool, series_id, row.library_id).await?;
     if series.r#type != "Series" || episode.r#type != "Episode" {
         return Err(unavailable());
     }
     let season = match episode.parent_index_number {
         Some(number) => number,
-        None => item(state, episode.season_id, row.library_id)
+        None => item(pool, episode.season_id, row.library_id)
             .await?
             .index_number
             .ok_or_else(unavailable)?,
@@ -421,15 +418,15 @@ async fn payload(
     })
 }
 
-async fn representative(state: &AppState, row: &MediaItemRow) -> AppResult<MediaItemRow> {
+async fn representative(pool: &PgPool, row: &MediaItemRow) -> AppResult<MediaItemRow> {
     let grouped = match row.r#type.as_str() {
-        "Episode" => return item(state, Some(row.id), row.library_id).await,
-        "Season" => items::get_episode_ids_by_seasons(&state.db, &[row.id]).await?,
-        "Series" => items::get_episode_ids_by_series(&state.db, &[row.id]).await?,
+        "Episode" => return item(pool, Some(row.id), row.library_id).await,
+        "Season" => items::get_episode_ids_by_seasons(pool, &[row.id]).await?,
+        "Series" => items::get_episode_ids_by_series(pool, &[row.id]).await?,
         _ => return Err(unavailable()),
     };
     let first = grouped.get(&row.id).and_then(|v| v.first()).copied();
-    item(state, first, row.library_id).await
+    item(pool, first, row.library_id).await
 }
 
 fn file(row: &MediaItemRow) -> Value {

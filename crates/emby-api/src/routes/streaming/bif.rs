@@ -28,7 +28,8 @@ pub(super) async fn video_index_bif(
         Ok(width) => width,
         Err(error) => return error.into_response(),
     };
-    let asset = crate::bif::accessible_bif_asset(&state, auth.user_id, &id, width).await;
+    let asset =
+        crate::bif::accessible_bif_asset(&state.preview_assets(), auth.user_id, &id, width).await;
     match asset {
         Ok(Some(asset)) => {
             let path = asset.bif_path.to_string_lossy().to_string();

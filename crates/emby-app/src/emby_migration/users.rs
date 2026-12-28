@@ -15,7 +15,7 @@ pub(super) enum UserImportOutcome {
 }
 
 pub(super) async fn import_user(
-    state: &AppState,
+    state: &MigrationService,
     source: &SourceEmby,
     source_user: &SourceUser,
     source_server_id: &str,
@@ -103,7 +103,7 @@ pub(super) async fn import_user(
 }
 
 pub(super) async fn import_user_image(
-    state: &AppState,
+    state: &MigrationService,
     source: &SourceEmby,
     source_user: &SourceUser,
     user_id: Uuid,
@@ -114,7 +114,7 @@ pub(super) async fn import_user_image(
         return Ok(());
     };
     save_user_image_bytes(
-        state,
+        &state.images,
         user_id,
         "Primary",
         0,
@@ -213,7 +213,7 @@ pub fn rewrite_user_library_configuration(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn import_users_stage(
-    state: &AppState,
+    state: &MigrationService,
     source: &SourceEmby,
     selected_users: &[&SourceUser],
     source_server_id: &str,
@@ -389,7 +389,7 @@ impl UserSyncStage {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_user_sync_stages(
-    state: &AppState,
+    state: &MigrationService,
     source: &SourceEmby,
     request: &MigrationRequest,
     resolved_users: &[ResolvedMigrationUser],

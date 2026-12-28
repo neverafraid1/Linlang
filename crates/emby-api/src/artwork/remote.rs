@@ -5,7 +5,7 @@ fn broadcast_owner_image_change(state: &ApiState, id: &str, owner: ImageOwner) {
     if let Some(public_id) = parse_media_id(id).or_else(|| {
         (owner.storage_type != "Entity" && owner.storage_id > 3).then_some(owner.storage_id)
     }) {
-        state.broadcast_image_change(public_id);
+        state.image_store().broadcast_image_change(public_id);
     }
 }
 
@@ -55,7 +55,7 @@ async fn delete_owned_image(
     require_admin(auth)?;
     let owner = resolve_image_owner_from_str(state, id).await?;
     delete_image_rows(
-        state,
+        &state.image_store(),
         owner.storage_type,
         owner.storage_id,
         image_type,

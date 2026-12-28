@@ -1,10 +1,10 @@
 //! Shared Trakt API v2 / DuckLog HTTP client, Device Code OAuth manager,
 //! single-flight token refresh, and atomic per-account rate limiter.
 
+use super::ScrobbleContext;
 pub use super::oauth::PendingDeviceFlow;
 pub use super::rate_limit::KeyedRateLimiter;
 use super::response::*;
-use crate::runtime::AppState;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
 use emby_core::concurrency::KeyedAsyncLocks;
@@ -267,7 +267,7 @@ pub struct LastActivitiesSnapshot {
 }
 
 pub(super) async fn load_enabled_account(
-    state: &AppState,
+    state: &ScrobbleContext,
     user_id: Uuid,
     provider: ScrobbleProvider,
 ) -> Result<UserScrobbleAccountRow, ScrobbleClientError> {
@@ -285,7 +285,7 @@ pub(super) async fn load_enabled_account(
 /// Identifies the binding for a request without caching credentials across requests.
 #[derive(Clone, Copy)]
 pub(crate) struct ScrobbleRequestContext<'a> {
-    pub(super) state: &'a AppState,
+    pub(super) state: &'a ScrobbleContext,
     pub(super) user_id: Uuid,
     pub(super) provider: ScrobbleProvider,
     pub(super) expected_binding_version: i64,
@@ -420,11 +420,11 @@ impl ScrobbleClient {
 
     pub(super) async fn http_client(
         &self,
-        state: &AppState,
+        state: &ScrobbleContext,
     ) -> Result<reqwest::Client, ScrobbleClientError> {
         let user_agent = format!("Linlang/{}", emby_core::linlang_version());
         self.http_client
-            .get_or_build(state, |builder| {
+            .get_or_build(&state.runtime_config, |builder| {
                 builder
                     .timeout(HTTP_TIMEOUT)
                     .user_agent(user_agent)

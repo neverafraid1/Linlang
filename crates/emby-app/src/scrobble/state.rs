@@ -1,6 +1,6 @@
 //! Account generations, per-user policy snapshots, logging and progress backoff.
+use super::ScrobbleContext;
 use crate::error::AppResult;
-use crate::runtime::AppState;
 use chrono::Utc;
 use dashmap::DashMap;
 use emby_core::concurrency::InflightClaimSet;
@@ -34,7 +34,7 @@ pub struct CachedAccountPolicy {
 impl CachedAccountPolicy {
     pub(super) fn request_context<'a>(
         &self,
-        state: &'a AppState,
+        state: &'a ScrobbleContext,
         rate_wait_budget: Duration,
     ) -> ScrobbleRequestContext<'a> {
         ScrobbleRequestContext {
@@ -138,7 +138,7 @@ impl ScrobbleState {
 
     /// Reloads active scrobble bindings from PostgreSQL, bumping the generation
     /// ONLY for accounts whose policy changed, were added, or were removed.
-    pub async fn reload(&self, app_state: &AppState) -> AppResult<()> {
+    pub async fn reload(&self, app_state: &ScrobbleContext) -> AppResult<()> {
         let rows = emby_db::repo::scrobble::list_enabled_active(&app_state.db).await?;
         let mut by_user: HashMap<Uuid, Vec<CachedAccountPolicy>> = HashMap::new();
         let mut next_by_key: HashMap<AccountKey, CachedAccountPolicy> = HashMap::new();

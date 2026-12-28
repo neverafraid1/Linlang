@@ -15,9 +15,20 @@ use serde_json::Value;
 use crate::access::require_admin;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::parse_media_id;
-use crate::state::ApiState;
+#[derive(Clone)]
+pub(crate) struct EnhancementRoutes {
+    pub service: emby_app::enhancements::Enhancements,
+    pub tasks: Option<emby_app::tasks::TaskService>,
+}
+impl EnhancementRoutes {
+    fn task_service(&self) -> ApiResult<&emby_app::tasks::TaskService> {
+        self.tasks.as_ref().ok_or_else(|| {
+            ApiError::ServiceUnavailable("Scheduled task service is unavailable".into())
+        })
+    }
+}
 
-pub fn router() -> Router<ApiState> {
+pub(crate) fn router() -> Router<EnhancementRoutes> {
     Router::new()
         .route(
             "/Linlang/Enhancements",
@@ -34,12 +45,12 @@ pub fn router() -> Router<ApiState> {
 }
 
 async fn get_enhancements(
-    State(state): State<ApiState>,
+    State(state): State<EnhancementRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<Json<EnhancementsPayload>> {
     require_admin(&auth)?;
     Ok(Json(
-        emby_app::enhancements::load_enhancements_payload(&state.inner).await?,
+        emby_app::enhancements::load_enhancements_payload(&state.service).await?,
     ))
 }
 
@@ -51,7 +62,7 @@ struct IncomingEnhancementsPatch {
 }
 
 async fn update_enhancements(
-    State(state): State<ApiState>,
+    State(state): State<EnhancementRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<IncomingEnhancementsPatch>,
 ) -> ApiResult<Json<EnhancementsPayload>> {
@@ -71,7 +82,7 @@ async fn update_enhancements(
     }
 
     let payload = emby_app::enhancements::apply_enhancements_update(
-        &state.inner,
+        &state.service,
         state.task_service()?,
         body.global,
         resolved_patches,
@@ -81,17 +92,17 @@ async fn update_enhancements(
 }
 
 async fn rebuild_search_index(
-    State(state): State<ApiState>,
+    State(state): State<EnhancementRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<Json<BackgroundTriggerResponse>> {
     require_admin(&auth)?;
     Ok(Json(emby_app::enhancements::trigger_search_index_rebuild(
-        &state.inner,
+        &state.service,
     )))
 }
 
 async fn trigger_catch_up_refresh(
-    State(state): State<ApiState>,
+    State(state): State<EnhancementRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<Json<BackgroundTriggerResponse>> {
     require_admin(&auth)?;

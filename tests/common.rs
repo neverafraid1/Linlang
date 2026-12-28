@@ -293,7 +293,7 @@ impl TestApp {
             ApiState::new(app_state.clone(), transcode_manager).with_tasks(task_wiring.service);
         if let Some(scrobble) = scrobble_state.as_ref() {
             scrobble
-                .reload(&app_state)
+                .reload(&app_state.scrobble_context())
                 .await
                 .expect("Failed to load scrobble state");
             api_state = api_state.with_scrobble(Arc::clone(scrobble));
@@ -303,11 +303,7 @@ impl TestApp {
         }
         let webhook_shutdown_tx = webhook_rx.map(|rx| {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            let _handle = Arc::clone(&api_state.webhooks).spawn_dispatcher(
-                app_state.clone(),
-                rx,
-                shutdown_rx,
-            );
+            let _handle = Arc::clone(&api_state.webhooks).spawn_dispatcher(rx, shutdown_rx);
             shutdown_tx
         });
         let (pr_shutdown_tx, pr_handle) = match (pr_queue.clone(), pr_state) {
@@ -325,8 +321,12 @@ impl TestApp {
         };
         let scrobble_shutdown_tx = scrobble_rx.zip(scrobble_state).map(|(rx, scrobble)| {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            let _handle =
-                emby_api::scrobble::start_scrobble_dispatcher(app_state, scrobble, rx, shutdown_rx);
+            let _handle = emby_api::scrobble::start_scrobble_dispatcher(
+                app_state.scrobble_context(),
+                scrobble,
+                rx,
+                shutdown_rx,
+            );
             shutdown_tx
         });
         let service = build_service(api_state.clone());

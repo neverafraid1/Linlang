@@ -11,25 +11,21 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::{Stream, StreamExt};
-use tokio::{
-    io::{AsyncWrite, AsyncWriteExt},
-    sync::watch,
-};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 
 use crate::error::{ApiError, ApiResult};
 use emby_app::{
     backup::{self, BackupContext},
     temp_file::TempFileGuard,
-    types::ServerControl,
 };
 use emby_dto::admin::{BackupListResponse, BackupStatus, UploadedBackup};
 
-use crate::{access::require_admin, middleware::auth::AuthenticatedUser, state::ApiState};
+use crate::{access::require_admin, middleware::auth::AuthenticatedUser};
 
 const MAX_UPLOAD_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 
-pub fn router() -> Router<ApiState> {
+pub fn router() -> Router<BackupContext> {
     Router::new()
         .route("/Linlang/Backups", get(get_backups).post(start_backup))
         .route(
@@ -40,54 +36,29 @@ pub fn router() -> Router<ApiState> {
         .route("/Linlang/Backups/{name}/Restore", post(start_restore))
 }
 
-fn backup_context(state: &ApiState) -> BackupContext {
-    BackupContext {
-        app: state.inner.clone(),
-        status: state.backup_operation.clone(),
-        server_control_tx: None,
-    }
-}
-
-// ApiState keeps its sender private. Forward the single control request from a
-// restore, or exit when the worker drops the sender without requesting restart.
-fn restore_context(state: ApiState) -> BackupContext {
-    let mut context = backup_context(&state);
-    if state.can_control_server() {
-        let (tx, mut rx) = watch::channel(ServerControl::None);
-        tokio::spawn(async move {
-            if rx.changed().await.is_ok() {
-                state.request_server_control(*rx.borrow());
-            }
-        });
-        context.server_control_tx = Some(tx);
-    }
-    context
-}
-
 async fn get_backups(
-    State(state): State<ApiState>,
+    State(state): State<BackupContext>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<Json<BackupListResponse>> {
     require_admin(&auth)?;
-    let context = backup_context(&state);
-    let backups = backup::list_backups(&context.app).await?;
+    let backups = backup::list_backups(&state).await?;
     Ok(Json(BackupListResponse {
-        status: context.status_snapshot(),
+        status: state.status_snapshot(),
         backups,
     }))
 }
 
 async fn start_backup(
-    State(state): State<ApiState>,
+    State(state): State<BackupContext>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<(StatusCode, Json<BackupStatus>)> {
     require_admin(&auth)?;
-    let status = backup::spawn_backup_job(backup_context(&state))?;
+    let status = backup::spawn_backup_job(state)?;
     Ok((StatusCode::ACCEPTED, Json(status)))
 }
 
 async fn upload_backup(
-    State(state): State<ApiState>,
+    State(state): State<BackupContext>,
     Extension(auth): Extension<AuthenticatedUser>,
     request: Request,
 ) -> ApiResult<(StatusCode, Json<UploadedBackup>)> {
@@ -159,7 +130,7 @@ async fn write_upload<E: std::fmt::Display>(
 }
 
 async fn download_backup(
-    State(state): State<ApiState>,
+    State(state): State<BackupContext>,
     Extension(auth): Extension<AuthenticatedUser>,
     AxumPath(name): AxumPath<String>,
 ) -> ApiResult<Response> {
@@ -193,7 +164,7 @@ async fn download_backup(
     Ok(response)
 }
 
-fn ensure_restore_control_available(state: &ApiState) -> ApiResult<()> {
+fn ensure_restore_control_available(state: &BackupContext) -> ApiResult<()> {
     if !state.can_control_server() {
         return Err(ApiError::ServiceUnavailable(
             "Server restart control is unavailable in this environment; online restore requires process supervision".into(),
@@ -203,13 +174,13 @@ fn ensure_restore_control_available(state: &ApiState) -> ApiResult<()> {
 }
 
 async fn start_restore(
-    State(state): State<ApiState>,
+    State(state): State<BackupContext>,
     Extension(auth): Extension<AuthenticatedUser>,
     AxumPath(name): AxumPath<String>,
 ) -> ApiResult<(StatusCode, Json<BackupStatus>)> {
     require_admin(&auth)?;
     ensure_restore_control_available(&state)?;
-    let status = backup::spawn_restore_job(restore_context(state), name).await?;
+    let status = backup::spawn_restore_job(state, name).await?;
     Ok((StatusCode::ACCEPTED, Json(status)))
 }
 
@@ -244,34 +215,12 @@ mod tests {
     #[tokio::test]
     async fn start_restore_requires_server_restart_control_before_spawning() {
         use axum::response::IntoResponse;
-        use emby_app::runtime::AppState;
-        use emby_core::config::AppConfig;
-        use emby_media::transcode::TranscodeManager;
-        use std::sync::Arc;
-
-        let config = AppConfig {
-            database_url: "postgres://localhost/unused".into(),
-            database_max_connections: 1,
-            redis_url: None,
-            redis_key_prefix: "test".into(),
-            server_host: "127.0.0.1".into(),
-            server_port: 0,
-            ffmpeg_path: "ffmpeg".into(),
-            ffprobe_path: "ffprobe".into(),
-            transcode_dir: std::env::temp_dir(),
-            cache_dir: std::env::temp_dir(),
-            config_dir: std::env::temp_dir(),
-            data_dir: std::env::temp_dir(),
-            server_id: "backup-restore-control-test".into(),
-            web_dir: None,
-        };
-        let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
-        let transcode =
-            TranscodeManager::new(config.ffmpeg_path.clone(), config.transcode_dir.clone());
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let (app, _, _) = AppState::new(pool.clone(), config, tx, None);
-        let unsupervised_state = ApiState::new(app, Arc::new(transcode));
-
+        use emby_app::types::ServerControl;
+        use tokio::sync::watch;
+        let root = tempfile::tempdir().unwrap();
+        let app = crate::test_state(root.path());
+        let pool = app.db.clone();
+        let unsupervised_state = app.backups(Default::default(), None);
         let err = ensure_restore_control_available(&unsupervised_state).unwrap_err();
         let response = err.into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -281,7 +230,7 @@ mod tests {
         );
 
         let (ctrl_tx, _ctrl_rx) = watch::channel(ServerControl::None);
-        let supervised_state = unsupervised_state.with_server_control(ctrl_tx);
+        let supervised_state = app.backups(Default::default(), Some(ctrl_tx));
         assert!(ensure_restore_control_available(&supervised_state).is_ok());
         pool.close().await;
     }

@@ -8,7 +8,30 @@ use std::sync::{
 };
 
 use crate::error::{AppError, AppResult};
-use crate::runtime::AppState;
+#[derive(Clone)]
+pub struct Enhancements {
+    db: emby_db::PgPool,
+    runtime_config: std::sync::Arc<crate::runtime::RuntimeConfigStore>,
+    budget: crate::runtime::ResourceBudget,
+    indexing: crate::runtime::IndexingState,
+    media_cache: emby_catalog::MediaReadCache,
+    jobs: crate::runtime::JobRuntime,
+    search_index_rebuild_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl crate::runtime::AppState {
+    pub fn enhancements(&self) -> Enhancements {
+        Enhancements {
+            db: self.db.clone(),
+            runtime_config: self.runtime_config.clone(),
+            budget: self.budget.clone(),
+            indexing: self.indexing.clone(),
+            media_cache: self.media_cache.clone(),
+            jobs: self.jobs.clone(),
+            search_index_rebuild_running: self.search_index_rebuild_running.clone(),
+        }
+    }
+}
+
 use crate::runtime::ENHANCEMENTS_SETTING_KEY;
 use emby_core::{
     library_options::effective_library_options,
@@ -70,7 +93,7 @@ fn parse_global(raw: Option<&str>) -> AppResult<EnhancementConfig> {
     })
 }
 
-pub async fn load_enhancements_payload(state: &AppState) -> AppResult<EnhancementsPayload> {
+pub async fn load_enhancements_payload(state: &Enhancements) -> AppResult<EnhancementsPayload> {
     let pool = &state.db;
     let raw = emby_db::repo::settings::get(pool, ENHANCEMENTS_SETTING_KEY).await?;
     let global = parse_global(raw.as_deref())?;
@@ -125,12 +148,12 @@ pub fn merge_enhancement_global_patch(
 /// transaction, holding `system_config_update_lock` from initial settings read
 /// through post-commit runtime-config synchronization.
 pub async fn apply_enhancements_update(
-    state: &AppState,
+    state: &Enhancements,
     tasks: &crate::tasks::TaskService,
     global_patch: Option<Value>,
     resolved_patches: Vec<(i64, LibraryEnhancementPatch)>,
 ) -> AppResult<EnhancementsPayload> {
-    let _config_guard = state.system_config_update_lock.lock().await;
+    let _config_guard = state.runtime_config.lock_updates().await;
     let tx = emby_db::begin_tx(&state.db).await?;
     let raw = emby_db::repo::settings::get_locked_tx(&tx, ENHANCEMENTS_SETTING_KEY).await?;
     let current_global = parse_global(raw.as_deref())?;
@@ -260,7 +283,7 @@ impl Drop for AtomicFlagResetGuard {
 
 /// Spawns a non-blocking background full rebuild of Chinese search & pinyin
 /// sort keys protected by `state.search_index_rebuild_running`.
-pub fn trigger_search_index_rebuild(state: &AppState) -> BackgroundTriggerResponse {
+pub fn trigger_search_index_rebuild(state: &Enhancements) -> BackgroundTriggerResponse {
     let running_flag = &state.search_index_rebuild_running;
     if running_flag
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -273,16 +296,19 @@ pub fn trigger_search_index_rebuild(state: &AppState) -> BackgroundTriggerRespon
     }
 
     let flag = Arc::clone(running_flag);
-    let inner = state.clone();
+    let db = state.db.clone();
+    let cache = state.media_cache.clone();
+    let active = state.jobs.track_active_job();
     tokio::spawn(async move {
         let _guard = AtomicFlagResetGuard(flag);
-        match emby_db::repo::search_index::backfill_search_indexes(&inner.db, true).await {
+        let _active = active;
+        match emby_db::repo::search_index::backfill_search_indexes(&db, true).await {
             Ok(stats) => {
                 if stats.entities_updated > 0
                     || stats.people_updated > 0
                     || stats.collections_updated > 0
                 {
-                    inner.media_cache.invalidate_media_read_cache().await;
+                    cache.invalidate_media_read_cache().await;
                 }
                 tracing::info!(
                     entities = stats.entities_updated,

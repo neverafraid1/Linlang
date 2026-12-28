@@ -69,7 +69,11 @@ async fn merge_versions(
                 });
             }
         };
-    emby_app::image_store::remove_unreferenced_image_paths(&state, &removed_image_paths).await;
+    emby_app::image_store::remove_unreferenced_image_paths(
+        &state.image_store(),
+        &removed_image_paths,
+    )
+    .await;
     state.media_cache.invalidate_media_read_cache().await;
 
     Ok(StatusCode::NO_CONTENT)
@@ -129,7 +133,7 @@ async fn resolve_media_item_id_or_compat_noop(
             message: "Unrecognized Guid format.".into(),
         });
     }
-    resolve_media_item_id_cached(&state.inner, id)
+    resolve_media_item_id_cached(&state.resources(), id)
         .await
         .map_err(Into::into)
 }

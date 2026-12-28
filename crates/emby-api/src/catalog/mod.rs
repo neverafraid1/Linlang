@@ -2,7 +2,6 @@
 pub(crate) mod charts;
 pub(crate) mod params;
 pub(crate) mod parent;
-pub(crate) mod rules;
 
 pub(crate) fn people_context(state: &ApiState) -> emby_catalog::people::PeopleContext<'_> {
     emby_catalog::people::PeopleContext {

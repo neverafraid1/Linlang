@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) async fn read_local_entity_posters(
-    state: &AppState,
+    state: &ImageStore,
     entity_ids: &[i64],
     prefer_backdrop: bool,
     limit: usize,

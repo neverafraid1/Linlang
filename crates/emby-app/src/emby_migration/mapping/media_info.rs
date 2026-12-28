@@ -192,7 +192,7 @@ pub(super) async fn resolve_strm_target_if_applicable(target_path: &Path) -> Opt
 }
 
 pub(in crate::emby_migration) async fn import_media_info(
-    state: &AppState,
+    state: &MigrationService,
     source_item: &Value,
     target_id: i64,
     mappings: &[PathMapping],

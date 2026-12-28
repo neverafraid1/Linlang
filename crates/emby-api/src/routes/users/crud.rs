@@ -560,7 +560,7 @@ pub(super) async fn update_user(
         None => None,
     };
     if !update_configuration(
-        &state,
+        &state.accounts(),
         uid,
         new_name.as_deref(),
         ConfigurationUpdate::Replace(&configuration),
@@ -604,18 +604,25 @@ pub(super) async fn delete_user(
                 return Err(ApiError::NotFound(format!("User {user_id} not found")));
             };
             state.scrobble.cleanup_user(uid);
-            emby_app::image_store::remove_unreferenced_image_paths(&state, &removed_images).await;
-            if let Err(error) = state.webhooks.reload(&state.inner).await {
+            emby_app::image_store::remove_unreferenced_image_paths(
+                &state.image_store(),
+                &removed_images,
+            )
+            .await;
+            if let Err(error) = state.webhooks.reload().await {
                 tracing::warn!(%error, "Failed to reload webhook cache after user deletion");
             }
-            if let Err(error) = state.scrobble.reload(&state.inner).await {
+            if let Err(error) = state.scrobble.reload(&state.scrobble_context()).await {
                 tracing::warn!(%error, "Failed to reload scrobble cache after user deletion");
             }
             let activity = state
+                .accounts()
                 .activity_log()
                 .record_user_deleted(row.id, &row.name)
                 .await;
-            state.emit_user_change(UserWebhookKind::Deleted, row.id, row.name);
+            state
+                .accounts()
+                .emit_user_change(UserWebhookKind::Deleted, row.id, row.name);
             activity?;
             Ok(StatusCode::NO_CONTENT)
         })
@@ -674,10 +681,13 @@ async fn finish_user_creation(
     )
     .await?;
     state
+        .accounts()
         .activity_log()
         .record_user_created(row.id, &row.name)
         .await?;
-    state.emit_user_change(UserWebhookKind::Created, row.id, row.name.clone());
+    state
+        .accounts()
+        .emit_user_change(UserWebhookKind::Created, row.id, row.name.clone());
     // Creation copies configuration and playstate only, never an avatar.
     let user = user_row_to_emby_json(&row, &state.config.server_id, &fields, None);
     Ok((StatusCode::OK, Json(user)))
@@ -841,10 +851,13 @@ pub(super) async fn change_password(
                 }
             }
             state
+                .accounts()
                 .activity_log()
                 .record_user_password_changed(row.id, &row.name)
                 .await?;
-            state.emit_user_change(UserWebhookKind::PasswordChanged, row.id, row.name);
+            state
+                .accounts()
+                .emit_user_change(UserWebhookKind::PasswordChanged, row.id, row.name);
             Ok(StatusCode::NO_CONTENT)
         })
         .await
@@ -926,14 +939,17 @@ pub(super) async fn update_user_policy(
             let UpdateUserPolicyResult::Updated(row) = result? else {
                 return Err(ApiError::NotFound(format!("User {user_id} not found")));
             };
-            if let Err(error) = state.scrobble.reload(&state.inner).await {
+            if let Err(error) = state.scrobble.reload(&state.scrobble_context()).await {
                 tracing::warn!(%error, "Failed to reload scrobble cache after user policy update");
             }
             state
+                .accounts()
                 .activity_log()
                 .record_user_policy_updated(row.id, &row.name)
                 .await?;
-            state.emit_user_change(UserWebhookKind::PolicyUpdated, row.id, row.name);
+            state
+                .accounts()
+                .emit_user_change(UserWebhookKind::PolicyUpdated, row.id, row.name);
             Ok(StatusCode::NO_CONTENT)
         })
         .await
@@ -1113,7 +1129,7 @@ async fn save_configuration(
             "Cannot update another user's configuration".into(),
         ));
     }
-    if !update_configuration(state, uid, None, update).await? {
+    if !update_configuration(&state.accounts(), uid, None, update).await? {
         return Err(ApiError::NotFound(format!("User {user_id} not found")));
     }
     Ok(())

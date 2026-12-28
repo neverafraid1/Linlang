@@ -1,0 +1,319 @@
+//! Token authentication shares policy validation across keys and stored sessions.
+use super::{Accounts, SessionCache, user_is_disabled, user_policy_allows_device};
+use crate::{AppError, AppResult};
+use serde_json::json;
+use uuid::Uuid;
+#[derive(Debug, Clone)]
+pub struct RequestDeviceInfo {
+    pub device_id: String,
+    pub client_name: Option<String>,
+    pub device_name: Option<String>,
+    pub version: Option<String>,
+    pub remote_end_point: Option<String>,
+    pub has_client_identity: bool,
+    pub has_client_endpoint: bool,
+}
+
+fn fnv1a64(seed: u64, input: &[u8]) -> u64 {
+    let mut hash = seed;
+    for byte in input {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
+}
+
+fn api_key_session_id(token: &str, device_id: &str) -> String {
+    let input = format!("linlang-api-key-session:{token}:{device_id}");
+    let first = fnv1a64(0xcbf2_9ce4_8422_2325, input.as_bytes());
+    let second = fnv1a64(0xaf63_bd4c_8601_b7df, input.as_bytes());
+    format!("{first:016x}{second:016x}")
+}
+
+pub async fn device_is_disabled(state: &Accounts, device_id: &str) -> AppResult<bool> {
+    if device_id == "unknown" {
+        return Ok(false);
+    }
+    if let Some(disabled) = state.session_cache.cached_device_disabled(device_id).await {
+        return Ok(disabled);
+    }
+    let epoch = state.session_cache.auth_cache_epoch();
+    let disabled = emby_db::repo::devices::is_disabled(&state.db, device_id).await?;
+    state
+        .session_cache
+        .cache_device_disabled_if_current(device_id.to_string(), disabled, epoch)
+        .await;
+    Ok(disabled)
+}
+
+async fn upsert_device_info(
+    state: &Accounts,
+    user_id: Uuid,
+    user_name: Option<&str>,
+    device: &RequestDeviceInfo,
+) -> AppResult<()> {
+    if device.device_id == "unknown" {
+        return Ok(());
+    }
+    let user_id = (!user_id.is_nil()).then_some(user_id);
+    let options = match device.remote_end_point.as_deref() {
+        Some(ip) => json!({ "IpAddress": ip }),
+        None => json!({}),
+    };
+    emby_db::repo::devices::upsert_session_device(
+        &state.db,
+        &device.device_id,
+        device.device_name.as_deref(),
+        device.client_name.as_deref(),
+        device.version.as_deref(),
+        user_id,
+        user_name,
+        &options,
+        device.has_client_identity,
+        device.has_client_endpoint,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Axum middleware function for authentication.
+
+#[derive(Debug)]
+pub enum TokenError {
+    Invalid,
+    DeviceDisabled,
+    UserDisabled,
+    MissingKeyOwner,
+    MissingSessionOwner,
+    Service(AppError),
+}
+impl From<AppError> for TokenError {
+    fn from(err: AppError) -> Self {
+        Self::Service(err)
+    }
+}
+impl From<emby_db::DbError> for TokenError {
+    fn from(err: emby_db::DbError) -> Self {
+        Self::Service(err.into())
+    }
+}
+
+impl Accounts {
+    async fn cached_token(
+        &self,
+        token: &str,
+        device_id: impl FnOnce() -> Option<String>,
+    ) -> Result<Option<SessionCache>, TokenError> {
+        let cached = match self.session_cache.cached_session(token).await {
+            Some(s) if s.is_api_key => {
+                let req_device_id = device_id().unwrap_or_else(|| "unknown".into());
+                if req_device_id == s.device_id {
+                    Some(s)
+                } else {
+                    self.session_cache
+                        .cached_api_key_session(token, &req_device_id)
+                        .await
+                }
+            }
+            None => {
+                let req_device_id = device_id().unwrap_or_else(|| "unknown".into());
+                self.session_cache
+                    .cached_api_key_session(token, &req_device_id)
+                    .await
+            }
+            other => other,
+        };
+
+        if let Some(session) = &cached {
+            if device_is_disabled(self, &session.device_id).await? {
+                return Err(TokenError::DeviceDisabled);
+            }
+            if !session.is_api_key || session.device_id != "unknown" {
+                let _ = self
+                    .session_cache
+                    .activity_tx
+                    .try_send(session.session_id.clone());
+            }
+        }
+        Ok(cached)
+    }
+    pub async fn authenticate_token(
+        &self,
+        token: &str,
+        device_id: impl FnOnce() -> Option<String>,
+        device: impl FnOnce(bool, &[String]) -> RequestDeviceInfo,
+    ) -> Result<SessionCache, TokenError> {
+        if let Some(session) = self.cached_token(token, device_id).await? {
+            return Ok(session);
+        }
+        let epoch = self.session_cache.auth_cache_epoch();
+        let key = emby_db::repo::api_keys::get_by_key(&self.db, token).await?;
+        let stored = if key.is_none() {
+            let session = emby_db::repo::sessions::get_by_token(&self.db, token)
+                .await?
+                .filter(|s| s.is_active)
+                .ok_or(TokenError::Invalid)?;
+            let _ = self.session_cache.activity_tx.try_send(session.id.clone());
+            Some(session)
+        } else {
+            None
+        };
+        let owner = key
+            .as_ref()
+            .and_then(|key| key.user_id)
+            .filter(|id| !id.is_nil())
+            .or_else(|| stored.as_ref().and_then(|s| s.user_id));
+        let user =
+            if let Some(id) = owner {
+                Some(emby_db::repo::users::get_by_id(&self.db, id).await?.ok_or(
+                    if key.is_some() {
+                        TokenError::MissingKeyOwner
+                    } else {
+                        TokenError::MissingSessionOwner
+                    },
+                )?)
+            } else {
+                None
+            };
+        if user.as_ref().is_some_and(user_is_disabled) {
+            return Err(TokenError::UserDisabled);
+        }
+        let admin = (key.is_some() && owner.is_none())
+            || user.as_ref().is_some_and(|u| {
+                u.policy.get("IsAdministrator").and_then(|v| v.as_bool()) == Some(true)
+            });
+        let network = self.network_settings().await?;
+        let mut request_device = device(network.is_behind_proxy, &network.local_networks);
+        let raw_req_device_id = request_device.device_id.clone();
+        if let Some(api_key) = &key {
+            if request_device.device_id == "unknown"
+                && let Some(reported_device_id) = api_key.reported_device_id.as_deref()
+            {
+                request_device.device_id = reported_device_id.to_string();
+            }
+            if request_device.client_name.is_none() {
+                request_device.client_name = Some(api_key.name.clone());
+            }
+            if request_device.device_name.is_none() {
+                request_device.device_name = api_key.device_name.clone();
+            }
+            if request_device.version.is_none() {
+                request_device.version = Some(api_key.app_version.clone());
+            }
+            if request_device.remote_end_point.is_none() && !api_key.ip_address.is_empty() {
+                request_device.remote_end_point = Some(api_key.ip_address.clone());
+            }
+        } else if let Some(session_row) = &stored {
+            request_device.device_id = session_row.device_id.clone();
+            if request_device.client_name.is_none() {
+                request_device.client_name = session_row.client_name.clone();
+            }
+            if request_device.device_name.is_none() {
+                request_device.device_name = session_row.device_name.clone();
+            }
+            if request_device.version.is_none() {
+                request_device.version = session_row
+                    .app_version
+                    .clone()
+                    .or_else(|| session_row.client_version.clone());
+            }
+            if request_device.remote_end_point.is_none() {
+                request_device.remote_end_point = session_row.remote_end_point.clone();
+            }
+        }
+        let allowed = user
+            .as_ref()
+            .is_none_or(|u| user_policy_allows_device(&u.policy, &request_device.device_id));
+        if !allowed && stored.is_some() {
+            return Err(TokenError::Invalid);
+        }
+        if device_is_disabled(self, &request_device.device_id).await? {
+            return Err(TokenError::DeviceDisabled);
+        }
+        if !allowed {
+            return Err(TokenError::Invalid);
+        }
+        let user_id = owner.unwrap_or_else(Uuid::nil);
+        let user_name = user.map(|u| u.name);
+        upsert_device_info(self, user_id, user_name.as_deref(), &request_device).await?;
+        let mut session = if let Some(row) = stored {
+            SessionCache {
+                session_id: row.id,
+                user_id,
+                user_name,
+                is_admin: admin,
+                is_api_key: false,
+                client_name: row.client_name,
+                device_name: row.device_name,
+                device_id: row.device_id,
+            }
+        } else {
+            let session_id = api_key_session_id(token, &request_device.device_id);
+            if request_device.device_id != "unknown" {
+                emby_db::repo::sessions::insert(
+                    &self.db,
+                    &session_id,
+                    owner,
+                    &request_device.device_id,
+                    request_device.device_name.as_deref(),
+                    request_device.client_name.as_deref(),
+                    request_device.version.as_deref(),
+                    request_device.version.as_deref(),
+                    request_device.remote_end_point.as_deref(),
+                    &json!({}),
+                )
+                .await?;
+            }
+            emby_db::repo::api_keys::touch_last_used(&self.db, token).await?;
+            SessionCache {
+                session_id,
+                user_id,
+                user_name,
+                is_admin: admin,
+                is_api_key: true,
+                device_id: request_device.device_id,
+                client_name: request_device.client_name.clone(),
+                device_name: request_device.device_name,
+            }
+        };
+        self.session_cache
+            .cache_session_if_current(token, session.clone(), epoch)
+            .await;
+        if session.is_api_key {
+            self.session_cache
+                .cache_api_key_session_if_current(token, &session.device_id, session.clone(), epoch)
+                .await;
+            if raw_req_device_id != session.device_id {
+                self.session_cache
+                    .cache_api_key_session_if_current(
+                        token,
+                        &raw_req_device_id,
+                        session.clone(),
+                        epoch,
+                    )
+                    .await;
+            }
+        }
+        session.client_name = session.client_name.or(request_device.client_name);
+        Ok(session)
+    }
+
+    pub async fn user_name(&self, id: Uuid) -> AppResult<Option<String>> {
+        Ok(emby_db::repo::users::get_by_id(&self.db, id)
+            .await?
+            .map(|row| row.name))
+    }
+    pub async fn network_settings(&self) -> AppResult<crate::runtime::ClientNetworkConfig> {
+        if let Some(cached) = self.runtime_config.read().await.client_network.clone() {
+            return Ok(cached);
+        }
+        let _update = self.runtime_config.lock_updates().await;
+        if let Some(cached) = self.runtime_config.read().await.client_network.clone() {
+            return Ok(cached);
+        }
+        let settings = emby_db::repo::settings::get_all(&self.db).await?;
+        let config = crate::runtime::ClientNetworkConfig::from_settings(&settings);
+        self.runtime_config.write().await.client_network = Some(config.clone());
+        Ok(config)
+    }
+}

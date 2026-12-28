@@ -485,7 +485,7 @@ async fn main() {
     let mut app_state = app_state;
     app_state.indexing.cloud = Some(clouddrive_service.clone());
     let scrobble_state = Arc::new(emby_app::scrobble::ScrobbleState::new());
-    if let Err(error) = scrobble_state.reload(&app_state).await {
+    if let Err(error) = scrobble_state.reload(&app_state.scrobble_context()).await {
         warn!(%error, "Failed to load initial scrobble account cache");
     }
     let playback_reporting_config = initial_playback_config(
@@ -635,13 +635,10 @@ async fn main() {
         app_state.media_cache.clone(),
         worker_shutdown_rx.clone(),
     );
-    let webhook_handle = Arc::clone(&api_state.webhooks).spawn_dispatcher(
-        app_state.clone(),
-        webhook_rx,
-        worker_shutdown_rx.clone(),
-    );
+    let webhook_handle =
+        Arc::clone(&api_state.webhooks).spawn_dispatcher(webhook_rx, worker_shutdown_rx.clone());
     let scrobble_handle = emby_app::scrobble::start_scrobble_dispatcher(
-        app_state.clone(),
+        app_state.scrobble_context(),
         Arc::clone(&scrobble_state),
         scrobble_rx,
         worker_shutdown_rx.clone(),
@@ -653,13 +650,13 @@ async fn main() {
         worker_shutdown_rx.clone(),
     );
     let poster_dispatch = tokio::spawn(emby_app::posterizarr::dispatcher::run(
-        app_state.clone(),
+        pool.clone(),
         api_state.posterizarr.clone(),
         poster_rx,
         worker_shutdown_rx.clone(),
     ));
     let poster_sync = tokio::spawn(emby_app::posterizarr::ws_sync::run(
-        app_state.clone(),
+        app_state.image_store(),
         api_state.posterizarr.clone(),
         worker_shutdown_rx.clone(),
     ));

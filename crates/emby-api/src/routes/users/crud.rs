@@ -585,7 +585,7 @@ pub(super) async fn delete_user(
         }
     };
     activity::record_user_deleted(&state, row.id, &row.name).await?;
-    crate::routes::images::remove_unreferenced_image_paths(&state, &removed_images).await;
+    emby_app::image_store::remove_unreferenced_image_paths(&state, &removed_images).await;
     evict_cached_user_sessions(&state, uid).await;
     if let Err(error) = state.webhooks.reload(&state.inner).await {
         tracing::warn!(%error, "Failed to reload webhook cache after user deletion");

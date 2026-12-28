@@ -277,6 +277,30 @@ pub fn virtual_folder_library_options(
     response
 }
 
+pub async fn ensure_system_boxsets_library_for_state(
+    state: &crate::runtime::AppState,
+) -> AppResult<Option<emby_db::models::LibraryRow>> {
+    let (row, created) = emby_db::repo::libraries::ensure_system_boxsets_library(&state.db).await?;
+    if let Some(ref lib) = row
+        && created
+    {
+        state
+            .media_cache
+            .cache_media_resource_kind(lib.id, emby_core::state::MediaResourceKind::Library);
+        state.invalidate_all_visible_library_ids().await;
+        state.indexing.notify_library_watchers();
+    }
+    Ok(row)
+}
+
+pub async fn load_visible_libraries(
+    state: &crate::runtime::AppState,
+    user_id: uuid::Uuid,
+) -> AppResult<Vec<emby_db::models::LibraryRow>> {
+    let _ = ensure_system_boxsets_library_for_state(state).await?;
+    Ok(emby_catalog::libraries::visible_libraries(state.catalog_access(), user_id).await?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

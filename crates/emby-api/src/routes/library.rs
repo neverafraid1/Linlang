@@ -20,15 +20,14 @@ use emby_app::library_helpers::{
     library_paths, stored_path_infos, update_path_info, validate_added_library_path,
     virtual_folder_library_options,
 };
-pub use emby_app::types::emby_date;
-pub(crate) use emby_app::types::stable_tag;
+#[cfg(test)]
+use emby_catalog::presentation::emby_date;
 
-use super::images::library_primary_image_tags;
-use crate::access::{
-    UserAccessContext, emby_guid_format_error, emby_object_ref_error, require_admin,
-};
+use crate::access::{emby_guid_format_error, emby_object_ref_error, require_admin};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::state::ApiState;
+use emby_app::library_helpers::{ensure_system_boxsets_library_for_state, load_visible_libraries};
+use emby_catalog::libraries::{collection_folder_items, library_primary_image_tags};
 
 pub fn router() -> Router<ApiState> {
     Router::new()
@@ -219,133 +218,9 @@ async fn get_media_folders(
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<impl IntoResponse> {
     let libs = load_visible_libraries(&state, auth.user_id).await?;
-    let items = collection_folder_items(&state, &libs, false).await?;
+    let items = collection_folder_items(&state.db, &state.config.server_id, &libs, false).await?;
     let total = items.len();
     Ok(Json(json!({ "Items": items, "TotalRecordCount": total })))
-}
-
-pub(crate) async fn ensure_system_boxsets_library_for_state(
-    state: &ApiState,
-) -> ApiResult<Option<emby_db::models::LibraryRow>> {
-    let (row, created) = emby_db::repo::libraries::ensure_system_boxsets_library(&state.db).await?;
-    if let Some(ref lib) = row
-        && created
-    {
-        state
-            .inner
-            .media_cache
-            .cache_media_resource_kind(lib.id, emby_core::state::MediaResourceKind::Library);
-        state.invalidate_all_visible_library_ids().await;
-        state.indexing.notify_library_watchers();
-    }
-    Ok(row)
-}
-
-pub(crate) async fn load_visible_libraries(
-    state: &ApiState,
-    user_id: uuid::Uuid,
-) -> ApiResult<Vec<emby_db::models::LibraryRow>> {
-    let _ = ensure_system_boxsets_library_for_state(state).await?;
-    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
-    let visible: std::collections::HashSet<i64> =
-        access.visible_library_ids.iter().copied().collect();
-    let mut libraries = emby_db::repo::libraries::get_all(&state.db).await?;
-    libraries.retain(|library| visible.contains(&library.id));
-    if libraries
-        .iter()
-        .any(emby_db::repo::libraries::is_system_boxsets_library)
-    {
-        let has_collections = emby_db::repo::collections::has_any_visible_collection(
-            &state.db,
-            user_id,
-            user_id.is_nil(),
-            &access.visible_library_ids,
-            access.visibility_policy(),
-        )
-        .await?;
-        if !has_collections {
-            libraries
-                .retain(|library| !emby_db::repo::libraries::is_system_boxsets_library(library));
-        }
-    }
-    Ok(libraries)
-}
-
-pub(crate) async fn collection_folder_items(
-    state: &ApiState,
-    libraries: &[emby_db::models::LibraryRow],
-    include_user_data: bool,
-) -> ApiResult<Vec<Value>> {
-    let ids = libraries
-        .iter()
-        .map(|library| library.id)
-        .collect::<Vec<_>>();
-    let primary_tags = library_primary_image_tags(state, &ids).await?;
-    Ok(libraries
-        .iter()
-        .map(|library| {
-            collection_folder_base_item(
-                &state.config.server_id,
-                library,
-                primary_tags.get(&library.id).cloned(),
-                include_user_data,
-            )
-        })
-        .collect())
-}
-
-pub(crate) fn collection_folder_base_item(
-    server_id: &str,
-    lib: &emby_db::models::LibraryRow,
-    primary_tag: Option<String>,
-    include_user_data: bool,
-) -> Value {
-    let id = lib.id.to_string();
-    let mut item = serde_json::Map::new();
-    item.insert("Name".into(), json!(lib.name));
-    item.insert("ServerId".into(), json!(server_id));
-    item.insert("Id".into(), json!(id));
-    item.insert("Guid".into(), json!(id));
-    item.insert("Etag".into(), json!(stable_tag(&format!("library:{id}"))));
-    item.insert("DateCreated".into(), json!(emby_date(lib.created_at)));
-    item.insert("DateModified".into(), json!("0001-01-01T00:00:00.0000000Z"));
-    item.insert("CanDelete".into(), json!(false));
-    item.insert("CanDownload".into(), json!(false));
-    item.insert("PresentationUniqueKey".into(), json!(id));
-    item.insert("SortName".into(), json!(lib.name));
-    item.insert("ForcedSortName".into(), json!(lib.name));
-    item.insert("ExternalUrls".into(), json!([]));
-    item.insert("Taglines".into(), json!([]));
-    item.insert("RemoteTrailers".into(), json!([]));
-    item.insert("ProviderIds".into(), json!({}));
-    item.insert("IsFolder".into(), json!(true));
-    item.insert("ParentId".into(), json!("2"));
-    item.insert("Type".into(), json!("CollectionFolder"));
-    if include_user_data {
-        item.insert(
-            "UserData".into(),
-            json!({
-                "PlaybackPositionTicks": 0,
-                "IsFavorite": false,
-                "Played": false,
-            }),
-        );
-    }
-    item.insert("DisplayPreferencesId".into(), json!(id));
-    item.insert("PrimaryImageAspectRatio".into(), json!(16.0 / 9.0));
-    if !lib.r#type.is_empty() && lib.r#type != "mixed" {
-        item.insert("CollectionType".into(), json!(lib.r#type));
-    }
-    item.insert(
-        "ImageTags".into(),
-        primary_tag
-            .map(|tag| json!({ "Primary": tag }))
-            .unwrap_or_else(|| json!({})),
-    );
-    item.insert("BackdropImageTags".into(), json!([]));
-    item.insert("LockedFields".into(), json!([]));
-    item.insert("LockData".into(), json!(false));
-    Value::Object(item)
 }
 
 async fn get_physical_paths(
@@ -421,7 +296,7 @@ async fn build_virtual_folder_items(state: &ApiState) -> ApiResult<Vec<Value>> {
         libs.retain(|lib| !emby_db::repo::libraries::is_system_boxsets_library(lib));
     }
     let primary_image_tags = library_primary_image_tags(
-        state,
+        &state.db,
         &libs.iter().map(|library| library.id).collect::<Vec<_>>(),
     )
     .await?;
@@ -451,10 +326,10 @@ async fn build_virtual_folder_items(state: &ApiState) -> ApiResult<Vec<Value>> {
         folder.insert("ItemId".into(), json!(lib.id.to_string()));
         if lib.is_virtual() || emby_db::repo::libraries::is_boxsets_library(lib) {
             folder.insert("IsVirtual".into(), json!(true));
-            if let Some(cfg) = lib.virtual_library_config() {
+            if let Some(cfg) = lib.virtual_library_config()? {
                 folder.insert(
                     "VirtualLibraryConfig".into(),
-                    json!(crate::routes::virtual_libraries::config_to_dto(&cfg)),
+                    json!(crate::catalog::rules::config_to_dto(&cfg)),
                 );
             }
         }

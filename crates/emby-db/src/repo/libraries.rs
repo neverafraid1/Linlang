@@ -227,19 +227,52 @@ pub async fn update_virtual_library(
     id: i64,
     name: &str,
     collection_type: &str,
-    options: &JsonValue,
-) -> DbResult<bool> {
-    let res = Libraries::update_many()
+    rule: &emby_core::virtual_library::VirtualLibraryConfig,
+) -> DbResult<LibraryRow> {
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let mut current = lock_library(&tx, id)
+        .await?
+        .ok_or_else(|| crate::DbError::NotFound(format!("Library {id} not found")))?;
+    deletion::check_scope(&tx, &current, LibraryDeleteScope::RuleConversion).await?;
+    if rule.external_list_id.is_some()
+        || rule.mode == emby_core::virtual_library::VirtualLibraryMode::ExternalList
+    {
+        return Err(crate::DbError::ValidationError(
+            "Use external list management to bind a library".into(),
+        ));
+    }
+    emby_core::virtual_library::VirtualLibraryConfig::write_into_library_options(
+        &mut current.options,
+        rule,
+    )
+    .map_err(|e| crate::DbError::ValidationError(e.to_string()))?;
+    let row = update_virtual_library_on(&tx, id, name, collection_type, current.options).await?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok(row)
+}
+
+pub(super) async fn update_virtual_library_on(
+    tx: &sea_orm::DatabaseTransaction,
+    id: i64,
+    name: &str,
+    collection_type: &str,
+    options: JsonValue,
+) -> DbResult<LibraryRow> {
+    Libraries::update_many()
         .col_expr(Column::Name, Expr::val(name.to_owned()))
         .col_expr(Column::Type, Expr::val(collection_type.to_owned()))
         .col_expr(Column::Paths, Expr::val(serde_json::json!([])))
-        .col_expr(Column::Options, Expr::val(options.clone()))
+        .col_expr(Column::Options, Expr::val(options))
         .filter(Column::Id.eq(id))
-        .exec(&orm_db(pool))
+        .exec_with_returning(tx)
         .await
-        .map_err(orm_err)?;
-    Ok(res.rows_affected > 0)
+        .map_err(orm_err)?
+        .pop()
+        .map(model_to_row)
+        .ok_or_else(|| crate::DbError::NotFound(format!("Library {id} not found")))
 }
+
+pub(super) use deletion::owns_target;
 
 /// Merge a public options replacement with state owned by the server.
 pub fn merge_library_options(previous: &JsonValue, mut replacement: JsonValue) -> JsonValue {

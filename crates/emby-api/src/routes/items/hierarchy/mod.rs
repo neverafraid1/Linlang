@@ -1,13 +1,13 @@
 //! TV folder counts/metadata, root library browsing, collections, playlists, and NextUp.
 
-pub(crate) use crate::catalog::can_use_lite_projection_for;
 pub use crate::catalog::{ItemListOptions, finalize_item_list};
 mod roots;
 pub(in crate::routes::items) use roots::*;
 mod boxsets;
+#[cfg(test)]
+pub(super) use crate::catalog::parent::apply_library_item_type;
+pub(super) use crate::catalog::parent::{BoxSetParentScope, RootBrowseMode};
 pub(in crate::routes::items) use boxsets::*;
-mod next_up;
-pub use next_up::*;
 
 use crate::error::{ApiError, ApiResult};
 use axum::{
@@ -36,17 +36,10 @@ use super::query::{
 use super::user_data::default_user_data_with_favorite;
 use crate::access::{UserAccessContext, authorized_item_path_user_id, visible_library_ids};
 use crate::middleware::auth::AuthenticatedUser;
-use crate::routes::images::library_primary_image_tags;
-use crate::routes::library::{emby_date, load_visible_libraries};
 use crate::state::{ApiState, SearchSortFlags};
-
-pub(super) fn apply_library_item_type(query: &mut ItemQuery, library_type: &str, recursive: bool) {
-    match (library_type, recursive) {
-        ("movies", false) => query.item_type = Some("Movie".into()),
-        ("tvshows", false) => query.item_type = Some("Series".into()),
-        _ => {}
-    }
-}
+use emby_app::library_helpers::load_visible_libraries;
+use emby_catalog::libraries::library_primary_image_tags;
+use emby_catalog::presentation::emby_date;
 
 pub(super) fn is_box_set_only_request(query: &ItemsQuery) -> bool {
     let item_types = csv_values(query.include_item_types.as_deref());
@@ -194,25 +187,6 @@ pub(super) async fn collections_requested_by_id(
         .iter()
         .filter_map(|id| collections.get(id).cloned())
         .collect())
-}
-
-pub(super) fn requested_resource_positions(requested_ids: &[i64]) -> HashMap<i64, usize> {
-    let mut positions = HashMap::with_capacity(requested_ids.len());
-    for (position, id) in requested_ids.iter().enumerate() {
-        positions.entry(*id).or_insert(position);
-    }
-    positions
-}
-
-pub(crate) fn sort_media_rows_by_requested_ids(
-    rows: &mut [emby_db::models::MediaItemRow],
-    requested_ids: &[i64],
-) {
-    if requested_ids.is_empty() {
-        return;
-    }
-    let positions = requested_resource_positions(requested_ids);
-    rows.sort_by_key(|row| positions.get(&row.id).copied().unwrap_or(usize::MAX));
 }
 
 pub(super) fn requested_item_positions_with_virtual_entries(

@@ -9,7 +9,36 @@ use emby_db::{
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-use super::hierarchy::{BoxSetParentScope, RootBrowseMode, apply_library_item_type};
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RootBrowseMode {
+    /// Preserve the caller's normal global-vs-user root projection.
+    Default,
+    /// Emby's virtual `AggregateFolder` (public ID 1), whose children are
+    /// plain `Folder` DTOs even for a user-scoped query.
+    AggregateFolder,
+    /// Emby's virtual `UserRootFolder` (public ID 2), whose children are
+    /// `CollectionFolder` DTOs even on the unscoped `/Items` route.
+    UserRootFolder,
+}
+
+pub(crate) enum BoxSetParentScope {
+    AllVisible,
+    Libraries(Vec<i64>),
+    VirtualLibrary {
+        library_ids: Vec<i64>,
+        entity_ids: Vec<i64>,
+    },
+    Empty,
+}
+
+pub(crate) fn apply_library_item_type(query: &mut ItemQuery, library_type: &str, recursive: bool) {
+    match (library_type, recursive) {
+        ("movies", false) => query.item_type = Some("Movie".into()),
+        ("tvshows", false) => query.item_type = Some("Series".into()),
+        _ => {}
+    }
+}
+
 use crate::{
     access::{emby_guid_format_error, visible_library_ids},
     resource_ids::{
@@ -50,7 +79,7 @@ impl<'a> ResolvedParent<'a> {
         Ok(*kind)
     }
 
-    pub(super) async fn library(
+    pub(crate) async fn library(
         &self,
         state: &ApiState,
     ) -> ApiResult<Option<&(LibraryRow, Option<VirtualLibraryConfig>)>> {
@@ -73,14 +102,14 @@ impl<'a> ResolvedParent<'a> {
                 state
                     .media_cache
                     .cache_media_resource_kind(id, MediaResourceKind::Library);
-                let config = lib.virtual_library_config();
+                let config = lib.virtual_library_config()?;
                 Ok(Some((lib, config)))
             })
             .await?;
         Ok(value.as_ref())
     }
 
-    pub(super) async fn collection(&self, state: &ApiState) -> ApiResult<Option<CollectionRow>> {
+    pub(crate) async fn collection(&self, state: &ApiState) -> ApiResult<Option<CollectionRow>> {
         let Some(id) = parse_optional_parent_id(self.raw)? else {
             return Ok(None);
         };
@@ -175,7 +204,7 @@ pub async fn apply_parent_or_library_filter(
 /// confusing Emby's virtual root IDs with a persisted media ID. An unknown
 /// numeric or UUID parent is a root browse on Emby; a non-resource token is a
 /// GUID parse failure. Existing persisted parents remain normal child scopes.
-pub(super) async fn root_browse_mode(
+pub(crate) async fn root_browse_mode(
     state: &ApiState,
     parent: &ResolvedParent<'_>,
 ) -> ApiResult<Option<RootBrowseMode>> {
@@ -215,7 +244,7 @@ pub(super) async fn root_browse_mode(
 /// Checks whether `raw_parent_id` resolves to a `CollectionType: "boxsets"`
 /// library. Returns `Ok(Some(accessible))` when it IS a `boxsets` library, or
 /// `Ok(None)` otherwise.
-pub(super) async fn resolve_boxsets_library_parent(
+pub(crate) async fn resolve_boxsets_library_parent(
     state: &ApiState,
     parent: &ResolvedParent<'_>,
     viewer_user_id: Uuid,
@@ -233,7 +262,7 @@ pub(super) async fn resolve_boxsets_library_parent(
 /// Resolves an optional `ParentId` for `IncludeItemTypes=BoxSet` requests so
 /// browsing the Collections tab inside a specific media library returns only
 /// collections that contain at least one visible item from that library.
-pub(super) async fn resolve_box_set_parent_scope(
+pub(crate) async fn resolve_box_set_parent_scope(
     state: &ApiState,
     parent: &ResolvedParent<'_>,
     viewer_user_id: Uuid,
@@ -266,21 +295,20 @@ pub(super) async fn resolve_box_set_parent_scope(
     if let Some(config) = config {
         let access =
             crate::access::UserAccessContext::load(state.catalog_access(), viewer_user_id).await?;
-        let Some(vscope) = crate::routes::virtual_libraries::matched_scope_for_library(
-            state,
-            lib,
-            config,
-            &access,
-            viewer_user_id,
-            None,
-        )
-        .await?
+        use emby_catalog::virtual_libraries::ResolvedScope;
+        let ResolvedScope::Matched(vscope) =
+            emby_catalog::virtual_libraries::matched_scope_for_library(
+                &state.db,
+                lib,
+                config,
+                &access,
+                viewer_user_id,
+                None,
+            )
+            .await?
         else {
             return Ok(BoxSetParentScope::Empty);
         };
-        if vscope.effective_library_ids.is_empty() || vscope.matched_entity_ids.is_empty() {
-            return Ok(BoxSetParentScope::Empty);
-        }
         return Ok(BoxSetParentScope::VirtualLibrary {
             library_ids: vscope.effective_library_ids,
             entity_ids: vscope.matched_entity_ids,

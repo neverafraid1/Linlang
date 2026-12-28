@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::smart_collections::physical_library_ids;
+use emby_catalog::virtual_libraries::physical_library_ids;
 
 fn truncate_error_message(message: &str, max_chars: usize) -> String {
     let mut out: String = message.chars().take(max_chars).collect();
@@ -105,6 +105,7 @@ async fn sync_external_list_inner(
     snap: &mut RuntimeSyncSnapshot,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> Result<SyncExternalListOutcome, SyncStepError> {
+    let pool = &state.db;
     if is_cancelled(cancel_rx) {
         return Err(SyncStepError::Cancelled);
     }
@@ -145,12 +146,11 @@ async fn sync_external_list_inner(
         return Err(SyncStepError::Cancelled);
     }
 
-    let effective_library_ids = physical_library_ids(state, &list.source_library_ids, None, None)
-        .await
-        .map_err(SyncStepError::Failed)?;
+    let effective_library_ids =
+        physical_library_ids(pool, &list.source_library_ids, None, None).await?;
 
     if matches!(list.provider.as_str(), "mdblist" | "trakt_list") {
-        let existing_items = external_lists::list_items(&state.db, list.id).await?;
+        let existing_items = external_lists::list_items(pool, list.id).await?;
         merge_existing_enriched_metadata(&mut fetched_items, &existing_items);
 
         if list.show_missing_items
@@ -176,10 +176,10 @@ async fn sync_external_list_inner(
         return Err(SyncStepError::Cancelled);
     }
 
-    external_lists::replace_items(&state.db, list.id, &fetched_items).await?;
-    let persisted_items = external_lists::list_item_stubs(&state.db, list.id).await?;
+    external_lists::replace_items(pool, list.id, &fetched_items).await?;
+    let persisted_items = external_lists::list_item_stubs(pool, list.id).await?;
     let matched_map = external_lists::match_items_to_local_versions(
-        &state.db,
+        pool,
         &persisted_items,
         &effective_library_ids,
         VisibilityPolicy::default(),
@@ -190,7 +190,7 @@ async fn sync_external_list_inner(
     let matched_entries = matched_map.len();
     let replacement = planned_collection_replacement(list, &persisted_items, &matched_map);
     let (list, synced_collection_items) = external_lists::complete_sync_and_replace_collection(
-        &state.db,
+        pool,
         list.id,
         "ok",
         None,
@@ -219,16 +219,17 @@ pub async fn refresh_local_matches_and_collection_locked(
     list: &ExternalListRow,
     _sync_guard: &tokio::sync::OwnedMutexGuard<()>,
 ) -> AppResult<SyncExternalListOutcome> {
+    let pool = &state.db;
     let effective_library_ids =
-        physical_library_ids(state, &list.source_library_ids, None, None).await?;
-    let eligible_items: Vec<_> = external_lists::list_item_stubs(&state.db, list.id)
+        physical_library_ids(pool, &list.source_library_ids, None, None).await?;
+    let eligible_items: Vec<_> = external_lists::list_item_stubs(pool, list.id)
         .await?
         .into_iter()
         .filter(|item| matches_collection_type(&item.media_type, &list.collection_type))
         .take(resolve_max_items(list.max_items))
         .collect();
     let matched_map = external_lists::match_items_to_local_versions(
-        &state.db,
+        pool,
         &eligible_items,
         &effective_library_ids,
         VisibilityPolicy::default(),
@@ -242,7 +243,7 @@ pub async fn refresh_local_matches_and_collection_locked(
         None
     };
     let (list, synced_collection_items) = external_lists::complete_sync_and_replace_collection(
-        &state.db,
+        pool,
         list.id,
         &list.last_sync_status,
         list.last_error.as_deref(),

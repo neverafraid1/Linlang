@@ -458,7 +458,7 @@ fn resolve_external_list_image_target<'a>(
             .filter(|url| !url.is_empty())?;
         return Some((
             url,
-            crate::routes::external_lists::external_item_primary_image_tag(item.id, url),
+            emby_catalog::charts::external_item_primary_image_tag(item.id, url),
         ));
     }
     if image_type.eq_ignore_ascii_case("Backdrop") {
@@ -469,7 +469,7 @@ fn resolve_external_list_image_target<'a>(
             .filter(|url| !url.is_empty())?;
         return Some((
             url,
-            crate::routes::external_lists::external_item_backdrop_image_tag(item.id, url),
+            emby_catalog::charts::external_item_backdrop_image_tag(item.id, url),
         ));
     }
     None
@@ -493,8 +493,11 @@ async fn serve_external_list_item_image(
         Ok(None) => return None,
         Err(error) => return Some(crate::ApiError::from(error).into_response()),
     };
-    match crate::routes::external_lists::can_access_external_list_virtual_item(
-        state, user_id, is_admin, &list,
+    match emby_catalog::charts::can_access_external_list_virtual_item(
+        state.catalog_access(),
+        user_id,
+        is_admin,
+        &list,
     )
     .await
     {
@@ -506,7 +509,7 @@ async fn serve_external_list_item_image(
                 include_body,
             ));
         }
-        Err(error) => return Some(error.into_response()),
+        Err(error) => return Some(crate::ApiError::from(error).into_response()),
     }
 
     let Some((remote_url, tag)) = resolve_external_list_image_target(&item, image_type, index)

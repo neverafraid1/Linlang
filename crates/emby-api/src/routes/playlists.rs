@@ -14,9 +14,9 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use crate::access::{emby_guid_format_error, emby_object_ref_error, visible_library_ids};
+use crate::catalog::params::get_instant_mix;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
-use crate::routes::items::get_instant_mix;
 use crate::state::ApiState;
 use emby_catalog::{
     item_dto::row_to_dto_with_server_id,

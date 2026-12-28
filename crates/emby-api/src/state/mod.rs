@@ -221,11 +221,7 @@ pub(crate) fn hash_sorted_id_list(ids: &[i64]) -> String {
     hash_id_list(&sorted)
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SearchSortFlags {
-    pub enable_chinese_search: bool,
-    pub enable_pinyin_sort: bool,
-}
+pub(crate) use emby_catalog::SearchSortFlags;
 
 /// Extended state used by all emby-api route handlers.
 /// Wraps the core AppState and adds the TranscodeManager.

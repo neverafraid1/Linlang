@@ -385,6 +385,49 @@ async fn external_list_mdblist_virtual_library_full_chart_and_missing_items() {
     assert_eq!(owned_items.len(), 1);
     assert_eq!(owned_items[0]["Id"], inception_id.to_string());
 
+    // The old library still points at this list. A viewer with grants to both
+    // libraries must not follow a moved list through its stale parent.
+    let chart = list_id.parse::<i64>().unwrap();
+    let original = target_library_id.parse::<i64>().unwrap();
+    emby_db::repo::external_lists::set_targets(&pool, chart, Some(lib_a), None)
+        .await
+        .unwrap();
+    let rejected=put_auth(&app,&format!("/Linlang/ExternalLists/{list_id}"),&admin_token)
+        .json(&json!({"Name":"ForeignTarget","Provider":"mdblist","SourceUrl":mdblist_url,"ShowMissingItems":true,"CollectionType":"movies","SourceLibraryIds":[lib_a.to_string()]}))
+        .send().await.unwrap();
+    assert_eq!(rejected.status(), 409);
+    let unchanged = emby_db::repo::external_lists::get_by_id(&pool, chart)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged.name, list_name);
+    assert!(!unchanged.show_missing_items);
+    assert!(
+        !emby_db::repo::libraries::get_by_id(&pool, lib_a)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_virtual()
+    );
+    let stale: Value = app
+        .get_auth(
+            &format!("/Users/{admin_id}/Items?ParentId={original}&Recursive=true&Limit=3"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stale["TotalRecordCount"], 0, "{stale}");
+    assert_eq!(stale["Items"], json!([]));
+    emby_db::repo::external_lists::set_targets(&pool, chart, Some(original), None)
+        .await
+        .unwrap();
+
     // Cleanup
     let del_resp = app
         .delete_auth(

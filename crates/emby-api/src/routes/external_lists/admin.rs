@@ -366,13 +366,10 @@ pub(super) async fn update_external_list(
     )
     .await?;
 
-    let source_changed = provider_to_str(input.provider) != existing.provider
-        || input.source_url != existing.source_url
-        || input.source_list_id != existing.source_list_id;
-
+    let (overview, update_overview) = resolve_overview_update(body.overview.as_deref());
     let updated = emby_db::repo::external_lists::update_and_reset_if_source_changed(
         &state.db,
-        list_id,
+        &existing,
         &UpdateExternalList {
             name: &input.name,
             provider: provider_to_str(input.provider),
@@ -387,45 +384,20 @@ pub(super) async fn update_external_list(
             auto_refresh_hours: input.auto_refresh_hours,
             enabled: input.enabled,
         },
-        source_changed,
+        overview,
+        update_overview,
+        |options| {
+            set_backing_rule(
+                options,
+                list_id,
+                &input.source_library_ids,
+                &input.pinned_item_ids,
+                input.max_items,
+            )
+        },
     )
     .await?
     .ok_or_else(|| ApiError::NotFound(format!("External list {id_str} not found")))?;
-
-    if let Some(lib_id) = existing.target_library_id
-        && let Some(library) = emby_db::repo::libraries::get_by_id(&state.db, lib_id).await?
-    {
-        let mut options = library.options;
-        set_backing_rule(
-            &mut options,
-            list_id,
-            &input.source_library_ids,
-            &input.pinned_item_ids,
-            input.max_items,
-        )?;
-        emby_db::repo::libraries::update_virtual_library(
-            &state.db,
-            lib_id,
-            &input.name,
-            &input.collection_type,
-            &options,
-        )
-        .await?;
-    }
-
-    if let Some(col_id) = existing.target_collection_id {
-        let (overview_val, update_overview) = resolve_overview_update(body.overview.as_deref());
-        emby_db::repo::collections::update_manual_metadata(
-            &state.db,
-            col_id,
-            Some(&input.name),
-            overview_val,
-            update_overview,
-            None,
-            None,
-        )
-        .await?;
-    }
 
     // Preserve adopted collection_items (and skip local match recomputation)
     // until the current upstream source has been synchronized at least once.
@@ -447,6 +419,7 @@ pub(super) async fn update_external_list(
         Ok(updated)
     };
     state.invalidate_all_visible_library_ids().await;
+    state.media_cache.invalidate_media_read_cache().await;
     Ok(Json(row_to_dto_with_overview(&state, refresh?).await?))
 }
 

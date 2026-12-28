@@ -556,8 +556,8 @@ pub(super) async fn collection_for_metadata_access(
     auth: &AuthenticatedUser,
     collection_id: i64,
 ) -> ApiResult<Option<emby_db::models::CollectionRow>> {
-    let Some(collection) = emby_db::repo::collections::get_by_id(&state.db, collection_id).await?
-    else {
+    let pool = &state.db;
+    let Some(collection) = emby_db::repo::collections::get_by_id(pool, collection_id).await? else {
         return Ok(None);
     };
     if auth.is_admin || collection.user_id == Some(auth.user_id) {
@@ -573,11 +573,10 @@ pub(super) async fn collection_for_metadata_access(
             return Ok(None);
         }
         if let Some(ext_list) =
-            emby_db::repo::external_lists::get_by_target_collection_id(&state.db, collection_id)
-                .await?
+            emby_db::repo::external_lists::get_by_target_collection_id(pool, collection_id).await?
         {
-            if crate::routes::external_lists::external_collection_scope(
-                state,
+            if emby_catalog::charts::external_collection_scope(
+                pool,
                 auth.user_id,
                 auth.is_admin,
                 &collection,
@@ -592,7 +591,7 @@ pub(super) async fn collection_for_metadata_access(
             return Ok(None);
         }
         let browse = emby_db::repo::collections::browse_page(
-            &state.db,
+            pool,
             &emby_db::repo::collections::CollectionBrowseQuery {
                 viewer_user_id: auth.user_id,
                 is_admin: false,

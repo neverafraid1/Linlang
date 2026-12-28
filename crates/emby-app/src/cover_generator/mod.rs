@@ -33,7 +33,7 @@ pub use validation::*;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::smart_collections::{physical_library_ids, virtual_library_allowed_types};
+use emby_catalog::virtual_libraries::{physical_library_ids, virtual_library_allowed_types};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};

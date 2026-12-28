@@ -1,13 +1,14 @@
 //! Item listing, search hints, counts, prefixes, Latest, Resume, item detail, and misc item reads.
 
+pub(in crate::routes::items) use crate::catalog::params::*;
 mod filters;
-pub(crate) use filters::*;
+pub(in crate::routes::items) use filters::*;
 mod detail;
 pub(in crate::routes::items) use detail::*;
 mod latest;
-pub(crate) use latest::*;
+pub(in crate::routes::items) use latest::*;
 mod resume;
-pub(crate) use resume::*;
+pub(in crate::routes::items) use resume::*;
 
 use crate::error::{ApiError, ApiResult};
 use axum::{
@@ -33,35 +34,43 @@ use super::hierarchy::{
     is_playlist_only_request, is_root_items_request, is_user_root_items_request,
     library_detail_item, merge_requested_items_with_virtual_entries, playlist_detail_item,
     playlist_folder_items, requested_item_positions_with_virtual_entries, root_items_response,
-    selected_system_root_items, sort_media_rows_by_requested_ids, user_root_item_value,
-    visible_collection_count,
-};
-use super::parent::{
-    ResolvedParent, apply_parent_or_library_filter_detailed, resolve_box_set_parent_scope,
-    resolve_boxsets_library_parent, root_browse_mode,
+    selected_system_root_items, user_root_item_value, visible_collection_count,
 };
 use super::people::{
-    apply_person_filters, find_person_item_dto_for_user, projected_requested_virtual_people,
-    remove_person_aspect_ratio, remove_series_runtime_ticks, requested_item_types_are_only_person,
-    requested_item_types_exclude_person, should_include_people_in_mixed_items,
-    should_include_requested_virtual_people, sort_projected_items, stable_numeric_id,
-    virtual_people_page,
+    apply_person_filters, remove_person_aspect_ratio, remove_series_runtime_ticks,
+    requested_item_types_are_only_person, requested_item_types_exclude_person,
+    should_include_people_in_mixed_items, should_include_requested_virtual_people,
 };
 use super::projection::{
     ItemProjection, project_item_dto_with_image_options, project_items_with_image_options,
 };
-use super::user_data::attach_user_data;
 use crate::access::{
     UserAccessContext, authorized_item_path_user_id, emby_guid_format_error, emby_object_ref_error,
     parse_emby_query_user_id, require_admin, require_item_access,
     require_item_row_access_with_context,
 };
+use crate::catalog::parent::{
+    ResolvedParent, apply_parent_or_library_filter_detailed, resolve_box_set_parent_scope,
+    resolve_boxsets_library_parent, root_browse_mode,
+};
+use crate::catalog::people_context;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{
     NONEXISTENT_MEDIA_ID, is_well_formed_media_id, parse_media_id, parse_optional_parent_id,
     resolve_media_resource_kind_cached,
 };
 use crate::state::{ApiState, SearchSortFlags};
+use emby_catalog::feeds::{
+    ResumePage, latest_item_types, resume_item_page, sort_media_rows_by_requested_ids,
+};
+use emby_catalog::user_data::attach_user_data;
+use emby_catalog::{
+    item_dto::stable_numeric_id,
+    ordering::{MixedItem, sorted_page},
+    people::{
+        find_person_item_dto_for_user, projected_requested_virtual_people, virtual_people_page,
+    },
+};
 use emby_catalog::{
     lists::ListEnrichmentTargets,
     tv_metadata::{
@@ -227,27 +236,6 @@ pub(super) struct ItemsQuery {
     pub(super) tags: Option<String>,
     #[serde(alias = "excludeTags", alias = "excludetags")]
     pub(super) exclude_tags: Option<String>,
-}
-
-pub(crate) fn empty_items_value() -> Value {
-    json!({ "Items": [], "TotalRecordCount": 0 })
-}
-
-pub(crate) fn paged_items_value(
-    items: Vec<Value>,
-    total: i32,
-    start_index: Option<i64>,
-    limit: Option<i64>,
-    enable_total_record_count: Option<bool>,
-) -> Value {
-    let total = crate::query::emby_paged_total_record_count(
-        enable_total_record_count,
-        start_index,
-        limit,
-        total,
-        items.len(),
-    );
-    json!({ "Items": items, "TotalRecordCount": total })
 }
 
 impl ItemsQuery {
@@ -420,6 +408,7 @@ async fn execute_items_query(
     parent: &ResolvedParent<'_>,
     q: &ItemsQuery,
 ) -> ApiResult<Value> {
+    let pool = &state.db;
     let recursive = q.recursive.unwrap_or(false);
     let has_user_context = ctx.is_user_scoped || ctx.requested_user_id.is_some();
     let root_mode = root_browse_mode(state, parent).await?;
@@ -582,7 +571,7 @@ async fn execute_items_query(
             } else {
                 ItemProjection::Browse
             };
-            let (items, total) = crate::routes::external_lists::evaluate_external_list_for_library(
+            let (items, total) = crate::catalog::charts::evaluate_external_list_for_library(
                 state,
                 vlib.id,
                 vcfg.external_list_id,
@@ -603,8 +592,8 @@ async fn execute_items_query(
             return Ok(q.paged_items(items, total));
         }
         let has_explicit_client_sort = q.sort_by.as_deref().is_some_and(|s| !s.trim().is_empty());
-        crate::routes::virtual_libraries::apply_virtual_library_to_item_query(
-            state,
+        emby_catalog::virtual_libraries::apply_virtual_library_to_item_query(
+            pool,
             vlib,
             vcfg,
             &access,
@@ -643,6 +632,15 @@ async fn execute_items_query(
     let include_people = parent_virtual_library.is_none()
         && !ctx.is_user_scoped
         && should_include_people_in_mixed_items(q, &query);
+    let render_user_data = q.enable_user_data != Some(false) && query.user_id.is_some();
+    let mixed_sort = include_people
+        .then(|| emby_db::repo::SortSpec::parse(sort_by.as_deref(), sort_order.as_deref()));
+    let sort_by_user = mixed_sort
+        .as_ref()
+        .is_some_and(|sort| sort.needs_user_data());
+    if sort_by_user {
+        query.user_id.get_or_insert(ctx.visibility_user_id);
+    }
     if include_people {
         // Apply the offset once, after merging the two ordered prefixes.
         query.start_index = 0;
@@ -659,9 +657,8 @@ async fn execute_items_query(
         ItemProjection::Browse
     };
     query.lite_projection =
-        crate::routes::items::can_use_lite_projection_for(projection, q.fields.as_deref());
+        crate::catalog::can_use_lite_projection_for(projection, q.fields.as_deref());
 
-    let pool = &state.db;
     let result = emby_db::repo::items::query_items(pool, &query).await?;
     let server_id = state.config.server_id.as_str();
     let mut rows = result.items;
@@ -674,70 +671,73 @@ async fn execute_items_query(
         q.fields.as_deref(),
     )
     .await?;
-    if q.enable_user_data != Some(false)
-        && let Some(user_id) = query.user_id
-    {
-        let targets = ListEnrichmentTargets::from_items(&items, true);
-        let ((), preloaded) = tokio::try_join!(
-            attach_tv_folder_metadata_for_projection(
-                pool,
-                &mut items,
-                projection,
-                q.fields.as_deref(),
-                q.enable_images,
-            ),
-            targets.preload(pool, user_id, Some(access.visibility_policy())),
-        )?;
-        if has_search_term {
-            attach_folder_runtime_ticks(pool, &mut items).await?;
-        }
-        attach_user_data_with_access(
-            pool,
-            &mut items,
-            user_id,
-            access.can_download,
-            Some(&preloaded),
-        )
-        .await?;
-        apply_tv_counts(&mut items, &preloaded.tv_counts);
-    } else {
+    let need_counts = render_user_data
+        || mixed_sort.as_ref().is_some_and(|sort| {
+            sort.clauses
+                .iter()
+                .any(|clause| clause.key == emby_db::repo::SortKey::IsPlayed)
+        });
+    let targets = (render_user_data || sort_by_user)
+        .then(|| ListEnrichmentTargets::from_items(&items, need_counts));
+    let ((), preloaded) = tokio::try_join!(
         attach_tv_folder_metadata_for_projection(
             pool,
             &mut items,
             projection,
             q.fields.as_deref(),
             q.enable_images,
+        ),
+        async {
+            match targets {
+                Some(targets) => targets
+                    .preload(
+                        pool,
+                        ctx.visibility_user_id,
+                        Some(access.visibility_policy()),
+                    )
+                    .await
+                    .map(Some),
+                None => Ok(None),
+            }
+        }
+    )?;
+    if has_search_term {
+        attach_folder_runtime_ticks(pool, &mut items).await?;
+    }
+    if render_user_data && let Some(data) = &preloaded {
+        attach_user_data_with_access(
+            pool,
+            &mut items,
+            ctx.visibility_user_id,
+            access.can_download,
+            Some(data),
         )
         .await?;
-        if has_search_term {
-            attach_folder_runtime_ticks(pool, &mut items).await?;
-        }
-        if !access.can_download {
-            for item in &mut items {
-                item.can_download = Some(false);
-            }
+        apply_tv_counts(&mut items, &data.tv_counts);
+    } else if !access.can_download {
+        for item in &mut items {
+            item.can_download = Some(false);
         }
     }
 
     if include_people {
         let (people_dtos, people_total) = virtual_people_page(
-            state,
+            people_context(state),
             ctx.visibility_user_id,
             query,
             &exclude_tokens,
-            q.enable_user_data != Some(false),
             true,
         )
         .await?;
         let total = result.total_count + people_total;
-        let combined = items.into_iter().map(|dto| (dto, projection)).chain(
-            people_dtos
-                .into_iter()
-                .map(|dto| (dto, ItemProjection::Person)),
-        );
-        let mut page_items = sorted_projected_page(combined, q);
-        if emby_db::repo::items::SortSpec::parse(sort_by.as_deref(), sort_order.as_deref())
-            .is_primary_date_created()
+        let combined = items
+            .into_iter()
+            .map(|dto| MixedItem::media(dto, projection, preloaded.as_ref()))
+            .chain(people_dtos);
+        let mut page_items = sorted_projected_page(combined, q)?;
+        if mixed_sort
+            .as_ref()
+            .is_some_and(|sort| sort.is_primary_date_created())
         {
             remove_person_aspect_ratio(&mut page_items);
         }
@@ -764,7 +764,7 @@ async fn execute_items_query(
     {
         let mut virtual_items = if include_requested_virtual_people {
             projected_requested_virtual_people(
-                state,
+                people_context(state),
                 ctx.visibility_user_id,
                 &requested_media_ids,
                 &query,
@@ -964,33 +964,12 @@ pub(super) async fn get_item_counts(
     Ok(Json(value).into_response())
 }
 
-/// Catalog pages sort scope values without deduplicating or folding policy tags.
-pub(crate) fn catalog_cache_key_fragment(
-    access: &UserAccessContext,
-    parent_id: Option<i64>,
-    recursive: bool,
-    include_types: Option<&[String]>,
-) -> String {
-    let mut types = include_types.unwrap_or_default().to_vec();
-    types.sort();
-    let mut tags = access.policy_tags().unwrap_or_default().to_vec();
-    tags.sort();
-    format!(
-        "libraries={}:parent={}:recursive={recursive}:types={}:rating={:?}:tags={}:inc={}",
-        crate::state::hash_sorted_id_list(&access.visible_library_ids),
-        parent_id.map(|id| id.to_string()).unwrap_or_default(),
-        types.join(","),
-        access.parental_rating_limit,
-        tags.join(","),
-        access.policy_inclusive(),
-    )
-}
-
 pub(super) async fn get_item_prefixes(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<ItemsQuery>,
 ) -> ApiResult<impl IntoResponse> {
+    let pool = &state.db;
     let user_id = parse_emby_query_user_id(q.user_id.as_deref())?.unwrap_or(auth.user_id);
     if !auth.is_admin && auth.user_id != user_id {
         return Err(ApiError::Forbidden(
@@ -1008,8 +987,9 @@ pub(super) async fn get_item_prefixes(
             .collect::<Vec<_>>()
     });
     let use_pinyin_sort = state.search_sort_flags().await.enable_pinyin_sort;
-    if let Some(vscope) = crate::routes::virtual_libraries::resolve_virtual_library_matched_scope(
-        &state,
+    use emby_catalog::virtual_libraries::ResolvedScope;
+    match emby_catalog::virtual_libraries::resolve_virtual_library_matched_scope(
+        pool,
         parent_id,
         &access,
         user_id,
@@ -1017,31 +997,29 @@ pub(super) async fn get_item_prefixes(
     )
     .await?
     {
-        if vscope.effective_library_ids.is_empty()
-            || vscope.allowed_lowercase_types.is_empty()
-            || vscope.matched_entity_ids.is_empty()
-        {
-            return Ok(Json(Value::Array(Vec::new())).into_response());
+        ResolvedScope::Physical => {}
+        ResolvedScope::Empty => return Ok(Json(Value::Array(Vec::new())).into_response()),
+        ResolvedScope::Matched(vscope) => {
+            let rows = emby_db::repo::taxonomy::list_name_prefixes_scoped(
+                pool,
+                &vscope.effective_library_ids,
+                Some(&vscope.allowed_lowercase_types),
+                None,
+                recursive,
+                use_pinyin_sort,
+                access.parental_rating_limit,
+                access.policy_tags(),
+                access.policy_inclusive(),
+                Some(&vscope.matched_entity_ids),
+            )
+            .await?;
+            let items: Vec<Value> = rows
+                .into_iter()
+                .filter(|prefix| !prefix.is_empty())
+                .map(|prefix| json!({ "Name": prefix }))
+                .collect();
+            return Ok(Json(Value::Array(items)).into_response());
         }
-        let rows = emby_db::repo::taxonomy::list_name_prefixes_scoped(
-            &state.db,
-            &vscope.effective_library_ids,
-            Some(&vscope.allowed_lowercase_types),
-            None,
-            recursive,
-            use_pinyin_sort,
-            access.parental_rating_limit,
-            access.policy_tags(),
-            access.policy_inclusive(),
-            Some(&vscope.matched_entity_ids),
-        )
-        .await?;
-        let items: Vec<Value> = rows
-            .into_iter()
-            .filter(|prefix| !prefix.is_empty())
-            .map(|prefix| json!({ "Name": prefix }))
-            .collect();
-        return Ok(Json(Value::Array(items)).into_response());
     }
     let cache_key = || {
         let scope =
@@ -1051,7 +1029,7 @@ pub(super) async fn get_item_prefixes(
     let value = state
         .get_or_compute_media_read_json(cache_key, Duration::from_secs(60), || async {
             let rows = emby_db::repo::taxonomy::list_name_prefixes(
-                &state.db,
+                pool,
                 &access.visible_library_ids,
                 include_types.as_deref(),
                 parent_id,
@@ -1162,15 +1140,6 @@ pub(super) async fn get_critic_reviews(Path(_id): Path<String>) -> ApiResult<imp
     Ok(Json(empty_items_value()))
 }
 
-pub(crate) async fn get_instant_mix(Path(id): Path<String>) -> ApiResult<impl IntoResponse> {
-    if !is_well_formed_media_id(&id) {
-        return Err(emby_guid_format_error());
-    }
-    // InstantMix is empty on the reference server when no mix provider is
-    // configured, including for a well-formed resource ID that does not exist.
-    Ok(Json(empty_items_value()))
-}
-
 pub(super) async fn make_item_private(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
@@ -1208,37 +1177,28 @@ pub(super) fn is_recursive_person_only_items_request(q: &ItemsQuery, recursive: 
         && q.list_item_ids.is_none()
 }
 
-/// Sort full DTOs so fields omitted from the projection can still determine
-/// order. Keep each DTO's projection alongside it until the page is selected.
+/// Apply field and image options only to the selected page.
 pub(super) fn sorted_projected_page(
-    items: impl IntoIterator<Item = (BaseItemDto, ItemProjection)>,
+    items: impl IntoIterator<Item = MixedItem>,
     q: &ItemsQuery,
-) -> Vec<Value> {
-    let mut sort_values: Vec<_> = items
-        .into_iter()
-        .map(|(dto, projection)| {
-            (
-                serde_json::to_value(dto).unwrap_or_else(|_| json!({})),
-                projection,
-            )
-        })
-        .collect();
-    sort_projected_items(
-        &mut sort_values,
+) -> ApiResult<Vec<Value>> {
+    let page = sorted_page(
+        items,
         q.sort_by.as_deref(),
         q.sort_order.as_deref(),
-    );
-    let page = sort_values
-        .into_iter()
-        .skip(q.start_index.unwrap_or(0).max(0) as usize)
-        .take(q.limit.unwrap_or(i64::MAX).max(0) as usize);
-    super::projection::project_values(
-        page,
+        q.start_index.unwrap_or(0),
+        q.limit,
+    )
+    .map(|(item, projection)| serde_json::to_value(item).map(|value| (value, projection)))
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|error| ApiError::InternalError(format!("Item serialization failed: {error}")))?;
+    Ok(super::projection::project_values(
+        page.into_iter(),
         q.fields.as_deref(),
         q.enable_images,
         q.enable_image_types.as_deref(),
         q.image_type_limit,
-    )
+    ))
 }
 
 pub(super) async fn user_person_only_items(
@@ -1265,16 +1225,15 @@ pub(super) async fn user_person_only_items(
     access.apply_to_item_query(&mut query);
     let exclude_tokens = csv_values(q.exclude_item_ids.as_deref());
     let (people, total) = virtual_people_page(
-        state,
+        people_context(state),
         user_id,
         query,
         &exclude_tokens,
-        q.enable_user_data != Some(false),
         false,
     )
     .await?;
     let items = project_items_with_image_options(
-        people,
+        people.into_iter().map(|item| item.dto).collect(),
         ItemProjection::Person,
         q.fields.as_deref(),
         q.enable_images,

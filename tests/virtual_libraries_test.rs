@@ -1614,6 +1614,57 @@ async fn smart_rule_collection_crud_sync_boxset_visibility_and_mode_switch() {
         vec![movie_b_id, movie_a_id]
     );
 
+    // A damaged persisted rule must never replace membership with default matches.
+    let original = emby_db::repo::smart_collections::get_by_collection_id(&pool, col_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let member_ids = emby_db::repo::collections::get_item_ids(&pool, col_id)
+        .await
+        .unwrap();
+    let broken = json!({"Mode":"rules","SourceLibraryIds":"bad"});
+    emby_db::repo::smart_collections::upsert(
+        &pool,
+        col_id,
+        &original.collection_type,
+        &broken,
+        original.matched_count,
+        original.last_synced_at,
+    )
+    .await
+    .unwrap();
+    let rejected = app
+        .post_auth(
+            &format!("/Linlang/VirtualLibraries/{col_id}/Sync"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 500);
+    assert_eq!(
+        emby_db::repo::collections::get_item_ids(&pool, col_id)
+            .await
+            .unwrap(),
+        member_ids
+    );
+    let unchanged = emby_db::repo::smart_collections::get_by_collection_id(&pool, col_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged.config, broken);
+    assert_eq!(unchanged.last_synced_at, original.last_synced_at);
+    emby_db::repo::smart_collections::upsert(
+        &pool,
+        col_id,
+        &original.collection_type,
+        &original.config,
+        original.matched_count,
+        original.last_synced_at,
+    )
+    .await
+    .unwrap();
+
     // 3. Insert a new matching 4K movie and trigger POST /Linlang/VirtualLibraries/{id}/Sync
     let mut m_4k_d = empty_media_insert(format!("4K_Top_D_{suffix}"), "Movie", phys_lib);
     m_4k_d.path = Some(format!("/media/sc_{suffix}/d_4k.mkv"));

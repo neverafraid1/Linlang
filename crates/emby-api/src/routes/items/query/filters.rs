@@ -1,17 +1,5 @@
 use super::*;
 
-fn csv_tokens(value: Option<&str>) -> impl Iterator<Item = &str> {
-    value
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-}
-
-pub(in crate::routes::items) fn csv_values(value: Option<&str>) -> Vec<String> {
-    csv_tokens(value).map(str::to_string).collect()
-}
-
 /// Emby compares tag values case-insensitively but preserves leading and
 /// trailing whitespace. Do not reuse the general CSV parser here: it trims
 /// values intended for identifier and genre filters.
@@ -213,28 +201,6 @@ pub(in crate::routes::items) fn apply_metadata_item_filters(
     Ok(())
 }
 
-fn has_item_filter(filters: Option<&str>, needle: &str) -> bool {
-    csv_tokens(filters).any(|filter| filter.eq_ignore_ascii_case(needle))
-}
-
-pub(crate) fn played_filter(explicit: Option<bool>, filters: Option<&str>) -> Option<bool> {
-    explicit.or_else(|| {
-        if has_item_filter(filters, "IsPlayed") {
-            Some(true)
-        } else {
-            has_item_filter(filters, "IsUnplayed").then_some(false)
-        }
-    })
-}
-
-pub(crate) fn favorite_filter(explicit: Option<bool>, filters: Option<&str>) -> Option<bool> {
-    explicit.or_else(|| has_item_filter(filters, "IsFavorite").then_some(true))
-}
-
-pub(crate) fn resumable_filter(explicit: Option<bool>, filters: Option<&str>) -> Option<bool> {
-    explicit.or_else(|| has_item_filter(filters, "IsResumable").then_some(true))
-}
-
 pub(in crate::routes::items) fn requested_is_favorite(q: &ItemsQuery) -> Option<bool> {
     favorite_filter(q.is_favorite, q.filters.as_deref())
 }
@@ -247,73 +213,6 @@ fn csv_or_pipe_values(value: Option<&str>) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
-}
-
-fn resolve_media_types_item_types(media_types: Option<&str>) -> Option<Vec<String>> {
-    let requested = csv_values(media_types);
-    if requested.is_empty() {
-        return None;
-    }
-    let wants_video = requested.iter().any(|mt| mt.eq_ignore_ascii_case("Video"));
-    if wants_video {
-        Some(vec![
-            "Movie".into(),
-            "Episode".into(),
-            "Video".into(),
-            "Trailer".into(),
-        ])
-    } else {
-        Some(Vec::new())
-    }
-}
-
-/// Intersects `include_types` with the canonical item types corresponding to
-/// Emby's `MediaTypes` query parameter. Returns `true` when the intersection
-/// is empty (forcing an empty query result).
-pub(super) fn intersect_media_types(
-    include_types: &mut Vec<String>,
-    media_types: Option<&str>,
-    lowercase: bool,
-) -> bool {
-    let Some(media_type_items) = resolve_media_types_item_types(media_types) else {
-        return false;
-    };
-    if media_type_items.is_empty() {
-        return true;
-    }
-    if include_types.is_empty() {
-        *include_types = if lowercase {
-            media_type_items
-                .into_iter()
-                .map(|value| value.to_ascii_lowercase())
-                .collect()
-        } else {
-            media_type_items
-        };
-        return false;
-    }
-    include_types.retain(|item_type| {
-        media_type_items
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(item_type))
-    });
-    include_types.is_empty()
-}
-
-pub(super) fn canonical_item_types(value: Option<&str>) -> Vec<String> {
-    csv_tokens(value)
-        .map(emby_db::repo::items::canonical_item_type)
-        .collect()
-}
-
-pub(crate) fn item_type_filters(
-    include: Option<&str>,
-    exclude: Option<&str>,
-    media_types: Option<&str>,
-) -> (Vec<String>, Vec<String>, bool) {
-    let mut include = canonical_item_types(include);
-    let force_empty = intersect_media_types(&mut include, media_types, false);
-    (include, canonical_item_types(exclude), force_empty)
 }
 
 /// Shared filter application for both `/Items` and `/Users/{user_id}/Items`.
@@ -459,21 +358,6 @@ pub(in crate::routes::items) fn requested_is_folder(q: &ItemsQuery) -> Option<bo
     })
 }
 
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "PascalCase", default)]
-pub(crate) struct BulkMediaIdsQuery {
-    pub ids: Option<String>,
-}
-
-pub(crate) fn csv_media_ids(value: Option<&str>) -> ApiResult<Vec<i64>> {
-    csv_tokens(value)
-        .map(|id| {
-            parse_media_id(id)
-                .ok_or_else(|| ApiError::ValidationError(format!("Invalid item ID: {id}")))
-        })
-        .collect()
-}
-
 #[derive(Clone, Debug)]
 pub(in crate::routes::items) enum RequestedItemId {
     Resource(i64),
@@ -556,10 +440,7 @@ pub(in crate::routes::items) fn parse_requested_item_ids(
 pub(in crate::routes::items) fn external_list_filters_from_items_query<'a>(
     q: &'a ItemsQuery,
     resolved_query: &ItemQuery,
-) -> ApiResult<(
-    crate::routes::external_lists::ExternalListEvalFilters<'a>,
-    bool,
-)> {
+) -> ApiResult<(emby_catalog::charts::ExternalListEvalFilters<'a>, bool)> {
     let (include_item_types, exclude_item_types, force_empty) = item_type_filters(
         q.include_item_types.as_deref(),
         q.exclude_item_types.as_deref(),
@@ -573,7 +454,7 @@ pub(in crate::routes::items) fn external_list_filters_from_items_query<'a>(
     let requested_ids = parse_requested_item_ids(q.ids.as_deref())?;
     let ids = (!requested_ids.entries.is_empty()).then_some(requested_ids.resources);
     Ok((
-        crate::routes::external_lists::ExternalListEvalFilters {
+        emby_catalog::charts::ExternalListEvalFilters {
             include_item_types,
             exclude_item_types,
             search_term: q.search_term.as_deref(),

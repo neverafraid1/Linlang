@@ -9,6 +9,7 @@ struct LockedTargets {
     tx: DatabaseTransaction,
     old_library: Option<LibraryRow>,
     collection_id: Option<i64>,
+    updated_at: DateTime<Utc>,
 }
 
 async fn lock_targets(
@@ -42,11 +43,15 @@ async fn lock_targets(
                 old_library = row;
             }
         }
-        let Some((current, collection_id)) = ExternalLists::find_by_id(id)
+        let Some((current, collection_id, updated_at)) = ExternalLists::find_by_id(id)
             .select_only()
-            .columns([Col::TargetLibraryId, Col::TargetCollectionId])
+            .columns([
+                Col::TargetLibraryId,
+                Col::TargetCollectionId,
+                Col::UpdatedAt,
+            ])
             .lock_exclusive()
-            .into_tuple::<(Option<i64>, Option<i64>)>()
+            .into_tuple::<(Option<i64>, Option<i64>, DateTime<Utc>)>()
             .one(&tx)
             .await
             .map_err(orm_err)?
@@ -65,6 +70,7 @@ async fn lock_targets(
             tx,
             old_library,
             collection_id,
+            updated_at,
         }));
     }
 }
@@ -168,6 +174,7 @@ pub async fn delete_with_targets(
         tx,
         old_library,
         collection_id,
+        ..
     }) = lock_targets(pool, id, None).await?
     else {
         return Ok(None);
@@ -205,4 +212,66 @@ pub async fn delete_with_targets(
         removed_collection_id,
         removed_collection_images,
     }))
+}
+
+/// Recheck ownership after acquiring library and list locks in the same
+/// order as rebinding and deletion. A source reset and its backing metadata
+/// must commit together.
+pub async fn update_and_reset_if_source_changed(
+    pool: &PgPool,
+    existing: &ExternalListRow,
+    input: &UpdateExternalList<'_>,
+    overview: Option<&str>,
+    update_overview: bool,
+    update_rule: impl FnOnce(&mut JsonValue) -> DbResult<()>,
+) -> DbResult<Option<ExternalListRow>> {
+    let id = existing.id;
+    let Some(locked) = lock_targets(pool, id, None).await? else {
+        return Ok(None);
+    };
+    if locked.updated_at != existing.updated_at
+        || locked.old_library.as_ref().map(|lib| lib.id) != existing.target_library_id
+        || locked.collection_id != existing.target_collection_id
+        || existing.output_mode != input.output_mode
+    {
+        return Err(DbError::Conflict(
+            "External list changed during update".into(),
+        ));
+    }
+    let tx = locked.tx;
+    match (input.output_mode, locked.old_library, locked.collection_id) {
+        ("virtual_library", Some(library), None) if libraries::owns_target(&library, id)? => {
+            let mut options = library.options;
+            update_rule(&mut options)?;
+            libraries::update_virtual_library_on(
+                &tx,
+                library.id,
+                input.name,
+                input.collection_type,
+                options,
+            )
+            .await?;
+        }
+        ("collection", None, Some(collection_id)) => {
+            collections::update_manual_metadata_orm(
+                &tx,
+                collection_id,
+                Some(input.name),
+                overview,
+                update_overview,
+                None,
+                None,
+            )
+            .await?;
+        }
+        _ => return Err(DbError::Conflict("Invalid external list target".into())),
+    }
+    let source_changed = input.provider != existing.provider
+        || input.source_url != existing.source_url
+        || input.source_list_id != existing.source_list_id;
+    let row = update_and_reset_on(&tx, id, input, source_changed)
+        .await?
+        .ok_or_else(missing_list)?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok(Some(row))
 }

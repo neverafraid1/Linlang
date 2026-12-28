@@ -481,6 +481,21 @@ pub async fn attach_tv_counts(
     Ok(())
 }
 
+pub(crate) fn episode_count(
+    item: &BaseItemDto,
+    count: &emby_db::repo::items::TvFolderCountRow,
+) -> Option<i64> {
+    match item.item_type.as_deref() {
+        Some("Season") => Some(count.recursive_item_count),
+        Some("Series") => Some(count.series_episode_count),
+        _ => None,
+    }
+}
+
+pub(crate) fn all_episodes_played(total_episodes: i64, unplayed_count: i32) -> bool {
+    total_episodes > 0 && unplayed_count == 0
+}
+
 pub fn apply_tv_counts(
     items: &mut [BaseItemDto],
     counts: &HashMap<i64, emby_db::repo::items::TvFolderCountRow>,
@@ -492,19 +507,15 @@ pub fn apply_tv_counts(
         let Some(count) = counts.get(&item_id) else {
             continue;
         };
-        let total_episodes = match item.item_type.as_deref() {
-            Some("Season") => {
-                item.child_count = Some(count.child_count as i32);
-                item.recursive_item_count = Some(count.recursive_item_count as i32);
-                count.recursive_item_count
-            }
-            Some("Series") => {
-                item.child_count = Some(count.series_season_count as i32);
-                item.recursive_item_count = Some(count.series_episode_count as i32);
-                count.series_episode_count
-            }
-            _ => continue,
+        let Some(total_episodes) = episode_count(item, count) else {
+            continue;
         };
+        item.child_count = Some(if item.item_type.as_deref() == Some("Season") {
+            count.child_count as i32
+        } else {
+            count.series_season_count as i32
+        });
+        item.recursive_item_count = Some(total_episodes as i32);
         set_tv_folder_user_data(item, total_episodes, count.unplayed_item_count as i32);
     }
 }
@@ -514,7 +525,7 @@ pub(crate) fn set_tv_folder_user_data(
     total_episodes: i64,
     unplayed_count: i32,
 ) {
-    let all_played = total_episodes > 0 && unplayed_count == 0;
+    let all_played = all_episodes_played(total_episodes, unplayed_count);
     let value = item.user_data.get_or_insert_with(|| {
         json!({
             "PlaybackPositionTicks": 0,

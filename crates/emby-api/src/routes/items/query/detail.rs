@@ -22,6 +22,7 @@ pub(in crate::routes::items) async fn get_user_item(
     Query(detail_query): Query<UserItemDetailQuery>,
 ) -> ApiResult<Response> {
     let pool = &state.db;
+    let server_id = state.config.server_id.as_str();
     let user_id = authorized_item_path_user_id(&auth, &user_id_str)?;
     let requested_fields = detail_query
         .fields
@@ -40,8 +41,9 @@ pub(in crate::routes::items) async fn get_user_item(
         return Err(ApiError::NotFound(format!("Item {id_str} not found")));
     };
     let Some(kind) = resolve_media_resource_kind_cached(&state.inner, resource_id).await? else {
-        if let Some(virtual_item) = crate::routes::external_lists::virtual_item_detail_json(
-            &state,
+        if let Some(virtual_item) = emby_catalog::charts::virtual_item_detail_json(
+            state.catalog_access(),
+            server_id,
             user_id,
             auth.is_admin,
             resource_id,
@@ -73,10 +75,10 @@ pub(in crate::routes::items) async fn get_user_item(
             return Ok(Json(library).into_response());
         }
         MediaResourceKind::Person => {
-            let mut dto = find_person_item_dto_for_user(&state, user_id, &id_str)
+            let mut dto = find_person_item_dto_for_user(people_context(&state), user_id, &id_str)
                 .await?
                 .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
-            attach_user_data(&state, &mut dto, user_id).await?;
+            attach_user_data(state.catalog_access(), &mut dto, user_id).await?;
             return Ok(Json(project_item_dto_with_image_options(
                 dto,
                 ItemProjection::Detail,
@@ -88,14 +90,10 @@ pub(in crate::routes::items) async fn get_user_item(
             .into_response());
         }
         MediaResourceKind::Genre => {
-            let genre = emby_catalog::taxonomy::genre_detail_item_by_id(
-                pool,
-                &state.config.server_id,
-                resource_id,
-                true,
-            )
-            .await?
-            .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
+            let genre =
+                emby_catalog::taxonomy::genre_detail_item_by_id(pool, server_id, resource_id, true)
+                    .await?
+                    .ok_or_else(|| ApiError::NotFound(format!("Item {id_str} not found")))?;
             return Ok(Json(genre).into_response());
         }
     };
@@ -112,7 +110,7 @@ pub(in crate::routes::items) async fn get_user_item(
     let detail = DetailContext {
         db: pool,
         media_cache: &state.media_cache,
-        server_id: &state.config.server_id,
+        server_id,
         probes: &state,
     };
     let mut user_cache_key = user_item_detail_cache_key(item_id);

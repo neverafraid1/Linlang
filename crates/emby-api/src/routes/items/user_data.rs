@@ -8,7 +8,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use emby_catalog::user_data::{attach_user_data_for_item_id, attach_user_data_with_access};
+use emby_catalog::user_data::attach_user_data_with_access;
 use emby_dto::base_item::BaseItemDto;
 use serde::Deserialize;
 use serde_json::Value;
@@ -28,39 +28,6 @@ pub use emby_catalog::user_data::{
     default_user_data_json, default_user_data_with_favorite, played_percentage, user_data_json,
 };
 use emby_core::state::MediaResourceKind;
-
-pub async fn attach_user_data(
-    state: &ApiState,
-    dto: &mut BaseItemDto,
-    user_id: Uuid,
-) -> ApiResult<()> {
-    let downloads_allowed =
-        crate::access::policy_allows(state.catalog_access(), user_id, "EnableContentDownloading")
-            .await?;
-    attach_user_data_with_capabilities(state, dto, user_id, downloads_allowed).await
-}
-
-pub(super) async fn attach_user_data_with_capabilities(
-    state: &ApiState,
-    dto: &mut BaseItemDto,
-    user_id: Uuid,
-    downloads_allowed: bool,
-) -> ApiResult<()> {
-    let Some(id_str) = dto.id.as_deref() else {
-        return Ok(());
-    };
-    let Some(item_id) = parse_media_id(id_str) else {
-        return Ok(());
-    };
-    let pool = &state.db;
-    if dto.item_type.as_deref() == Some("Person") {
-        let is_favorite = emby_db::repo::people::is_favorite(pool, user_id, item_id).await?;
-        dto.user_data = Some(default_user_data_with_favorite(is_favorite));
-        return Ok(());
-    }
-    attach_user_data_for_item_id(pool, dto, user_id, item_id, downloads_allowed).await?;
-    Ok(())
-}
 
 pub async fn attach_user_data_to_items(
     state: &ApiState,

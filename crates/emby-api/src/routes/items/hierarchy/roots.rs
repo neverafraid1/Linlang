@@ -42,18 +42,6 @@ pub(in crate::routes::items) fn is_user_root_items_request(
     !recursive && query.ids.is_none()
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::routes::items) enum RootBrowseMode {
-    /// Preserve the caller's normal global-vs-user root projection.
-    Default,
-    /// Emby's virtual `AggregateFolder` (public ID 1), whose children are
-    /// plain `Folder` DTOs even for a user-scoped query.
-    AggregateFolder,
-    /// Emby's virtual `UserRootFolder` (public ID 2), whose children are
-    /// `CollectionFolder` DTOs even on the unscoped `/Items` route.
-    UserRootFolder,
-}
-
 /// The unscoped `/Items` root is made of `Folder` entries. `IncludeItemTypes`
 /// and `IsFolder` are evaluated against those synthetic roots after they have
 /// been built; an explicit include list takes precedence over excludes.
@@ -232,7 +220,7 @@ pub(in crate::routes::items) async fn root_folder_items(
     let page_libraries: Vec<_> = libraries.into_iter().skip(start).take(take).collect();
     let primary_image_tags = if enable_images != Some(false) {
         library_primary_image_tags(
-            state,
+            &state.db,
             &page_libraries
                 .iter()
                 .map(|library| library.id)
@@ -322,14 +310,17 @@ async fn count_virtual_library_children(
     library: &emby_db::models::LibraryRow,
     config: &emby_core::virtual_library::VirtualLibraryConfig,
 ) -> ApiResult<i64> {
+    let pool = &state.db;
     if config.mode == emby_core::virtual_library::VirtualLibraryMode::ExternalList {
-        return crate::routes::external_lists::external_list_visible_count_for_library(
-            state,
-            library.id,
-            config.external_list_id,
-            access,
-        )
-        .await;
+        return Ok(
+            emby_catalog::charts::external_list_visible_count_for_library(
+                pool,
+                library.id,
+                config.external_list_id,
+                access,
+            )
+            .await?,
+        );
     }
     let mut query = ItemQuery {
         user_id: Some(visibility_user_id),
@@ -339,8 +330,8 @@ async fn count_virtual_library_children(
         ..Default::default()
     };
     access.apply_to_item_query(&mut query);
-    crate::routes::virtual_libraries::apply_virtual_library_to_item_query(
-        state,
+    emby_catalog::virtual_libraries::apply_virtual_library_to_item_query(
+        pool,
         library,
         config,
         access,
@@ -349,7 +340,7 @@ async fn count_virtual_library_children(
         false,
     )
     .await?;
-    Ok(emby_db::repo::items::query_items(&state.db, &query)
+    Ok(emby_db::repo::items::query_items(pool, &query)
         .await?
         .total_count)
 }
@@ -370,7 +361,7 @@ pub(in crate::routes::items) async fn library_root_child_counts(
     for library in libraries {
         if emby_db::repo::libraries::is_boxsets_library(library) {
             boxsets_libraries.push(library);
-        } else if let Some(config) = library.virtual_library_config() {
+        } else if let Some(config) = library.virtual_library_config()? {
             virtual_libraries.push((library, config));
         } else {
             physical_libraries.push(library);

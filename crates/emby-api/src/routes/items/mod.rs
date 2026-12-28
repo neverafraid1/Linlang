@@ -4,7 +4,6 @@ mod delete;
 mod download;
 mod dto;
 mod hierarchy;
-mod parent;
 mod people;
 use emby_catalog::projection;
 mod query;
@@ -22,34 +21,19 @@ use axum::{
 use crate::router::fallback_handler;
 use crate::state::ApiState;
 
-pub(crate) use dto::rows_to_list_dtos_with_server_id;
+use crate::catalog::params::get_instant_mix;
+pub use crate::catalog::parent::apply_parent_or_library_filter;
 pub use dto::{
     display_media_source_name, normalize_media_streams, row_to_dto, row_to_dto_with_server_id,
 };
-pub use hierarchy::{
-    ItemListOptions, finalize_item_list, next_up_episode_rows, next_up_episode_rows_projected,
-    next_up_global_episode_rows, next_up_global_scoped_episode_rows,
-    next_up_global_scoped_episode_rows_projected,
-};
-pub(crate) use hierarchy::{can_use_lite_projection_for, sort_media_rows_by_requested_ids};
-pub use parent::apply_parent_or_library_filter;
-pub(crate) use parent::{ResolvedParent, apply_parent_or_library_filter_detailed};
-pub use people::{
-    PersonRecord, find_person_item_dto_for_user, find_person_record_for_user, public_person_id,
-};
-pub(crate) use people::{person_record_from_stored, person_record_to_dto};
+pub use hierarchy::{ItemListOptions, finalize_item_list};
 pub use projection::{
     ItemProjection, apply_image_options_to_values, project_item_dto,
     project_item_dto_with_image_options, project_items_with_image_options,
 };
-pub(crate) use query::{
-    BulkMediaIdsQuery, ResumePage, catalog_cache_key_fragment, csv_media_ids, empty_items_value,
-    favorite_filter, get_instant_mix, item_type_filters, latest_item_types, paged_items_value,
-    played_filter, resumable_filter, resume_item_page,
-};
 pub use user_data::{
-    apply_user_download_policy_to_items, attach_user_data, attach_user_data_to_items,
-    default_user_data_json, default_user_data_with_favorite, played_percentage, user_data_json,
+    apply_user_download_policy_to_items, attach_user_data_to_items, default_user_data_json,
+    default_user_data_with_favorite, played_percentage, user_data_json,
 };
 
 use delete::{

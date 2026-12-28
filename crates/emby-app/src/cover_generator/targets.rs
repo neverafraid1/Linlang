@@ -111,7 +111,7 @@ pub async fn resolve_target_descriptor(
                 })?;
             let name = library.name.clone();
             let collection_type = Some(library.r#type.clone());
-            let (is_virtual, source) = match library.virtual_library_config() {
+            let (is_virtual, source) = match library.virtual_library_config()? {
                 Some(config) => (
                     true,
                     TargetSource::VirtualLibrary {

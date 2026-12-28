@@ -61,10 +61,10 @@ use emby_app::image_store::{
     canonical_image_type, cleanup_missing_image_record, delete_image_rows,
     format_from_content_type, infer_image_format, save_uploaded_image_bytes,
 };
+use emby_catalog::libraries::library_fallback_primary_image_tag;
 pub(crate) use person::serve_person_image;
 pub(crate) use remote::{proxy_remote_image_response, save_remote_image};
 pub(crate) use render::format_to_mime;
-pub use render::library_primary_image_tags;
 pub(crate) use serve::{StoredImageOutcome, serve_stored_image_row};
 
 /// Base64-encoded 64 MiB uploads expand by ~33% over the wire, so allow up to

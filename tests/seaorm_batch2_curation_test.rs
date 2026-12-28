@@ -324,10 +324,17 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
         auto_refresh_hours: 24,
         enabled: true,
     };
-    let reset = lists::update_and_reset_if_source_changed(&pool, list.id, &update, true)
-        .await
-        .unwrap()
-        .unwrap();
+    let reset = lists::update_and_reset_if_source_changed(
+        &pool,
+        &synced,
+        &update,
+        None,
+        false,
+        |_| unreachable!(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(reset.last_sync_status, "pending");
     assert!(reset.last_synced_at.is_none());
     assert_eq!((reset.total_entries, reset.matched_entries), (0, 0));
@@ -473,7 +480,8 @@ async fn check_library_ownership(
                 external_list_id: Some(id),
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         Ok(options)
     })
     .await?;
@@ -507,7 +515,7 @@ async fn check_library_ownership(
     VirtualLibraryConfig::write_into_library_options(
         &mut options,
         &VirtualLibraryConfig::default(),
-    );
+    )?;
     let source = libraries::insert(pool, &name, "movies", &json!([]), &options).await?;
     // A missing adoption destination fails after the source deletion. Both
     // the source and its rule must still be visible after rollback.

@@ -1,8 +1,6 @@
 //! Library and external-list mutations. Only committed deletions are
 //! returned to the application for cache, watcher and artwork cleanup.
-use emby_core::virtual_library::{
-    VIRTUAL_LIBRARY_OPTION_KEY, VirtualLibraryConfig, VirtualLibraryMode,
-};
+use emby_core::virtual_library::{VirtualLibraryConfig, VirtualLibraryMode};
 use emby_db::{
     DbError, DbResult, PgPool,
     models::ExternalListRow,
@@ -88,9 +86,6 @@ pub fn set_backing_rule(
     pins: &[i64],
     max_items: Option<i32>,
 ) -> DbResult<()> {
-    let fields = options
-        .as_object_mut()
-        .ok_or_else(|| DbError::ValidationError("Invalid library options".into()))?;
     let rule = VirtualLibraryConfig {
         mode: VirtualLibraryMode::ExternalList,
         external_list_id: Some(list_id),
@@ -98,12 +93,9 @@ pub fn set_backing_rule(
         pinned_item_ids: pins.to_vec(),
         max_items: max_items.map(i64::from),
         ..Default::default()
-    }
-    .normalized();
-    let value =
-        serde_json::to_value(rule).map_err(|error| DbError::InternalError(error.to_string()))?;
-    fields.insert(VIRTUAL_LIBRARY_OPTION_KEY.into(), value);
-    Ok(())
+    };
+    VirtualLibraryConfig::write_into_library_options(options, &rule)
+        .map_err(|e| DbError::ValidationError(e.to_string()))
 }
 
 pub async fn validate_source_libraries(pool: &PgPool, source_ids: &[i64]) -> DbResult<()> {

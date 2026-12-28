@@ -32,6 +32,7 @@ use crate::{
 mod targets;
 pub use targets::{
     DeletedExternalList, delete, delete_with_targets, insert, insert_with_library, set_targets,
+    update_and_reset_if_source_changed,
 };
 
 const INSERT_CHUNK_SIZE: usize = 200;
@@ -283,12 +284,8 @@ async fn insert_on<C: ConnectionTrait>(
     Ok(list_row(row))
 }
 
-/// Atomically updates an `external_lists` row and, when `source_changed` is
-/// `true`, resets sync metadata (`last_synced_at = NULL`, `last_sync_status =
-/// 'pending'`, `last_error = NULL`, `total_entries = 0`, `matched_entries = 0`)
-/// and clears stale `external_list_items` in the same transaction.
-pub async fn update_and_reset_if_source_changed(
-    pool: &PgPool,
+async fn update_and_reset_on(
+    tx: &sea_orm::DatabaseTransaction,
     id: i64,
     input: &UpdateExternalList<'_>,
     source_changed: bool,
@@ -308,25 +305,19 @@ pub async fn update_and_reset_if_source_changed(
         enabled: Set(input.enabled),
         ..Default::default()
     };
-    if !source_changed {
-        return update_on(&orm_db(pool), id, patch).await;
-    }
-    patch.last_synced_at = Set(None);
-    patch.last_sync_status = Set("pending".into());
-    patch.last_error = Set(None);
-    patch.total_entries = Set(0);
-    patch.matched_entries = Set(0);
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let row = update_on(&tx, id, patch).await?;
-    if row.is_some() {
+    if source_changed {
+        patch.last_synced_at = Set(None);
+        patch.last_sync_status = Set("pending".into());
+        patch.last_error = Set(None);
+        patch.total_entries = Set(0);
+        patch.matched_entries = Set(0);
         ExternalListItems::delete_many()
             .filter(ItemCol::ListId.eq(id))
-            .exec(&tx)
+            .exec(tx)
             .await
             .map_err(orm_err)?;
     }
-    tx.commit().await.map_err(orm_err)?;
-    Ok(row)
+    update_on(tx, id, patch).await
 }
 
 async fn update_on<C: ConnectionTrait>(

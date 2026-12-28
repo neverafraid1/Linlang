@@ -1201,7 +1201,7 @@ fn item_media_streams(
             &row.media_streams,
         );
     if !stored_streams.is_empty() {
-        return crate::routes::items::normalize_media_streams(stored_streams);
+        return emby_catalog::item_dto::normalize_media_streams(stored_streams);
     }
     let stored_sources: Vec<emby_dto::media_source::MediaSourceInfo> =
         emby_catalog::item_dto::decode_jsonb_or_default(
@@ -1212,7 +1212,7 @@ fn item_media_streams(
     stored_sources
         .into_iter()
         .find(|source| !source.media_streams.is_empty())
-        .map(|source| crate::routes::items::normalize_media_streams(source.media_streams))
+        .map(|source| emby_catalog::item_dto::normalize_media_streams(source.media_streams))
         .unwrap_or_default()
 }
 

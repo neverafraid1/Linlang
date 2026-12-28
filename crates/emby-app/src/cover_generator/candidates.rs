@@ -142,6 +142,7 @@ async fn collect_virtual_library_candidates(
     excluded_set: &HashSet<i64>,
     candidate_limit: usize,
 ) -> AppResult<Vec<i64>> {
+    let pool = &state.db;
     if config.mode == VirtualLibraryMode::ExternalList {
         return collect_external_list_library_candidates(
             state,
@@ -154,7 +155,7 @@ async fn collect_virtual_library_candidates(
         .await;
     }
 
-    let source_ids = physical_library_ids(state, &config.source_library_ids, None, None).await?;
+    let source_ids = physical_library_ids(pool, &config.source_library_ids, None, None).await?;
     if source_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -168,7 +169,8 @@ async fn collect_virtual_library_candidates(
         (None, Some(allowed_types))
     };
 
-    let virtual_rule = crate::smart_collections::build_virtual_library_rules(config, Utc::now());
+    let virtual_rule =
+        emby_catalog::virtual_libraries::build_virtual_library_rules(config, Utc::now());
     let query = ItemQuery {
         library_ids: Some(source_ids),
         item_type,
@@ -184,9 +186,7 @@ async fn collect_virtual_library_candidates(
         ..ItemQuery::default()
     };
 
-    let rows = emby_db::repo::items::query_items(&state.db, &query)
-        .await?
-        .items;
+    let rows = emby_db::repo::items::query_items(pool, &query).await?.items;
     Ok(prioritize_artwork_entity_ids(rows))
 }
 
@@ -198,24 +198,25 @@ async fn collect_external_list_library_candidates(
     excluded_set: &HashSet<i64>,
     candidate_limit: usize,
 ) -> AppResult<Vec<i64>> {
-    let list = match config.external_list_id {
-        Some(list_id) => emby_db::repo::external_lists::get_by_id(&state.db, list_id).await?,
-        None => {
-            emby_db::repo::external_lists::get_by_target_library_id(&state.db, library.id).await?
-        }
-    };
-    let Some(list) = list else {
+    let pool = &state.db;
+    let Some(list) = emby_catalog::charts::resolve_external_list_for_library(
+        pool,
+        library.id,
+        config.external_list_id,
+    )
+    .await?
+    else {
         return Ok(Vec::new());
     };
 
-    let source_ids = physical_library_ids(state, &list.source_library_ids, None, None).await?;
+    let source_ids = physical_library_ids(pool, &list.source_library_ids, None, None).await?;
     if source_ids.is_empty() {
         return Ok(Vec::new());
     }
 
     let policy = VisibilityPolicy::default();
     let pinned_targets = emby_db::repo::external_lists::filter_visible_pinned_targets(
-        &state.db,
+        pool,
         &list.pinned_item_ids,
         &source_ids,
         &list.collection_type,
@@ -235,9 +236,9 @@ async fn collect_external_list_library_candidates(
         }
     }
     if ordered_versions.len() < effective_limit {
-        let stubs = emby_db::repo::external_lists::list_item_stubs(&state.db, list.id).await?;
+        let stubs = emby_db::repo::external_lists::list_item_stubs(pool, list.id).await?;
         let matched_map = emby_db::repo::external_lists::match_items_to_local_targets(
-            &state.db,
+            pool,
             &stubs,
             &source_ids,
             policy,

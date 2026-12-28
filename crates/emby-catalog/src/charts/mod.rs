@@ -1,0 +1,56 @@
+//! External chart selection, visibility and virtual item projection.
+mod access;
+mod evaluation;
+mod matching;
+mod projection;
+
+pub use access::{can_access_external_list_virtual_item, external_collection_scope};
+pub use evaluation::select_chart_page;
+pub(crate) use matching::matched_local_targets_for_library;
+use matching::{assemble_chart_entries, canonical_external_media_type};
+pub use matching::{external_list_visible_count_for_library, resolve_external_list_for_library};
+pub use projection::{
+    build_virtual_external_item_json, external_item_backdrop_image_tag,
+    external_item_primary_image_tag, virtual_item_detail_json,
+};
+
+use crate::{
+    access::{AccessService, UserAccessContext, can_access_library},
+    presentation::{emby_date, stable_tag},
+    user_data::{ListUserData, default_user_data_json},
+};
+use emby_db::models::{ExternalListItemRow, ExternalListRow, MediaItemRow};
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
+#[derive(Debug, Clone, Default)]
+pub struct ExternalListEvalFilters<'a> {
+    pub include_item_types: Vec<String>,
+    pub exclude_item_types: Vec<String>,
+    pub search_term: Option<&'a str>,
+    pub years: Option<Vec<i32>>,
+    pub genres: Vec<String>,
+    pub studios: Vec<String>,
+    pub tags: Vec<String>,
+    pub exclude_tags: Vec<String>,
+    pub min_community_rating: Option<f32>,
+    pub ids: Option<Vec<i64>>,
+    pub name_starts_with: Option<&'a str>,
+    pub name_starts_with_or_greater: Option<&'a str>,
+    pub name_less_than: Option<&'a str>,
+    pub sort_by: Option<&'a str>,
+    pub sort_order: Option<&'a str>,
+    pub is_played: Option<bool>,
+    pub is_favorite: Option<bool>,
+    pub is_resumable: Option<bool>,
+    pub is_folder: Option<bool>,
+    pub exclude_ids: Vec<i64>,
+    pub local_only: bool,
+    pub start_index: i64,
+    pub limit: Option<i64>,
+}
+
+pub enum ChartEntry {
+    Local(Box<MediaItemRow>),
+    Virtual(Box<ExternalListItemRow>),
+}

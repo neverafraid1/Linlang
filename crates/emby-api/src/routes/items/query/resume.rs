@@ -1,57 +1,5 @@
 use super::*;
 
-pub(crate) struct ResumePage<'a> {
-    pub library_ids: &'a [i64],
-    pub parent_id: Option<i64>,
-    pub include_types: Option<&'a [String]>,
-    pub start: i64,
-    pub limit: i64,
-    pub enable_total_record_count: Option<bool>,
-    pub lite_projection: bool,
-}
-
-pub(crate) async fn resume_item_page(
-    state: &ApiState,
-    user_id: Uuid,
-    access: &UserAccessContext,
-    page: ResumePage<'_>,
-) -> ApiResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
-    let rows = emby_db::repo::playstate::get_resume_item_page_projected(
-        &state.db,
-        user_id,
-        page.library_ids,
-        page.parent_id,
-        page.include_types,
-        access.parental_rating_limit,
-        access.policy_tags(),
-        access.policy_inclusive(),
-        page.start,
-        page.limit,
-        page.lite_projection,
-    )
-    .await?;
-    let total = if page.enable_total_record_count == Some(false) {
-        0
-    } else if let Some(derived) =
-        emby_db::repo::items::derived_total_from_page(page.start, Some(page.limit), rows.len())
-    {
-        derived as i32
-    } else {
-        emby_db::repo::playstate::count_resume_items(
-            &state.db,
-            user_id,
-            page.library_ids,
-            page.parent_id,
-            page.include_types,
-            access.parental_rating_limit,
-            access.policy_tags(),
-            access.policy_inclusive(),
-        )
-        .await? as i32
-    };
-    Ok((rows, total))
-}
-
 pub(in crate::routes::items) async fn get_resume_items(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
@@ -105,7 +53,7 @@ pub(in crate::routes::items) async fn get_resume_items(
                     include_tv_counts: false,
                 };
                 let (ordered_rows, total) = resume_item_page(
-                    &state,
+                    &state.db,
                     user_id,
                     &access,
                     ResumePage {

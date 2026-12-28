@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crate::error::AppResult;
+use emby_db::DbResult;
 
 use crate::access::UserAccessContext;
 
@@ -18,12 +18,12 @@ fn physical_library_matches_collection_type(lib_type: &str, collection_type: &st
 
 /// Explicit sources override automatic collection-type selection, but never
 /// expose virtual libraries or libraries outside a viewer's grants.
-pub(crate) async fn physical_library_ids(
-    state: &crate::runtime::AppState,
+pub async fn physical_library_ids(
+    pool: &emby_db::PgPool,
     source_ids: &[i64],
     access: Option<&UserAccessContext>,
     automatic_type: Option<&str>,
-) -> AppResult<Vec<i64>> {
+) -> DbResult<Vec<i64>> {
     let visible = access.map(|ctx| {
         ctx.visible_library_ids
             .iter()
@@ -34,7 +34,7 @@ pub(crate) async fn physical_library_ids(
         return Ok(Vec::new());
     }
     let requested: HashSet<_> = source_ids.iter().copied().collect();
-    let mut ids: Vec<_> = emby_db::repo::libraries::get_all(&state.db)
+    let mut ids: Vec<_> = emby_db::repo::libraries::get_all(pool)
         .await?
         .into_iter()
         .filter(|lib| visible.as_ref().is_none_or(|ids| ids.contains(&lib.id)))
@@ -54,11 +54,11 @@ pub(crate) async fn physical_library_ids(
 }
 
 pub async fn visible_physical_library_ids(
-    state: &crate::runtime::AppState,
+    pool: &emby_db::PgPool,
     source_ids: &[i64],
     access: &UserAccessContext,
-) -> AppResult<Vec<i64>> {
-    physical_library_ids(state, source_ids, Some(access), None).await
+) -> DbResult<Vec<i64>> {
+    physical_library_ids(pool, source_ids, Some(access), None).await
 }
 
 #[cfg(test)]

@@ -390,7 +390,7 @@ pub(super) async fn delete_media_versions_and_files(
         &cleanup.media_paths,
     )
     .await;
-    crate::routes::images::remove_unreferenced_image_paths(state, &cleanup.image_paths).await;
+    emby_app::image_store::remove_unreferenced_image_paths(state, &cleanup.image_paths).await;
     if !cleanup.version_ids.is_empty() {
         emby_db::repo::items::refresh_library_item_counts(&state.db, library_id).await?;
         tracing::info!(library_id = %library_id, version_count = cleanup.version_ids.len(), deep_target_count = deep_targets.len(), "Deleted media versions");
@@ -454,7 +454,7 @@ pub(super) async fn delete_item_by_id(
             DeleteCollectionOutcome::NotFound => return Ok(()),
         };
         state.media_cache.invalidate_media_resource_kind(item_id);
-        crate::routes::images::remove_unreferenced_image_paths(state, &removed_images).await;
+        emby_app::image_store::remove_unreferenced_image_paths(state, &removed_images).await;
         state.media_cache.invalidate_media_read_cache().await;
         return Ok(());
     }

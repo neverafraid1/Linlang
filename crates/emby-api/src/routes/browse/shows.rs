@@ -5,6 +5,7 @@ pub(super) async fn get_next_up(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<BrowseQuery>,
 ) -> ApiResult<impl IntoResponse> {
+    let pool = &state.db;
     let limit = q.limit.unwrap_or(i64::MAX);
     let start = q.start_index.unwrap_or(0);
     let series_id = q
@@ -25,7 +26,7 @@ pub(super) async fn get_next_up(
     // global one-per-series Next Up feed.
     let selected_series_id = match series_id.and_then(parse_media_id) {
         Some(item_id) => {
-            match emby_db::repo::items::get_by_id_projected(&state.db, item_id, true).await? {
+            match emby_db::repo::items::get_by_id_projected(pool, item_id, true).await? {
                 Some(item) if item.r#type == "Series" => Some(item_id),
                 _ => None,
             }
@@ -42,29 +43,31 @@ pub(super) async fn get_next_up(
     {
         validate_recommendation_parent_id(parent_id)?;
         if let Some(resolved) = parse_media_id(parent_id) {
-            if let Some(vscope) =
-                crate::routes::virtual_libraries::resolve_virtual_library_matched_scope(
-                    &state,
-                    Some(resolved),
-                    &access,
-                    user_id,
-                    Some(vec!["series".into()]),
-                )
-                .await?
+            use emby_catalog::virtual_libraries::ResolvedScope;
+            match emby_catalog::virtual_libraries::resolve_virtual_library_matched_scope(
+                pool,
+                Some(resolved),
+                &access,
+                user_id,
+                Some(vec!["series".into()]),
+            )
+            .await?
             {
-                (
-                    vscope.effective_library_ids,
-                    Some(vscope.matched_version_ids),
-                )
-            } else if access.visible_library_ids.contains(&resolved) {
-                (vec![resolved], None)
-            } else if emby_db::repo::libraries::get_by_id(&state.db, resolved)
-                .await?
-                .is_some()
-            {
-                (Vec::new(), None)
-            } else {
-                (access.visible_library_ids.clone(), None)
+                ResolvedScope::Matched(scope) => {
+                    (scope.effective_library_ids, Some(scope.matched_version_ids))
+                }
+                ResolvedScope::Empty => return Ok(Json(empty_items_value())),
+                ResolvedScope::Physical if access.visible_library_ids.contains(&resolved) => {
+                    (vec![resolved], None)
+                }
+                ResolvedScope::Physical
+                    if emby_db::repo::libraries::get_by_id(pool, resolved)
+                        .await?
+                        .is_some() =>
+                {
+                    return Ok(Json(empty_items_value()));
+                }
+                ResolvedScope::Physical => (access.visible_library_ids.clone(), None),
             }
         } else {
             (access.visible_library_ids.clone(), None)
@@ -117,7 +120,7 @@ pub(super) async fn get_next_up(
                 let (next_up_rows, total) = match selected_series_id {
                     Some(series_id) => {
                         next_up_episode_rows_projected(
-                            &state,
+                            pool,
                             user_id,
                             &effective_library_ids,
                             tag_policy,
@@ -132,7 +135,7 @@ pub(super) async fn get_next_up(
                     }
                     None => {
                         next_up_global_scoped_episode_rows_projected(
-                            &state,
+                            pool,
                             user_id,
                             &effective_library_ids,
                             allowed_series_ids.as_deref(),
@@ -577,7 +580,7 @@ async fn compute_show_episodes(
     let rows = if manual_episode_window {
         let mut all_rows = result.items;
         if id_filter.requires_manual_pagination() {
-            crate::routes::items::sort_media_rows_by_requested_ids(
+            emby_catalog::feeds::sort_media_rows_by_requested_ids(
                 &mut all_rows,
                 &id_filter.requested_order,
             );
@@ -893,7 +896,7 @@ fn apply_show_id_filter_pagination(
     if !filter.requires_manual_pagination() {
         return rows;
     }
-    crate::routes::items::sort_media_rows_by_requested_ids(&mut rows, &filter.requested_order);
+    emby_catalog::feeds::sort_media_rows_by_requested_ids(&mut rows, &filter.requested_order);
     let start = query.start_index.unwrap_or(0).max(0) as usize;
     let take = query.limit.unwrap_or(i64::MAX).max(0) as usize;
     rows.into_iter().skip(start).take(take).collect()

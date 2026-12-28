@@ -3,9 +3,7 @@
 //! between the check and the cascading delete.
 use super::*;
 use crate::{DbError, entities::external_lists};
-use emby_core::virtual_library::{
-    VIRTUAL_LIBRARY_OPTION_KEY, VirtualLibraryConfig, VirtualLibraryMode,
-};
+use emby_core::virtual_library::{VirtualLibraryConfig, VirtualLibraryMode};
 use sea_orm::DatabaseTransaction;
 
 const MANAGED: &str = "外部榜单驱动的虚拟媒体库请通过 /Linlang/ExternalLists 接口管理";
@@ -23,8 +21,6 @@ pub(in crate::repo) async fn lock_library(
         .map_err(orm_err)
 }
 
-// The ordinary read path supports legacy normalization. A destructive
-// operation must reject unknown or lossy options before inferring ownership.
 fn virtual_policy(library: &LibraryRow) -> DbResult<Option<VirtualLibraryConfig>> {
     let invalid = || DbError::ValidationError("媒体库托管配置无效，请先修复配置".into());
     let options = library.options.as_object().ok_or_else(invalid)?;
@@ -35,22 +31,7 @@ fn virtual_policy(library: &LibraryRow) -> DbResult<Option<VirtualLibraryConfig>
             None => return Err(invalid()),
         }
     }
-    let Some(raw) = options.get(VIRTUAL_LIBRARY_OPTION_KEY) else {
-        return Ok(None);
-    };
-    let fields = raw.as_object().ok_or_else(invalid)?;
-    let config: VirtualLibraryConfig =
-        serde_json::from_value(raw.clone()).map_err(|_| invalid())?;
-    let canonical = serde_json::to_value(config.clone().normalized()).map_err(|_| invalid())?;
-    if fields.is_empty()
-        || fields
-            .iter()
-            .any(|(key, value)| canonical.get(key) != Some(value))
-        || (config.mode == VirtualLibraryMode::ExternalList && config.external_list_id.is_none())
-    {
-        return Err(invalid());
-    }
-    Ok(Some(config))
+    library.virtual_library_config().map_err(|_| invalid())
 }
 
 async fn is_managed(tx: &DatabaseTransaction, id: i64, configured: Option<i64>) -> DbResult<bool> {
@@ -78,7 +59,7 @@ pub enum LibraryDeleteScope {
     RuleConversion,
 }
 
-async fn check_scope(
+pub(super) async fn check_scope(
     tx: &DatabaseTransaction,
     row: &LibraryRow,
     scope: LibraryDeleteScope,
@@ -123,7 +104,7 @@ pub async fn delete(pool: &PgPool, id: i64) -> DbResult<Vec<String>> {
     delete_checked(pool, id, LibraryDeleteScope::Administrator).await
 }
 
-fn owns_target(row: &LibraryRow, list_id: i64) -> DbResult<bool> {
+pub(in crate::repo) fn owns_target(row: &LibraryRow, list_id: i64) -> DbResult<bool> {
     Ok(virtual_policy(row)?.is_some_and(|cfg| {
         cfg.mode == VirtualLibraryMode::ExternalList
             && cfg.external_list_id == Some(list_id)
@@ -173,6 +154,7 @@ async fn delete_rows(tx: &DatabaseTransaction, id: i64) -> DbResult<Vec<String>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use emby_core::virtual_library::VIRTUAL_LIBRARY_OPTION_KEY;
     use serde_json::json;
 
     fn target() -> LibraryRow {
@@ -184,7 +166,8 @@ mod tests {
                 external_list_id: Some(7),
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         LibraryRow {
             id: 42,
             name: "Top".into(),

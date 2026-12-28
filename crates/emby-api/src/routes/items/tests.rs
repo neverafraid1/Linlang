@@ -6,6 +6,15 @@ use super::people::*;
 use super::projection::*;
 use super::query::*;
 use super::update::restore_item_credits;
+use emby_catalog::feeds::{latest_item_types, requested_resource_positions};
+use emby_catalog::item_dto::{
+    normalize_people_for_item, public_person_id, rewrite_person_public_id,
+};
+use emby_catalog::ordering::MixedItem;
+use emby_catalog::people::{
+    can_page_virtual_people_in_database, person_provider_ids_for_emby,
+    virtual_person_matches_item_query,
+};
 use emby_catalog::user_data::apply_download_capability;
 use emby_db::repo::items::ItemQuery;
 use emby_dto::base_item::{BaseItemDto, BaseItemPerson};
@@ -317,26 +326,6 @@ fn aac_lc_display_title_uses_codec_name_like_emby() {
 }
 
 #[test]
-fn optional_sort_keeps_missing_values_last_in_both_directions() {
-    use std::cmp::Ordering;
-
-    for descending in [false, true] {
-        assert_eq!(
-            compare_optional(Some("a"), None, descending),
-            Ordering::Less
-        );
-        assert_eq!(
-            compare_optional(None, Some(1), descending),
-            Ordering::Greater
-        );
-        assert_eq!(
-            compare_optional(Some(f64::NAN), Some(1.0), descending),
-            Ordering::Equal
-        );
-    }
-}
-
-#[test]
 fn mixed_page_sorts_before_slicing_and_applies_each_projection() {
     let item = |kind: &str, year| BaseItemDto {
         item_type: Some(kind.into()),
@@ -353,12 +342,13 @@ fn mixed_page_sorts_before_slicing_and_applies_each_projection() {
     };
     let page = sorted_projected_page(
         [
-            (item("Movie", 2000), ItemProjection::Browse),
-            (item("Movie", 2020), ItemProjection::Browse),
-            (item("Person", 2010), ItemProjection::Person),
+            MixedItem::media(item("Movie", 2000), ItemProjection::Browse, None),
+            MixedItem::media(item("Movie", 2020), ItemProjection::Browse, None),
+            MixedItem::media(item("Person", 2010), ItemProjection::Person, None),
         ],
         &query,
-    );
+    )
+    .unwrap();
     assert_eq!(page.len(), 2);
     assert_eq!(page[0]["Type"], "Person");
     assert!(page[0].get("IsFolder").is_none());

@@ -8,7 +8,7 @@ use emby_core::{
 use emby_db::repo::items::ItemQuery;
 use serde_json::Value;
 
-use super::{rules::apply_rules, scope::physical_library_ids};
+use emby_catalog::virtual_libraries::{apply_rules, physical_library_ids};
 
 static SMART_COLLECTION_SYNC_LOCKS: OnceLock<KeyedAsyncLocks<i64>> = OnceLock::new();
 
@@ -20,10 +20,18 @@ pub async fn lock_smart_collection_sync(collection_id: i64) -> tokio::sync::Owne
         .await
 }
 
-pub fn parse_smart_collection_config(raw: &Value) -> VirtualLibraryConfig {
-    serde_json::from_value::<VirtualLibraryConfig>(raw.clone())
-        .unwrap_or_default()
-        .normalized()
+pub fn parse_smart_collection_config(raw: &Value) -> AppResult<VirtualLibraryConfig> {
+    let config = VirtualLibraryConfig::from_persisted(raw).map_err(|_| {
+        crate::error::AppError::InternalError("Invalid persisted smart collection rule".into())
+    })?;
+    if config.mode != VirtualLibraryMode::Rules
+        || config.watched_filter != VirtualWatchedFilter::Any
+    {
+        return Err(crate::error::AppError::InternalError(
+            "Smart collections require a global rule".into(),
+        ));
+    }
+    Ok(config)
 }
 
 const DEFAULT_SMART_COLLECTION_MAX_ITEMS: i64 = 200;
@@ -35,8 +43,9 @@ pub async fn evaluate_smart_collection_matched_ids(
     collection_type: &str,
     config: &VirtualLibraryConfig,
 ) -> AppResult<Vec<i64>> {
+    let pool = &state.db;
     let effective_source_ids = physical_library_ids(
-        state,
+        pool,
         &config.source_library_ids,
         None,
         Some(collection_type),
@@ -62,7 +71,7 @@ pub async fn evaluate_smart_collection_matched_ids(
         ..Default::default()
     };
     apply_rules(
-        state,
+        pool,
         collection_id,
         collection_type,
         &eval_config,
@@ -72,7 +81,7 @@ pub async fn evaluate_smart_collection_matched_ids(
         false,
     )
     .await?;
-    emby_db::repo::items::query_ordered_version_ids(&state.db, &query)
+    emby_db::repo::items::query_ordered_version_ids(pool, &query)
         .await
         .map_err(Into::into)
 }
@@ -119,7 +128,7 @@ pub async fn refresh_all_smart_collections(state: &crate::runtime::AppState) -> 
         else {
             continue;
         };
-        let config = parse_smart_collection_config(&current.config);
+        let config = parse_smart_collection_config(&current.config)?;
         match sync_smart_collection_members_locked(
             state,
             current.collection_id,
@@ -141,4 +150,24 @@ pub async fn refresh_all_smart_collections(state: &crate::runtime::AppState) -> 
         }
     }
     Ok(refreshed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn smart_collection_rejects_damaged_and_per_viewer_rules() {
+        for raw in [
+            json!(null),
+            json!({}),
+            json!({"Mode":"rules","MaxItems":0}),
+            json!({"Mode":"rules","WatchedFilter":"played"}),
+            json!({"Mode":"taste_recommend"}),
+            json!({"Mode":"external_list","ExternalListId":7}),
+        ] {
+            assert!(parse_smart_collection_config(&raw).is_err(), "{raw}");
+        }
+        assert!(parse_smart_collection_config(&json!({"Mode":"rules","Genres":["Drama"]})).is_ok());
+    }
 }

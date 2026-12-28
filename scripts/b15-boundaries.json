@@ -249,176 +249,12 @@
     "linlang-server"
   ],
   "route_edges": {
-    "browse / items / ItemListOptions": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "browse / items / ItemProjection": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "browse / items / ItemProjection::Ancestor": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "browse / items / ItemProjection::Browse": {
-      "count": 4,
-      "wave": "W3"
-    },
-    "browse / items / ItemProjection::ShowBrowse": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "browse / items / ItemProjection::Suggestions": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "browse / items / can_use_lite_projection_for": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "browse / items / catalog_cache_key_fragment": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "browse / items / empty_items_value": {
-      "count": 10,
-      "wave": "W3"
-    },
-    "browse / items / favorite_filter": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "browse / items / find_person_record_for_user": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "browse / items / next_up_episode_rows_projected": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "browse / items / next_up_global_scoped_episode_rows_projected": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "browse / items / played_filter": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "browse / items / project_items_with_image_options": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "browse / items / rows_to_list_dtos_with_server_id": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "browse / items / sort_media_rows_by_requested_ids": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "browse / virtual_libraries / resolve_virtual_library_matched_scope": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "collections / items / BulkMediaIdsQuery": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "collections / items / csv_media_ids": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "images / external_lists / can_access_external_list_virtual_item": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "images / external_lists / external_collection_scope": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "images / external_lists / external_item_backdrop_image_tag": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "images / external_lists / external_item_primary_image_tag": {
-      "count": 1,
-      "wave": "W3"
-    },
     "items / direct_link / DirectLinkRequest": {
       "count": 1,
       "wave": "W3"
     },
     "items / direct_link / try_direct_link_redirect": {
       "count": 2,
-      "wave": "W3"
-    },
-    "items / external_lists / ExternalListEvalFilters": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "items / external_lists / evaluate_external_list_for_library": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "items / external_lists / evaluate_external_list_page": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "items / external_lists / external_collection_scope": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "items / external_lists / external_list_visible_count_for_library": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "items / external_lists / virtual_item_detail_json": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "items / images / library_primary_image_tags": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "items / images / remove_unreferenced_image_paths": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "items / library / collection_folder_base_item": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "items / library / emby_date": {
-      "count": 5,
-      "wave": "W3"
-    },
-    "items / library / load_visible_libraries": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "items / virtual_libraries / apply_virtual_library_to_item_query": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "items / virtual_libraries / matched_scope_for_library": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "items / virtual_libraries / resolve_virtual_library_matched_scope": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "library / images / library_primary_image_tags": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "library / virtual_libraries / config_to_dto": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "metadata / external_lists / external_collection_scope": {
-      "count": 1,
       "wave": "W3"
     },
     "metadata / images / proxy_remote_image_response": {
@@ -433,15 +269,7 @@
       "count": 2,
       "wave": "W4"
     },
-    "misc / items / row_to_dto_with_server_id": {
-      "count": 2,
-      "wave": "W3"
-    },
     "misc / metadata / parental_rating_options": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "misc / virtual_libraries / resolve_virtual_library_matched_scope": {
       "count": 1,
       "wave": "W3"
     },
@@ -453,24 +281,12 @@
       "count": 1,
       "wave": "W3"
     },
-    "playlists / items / get_instant_mix": {
-      "count": 1,
-      "wave": "W3"
-    },
     "sessions / activity / record_playback_event": {
       "count": 2,
       "wave": "W3"
     },
     "sessions / devices / admin_page_window": {
       "count": 2,
-      "wave": "W3"
-    },
-    "sessions / items / normalize_media_streams": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "sessions / items / row_to_dto_with_server_id": {
-      "count": 3,
       "wave": "W3"
     },
     "sessions / users / parse_user_uuid": {
@@ -569,58 +385,6 @@
       "count": 2,
       "wave": "W3"
     },
-    "taxonomy / items / ItemProjection": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "taxonomy / items / ItemProjection::Person": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "taxonomy / items / attach_user_data": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "taxonomy / items / catalog_cache_key_fragment": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "taxonomy / items / default_user_data_json": {
-      "count": 4,
-      "wave": "W3"
-    },
-    "taxonomy / items / default_user_data_with_favorite": {
-      "count": 4,
-      "wave": "W3"
-    },
-    "taxonomy / items / empty_items_value": {
-      "count": 6,
-      "wave": "W3"
-    },
-    "taxonomy / items / favorite_filter": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "taxonomy / items / find_person_item_dto_for_user": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "taxonomy / items / person_record_from_stored": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "taxonomy / items / person_record_to_dto": {
-      "count": 4,
-      "wave": "W3"
-    },
-    "taxonomy / items / project_item_dto": {
-      "count": 4,
-      "wave": "W3"
-    },
-    "taxonomy / virtual_libraries / resolve_virtual_library_matched_scope": {
-      "count": 1,
-      "wave": "W3"
-    },
     "users / activity / record_user_authenticated": {
       "count": 1,
       "wave": "W3"
@@ -645,112 +409,12 @@
       "count": 1,
       "wave": "W3"
     },
-    "users / images / remove_unreferenced_image_paths": {
-      "count": 2,
-      "wave": "W3"
-    },
     "users / system / require_server_feature": {
       "count": 4,
       "wave": "W3"
     },
-    "videos / images / remove_unreferenced_image_paths": {
-      "count": 1,
-      "wave": "W3"
-    },
     "videos / streaming / cancel_active_encodings_handler": {
       "count": 1,
-      "wave": "W3"
-    },
-    "views / external_lists / ExternalListEvalFilters": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "views / external_lists / evaluate_external_list_for_library": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "views / items / ItemListOptions": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "views / items / ItemProjection": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "views / items / ItemProjection::Browse": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "views / items / ItemProjection::Latest": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "views / items / ItemProjection::Suggestions": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "views / items / ResolvedParent::new": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "views / items / ResumePage": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "views / items / apply_parent_or_library_filter_detailed": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "views / items / empty_items_value": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "views / items / favorite_filter": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "views / items / item_type_filters": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "views / items / latest_item_types": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "views / items / paged_items_value": {
-      "count": 4,
-      "wave": "W3"
-    },
-    "views / items / played_filter": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "views / items / resumable_filter": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "views / items / resume_item_page": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "views / library / collection_folder_items": {
-      "count": 4,
-      "wave": "W3"
-    },
-    "views / library / ensure_system_boxsets_library_for_state": {
-      "count": 4,
-      "wave": "W3"
-    },
-    "views / virtual_libraries / apply_virtual_library_to_item_query": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "virtual_libraries / external_lists / matched_local_targets_for_library": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "virtual_libraries / images / library_primary_image_tags": {
-      "count": 3,
       "wave": "W3"
     },
     "websocket / sessions / subscribe_sessions": {
@@ -834,6 +498,54 @@
       "wave": "W3"
     },
     "emby-api / catalog / finalize_rows / AppState / config": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / catalog / people_context / AppState / config": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / catalog::charts / evaluate_external_list_for_library / AppState / db": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / catalog::charts / evaluate_external_list_page / AppState / db": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / catalog::charts / project_chart_page / AppState / config": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / catalog::parent / apply_parent_or_library_filter_detailed / AppState / db": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / catalog::parent / apply_parent_or_library_filter_detailed / AppState / media_cache": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / catalog::parent / cached_kind / AppState / media_cache": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / catalog::parent / collection / AppState / db": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / catalog::parent / kind / ApiState / inner": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / catalog::parent / library / AppState / db": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / catalog::parent / library / AppState / media_cache": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / catalog::parent / resolve_box_set_parent_scope / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
@@ -986,7 +698,7 @@
       "wave": "W3"
     },
     "emby-api / routes::browse::shows / get_next_up / AppState / db": {
-      "count": 2,
+      "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::browse::shows / get_next_up / AppState / redis": {
@@ -1273,14 +985,6 @@
       "count": 1,
       "wave": "W5"
     },
-    "emby-api / routes::external_lists::access / can_access_external_list_virtual_item / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::external_lists::access / external_collection_scope / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / routes::external_lists::admin / create_external_list / ApiState / inner": {
       "count": 1,
       "wave": "W3"
@@ -1318,42 +1022,14 @@
       "wave": "W3"
     },
     "emby-api / routes::external_lists::admin / update_external_list / AppState / db": {
-      "count": 5,
+      "count": 2,
+      "wave": "W3"
+    },
+    "emby-api / routes::external_lists::admin / update_external_list / AppState / media_cache": {
+      "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::external_lists::admin / validate_external_list_fields / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::external_lists::evaluation / load_entries_user_state / AppState / db": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::external_lists::matching / assemble_chart_entries / AppState / db": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "emby-api / routes::external_lists::matching / collect_pinned_entries / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::external_lists::matching / resolve_external_list_for_library / AppState / db": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::external_lists::matching / summarize_external_list_visible_targets / AppState / db": {
-      "count": 3,
-      "wave": "W3"
-    },
-    "emby-api / routes::external_lists::projection / project_chart_page / AppState / config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::external_lists::projection / virtual_item_detail_json / AppState / config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::external_lists::projection / virtual_item_detail_json / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
@@ -1386,10 +1062,6 @@
       "wave": "W3"
     },
     "emby-api / routes::images::remote / update_image_index / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::images::render / library_primary_image_tags / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
@@ -1454,7 +1126,7 @@
       "wave": "W3"
     },
     "emby-api / routes::images::store / require_image_owner_access_for_kind / AppState / db": {
-      "count": 4,
+      "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::images::store / resolve_image_owner_from_str / AppState / db": {
@@ -1554,7 +1226,7 @@
       "wave": "W3"
     },
     "emby-api / routes::items::hierarchy::boxsets / collection_child_items / AppState / db": {
-      "count": 2,
+      "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::items::hierarchy::boxsets / collection_image_tags_for_ids / AppState / db": {
@@ -1577,14 +1249,6 @@
       "count": 2,
       "wave": "W3"
     },
-    "emby-api / routes::items::hierarchy::next_up / next_up_episode_rows_projected / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::hierarchy::next_up / next_up_global_scoped_episode_rows_projected / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / routes::items::hierarchy::roots / count_virtual_library_children / AppState / db": {
       "count": 1,
       "wave": "W3"
@@ -1597,6 +1261,10 @@
       "count": 1,
       "wave": "W3"
     },
+    "emby-api / routes::items::hierarchy::roots / root_folder_items / AppState / db": {
+      "count": 1,
+      "wave": "W3"
+    },
     "emby-api / routes::items::hierarchy::roots / selected_system_root_items / AppState / config": {
       "count": 1,
       "wave": "W3"
@@ -1605,59 +1273,7 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::items::parent / apply_parent_or_library_filter_detailed / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::parent / apply_parent_or_library_filter_detailed / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::parent / cached_kind / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::parent / collection / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::parent / kind / ApiState / inner": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::parent / library / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::parent / library / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
     "emby-api / routes::items::people / apply_person_filters / AppState / db": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::people / find_person_item_dto_for_user / AppState / config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::people / person_dtos_with_optional_user_data / AppState / config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::people / person_dtos_with_optional_user_data / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::people / projected_requested_virtual_people / AppState / config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::people / projected_requested_virtual_people / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::people / virtual_people_page / AppState / db": {
       "count": 2,
       "wave": "W3"
     },
@@ -1686,7 +1302,7 @@
       "wave": "W3"
     },
     "emby-api / routes::items::query / get_item_prefixes / AppState / db": {
-      "count": 2,
+      "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::items::query / get_items_intros / AppState / db": {
@@ -1714,7 +1330,7 @@
       "wave": "W3"
     },
     "emby-api / routes::items::query::detail / get_user_item / AppState / config": {
-      "count": 2,
+      "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::items::query::detail / get_user_item / AppState / db": {
@@ -1730,19 +1346,19 @@
       "wave": "W3"
     },
     "emby-api / routes::items::query::latest / get_latest_items / AppState / db": {
-      "count": 3,
+      "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::items::query::latest / get_latest_items / AppState / redis": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::items::query::resume / get_resume_items / AppState / redis": {
+    "emby-api / routes::items::query::resume / get_resume_items / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::items::query::resume / resume_item_page / AppState / db": {
-      "count": 2,
+    "emby-api / routes::items::query::resume / get_resume_items / AppState / redis": {
+      "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::items::update / update_item_handler / AppState / db": {
@@ -1754,10 +1370,6 @@
       "wave": "W3"
     },
     "emby-api / routes::items::user_data / attach_user_data_to_items / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::items::user_data / attach_user_data_with_capabilities / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
@@ -1802,11 +1414,7 @@
       "wave": "W3"
     },
     "emby-api / routes::library / build_virtual_folder_items / AppState / db": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / collection_folder_items / AppState / config": {
-      "count": 1,
+      "count": 3,
       "wave": "W3"
     },
     "emby-api / routes::library / create_virtual_folder / AppState / db": {
@@ -1825,15 +1433,11 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::library / ensure_system_boxsets_library_for_state / AppState / db": {
+    "emby-api / routes::library / get_media_folders / AppState / config": {
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::library / ensure_system_boxsets_library_for_state / AppState / indexing": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / ensure_system_boxsets_library_for_state / AppState / media_cache": {
+    "emby-api / routes::library / get_media_folders / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
@@ -1843,10 +1447,6 @@
     },
     "emby-api / routes::library / get_selectable_folders / AppState / db": {
       "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::library / load_visible_libraries / AppState / db": {
-      "count": 2,
       "wave": "W3"
     },
     "emby-api / routes::library / media_updated / AppState / indexing": {
@@ -2034,7 +1634,7 @@
       "wave": "W4"
     },
     "emby-api / routes::metadata::remote_images / collection_for_metadata_access / AppState / db": {
-      "count": 3,
+      "count": 1,
       "wave": "W4"
     },
     "emby-api / routes::metadata::remote_images / download_remote_image / AppState / db": {
@@ -2090,7 +1690,7 @@
       "wave": "W3"
     },
     "emby-api / routes::misc / list_tag_dictionary / AppState / db": {
-      "count": 2,
+      "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::misc / load_branding_settings / AppState / authorization": {
@@ -2885,6 +2485,10 @@
       "count": 2,
       "wave": "W3"
     },
+    "emby-api / routes::taxonomy / resolve_taxonomy_scope / AppState / db": {
+      "count": 1,
+      "wave": "W3"
+    },
     "emby-api / routes::taxonomy / serve_genre_image / AppState / db": {
       "count": 2,
       "wave": "W3"
@@ -3153,7 +2757,19 @@
       "count": 1,
       "wave": "W3"
     },
+    "emby-api / routes::views / get_home_sections / AppState / config": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / routes::views / get_home_sections / AppState / db": {
+      "count": 1,
+      "wave": "W3"
+    },
     "emby-api / routes::views / get_library_display_preferences / AppState / db": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / routes::views / get_section_items / AppState / config": {
       "count": 1,
       "wave": "W3"
     },
@@ -3162,6 +2778,14 @@
       "wave": "W3"
     },
     "emby-api / routes::views / get_user_suggestions / AppState / db": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / routes::views / get_user_views / AppState / config": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-api / routes::views / get_user_views / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
@@ -3246,15 +2870,11 @@
       "wave": "W3"
     },
     "emby-api / routes::virtual_libraries / list_virtual_libraries / AppState / db": {
-      "count": 2,
+      "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::virtual_libraries / load_existing_rule_target / AppState / db": {
       "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / routes::virtual_libraries / matched_scope_for_library / AppState / db": {
-      "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::virtual_libraries / preview_virtual_library / AppState / db": {
@@ -3262,10 +2882,6 @@
       "wave": "W3"
     },
     "emby-api / routes::virtual_libraries / reload_created_smart_collection_dto / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::virtual_libraries / resolve_virtual_library_matched_scope / AppState / db": {
       "count": 1,
       "wave": "W3"
     },
@@ -3282,7 +2898,7 @@
       "wave": "W3"
     },
     "emby-api / routes::virtual_libraries / update_virtual_library_in_place / AppState / db": {
-      "count": 2,
+      "count": 1,
       "wave": "W3"
     },
     "emby-api / routes::virtual_libraries / update_virtual_library_in_place / AppState / media_cache": {
@@ -3590,7 +3206,7 @@
       "wave": "W3"
     },
     "emby-app / cover_generator::candidates / collect_external_list_library_candidates / AppState / db": {
-      "count": 5,
+      "count": 1,
       "wave": "W3"
     },
     "emby-app / cover_generator::candidates / collect_physical_library_candidates / AppState / db": {
@@ -3862,7 +3478,7 @@
       "wave": "W3"
     },
     "emby-app / external_lists::sync / refresh_local_matches_and_collection_locked / AppState / db": {
-      "count": 3,
+      "count": 1,
       "wave": "W3"
     },
     "emby-app / external_lists::sync / sync_due_external_lists_cancelable / AppState / db": {
@@ -3878,7 +3494,7 @@
       "wave": "W3"
     },
     "emby-app / external_lists::sync / sync_external_list_inner / AppState / db": {
-      "count": 5,
+      "count": 1,
       "wave": "W3"
     },
     "emby-app / external_lists::sync / sync_external_list_inner / AppState / media_cache": {
@@ -3930,6 +3546,18 @@
       "wave": "W3"
     },
     "emby-app / image_store / remove_unreferenced_image_paths / AppState / db": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-app / library_helpers / ensure_system_boxsets_library_for_state / AppState / db": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-app / library_helpers / ensure_system_boxsets_library_for_state / AppState / indexing": {
+      "count": 1,
+      "wave": "W3"
+    },
+    "emby-app / library_helpers / ensure_system_boxsets_library_for_state / AppState / media_cache": {
       "count": 1,
       "wave": "W3"
     },
@@ -4218,14 +3846,6 @@
       "wave": "W3"
     },
     "emby-app / scrobble::sync / stage_watched / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / smart_collections::rules / apply_rules / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-app / smart_collections::scope / physical_library_ids / AppState / db": {
       "count": 1,
       "wave": "W3"
     },

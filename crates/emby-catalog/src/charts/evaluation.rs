@@ -271,11 +271,11 @@ struct EntryUserState {
 }
 
 async fn load_entries_user_state(
-    state: &ApiState,
+    pool: &emby_db::PgPool,
     user_id: Uuid,
     access: &UserAccessContext,
     entries: &[ChartEntry],
-) -> ApiResult<(HashMap<i64, EntryUserState>, ListUserData)> {
+) -> emby_db::DbResult<(HashMap<i64, EntryUserState>, ListUserData)> {
     let mut local_ids: Vec<i64> = Vec::new();
     let mut series_ids: Vec<i64> = Vec::new();
     for entry in entries {
@@ -294,13 +294,13 @@ async fn load_entries_user_state(
     let user_data = if local_ids.is_empty() {
         HashMap::new()
     } else {
-        emby_db::repo::playstate::get_for_user_and_ids(&state.db, user_id, &local_ids).await?
+        emby_db::repo::playstate::get_for_user_and_ids(pool, user_id, &local_ids).await?
     };
     let tv_counts = if series_ids.is_empty() {
         HashMap::new()
     } else {
         emby_db::repo::items::get_tv_folder_counts(
-            &state.db,
+            pool,
             &series_ids,
             &[],
             user_id,
@@ -602,18 +602,18 @@ fn sort_chart_entries(
     entries.extend(indexed.into_iter().map(|item| item.entry));
 }
 
-pub(crate) async fn evaluate_external_list_page(
-    state: &ApiState,
+pub async fn select_chart_page(
+    pool: &emby_db::PgPool,
     list: &ExternalListRow,
     access: &UserAccessContext,
     user_id: Uuid,
     filters: &ExternalListEvalFilters<'_>,
-    options: ItemListOptions<'_>,
+    flags: impl Future<Output = crate::SearchSortFlags>,
     visible_physical_ids: &[i64],
-) -> ApiResult<(Vec<Value>, i32)> {
-    let mut entries = assemble_chart_entries(state, list, access, visible_physical_ids).await?;
+) -> emby_db::DbResult<(Vec<ChartEntry>, i32, Option<ListUserData>)> {
+    let mut entries = assemble_chart_entries(pool, list, access, visible_physical_ids).await?;
     if entries.is_empty() {
-        return Ok((Vec::new(), 0));
+        return Ok((Vec::new(), 0, None));
     }
 
     let search_needle = filters
@@ -628,7 +628,7 @@ pub(crate) async fn evaluate_external_list_page(
         || filters.name_starts_with_or_greater.is_some()
         || filters.name_less_than.is_some();
     let (enable_chinese, enable_pinyin_sort) = if needs_flags {
-        let flags = state.search_sort_flags().await;
+        let flags = flags.await;
         (flags.enable_chinese_search, flags.enable_pinyin_sort)
     } else {
         (false, false)
@@ -680,7 +680,7 @@ pub(crate) async fn evaluate_external_list_page(
             .as_ref()
             .is_some_and(|spec| spec.needs_user_data());
     let (user_states, preloaded) = if needs_user_state {
-        let (states, data) = load_entries_user_state(state, user_id, access, &entries).await?;
+        let (states, data) = load_entries_user_state(pool, user_id, access, &entries).await?;
         (states, Some(data))
     } else {
         (HashMap::new(), None)
@@ -698,18 +698,5 @@ pub(crate) async fn evaluate_external_list_page(
         .map(|limit| limit.max(0) as usize)
         .unwrap_or_else(|| entries.len().saturating_sub(start));
     let page_entries: Vec<ChartEntry> = entries.into_iter().skip(start).take(take).collect();
-    if page_entries.is_empty() {
-        return Ok((Vec::new(), total));
-    }
-
-    let items = project_chart_page(
-        state,
-        user_id,
-        access,
-        preloaded.as_ref(),
-        page_entries,
-        options,
-    )
-    .await?;
-    Ok((items, total))
+    Ok((page_entries, total, preloaded))
 }

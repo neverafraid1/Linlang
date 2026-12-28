@@ -1,8 +1,8 @@
-use crate::error::AppResult;
 use emby_core::virtual_library::{
     VirtualHdrFilter, VirtualLibraryConfig, VirtualLibraryMode, VirtualResolutionFilter,
     VirtualWatchedFilter,
 };
+use emby_db::DbResult;
 use emby_db::repo::items::{ItemQuery, VirtualLibraryQuery};
 use uuid::Uuid;
 
@@ -58,7 +58,7 @@ fn apply_allowed_types_to_query(query: &mut ItemQuery, collection_type: &str) ->
 
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_virtual_library_config_to_item_query(
-    state: &crate::runtime::AppState,
+    pool: &emby_db::PgPool,
     library_id: i64,
     collection_type: &str,
     config: &VirtualLibraryConfig,
@@ -67,7 +67,7 @@ pub async fn apply_virtual_library_config_to_item_query(
     query: &mut ItemQuery,
     has_explicit_client_sort: bool,
     check_virtual_library_acl: bool,
-) -> AppResult<()> {
+) -> DbResult<()> {
     if check_virtual_library_acl && !access.visible_library_ids.contains(&library_id) {
         query.force_empty = true;
         query.library_id = None;
@@ -75,9 +75,9 @@ pub async fn apply_virtual_library_config_to_item_query(
         return Ok(());
     }
 
-    let ids = visible_physical_library_ids(state, &config.source_library_ids, access).await?;
+    let ids = visible_physical_library_ids(pool, &config.source_library_ids, access).await?;
     apply_rules(
-        state,
+        pool,
         library_id,
         collection_type,
         config,
@@ -90,8 +90,8 @@ pub async fn apply_virtual_library_config_to_item_query(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn apply_rules(
-    state: &crate::runtime::AppState,
+pub async fn apply_rules(
+    pool: &emby_db::PgPool,
     library_id: i64,
     collection_type: &str,
     config: &VirtualLibraryConfig,
@@ -99,7 +99,7 @@ pub(super) async fn apply_rules(
     viewer_user_id: Option<Uuid>,
     query: &mut ItemQuery,
     has_explicit_client_sort: bool,
-) -> AppResult<()> {
+) -> DbResult<()> {
     query.library_id = None;
     query.library_ids = Some(effective_source_ids.clone());
     query.collapse_media_versions = true;
@@ -134,7 +134,7 @@ pub(super) async fn apply_rules(
             query.user_id = Some(uid);
             Some(
                 emby_db::repo::items::load_user_taste_profile(
-                    &state.db,
+                    pool,
                     uid,
                     config.taste_seed_days,
                     &effective_source_ids,
@@ -166,7 +166,7 @@ pub(super) async fn apply_rules(
     Ok(())
 }
 
-pub(crate) fn build_virtual_library_rules(
+pub fn build_virtual_library_rules(
     config: &VirtualLibraryConfig,
     now: chrono::DateTime<chrono::Utc>,
 ) -> VirtualLibraryQuery {

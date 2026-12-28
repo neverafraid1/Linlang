@@ -1,43 +1,6 @@
 use super::*;
 
 #[test]
-fn virtual_detail_genre_items_emit_numeric_i64_ids_matching_name_long_id_pair() {
-    let item = ExternalListItemRow {
-        id: 900_001,
-        list_id: 7,
-        position: 1,
-        media_type: "Movie".into(),
-        title: "Inception".into(),
-        original_title: None,
-        production_year: Some(2010),
-        overview: Some("Dream heist".into()),
-        community_rating: Some(8.8),
-        tmdb_id: Some("27205".into()),
-        imdb_id: Some("tt1375666".into()),
-        poster_url: None,
-        backdrop_url: None,
-        genres: json!(["Sci-Fi", "Action"]),
-        updated_at: chrono::Utc::now(),
-    };
-
-    let detail = build_virtual_external_item_json("srv-1", &item, true, true);
-    let genre_items = detail["GenreItems"]
-        .as_array()
-        .expect("GenreItems must be an array");
-    assert_eq!(genre_items.len(), 2);
-    assert_eq!(genre_items[0]["Name"], json!("Sci-Fi"));
-    assert_eq!(
-        genre_items[0]["Id"].as_i64(),
-        Some(emby_catalog::item_dto::stable_numeric_id("genre:Sci-Fi"))
-    );
-    assert_eq!(genre_items[1]["Name"], json!("Action"));
-    assert_eq!(
-        genre_items[1]["Id"].as_i64(),
-        Some(emby_catalog::item_dto::stable_numeric_id("genre:Action"))
-    );
-}
-
-#[test]
 fn trakt_provider_mapping_and_presets_are_consistent() {
     assert_eq!(
         provider_to_str(ExternalListProviderDto::TraktList),

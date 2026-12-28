@@ -272,29 +272,26 @@ async fn list_tag_dictionary(
     Query(q): Query<TagQuery>,
     kind: DictionaryKind,
 ) -> ApiResult<impl IntoResponse> {
+    let pool = &state.db;
     let user_id = requested_user_id(&auth, q.user_id.as_deref())?;
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let recursive = q.recursive.unwrap_or(true);
-    let values = if let Some(vscope) =
-        crate::routes::virtual_libraries::resolve_virtual_library_matched_scope(
-            &state,
-            parent_id,
-            &access,
-            user_id,
-            include_types.clone(),
-        )
-        .await?
+    use emby_catalog::virtual_libraries::ResolvedScope;
+    let values = match emby_catalog::virtual_libraries::resolve_virtual_library_matched_scope(
+        pool,
+        parent_id,
+        &access,
+        user_id,
+        include_types.clone(),
+    )
+    .await?
     {
-        if vscope.effective_library_ids.is_empty()
-            || vscope.allowed_lowercase_types.is_empty()
-            || vscope.matched_entity_ids.is_empty()
-        {
-            Vec::new()
-        } else {
+        ResolvedScope::Empty => Vec::new(),
+        ResolvedScope::Matched(vscope) => {
             emby_db::repo::taxonomy::list_dictionary_values_scoped(
-                &state.db,
+                pool,
                 kind,
                 &video_item_types(),
                 &vscope.effective_library_ids,
@@ -308,20 +305,21 @@ async fn list_tag_dictionary(
             )
             .await?
         }
-    } else {
-        emby_db::repo::taxonomy::list_dictionary_values(
-            &state.db,
-            kind,
-            &video_item_types(),
-            &access.visible_library_ids,
-            include_types.as_deref(),
-            parent_id,
-            recursive,
-            access.parental_rating_limit,
-            access.policy_tags(),
-            access.policy_inclusive(),
-        )
-        .await?
+        ResolvedScope::Physical => {
+            emby_db::repo::taxonomy::list_dictionary_values(
+                pool,
+                kind,
+                &video_item_types(),
+                &access.visible_library_ids,
+                include_types.as_deref(),
+                parent_id,
+                recursive,
+                access.parental_rating_limit,
+                access.policy_tags(),
+                access.policy_inclusive(),
+            )
+            .await?
+        }
     };
 
     Ok(Json(tag_result(values, &q, &kind)))
@@ -406,7 +404,7 @@ async fn find_trailers(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<TrailersQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    use crate::routes::items::row_to_dto_with_server_id;
+    use emby_catalog::item_dto::row_to_dto_with_server_id;
     use emby_db::repo::items::ItemQuery;
     use emby_dto::base_item::BaseItemDto;
     use emby_dto::query::QueryResult;

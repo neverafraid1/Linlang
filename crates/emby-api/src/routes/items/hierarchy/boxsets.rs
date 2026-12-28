@@ -13,16 +13,6 @@ pub(in crate::routes::items) struct BoxSetBrowseFilters<'a> {
     pub scope_entity_ids: Option<&'a [i64]>,
 }
 
-pub(in crate::routes::items) enum BoxSetParentScope {
-    AllVisible,
-    Libraries(Vec<i64>),
-    VirtualLibrary {
-        library_ids: Vec<i64>,
-        entity_ids: Vec<i64>,
-    },
-    Empty,
-}
-
 /// Count through the same visibility and favorite filters as BoxSet browsing.
 /// A zero limit skips sorting, artwork and DTO projection.
 pub(in crate::routes::items) async fn visible_collection_count(
@@ -148,14 +138,15 @@ pub(in crate::routes::items) async fn library_detail_item(
     viewer_user_id: Uuid,
     library_id: i64,
 ) -> ApiResult<Option<Value>> {
+    let pool = &state.db;
     let visible = visible_library_ids(state.catalog_access(), viewer_user_id).await?;
     if !visible.contains(&library_id) {
         return Ok(None);
     }
-    let Some(library) = emby_db::repo::libraries::get_by_id(&state.db, library_id).await? else {
+    let Some(library) = emby_db::repo::libraries::get_by_id(pool, library_id).await? else {
         return Ok(None);
     };
-    let primary_tag = library_primary_image_tags(state, &[library.id])
+    let primary_tag = library_primary_image_tags(pool, &[library.id])
         .await?
         .remove(&library.id);
     let child_count =
@@ -163,7 +154,7 @@ pub(in crate::routes::items) async fn library_detail_item(
             .await?
             .remove(&library.id)
             .unwrap_or(0);
-    let mut item = crate::routes::library::collection_folder_base_item(
+    let mut item = emby_catalog::libraries::collection_folder_base_item(
         &state.config.server_id,
         &library,
         primary_tag,
@@ -414,6 +405,7 @@ pub(in crate::routes::items) async fn collection_child_items(
     q: &ItemsQuery,
     mut query: ItemQuery,
 ) -> ApiResult<(Vec<Value>, i32)> {
+    let pool = &state.db;
     let options = ItemListOptions {
         projection: ItemProjection::Browse,
         fields: q.fields.as_deref(),
@@ -430,10 +422,10 @@ pub(in crate::routes::items) async fn collection_child_items(
         )));
     }
     if let Some(ext_list) =
-        emby_db::repo::external_lists::get_by_target_collection_id(&state.db, collection_id).await?
+        emby_db::repo::external_lists::get_by_target_collection_id(pool, collection_id).await?
     {
-        let Some(visible) = crate::routes::external_lists::external_collection_scope(
-            state,
+        let Some(visible) = emby_catalog::charts::external_collection_scope(
+            pool,
             viewer_user_id,
             is_admin,
             collection,
@@ -454,7 +446,7 @@ pub(in crate::routes::items) async fn collection_child_items(
             if force_empty {
                 return Ok((Vec::new(), 0));
             }
-            return crate::routes::external_lists::evaluate_external_list_page(
+            return crate::catalog::charts::evaluate_external_list_page(
                 state,
                 &ext_list,
                 access,
@@ -469,7 +461,7 @@ pub(in crate::routes::items) async fn collection_child_items(
     query.collection_id = Some(collection_id);
     query.user_id = Some(viewer_user_id);
     query.lite_projection = options.can_use_lite_projection();
-    let result = emby_db::repo::items::query_items(&state.db, &query).await?;
+    let result = emby_db::repo::items::query_items(pool, &query).await?;
     let items = options
         .finalize_rows(state, result.items, viewer_user_id, None, access, None)
         .await?;

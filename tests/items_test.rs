@@ -762,6 +762,20 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
         );
     }
 
+    // A hidden field remains usable as a sort key before mixed paging.
+    // Both favorite people outrank movies despite the descending secondary name sort.
+    for show_user_data in [true, false] {
+        for (offset, expected) in [(0, &actor_b_name), (1, &actor_a_name)] {
+            let mixed: Value = app.get(&format!(
+                "/Items?Recursive=true&UserId={admin_id}&IncludeItemTypes=Movie,Person&SortBy=IsFavoriteOrLiked,SortName&SortOrder=Descending,Descending&StartIndex={offset}&Limit=1&EnableUserData={show_user_data}"
+            )).header("X-Emby-Token", &token).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+            let first = &mixed["Items"][0];
+            assert_eq!(first["Name"].as_str(), Some(expected.as_str()), "{mixed}");
+            assert_eq!(first["Type"], "Person");
+            assert!(first.get("UserData").is_none(), "{mixed}");
+        }
+    }
+
     // Bug #4: Mixed /Items with SortBy=CommunityRating&SortOrder=Descending (no Fields=)
     let mixed_sorted: Value = app
         .get("/Items?Recursive=true&SortBy=CommunityRating&SortOrder=Descending&Limit=50")

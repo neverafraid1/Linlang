@@ -5,11 +5,15 @@ use std::time::Duration;
 
 pub mod access;
 mod authorization_cache;
+pub mod charts;
 pub mod detail;
+pub mod feeds;
 pub mod item_dto;
+pub mod libraries;
 pub mod library_admin;
 pub mod lists;
 pub mod media;
+pub mod ordering;
 pub mod people;
 pub mod presentation;
 pub mod projection;
@@ -18,6 +22,7 @@ pub mod taxonomy;
 pub mod tv_metadata;
 pub mod user_data;
 pub mod user_policy;
+pub mod virtual_libraries;
 
 pub use authorization_cache::AuthorizationCache;
 pub use media::MediaReadCache;
@@ -59,4 +64,10 @@ pub trait CatalogCacheStore: Send + Sync {
     ) -> Result<(), CatalogCacheError>;
     async fn delete_indexed_members(&self, key: &str, parents: &[&str]);
     async fn delete_indexed_members_batch(&self, keys: &[String], parents: &[&str]);
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SearchSortFlags {
+    pub enable_chinese_search: bool,
+    pub enable_pinyin_sort: bool,
 }

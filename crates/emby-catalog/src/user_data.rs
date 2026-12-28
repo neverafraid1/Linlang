@@ -141,6 +141,38 @@ pub async fn attach_user_data_for_item_id(
     Ok(())
 }
 
+pub async fn attach_user_data(
+    access: crate::access::AccessService<'_>,
+    dto: &mut BaseItemDto,
+    user_id: Uuid,
+) -> emby_db::DbResult<()> {
+    let downloads_allowed =
+        crate::access::policy_allows(access, user_id, "EnableContentDownloading").await?;
+    attach_user_data_with_capabilities(access, dto, user_id, downloads_allowed).await
+}
+
+async fn attach_user_data_with_capabilities(
+    access: crate::access::AccessService<'_>,
+    dto: &mut BaseItemDto,
+    user_id: Uuid,
+    downloads_allowed: bool,
+) -> emby_db::DbResult<()> {
+    let Some(id_str) = dto.id.as_deref() else {
+        return Ok(());
+    };
+    let Some(item_id) = parse_media_id(id_str) else {
+        return Ok(());
+    };
+    let pool = access.db;
+    if dto.item_type.as_deref() == Some("Person") {
+        let is_favorite = emby_db::repo::people::is_favorite(pool, user_id, item_id).await?;
+        dto.user_data = Some(default_user_data_with_favorite(is_favorite));
+        return Ok(());
+    }
+    attach_user_data_for_item_id(pool, dto, user_id, item_id, downloads_allowed).await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

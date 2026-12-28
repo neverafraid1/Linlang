@@ -32,7 +32,7 @@ fn latest_virtual_types(include_item_types: Option<&str>, group_items: bool) -> 
 
 #[allow(clippy::too_many_arguments)]
 async fn configure_latest_virtual_library_query(
-    state: &ApiState,
+    pool: &emby_db::PgPool,
     library: &emby_db::models::LibraryRow,
     config: &emby_core::virtual_library::VirtualLibraryConfig,
     access: &UserAccessContext,
@@ -40,15 +40,15 @@ async fn configure_latest_virtual_library_query(
     include_item_types: Option<&str>,
     group_items: bool,
     query: &mut ItemQuery,
-) -> ApiResult<()> {
+) -> emby_db::DbResult<()> {
     let mapped_types = latest_virtual_types(include_item_types, group_items);
     if mapped_types.len() == 1 {
         query.item_type = mapped_types.into_iter().next();
     } else if !mapped_types.is_empty() {
         query.item_types = Some(mapped_types);
     }
-    crate::routes::virtual_libraries::apply_virtual_library_to_item_query(
-        state,
+    emby_catalog::virtual_libraries::apply_virtual_library_to_item_query(
+        pool,
         library,
         config,
         access,
@@ -119,14 +119,14 @@ async fn latest_external_list_items(
     group_items: bool,
 ) -> ApiResult<Vec<Value>> {
     let mapped_types = latest_virtual_types(q.include_item_types.as_deref(), group_items);
-    let filters = crate::routes::external_lists::ExternalListEvalFilters {
+    let filters = emby_catalog::charts::ExternalListEvalFilters {
         include_item_types: mapped_types,
         is_played: q.is_played,
         start_index: 0,
         limit: q.limit,
         ..Default::default()
     };
-    let (items, _) = crate::routes::external_lists::evaluate_external_list_for_library(
+    let (items, _) = crate::catalog::charts::evaluate_external_list_for_library(
         state,
         library_id,
         external_list_id,
@@ -153,6 +153,7 @@ pub(in crate::routes::items) async fn get_latest_items(
     Path(user_id_str): Path<String>,
     Query(q): Query<LatestQuery>,
 ) -> ApiResult<impl IntoResponse> {
+    let pool = &state.db;
     let user_id = authorized_item_path_user_id(&auth, &user_id_str)?;
     let mut query = ItemQuery {
         user_id: Some(user_id),
@@ -172,18 +173,18 @@ pub(in crate::routes::items) async fn get_latest_items(
     let mut parent_media_series_id = None;
     let mut parent_media_id = None;
     if let Some(parent_id) = parse_optional_parent_id(q.parent_id.as_deref())? {
-        if let Some(library) = emby_db::repo::libraries::get_by_id(&state.db, parent_id).await? {
+        if let Some(library) = emby_db::repo::libraries::get_by_id(pool, parent_id).await? {
             if emby_db::repo::libraries::is_boxsets_library(&library) {
                 return Ok(Json(Vec::<Value>::new()).into_response());
             }
-            if let Some(config) = library.virtual_library_config() {
+            if let Some(config) = library.virtual_library_config()? {
                 virtual_library = Some((library, config));
             } else {
                 library_type = Some(library.r#type);
                 query.library_id = Some(parent_id);
             }
         } else if let Some(parent) =
-            emby_db::repo::items::get_by_id_projected(&state.db, parent_id, true).await?
+            emby_db::repo::items::get_by_id_projected(pool, parent_id, true).await?
         {
             parent_media_type = Some(parent.r#type);
             parent_media_series_id = parent.series_id;
@@ -209,7 +210,7 @@ pub(in crate::routes::items) async fn get_latest_items(
             return Ok(Json(items).into_response());
         }
         configure_latest_virtual_library_query(
-            &state,
+            pool,
             vlib,
             vcfg,
             &access,
@@ -230,10 +231,8 @@ pub(in crate::routes::items) async fn get_latest_items(
     ) {
         return Ok(Json(Vec::<Value>::new()).into_response());
     }
-    query.lite_projection = crate::routes::items::can_use_lite_projection_for(
-        ItemProjection::Latest,
-        q.fields.as_deref(),
-    );
+    query.lite_projection =
+        crate::catalog::can_use_lite_projection_for(ItemProjection::Latest, q.fields.as_deref());
     // `get_or_compute_user_media_read_json` scopes entries by `(catalog_epoch, user_epoch)`
     // and is invalidated on every library mutation and per-user playstate/favorite update,
     // so only dynamic virtual libraries (which may use time-seeded randomness) bypass caching.
@@ -256,7 +255,7 @@ pub(in crate::routes::items) async fn get_latest_items(
         None
     };
     let compute = || async {
-        let result = emby_db::repo::items::query_items(&state.db, &query).await?;
+        let result = emby_db::repo::items::query_items(pool, &query).await?;
         let items = ItemListOptions {
             projection: ItemProjection::Latest,
             fields: q.fields.as_deref(),
@@ -284,61 +283,4 @@ pub(in crate::routes::items) async fn get_latest_items(
         None => compute().await?,
     };
     Ok(Json(value).into_response())
-}
-
-pub(crate) fn latest_item_types(
-    library_type: Option<&str>,
-    item_parent_scope: bool,
-    requested_types: &[String],
-    group_items: bool,
-) -> Vec<String> {
-    let has_movie = requested_types
-        .iter()
-        .any(|item_type| item_type.eq_ignore_ascii_case("Movie"));
-    let has_episode = requested_types
-        .iter()
-        .any(|item_type| item_type.eq_ignore_ascii_case("Episode"));
-
-    if item_parent_scope {
-        if group_items {
-            return vec!["Series".into()];
-        }
-        if has_movie && !has_episode {
-            return Vec::new();
-        }
-        return vec!["Episode".into()];
-    }
-
-    if group_items {
-        return match library_type {
-            Some("tvshows") => vec!["Series".into()],
-            Some("movies") => vec!["Movie".into()],
-            _ => {
-                let mut types = Vec::new();
-                if has_movie {
-                    types.push("Movie".into());
-                }
-                if has_episode {
-                    types.push("Series".into());
-                }
-                if types.is_empty() {
-                    vec!["Movie".into(), "Series".into()]
-                } else {
-                    types
-                }
-            }
-        };
-    }
-
-    let mut raw_types = match library_type {
-        Some("tvshows") => vec!["Episode".into()],
-        Some("movies") => vec!["Movie".into()],
-        _ => vec!["Movie".into(), "Episode".into()],
-    };
-    if has_movie || has_episode {
-        raw_types.retain(|item_type| {
-            (item_type == "Movie" && has_movie) || (item_type == "Episode" && has_episode)
-        });
-    }
-    raw_types
 }

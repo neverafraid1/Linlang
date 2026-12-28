@@ -1,52 +1,11 @@
 use super::*;
 
-pub(crate) fn external_item_primary_image_tag(item_id: i64, poster_url: &str) -> String {
+pub fn external_item_primary_image_tag(item_id: i64, poster_url: &str) -> String {
     stable_tag(&format!("ext-poster:{item_id}:{poster_url}"))
 }
 
-pub(crate) fn external_item_backdrop_image_tag(item_id: i64, backdrop_url: &str) -> String {
+pub fn external_item_backdrop_image_tag(item_id: i64, backdrop_url: &str) -> String {
     stable_tag(&format!("ext-backdrop:{item_id}:{backdrop_url}"))
-}
-
-pub(super) async fn project_chart_page(
-    state: &ApiState,
-    user_id: Uuid,
-    access: &UserAccessContext,
-    preloaded: Option<&ListUserData>,
-    page_entries: Vec<ChartEntry>,
-    options: ItemListOptions<'_>,
-) -> ApiResult<Vec<Value>> {
-    let mut local_indices = Vec::new();
-    let mut local_rows = Vec::new();
-    let mut slots: Vec<Option<Value>> = vec![None; page_entries.len()];
-    let server_id = state.config.server_id.as_str();
-    let include_user_data = options.enable_user_data != Some(false);
-    for (slot_idx, entry) in page_entries.into_iter().enumerate() {
-        if let ChartEntry::Virtual(item) = entry {
-            let mut value =
-                build_virtual_external_item_json(server_id, &item, false, include_user_data);
-            apply_image_options_to_values(
-                std::slice::from_mut(&mut value),
-                options.enable_images,
-                options.enable_image_types,
-                options.image_type_limit,
-            );
-            slots[slot_idx] = Some(value);
-        } else if let ChartEntry::Local(row) = entry {
-            local_indices.push(slot_idx);
-            local_rows.push(*row);
-        }
-    }
-
-    if !local_rows.is_empty() {
-        let locals = options
-            .finalize_rows(state, local_rows, user_id, None, access, preloaded)
-            .await?;
-        for (idx, value) in local_indices.into_iter().zip(locals) {
-            slots[idx] = Some(value);
-        }
-    }
-    Ok(slots.into_iter().flatten().collect())
 }
 
 fn extract_genre_strings(genres: &Value) -> Vec<String> {
@@ -68,7 +27,7 @@ fn extract_genre_strings(genres: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(crate) fn build_virtual_external_item_json(
+pub fn build_virtual_external_item_json(
     server_id: &str,
     item: &ExternalListItemRow,
     is_detail: bool,
@@ -200,7 +159,7 @@ fn attach_virtual_detail_fields(
         .map(|name| {
             json!({
                 "Name": name,
-                "Id": emby_catalog::item_dto::stable_numeric_id(&format!("genre:{name}")),
+                "Id": crate::item_dto::stable_numeric_id(&format!("genre:{name}")),
             })
         })
         .collect();
@@ -235,24 +194,63 @@ fn attach_virtual_detail_fields(
     obj.insert("PresentationUniqueKey".into(), json!(item.id.to_string()));
 }
 
-pub(crate) async fn virtual_item_detail_json(
-    state: &ApiState,
+pub async fn virtual_item_detail_json(
+    service: AccessService<'_>,
+    server_id: &str,
     user_id: Uuid,
     is_admin: bool,
     item_id: i64,
-) -> ApiResult<Option<Value>> {
+) -> emby_db::DbResult<Option<Value>> {
     let Some((item, list)) =
-        emby_db::repo::external_lists::get_item_by_id(&state.db, item_id).await?
+        emby_db::repo::external_lists::get_item_by_id(service.db, item_id).await?
     else {
         return Ok(None);
     };
-    if !can_access_external_list_virtual_item(state, user_id, is_admin, &list).await? {
+    if !can_access_external_list_virtual_item(service, user_id, is_admin, &list).await? {
         return Ok(None);
     }
     Ok(Some(build_virtual_external_item_json(
-        &state.config.server_id,
-        &item,
-        true,
-        true,
+        server_id, &item, true, true,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn virtual_detail_genre_items_emit_numeric_i64_ids_matching_name_long_id_pair() {
+        let item = ExternalListItemRow {
+            id: 900_001,
+            list_id: 7,
+            position: 1,
+            media_type: "Movie".into(),
+            title: "Inception".into(),
+            original_title: None,
+            production_year: Some(2010),
+            overview: Some("Dream heist".into()),
+            community_rating: Some(8.8),
+            tmdb_id: Some("27205".into()),
+            imdb_id: Some("tt1375666".into()),
+            poster_url: None,
+            backdrop_url: None,
+            genres: json!(["Sci-Fi", "Action"]),
+            updated_at: chrono::Utc::now(),
+        };
+
+        let detail = build_virtual_external_item_json("srv-1", &item, true, true);
+        let genre_items = detail["GenreItems"]
+            .as_array()
+            .expect("GenreItems must be an array");
+        assert_eq!(genre_items.len(), 2);
+        assert_eq!(genre_items[0]["Name"], json!("Sci-Fi"));
+        assert_eq!(
+            genre_items[0]["Id"].as_i64(),
+            Some(crate::item_dto::stable_numeric_id("genre:Sci-Fi"))
+        );
+        assert_eq!(genre_items[1]["Name"], json!("Action"));
+        assert_eq!(
+            genre_items[1]["Id"].as_i64(),
+            Some(crate::item_dto::stable_numeric_id("genre:Action"))
+        );
+    }
 }

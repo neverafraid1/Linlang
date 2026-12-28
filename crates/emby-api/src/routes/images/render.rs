@@ -475,29 +475,6 @@ pub(super) fn decode_uploaded_image_body(body: bytes::Bytes) -> ApiResult<bytes:
     }
 }
 
-/// Resolves primary image tags for a known set of library rows in one query.
-/// Root and Views responses frequently contain every accessible library; doing
-/// the single-library lookup for each entry turns those requests into N+1
-/// database reads. Every supplied ID is already known to be a library, so the
-/// deterministic fallback tag is valid when no explicit image row exists.
-pub async fn library_primary_image_tags(
-    state: &ApiState,
-    library_ids: &[i64],
-) -> ApiResult<std::collections::HashMap<i64, String>> {
-    if library_ids.is_empty() {
-        return Ok(std::collections::HashMap::new());
-    }
-    let rows =
-        emby_db::repo::images::list_owner_primary_tags(&state.db, "Library", library_ids, false)
-            .await?;
-    let mut tags: std::collections::HashMap<i64, String> = rows.into_iter().collect();
-    for library_id in library_ids {
-        tags.entry(*library_id)
-            .or_insert_with(|| library_fallback_primary_image_tag(*library_id));
-    }
-    Ok(tags)
-}
-
 pub(super) async fn fallback_library_image_response(
     state: &ApiState,
     user_id: Uuid,
@@ -517,8 +494,4 @@ pub(super) async fn fallback_library_image_response(
         include_body,
     )
     .await
-}
-
-pub(super) fn library_fallback_primary_image_tag(library_id: i64) -> String {
-    stable_tag(&format!("library-primary:{library_id}"))
 }

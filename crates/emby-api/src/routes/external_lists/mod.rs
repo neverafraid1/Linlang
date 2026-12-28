@@ -1,21 +1,16 @@
-//! Admin CRUD, sync, presets, and Emby full-chart evaluation for external lists
-//! (`/Linlang/ExternalLists/*`, virtual library full-chart rendering, and smart
-//! collection BoxSet rendering).
+//! Admin CRUD, sync and presets for external lists.
 
 mod admin;
 use admin::*;
-mod access;
-pub(crate) use access::*;
-mod matching;
-pub(crate) use matching::*;
-mod evaluation;
-pub(crate) use evaluation::*;
-mod projection;
-pub(crate) use projection::*;
-
 use std::collections::{HashMap, HashSet};
 
+use crate::access::require_admin;
+use crate::catalog::rules::{
+    parse_optional_adopt_collection_id, parse_positive_ids, resolve_overview_update,
+};
 use crate::error::{ApiError, ApiResult};
+use crate::middleware::auth::AuthenticatedUser;
+use crate::state::ApiState;
 use axum::{
     Json, Router,
     extract::{Extension, Path, Query, State},
@@ -24,9 +19,11 @@ use axum::{
     routing::{get, post, put},
 };
 use emby_app::external_lists::{normalize_trakt_list_source, validate_trakt_chart_collection_type};
+use emby_catalog::library_admin::validate_source_libraries;
+use emby_catalog::presentation::emby_date;
 use emby_core::{state::MediaResourceKind, virtual_library::VirtualLibraryConfig};
 use emby_db::{
-    models::{ExternalListItemRow, ExternalListRow, MediaItemRow},
+    models::ExternalListRow,
     repo::external_lists::{NewExternalList, UpdateExternalList},
 };
 use emby_dto::admin::{
@@ -35,22 +32,6 @@ use emby_dto::admin::{
     ExternalListProviderDto, ExternalListSyncResponse, UpdateExternalListRequest,
 };
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
-use uuid::Uuid;
-
-use crate::access::{UserAccessContext, can_access_library, require_admin};
-use crate::catalog::ItemListOptions;
-use crate::catalog::rules::{
-    parse_optional_adopt_collection_id, parse_positive_ids, resolve_overview_update,
-};
-use crate::middleware::auth::AuthenticatedUser;
-use crate::state::ApiState;
-use emby_catalog::library_admin::validate_source_libraries;
-use emby_catalog::presentation::{emby_date, stable_tag};
-use emby_catalog::{
-    projection::apply_image_options_to_values,
-    user_data::{ListUserData, default_user_data_json},
-};
 
 const MAX_PINNED_ITEMS: usize = 100;
 const MAX_ITEMS_CAP: i32 = 500;
@@ -74,40 +55,6 @@ pub fn router() -> Router<ApiState> {
             "/Linlang/ExternalLists/{id}/Sync",
             post(sync_external_list_handler),
         )
-}
-
-// ── Shared Full-Chart Evaluation & Virtual Item Rendering Helpers ─────────────
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ExternalListEvalFilters<'a> {
-    pub include_item_types: Vec<String>,
-    pub exclude_item_types: Vec<String>,
-    pub search_term: Option<&'a str>,
-    pub years: Option<Vec<i32>>,
-    pub genres: Vec<String>,
-    pub studios: Vec<String>,
-    pub tags: Vec<String>,
-    pub exclude_tags: Vec<String>,
-    pub min_community_rating: Option<f32>,
-    pub ids: Option<Vec<i64>>,
-    pub name_starts_with: Option<&'a str>,
-    pub name_starts_with_or_greater: Option<&'a str>,
-    pub name_less_than: Option<&'a str>,
-    pub sort_by: Option<&'a str>,
-    pub sort_order: Option<&'a str>,
-    pub is_played: Option<bool>,
-    pub is_favorite: Option<bool>,
-    pub is_resumable: Option<bool>,
-    pub is_folder: Option<bool>,
-    pub exclude_ids: Vec<i64>,
-    pub local_only: bool,
-    pub start_index: i64,
-    pub limit: Option<i64>,
-}
-
-enum ChartEntry {
-    Local(Box<MediaItemRow>),
-    Virtual(Box<ExternalListItemRow>),
 }
 
 #[cfg(test)]

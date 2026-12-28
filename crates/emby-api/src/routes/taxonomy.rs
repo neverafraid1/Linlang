@@ -17,20 +17,20 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use crate::access::{emby_object_ref_error, parse_emby_query_user_id};
+use crate::catalog::params::{catalog_cache_key_fragment, empty_items_value, favorite_filter};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::parse_optional_parent_id;
 use crate::routes::images::{
     ImageQuery, StoredImageOutcome, serve_person_image, serve_stored_image_row,
 };
-use crate::routes::items::{
-    ItemProjection, attach_user_data, catalog_cache_key_fragment, default_user_data_json,
-    default_user_data_with_favorite, empty_items_value, favorite_filter,
-    find_person_item_dto_for_user, person_record_from_stored, person_record_to_dto,
-    project_item_dto,
-};
 use crate::state::ApiState;
 use emby_catalog::taxonomy::{
     genre_base_item, genre_detail_item, genre_primary_tags, taxonomy_detail_item, taxonomy_id,
+};
+use emby_catalog::{
+    people::{find_person_item_dto_for_user, person_record_from_stored, person_record_to_dto},
+    projection::{ItemProjection, project_item_dto},
+    user_data::{attach_user_data, default_user_data_json, default_user_data_with_favorite},
 };
 use uuid::Uuid;
 
@@ -166,8 +166,9 @@ async fn resolve_taxonomy_scope(
     parent_id: Option<i64>,
     include_types: Option<Vec<String>>,
 ) -> ApiResult<ResolvedTaxonomyScope> {
-    if let Some(vscope) = crate::routes::virtual_libraries::resolve_virtual_library_matched_scope(
-        state,
+    use emby_catalog::virtual_libraries::ResolvedScope;
+    match emby_catalog::virtual_libraries::resolve_virtual_library_matched_scope(
+        &state.db,
         parent_id,
         &access,
         viewer_user_id,
@@ -175,26 +176,32 @@ async fn resolve_taxonomy_scope(
     )
     .await?
     {
-        let mut effective_access = access;
-        effective_access.visible_library_ids = vscope.effective_library_ids;
-        let force_empty = effective_access.visible_library_ids.is_empty()
-            || vscope.allowed_lowercase_types.is_empty()
-            || vscope.matched_entity_ids.is_empty();
-        return Ok(ResolvedTaxonomyScope {
-            access: effective_access,
+        ResolvedScope::Empty => Ok(ResolvedTaxonomyScope {
+            access,
             parent_id: None,
-            include_types: Some(vscope.allowed_lowercase_types),
-            scoped_entity_ids: Some(vscope.matched_entity_ids),
-            force_empty,
-        });
+            include_types: None,
+            scoped_entity_ids: Some(Vec::new()),
+            force_empty: true,
+        }),
+        ResolvedScope::Matched(scope) => {
+            let mut access = access;
+            access.visible_library_ids = scope.effective_library_ids;
+            Ok(ResolvedTaxonomyScope {
+                access,
+                parent_id: None,
+                include_types: Some(scope.allowed_lowercase_types),
+                scoped_entity_ids: Some(scope.matched_entity_ids),
+                force_empty: false,
+            })
+        }
+        ResolvedScope::Physical => Ok(ResolvedTaxonomyScope {
+            access,
+            parent_id,
+            include_types,
+            scoped_entity_ids: None,
+            force_empty: false,
+        }),
     }
-    Ok(ResolvedTaxonomyScope {
-        access,
-        parent_id,
-        include_types,
-        scoped_entity_ids: None,
-        force_empty: false,
-    })
 }
 
 /// Return the small, de-duplicated taxonomy set directly from PostgreSQL.
@@ -1001,11 +1008,15 @@ async fn get_person(
     let user_id = taxonomy_user_id(&auth, q.user_id.as_deref())?;
     let (canonical_name, date_created) =
         visible_taxonomy_value(&state, &auth, &name, TaxonomyKind::People, &q).await?;
-    let mut person = find_person_item_dto_for_user(&state, user_id, &canonical_name)
-        .await?
-        .ok_or_else(emby_object_ref_error)?;
+    let mut person = find_person_item_dto_for_user(
+        crate::catalog::people_context(&state),
+        user_id,
+        &canonical_name,
+    )
+    .await?
+    .ok_or_else(emby_object_ref_error)?;
     if has_explicit_query_user_id(&q) {
-        attach_user_data(&state, &mut person, user_id).await?;
+        attach_user_data(state.catalog_access(), &mut person, user_id).await?;
     }
     let item = serde_json::to_value(person).map_err(|error| {
         ApiError::InternalError(format!("Cannot serialize person detail: {error}"))

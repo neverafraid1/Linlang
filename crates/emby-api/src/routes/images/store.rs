@@ -84,10 +84,11 @@ pub(super) async fn require_image_owner_access_for_kind(
     id: i64,
     kind: Option<emby_core::state::MediaResourceKind>,
 ) -> ApiResult<ImageOwner> {
+    let pool = &state.db;
     let not_found = || ApiError::NotFound(format!("Item or library {id} not found"));
     match kind {
         Some(emby_core::state::MediaResourceKind::MediaVersion) => {
-            let item = emby_db::repo::items::get_by_id(&state.db, id)
+            let item = emby_db::repo::items::get_by_id(pool, id)
                 .await?
                 .ok_or_else(not_found)?;
             let allowed = if user_id.is_nil() {
@@ -121,7 +122,7 @@ pub(super) async fn require_image_owner_access_for_kind(
             }
         }
         Some(emby_core::state::MediaResourceKind::Collection) => {
-            let collection = emby_db::repo::collections::get_by_id(&state.db, id)
+            let collection = emby_db::repo::collections::get_by_id(pool, id)
                 .await?
                 .ok_or_else(not_found)?;
             if is_admin || user_id.is_nil() || collection.user_id == Some(user_id) {
@@ -143,11 +144,10 @@ pub(super) async fn require_image_owner_access_for_kind(
                     return Err(not_found());
                 }
                 if let Some(ext_list) =
-                    emby_db::repo::external_lists::get_by_target_collection_id(&state.db, id)
-                        .await?
+                    emby_db::repo::external_lists::get_by_target_collection_id(pool, id).await?
                 {
-                    if crate::routes::external_lists::external_collection_scope(
-                        state,
+                    if emby_catalog::charts::external_collection_scope(
+                        pool,
                         user_id,
                         is_admin,
                         &collection,
@@ -165,7 +165,7 @@ pub(super) async fn require_image_owner_access_for_kind(
                     return Err(not_found());
                 }
                 let browse = emby_db::repo::collections::browse_page(
-                    &state.db,
+                    pool,
                     &emby_db::repo::collections::CollectionBrowseQuery {
                         viewer_user_id: user_id,
                         is_admin: false,

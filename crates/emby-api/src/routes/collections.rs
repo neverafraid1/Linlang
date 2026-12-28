@@ -14,9 +14,9 @@ use crate::access::{
     emby_guid_format_error as collection_guid_error,
     emby_object_ref_error as collection_object_reference_error, require_items_access,
 };
+use crate::catalog::params::{BulkMediaIdsQuery, csv_media_ids};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
-use crate::routes::items::{BulkMediaIdsQuery, csv_media_ids};
 use crate::state::ApiState;
 use emby_dto::misc::CollectionCreationResult;
 

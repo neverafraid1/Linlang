@@ -25,18 +25,23 @@ use crate::access::{
     UserAccessContext, emby_guid_format_error, emby_object_ref_error, parse_emby_query_user_id,
     require_admin, require_item_access, require_item_row_access_with_context,
 };
+use crate::catalog::{
+    ItemListOptions,
+    params::{catalog_cache_key_fragment, empty_items_value, favorite_filter, played_filter},
+};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{
     NONEXISTENT_MEDIA_ID, is_well_formed_media_id, parse_media_id, parse_optional_parent_id,
     resolve_media_resource_kind_cached,
 };
-use crate::routes::items::{
-    ItemListOptions, ItemProjection, catalog_cache_key_fragment, empty_items_value,
-    favorite_filter, find_person_record_for_user, next_up_episode_rows_projected,
-    next_up_global_scoped_episode_rows_projected, played_filter, project_items_with_image_options,
-    rows_to_list_dtos_with_server_id,
-};
 use crate::state::{ApiState, SearchSortFlags};
+use emby_catalog::{
+    access::find_person_record_for_user,
+    feeds::{next_up_episode_rows_projected, next_up_global_scoped_episode_rows_projected},
+    projection::{
+        ItemProjection, project_items_with_image_options, rows_to_list_dtos_with_server_id,
+    },
+};
 use emby_core::state::MediaResourceKind;
 use emby_db::{
     models::MediaItemRow,
@@ -224,10 +229,8 @@ async fn get_video_additional_parts(
     };
     access.apply_to_item_query(&mut query);
     query.library_ids = None;
-    query.lite_projection = crate::routes::items::can_use_lite_projection_for(
-        ItemProjection::Browse,
-        q.fields.as_deref(),
-    );
+    query.lite_projection =
+        crate::catalog::can_use_lite_projection_for(ItemProjection::Browse, q.fields.as_deref());
     let result = emby_db::repo::items::query_items(&state.db, &query).await?;
     let mut part_rows = result
         .items

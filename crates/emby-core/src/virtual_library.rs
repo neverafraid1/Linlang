@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 /// Key stored inside `libraries.options` JSONB that identifies a dynamic virtual
 /// smart library and holds its normalized [`VirtualLibraryConfig`].
@@ -385,25 +385,55 @@ impl VirtualLibraryConfig {
             || self.added_within_days.is_some()
     }
 
-    pub fn parse_from_library_options(options: &Value) -> Option<Self> {
-        let value = options.get(VIRTUAL_LIBRARY_OPTION_KEY)?;
-        if !value.is_object() {
-            return None;
+    /// Older versions omitted optional fields. Every stored field must round
+    /// trip unchanged, including IDs, filters, and limits.
+    pub fn from_persisted(raw: &Value) -> serde_json::Result<Self> {
+        use serde::de::Error;
+        let fields = raw
+            .as_object()
+            .ok_or_else(|| serde_json::Error::custom("expected a rule object"))?;
+        if !fields.contains_key("Mode") {
+            return Err(serde_json::Error::custom("missing rule Mode"));
         }
-        serde_json::from_value::<Self>(value.clone())
-            .ok()
-            .map(Self::normalized)
+        let rule = serde_json::from_value::<Self>(raw.clone())?.normalized();
+        let canonical = serde_json::to_value(&rule)?;
+        if fields
+            .iter()
+            .any(|(key, value)| canonical.get(key) != Some(value))
+        {
+            return Err(serde_json::Error::custom(
+                "unknown or noncanonical rule field",
+            ));
+        }
+        if (rule.mode == VirtualLibraryMode::ExternalList) != rule.external_list_id.is_some() {
+            return Err(serde_json::Error::custom("invalid external list binding"));
+        }
+        Ok(rule)
     }
 
-    pub fn write_into_library_options(options: &mut Value, config: &Self) {
-        if !options.is_object() {
-            *options = Value::Object(Map::new());
-        }
-        if let Some(object) = options.as_object_mut()
-            && let Ok(serialized) = serde_json::to_value(config.clone().normalized())
-        {
-            object.insert(VIRTUAL_LIBRARY_OPTION_KEY.into(), serialized);
-        }
+    pub fn parse_from_library_options(options: &Value) -> serde_json::Result<Option<Self>> {
+        use serde::de::Error;
+        let fields = options
+            .as_object()
+            .ok_or_else(|| serde_json::Error::custom("expected library options object"))?;
+        fields
+            .get(VIRTUAL_LIBRARY_OPTION_KEY)
+            .map(Self::from_persisted)
+            .transpose()
+    }
+
+    pub fn write_into_library_options(
+        options: &mut Value,
+        config: &Self,
+    ) -> serde_json::Result<()> {
+        use serde::de::Error;
+        let object = options
+            .as_object_mut()
+            .ok_or_else(|| serde_json::Error::custom("expected library options object"))?;
+        let value = serde_json::to_value(config.clone().normalized())?;
+        Self::from_persisted(&value)?;
+        object.insert(VIRTUAL_LIBRARY_OPTION_KEY.into(), value);
+        Ok(())
     }
 }
 
@@ -613,15 +643,29 @@ mod tests {
     #[test]
     fn round_trips_library_options_and_rejects_non_object_marker() {
         assert_eq!(
-            VirtualLibraryConfig::parse_from_library_options(&json!({})),
+            VirtualLibraryConfig::parse_from_library_options(&json!({})).unwrap(),
             None
         );
-        assert_eq!(
-            VirtualLibraryConfig::parse_from_library_options(&json!({
-                VIRTUAL_LIBRARY_OPTION_KEY: true
-            })),
-            None
-        );
+        for invalid in [
+            json!(true),
+            json!(null),
+            json!({}),
+            json!({"Genres":["Sci-Fi"]}),
+            json!({"Mode":"rules","Unknown":true}),
+            json!({"Mode":"rules","MinYear":2024,"MaxYear":2021}),
+            json!({"Mode":"rules","SourceLibraryIds":[12,12]}),
+            json!({"Mode":"rules","MaxItems":501}),
+            json!({"Mode":"rules","ExternalListId":7}),
+            json!({"Mode":"external_list"}),
+            json!({"Mode":"external_list","ExternalListId":0}),
+            json!({"Mode":"rules","Genres":[" Drama "]}),
+        ] {
+            let options = json!({VIRTUAL_LIBRARY_OPTION_KEY:invalid});
+            assert!(
+                VirtualLibraryConfig::parse_from_library_options(&options).is_err(),
+                "{options}"
+            );
+        }
 
         let config = VirtualLibraryConfig {
             mode: VirtualLibraryMode::TasteRecommend,
@@ -634,7 +678,10 @@ mod tests {
             ..VirtualLibraryConfig::default()
         };
         let mut options = json!("not-an-object");
-        VirtualLibraryConfig::write_into_library_options(&mut options, &config);
+        assert!(VirtualLibraryConfig::write_into_library_options(&mut options, &config).is_err());
+        assert_eq!(options, json!("not-an-object"));
+        let mut options = json!({});
+        VirtualLibraryConfig::write_into_library_options(&mut options, &config).unwrap();
         assert!(options.is_object());
         assert_eq!(options[VIRTUAL_LIBRARY_OPTION_KEY]["Resolution"], "4k");
         assert_eq!(
@@ -646,7 +693,9 @@ mod tests {
             "taste_recommend"
         );
 
-        let parsed = VirtualLibraryConfig::parse_from_library_options(&options).unwrap();
+        let parsed = VirtualLibraryConfig::parse_from_library_options(&options)
+            .unwrap()
+            .unwrap();
         assert_eq!(parsed, config.normalized());
         assert_eq!(parsed.min_year, Some(2020));
         assert_eq!(parsed.max_year, Some(2025));
@@ -703,11 +752,13 @@ mod tests {
             external_list_id: Some(42),
             ..VirtualLibraryConfig::default()
         };
-        VirtualLibraryConfig::write_into_library_options(&mut options, &cfg);
+        VirtualLibraryConfig::write_into_library_options(&mut options, &cfg).unwrap();
         assert_eq!(options[VIRTUAL_LIBRARY_OPTION_KEY]["Mode"], "external_list");
         assert_eq!(options[VIRTUAL_LIBRARY_OPTION_KEY]["ExternalListId"], 42);
 
-        let parsed = VirtualLibraryConfig::parse_from_library_options(&options).unwrap();
+        let parsed = VirtualLibraryConfig::parse_from_library_options(&options)
+            .unwrap()
+            .unwrap();
         assert_eq!(parsed.mode, VirtualLibraryMode::ExternalList);
         assert_eq!(parsed.external_list_id, Some(42));
 
@@ -725,7 +776,9 @@ mod tests {
                 "Genres": ["Sci-Fi"]
             }
         });
-        let legacy_parsed = VirtualLibraryConfig::parse_from_library_options(&legacy_json).unwrap();
+        let legacy_parsed = VirtualLibraryConfig::parse_from_library_options(&legacy_json)
+            .unwrap()
+            .unwrap();
         assert_eq!(legacy_parsed.mode, VirtualLibraryMode::Rules);
         assert_eq!(legacy_parsed.external_list_id, None);
     }

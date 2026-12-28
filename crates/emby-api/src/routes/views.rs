@@ -16,16 +16,23 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use uuid::Uuid;
 
-use super::items::{
-    ItemListOptions, ItemProjection, ResumePage, empty_items_value, favorite_filter,
-    item_type_filters, latest_item_types, paged_items_value, played_filter, resumable_filter,
-    resume_item_page,
-};
-use super::library::{collection_folder_items, ensure_system_boxsets_library_for_state};
 use crate::access::{UserAccessContext, parse_emby_path_user_id};
+use crate::catalog::{
+    ItemListOptions,
+    params::{
+        empty_items_value, favorite_filter, item_type_filters, paged_items_value, played_filter,
+        resumable_filter,
+    },
+};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::parse_media_id;
 use crate::state::ApiState;
+use emby_app::library_helpers::ensure_system_boxsets_library_for_state;
+use emby_catalog::libraries::collection_folder_items;
+use emby_catalog::{
+    feeds::{ResumePage, latest_item_types, resume_item_page},
+    projection::ItemProjection,
+};
 
 pub fn router() -> Router<ApiState> {
     Router::new()
@@ -78,7 +85,9 @@ async fn get_user_views(
             || async {
                 let (libs, _, _) =
                     ordered_user_view_libraries(&state, user_id, include_hidden).await?;
-                let items = collection_folder_items(&state, &libs, true).await?;
+                let items =
+                    collection_folder_items(&state.db, &state.config.server_id, &libs, true)
+                        .await?;
                 let total = items.len() as i32;
                 Ok(json!({
                     "Items": items,
@@ -490,7 +499,8 @@ async fn get_home_sections(
     require_user_view_scope(&auth, user_id)?;
 
     let (libs, _, _) = ordered_user_view_libraries(&state, user_id, false).await?;
-    let parent_items = collection_folder_items(&state, &libs, true).await?;
+    let parent_items =
+        collection_folder_items(&state.db, &state.config.server_id, &libs, true).await?;
 
     let mut sections = Vec::with_capacity(libs.len() + 2);
     sections.push(home_section_base(
@@ -579,6 +589,7 @@ async fn get_section_items(
     Path((user_id_str, section_id)): Path<(String, String)>,
     Query(q): Query<SectionItemsQuery>,
 ) -> ApiResult<impl IntoResponse> {
+    let pool = &state.db;
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     require_user_view_scope(&auth, user_id)?;
 
@@ -596,7 +607,7 @@ async fn get_section_items(
     };
 
     if section_id.eq_ignore_ascii_case(&home_section_id("userviews")) {
-        let all_items = collection_folder_items(&state, &libs, true).await?;
+        let all_items = collection_folder_items(pool, &state.config.server_id, &libs, true).await?;
         let total = all_items.len() as i32;
         let paged: Vec<Value> = all_items
             .into_iter()
@@ -617,7 +628,7 @@ async fn get_section_items(
     };
     if section_id.eq_ignore_ascii_case(&home_section_id("resume")) {
         let (rows, total) = resume_item_page(
-            &state,
+            pool,
             user_id,
             &access,
             ResumePage {
@@ -648,16 +659,16 @@ async fn get_section_items(
             include_tv_counts: true,
             ..options
         };
-        let virtual_config = lib.virtual_library_config();
+        let virtual_config = lib.virtual_library_config()?;
         if let Some(vcfg) = &virtual_config
             && vcfg.mode == emby_core::virtual_library::VirtualLibraryMode::ExternalList
         {
-            let filters = crate::routes::external_lists::ExternalListEvalFilters {
+            let filters = emby_catalog::charts::ExternalListEvalFilters {
                 start_index: start,
                 limit: Some(limit),
                 ..Default::default()
             };
-            let (items, total) = crate::routes::external_lists::evaluate_external_list_for_library(
+            let (items, total) = crate::catalog::charts::evaluate_external_list_for_library(
                 &state,
                 lib.id,
                 vcfg.external_list_id,
@@ -679,8 +690,8 @@ async fn get_section_items(
                 ..Default::default()
             };
             access.apply_to_item_query(&mut query);
-            crate::routes::virtual_libraries::apply_virtual_library_to_item_query(
-                &state,
+            emby_catalog::virtual_libraries::apply_virtual_library_to_item_query(
+                pool,
                 lib,
                 &vcfg,
                 &access,
@@ -714,7 +725,7 @@ async fn get_section_items(
         };
         let mut query = query;
         query.lite_projection = options.can_use_lite_projection();
-        let result = emby_db::repo::items::query_items(&state.db, &query).await?;
+        let result = emby_db::repo::items::query_items(pool, &query).await?;
         let items = options
             .finalize_rows(&state, result.items, user_id, None, &access, None)
             .await?;
@@ -730,6 +741,7 @@ async fn get_user_suggestions(
     Path(user_id_str): Path<String>,
     Query(q): Query<SuggestionsQuery>,
 ) -> ApiResult<impl IntoResponse> {
+    let pool = &state.db;
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     if !auth.is_admin && auth.user_id != user_id {
         return Err(ApiError::Forbidden(
@@ -784,9 +796,9 @@ async fn get_user_suggestions(
         include_tv_counts: false,
     };
     if let Some(pid) = q.parent_id.as_deref() {
-        let parent = crate::routes::items::ResolvedParent::new(Some(pid));
+        let parent = crate::catalog::parent::ResolvedParent::new(Some(pid));
         if let Some((vlib, Some(vcfg))) =
-            crate::routes::items::apply_parent_or_library_filter_detailed(
+            crate::catalog::parent::apply_parent_or_library_filter_detailed(
                 &state, &mut query, &parent, true,
             )
             .await?
@@ -800,7 +812,7 @@ async fn get_user_suggestions(
                     q.exclude_item_types.as_deref(),
                     q.media_types.as_deref(),
                 );
-                let ext_filters = crate::routes::external_lists::ExternalListEvalFilters {
+                let ext_filters = emby_catalog::charts::ExternalListEvalFilters {
                     include_item_types: ext_include,
                     exclude_item_types: ext_exclude,
                     sort_by: q.sort_by.as_deref(),
@@ -813,17 +825,16 @@ async fn get_user_suggestions(
                     limit: q.limit,
                     ..Default::default()
                 };
-                let (items, total) =
-                    crate::routes::external_lists::evaluate_external_list_for_library(
-                        &state,
-                        vlib.id,
-                        vcfg.external_list_id,
-                        &access,
-                        user_id,
-                        &ext_filters,
-                        options,
-                    )
-                    .await?;
+                let (items, total) = crate::catalog::charts::evaluate_external_list_for_library(
+                    &state,
+                    vlib.id,
+                    vcfg.external_list_id,
+                    &access,
+                    user_id,
+                    &ext_filters,
+                    options,
+                )
+                .await?;
                 return Ok(Json(paged_items_value(
                     items,
                     total,
@@ -839,8 +850,8 @@ async fn get_user_suggestions(
             }
             let has_explicit_client_sort =
                 q.sort_by.as_deref().is_some_and(|s| !s.trim().is_empty());
-            crate::routes::virtual_libraries::apply_virtual_library_to_item_query(
-                &state,
+            emby_catalog::virtual_libraries::apply_virtual_library_to_item_query(
+                pool,
                 vlib,
                 vcfg,
                 &access,
@@ -852,7 +863,7 @@ async fn get_user_suggestions(
         }
     }
     query.lite_projection = options.can_use_lite_projection();
-    let result = emby_db::repo::items::query_items(&state.db, &query).await?;
+    let result = emby_db::repo::items::query_items(pool, &query).await?;
     let items = options
         .finalize_rows(&state, result.items, user_id, None, &access, None)
         .await?;

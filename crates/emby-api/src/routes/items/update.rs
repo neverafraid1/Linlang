@@ -12,11 +12,11 @@ use axum::{
 use emby_dto::base_item::BaseItemPerson;
 use serde_json::{Map, Value};
 
-use super::people::normalize_people_for_item;
 use crate::access::{emby_guid_format_error, emby_object_ref_error, require_admin};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 use crate::state::ApiState;
+use emby_catalog::{item_dto::normalize_people_for_item, presentation::parse_emby_datetime};
 
 // ── POST /Items/{id} — update item metadata ──────────────────
 
@@ -342,20 +342,6 @@ pub(super) fn optional_i32_field(body: &Value, field: &str) -> ApiResult<Option<
             })
         })
         .transpose()
-}
-
-pub(super) fn parse_emby_datetime(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::parse_from_rfc3339(value)
-        .map(|dt| dt.with_timezone(&chrono::Utc))
-        .ok()
-        .or_else(|| {
-            chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
-                .ok()
-                .and_then(|date| date.and_hms_opt(0, 0, 0))
-                .map(|dt| {
-                    chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(dt, chrono::Utc)
-                })
-        })
 }
 
 pub(super) fn extra_data_update_from_item_body(body: &Value) -> Option<Value> {

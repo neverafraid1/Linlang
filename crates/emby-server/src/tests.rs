@@ -3238,6 +3238,7 @@ async fn graceful_shutdown_flushes_buffered_playback_progress_and_activity() {
     state
         .playback_progress_tx
         .send(emby_playback::progress::PlaybackProgressUpdate {
+            write: emby_playback::PlaybackRuntime::default().progress_write(&session_id),
             session_id: session_id.clone(),
             user_id,
             item_id,

@@ -1,8 +1,12 @@
-//! Single-owner progress writer. A synchronous stop wins over delayed batches
-//! through the live item predicates in both repositories.
+//! Single-owner progress writer. The lifecycle lock orders each batch with
+//! synchronous changes even when a client restarts the very same item.
 use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -10,16 +14,32 @@ use emby_db::{
     DbError, PgPool,
     repo::{playstate, sessions},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, OwnedMutexGuard, mpsc};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 const CAPACITY: usize = 4096;
 const SLOT_COUNT: u64 = 30;
 
+/// A queued heartbeat may write only while its generation is current and
+/// the writer holds the same per-session lock used by Start and Stop.
+#[derive(Debug, Clone)]
+pub struct ProgressWrite {
+    pub(super) lock: Arc<Mutex<()>>,
+    pub(super) revoked: Arc<AtomicBool>,
+}
+
+impl ProgressWrite {
+    pub async fn lock_current(&self) -> Option<OwnedMutexGuard<()>> {
+        let guard = self.lock.clone().lock_owned().await;
+        (!self.revoked.load(Ordering::Acquire)).then_some(guard)
+    }
+}
+
 /// Only the newest position for a session needs persistence.
 #[derive(Debug, Clone)]
 pub struct PlaybackProgressUpdate {
+    pub write: ProgressWrite,
     pub session_id: String,
     pub user_id: Uuid,
     pub item_id: i64,
@@ -127,12 +147,47 @@ impl Buffer {
         });
     }
 
+    async fn lock_current(&mut self, slot: Option<u64>) -> Vec<OwnedMutexGuard<()>> {
+        let mut guards = Vec::new();
+        let mut selected: Vec<_> = self
+            .0
+            .values_mut()
+            .filter(|entry| slot.is_none_or(|id| id == entry.slot))
+            .collect();
+        // Normal ticks never queue behind a busy report. Shutdown drains every
+        // accepted session, taking locks in a stable order.
+        if slot.is_none() {
+            selected.sort_unstable_by(|a, b| a.update.session_id.cmp(&b.update.session_id));
+        }
+        for entry in selected {
+            let write = &entry.update.write;
+            let guard = if let Some(id) = slot {
+                let Ok(guard) = write.lock.clone().try_lock_owned() else {
+                    entry.slot = (id + 1) % SLOT_COUNT;
+                    continue;
+                };
+                (!write.revoked.load(Ordering::Acquire)).then_some(guard)
+            } else {
+                write.lock_current().await
+            };
+            if let Some(guard) = guard {
+                guards.push(guard);
+            } else {
+                entry.session = false;
+                entry.resume = false;
+            }
+        }
+        self.0.retain(|_, entry| entry.session || entry.resume);
+        guards
+    }
+
     async fn flush<F: Future<Output = ()> + Send>(
         &mut self,
         pool: &PgPool,
         slot: Option<u64>,
         invalidate: &impl Fn(Vec<Uuid>) -> F,
     ) {
+        let guards = self.lock_current(slot).await;
         let batch = self.batch(slot);
         if batch.sessions.is_empty() && batch.resumes.is_empty() {
             return;
@@ -140,6 +195,7 @@ impl Buffer {
         // Both repository functions short-circuit empty input without querying.
         let sessions = sessions::update_now_playing_positions_batch(pool, &batch.sessions).await;
         let resumes = playstate::record_playback_progress_batch(pool, &batch.resumes).await;
+        drop(guards);
         self.settle(slot, sessions.as_ref().err(), resumes.as_ref().err());
         if let Ok(users) = resumes
             && !users.is_empty()
@@ -198,6 +254,7 @@ mod tests {
 
     fn update(id: &str, ticks: i64) -> PlaybackProgressUpdate {
         PlaybackProgressUpdate {
+            write: crate::PlaybackRuntime::default().progress_write(id),
             session_id: id.into(),
             user_id: Uuid::from_u128(1),
             item_id: 10,
@@ -206,6 +263,69 @@ mod tests {
             played_to_completion: None,
             reported_at: chrono::DateTime::UNIX_EPOCH,
         }
+    }
+
+    #[tokio::test]
+    async fn same_item_restart_rejects_old_progress_and_both_retry_scopes() {
+        let runtime = crate::PlaybackRuntime::default();
+        let snapshot = crate::PlaybackRuntimeSnapshot {
+            item_id: 10,
+            play_session_id: Some("reused".into()),
+            ..Default::default()
+        };
+        let slot = Some(slot_for("s"));
+        let error = DbError::test_sqlstate("40001");
+        for stop in [true, false] {
+            runtime.activate("s", snapshot.clone());
+            let mut pending = Buffer::default();
+            pending.accept(PlaybackProgressUpdate {
+                write: runtime.progress_write("s"),
+                ..update("s", 600)
+            });
+            let guards = pending.lock_current(slot).await;
+            assert_eq!(guards.len(), 1);
+            let mut transition = Box::pin(runtime.lifecycle_lock("s").lock_owned());
+            assert!(futures_util::poll!(&mut transition).is_pending());
+            drop(guards);
+            pending.settle(slot, Some(&error), Some(&error));
+            let guard = transition.await;
+            if stop {
+                runtime.finish("s", 10, Some("reused".into()));
+            } else {
+                runtime.supersede_progress("s");
+            }
+            runtime.activate("s", snapshot.clone());
+            drop(guard);
+            assert!(pending.lock_current(slot).await.is_empty());
+            assert!(pending.0.is_empty());
+            assert!(runtime.progress_write("s").lock_current().await.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_session_defers_only_itself_and_shutdown_rechecks_after_lock() {
+        let runtime = crate::PlaybackRuntime::default();
+        let mut pending = Buffer::default();
+        for id in ["busy", "free"] {
+            pending.accept(PlaybackProgressUpdate {
+                write: runtime.progress_write(id),
+                ..update(id, 100)
+            });
+            pending.0.get_mut(id).unwrap().slot = 0;
+        }
+        let guard = runtime.lifecycle_lock("busy").lock_owned().await;
+        let writes = pending.lock_current(Some(0)).await;
+        assert_eq!(writes.len(), 1);
+        assert_eq!(pending.batch(Some(0)).sessions[0].0, "free");
+        assert_eq!(pending.0["busy"].slot, 1);
+        drop(writes);
+        pending.settle(Some(0), None, None);
+        let mut shutdown = Box::pin(pending.lock_current(None));
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        runtime.supersede_progress("busy");
+        drop(guard);
+        assert!(shutdown.await.is_empty());
+        assert!(pending.0.is_empty());
     }
 
     #[test]

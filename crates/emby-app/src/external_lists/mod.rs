@@ -9,6 +9,8 @@ mod tmdb;
 pub use tmdb::*;
 mod mdblist;
 pub use mdblist::*;
+mod service;
+pub use service::{ListAction, ListInput, execute};
 mod sync;
 pub use sync::*;
 
@@ -61,12 +63,6 @@ fn sync_lock_for_list(list_id: i64) -> Arc<AsyncMutex<()>> {
         .lock_for(list_id)
 }
 
-/// Acquire the per-list mutex serializing CRUD updates/deletions against
-/// in-flight background or manual external-list synchronizations.
-pub async fn lock_external_list_sync(list_id: i64) -> tokio::sync::OwnedMutexGuard<()> {
-    sync_lock_for_list(list_id).lock_owned().await
-}
-
 fn is_cancelled(cancel_rx: Option<&watch::Receiver<bool>>) -> bool {
     cancel_rx.is_some_and(|rx| *rx.borrow())
 }
@@ -84,7 +80,7 @@ pub struct ExternalListPreset {
 }
 
 #[derive(Debug, Clone)]
-pub struct SyncExternalListOutcome {
+pub struct ListOutcome {
     pub list: ExternalListRow,
     pub total_entries: usize,
     pub matched_entries: usize,

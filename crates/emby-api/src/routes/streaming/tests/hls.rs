@@ -152,6 +152,16 @@ async fn hls_playlist_refresh_and_segment_fetch_with_media_source_id_avoid_db_qu
     let seg_bytes = to_bytes(seg_resp.into_body(), 4096).await.unwrap();
     assert_eq!(&seg_bytes[..], b"ts-bytes");
 
+    // The physical version may have changed without any ACL change. The
+    // closed pool proves the next segment cannot use the memory-only path.
+    state.media_cache.invalidate_media_read_cache().await;
+    let req = axum::http::Request::get(format!("/Videos/99/hls1/main/{seg_name}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = routes.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(tm.has_hls_session("ps-hot"));
+
     // A failed DB lookup during revalidation is not an authorization denial.
     state.invalidate_user_authorization_cache(user_id).await;
     let req = axum::http::Request::get(format!("/Videos/99/hls1/main/{seg_name}"))

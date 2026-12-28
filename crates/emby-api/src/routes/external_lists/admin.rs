@@ -1,5 +1,5 @@
 use super::*;
-use emby_catalog::library_admin::{DeletedLibrary, LibraryAdminService, set_backing_rule};
+use emby_app::external_lists::{ListAction, ListInput, execute};
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
@@ -94,20 +94,6 @@ async fn row_to_dto_with_overview(
     Ok(row_to_dto(row, overview))
 }
 
-struct ValidatedExternalListInput {
-    name: String,
-    provider: ExternalListProviderDto,
-    source_url: String,
-    source_list_id: String,
-    show_missing_items: bool,
-    collection_type: String,
-    source_library_ids: Vec<i64>,
-    pinned_item_ids: Vec<i64>,
-    max_items: Option<i32>,
-    auto_refresh_hours: i32,
-    enabled: bool,
-}
-
 fn dedup_positive_ids(ids: Vec<i64>, cap: Option<usize>) -> Vec<i64> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -123,8 +109,7 @@ fn dedup_positive_ids(ids: Vec<i64>, cap: Option<usize>) -> Vec<i64> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn validate_external_list_fields(
-    state: &ApiState,
+fn validate_external_list_fields(
     raw_name: &str,
     provider: ExternalListProviderDto,
     raw_source_url: &str,
@@ -136,7 +121,7 @@ async fn validate_external_list_fields(
     raw_max_items: Option<i32>,
     raw_auto_refresh_hours: i32,
     enabled: bool,
-) -> ApiResult<ValidatedExternalListInput> {
+) -> ApiResult<ListInput> {
     let name = raw_name.trim();
     if name.is_empty() {
         return Err(ApiError::ValidationError("外部片单名称不能为空".into()));
@@ -193,7 +178,6 @@ async fn validate_external_list_fields(
             .map_err(ApiError::ValidationError)?,
         None,
     );
-    validate_source_libraries(&state.db, &source_library_ids).await?;
 
     let pinned_item_ids = dedup_positive_ids(
         parse_positive_ids(raw_pinned_item_ids, "PinnedItemIds")
@@ -205,9 +189,9 @@ async fn validate_external_list_fields(
         .map(|v| v.clamp(1, MAX_ITEMS_CAP));
     let auto_refresh_hours = raw_auto_refresh_hours.clamp(0, MAX_REFRESH_HOURS);
 
-    Ok(ValidatedExternalListInput {
+    Ok(ListInput {
         name: name.to_owned(),
-        provider,
+        provider: provider_to_str(provider),
         source_url,
         source_list_id,
         show_missing_items,
@@ -258,7 +242,6 @@ pub(super) async fn create_external_list(
 ) -> ApiResult<Json<ExternalListDto>> {
     require_admin(&auth)?;
     let input = validate_external_list_fields(
-        &state,
         &body.name,
         body.provider,
         &body.source_url,
@@ -270,8 +253,7 @@ pub(super) async fn create_external_list(
         body.max_items,
         body.auto_refresh_hours,
         body.enabled,
-    )
-    .await?;
+    )?;
 
     let adopt_col_id = if body.output_mode == ExternalListOutputModeDto::Collection {
         parse_optional_adopt_collection_id(body.adopt_collection_id.as_deref())?
@@ -279,61 +261,18 @@ pub(super) async fn create_external_list(
         None
     };
 
-    let new_list = NewExternalList {
-        name: &input.name,
-        provider: provider_to_str(input.provider),
-        source_url: &input.source_url,
-        source_list_id: &input.source_list_id,
-        output_mode: output_mode_to_str(body.output_mode),
-        target_library_id: None,
-        target_collection_id: None,
-        show_missing_items: input.show_missing_items,
-        collection_type: &input.collection_type,
-        source_library_ids: &input.source_library_ids,
-        pinned_item_ids: &input.pinned_item_ids,
-        max_items: input.max_items,
-        auto_refresh_hours: input.auto_refresh_hours,
-        enabled: input.enabled,
-    };
-    let mut created = if body.output_mode == ExternalListOutputModeDto::Collection {
-        let (overview, update) = resolve_overview_update(body.overview.as_deref());
-        let (list, collection_id) = emby_db::repo::external_lists::insert_with_collection(
-            &state.db,
-            &new_list,
-            adopt_col_id,
-            overview,
-            update,
-        )
-        .await?;
-        state
-            .media_cache
-            .cache_media_resource_kind(collection_id, MediaResourceKind::Collection);
-        list
-    } else {
-        let (list, lib_id) = LibraryAdminService::new(&state.db)
-            .create_managed_library(&new_list)
-            .await?;
-        state
-            .media_cache
-            .cache_media_resource_kind(lib_id, MediaResourceKind::Library);
-        list
-    };
-
-    state.invalidate_all_visible_library_ids().await;
-    if body.sync_now {
-        let list_id = created.id;
-        created = match emby_app::external_lists::sync_external_list(&state.inner, list_id).await {
-            Ok(outcome) => outcome.list,
-            Err(error) => {
-                tracing::warn!(list_id, %error, "Initial sync failed, retaining external list");
-                emby_db::repo::external_lists::get_by_id(&state.db, list_id)
-                    .await?
-                    .ok_or_else(|| {
-                        ApiError::NotFound(format!("External list {list_id} not found"))
-                    })?
-            }
-        };
-    }
+    let created = run_action(
+        &state,
+        ListAction::Create {
+            input,
+            output_mode: output_mode_to_str(body.output_mode),
+            adopt: adopt_col_id,
+            overview: resolve_overview_update(body.overview.as_deref()),
+            sync_now: body.sync_now,
+        },
+    )
+    .await?
+    .list;
     Ok(Json(row_to_dto_with_overview(&state, created).await?))
 }
 
@@ -345,13 +284,7 @@ pub(super) async fn update_external_list(
 ) -> ApiResult<Json<ExternalListDto>> {
     require_admin(&auth)?;
     let list_id = parse_external_list_id(&id_str)?;
-    let sync_guard = emby_app::external_lists::lock_external_list_sync(list_id).await;
-    let existing = emby_db::repo::external_lists::get_by_id(&state.db, list_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("External list {id_str} not found")))?;
-
     let input = validate_external_list_fields(
-        &state,
         &body.name,
         body.provider,
         &body.source_url,
@@ -363,64 +296,28 @@ pub(super) async fn update_external_list(
         body.max_items,
         body.auto_refresh_hours,
         body.enabled,
-    )
-    .await?;
+    )?;
 
-    let (overview, update_overview) = resolve_overview_update(body.overview.as_deref());
-    let updated = emby_db::repo::external_lists::update_and_reset_if_source_changed(
-        &state.db,
-        &existing,
-        &UpdateExternalList {
-            name: &input.name,
-            provider: provider_to_str(input.provider),
-            source_url: &input.source_url,
-            source_list_id: &input.source_list_id,
-            output_mode: &existing.output_mode,
-            show_missing_items: input.show_missing_items,
-            collection_type: &input.collection_type,
-            source_library_ids: &input.source_library_ids,
-            pinned_item_ids: &input.pinned_item_ids,
-            max_items: input.max_items,
-            auto_refresh_hours: input.auto_refresh_hours,
-            enabled: input.enabled,
-        },
-        overview,
-        update_overview,
-        |options| {
-            set_backing_rule(
-                options,
-                list_id,
-                &input.source_library_ids,
-                &input.pinned_item_ids,
-                input.max_items,
-            )
+    let updated = run_action(
+        &state,
+        ListAction::Update {
+            id: list_id,
+            input,
+            overview: resolve_overview_update(body.overview.as_deref()),
         },
     )
     .await?
-    .ok_or_else(|| ApiError::NotFound(format!("External list {id_str} not found")))?;
+    .list;
+    Ok(Json(row_to_dto_with_overview(&state, updated).await?))
+}
 
-    // Preserve adopted collection_items (and skip local match recomputation)
-    // until the current upstream source has been synchronized at least once.
-    let needs_local_resync = updated.last_synced_at.is_some()
-        && (updated.output_mode == "collection"
-            || existing.pinned_item_ids != input.pinned_item_ids
-            || existing.source_library_ids != input.source_library_ids
-            || existing.max_items != input.max_items
-            || existing.collection_type != input.collection_type);
-    let refresh = if needs_local_resync {
-        emby_app::external_lists::refresh_local_matches_and_collection_locked(
-            &state.inner,
-            &updated,
-            &sync_guard,
-        )
-        .await
-        .map(|outcome| outcome.list)
-    } else {
-        Ok(updated)
-    };
-    state.invalidate_all_visible_library_ids().await;
-    state.media_cache.invalidate_media_read_cache().await;
-    Ok(Json(row_to_dto_with_overview(&state, refresh?).await?))
+async fn run_action(
+    state: &ApiState,
+    action: ListAction<'_>,
+) -> ApiResult<emby_app::external_lists::ListOutcome> {
+    execute(&state.inner, action)
+        .await?
+        .ok_or_else(|| ApiError::ServiceUnavailable("External list operation cancelled".into()))
 }
 
 pub(super) async fn delete_external_list(
@@ -431,30 +328,14 @@ pub(super) async fn delete_external_list(
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let list_id = parse_external_list_id(&id_str)?;
-    let _sync_guard = emby_app::external_lists::lock_external_list_sync(list_id).await;
-    let delete_target = q.delete_target.unwrap_or(true);
-    let deleted = LibraryAdminService::new(&state.db)
-        .remove_external_list(list_id, delete_target)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("External list {id_str} not found")))?;
-
-    if let Some((id, image_paths)) = deleted.removed_library {
-        state
-            .library_removed(DeletedLibrary { id, image_paths })
-            .await;
-    } else {
-        state.invalidate_all_visible_library_ids().await;
-        state.media_cache.invalidate_media_read_cache().await;
-    }
-    if let Some(col_id) = deleted.removed_collection_id {
-        state.media_cache.invalidate_media_resource_kind(col_id);
-        emby_app::image_store::remove_unreferenced_image_paths(
-            &state,
-            &deleted.removed_collection_images,
-        )
-        .await;
-    }
-
+    run_action(
+        &state,
+        ListAction::Delete {
+            id: list_id,
+            delete_target: q.delete_target.unwrap_or(true),
+        },
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -465,14 +346,14 @@ pub(super) async fn sync_external_list_handler(
 ) -> ApiResult<Json<ExternalListSyncResponse>> {
     require_admin(&auth)?;
     let list_id = parse_external_list_id(&id_str)?;
-    let outcome = emby_app::external_lists::sync_external_list(&state.inner, list_id)
-        .await
-        .map_err(|error| match ApiError::from(error) {
-            ApiError::NotFound(_) => {
-                ApiError::NotFound(format!("External list {id_str} not found"))
-            }
-            other => other,
-        })?;
+    let outcome = run_action(
+        &state,
+        ListAction::Sync {
+            id: list_id,
+            cancel: None,
+        },
+    )
+    .await?;
     Ok(Json(ExternalListSyncResponse {
         list: row_to_dto_with_overview(&state, outcome.list).await?,
         total_entries: outcome.total_entries,

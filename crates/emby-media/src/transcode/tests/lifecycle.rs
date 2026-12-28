@@ -1,19 +1,36 @@
 use super::*;
 
+// Remain alive until the manager signals cancellation, regardless of host load.
+async fn blocking_ffmpeg(root: &std::path::Path) -> PathBuf {
+    use tokio::io::AsyncWriteExt;
+    let script = root.join("blocking-ffmpeg.sh");
+    let mut file = tokio::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o700)
+        .open(&script)
+        .await
+        .unwrap();
+    file.write_all(b"#!/bin/sh\nkill -STOP $$\n").await.unwrap();
+    file.flush().await.unwrap();
+    script
+}
+
 #[tokio::test]
 async fn direct_stream_retires_completed_hls_before_device_stop() {
     let root = std::env::temp_dir().join(format!("linlang-hls-direct-{}", Uuid::new_v4()));
-    let manager = TranscodeManager::with_max_concurrent("/bin/true", &root, 1);
+    let mut manager = TranscodeManager::with_max_concurrent("/bin/true", &root, 1);
     let session = "shared-session";
     let device = "test-device";
     let (storage_id, completed) = completed_hls_output(&manager, session, device).await;
+    manager.ffmpeg_path = blocking_ffmpeg(&root).await;
     let _body = manager
         .start_stream(
             TranscodeParams::default(),
             session.into(),
             device.into(),
             "item".into(),
-            None,
+            Some(Uuid::nil()),
         )
         .await
         .unwrap();
@@ -21,7 +38,7 @@ async fn direct_stream_retires_completed_hls_before_device_stop() {
     assert_ne!(direct, completed.generation);
     assert!(!manager.hls_sessions.contains_key(session));
     assert!(!manager.hls_outputs.contains_key(&storage_id));
-    assert!(manager.stop_for_device(session, device).await);
+    assert!(manager.stop_for_caller(session, Uuid::nil(), device).await);
     assert!(!tokio::fs::try_exists(&completed.output_dir).await.unwrap());
     assert_eq!(
         manager.active_play_method(Some(session), device, None),
@@ -110,7 +127,10 @@ async fn assert_stop_preserves_replacement(task: TranscodeTaskInfo, hls_generati
         );
         exit_tx.send(true).unwrap();
     };
-    let (stopped, ()) = tokio::join!(manager.stop_for_device(session, "test-device"), replace);
+    let (stopped, ()) = tokio::join!(
+        manager.stop_matching(Some(session), None, Some("test-device")),
+        replace
+    );
     assert!(stopped);
     assert!(!manager.hls_outputs.contains_key("old"));
     assert!(!tokio::fs::try_exists(root.join("old")).await.unwrap());
@@ -156,9 +176,11 @@ async fn device_stop_preserves_a_replaced_registration_while_waiting_for_the_loc
 }
 
 #[tokio::test]
-async fn stop_for_device_does_not_cancel_another_device() {
+async fn caller_stop_requires_both_the_stream_owner_and_device() {
     let manager = TranscodeManager::new("/unused/ffmpeg", std::env::temp_dir());
     let mut task = test_task("owned-session");
+    let owner = Uuid::new_v4();
+    task.user_id = Some(owner);
     task.device_id = "device-a".into();
     let generation = task.generation;
     let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -173,9 +195,21 @@ async fn stop_for_device_does_not_cancel_another_device() {
         },
     );
 
-    assert!(!manager.stop_for_device("owned-session", "device-b").await);
-    assert!(!*cancel_rx.borrow());
-    assert!(manager.stop_for_device("owned-session", "device-a").await);
+    for (user, device) in [
+        (owner, "device-b"),
+        (Uuid::new_v4(), "device-a"),
+        (Uuid::nil(), "device-a"),
+    ] {
+        assert!(manager.session_owned_by_other_caller("owned-session", user, device));
+        assert!(!manager.stop_for_caller("owned-session", user, device).await);
+        manager.stop_all_for_caller_device(user, device).await;
+        assert!(!*cancel_rx.borrow());
+    }
+    assert!(
+        manager
+            .stop_for_caller("owned-session", owner, "device-a")
+            .await
+    );
     assert!(*cancel_rx.borrow());
 }
 
@@ -333,15 +367,26 @@ async fn stop_all_for_device_and_ownership_checks_cover_completed_hls_outputs() 
     assert!(!manager.hls_outputs.contains_key("bbbb"));
     // Directory remains present until the process signals exit, preventing
     // late segment flushes from recreating files after `remove_dir_all`.
-    tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(tokio::fs::try_exists(&dir_b).await.unwrap());
     tokio::fs::write(dir_b.join("late_flush.ts"), b"tail")
         .await
         .unwrap();
-    let _ = proc_exit_tx.send(true);
+    use notify::Watcher;
+    let removed = Arc::new(Notify::new());
+    let signal = removed.clone();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if event.is_ok() {
+            signal.notify_one();
+        }
+    })
+    .unwrap();
+    watcher
+        .watch(&root, notify::RecursiveMode::NonRecursive)
+        .unwrap();
+    proc_exit_tx.send(true).unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while tokio::fs::try_exists(&dir_b).await.unwrap() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            removed.notified().await;
         }
     })
     .await
@@ -404,9 +449,10 @@ async fn software_fallback_hls_session_reuses_under_global_hw_accel_and_distingu
         .try_reuse_hls_session("ps-fb", "dev-1", "user-1", &request_meta, &hw_params)
         .expect("software fallback session must reuse when global HW accel stays enabled");
     assert_eq!(reused.playlist_path, handle.playlist_path);
+    assert!(!reused.hardware);
 
     // A cancelled child must NOT set `exit_failed` (only unexpected non-zero exits do).
-    let cancel_manager = TranscodeManager::new("/bin/sleep", &root);
+    let cancel_manager = TranscodeManager::new(blocking_ffmpeg(&root).await, &root);
     let mut stream = cancel_manager
         .start_stream(
             TranscodeParams::default(),
@@ -432,23 +478,7 @@ async fn software_fallback_hls_session_reuses_under_global_hw_accel_and_distingu
 async fn play_session_id_is_bound_to_user_and_device_across_start_and_cancel() {
     let root = std::env::temp_dir().join(format!("linlang-ps-owner-{}", Uuid::new_v4()));
     tokio::fs::create_dir_all(&root).await.unwrap();
-    let fake_ffmpeg = root.join("sleep-ffmpeg.sh");
-    tokio::fs::write(&fake_ffmpeg, "#!/bin/sh\nsleep 30\n")
-        .await
-        .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = tokio::fs::metadata(&fake_ffmpeg)
-            .await
-            .unwrap()
-            .permissions();
-        perms.set_mode(0o755);
-        tokio::fs::set_permissions(&fake_ffmpeg, perms)
-            .await
-            .unwrap();
-    }
-
-    let manager = TranscodeManager::new(&fake_ffmpeg, &root);
+    let manager = TranscodeManager::new(blocking_ffmpeg(&root).await, &root);
     let user_a = Uuid::new_v4();
     let user_b = Uuid::new_v4();
 

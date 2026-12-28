@@ -18,6 +18,7 @@ use crate::catalog::params::{BulkMediaIdsQuery, csv_media_ids};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 use crate::state::ApiState;
+use emby_catalog::collections::CollectionEdit;
 use emby_dto::misc::CollectionCreationResult;
 
 pub fn router() -> Router<ApiState> {
@@ -51,7 +52,6 @@ async fn create_collection(
         .actor(&auth)
         .create_collection(&request.name, &item_ids, request.is_locked)
         .await?;
-    state.media_cache.invalidate_media_read_cache().await;
 
     Ok(Json(CollectionCreationResult {
         id: Some(id.to_string()),
@@ -140,11 +140,8 @@ async fn add_collection_items(
 ) -> ApiResult<impl IntoResponse> {
     let uid = parse_collection_id(&id)?;
     let collection = state.actor(&auth).collection(uid).await?;
-    if let Some(ids_str) = q.ids.as_deref() {
-        let item_ids = csv_media_ids(Some(ids_str))?;
-        collection.add(&item_ids).await?;
-        state.media_cache.invalidate_media_read_cache().await;
-    }
+    let ids = csv_media_ids(q.ids.as_deref())?;
+    collection.edit(CollectionEdit::Add(&ids)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -156,11 +153,8 @@ async fn remove_collection_items(
 ) -> ApiResult<impl IntoResponse> {
     let uid = parse_collection_id(&id)?;
     let collection = state.actor(&auth).collection(uid).await?;
-    if let Some(ids_str) = q.ids.as_deref() {
-        let item_ids = csv_media_ids(Some(ids_str))?;
-        collection.remove(&item_ids).await?;
-        state.media_cache.invalidate_media_read_cache().await;
-    }
+    let ids = csv_media_ids(q.ids.as_deref())?;
+    collection.edit(CollectionEdit::Remove(&ids)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

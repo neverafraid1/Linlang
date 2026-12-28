@@ -1094,10 +1094,39 @@ async fn delegated_playback_keeps_its_user_on_omitted_progress_and_stop() {
     let name = format!("delegated-{}", Uuid::new_v4().simple());
     let (user, _, _) = f.app.create_and_login_user(&f.pool, &name, false).await;
     let start = format!("/Sessions/Playing?UserId={user}");
-    // Start counts a play but does not itself persist the supplied resume point.
-    f.report(&start, json!({"ItemId": f.a, "PositionTicks": 600_000_000}))
-        .await;
+    // Keep an output owned by the delegated account on the same device. The
+    // closed input makes FFmpeg exit immediately, retaining its output for
+    // explicit cleanup without any dependence on codec availability.
+    let device = f.session().await.device_id;
+    let manager = &f.app.state.transcode_manager;
+    let play_session = "delegated-stream";
+    let mut handle = manager
+        .start_hls(
+            emby_media::command::TranscodeParams {
+                input: "/dev/null".into(),
+                ..Default::default()
+            },
+            play_session.into(),
+            device.clone(),
+            f.a.to_string(),
+            user.to_string(),
+            emby_media::transcode::HlsRequestMetadata::default(),
+        )
+        .await
+        .unwrap();
+    assert!(handle.exit_rx.wait_for(|done| *done).await.is_ok());
+    assert!(manager.session_owned_by_other_caller(play_session, f.user_id, &device));
+
+    // Delegation changes who owns the history, never who may stop a stream.
+    f.report(
+        &start,
+        json!({
+            "ItemId": f.a, "PositionTicks": 600_000_000, "PlaySessionId": play_session
+        }),
+    )
+    .await;
     f.report("/Sessions/Playing/Stopped", json!({})).await;
+    assert!(manager.stop_for_caller(play_session, user, &device).await);
     assert_eq!(f.position_observation(user, f.a).await.0, 600_000_000);
     assert!(
         emby_db::repo::playstate::get(&f.pool, f.user_id, f.a)

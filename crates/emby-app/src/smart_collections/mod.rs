@@ -1,8 +1,6 @@
-//! Smart collection materialization.
+//! Rule-based virtual libraries and smart collection materialization.
+mod service;
 mod sync;
 
-pub use sync::{
-    evaluate_smart_collection_matched_ids, lock_smart_collection_sync,
-    parse_smart_collection_config, refresh_all_smart_collections,
-    sync_smart_collection_members_locked,
-};
+pub use service::{RuleAction, RuleInput, RuleOutput, RuleTarget, execute, load};
+pub use sync::{parse_smart_collection_config, refresh_all_smart_collections};

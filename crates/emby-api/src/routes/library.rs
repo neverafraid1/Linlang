@@ -482,18 +482,26 @@ async fn rename_virtual_folder(
     let id_str = body_id_string(&body).ok_or_else(emby_guid_format_error)?;
     let library = virtual_folder_by_id(&state, &id_str).await?;
     if let Some(new_name) = body.get("NewName").and_then(Value::as_str) {
-        emby_db::repo::libraries::update(&state.db, library.id, Some(new_name), None, None).await?;
-        if library.is_virtual() {
-            let trimmed = new_name.trim();
-            if !trimmed.is_empty() {
-                let _ = emby_db::repo::external_lists::update_name_by_target_library_id(
-                    &state.db, library.id, trimmed,
-                )
+        if let Some(id) = library
+            .virtual_library_config()?
+            .and_then(|config| config.external_list_id)
+        {
+            use emby_app::external_lists::{ListAction, execute};
+            execute(
+                &state.inner,
+                ListAction::RenameLibrary {
+                    id,
+                    library_id: library.id,
+                    name: new_name,
+                },
+            )
+            .await?;
+        } else {
+            emby_db::repo::libraries::update(&state.db, library.id, Some(new_name), None, None)
                 .await?;
-            }
+            state.media_cache.invalidate_media_read_cache().await;
+            state.indexing.notify_library_watchers();
         }
-        state.media_cache.invalidate_media_read_cache().await;
-        state.indexing.notify_library_watchers();
     }
     Ok(StatusCode::NO_CONTENT)
 }

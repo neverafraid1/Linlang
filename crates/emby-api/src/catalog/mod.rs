@@ -287,7 +287,7 @@ pub async fn apply_user_download_policy_to_items(
 
 pub(crate) struct ListState {
     access: emby_catalog::access::CatalogAccess,
-    pub media_cache: emby_catalog::MediaReadCache,
+    media_cache: emby_catalog::MediaReadCache,
     pub server_id: String,
 }
 impl axum::extract::FromRef<ApiState> for ListState {
@@ -309,6 +309,7 @@ impl ListState {
     ) -> emby_catalog::lists::ListActor<'_> {
         emby_catalog::lists::ListActor {
             service: self.access.service(),
+            media_cache: &self.media_cache,
             user_id: auth.user_id,
             is_admin: auth.is_admin,
         }

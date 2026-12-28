@@ -1,5 +1,26 @@
 use super::*;
-use emby_app::user_helpers::preserve_private_user_configuration;
+use emby_app::user_helpers::{effective_user_configuration, preserve_private_user_configuration};
+
+#[tokio::test]
+async fn client_disconnect_does_not_abandon_committed_authorization_changes() {
+    let (committed, ready) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    let (evicted, done) = tokio::sync::oneshot::channel();
+    let jobs = emby_core::jobs::ActiveJobTracker::new();
+    let request = tokio::spawn(complete_authorization_change(jobs.track(), async move {
+        committed.send(()).unwrap();
+        resume.await.unwrap();
+        evicted.send(()).unwrap();
+        Ok(StatusCode::NO_CONTENT)
+    }));
+    ready.await.unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    assert_eq!(jobs.active_count(), 1);
+    release.send(()).unwrap();
+    done.await.unwrap();
+    assert!(jobs.wait_for_drain(std::time::Duration::from_secs(1)).await);
+}
 
 #[test]
 fn empty_password_represents_an_unconfigured_emby_password() {

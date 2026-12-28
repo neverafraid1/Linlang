@@ -202,6 +202,15 @@ pub(super) async fn try_prepare_reusable_hls(
     if !state.execution.has_hls_session(&candidate.session_id) {
         return Ok(None);
     }
+    let request_meta = emby_media::transcode::HlsRequestMetadata {
+        requested_item_id: parsed_id.to_string(),
+        media_source_id: media_source_id.clone(),
+        access_epoch: state
+            .catalog_access()
+            .authorization
+            .visible_library_ids_epoch(),
+        catalog_epoch: state.media_cache.media_read_cache_epoch(),
+    };
     let permissions = MediaPermissions::load(state.catalog_access(), auth.user_id)
         .await
         .map_err(|err| Box::new(crate::ApiError::from(err).into_response()))?;
@@ -220,15 +229,6 @@ pub(super) async fn try_prepare_reusable_hls(
     {
         return Err(Box::new(response));
     }
-    let request_meta = emby_media::transcode::HlsRequestMetadata {
-        requested_item_id: parsed_id.to_string(),
-        media_source_id: media_source_id.clone(),
-        access_epoch: state
-            .catalog_access()
-            .authorization
-            .visible_library_ids_epoch(),
-        catalog_epoch: state.media_cache.media_read_cache_epoch(),
-    };
     let candidate_params = build_transcode_params_without_item(
         state,
         q,
@@ -240,6 +240,15 @@ pub(super) async fn try_prepare_reusable_hls(
     )
     .await
     .map_err(|e| Box::new(e.into_response()))?;
+    if request_meta.access_epoch
+        != state
+            .catalog_access()
+            .authorization
+            .visible_library_ids_epoch()
+        || request_meta.catalog_epoch != state.media_cache.media_read_cache_epoch()
+    {
+        return Ok(None);
+    }
     let Some(handle) = state.execution.try_reuse_hls_session(
         &candidate.session_id,
         &candidate.device_id,

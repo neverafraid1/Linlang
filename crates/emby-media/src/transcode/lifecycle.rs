@@ -10,18 +10,9 @@ impl TranscodeManager {
         true
     }
 
-    /// Stop a transcode only when it belongs to the reporting device, then
-    /// discard any HLS output owned by that play session. Playback reports are
-    /// client-controlled input and must not be able to cancel another device.
-    pub async fn stop_for_device(&self, session_id: &str, device_id: &str) -> bool {
-        self.stop_matching(Some(session_id), None, Some(device_id))
-            .await
-    }
-
     /// Stop a transcode only when it belongs to `(user_id, device_id)`.
     pub async fn stop_for_caller(&self, session_id: &str, user_id: Uuid, device_id: &str) -> bool {
-        let user_filter = (!user_id.is_nil()).then_some(user_id);
-        self.stop_matching(Some(session_id), user_filter, Some(device_id))
+        self.stop_matching(Some(session_id), Some(user_id), Some(device_id))
             .await
     }
 
@@ -225,8 +216,8 @@ impl TranscodeManager {
     /// Cancel every active transcode and remove all tracked HLS output
     /// directories owned specifically by `(user_id, device_id)`.
     pub async fn stop_all_for_caller_device(&self, user_id: Uuid, device_id: &str) {
-        let user_filter = (!user_id.is_nil()).then_some(user_id);
-        self.stop_matching(None, user_filter, Some(device_id)).await;
+        self.stop_matching(None, Some(user_id), Some(device_id))
+            .await;
     }
 
     /// Stop the session and clean up its HLS outputs in one operation. Used

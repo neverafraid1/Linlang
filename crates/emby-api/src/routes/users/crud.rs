@@ -246,14 +246,12 @@ async fn hash_password_off_thread(state: &ApiState, password: &str) -> ApiResult
     .map_err(Into::into)
 }
 
-async fn revoke_user_sessions(
+async fn evict_revoked_sessions(
     state: &ApiState,
     user_id: Uuid,
-    keep_session_id: Option<&str>,
-) -> ApiResult<()> {
-    let revoked =
-        emby_db::repo::sessions::revoke_for_user_except(&state.db, user_id, keep_session_id)
-            .await?;
+    keep_session_id: &str,
+    revoked: Vec<(String, Option<String>)>,
+) {
     let mut revoked_session_ids = Vec::with_capacity(revoked.len());
     for (session_id, token) in revoked {
         if let Some(token) = token {
@@ -263,18 +261,15 @@ async fn revoke_user_sessions(
             revoked_session_ids.push(session_id);
         }
     }
-    if !revoked_session_ids.is_empty() {
-        state
-            .session_cache
-            .evict_cached_sessions_by_ids(&revoked_session_ids)
-            .await;
-    }
     state
         .session_cache
-        .evict_user_sessions_except(user_id, keep_session_id)
+        .evict_cached_sessions_by_ids(&revoked_session_ids)
+        .await;
+    state
+        .session_cache
+        .evict_user_sessions_except(user_id, Some(keep_session_id))
         .await;
     state.invalidate_active_sessions_snapshot();
-    Ok(())
 }
 
 pub(super) fn password_reset_expiration(
@@ -408,79 +403,87 @@ pub(super) async fn redeem_forgot_password_pin(
         return Err(forgot_password_rate_limit_error(retry_after));
     }
 
-    let entered_pin = body.pin.as_deref().map(str::trim).unwrap_or_default();
-    let mut reset_user_ids: Vec<Uuid> = Vec::new();
-    let result =
-        emby_db::repo::users::redeem_password_reset_pin_state(&state.db, |raw| -> ApiResult<_> {
-            let mut stored: StoredPasswordResetPin = match serde_json::from_str(&raw) {
-                Ok(stored) => stored,
-                Err(_) => {
-                    return Ok(emby_db::repo::users::PasswordResetRedeemDecision::InvalidDelete);
+    complete_authorization_change(state.jobs.track_active_job(), async move {
+        let entered_pin = body.pin.as_deref().map(str::trim).unwrap_or_default();
+        let mut reset_user_ids: Vec<Uuid> = Vec::new();
+        let result = emby_db::repo::users::redeem_password_reset_pin_state(
+            &state.db,
+            |raw| -> ApiResult<_> {
+                let mut stored: StoredPasswordResetPin = match serde_json::from_str(&raw) {
+                    Ok(stored) => stored,
+                    Err(_) => {
+                        return Ok(
+                            emby_db::repo::users::PasswordResetRedeemDecision::InvalidDelete,
+                        );
+                    }
+                };
+                let expired = password_reset_expiration(&stored)
+                    .is_none_or(|expires| expires <= chrono::Utc::now());
+                if entered_pin.is_empty()
+                    || !password_reset_pin_matches(&stored.pin, entered_pin)
+                    || expired
+                {
+                    stored.failed_attempts = stored.failed_attempts.saturating_add(1);
+                    if expired || stored.failed_attempts >= PASSWORD_RESET_MAX_ATTEMPTS {
+                        return Ok(
+                            emby_db::repo::users::PasswordResetRedeemDecision::InvalidDelete,
+                        );
+                    }
+                    let encoded = serde_json::to_string(&stored).map_err(|error| {
+                        ApiError::InternalError(format!("Password reset state failed: {error}"))
+                    })?;
+                    return Ok(
+                        emby_db::repo::users::PasswordResetRedeemDecision::FailedUpdate(encoded),
+                    );
                 }
-            };
-            let expired = password_reset_expiration(&stored)
-                .is_none_or(|expires| expires <= chrono::Utc::now());
-            if entered_pin.is_empty()
-                || !password_reset_pin_matches(&stored.pin, entered_pin)
-                || expired
-            {
-                stored.failed_attempts = stored.failed_attempts.saturating_add(1);
-                if expired || stored.failed_attempts >= PASSWORD_RESET_MAX_ATTEMPTS {
-                    return Ok(emby_db::repo::users::PasswordResetRedeemDecision::InvalidDelete);
+                let target_ids: Vec<Uuid> = stored
+                    .user_ids
+                    .iter()
+                    .filter_map(|id| Uuid::parse_str(id).ok())
+                    .collect();
+                reset_user_ids = target_ids.clone();
+                Ok(emby_db::repo::users::PasswordResetRedeemDecision::ClearPasswords(target_ids))
+            },
+        )
+        .await;
+        // A lost commit acknowledgement also requires cache eviction.
+        for user_id in reset_user_ids {
+            evict_cached_user_sessions(&state, user_id).await;
+        }
+        match result? {
+            emby_db::repo::users::PasswordResetRedeemResult::NoActivePin
+            | emby_db::repo::users::PasswordResetRedeemResult::FailedAttemptRecorded => {
+                if let Some(ip) = rate_limit_ip {
+                    state
+                        .login_rate_limiter
+                        .record_failure(ip, FORGOT_PASSWORD_RATE_LIMIT_BUCKET);
                 }
-                let encoded = serde_json::to_string(&stored).map_err(|error| {
-                    ApiError::InternalError(format!("Password reset state failed: {error}"))
-                })?;
-                return Ok(
-                    emby_db::repo::users::PasswordResetRedeemDecision::FailedUpdate(encoded),
-                );
+                Ok(Json(json!({ "Success": false, "UsersReset": [] })))
             }
-            let target_ids: Vec<Uuid> = stored
-                .user_ids
-                .iter()
-                .filter_map(|id| Uuid::parse_str(id).ok())
-                .collect();
-            reset_user_ids = target_ids.clone();
-            Ok(emby_db::repo::users::PasswordResetRedeemDecision::ClearPasswords(target_ids))
-        })
-        .await?;
-
-    match result {
-        emby_db::repo::users::PasswordResetRedeemResult::NoActivePin
-        | emby_db::repo::users::PasswordResetRedeemResult::FailedAttemptRecorded => {
-            if let Some(ip) = rate_limit_ip {
-                state
-                    .login_rate_limiter
-                    .record_failure(ip, FORGOT_PASSWORD_RATE_LIMIT_BUCKET);
+            emby_db::repo::users::PasswordResetRedeemResult::DeletedInvalidOrExhausted => {
+                if let Some(ip) = rate_limit_ip {
+                    state
+                        .login_rate_limiter
+                        .record_failure(ip, FORGOT_PASSWORD_RATE_LIMIT_BUCKET);
+                }
+                remove_password_reset_file(&state).await;
+                Ok(Json(json!({ "Success": false, "UsersReset": [] })))
             }
-            Ok(Json(json!({ "Success": false, "UsersReset": [] })))
+            emby_db::repo::users::PasswordResetRedeemResult::ResetUsers(users_reset) => {
+                if let Some(ip) = rate_limit_ip {
+                    state
+                        .login_rate_limiter
+                        .record_success(ip, FORGOT_PASSWORD_RATE_LIMIT_BUCKET);
+                }
+                remove_password_reset_file(&state).await;
+                Ok(Json(json!({
+                    "Success": true,
+                    "UsersReset": users_reset
+                })))
+            }
         }
-        emby_db::repo::users::PasswordResetRedeemResult::DeletedInvalidOrExhausted => {
-            if let Some(ip) = rate_limit_ip {
-                state
-                    .login_rate_limiter
-                    .record_failure(ip, FORGOT_PASSWORD_RATE_LIMIT_BUCKET);
-            }
-            remove_password_reset_file(&state).await;
-            Ok(Json(json!({ "Success": false, "UsersReset": [] })))
-        }
-        emby_db::repo::users::PasswordResetRedeemResult::ResetUsers(users_reset) => {
-            if let Some(ip) = rate_limit_ip {
-                state
-                    .login_rate_limiter
-                    .record_success(ip, FORGOT_PASSWORD_RATE_LIMIT_BUCKET);
-            }
-            for user_id in reset_user_ids {
-                revoke_user_sessions(&state, user_id, None).await?;
-                evict_cached_user_sessions(&state, user_id).await;
-            }
-            remove_password_reset_file(&state).await;
-            Ok(Json(json!({
-                "Success": true,
-                "UsersReset": users_reset
-            })))
-        }
-    }
+    })
+    .await
 }
 
 pub(super) async fn remove_password_reset_file(state: &ApiState) {
@@ -502,7 +505,9 @@ pub(super) async fn get_user(
     let row = emby_db::repo::users::get_by_id(&state.db, uid)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("User {user_id} not found")))?;
-    let user = user_row_to_emby_json_with_state(&state, &row, true).await?;
+    let fields = UserFields::private(&state).await?;
+    let images = user_primary_images(&state, &[uid]).await?;
+    let user = user_row_to_emby_json(&row, &state.config.server_id, &fields, images.get(&uid));
     Ok(Json(user))
 }
 
@@ -573,35 +578,55 @@ pub(super) async fn delete_user(
     let row = emby_db::repo::users::get_by_id(&state.db, uid)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("User {user_id} not found")))?;
-    let removed_images = match emby_db::repo::users::delete_guarded(&state.db, uid).await? {
-        emby_db::repo::users::DeleteUserResult::Deleted(images) => images,
-        emby_db::repo::users::DeleteUserResult::NotFound => {
-            return Err(ApiError::NotFound(format!("User {user_id} not found")));
-        }
-        emby_db::repo::users::DeleteUserResult::LastActiveAdmin => {
+    complete_authorization_change(state.jobs.track_active_job(), async move {
+        use emby_db::repo::users::DeleteUserResult;
+        let result = emby_db::repo::users::delete_guarded(&state.db, uid).await;
+        if matches!(result, Ok(DeleteUserResult::LastActiveAdmin)) {
             return Err(ApiError::ValidationError(
                 "There must be at least one active administrator".into(),
             ));
         }
-    };
-    state
-        .activity_log()
-        .record_user_deleted(row.id, &row.name)
-        .await?;
-    emby_app::image_store::remove_unreferenced_image_paths(&state, &removed_images).await;
-    evict_cached_user_sessions(&state, uid).await;
-    if let Err(error) = state.webhooks.reload(&state.inner).await {
-        tracing::warn!(%error, "Failed to reload webhook cache after user deletion");
-    }
-    state.scrobble.cleanup_user(uid);
-    if let Err(error) = state.scrobble.reload(&state.inner).await {
-        tracing::warn!(%error, "Failed to reload scrobble cache after user deletion");
-    }
-    state.emit_user_change(UserWebhookKind::Deleted, row.id, row.name);
-    Ok(StatusCode::NO_CONTENT)
+        // A lost commit acknowledgement can also mean the user is already gone.
+        evict_cached_user_sessions(&state, uid).await;
+        let DeleteUserResult::Deleted(removed_images) = result? else {
+            return Err(ApiError::NotFound(format!("User {user_id} not found")));
+        };
+        state.scrobble.cleanup_user(uid);
+        emby_app::image_store::remove_unreferenced_image_paths(&state, &removed_images).await;
+        if let Err(error) = state.webhooks.reload(&state.inner).await {
+            tracing::warn!(%error, "Failed to reload webhook cache after user deletion");
+        }
+        if let Err(error) = state.scrobble.reload(&state.inner).await {
+            tracing::warn!(%error, "Failed to reload scrobble cache after user deletion");
+        }
+        let activity = state
+            .activity_log()
+            .record_user_deleted(row.id, &row.name)
+            .await;
+        state.emit_user_change(UserWebhookKind::Deleted, row.id, row.name);
+        activity?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
-pub(super) async fn evict_cached_user_sessions(state: &ApiState, user_id: Uuid) {
+// Own the transaction and its invalidation together. Disconnecting the HTTP
+// client between COMMIT and shared cache eviction must not leave stale grants.
+pub(super) async fn complete_authorization_change<T: Send + 'static>(
+    active_job: emby_core::jobs::ActiveJobGuard,
+    change: impl Future<Output = ApiResult<T>> + Send + 'static,
+) -> ApiResult<T> {
+    tokio::spawn(async move {
+        // Keep a disconnected request in the server's graceful shutdown drain.
+        let _active_job = active_job;
+        change.await
+    })
+    .await
+    .map_err(|error| ApiError::InternalError(format!("Authorization change failed: {error}")))?
+}
+
+async fn evict_cached_user_sessions(state: &ApiState, user_id: Uuid) {
+    state.invalidate_active_sessions_snapshot();
     state.invalidate_user_authorization_cache(user_id).await;
 }
 
@@ -641,6 +666,7 @@ async fn finish_user_creation(
     configuration: &Value,
     copy_from: Option<Uuid>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
+    let fields = UserFields::private(state).await?;
     let row = emby_db::repo::users::create_with_optional_playstate_copy(
         &state.db,
         name,
@@ -655,7 +681,8 @@ async fn finish_user_creation(
         .record_user_created(row.id, &row.name)
         .await?;
     state.emit_user_change(UserWebhookKind::Created, row.id, row.name.clone());
-    let user = user_row_to_emby_json_with_state(state, &row, true).await?;
+    // Creation copies configuration and playstate only, never an avatar.
+    let user = user_row_to_emby_json(&row, &state.config.server_id, &fields, None);
     Ok((StatusCode::OK, Json(user)))
 }
 
@@ -791,20 +818,34 @@ pub(super) async fn change_password(
             .unwrap_or("")
     };
     let hash = hash_password_off_thread(&state, new_pw).await?;
-    emby_db::repo::users::update_password(&state.db, uid, &hash).await?;
-    if body.reset_password == Some(true) || auth.user_id != uid {
-        revoke_user_sessions(&state, uid, None).await?;
-        evict_cached_user_sessions(&state, uid).await;
-    } else {
-        let keep_session = (!auth.session_id.is_empty()).then_some(auth.session_id.as_str());
-        revoke_user_sessions(&state, uid, keep_session).await?;
-    }
-    state
-        .activity_log()
-        .record_user_password_changed(row.id, &row.name)
-        .await?;
-    state.emit_user_change(UserWebhookKind::PasswordChanged, row.id, row.name);
-    Ok(StatusCode::NO_CONTENT)
+    complete_authorization_change(state.jobs.track_active_job(), async move {
+        let keep_session = (body.reset_password != Some(true)
+            && auth.user_id == uid
+            && !auth.session_id.is_empty())
+        .then_some(auth.session_id.as_str());
+        let result = emby_db::repo::users::change_password(
+            &state.db,
+            uid,
+            (!auth.is_admin).then_some(row.password_hash.as_str()),
+            &hash,
+            keep_session,
+        )
+        .await;
+        match (keep_session, result) {
+            (Some(keep), Ok(revoked)) => evict_revoked_sessions(&state, uid, keep, revoked).await,
+            (_, result) => {
+                evict_cached_user_sessions(&state, uid).await;
+                result?;
+            }
+        }
+        state
+            .activity_log()
+            .record_user_password_changed(row.id, &row.name)
+            .await?;
+        state.emit_user_change(UserWebhookKind::PasswordChanged, row.id, row.name);
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 pub(super) async fn get_user_policy_not_found(
@@ -861,37 +902,36 @@ pub(super) async fn update_user_policy(
             })
             .unwrap_or_default()
     });
-    let row = match emby_db::repo::users::update_policy_and_revoke_sessions_guarded(
-        &state.db,
-        uid,
-        &body,
-        revoke_all_tokens,
-        enabled_devices.as_deref(),
-    )
-    .await?
-    {
-        emby_db::repo::users::UpdateUserPolicyResult::Updated(row) => row,
-        emby_db::repo::users::UpdateUserPolicyResult::NotFound => {
-            return Err(ApiError::NotFound(format!("User {user_id} not found")));
-        }
-        emby_db::repo::users::UpdateUserPolicyResult::LastActiveAdmin => {
+    complete_authorization_change(state.jobs.track_active_job(), async move {
+        use emby_db::repo::users::UpdateUserPolicyResult;
+        let result = emby_db::repo::users::update_policy_and_revoke_sessions_guarded(
+            &state.db,
+            uid,
+            &body,
+            revoke_all_tokens,
+            enabled_devices.as_deref(),
+        )
+        .await;
+        if matches!(result, Ok(UpdateUserPolicyResult::LastActiveAdmin)) {
             return Err(ApiError::ValidationError(
                 "There must be at least one active administrator".into(),
             ));
         }
-    };
-    // Admin/disabled changes must take effect on the next request rather than
-    // leaving the old authorization snapshot in memory.
-    evict_cached_user_sessions(&state, uid).await;
-    if let Err(error) = state.scrobble.reload(&state.inner).await {
-        tracing::warn!(%error, "Failed to reload scrobble cache after user policy update");
-    }
-    state
-        .activity_log()
-        .record_user_policy_updated(row.id, &row.name)
-        .await?;
-    state.emit_user_change(UserWebhookKind::PolicyUpdated, row.id, row.name);
-    Ok(StatusCode::NO_CONTENT)
+        evict_cached_user_sessions(&state, uid).await;
+        let UpdateUserPolicyResult::Updated(row) = result? else {
+            return Err(ApiError::NotFound(format!("User {user_id} not found")));
+        };
+        if let Err(error) = state.scrobble.reload(&state.inner).await {
+            tracing::warn!(%error, "Failed to reload scrobble cache after user policy update");
+        }
+        state
+            .activity_log()
+            .record_user_policy_updated(row.id, &row.name)
+            .await?;
+        state.emit_user_change(UserWebhookKind::PolicyUpdated, row.id, row.name);
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 pub(super) fn normalize_access_schedule_hours(policy: &mut serde_json::Map<String, Value>) {

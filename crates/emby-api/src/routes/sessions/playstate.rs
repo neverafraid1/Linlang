@@ -237,6 +237,20 @@ async fn resolve_runtime(
     Ok(runtime)
 }
 
+/// Keep the synchronous position and the admission of deferred writes under
+/// the same lifecycle guard. A failed replacement leaves the old write valid.
+async fn replace_now_playing(
+    state: &ApiState,
+    session_id: &str,
+    item_id: i64,
+    position: Option<i64>,
+) -> ApiResult<()> {
+    emby_db::repo::sessions::update_now_playing(&state.db, session_id, Some(item_id), position)
+        .await?;
+    state.playback.supersede_progress(session_id);
+    Ok(())
+}
+
 async fn apply_playback_started(
     state: &ApiState,
     auth: &AuthenticatedUser,
@@ -248,13 +262,7 @@ async fn apply_playback_started(
     let playback_user = runtime.playback_user();
     let item_id = runtime.item_id;
     let position_ticks = report.position_ticks;
-    emby_db::repo::sessions::update_now_playing(
-        &state.db,
-        &auth.session_id,
-        Some(item_id),
-        position_ticks,
-    )
-    .await?;
+    replace_now_playing(state, &auth.session_id, item_id, position_ticks).await?;
     if let Some(user_id) = playback_user {
         emby_db::repo::playstate::record_playback_started(&state.db, user_id, item_id, occurred_at)
             .await?;
@@ -544,9 +552,11 @@ async fn apply_playback_stopped(
         .finish(&auth.session_id, item_id, runtime.play_session_id.clone());
     state.invalidate_active_sessions_snapshot();
     if let Some(play_session_id) = runtime.play_session_id.as_deref() {
+        // A delegated playback user owns the watch history. The authenticated
+        // caller owns the stream, even when another account uses this device.
         state
             .transcode_manager
-            .stop_for_device(play_session_id, &auth.device_id)
+            .stop_for_caller(play_session_id, auth.user_id, &auth.device_id)
             .await;
     }
     trigger_clouddrive_prefetch_stopped(
@@ -653,10 +663,10 @@ async fn persist_playback_progress(
     // Delegated reports must persist directly, just like legacy reports.
     let direct = legacy || (pos > 0 && runtime.user_id != auth.user_id);
     if direct || starting {
-        emby_db::repo::sessions::update_now_playing(
-            pool,
+        replace_now_playing(
+            state,
             &auth.session_id,
-            Some(runtime.item_id),
+            runtime.item_id,
             positions.effective,
         )
         .await?;
@@ -675,6 +685,9 @@ async fn persist_playback_progress(
             occurred_at,
         )
         .await?;
+        if completed {
+            state.playback.supersede_progress(&auth.session_id);
+        }
         state
             .media_cache
             .invalidate_user_media_read_cache(user_id)
@@ -683,6 +696,7 @@ async fn persist_playback_progress(
         queue_progress(
             state,
             PlaybackProgressUpdate {
+                write: state.playback.progress_write(&auth.session_id),
                 session_id: auth.session_id.clone(),
                 user_id: runtime.user_id,
                 item_id: runtime.item_id,
@@ -930,6 +944,7 @@ fn sync_cached_session_played_state(
         .target(session_id, PlaybackReportKind::Progress, None, None)
         && sync_snapshot_played_state(&mut active, user_id, target_ids, played)
     {
+        state.playback.supersede_progress(session_id);
         state.playback.activate(session_id, active);
     }
 }

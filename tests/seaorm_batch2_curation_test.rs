@@ -153,15 +153,17 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
             assert!(!explicit.items[0].is_favorite);
         }
     }
-    let matched = smart_collections::create_adopted_atomic(
+    let matched = smart_collections::publish(
         &pool,
-        id,
-        &name,
-        Some("smart"),
-        true,
-        "movies",
-        &json!({}),
-        &[v3, v2, v3],
+        smart_collections::CollectionDestination::Adopt(id),
+        smart_collections::CollectionRule {
+            name: &name,
+            overview: Some("smart"),
+            update_overview: true,
+            collection_type: "movies",
+            config: &json!({}),
+            ordered_version_ids: &[v3, v2, v3],
+        },
     )
     .await
     .unwrap();
@@ -211,6 +213,30 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
             .any(|due| due.id == list.id)
     );
     let target_cover = add_cover(&pool, target).await;
+    let target_tmdb = unique_tmdb_id().to_string();
+    collections::update_manual_metadata(
+        &pool,
+        target,
+        None,
+        None,
+        false,
+        Some(&json!({"Tmdb":target_tmdb})),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        collections::upsert_tmdb_collection(&pool, &target_tmdb, "Ignored", None, &[v2])
+            .await
+            .unwrap(),
+        (target, false)
+    );
+    assert!(
+        collections::get_item_ids(&pool, target)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let localized = |position, tmdb: &str| lists::UpsertExternalListItem {
         overview: Some(format!("简介-{tmdb}")),
         poster_url: Some(format!("/{tmdb}.jpg")),
@@ -218,16 +244,36 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
         ..entry(position, tmdb)
     };
     let initial = [localized(1, "1"), localized(2, &indexed)];
-    lists::replace_items(&pool, list.id, &initial)
-        .await
-        .unwrap();
+    use lists::SyncChange;
+    let (list, _) = lists::publish_sync(
+        &pool,
+        &list,
+        SyncChange::Fetched {
+            items: &initial,
+            matched: 0,
+            versions: Some(&[]),
+            at: chrono::Utc::now(),
+        },
+    )
+    .await
+    .unwrap();
     let before = lists::list_items(&pool, list.id).await.unwrap();
     assert_eq!(before.len(), 2);
     let (id1, id2) = (before[0].id, before[1].id);
     assert!(id2 > id1);
-    lists::replace_items(&pool, list.id, &[entry(1, &indexed), entry(2, &fallback)])
-        .await
-        .unwrap();
+    let next = [entry(1, &indexed), entry(2, &fallback)];
+    let (list, _) = lists::publish_sync(
+        &pool,
+        &list,
+        SyncChange::Fetched {
+            items: &next,
+            matched: 0,
+            versions: Some(&[]),
+            at: chrono::Utc::now(),
+        },
+    )
+    .await
+    .unwrap();
     let after = lists::list_items(&pool, list.id).await.unwrap();
     assert_eq!(after.len(), 2);
     assert_eq!(after[0].id, id2);
@@ -275,42 +321,118 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
     assert_eq!(pins.len(), 1);
     assert_eq!(pins[0].version_id, v2);
 
-    let (synced, count) = lists::complete_sync_and_replace_collection(
-        &pool,
-        list.id,
-        "ok",
-        None,
-        2,
-        2,
-        Some(chrono::Utc::now()),
-        Some((target, &[v2, v3])),
-    )
-    .await
-    .unwrap();
+    // While sync waits on the list it must not hold the collection lock
+    // required by an administrator who already owns the list.
+    let mut barrier = pool.begin().await.unwrap();
+    let pid: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM external_lists WHERE id=$1 FOR UPDATE")
+            .bind(list.id)
+            .fetch_one(&mut *barrier)
+            .await
+            .unwrap();
+    let members = [v2, v3];
+    let (synced, ()) = tokio::join!(
+        lists::publish_sync(
+            &pool,
+            &list,
+            SyncChange::Fetched {
+                items: &next,
+                matched: 2,
+                versions: Some(&members),
+                at: chrono::Utc::now()
+            }
+        ),
+        async {
+            let (_, sql) = crate::common::wait_for_blocked_query(&mut barrier, pid)
+                .await
+                .unwrap();
+            assert!(sql.contains("external_lists"), "{sql}");
+            sqlx::query("SELECT id FROM collections WHERE id=$1 FOR UPDATE NOWAIT")
+                .bind(target)
+                .fetch_one(&mut *barrier)
+                .await
+                .unwrap();
+            barrier.commit().await.unwrap();
+        }
+    );
+    let (synced, count) = synced.unwrap();
     assert_eq!(count, Some(2));
     assert_eq!(synced.matched_entries, 2);
     assert!(synced.last_synced_at.is_some());
-    // A missing list fails the final write and must roll back the replacement.
-    assert!(
-        lists::complete_sync_and_replace_collection(
+    assert!(matches!(
+        collections::add_items(&pool, target, &[v2]).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    assert!(matches!(
+        collections::remove_items(&pool, target, &[v3]).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    assert!(matches!(
+        collections::replace_items_ordered(&pool, target, &[]).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    // Stale success and stale error paths must not overwrite a newer result.
+    assert!(matches!(
+        lists::publish_sync(
             &pool,
-            -1,
-            "ok",
-            None,
-            0,
-            0,
-            None,
-            Some((target, &[]))
+            &list,
+            SyncChange::Fetched {
+                items: &[],
+                matched: 0,
+                versions: Some(&[]),
+                at: chrono::Utc::now()
+            }
+        )
+        .await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    assert!(matches!(
+        lists::publish_sync(&pool, &list, SyncChange::Failed("old")).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    // Duplicate positions force a failure after deleting the old entries.
+    // The entire publication, including the preserved item IDs, must roll back.
+    assert!(
+        lists::publish_sync(
+            &pool,
+            &synced,
+            SyncChange::Fetched {
+                items: &[entry(1, "a"), entry(1, "b")],
+                matched: 0,
+                versions: Some(&[]),
+                at: chrono::Utc::now()
+            }
         )
         .await
-        .unwrap_err()
-        .is_db_not_found()
+        .is_err()
+    );
+    assert_eq!(
+        lists::list_items(&pool, list.id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|e| e.id)
+            .collect::<Vec<_>>(),
+        [id2, after[1].id]
+    );
+    assert_eq!(
+        lists::get_by_id(&pool, list.id).await.unwrap().unwrap(),
+        synced
+    );
+    let mut missing = synced.clone();
+    missing.id = -1;
+    assert!(
+        lists::publish_sync(&pool, &missing, SyncChange::Failed("missing"))
+            .await
+            .unwrap_err()
+            .is_db_not_found()
     );
     assert_eq!(
         collections::get_item_ids(&pool, target).await.unwrap(),
         [v2, v3]
     );
     let update = lists::UpdateExternalList {
+        local_matches: None,
         name: &name,
         provider: input.provider,
         source_url: "",
@@ -339,6 +461,49 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
     assert!(reset.last_synced_at.is_none());
     assert_eq!((reset.total_entries, reset.matched_entries), (0, 0));
     assert!(lists::list_items(&pool, list.id).await.unwrap().is_empty());
+    // Corrupt legacy bindings must not delete private or ambiguous targets.
+    sqlx::query("UPDATE collections SET user_id=$2 WHERE id=$1")
+        .bind(target)
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        lists::delete_with_targets(&pool, list.id, true).await,
+        Err(emby_db::DbError::ValidationError(_))
+    ));
+    sqlx::query("UPDATE collections SET user_id=NULL WHERE id=$1")
+        .bind(target)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE external_lists SET target_library_id=$2 WHERE id=$1")
+        .bind(list.id)
+        .bind(library)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        lists::delete_with_targets(&pool, list.id, true).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    assert!(
+        libraries::get_by_id(&pool, library)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        collections::get_by_id(&pool, target)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    sqlx::query("UPDATE external_lists SET target_library_id=NULL WHERE id=$1")
+        .bind(list.id)
+        .execute(&pool)
+        .await
+        .unwrap();
     let deleted = lists::delete_with_targets(&pool, list.id, true)
         .await
         .unwrap()
@@ -485,6 +650,16 @@ async fn check_library_ownership(
         Ok(options)
     })
     .await?;
+    assert!(matches!(
+        lists::rename_library(pool, owner.id, physical, "foreign").await,
+        Err(DbError::Conflict(_))
+    ));
+    let renamed = lists::rename_library(pool, owner.id, target, "renamed").await?;
+    assert_eq!(renamed.name, "renamed");
+    assert_eq!(
+        libraries::get_by_id(pool, target).await?.unwrap().name,
+        "renamed"
+    );
     lists::set_targets(pool, owner.id, None, None).await?;
     // The valid configuration alone still points at an existing list.
     assert!(matches!(

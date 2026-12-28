@@ -160,15 +160,13 @@ async fn refresh_collection_metadata(
         .await?;
     let name = meta.title.as_deref().filter(|v| !v.trim().is_empty());
     let overview = meta.overview.as_deref().filter(|v| !v.trim().is_empty());
-    let provider_ids = serde_json::json!({ "Tmdb": external_id });
-    emby_db::repo::collections::update_manual_metadata(
+    // The remote read may race a manual identification or metadata lock.
+    emby_db::repo::collections::refresh_tmdb_metadata(
         pool,
         collection_id,
+        external_id,
         name,
         overview,
-        overview.is_some(),
-        Some(&provider_ids),
-        None,
     )
     .await?;
     Ok(())

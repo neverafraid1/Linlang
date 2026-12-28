@@ -275,6 +275,7 @@ pub(super) async fn pin_version_libraries(
 #[derive(DerivePartialModel)]
 #[sea_orm(entity = "MediaVersions")]
 pub(super) struct LockedVersion {
+    pub library_id: i64,
     pub id: i64,
     pub presentation_id: i64,
     pub entity_id: i64,

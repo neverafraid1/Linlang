@@ -380,10 +380,10 @@ pub(in crate::routes::items) async fn library_root_child_counts(
             let mut cache_tags = policy.blocked_tags.unwrap_or_default().to_vec();
             cache_tags.sort();
             format!(
-                "library-root-child-counts:{}:rating={:?}:tags={}:inc={}",
+                "library-root-child-counts:v2:{}:rating={:?}:tags={}:inc={}",
                 crate::state::hash_sorted_id_list(&library_ids),
                 policy.parental_rating_limit,
-                cache_tags.join(","),
+                serde_json::json!(cache_tags),
                 policy.tag_blocking_mode_inclusive,
             )
         };

@@ -9,6 +9,7 @@ use uuid::Uuid;
 #[derive(Clone, Copy)]
 pub struct ListActor<'a> {
     pub service: crate::access::AccessService<'a>,
+    pub media_cache: &'a crate::MediaReadCache,
     pub user_id: Uuid,
     pub is_admin: bool,
 }

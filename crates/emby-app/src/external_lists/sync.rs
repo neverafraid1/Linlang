@@ -1,4 +1,5 @@
 use super::*;
+use emby_db::repo::external_lists::SyncChange;
 
 use emby_catalog::virtual_libraries::physical_library_ids;
 
@@ -23,7 +24,7 @@ impl From<emby_db::DbError> for SyncStepError {
 
 pub(super) fn ordered_collection_version_ids(
     list: &ExternalListRow,
-    persisted_items: &[impl external_lists::MatchEntry],
+    entries: &[impl external_lists::MatchEntry],
     matched_map: &HashMap<i64, i64>,
 ) -> Vec<i64> {
     let cap = resolve_max_items(list.max_items);
@@ -37,7 +38,7 @@ pub(super) fn ordered_collection_version_ids(
             ordered_ids.push(pinned_id);
         }
     }
-    for item in persisted_items {
+    for item in entries {
         if ordered_ids.len() >= cap {
             break;
         }
@@ -56,17 +57,14 @@ pub(super) fn ordered_collection_version_ids(
 
 fn planned_collection_replacement(
     list: &ExternalListRow,
-    persisted_items: &[impl external_lists::MatchEntry],
+    entries: &[impl external_lists::MatchEntry],
     matched_map: &HashMap<i64, i64>,
-) -> Option<(i64, Vec<i64>)> {
+) -> Option<Vec<i64>> {
     if list.output_mode != "collection" {
         return None;
     }
-    let collection_id = list.target_collection_id?;
-    Some((
-        collection_id,
-        ordered_collection_version_ids(list, persisted_items, matched_map),
-    ))
+    list.target_collection_id?;
+    Some(ordered_collection_version_ids(list, entries, matched_map))
 }
 
 struct RuntimeSyncSnapshot {
@@ -104,7 +102,7 @@ async fn sync_external_list_inner(
     list: &ExternalListRow,
     snap: &mut RuntimeSyncSnapshot,
     cancel_rx: Option<&watch::Receiver<bool>>,
-) -> Result<SyncExternalListOutcome, SyncStepError> {
+) -> Result<ListOutcome, SyncStepError> {
     let pool = &state.db;
     if is_cancelled(cancel_rx) {
         return Err(SyncStepError::Cancelled);
@@ -176,36 +174,39 @@ async fn sync_external_list_inner(
         return Err(SyncStepError::Cancelled);
     }
 
-    external_lists::replace_items(pool, list.id, &fetched_items).await?;
-    let persisted_items = external_lists::list_item_stubs(pool, list.id).await?;
+    // The unique position keys are available before publication. Match once
+    // without committing an intermediate list or holding row locks across I/O.
+    fetched_items.sort_by_key(|item| item.position);
+    let entries = fetched_items;
     let matched_map = external_lists::match_items_to_local_versions(
         pool,
-        &persisted_items,
+        &entries,
         &effective_library_ids,
         VisibilityPolicy::default(),
     )
     .await?;
 
-    let total_entries = persisted_items.len();
+    let total_entries = entries.len();
     let matched_entries = matched_map.len();
-    let replacement = planned_collection_replacement(list, &persisted_items, &matched_map);
-    let (list, synced_collection_items) = external_lists::complete_sync_and_replace_collection(
+    let replacement = planned_collection_replacement(list, &entries, &matched_map);
+    if is_cancelled(cancel_rx) {
+        return Err(SyncStepError::Cancelled);
+    }
+    let (list, synced_collection_items) = external_lists::publish_sync(
         pool,
-        list.id,
-        "ok",
-        None,
-        i32::try_from(total_entries).unwrap_or(i32::MAX),
-        i32::try_from(matched_entries).unwrap_or(i32::MAX),
-        Some(Utc::now()),
-        replacement
-            .as_ref()
-            .map(|(col_id, ids)| (*col_id, ids.as_slice())),
+        list,
+        SyncChange::Fetched {
+            items: &entries,
+            matched: i32::try_from(matched_entries).unwrap_or(i32::MAX),
+            versions: replacement.as_deref(),
+            at: Utc::now(),
+        },
     )
     .await?;
 
     state.media_cache.invalidate_media_read_cache().await;
 
-    Ok(SyncExternalListOutcome {
+    Ok(ListOutcome {
         list,
         total_entries,
         matched_entries,
@@ -213,12 +214,12 @@ async fn sync_external_list_inner(
     })
 }
 
-/// Recompute local matches while holding the same lock as the upstream sync.
-pub async fn refresh_local_matches_and_collection_locked(
+/// Compute membership before the edit transaction. Publication checks that
+/// the list we matched against is still current, including upstream identity.
+pub(super) async fn local_matches(
     state: &AppState,
     list: &ExternalListRow,
-    _sync_guard: &tokio::sync::OwnedMutexGuard<()>,
-) -> AppResult<SyncExternalListOutcome> {
+) -> AppResult<external_lists::LocalMatches> {
     let pool = &state.db;
     let effective_library_ids =
         physical_library_ids(pool, &list.source_library_ids, None, None).await?;
@@ -235,65 +236,25 @@ pub async fn refresh_local_matches_and_collection_locked(
         VisibilityPolicy::default(),
     )
     .await?;
-    let total_entries = eligible_items.len();
-    let matched_entries = matched_map.len();
-    let replacement = if list.last_synced_at.is_some() {
-        planned_collection_replacement(list, &eligible_items, &matched_map)
-    } else {
-        None
-    };
-    let (list, synced_collection_items) = external_lists::complete_sync_and_replace_collection(
-        pool,
-        list.id,
-        &list.last_sync_status,
-        list.last_error.as_deref(),
-        i32::try_from(total_entries).unwrap_or(i32::MAX),
-        i32::try_from(matched_entries).unwrap_or(i32::MAX),
-        None,
-        replacement
-            .as_ref()
-            .map(|(col_id, ids)| (*col_id, ids.as_slice())),
-    )
-    .await?;
-
-    Ok(SyncExternalListOutcome {
-        list,
-        total_entries,
-        matched_entries,
-        synced_collection_items,
+    Ok(external_lists::LocalMatches {
+        total: i32::try_from(eligible_items.len()).unwrap_or(i32::MAX),
+        matched: i32::try_from(matched_map.len()).unwrap_or(i32::MAX),
+        versions: planned_collection_replacement(list, &eligible_items, &matched_map),
     })
 }
 
-pub async fn sync_external_list(
+pub(super) async fn run_locked(
     state: &AppState,
-    list_id: i64,
-) -> AppResult<SyncExternalListOutcome> {
-    sync_external_list_cancelable(state, list_id, None)
-        .await?
-        .ok_or_else(|| AppError::ServiceUnavailable("External list sync cancelled".into()))
-}
-
-async fn sync_external_list_cancelable(
-    state: &AppState,
-    list_id: i64,
+    list: &ExternalListRow,
     cancel_rx: Option<&watch::Receiver<bool>>,
-) -> AppResult<Option<SyncExternalListOutcome>> {
-    let lock = sync_lock_for_list(list_id);
-    let _guard = lock.lock().await;
-    if is_cancelled(cancel_rx) {
-        return Ok(None);
-    }
-
-    let list = external_lists::get_by_id(&state.db, list_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("外部榜单 {list_id} 不存在")))?;
+) -> AppResult<Option<ListOutcome>> {
     let mut snap = load_runtime_sync_snapshot(state).await;
 
-    match sync_external_list_inner(state, &list, &mut snap, cancel_rx).await {
+    match sync_external_list_inner(state, list, &mut snap, cancel_rx).await {
         Ok(outcome) => Ok(Some(outcome)),
         Err(SyncStepError::Cancelled) => Ok(None),
         Err(SyncStepError::Failed(err)) => {
-            // A failure can occur after persisted items were replaced.
+            // A lost commit acknowledgement can still mean publication succeeded.
             state.media_cache.invalidate_media_read_cache().await;
             let mut secrets: Vec<&str> = Vec::new();
             if let Some(key) = snap.tmdb_api_key.as_deref() {
@@ -307,16 +268,8 @@ async fn sync_external_list_cancelable(
             }
             let redacted = redact_error_secrets(&err.to_string(), &secrets);
             let err_msg = truncate_error_message(&redacted, MAX_ERROR_MESSAGE_CHARS);
-            if let Err(status_err) = external_lists::update_sync_status(
-                &state.db,
-                list.id,
-                "error",
-                Some(&err_msg),
-                list.total_entries,
-                list.matched_entries,
-                None,
-            )
-            .await
+            if let Err(status_err) =
+                external_lists::publish_sync(&state.db, list, SyncChange::Failed(&err_msg)).await
             {
                 warn!(
                     list_id = list.id,
@@ -345,7 +298,15 @@ pub async fn sync_due_external_lists_cancelable(
             );
             break;
         }
-        match sync_external_list_cancelable(state, list.id, cancel_rx).await {
+        match execute(
+            state,
+            ListAction::Sync {
+                id: list.id,
+                cancel: cancel_rx,
+            },
+        )
+        .await
+        {
             Ok(Some(outcome)) => {
                 succeeded += 1;
                 info!(

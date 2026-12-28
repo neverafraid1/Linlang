@@ -19,13 +19,9 @@ use axum::{
     routing::{get, post, put},
 };
 use emby_app::external_lists::{normalize_trakt_list_source, validate_trakt_chart_collection_type};
-use emby_catalog::library_admin::validate_source_libraries;
 use emby_catalog::presentation::emby_date;
-use emby_core::{state::MediaResourceKind, virtual_library::VirtualLibraryConfig};
-use emby_db::{
-    models::ExternalListRow,
-    repo::external_lists::{NewExternalList, UpdateExternalList},
-};
+use emby_core::virtual_library::VirtualLibraryConfig;
+use emby_db::models::ExternalListRow;
 use emby_dto::admin::{
     CreateExternalListRequest, ExternalListDto, ExternalListListResponse,
     ExternalListOutputModeDto, ExternalListPresetDto, ExternalListPresetsResponse,

@@ -61,32 +61,57 @@ impl<'a> ListActor<'a> {
             ));
         }
         let expanded = expand_playlist_item_ids(self.service, self.user_id, ids).await?;
-        Ok(
+        let created =
             playlists::insert_with_items(self.service.db, name, user_id, media_type, &expanded)
-                .await?,
-        )
+                .await?;
+        self.media_cache.invalidate_media_read_cache().await;
+        Ok(created)
     }
 }
 
+pub enum PlaylistEdit<'a> {
+    Add(&'a [i64]),
+    RemoveEntries(&'a [i64]),
+    Move { entry_id: i64, visible_index: i32 },
+}
+
 impl Playlist<'_> {
-    pub async fn add(&self, ids: &[i64]) -> DbResult<i32> {
-        let items = expand_playlist_item_ids(self.actor.service, self.actor.user_id, ids).await?;
-        playlists::add_items(self.actor.service.db, self.id, &items).await
+    /// Returns the number of occurrences added, removed or moved.
+    pub async fn edit(&self, action: PlaylistEdit<'_>) -> DbResult<i32> {
+        let db = self.actor.service.db;
+        let changed = match action {
+            PlaylistEdit::Add(ids) => {
+                let items =
+                    expand_playlist_item_ids(self.actor.service, self.actor.user_id, ids).await?;
+                playlists::add_items(db, self.id, &items).await?
+            }
+            PlaylistEdit::RemoveEntries(ids) => {
+                let removed = playlists::remove_entries(db, self.id, ids).await?;
+                i32::try_from(removed).unwrap_or(i32::MAX)
+            }
+            PlaylistEdit::Move {
+                entry_id,
+                visible_index,
+            } => {
+                let access =
+                    UserAccessContext::load(self.actor.service, self.actor.user_id).await?;
+                let moved = playlists::reorder_visible_with(
+                    db,
+                    self.id,
+                    &access.visible_library_ids,
+                    access.visibility_policy(),
+                    |slots| reorder_visible_playlist_entries(slots, entry_id, visible_index),
+                )
+                .await?;
+                i32::from(moved)
+            }
+        };
+        if changed > 0 {
+            self.actor.media_cache.invalidate_media_read_cache().await;
+        }
+        Ok(changed)
     }
-    pub async fn remove(&self, entries: &[i64]) -> DbResult<()> {
-        playlists::remove_entries(self.actor.service.db, self.id, entries).await
-    }
-    pub async fn move_entry(&self, entry: i64, index: i32) -> DbResult<bool> {
-        let access = UserAccessContext::load(self.actor.service, self.actor.user_id).await?;
-        playlists::reorder_visible_with(
-            self.actor.service.db,
-            self.id,
-            &access.visible_library_ids,
-            access.visibility_policy(),
-            |slots| reorder_visible_playlist_entries(slots, entry, index),
-        )
-        .await
-    }
+
     pub async fn addition_keys(&self, ids: &[i64]) -> DbResult<(Vec<String>, HashSet<String>)> {
         let pool = self.actor.service.db;
         let entries = playlists::get_items(pool, self.id).await?;
@@ -416,6 +441,34 @@ pub async fn folders(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn empty_edits_and_denied_creation_do_not_invalidate_playlist_pages() {
+        let pool = emby_db::PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        let authorization = crate::AuthorizationCache::new(None, std::sync::Arc::default());
+        let media_cache = crate::MediaReadCache::new(None);
+        let actor = ListActor {
+            service: AccessService {
+                db: &pool,
+                authorization: &authorization,
+            },
+            user_id: Uuid::new_v4(),
+            is_admin: false,
+            media_cache: &media_cache,
+        };
+        let epoch = media_cache.media_read_cache_epoch();
+        assert!(matches!(
+            actor
+                .create_playlist("denied", Uuid::new_v4(), None, &[])
+                .await,
+            Err(ListAccessError::Forbidden(_))
+        ));
+        let playlist = Playlist { actor, id: 12 };
+        for action in [PlaylistEdit::Add(&[]), PlaylistEdit::RemoveEntries(&[])] {
+            assert_eq!(playlist.edit(action).await.unwrap(), 0);
+        }
+        assert_eq!(media_cache.media_read_cache_epoch(), epoch);
+    }
+
     #[test]
     fn visible_playlist_reorder_pins_all_hidden_slots_across_all_small_permutations() {
         // Explicit middle-offline example: [A(1), X_offline(2), B(3)] -> move A to visible index 1

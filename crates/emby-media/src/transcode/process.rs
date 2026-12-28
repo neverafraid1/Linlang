@@ -72,7 +72,7 @@ impl TranscodeManager {
 
             if let Some(storage_id) = hls_storage_id {
                 // Keep completed VOD sessions mapped in `hls_sessions` until
-                // `stop_for_device` or the reaper removes them so playlist
+                // `stop_for_caller` or the reaper removes them so playlist
                 // refreshes near EOF still serve `#EXT-X-ENDLIST` instead of
                 // restarting a new FFmpeg transcode from 00:00.
                 if !completed_successfully {

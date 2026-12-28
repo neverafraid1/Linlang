@@ -6005,6 +6005,24 @@ async fn scanner_skips_renamed_versions_and_replaces_paths_atomically() {
     let (first, entity, _) = items::insert_with_status(&pool, &row).await.unwrap();
     row.path = Some(missing.clone());
     let second = items::insert(&pool, &row).await.unwrap();
+    let intermediate = format!("/{suffix}/intermediate.mkv");
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query("UPDATE media_versions SET path = $2 WHERE id = $1")
+        .bind(first)
+        .bind(&intermediate)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let stale = [
+        (first, Some(initial.clone())),
+        (second, Some(missing.clone())),
+    ];
+    let ((), result) = tokio::join!(
+        commit_after_peer_blocks(writer),
+        items::delete_planned_versions(&pool, lib, &stale)
+    );
+    assert!(matches!(result, Err(emby_db::DbError::Conflict(_))));
+    assert!(items::get_by_id(&pool, second).await.unwrap().is_some());
     let mut writer = pool.begin().await.unwrap();
     sqlx::query("UPDATE media_versions SET path = $2 WHERE id = $1")
         .bind(first)
@@ -6013,7 +6031,7 @@ async fn scanner_skips_renamed_versions_and_replaces_paths_atomically() {
         .await
         .unwrap();
     let candidates = [
-        (first, initial),
+        (first, intermediate),
         (second, missing.clone()),
         (-1, "absent".into()),
     ];

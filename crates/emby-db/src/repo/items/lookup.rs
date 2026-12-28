@@ -898,6 +898,22 @@ fn item_tree(item_id: i64) -> SelectStatement {
     query
 }
 
+/// Read both halves of the deletion plan from one PostgreSQL snapshot.
+/// Never follow a stale parent link into a different library.
+pub async fn removal_candidates(
+    pool: &PgPool,
+    library_id: i64,
+    item_id: i64,
+) -> DbResult<Vec<(i64, Option<String>)>> {
+    let mut query = item_tree(item_id);
+    query
+        .column((MediaVersions, VerCol::Id))
+        .column((MediaVersions, VerCol::Path))
+        .and_where(VerCol::LibraryId.eq(library_id))
+        .order_by((MediaVersions, VerCol::Id), Order::Asc);
+    fetch_values(&orm_db(pool), &query).await
+}
+
 /// Collect distinct non-null filesystem paths for a folder item and all descendants.
 pub async fn get_item_tree_paths(pool: &PgPool, item_id: i64) -> DbResult<Vec<String>> {
     let mut query = item_tree(item_id);

@@ -113,7 +113,7 @@ impl TranscodeManager {
         output
             .last_access_unix
             .store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
-        Some(existing.handle())
+        Some(existing.handle(&output.plan))
     }
 
     /// Read-only probe returning an existing reusable HLS playlist path when one
@@ -187,12 +187,11 @@ impl TranscodeManager {
             // The slow path has just revalidated this exact source and owner.
             existing
                 .access
-                .access_epoch
-                .store(request_meta.access_epoch, Ordering::Release);
+                .refresh_epochs(request_meta.access_epoch, request_meta.catalog_epoch);
             output
                 .last_access_unix
                 .store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
-            return Ok(existing.handle());
+            return Ok(existing.handle(&output.plan));
         }
 
         let permit = self.begin_generation(&session_id, &device_id).await?;
@@ -263,6 +262,7 @@ impl TranscodeManager {
             },
         );
 
+        let hardware = plan.hardware.is_some();
         self.track_child(
             child,
             TranscodeTaskInfo {
@@ -280,6 +280,7 @@ impl TranscodeManager {
         );
 
         Ok(HlsSessionHandle {
+            hardware,
             playlist_path: playlist,
             exit_rx,
             exit_failed,

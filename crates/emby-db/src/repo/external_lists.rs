@@ -9,7 +9,7 @@ use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DbErr, DerivePartialModel, EntityTrait, ExprTrait,
     FromQueryResult, JoinType, Order, QueryFilter, QueryOrder, QueryResult, QuerySelect,
     RelationTrait, Select, TransactionTrait,
-    sea_query::{Expr, Func, LockType, NullOrdering, Query, extension::postgres::PgFunc},
+    sea_query::{Expr, Func, NullOrdering, Query, extension::postgres::PgFunc},
 };
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
@@ -26,13 +26,13 @@ use crate::{
     },
     models::{ExternalListItemRow, ExternalListRow},
     orm::{col_eq_any, col_in_scope, orm_db, orm_err},
-    repo::{VisibilityPolicy, collections, locks::lock_id_exists, seaorm_visibility_condition},
+    repo::{VisibilityPolicy, collections, seaorm_visibility_condition},
 };
 
 mod targets;
 pub use targets::{
-    DeletedExternalList, delete, delete_with_targets, insert, insert_with_library, set_targets,
-    update_and_reset_if_source_changed,
+    DeletedExternalList, SyncChange, delete, delete_with_targets, insert, insert_with_library,
+    publish_sync, rename_library, set_targets, update_and_reset_if_source_changed,
 };
 
 const INSERT_CHUNK_SIZE: usize = 200;
@@ -56,7 +56,15 @@ pub struct NewExternalList<'a> {
 }
 
 #[derive(Debug, Clone)]
+pub struct LocalMatches {
+    pub total: i32,
+    pub matched: i32,
+    pub versions: Option<Vec<i64>>,
+}
+
+#[derive(Debug, Clone)]
 pub struct UpdateExternalList<'a> {
+    pub local_matches: Option<LocalMatches>,
     pub name: &'a str,
     pub provider: &'a str,
     pub source_url: &'a str,
@@ -306,6 +314,11 @@ async fn update_and_reset_on(
         ..Default::default()
     };
     if source_changed {
+        if input.local_matches.is_some() {
+            return Err(crate::DbError::Conflict(
+                "Cannot reuse entries from the previous list source".into(),
+            ));
+        }
         patch.last_synced_at = Set(None);
         patch.last_sync_status = Set("pending".into());
         patch.last_error = Set(None);
@@ -316,6 +329,9 @@ async fn update_and_reset_on(
             .exec(tx)
             .await
             .map_err(orm_err)?;
+    } else if let Some(counts) = &input.local_matches {
+        patch.total_entries = Set(counts.total);
+        patch.matched_entries = Set(counts.matched);
     }
     update_on(tx, id, patch).await
 }
@@ -337,21 +353,6 @@ async fn update_on<C: ConnectionTrait>(
 
 fn missing_list() -> crate::error::DbError {
     orm_err(DbErr::RecordNotFound("external list".into()))
-}
-
-pub async fn update_name_by_target_library_id(
-    pool: &PgPool,
-    library_id: i64,
-    name: &str,
-) -> DbResult<u64> {
-    let result = ExternalLists::update_many()
-        .filter(Col::TargetLibraryId.eq(library_id))
-        .col_expr(Col::Name, Expr::val(name))
-        .col_expr(Col::UpdatedAt, Expr::current_timestamp())
-        .exec(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
-    Ok(result.rows_affected)
 }
 
 fn non_empty_opt(value: Option<&str>) -> Option<String> {
@@ -463,27 +464,21 @@ fn prepare_replacement_items(
 /// Atomically replace all entries of an external list while preserving stable
 /// `external_list_items.id` values and previously enriched metadata fields for
 /// matching `(media_type, tmdb_id)` or `(media_type, imdb_id)` entries.
-pub async fn replace_items(
-    pool: &PgPool,
+async fn replace_items_on(
+    tx: &sea_orm::DatabaseTransaction,
     list_id: i64,
     items: &[UpsertExternalListItem],
 ) -> DbResult<()> {
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    if !lock_id_exists(&tx, ExternalLists, Col::Id, list_id, LockType::Update).await? {
-        tx.rollback().await.map_err(orm_err)?;
-        return Ok(());
-    }
-
     let existing = ordered_items(list_id)
         .lock_exclusive()
         .into_partial_model::<ExistingItemSnapshot>()
-        .all(&tx)
+        .all(tx)
         .await
         .map_err(orm_err)?;
     let prepared = prepare_replacement_items(&existing, items);
     ExternalListItems::delete_many()
         .filter(ItemCol::ListId.eq(list_id))
-        .exec(&tx)
+        .exec(tx)
         .await
         .map_err(orm_err)?;
 
@@ -515,74 +510,12 @@ pub async fn replace_items(
                 }
             });
             ExternalListItems::insert_many(models)
-                .exec_without_returning(&tx)
+                .exec_without_returning(tx)
                 .await
                 .map_err(orm_err)?;
         }
     }
-    tx.commit().await.map_err(orm_err)
-}
-
-pub async fn update_sync_status(
-    pool: &PgPool,
-    id: i64,
-    status: &str,
-    last_error: Option<&str>,
-    total_entries: i32,
-    matched_entries: i32,
-    synced_at: Option<DateTime<Utc>>,
-) -> DbResult<ExternalListRow> {
-    let (row, _) = complete_sync_and_replace_collection(
-        pool,
-        id,
-        status,
-        last_error,
-        total_entries,
-        matched_entries,
-        synced_at,
-        None,
-    )
-    .await?;
-    Ok(row)
-}
-
-/// Atomically replace target `collection_items` (when provided) and update
-/// `external_lists` sync metadata (`last_synced_at`, counts, status) in one
-/// transaction so a failed status write never leaves an adopted collection
-/// wiped with `last_synced_at IS NULL`.
-#[allow(clippy::too_many_arguments)]
-pub async fn complete_sync_and_replace_collection(
-    pool: &PgPool,
-    id: i64,
-    status: &str,
-    last_error: Option<&str>,
-    total_entries: i32,
-    matched_entries: i32,
-    synced_at: Option<DateTime<Utc>>,
-    target_collection_items: Option<(i64, &[i64])>,
-) -> DbResult<(ExternalListRow, Option<usize>)> {
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let synced_count = if let Some((collection_id, ordered_ids)) = target_collection_items {
-        Some(
-            collections::replace_items_ordered_orm(&tx, collection_id, ordered_ids)
-                .await?
-                .unwrap_or(0),
-        )
-    } else {
-        None
-    };
-
-    let patch = external_lists::ActiveModel {
-        last_sync_status: Set(status.to_owned()),
-        last_error: Set(last_error.map(str::to_owned)),
-        total_entries: Set(total_entries),
-        matched_entries: Set(matched_entries),
-        last_synced_at: synced_at.map_or(NotSet, |time| Set(Some(time.into()))),
-        ..Default::default()
-    };
-    let row = update_on(&tx, id, patch).await?.ok_or_else(missing_list)?;
-    tx.commit().await.map_err(orm_err)?;
-    Ok((row, synced_count))
+    Ok(())
 }
 
 fn ordered_items(list_id: i64) -> Select<ExternalListItems> {
@@ -839,6 +772,19 @@ async fn local_provider_targets(
 
 pub trait MatchEntry {
     fn match_key(&self) -> (i64, &str, Option<&str>, Option<&str>);
+}
+
+// Position is unique per list. Before publication it is the stable key for
+// matching a provider response without exposing uncommitted database IDs.
+impl MatchEntry for UpsertExternalListItem {
+    fn match_key(&self) -> (i64, &str, Option<&str>, Option<&str>) {
+        (
+            self.position.into(),
+            &self.media_type,
+            self.tmdb_id.as_deref(),
+            self.imdb_id.as_deref(),
+        )
+    }
 }
 
 impl MatchEntry for ExternalListItemStub {

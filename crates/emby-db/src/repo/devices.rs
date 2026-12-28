@@ -15,10 +15,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
-    entities::{
-        devices::{ActiveModel, Column, Entity as Devices, Model},
-        sessions,
-    },
+    entities::devices::{ActiveModel, Column, Entity as Devices, Model},
     models::DeviceRow,
     orm::{col_eq_any, orm_db, orm_err},
 };
@@ -84,11 +81,15 @@ pub async fn list_page(pool: &PgPool, offset: i64, limit: i64) -> DbResult<Vec<D
 
 pub async fn delete_with_sessions(pool: &PgPool, reported_device_id: &str) -> DbResult<()> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    sessions::Entity::delete_many()
-        .filter(sessions::Column::DeviceId.eq(reported_device_id))
-        .exec(&tx)
-        .await
-        .map_err(orm_err)?;
+    super::locks::lock_id_exists(
+        &tx,
+        Devices,
+        Column::Id,
+        reported_device_id.to_owned(),
+        sea_orm::sea_query::LockType::Update,
+    )
+    .await?;
+    super::sessions::delete_for_device_tx(&tx, reported_device_id).await?;
     Devices::delete_many()
         .filter(Column::Id.eq(reported_device_id))
         .exec(&tx)
@@ -143,32 +144,6 @@ pub async fn internal_ids_by_reported_ids(
     Ok(rows.into_iter().collect())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn upsert_activity(
-    pool: &PgPool,
-    device_id: &str,
-    device_name: Option<&str>,
-    app_name: Option<&str>,
-    app_version: Option<&str>,
-    last_user_id: Uuid,
-    last_user_name: &str,
-    options: &JsonValue,
-) -> DbResult<()> {
-    upsert_session_device(
-        pool,
-        device_id,
-        device_name,
-        app_name,
-        app_version,
-        Some(last_user_id),
-        Some(last_user_name),
-        options,
-        true,
-        true,
-    )
-    .await
-}
-
 pub async fn is_disabled(pool: &PgPool, device_id: &str) -> DbResult<bool> {
     let disabled = Devices::find_by_id(device_id)
         .select_only()
@@ -194,6 +169,35 @@ pub async fn upsert_session_device(
     update_identity: bool,
     update_options: bool,
 ) -> DbResult<()> {
+    upsert_session_device_on(
+        &orm_db(pool),
+        device_id,
+        device_name,
+        app_name,
+        app_version,
+        last_user_id,
+        last_user_name,
+        options,
+        update_identity,
+        update_options,
+    )
+    .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn upsert_session_device_on(
+    conn: &impl sea_orm::ConnectionTrait,
+    device_id: &str,
+    device_name: Option<&str>,
+    app_name: Option<&str>,
+    app_version: Option<&str>,
+    last_user_id: Option<Uuid>,
+    last_user_name: Option<&str>,
+    options: &JsonValue,
+    update_identity: bool,
+    update_options: bool,
+) -> DbResult<Model> {
     let model = ActiveModel {
         id: Set(device_id.to_owned()),
         name: Set(device_name.map(str::to_owned)),
@@ -242,10 +246,9 @@ pub async fn upsert_session_device(
 
     Devices::insert(model)
         .on_conflict(conflict.to_owned())
-        .exec(&orm_db(pool))
+        .exec_with_returning(conn)
         .await
-        .map_err(orm_err)?;
-    Ok(())
+        .map_err(orm_err)
 }
 
 #[cfg(test)]

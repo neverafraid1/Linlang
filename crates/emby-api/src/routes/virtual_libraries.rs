@@ -6,13 +6,10 @@ use crate::catalog::rules::{
     parse_optional_adopt_collection_id, parse_positive_ids, resolve_overview_update,
 };
 use emby_app::smart_collections::{
-    evaluate_smart_collection_matched_ids, lock_smart_collection_sync,
-    parse_smart_collection_config, sync_smart_collection_members_locked,
+    self, RuleAction, RuleInput, RuleOutput, RuleTarget as ExistingRuleTarget,
+    parse_smart_collection_config,
 };
-use emby_catalog::library_admin::{
-    CollectionDestination, CollectionRule, LibraryAdminService, LibraryDeleteIntent,
-    validate_source_libraries,
-};
+use emby_catalog::library_admin::validate_source_libraries;
 use emby_catalog::virtual_libraries::{
     TICKS_PER_MINUTE, apply_virtual_library_config_to_item_query,
 };
@@ -26,13 +23,9 @@ use axum::{
     response::IntoResponse,
     routing::{get, post, put},
 };
-use emby_core::{
-    state::MediaResourceKind,
-    virtual_library::{
-        VirtualHdrFilter, VirtualLibraryConfig, VirtualLibraryMode, VirtualRandomPickEvery,
-        VirtualResolutionFilter, VirtualWatchedFilter, builtin_templates,
-        normalize_external_id_token,
-    },
+use emby_core::virtual_library::{
+    VirtualHdrFilter, VirtualLibraryConfig, VirtualLibraryMode, VirtualRandomPickEvery,
+    VirtualResolutionFilter, VirtualWatchedFilter, builtin_templates, normalize_external_id_token,
 };
 use emby_db::{
     models::{LibraryRow, SmartCollectionRow},
@@ -45,7 +38,9 @@ use emby_dto::admin::{
     VirtualLibraryTemplateDto, VirtualLibraryTemplatesResponse, VirtualOutputModeDto,
     VirtualRandomPickEveryDto, VirtualResolutionFilterDto, VirtualWatchedFilterDto,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 
 use crate::access::{UserAccessContext, require_admin};
 use crate::middleware::auth::AuthenticatedUser;
@@ -268,320 +263,68 @@ fn validate_output_mode_config(
     Ok(())
 }
 
-enum ExistingRuleTarget {
-    VirtualLibrary(LibraryRow),
-    SmartCollection(SmartCollectionRow),
+fn rule_id(raw: &str) -> ApiResult<i64> {
+    parse_media_id(raw)
+        .ok_or_else(|| ApiError::ValidationError("Invalid virtual library ID".into()))
 }
 
-async fn load_existing_rule_target(
+async fn smart_collection_dto(
     state: &ApiState,
-    raw_id: &str,
-) -> ApiResult<ExistingRuleTarget> {
-    let target_id = parse_media_id(raw_id)
-        .ok_or_else(|| ApiError::ValidationError("Invalid virtual library ID".into()))?;
-    if let Some(library) = emby_db::repo::libraries::get_by_id(&state.db, target_id).await? {
-        if library.virtual_library_config()?.is_none() {
-            return Err(ApiError::ValidationError("目标媒体库不是虚拟媒体库".into()));
-        }
-        return Ok(ExistingRuleTarget::VirtualLibrary(library));
-    }
-    if let Some(smart_col) =
-        emby_db::repo::smart_collections::get_by_collection_id(&state.db, target_id).await?
-    {
-        parse_smart_collection_config(&smart_col.config)?;
-        return Ok(ExistingRuleTarget::SmartCollection(smart_col));
-    }
-    Err(ApiError::NotFound(format!(
-        "Virtual library or smart collection {raw_id} not found"
-    )))
-}
-
-async fn create_virtual_library_target(
-    state: &ApiState,
-    name: &str,
-    collection_type: &str,
-    config: &VirtualLibraryConfig,
+    row: &SmartCollectionRow,
 ) -> ApiResult<VirtualLibraryDto> {
-    let mut options = json!({});
-    VirtualLibraryConfig::write_into_library_options(&mut options, config)
-        .map_err(|error| ApiError::ValidationError(error.to_string()))?;
-    let id =
-        emby_db::repo::libraries::insert(&state.db, name, collection_type, &json!([]), &options)
-            .await?;
-    state
-        .media_cache
-        .cache_media_resource_kind(id, MediaResourceKind::Library);
-    state.invalidate_all_visible_library_ids().await;
-    state.media_cache.invalidate_media_read_cache().await;
-
-    let library = emby_db::repo::libraries::get_by_id(&state.db, id)
+    let tag = collection_primary_image_tags(state, &[row.collection_id])
         .await?
-        .ok_or_else(|| {
-            ApiError::InternalError("Created virtual library could not be reloaded".into())
-        })?;
-    Ok(build_virtual_library_dto(&library, config, None))
+        .remove(&row.collection_id);
+    build_smart_collection_dto(row, tag)
 }
 
-async fn reload_created_smart_collection_dto(
+async fn save_rule(
     state: &ApiState,
-    collection_id: i64,
+    existing: Option<&ExistingRuleTarget>,
+    output_mode: VirtualOutputModeDto,
+    body: &UpsertVirtualLibraryRequest,
 ) -> ApiResult<VirtualLibraryDto> {
-    let created = emby_db::repo::smart_collections::get_by_collection_id(&state.db, collection_id)
-        .await?
-        .ok_or_else(|| {
-            ApiError::InternalError("Created smart collection could not be reloaded".into())
-        })?;
-    let primary_tag = collection_primary_image_tags(state, &[collection_id])
-        .await?
-        .remove(&collection_id);
-    build_smart_collection_dto(&created, primary_tag)
-}
-
-async fn adopt_existing_smart_collection_target(
-    state: &ApiState,
-    adopt_id: i64,
-    name: &str,
-    collection_type: &str,
-    config: &VirtualLibraryConfig,
-    config_json: &Value,
-    overview: Option<&str>,
-) -> ApiResult<VirtualLibraryDto> {
-    let _sync_guard = lock_smart_collection_sync(adopt_id).await;
-    let ordered_version_ids =
-        evaluate_smart_collection_matched_ids(&state.inner, adopt_id, collection_type, config)
-            .await?;
-    let (overview_val, update_overview) = resolve_overview_update(overview);
-    emby_db::repo::smart_collections::create_adopted_atomic(
-        &state.db,
-        adopt_id,
-        name,
-        overview_val,
-        update_overview,
-        collection_type,
-        config_json,
-        &ordered_version_ids,
-    )
-    .await?;
-    state
-        .media_cache
-        .cache_media_resource_kind(adopt_id, MediaResourceKind::Collection);
-    state.media_cache.invalidate_media_read_cache().await;
-
-    reload_created_smart_collection_dto(state, adopt_id).await
-}
-
-async fn create_smart_collection_target(
-    state: &ApiState,
-    name: &str,
-    collection_type: &str,
-    config: &VirtualLibraryConfig,
-    overview: Option<&str>,
-    adopt_collection_id: Option<i64>,
-) -> ApiResult<VirtualLibraryDto> {
-    let config_json = serde_json::to_value(config).map_err(|error| {
-        ApiError::InternalError(format!(
-            "Failed to serialize smart collection config: {error}"
-        ))
-    })?;
-    if let Some(adopt_id) = adopt_collection_id {
-        return adopt_existing_smart_collection_target(
-            state,
-            adopt_id,
-            name,
-            collection_type,
-            config,
-            &config_json,
-            overview,
-        )
-        .await;
-    }
-
-    let collection_id = emby_db::repo::collections::insert(&state.db, name, None, true).await?;
-    state
-        .media_cache
-        .cache_media_resource_kind(collection_id, MediaResourceKind::Collection);
-    let sync_guard = lock_smart_collection_sync(collection_id).await;
-
-    let init_result: ApiResult<()> = async {
-        if let Some(ov) = overview.map(str::trim).filter(|s| !s.is_empty()) {
-            emby_db::repo::collections::update_manual_metadata(
-                &state.db,
-                collection_id,
-                None,
-                Some(ov),
-                true,
-                None,
-                None,
-            )
-            .await?;
-        }
-        emby_db::repo::smart_collections::upsert(
-            &state.db,
-            collection_id,
-            collection_type,
-            &config_json,
-            0,
-            None,
-        )
-        .await?;
-        let _ = sync_smart_collection_members_locked(
-            state,
-            collection_id,
-            collection_type,
-            config,
-            &sync_guard,
-        )
-        .await?;
-        Ok(())
-    }
-    .await;
-
-    if let Err(error) = init_result {
-        let _ = emby_db::repo::collections::delete(&state.db, collection_id).await;
-        state
-            .media_cache
-            .invalidate_media_resource_kind(collection_id);
-        state.media_cache.invalidate_media_read_cache().await;
-        return Err(error);
-    }
-
-    reload_created_smart_collection_dto(state, collection_id).await
-}
-
-async fn convert_virtual_library(
-    state: &ApiState,
-    source_id: i64,
-    name: &str,
-    collection_type: &str,
-    config: &VirtualLibraryConfig,
-    overview: Option<&str>,
-    adopt_id: Option<i64>,
-) -> ApiResult<VirtualLibraryDto> {
-    let destination = match adopt_id {
-        Some(id) => CollectionDestination::Adopt(id),
-        None => CollectionDestination::reserve(&state.db).await?,
-    };
-    let id = destination.id();
-    let _sync_guard = lock_smart_collection_sync(id).await;
-    let ordered_version_ids =
-        evaluate_smart_collection_matched_ids(&state.inner, id, collection_type, config).await?;
-    let config =
-        serde_json::to_value(config).map_err(|error| ApiError::InternalError(error.to_string()))?;
-    let (overview, update_overview) = resolve_overview_update(overview);
-    let deleted = LibraryAdminService::new(&state.db)
-        .convert(
-            source_id,
-            destination,
-            CollectionRule {
-                name,
-                overview,
-                update_overview,
-                collection_type,
-                config: &config,
-                ordered_version_ids: &ordered_version_ids,
+    let (name, collection_type, config) =
+        validate_upsert_fields(&body.name, &body.collection_type, &body.config)?;
+    validate_output_mode_config(output_mode, &config)?;
+    let output = match output_mode {
+        VirtualOutputModeDto::VirtualLibrary => RuleOutput::Library,
+        VirtualOutputModeDto::Collection => RuleOutput::Collection {
+            adopt: if matches!(existing, Some(ExistingRuleTarget::SmartCollection(_))) {
+                None
+            } else {
+                parse_optional_adopt_collection_id(body.adopt_collection_id.as_deref())?
             },
-        )
-        .await?;
-    state
-        .media_cache
-        .cache_media_resource_kind(id, MediaResourceKind::Collection);
-    state.library_removed(deleted).await;
-    reload_created_smart_collection_dto(state, id).await
-}
-
-async fn delete_smart_collection_target_locked(
-    state: &ApiState,
-    collection_id: i64,
-    _guard: &tokio::sync::OwnedMutexGuard<()>,
-) -> ApiResult<()> {
-    let removed_images = emby_db::repo::collections::delete(&state.db, collection_id).await?;
-    state
-        .media_cache
-        .invalidate_media_resource_kind(collection_id);
-    emby_app::image_store::remove_unreferenced_image_paths(state, &removed_images).await;
-    state.media_cache.invalidate_media_read_cache().await;
-    Ok(())
-}
-
-async fn update_virtual_library_in_place(
-    state: &ApiState,
-    existing: &LibraryRow,
-    name: &str,
-    collection_type: &str,
-    config: &VirtualLibraryConfig,
-) -> ApiResult<VirtualLibraryDto> {
-    let pool = &state.db;
-    let reloaded = emby_db::repo::libraries::update_virtual_library(
-        pool,
-        existing.id,
-        name,
-        collection_type,
-        config,
-    )
-    .await?;
-    state.invalidate_all_visible_library_ids().await;
-    state.media_cache.invalidate_media_read_cache().await;
-    let primary_tag = library_primary_image_tags(pool, &[reloaded.id])
-        .await?
-        .remove(&reloaded.id);
-    Ok(build_virtual_library_dto(&reloaded, config, primary_tag))
-}
-
-async fn update_smart_collection_in_place(
-    state: &ApiState,
-    collection_id: i64,
-    id_str: &str,
-    name: &str,
-    collection_type: &str,
-    config: &VirtualLibraryConfig,
-    overview: Option<&str>,
-) -> ApiResult<VirtualLibraryDto> {
-    let sync_guard = lock_smart_collection_sync(collection_id).await;
-    let existing = emby_db::repo::smart_collections::get_by_collection_id(&state.db, collection_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Smart collection {id_str} not found")))?;
-    parse_smart_collection_config(&existing.config)?;
-    let config_json = serde_json::to_value(config).map_err(|error| {
-        ApiError::InternalError(format!(
-            "Failed to serialize smart collection config: {error}"
-        ))
-    })?;
-    let (overview_val, update_overview) = resolve_overview_update(overview);
-    emby_db::repo::collections::update_manual_metadata(
-        &state.db,
-        collection_id,
-        Some(name),
-        overview_val,
-        update_overview,
-        None,
-        Some(true),
-    )
-    .await?;
-    emby_db::repo::smart_collections::upsert(
-        &state.db,
-        collection_id,
-        collection_type,
-        &config_json,
-        existing.matched_count,
-        existing.last_synced_at,
-    )
-    .await?;
-    let _ = sync_smart_collection_members_locked(
+        },
+    };
+    let input = RuleInput {
+        name: &name,
+        collection_type: &collection_type,
+        config: &config,
+        overview: resolve_overview_update(body.overview.as_deref()),
+    };
+    match smart_collections::execute(
         state,
-        collection_id,
-        collection_type,
-        config,
-        &sync_guard,
+        RuleAction::Save {
+            existing,
+            output,
+            input,
+        },
     )
-    .await?;
-
-    let reloaded = emby_db::repo::smart_collections::get_by_collection_id(&state.db, collection_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Smart collection {id_str} not found")))?;
-    let primary_tag = collection_primary_image_tags(state, &[collection_id])
-        .await?
-        .remove(&collection_id);
-    build_smart_collection_dto(&reloaded, primary_tag)
+    .await?
+    {
+        ExistingRuleTarget::SmartCollection(row) => smart_collection_dto(state, &row).await,
+        ExistingRuleTarget::VirtualLibrary(lib) => {
+            let tag = if matches!(existing, Some(ExistingRuleTarget::VirtualLibrary(_))) {
+                library_primary_image_tags(&state.db, &[lib.id])
+                    .await?
+                    .remove(&lib.id)
+            } else {
+                None
+            };
+            Ok(build_virtual_library_dto(&lib, &config, tag))
+        }
+    }
 }
 
 async fn list_virtual_libraries(
@@ -653,31 +396,12 @@ async fn create_virtual_library(
     require_admin(&auth)?;
     let output_mode =
         resolve_create_output_mode(body.output_mode, body.adopt_collection_id.as_deref());
-    let (name, collection_type, config) =
-        validate_upsert_fields(&body.name, &body.collection_type, &body.config)?;
-    validate_output_mode_config(output_mode, &config)?;
-    validate_source_libraries(&state.db, &config.source_library_ids).await?;
-
-    match output_mode {
-        VirtualOutputModeDto::VirtualLibrary => {
-            let dto =
-                create_virtual_library_target(&state, &name, &collection_type, &config).await?;
-            Ok((StatusCode::OK, Json(dto)))
-        }
-        VirtualOutputModeDto::Collection => {
-            let adopt_id = parse_optional_adopt_collection_id(body.adopt_collection_id.as_deref())?;
-            let dto = create_smart_collection_target(
-                &state,
-                &name,
-                &collection_type,
-                &config,
-                body.overview.as_deref(),
-                adopt_id,
-            )
-            .await?;
-            Ok((StatusCode::CREATED, Json(dto)))
-        }
-    }
+    let dto = save_rule(&state, None, output_mode, &body).await?;
+    let status = match output_mode {
+        VirtualOutputModeDto::VirtualLibrary => StatusCode::OK,
+        VirtualOutputModeDto::Collection => StatusCode::CREATED,
+    };
+    Ok((status, Json(dto)))
 }
 
 async fn update_virtual_library(
@@ -687,60 +411,11 @@ async fn update_virtual_library(
     Json(body): Json<UpsertVirtualLibraryRequest>,
 ) -> ApiResult<Json<VirtualLibraryDto>> {
     require_admin(&auth)?;
-    let existing = load_existing_rule_target(&state, &id_str).await?;
+    let existing = smart_collections::load(&state, rule_id(&id_str)?).await?;
     let output_mode = resolve_update_output_mode(body.output_mode, &existing);
-    let (name, collection_type, config) =
-        validate_upsert_fields(&body.name, &body.collection_type, &body.config)?;
-    if let ExistingRuleTarget::VirtualLibrary(ref lib) = existing
-        && lib
-            .virtual_library_config()?
-            .is_some_and(|cfg| cfg.mode == VirtualLibraryMode::ExternalList)
-    {
-        return Err(ApiError::ValidationError(
-            "外部榜单驱动的虚拟媒体库请通过 /Linlang/ExternalLists 接口管理".into(),
-        ));
-    }
-    validate_output_mode_config(output_mode, &config)?;
-    validate_source_libraries(&state.db, &config.source_library_ids).await?;
-
-    let dto = match (existing, output_mode) {
-        (ExistingRuleTarget::VirtualLibrary(lib), VirtualOutputModeDto::VirtualLibrary) => {
-            update_virtual_library_in_place(&state, &lib, &name, &collection_type, &config).await?
-        }
-        (ExistingRuleTarget::SmartCollection(sc), VirtualOutputModeDto::Collection) => {
-            update_smart_collection_in_place(
-                &state,
-                sc.collection_id,
-                &id_str,
-                &name,
-                &collection_type,
-                &config,
-                body.overview.as_deref(),
-            )
-            .await?
-        }
-        (ExistingRuleTarget::VirtualLibrary(lib), VirtualOutputModeDto::Collection) => {
-            let adopt_id = parse_optional_adopt_collection_id(body.adopt_collection_id.as_deref())?;
-            convert_virtual_library(
-                &state,
-                lib.id,
-                &name,
-                &collection_type,
-                &config,
-                body.overview.as_deref(),
-                adopt_id,
-            )
-            .await?
-        }
-        (ExistingRuleTarget::SmartCollection(sc), VirtualOutputModeDto::VirtualLibrary) => {
-            let sync_guard = lock_smart_collection_sync(sc.collection_id).await;
-            let created =
-                create_virtual_library_target(&state, &name, &collection_type, &config).await?;
-            delete_smart_collection_target_locked(&state, sc.collection_id, &sync_guard).await?;
-            created
-        }
-    };
-    Ok(Json(dto))
+    Ok(Json(
+        save_rule(&state, Some(&existing), output_mode, &body).await?,
+    ))
 }
 
 async fn delete_virtual_library(
@@ -749,19 +424,7 @@ async fn delete_virtual_library(
     Path(id_str): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
-    let existing = load_existing_rule_target(&state, &id_str).await?;
-    match existing {
-        ExistingRuleTarget::VirtualLibrary(lib) => {
-            let deleted = LibraryAdminService::new(&state.db)
-                .delete(lib.id, LibraryDeleteIntent::VirtualLibrary)
-                .await?;
-            state.library_removed(deleted).await;
-        }
-        ExistingRuleTarget::SmartCollection(sc) => {
-            let sync_guard = lock_smart_collection_sync(sc.collection_id).await;
-            delete_smart_collection_target_locked(&state, sc.collection_id, &sync_guard).await?;
-        }
-    }
+    smart_collections::execute(&state, RuleAction::Delete(rule_id(&id_str)?)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -771,39 +434,15 @@ async fn sync_smart_collection_handler(
     Path(id_str): Path<String>,
 ) -> ApiResult<Json<SmartCollectionSyncResponse>> {
     require_admin(&auth)?;
-    let existing = load_existing_rule_target(&state, &id_str).await?;
-    let sc = match existing {
-        ExistingRuleTarget::VirtualLibrary(_) => {
-            return Err(ApiError::ValidationError(
-                "虚拟媒体库在读取时实时计算，无需手动同步；仅智能合集（BoxSet）支持手动同步".into(),
-            ));
-        }
-        ExistingRuleTarget::SmartCollection(sc) => sc,
+    let ExistingRuleTarget::SmartCollection(row) =
+        smart_collections::execute(&state, RuleAction::Sync(rule_id(&id_str)?)).await?
+    else {
+        return Err(ApiError::InternalError(
+            "Unexpected library output for collection sync".into(),
+        ));
     };
-
-    let sync_guard = lock_smart_collection_sync(sc.collection_id).await;
-    let current =
-        emby_db::repo::smart_collections::get_by_collection_id(&state.db, sc.collection_id)
-            .await?
-            .ok_or_else(|| ApiError::NotFound(format!("Smart collection {id_str} not found")))?;
-    let config = parse_smart_collection_config(&current.config)?;
-    let synced_items = sync_smart_collection_members_locked(
-        &state,
-        current.collection_id,
-        &current.collection_type,
-        &config,
-        &sync_guard,
-    )
-    .await?;
-
-    let updated =
-        emby_db::repo::smart_collections::get_by_collection_id(&state.db, sc.collection_id)
-            .await?
-            .ok_or_else(|| ApiError::NotFound(format!("Smart collection {id_str} not found")))?;
-    let primary_tag = collection_primary_image_tags(&state, &[updated.collection_id])
-        .await?
-        .remove(&updated.collection_id);
-    let item = build_smart_collection_dto(&updated, primary_tag)?;
+    let synced_items = row.matched_count;
+    let item = smart_collection_dto(&state, &row).await?;
     Ok(Json(SmartCollectionSyncResponse { item, synced_items }))
 }
 

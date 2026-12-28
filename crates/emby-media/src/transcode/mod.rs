@@ -62,8 +62,8 @@ fn caller_mismatch(
     caller_device_id: &str,
 ) -> bool {
     let device_differs = !owner_device_id.is_empty() && owner_device_id != caller_device_id;
-    let user_differs = !caller_user_id.is_nil()
-        && owner_user_id.is_some_and(|owner_uid| owner_uid != caller_user_id);
+    // A nil API-key identity is a caller in its own right, never a wildcard.
+    let user_differs = owner_user_id.unwrap_or_else(Uuid::nil) != caller_user_id;
     device_differs || user_differs
 }
 
@@ -147,7 +147,7 @@ struct HlsAccessContext {
     user_id: String,
     requested_item_id: String,
     media_source_id: Option<String>,
-    catalog_epoch: u64,
+    catalog_epoch: AtomicU64,
     access_epoch: AtomicU64,
 }
 
@@ -164,16 +164,22 @@ impl HlsAccessContext {
             user_id,
             requested_item_id: meta.requested_item_id,
             media_source_id: meta.media_source_id,
-            catalog_epoch: meta.catalog_epoch,
+            catalog_epoch: AtomicU64::new(meta.catalog_epoch),
             access_epoch: AtomicU64::new(meta.access_epoch),
         })
+    }
+
+    fn refresh_epochs(&self, access: u64, catalog: u64) {
+        // A slower validation must not roll back a newer one.
+        self.access_epoch.fetch_max(access, Ordering::AcqRel);
+        self.catalog_epoch.fetch_max(catalog, Ordering::AcqRel);
     }
 
     fn request_snapshot(&self) -> HlsRequestMetadata {
         HlsRequestMetadata {
             requested_item_id: self.requested_item_id.clone(),
             media_source_id: self.media_source_id.clone(),
-            catalog_epoch: self.catalog_epoch,
+            catalog_epoch: self.catalog_epoch.load(Ordering::Acquire),
             access_epoch: self.access_epoch.load(Ordering::Acquire),
         }
     }
@@ -181,7 +187,7 @@ impl HlsAccessContext {
     fn matches(&self, meta: &HlsRequestMetadata) -> bool {
         self.requested_item_id == meta.requested_item_id
             && self.media_source_id == meta.media_source_id
-            && self.catalog_epoch == meta.catalog_epoch
+            && self.catalog_epoch.load(Ordering::Acquire) == meta.catalog_epoch
             && self.access_epoch.load(Ordering::Acquire) == meta.access_epoch
     }
 }
@@ -230,10 +236,10 @@ impl Stream for DirectTranscodeStream {
     }
 }
 
-/// Ownership metadata for a tracked HLS segment used when `access_epoch`
-/// advances and the HTTP route must revalidate DB ACL and playback policy.
+/// Owner and generation captured before a catalog or ACL revalidation.
 #[derive(Debug, Clone)]
 pub struct HlsSegmentOwnerMeta {
+    generation: Uuid,
     pub storage_id: String,
     pub session_id: String,
     pub item_id: String,
@@ -255,8 +261,9 @@ struct HlsSessionInfo {
 }
 
 impl HlsSessionInfo {
-    fn handle(&self) -> HlsSessionHandle {
+    fn handle(&self, plan: &PlaybackPlan) -> HlsSessionHandle {
         HlsSessionHandle {
+            hardware: plan.hardware.is_some(),
             playlist_path: self.playlist_path.clone(),
             exit_rx: self.exit_tx.subscribe(),
             exit_failed: Arc::clone(&self.exit_failed),
@@ -276,6 +283,8 @@ impl HlsSessionInfo {
 /// so callers waiting for the playlist fail fast instead of polling until timeout.
 #[derive(Debug, Clone)]
 pub struct HlsSessionHandle {
+    // A refresh may request hardware but reuse a software or audio-only plan.
+    hardware: bool,
     pub playlist_path: PathBuf,
     pub exit_rx: watch::Receiver<bool>,
     /// Set to `true` before `exit_rx` flips when FFmpeg exits non-zero without

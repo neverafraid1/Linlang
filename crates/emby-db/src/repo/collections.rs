@@ -1,6 +1,6 @@
 //! Repository for collections and collection_items tables.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::error::{DbError, DbResult};
 use sea_orm::{
@@ -308,6 +308,10 @@ pub(crate) async fn resolve_ordered_unique_keys_orm(
     item_ids: &[i64],
 ) -> DbResult<Vec<String>> {
     let key_map = resolve_version_data_keys_locked_orm(tx, item_ids).await?;
+    Ok(ordered_unique_keys(item_ids, &key_map))
+}
+
+fn ordered_unique_keys(item_ids: &[i64], key_map: &HashMap<i64, String>) -> Vec<String> {
     let mut keys = Vec::with_capacity(item_ids.len());
     let mut seen = HashSet::with_capacity(item_ids.len());
     for item_id in item_ids {
@@ -317,7 +321,7 @@ pub(crate) async fn resolve_ordered_unique_keys_orm(
             keys.push(key.clone());
         }
     }
-    Ok(keys)
+    keys
 }
 
 pub async fn insert_with_items(
@@ -543,7 +547,7 @@ pub async fn lock_adoptable_global_collection_tx(
     lock_adoptable_global_collection_orm(tx.conn(), collection_id).await
 }
 
-pub(crate) async fn lock_adoptable_global_collection_orm(
+pub(crate) async fn lock_global_collection_orm(
     tx: &DatabaseTransaction,
     collection_id: i64,
 ) -> DbResult<CollectionRow> {
@@ -561,6 +565,14 @@ pub(crate) async fn lock_adoptable_global_collection_orm(
             "仅支持接管全局共享合集，不支持接管个人私有合集".into(),
         ));
     }
+    Ok(existing_col)
+}
+
+pub(crate) async fn lock_adoptable_global_collection_orm(
+    tx: &DatabaseTransaction,
+    collection_id: i64,
+) -> DbResult<CollectionRow> {
+    let existing_col = lock_global_collection_orm(tx, collection_id).await?;
     if is_collection_managed_orm(tx, collection_id).await? {
         return Err(DbError::ValidationError(
             "该合集已绑定智能编排规则或外部榜单".into(),
@@ -824,9 +836,9 @@ async fn append_locked_items(
     tx: &DatabaseTransaction,
     collection_id: i64,
     data_keys: &[String],
-) -> DbResult<()> {
+) -> DbResult<bool> {
     if data_keys.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     // arch-guard: allow-raw-sql(PostgreSQL UNNEST WITH ORDINALITY and writable CTE touch the parent only for new keys)
     let stmt = Statement::from_sql_and_values(
@@ -841,47 +853,111 @@ async fn append_locked_items(
                RETURNING 1
            )
            UPDATE collections SET date_modified = NOW()
-           WHERE id = $1 AND date_modified IS DISTINCT FROM NOW()
-             AND EXISTS (SELECT 1 FROM added)"#,
+           WHERE id = $1 AND EXISTS (SELECT 1 FROM added)"#,
         [collection_id.into(), data_keys.to_vec().into()],
     );
-    tx.execute_raw(stmt).await.map_err(orm_err)?;
-    Ok(())
+    Ok(tx.execute_raw(stmt).await.map_err(orm_err)?.rows_affected() != 0)
 }
 
-pub async fn add_items(pool: &PgPool, collection_id: i64, item_ids: &[i64]) -> DbResult<()> {
-    if item_ids.is_empty() {
-        return Ok(());
-    }
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    // Tier 2a/2c before Tier 3b. Serialize MAX(sort_order) per collection.
-    let data_keys = resolve_ordered_unique_keys_orm(&tx, item_ids).await?;
-    if !data_keys.is_empty() {
-        lock_collection_orm(&tx, collection_id).await?;
-        append_locked_items(&tx, collection_id, &data_keys).await?;
-    }
-    tx.commit().await.map_err(orm_err)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MembershipAction {
+    Add,
+    Remove,
+    Replace,
 }
 
-pub async fn remove_items(pool: &PgPool, collection_id: i64, item_ids: &[i64]) -> DbResult<()> {
-    if item_ids.is_empty() {
-        return Ok(());
+impl MembershipAction {
+    fn resolve_keys(self, item_ids: &[i64], keys: &HashMap<i64, String>) -> DbResult<Vec<String>> {
+        // A version disappearing during replacement must not turn the request
+        // into an implicit clear, or drop unrelated existing members.
+        if self == Self::Replace
+            && let Some(id) = item_ids.iter().find(|id| !keys.contains_key(*id))
+        {
+            return Err(DbError::NotFound(format!("Item {id} not found")));
+        }
+        Ok(ordered_unique_keys(item_ids, keys))
+    }
+}
+
+pub async fn add_items(pool: &PgPool, collection_id: i64, item_ids: &[i64]) -> DbResult<bool> {
+    change_members(pool, collection_id, item_ids, MembershipAction::Add)
+        .await
+        .map(|(changed, _)| changed)
+}
+
+pub async fn remove_items(pool: &PgPool, collection_id: i64, item_ids: &[i64]) -> DbResult<bool> {
+    change_members(pool, collection_id, item_ids, MembershipAction::Remove)
+        .await
+        .map(|(changed, _)| changed)
+}
+
+/// An explicit empty replacement clears all members. Managed refreshes use
+/// replace_locked_collection_items_orm after checking their own binding.
+pub async fn replace_items_ordered(
+    pool: &PgPool,
+    collection_id: i64,
+    item_ids: &[i64],
+) -> DbResult<usize> {
+    change_members(pool, collection_id, item_ids, MembershipAction::Replace)
+        .await
+        .map(|(_, count)| count)
+}
+
+async fn change_members(
+    pool: &PgPool,
+    collection_id: i64,
+    item_ids: &[i64],
+    action: MembershipAction,
+) -> DbResult<(bool, usize)> {
+    if item_ids.is_empty() && action != MembershipAction::Replace {
+        return Ok((false, 0));
     }
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let data_keys = resolve_ordered_unique_keys_orm(&tx, item_ids).await?;
+    // Tier 2a -> 2c -> 3b. Recheck management in a separate statement after
+    // FOR UPDATE so adoption committed while waiting is visible.
+    let keys = resolve_version_data_keys_locked_orm(&tx, item_ids).await?;
+    let data_keys = action.resolve_keys(item_ids, &keys)?;
+    if lock_collection_orm(&tx, collection_id).await?.is_none() {
+        return Err(DbError::NotFound(format!(
+            "Collection {collection_id} not found"
+        )));
+    }
+    if is_collection_managed_orm(&tx, collection_id).await? {
+        return Err(DbError::Conflict(
+            "托管合集的成员请通过智能编排规则或外部榜单管理".into(),
+        ));
+    }
+    let count = data_keys.len();
+    let changed = match action {
+        MembershipAction::Add => append_locked_items(&tx, collection_id, &data_keys).await?,
+        MembershipAction::Remove => remove_locked_items(&tx, collection_id, data_keys).await?,
+        MembershipAction::Replace => {
+            replace_locked_collection_items_orm(&tx, collection_id, &data_keys).await?;
+            true
+        }
+    };
+    tx.commit().await.map_err(orm_err)?;
+    Ok((changed, count))
+}
+
+async fn remove_locked_items(
+    tx: &DatabaseTransaction,
+    collection_id: i64,
+    data_keys: Vec<String>,
+) -> DbResult<bool> {
     if !data_keys.is_empty() {
-        lock_collection_orm(&tx, collection_id).await?;
         let removed = CollectionItems::delete_many()
             .filter(ItemCol::CollectionId.eq(collection_id))
             .filter(col_eq_any(ItemCol::DataKey, data_keys))
-            .exec(&tx)
+            .exec(tx)
             .await
             .map_err(orm_err)?;
         if removed.rows_affected > 0 {
-            touch_locked_collection(&tx, collection_id).await?;
+            touch_locked_collection(tx, collection_id).await?;
+            return Ok(true);
         }
     }
-    tx.commit().await.map_err(orm_err)
+    Ok(false)
 }
 
 async fn touch_locked_collection(tx: &DatabaseTransaction, id: i64) -> DbResult<()> {
@@ -913,39 +989,10 @@ pub(crate) async fn replace_locked_collection_items_orm(
         touch_locked_collection(tx, collection_id).await
     } else {
         // With no existing members, append starts at zero and touches the parent.
-        append_locked_items(tx, collection_id, data_keys).await
+        append_locked_items(tx, collection_id, data_keys)
+            .await
+            .map(|_| ())
     }
-}
-
-/// Atomically replace all members of a collection with `item_ids` in exact
-/// order (deduplicating by resolved `user_data_key`), updating
-/// `collections.date_modified` and returning the number of inserted entries.
-pub async fn replace_items_ordered(
-    pool: &PgPool,
-    collection_id: i64,
-    item_ids: &[i64],
-) -> DbResult<usize> {
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let Some(count) = replace_items_ordered_orm(&tx, collection_id, item_ids).await? else {
-        tx.rollback().await.map_err(orm_err)?;
-        return Ok(0);
-    };
-    tx.commit().await.map_err(orm_err)?;
-    Ok(count)
-}
-
-pub(crate) async fn replace_items_ordered_orm(
-    tx: &DatabaseTransaction,
-    collection_id: i64,
-    item_ids: &[i64],
-) -> DbResult<Option<usize>> {
-    // Acquire Tier 2a -> Tier 2c shared locks BEFORE Tier 3b collection lock.
-    let data_keys = resolve_ordered_unique_keys_orm(tx, item_ids).await?;
-    if lock_collection_orm(tx, collection_id).await?.is_none() {
-        return Ok(None);
-    }
-    replace_locked_collection_items_orm(tx, collection_id, &data_keys).await?;
-    Ok(Some(data_keys.len()))
 }
 
 pub struct CollectionBrowseQuery<'a> {
@@ -1332,6 +1379,12 @@ pub async fn upsert_tmdb_collection(
         .await
         .map_err(orm_err)?;
     let (collection_id, created) = if let Some(id) = existing_id {
+        // A global TMDB BoxSet can be adopted without losing its provider
+        // identity. Once adopted, only the rule or list may change membership.
+        if is_collection_managed_orm(&tx, id).await? {
+            tx.commit().await.map_err(orm_err)?;
+            return Ok((id, false));
+        }
         (id, false)
     } else {
         let result = Collections::insert(collections::ActiveModel {
@@ -1347,4 +1400,28 @@ pub async fn upsert_tmdb_collection(
     append_locked_items(&tx, collection_id, &data_keys).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok((collection_id, created))
+}
+
+#[cfg(test)]
+mod membership_tests {
+    use super::*;
+
+    #[test]
+    fn replacement_requires_all_versions_but_can_clear_explicitly() {
+        let keys = HashMap::from([
+            (1, "a".to_owned()),
+            (2, "a".to_owned()),
+            (3, "b".to_owned()),
+        ]);
+        let replace = MembershipAction::Replace;
+        assert!(replace.resolve_keys(&[], &keys).unwrap().is_empty());
+        assert!(matches!(
+            replace.resolve_keys(&[1, 4], &keys),
+            Err(DbError::NotFound(_))
+        ));
+        assert_eq!(replace.resolve_keys(&[3, 2, 1], &keys).unwrap(), ["b", "a"]);
+        for action in [MembershipAction::Add, MembershipAction::Remove] {
+            assert_eq!(action.resolve_keys(&[2, 4, 1], &keys).unwrap(), ["a"]);
+        }
+    }
 }

@@ -204,13 +204,18 @@ async fn user_insert_policy_revocation_logout_and_delete_are_atomic() {
     )
     .await
     .unwrap();
+    let device_id = format!("login-{user_id}");
+    let user = emby_db::repo::users::get_by_id(&pool, user_id)
+        .await
+        .unwrap()
+        .unwrap();
     let session_1 = format!("sess-1-{}", uuid::Uuid::new_v4().simple());
     let token_1 = format!("tok-1-{}", uuid::Uuid::new_v4().simple());
     emby_db::repo::sessions::upsert_with_access_token(
         &pool,
         &session_1,
         Some(user_id),
-        "dev-1",
+        &device_id,
         None,
         None,
         None,
@@ -228,9 +233,57 @@ async fn user_insert_policy_revocation_logout_and_delete_are_atomic() {
             .is_some()
     );
 
-    emby_db::repo::sessions::logout_by_access_token(&pool, &token_1)
+    let reused = emby_db::repo::sessions::login(&pool, &user, &device_id, None, None, None, None)
         .await
         .unwrap();
+    assert_eq!(reused.0, session_1);
+    assert_eq!(reused.1, token_1);
+
+    // Hold T until logout owns S and is waiting for T. A second login must
+    // wait on S before reading any token, then see the committed logout.
+    let mut barrier = pool.begin().await.unwrap();
+    let blocker: i32 = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM session_access_tokens WHERE token = $1 FOR UPDATE",
+    )
+    .bind(&token_1)
+    .fetch_one(&mut *barrier)
+    .await
+    .unwrap();
+    let logout = tokio::spawn({
+        let pool = pool.clone();
+        let token = token_1.clone();
+        async move { emby_db::repo::sessions::logout_by_access_token(&pool, &token).await }
+    });
+    let (logout_pid, _) = crate::common::wait_for_blocked_query(&mut barrier, blocker)
+        .await
+        .unwrap();
+    let login = tokio::spawn({
+        let pool = pool.clone();
+        let device_id = device_id.clone();
+        async move {
+            emby_db::repo::sessions::login(&pool, &user, &device_id, None, None, None, None).await
+        }
+    });
+    let (_, waiting) = crate::common::wait_for_blocked_query(&mut barrier, logout_pid)
+        .await
+        .unwrap();
+    assert!(
+        waiting.contains("FOR UPDATE") && waiting.contains("sessions"),
+        "{waiting}"
+    );
+    barrier.commit().await.unwrap();
+    logout.await.unwrap().unwrap();
+    let (new_id, new_token, _) = login.await.unwrap().unwrap();
+    assert_ne!(new_id, session_1);
+    assert_ne!(new_token, token_1);
+    assert_eq!(
+        emby_db::repo::sessions::get_by_token(&pool, &new_token)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        new_id
+    );
     assert!(
         emby_db::repo::sessions::get_by_token(&pool, &token_1)
             .await
@@ -276,6 +329,16 @@ async fn user_insert_policy_revocation_logout_and_delete_are_atomic() {
             .unwrap()
             .is_none()
     );
+    assert!(
+        emby_db::repo::sessions::get_by_token(&pool, &new_token)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    emby_db::repo::devices::delete_with_sessions(&pool, &device_id)
+        .await
+        .unwrap();
 
     // Attach a user image and verify user deletion cleans the user_images row.
     emby_db::repo::images::upsert_user_image(
@@ -382,6 +445,61 @@ async fn test_auth_policy_disabled_sync_public_user_id_login_and_device_rejectio
         .await
         .unwrap();
     let admin_token = admin_login["AccessToken"].as_str().unwrap().to_string();
+
+    // A malformed persisted preference is a response prerequisite for both
+    // operations. Neither may provision an account or session on a 500.
+    let original_preferences = {
+        let mut runtime = app.state.runtime_config.write().await;
+        let original = runtime.playback_track_preferences.clone();
+        assert!(
+            runtime
+                .apply_setting("playback_track_preferences", Some("{}"))
+                .is_err()
+        );
+        original
+    };
+    let rejected_name = format!("auth-rejected-{suffix}");
+    let rejected = app
+        .post_auth("/Users/New", &admin_token)
+        .json(&serde_json::json!({ "Name": rejected_name }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 500);
+    assert!(
+        !emby_db::repo::users::name_exists(&pool, &rejected_name)
+            .await
+            .unwrap()
+    );
+    let blocked_device = format!("auth-rejected-device-{suffix}");
+    let rejected_login = app
+        .post("/Users/AuthenticateByName")
+        .header(
+            "X-Emby-Authorization",
+            format!(r#"MediaBrowser Client="Test", Device="Test", DeviceId="{blocked_device}", Version="1.0""#),
+        )
+        .json(&serde_json::json!({ "Username": alice_name, "Pw": "" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected_login.status(), 500);
+    let alice = emby_db::repo::users::get_by_id(&pool, alice_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(alice.last_login_at.is_none());
+    assert!(alice.policy.get("AuthenticationProviderId").is_none());
+    assert!(
+        emby_db::repo::sessions::get_active_by_user_and_device(&pool, alice_id, &blocked_device)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    app.state
+        .runtime_config
+        .write()
+        .await
+        .playback_track_preferences = original_preferences;
 
     // 1. Disable Alice via Policy, then re-enable via partial policy omitting IsDisabled.
     let resp = app
@@ -828,6 +946,68 @@ async fn test_last_active_administrator_cannot_be_deleted_demoted_or_disabled() 
                 .await
                 .unwrap();
             assert_eq!(del_demoted.status(), 204);
+
+            // Inject an audit failure in this disposable database only. The
+            // deletion commits first, so a cached administrator must already
+            // have lost access by the time we report the audit failure.
+            let (removed_id, removed_token, _) = app
+                .create_and_login_user(&pool, "deleted-admin", true)
+                .await;
+            // A session-write failure must roll back the credential update,
+            // token removal and, during recovery, consumption of the PIN.
+            sqlx::query(
+                "ALTER TABLE sessions ADD CONSTRAINT fail_session_revoke CHECK (is_active) NOT VALID",
+            ).execute(&pool).await.unwrap();
+            let failed_change = app
+                .post_auth(&format!("/Users/{removed_id}/Password"), &api_key)
+                .json(&serde_json::json!({ "NewPw": "not-committed" }))
+                .send().await.unwrap();
+            assert_eq!(failed_change.status(), 500);
+            assert!(emby_db::repo::users::get_by_id(&pool, removed_id)
+                .await.unwrap().unwrap().password_hash.is_empty());
+            assert!(emby_db::repo::sessions::get_by_token(&pool, &removed_token)
+                .await.unwrap().unwrap().is_active);
+            let pin_key = "forgot_password_pin";
+            emby_db::repo::settings::set(&pool, pin_key, "single-use").await.unwrap();
+            let failed_reset = emby_db::repo::users::redeem_password_reset_pin_state(&pool, |_| {
+                Ok::<_, emby_db::DbError>(emby_db::repo::users::PasswordResetRedeemDecision::ClearPasswords(vec![removed_id]))
+            }).await;
+            assert!(failed_reset.is_err());
+            assert_eq!(emby_db::repo::settings::get(&pool, pin_key).await.unwrap().as_deref(), Some("single-use"));
+            sqlx::query("ALTER TABLE sessions DROP CONSTRAINT fail_session_revoke")
+                .execute(&pool).await.unwrap();
+            assert_eq!(
+                app.get_auth("/Auth/Keys", &removed_token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
+            assert!(app.state.session_cache.cached_session(&removed_token).await.is_some());
+            sqlx::query(
+                "ALTER TABLE activity_log ADD CONSTRAINT fail_delete_audit \
+                 CHECK (type <> 'user.deleted') NOT VALID",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            let failed_audit = app
+                .delete_auth(&format!("/Users/{removed_id}"), &api_key)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(failed_audit.status(), 500);
+            assert!(emby_db::repo::users::get_by_id(&pool, removed_id).await.unwrap().is_none());
+            assert!(app.state.session_cache.cached_session(&removed_token).await.is_none());
+            assert_eq!(
+                app.get_auth("/Auth/Keys", &removed_token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                401
+            );
 
             pool.close().await;
             drop(app);

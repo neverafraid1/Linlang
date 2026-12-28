@@ -133,64 +133,19 @@ pub(super) async fn create_login_session(
     user: &emby_db::models::UserRow,
     device: LoginDeviceInfo,
 ) -> ApiResult<(String, String, LoginDeviceInfo, i64)> {
-    if device.device_id != "unknown" {
-        let device_options = match device.remote_end_point.as_deref() {
-            Some(ip) => json!({ "IpAddress": ip }),
-            None => json!({}),
-        };
-        emby_db::repo::devices::upsert_activity(
-            &state.db,
-            &device.device_id,
-            device.device_name.as_deref(),
-            device.client_name.as_deref(),
-            device.version.as_deref(),
-            user.id,
-            &user.name,
-            &device_options,
-        )
-        .await?;
-    }
-
-    let existing_session = if device.device_id == "unknown" {
-        None
-    } else {
-        emby_db::repo::sessions::get_active_by_user_and_device(
-            &state.db,
-            user.id,
-            &device.device_id,
-        )
-        .await?
-    };
-    let session_id = existing_session
-        .as_ref()
-        .map(|session| session.id.clone())
-        .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
-    let token = match existing_session {
-        Some(session) => emby_db::repo::sessions::access_token_for_session(&state.db, &session.id)
-            .await?
-            .unwrap_or_else(|| Uuid::new_v4().simple().to_string()),
-        None => Uuid::new_v4().simple().to_string(),
-    };
-    let internal_device_id =
-        emby_db::repo::devices::internal_id_by_reported_id(&state.db, &device.device_id)
-            .await?
-            .unwrap_or_else(|| stable_internal_device_id(&device.device_id));
-
-    emby_db::repo::sessions::upsert_with_access_token(
+    let (session_id, token, internal_device_id) = emby_db::repo::sessions::login(
         &state.db,
-        &session_id,
-        Some(user.id),
+        user,
         &device.device_id,
         device.device_name.as_deref(),
         device.client_name.as_deref(),
         device.version.as_deref(),
-        device.version.as_deref(),
         device.remote_end_point.as_deref(),
-        &json!({}),
-        &token,
     )
     .await?;
 
+    let internal_device_id =
+        internal_device_id.unwrap_or_else(|| stable_internal_device_id(&device.device_id));
     Ok((token, session_id, device, internal_device_id))
 }
 
@@ -236,22 +191,6 @@ pub(super) fn login_session_info_json(
         "SupportedCommands": [],
         "SupportsRemoteControl": false
     })
-}
-
-pub(super) async fn authentication_result_json(
-    state: &ApiState,
-    row: &emby_db::models::UserRow,
-    token: &str,
-    session_id: &str,
-    internal_device_id: i64,
-    device: &LoginDeviceInfo,
-) -> ApiResult<Value> {
-    Ok(json!({
-        "User": user_row_to_emby_json_with_state(state, row, true).await?,
-        "SessionInfo": login_session_info_json(state, row, session_id, internal_device_id, device),
-        "AccessToken": token,
-        "ServerId": state.config.server_id.clone()
-    }))
 }
 
 pub(super) async fn ensure_default_authentication_provider(
@@ -430,8 +369,13 @@ async fn complete_user_authentication(
     // Re-validate user & device access strictly against the fresh post-Argon2 row.
     verify_post_password_login_access(state, &row, &device, rate_limit_ip, account_key).await?;
 
+    let fields = UserFields::private(state).await?;
+    let images = user_primary_images(state, &[row.id]).await?;
     let authentication_provider_updated =
         ensure_default_authentication_provider(state, &mut row, auth_epoch).await?;
+    if row.password_hash != verified_password_hash {
+        return Err(ApiError::Unauthorized(invalid_password_message.into()));
+    }
     if authentication_provider_updated {
         verify_post_password_login_access(state, &row, &device, rate_limit_ip, account_key).await?;
     }
@@ -490,7 +434,6 @@ async fn complete_user_authentication(
             .await;
     }
 
-    emby_db::repo::users::touch_login(&state.db, row.id).await?;
     state
         .activity_log()
         .record_user_authenticated(
@@ -522,15 +465,12 @@ async fn complete_user_authentication(
         state.emit_user_change(UserWebhookKind::PolicyUpdated, row.id, row.name.clone());
     }
 
-    authentication_result_json(
-        state,
-        &row,
-        &token,
-        &session_id,
-        internal_device_id,
-        &device,
-    )
-    .await
+    Ok(json!({
+        "User": user_row_to_emby_json(&row, &state.config.server_id, &fields, images.get(&row.id)),
+        "SessionInfo": login_session_info_json(state, &row, &session_id, internal_device_id, &device),
+        "AccessToken": token,
+        "ServerId": state.config.server_id.clone()
+    }))
 }
 
 pub(super) async fn authenticate_by_name(
@@ -591,9 +531,14 @@ pub(super) async fn logout(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<impl IntoResponse> {
-    emby_db::repo::sessions::logout_by_access_token(&state.db, &auth.token).await?;
-    state.session_cache.remove_cached_session(&auth.token).await;
-    Ok(StatusCode::NO_CONTENT)
+    complete_authorization_change(state.jobs.track_active_job(), async move {
+        let result = emby_db::repo::sessions::logout_by_access_token(&state.db, &auth.token).await;
+        state.invalidate_active_sessions_snapshot();
+        state.session_cache.remove_cached_session(&auth.token).await;
+        result?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 /// POST /Users/{user_id}/Authenticate — 通过 user_id 认证（与 AuthenticateByName 等价）

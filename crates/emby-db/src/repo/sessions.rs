@@ -1,12 +1,12 @@
 //! Repository for `sessions` and `session_access_tokens` tables.
 
-use crate::error::DbResult;
+use crate::error::{DbError, DbResult};
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveValue::Set,
-    ColumnTrait, Condition, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, JoinType,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, JoinType,
     QueryFilter, QueryOrder, QuerySelect, RelationTrait, Statement, TransactionTrait,
-    sea_query::{Expr, OnConflict, Query},
+    sea_query::{Expr, LockType, OnConflict, Query},
 };
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
@@ -21,7 +21,8 @@ use crate::{
         users,
     },
     models::SessionRow,
-    orm::{col_eq_any, fetch_all, orm_db, orm_err},
+    orm::{col_eq_any, orm_db, orm_err},
+    repo::locks::lock_id_exists,
 };
 
 fn model_to_row(m: Model) -> SessionRow {
@@ -227,6 +228,168 @@ pub async fn insert(
     .await
 }
 
+/// A mutation always acquires its parent (when needed), then session rows
+/// in primary-key order, then tokens. Reading a token for lookup is not a lock.
+enum SessionAction<'a> {
+    Login {
+        user: Uuid,
+        device: &'a str,
+    },
+    Logout(&'a str),
+    Revoke {
+        user: Uuid,
+        keep: Option<&'a str>,
+        allowed_devices: Option<&'a [String]>,
+    },
+    DeleteDevice(&'a str),
+}
+
+async fn lock_user(tx: &DatabaseTransaction, id: Uuid) -> DbResult<()> {
+    if !lock_id_exists(tx, users::Entity, users::Column::Id, id, LockType::Update).await? {
+        return Err(DbError::NotFound(format!("User {id} not found")));
+    }
+    Ok(())
+}
+
+async fn lock_sessions(
+    tx: &DatabaseTransaction,
+    action: SessionAction<'_>,
+) -> DbResult<Vec<String>> {
+    let query = Sessions::find().select_only().column(Column::Id);
+    let query = match action {
+        SessionAction::Login { user, device } => {
+            if device == "unknown" {
+                return Ok(Vec::new());
+            }
+            query
+                .filter(Column::UserId.eq(user))
+                .filter(Column::DeviceId.eq(device))
+                .filter(session_is_active_expr())
+                .order_by_desc(Column::LastActivityDate)
+                .limit(1)
+        }
+        SessionAction::Logout(token) => {
+            let id = SessionAccessTokens::find_by_id(token)
+                .select_only()
+                .column(TokenColumn::SessionId)
+                .into_tuple::<String>()
+                .one(tx)
+                .await
+                .map_err(orm_err)?;
+            let Some(id) = id else {
+                return Ok(Vec::new());
+            };
+            query.filter(Column::Id.eq(id))
+        }
+        SessionAction::Revoke {
+            user,
+            keep,
+            allowed_devices,
+        } => {
+            let mut query = query.filter(Column::UserId.eq(user));
+            if let Some(id) = keep {
+                query = query.filter(Column::Id.ne(id));
+            }
+            if let Some(devices) = allowed_devices
+                && !devices.is_empty()
+            {
+                query = query.filter(Column::DeviceId.is_not_in(devices.to_vec()));
+            }
+            query
+        }
+        SessionAction::DeleteDevice(device) => query.filter(Column::DeviceId.eq(device)),
+    };
+    query
+        .order_by_asc(Column::Id)
+        .lock_exclusive()
+        .into_tuple::<String>()
+        .all(tx)
+        .await
+        .map_err(orm_err)
+}
+
+/// Resolve reuse under the same locks that protect the write. A logout
+/// committed while waiting cannot supply either a session ID or a token.
+pub async fn login(
+    pool: &PgPool,
+    user: &crate::models::UserRow,
+    device_id: &str,
+    device_name: Option<&str>,
+    client_name: Option<&str>,
+    version: Option<&str>,
+    remote_end_point: Option<&str>,
+) -> DbResult<(String, String, Option<i64>)> {
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let user_id = user.id;
+    super::users::touch_login_tx(&tx, user).await?;
+    let internal_id = if device_id == "unknown" {
+        None
+    } else {
+        let options = match remote_end_point {
+            Some(ip) => serde_json::json!({ "IpAddress": ip }),
+            None => serde_json::json!({}),
+        };
+        let device = super::devices::upsert_session_device_on(
+            &tx,
+            device_id,
+            device_name,
+            client_name,
+            version,
+            Some(user_id),
+            Some(&user.name),
+            &options,
+            true,
+            true,
+        )
+        .await?;
+        if device.is_disabled {
+            return Err(DbError::Conflict("Device disabled during login".into()));
+        }
+        Some(device.internal_id)
+    };
+    let mut ids = lock_sessions(
+        &tx,
+        SessionAction::Login {
+            user: user_id,
+            device: device_id,
+        },
+    )
+    .await?;
+    let (session_id, token) = match ids.pop() {
+        Some(id) => {
+            let token = SessionAccessTokens::find()
+                .select_only()
+                .column(TokenColumn::Token)
+                .filter(TokenColumn::SessionId.eq(&id))
+                .order_by_asc(TokenColumn::CreatedAt)
+                .order_by_asc(TokenColumn::Token)
+                .into_tuple::<String>()
+                .one(&tx)
+                .await
+                .map_err(orm_err)?;
+            (id, token)
+        }
+        None => (Uuid::new_v4().simple().to_string(), None),
+    };
+    let token = token.unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+    write_session_with_token(
+        &tx,
+        &session_id,
+        Some(user_id),
+        device_id,
+        device_name,
+        client_name,
+        version,
+        version,
+        remote_end_point,
+        &serde_json::json!({}),
+        &token,
+    )
+    .await?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok((session_id, token, internal_id))
+}
+
 /// Atomically upsert a session row and issue its access token in one transaction.
 #[allow(clippy::too_many_arguments)]
 pub async fn upsert_with_access_token(
@@ -243,8 +406,43 @@ pub async fn upsert_with_access_token(
     token: &str,
 ) -> DbResult<()> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    upsert_session_row(
+    if let Some(id) = user_id {
+        lock_user(&tx, id).await?;
+    }
+    write_session_with_token(
         &tx,
+        session_id,
+        user_id,
+        device_id,
+        device_name,
+        client_name,
+        client_version,
+        app_version,
+        remote_end_point,
+        capabilities,
+        token,
+    )
+    .await?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_session_with_token(
+    tx: &DatabaseTransaction,
+    session_id: &str,
+    user_id: Option<Uuid>,
+    device_id: &str,
+    device_name: Option<&str>,
+    client_name: Option<&str>,
+    client_version: Option<&str>,
+    app_version: Option<&str>,
+    remote_end_point: Option<&str>,
+    capabilities: &JsonValue,
+    token: &str,
+) -> DbResult<()> {
+    upsert_session_row(
+        tx,
         session_id,
         user_id,
         device_id,
@@ -267,23 +465,10 @@ pub async fn upsert_with_access_token(
                 .update_column(TokenColumn::SessionId)
                 .to_owned(),
         )
-        .exec(&tx)
+        .exec(tx)
         .await
         .map_err(orm_err)?;
-    tx.commit().await.map_err(orm_err)?;
     Ok(())
-}
-
-pub async fn access_token_for_session(pool: &PgPool, session_id: &str) -> DbResult<Option<String>> {
-    SessionAccessTokens::find()
-        .select_only()
-        .column(TokenColumn::Token)
-        .filter(TokenColumn::SessionId.eq(session_id))
-        .order_by_asc(TokenColumn::CreatedAt)
-        .into_tuple::<String>()
-        .one(&orm_db(pool))
-        .await
-        .map_err(orm_err)
 }
 
 pub async fn update_now_playing(
@@ -379,75 +564,102 @@ pub async fn clear_stale_now_playing(pool: &PgPool, older_than: DateTime<Utc>) -
     Ok(res.rows_affected)
 }
 
-/// Atomically revoke an access token and mark its backing session inactive
-/// in a single CTE statement so logout cannot leave a live token on an
-/// inactive session.
+/// Revoke the token and deactivate its session atomically, in login lock order.
 pub async fn logout_by_access_token(pool: &PgPool, token: &str) -> DbResult<()> {
-    // arch-guard: allow-raw-sql(single-statement DELETE RETURNING CTE coupled with sessions UPDATE)
-    let stmt = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        r#"WITH revoked AS (
-               DELETE FROM session_access_tokens
-               WHERE token = $1
-               RETURNING session_id
-           )
-           UPDATE sessions AS session
-           SET is_active = FALSE,
-               last_activity_date = NOW()
-           FROM revoked
-           WHERE session.id = revoked.session_id"#,
-        [token.into()],
-    );
-    orm_db(pool).execute_raw(stmt).await.map_err(orm_err)?;
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let mut ids = lock_sessions(&tx, SessionAction::Logout(token)).await?;
+    if let Some(id) = ids.pop() {
+        // Recheck token ownership after waiting for the session row.
+        let deleted = SessionAccessTokens::delete_many()
+            .filter(TokenColumn::SessionId.eq(&id))
+            .filter(TokenColumn::Token.eq(token))
+            .exec(&tx)
+            .await
+            .map_err(orm_err)?;
+        if deleted.rows_affected != 0 {
+            Sessions::update_many()
+                .col_expr(Column::IsActive, Expr::val(false))
+                .col_expr(Column::LastActivityDate, Expr::current_timestamp())
+                .filter(Column::Id.eq(id))
+                .exec(&tx)
+                .await
+                .map_err(orm_err)?;
+        }
+    }
+    tx.commit().await.map_err(orm_err)?;
     Ok(())
 }
 
-#[derive(Debug, FromQueryResult)]
-struct RevokedSessionTokenRow {
-    session_id: String,
-    token: Option<String>,
+pub(super) async fn delete_for_device_tx(tx: &DatabaseTransaction, device: &str) -> DbResult<()> {
+    let ids = lock_sessions(tx, SessionAction::DeleteDevice(device)).await?;
+    if !ids.is_empty() {
+        Sessions::delete_many()
+            .filter(col_eq_any(Column::Id, ids))
+            .exec(tx)
+            .await
+            .map_err(orm_err)?;
+    }
+    Ok(())
 }
 
-/// Atomically delete access tokens and mark sessions inactive for `user_id`
-/// (excluding `keep_session_id` when `Some`), returning affected
-/// `(session_id, access_token)` pairs in a single CTE statement.
-pub async fn revoke_for_user_except(
-    pool: &PgPool,
-    user_id: Uuid,
-    keep_session_id: Option<&str>,
+/// Caller holds the user row. Policy changes and password revocations use
+/// the same locked set for token deletion and session deactivation.
+pub(super) async fn revoke_user_tx(
+    tx: &DatabaseTransaction,
+    user: Uuid,
+    keep: Option<&str>,
+    allowed_devices: Option<&[String]>,
 ) -> DbResult<Vec<(String, Option<String>)>> {
-    // arch-guard: allow-raw-sql(atomic multi-CTE DELETE USING + UPDATE RETURNING session revocation)
-    let stmt = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        r#"WITH revoked_tokens AS (
-               DELETE FROM session_access_tokens AS tokens
-               USING sessions
-               WHERE tokens.session_id = sessions.id
-                 AND sessions.user_id = $1
-                 AND ($2::text IS NULL OR sessions.id <> $2)
-               RETURNING tokens.session_id, tokens.token
-           ),
-           deactivated_sessions AS (
-               UPDATE sessions
-               SET is_active = FALSE,
-                   now_playing_item_id = NULL,
-                   now_playing_position_ticks = NULL,
-                   last_activity_date = NOW()
-               WHERE user_id = $1
-                 AND ($2::text IS NULL OR id <> $2)
-                 AND (is_active = TRUE OR id IN (SELECT session_id FROM revoked_tokens))
-               RETURNING id
-           )
-           SELECT ds.id AS session_id, rt.token
-           FROM deactivated_sessions ds
-           LEFT JOIN revoked_tokens rt ON rt.session_id = ds.id
-           UNION
-           SELECT rt.session_id, rt.token
-           FROM revoked_tokens rt"#,
-        [user_id.into(), keep_session_id.map(str::to_owned).into()],
-    );
-    let rows = fetch_all::<RevokedSessionTokenRow>(&orm_db(pool), stmt).await?;
-    Ok(rows.into_iter().map(|r| (r.session_id, r.token)).collect())
+    let ids = lock_sessions(
+        tx,
+        SessionAction::Revoke {
+            user,
+            keep,
+            allowed_devices,
+        },
+    )
+    .await?;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let delete = Query::delete()
+        .from_table(SessionAccessTokens)
+        .and_where(col_eq_any(TokenColumn::SessionId, ids.clone()))
+        .returning(Query::returning().columns([TokenColumn::SessionId, TokenColumn::Token]))
+        .take();
+    let mut revoked = Vec::new();
+    let mut with_token = std::collections::HashSet::new();
+    for row in tx.query_all(&delete).await.map_err(orm_err)? {
+        let (id, token) = row
+            .try_get_many_by_index::<(String, String)>()
+            .map_err(orm_err)?;
+        with_token.insert(id.clone());
+        revoked.push((id, Some(token)));
+    }
+    let update = Query::update()
+        .table(Sessions)
+        .value(Column::IsActive, false)
+        .value(Column::NowPlayingItemId, Option::<i64>::None)
+        .value(Column::NowPlayingPositionTicks, Option::<i64>::None)
+        .value(Column::LastActivityDate, Expr::current_timestamp())
+        .and_where(col_eq_any(Column::Id, ids))
+        .cond_where(
+            Condition::any()
+                .add(session_is_active_expr())
+                .add(col_eq_any(
+                    Column::Id,
+                    with_token.iter().cloned().collect::<Vec<_>>(),
+                )),
+        )
+        .returning_col(Column::Id)
+        .take();
+    for row in tx.query_all(&update).await.map_err(orm_err)? {
+        let id: String = row.try_get_by_index(0).map_err(orm_err)?;
+        if !with_token.contains(&id) {
+            revoked.push((id, None));
+        }
+    }
+    Ok(revoked)
 }
 
 /// Batch-touch `sessions.last_activity_date` and monotonically advance owning

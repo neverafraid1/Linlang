@@ -71,31 +71,17 @@ pub async fn get_by_collection_id(
         .map_err(orm_err)
 }
 
-/// Adopt an existing global collection and publish its metadata, rule and members atomically.
-#[allow(clippy::too_many_arguments)]
-pub async fn create_adopted_atomic(
+/// Publish metadata, ownership and the first evaluated member set together.
+/// An evaluation or commit error must never trigger a compensating delete.
+pub async fn publish(
     pool: &PgPool,
-    collection_id: i64,
-    name: &str,
-    overview: Option<&str>,
-    update_overview: bool,
-    collection_type: &str,
-    config: &Value,
-    ordered_version_ids: &[i64],
+    target: CollectionDestination,
+    rule: CollectionRule<'_>,
 ) -> DbResult<i32> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let destination = CollectionDestination::Adopt(collection_id);
-    let rule = CollectionRule {
-        name,
-        overview,
-        update_overview,
-        collection_type,
-        config,
-        ordered_version_ids,
-    };
-    let matched_count = publish_on(&tx, destination, rule).await?;
+    let matched = publish_on(&tx, target, rule).await?;
     tx.commit().await.map_err(orm_err)?;
-    Ok(matched_count)
+    Ok(matched)
 }
 
 pub struct ReservedCollectionId(i64);
@@ -103,12 +89,14 @@ pub struct ReservedCollectionId(i64);
 pub enum CollectionDestination {
     Adopt(i64),
     Create(ReservedCollectionId),
+    Update(SmartCollectionRow),
 }
 
 impl CollectionDestination {
     pub fn id(&self) -> i64 {
         match self {
             Self::Adopt(id) | Self::Create(ReservedCollectionId(id)) => *id,
+            Self::Update(row) => row.collection_id,
         }
     }
 
@@ -165,7 +153,9 @@ async fn publish_on(
     } = rule;
     // Acquire Tier 2a -> Tier 2c shared locks BEFORE Tier 3b collection FOR UPDATE lock.
     let data_keys = collections::resolve_ordered_unique_keys_orm(tx, ordered_version_ids).await?;
+    let updating = matches!(target, CollectionDestination::Update(_));
     match target {
+        CollectionDestination::Update(expected) => lock_current_rule(tx, &expected).await?,
         CollectionDestination::Adopt(_) => {
             collections::lock_adoptable_global_collection_orm(tx, collection_id).await?;
         }
@@ -184,26 +174,39 @@ async fn publish_on(
     )
     .await?;
     let matched_count = i32::try_from(data_keys.len()).unwrap_or(i32::MAX);
-    // Adoption is insert-only. Use the transaction timestamp for the initial sync.
-    let insert = Query::insert()
-        .into_table(SmartCollections)
-        .columns([
-            Col::CollectionId,
-            Col::CollectionType,
-            Col::Config,
-            Col::MatchedCount,
-            Col::LastSyncedAt,
-        ])
-        .values([
-            Expr::val(collection_id),
-            Expr::val(collection_type),
-            Expr::val(config.clone()),
-            Expr::val(matched_count),
-            Expr::current_timestamp(),
-        ])
-        .map_err(|e| orm_err(DbErr::Custom(e.to_string())))?
-        .to_owned();
-    tx.execute(&insert).await.map_err(orm_err)?;
+    if updating {
+        SmartCollections::update_many()
+            .filter(Col::CollectionId.eq(collection_id))
+            .col_expr(Col::CollectionType, Expr::val(collection_type))
+            .col_expr(Col::Config, Expr::val(config.clone()))
+            .col_expr(Col::MatchedCount, Expr::val(matched_count))
+            .col_expr(Col::LastSyncedAt, Expr::current_timestamp())
+            .col_expr(Col::UpdatedAt, Expr::current_timestamp())
+            .exec(tx)
+            .await
+            .map_err(orm_err)?;
+    } else {
+        // Adoption is insert-only. Use the transaction timestamp for the initial sync.
+        let insert = Query::insert()
+            .into_table(SmartCollections)
+            .columns([
+                Col::CollectionId,
+                Col::CollectionType,
+                Col::Config,
+                Col::MatchedCount,
+                Col::LastSyncedAt,
+            ])
+            .values([
+                Expr::val(collection_id),
+                Expr::val(collection_type),
+                Expr::val(config.clone()),
+                Expr::val(matched_count),
+                Expr::current_timestamp(),
+            ])
+            .map_err(|e| orm_err(DbErr::Custom(e.to_string())))?
+            .to_owned();
+        tx.execute(&insert).await.map_err(orm_err)?;
+    }
     collections::replace_locked_collection_items_orm(tx, collection_id, &data_keys).await?;
     Ok(matched_count)
 }
@@ -279,19 +282,82 @@ async fn upsert_on<C: ConnectionTrait>(
     Ok(())
 }
 
-pub async fn update_sync_stats(
-    pool: &PgPool,
-    collection_id: i64,
-    matched_count: i32,
-    synced_at: DateTime<Utc>,
+/// The in-process sync gate cannot protect another server or a stale HTTP
+/// request. Recheck ownership and rule contents after taking the parent lock.
+async fn lock_current_rule(
+    tx: &sea_orm::DatabaseTransaction,
+    expected: &SmartCollectionRow,
 ) -> DbResult<()> {
+    let id = expected.collection_id;
+    let missing = || crate::DbError::NotFound(format!("Smart collection {id} not found"));
+    collections::lock_global_collection_orm(tx, id).await?;
+    let current = SmartCollections::find_by_id(id)
+        .lock_exclusive()
+        .one(tx)
+        .await
+        .map_err(orm_err)?
+        .ok_or_else(missing)?;
+    if current.config != expected.config
+        || current.collection_type != expected.collection_type
+        || current.updated_at != expected.updated_at
+        || crate::entities::external_lists::Entity::find()
+            .filter(crate::entities::external_lists::Column::TargetCollectionId.eq(id))
+            .one(tx)
+            .await
+            .map_err(orm_err)?
+            .is_some()
+    {
+        return Err(crate::DbError::Conflict(
+            "Smart collection changed during operation".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub async fn refresh_members(
+    pool: &PgPool,
+    expected: &SmartCollectionRow,
+    ids: &[i64],
+) -> DbResult<i32> {
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let keys = collections::resolve_ordered_unique_keys_orm(&tx, ids).await?;
+    lock_current_rule(&tx, expected).await?;
+    let id = expected.collection_id;
+    collections::replace_locked_collection_items_orm(&tx, id, &keys).await?;
+    let count = i32::try_from(keys.len()).unwrap_or(i32::MAX);
     SmartCollections::update_many()
-        .filter(Col::CollectionId.eq(collection_id))
-        .col_expr(Col::MatchedCount, Expr::val(matched_count))
-        .col_expr(Col::LastSyncedAt, Expr::val(synced_at))
+        .filter(Col::CollectionId.eq(id))
+        .col_expr(Col::MatchedCount, Expr::val(count))
+        .col_expr(Col::LastSyncedAt, Expr::current_timestamp())
         .col_expr(Col::UpdatedAt, Expr::current_timestamp())
-        .exec(&orm_db(pool))
+        .exec(&tx)
         .await
         .map_err(orm_err)?;
-    Ok(())
+    tx.commit().await.map_err(orm_err)?;
+    Ok(count)
+}
+
+pub async fn delete(pool: &PgPool, expected: &SmartCollectionRow) -> DbResult<Vec<String>> {
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    lock_current_rule(&tx, expected).await?;
+    let removed = collections::delete_locked_orm(&tx, expected.collection_id).await?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok(removed)
+}
+
+/// Never expose the new virtual library if the old collection cannot be removed.
+pub async fn convert_to_library(
+    pool: &PgPool,
+    expected: &SmartCollectionRow,
+    name: &str,
+    kind: &str,
+    options: &Value,
+) -> DbResult<(i64, Vec<String>)> {
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let id =
+        crate::repo::libraries::insert_on(&tx, name, kind, &serde_json::json!([]), options).await?;
+    lock_current_rule(&tx, expected).await?;
+    let removed = collections::delete_locked_orm(&tx, expected.collection_id).await?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok((id, removed))
 }

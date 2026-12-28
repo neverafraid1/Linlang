@@ -38,25 +38,38 @@ impl<'a> ListActor<'a> {
         locked: bool,
     ) -> DbResult<i64> {
         require_items_access(self.service, self.user_id, item_ids).await?;
-        collections::insert_with_items(
+        let id = collections::insert_with_items(
             self.service.db,
             name,
             (!self.user_id.is_nil()).then_some(self.user_id),
             item_ids,
             locked,
         )
-        .await
+        .await?;
+        self.media_cache.invalidate_media_read_cache().await;
+        Ok(id)
     }
 }
 
-impl OwnedCollection<'_> {
-    pub async fn add(&self, item_ids: &[i64]) -> DbResult<()> {
-        require_items_access(self.actor.service, self.actor.user_id, item_ids).await?;
-        collections::add_items(self.actor.service.db, self.id, item_ids).await
-    }
+pub enum CollectionEdit<'a> {
+    Add(&'a [i64]),
+    Remove(&'a [i64]),
+}
 
-    pub async fn remove(&self, item_ids: &[i64]) -> DbResult<()> {
-        collections::remove_items(self.actor.service.db, self.id, item_ids).await
+impl OwnedCollection<'_> {
+    pub async fn edit(&self, action: CollectionEdit<'_>) -> DbResult<()> {
+        let db = self.actor.service.db;
+        let changed = match action {
+            CollectionEdit::Add(ids) => {
+                require_items_access(self.actor.service, self.actor.user_id, ids).await?;
+                collections::add_items(db, self.id, ids).await?
+            }
+            CollectionEdit::Remove(ids) => collections::remove_items(db, self.id, ids).await?,
+        };
+        if changed {
+            self.actor.media_cache.invalidate_media_read_cache().await;
+        }
+        Ok(())
     }
 }
 
@@ -350,6 +363,27 @@ pub async fn visible_chart_for_collection(
 mod boxset_projection_tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn empty_membership_changes_leave_cached_pages_intact() {
+        let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        let authorization = crate::AuthorizationCache::new(None, std::sync::Arc::default());
+        let media_cache = crate::MediaReadCache::new(None);
+        let actor = ListActor {
+            service: AccessService {
+                db: &pool,
+                authorization: &authorization,
+            },
+            user_id: Uuid::new_v4(),
+            is_admin: false,
+            media_cache: &media_cache,
+        };
+        let collection = OwnedCollection { actor, id: 9 };
+        let epoch = media_cache.media_read_cache_epoch();
+        collection.edit(CollectionEdit::Add(&[])).await.unwrap();
+        collection.edit(CollectionEdit::Remove(&[])).await.unwrap();
+        assert_eq!(media_cache.media_read_cache_epoch(), epoch);
+    }
 
     #[test]
     fn box_set_browse_projects_provider_ids_and_overview_when_requested() {

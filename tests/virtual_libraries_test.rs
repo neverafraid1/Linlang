@@ -1652,6 +1652,52 @@ async fn smart_rule_collection_crud_sync_boxset_visibility_and_mode_switch() {
         .await
         .unwrap()
         .unwrap();
+    // A different server may have evaluated the original rule before this edit.
+    // A stale sync, update, delete or conversion cannot overwrite the new rule.
+    use emby_db::repo::smart_collections::{self, CollectionDestination, CollectionRule};
+    let replacement = format!("stale-rule-{suffix}");
+    assert!(matches!(
+        smart_collections::refresh_members(&pool, &original, &[]).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    assert!(matches!(
+        smart_collections::publish(
+            &pool,
+            CollectionDestination::Update(original.clone()),
+            CollectionRule {
+                name: &replacement,
+                overview: None,
+                update_overview: true,
+                collection_type: &original.collection_type,
+                config: &original.config,
+                ordered_version_ids: &[]
+            }
+        )
+        .await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    assert!(matches!(
+        smart_collections::delete(&pool, &original).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    assert!(matches!(
+        smart_collections::convert_to_library(&pool, &original, &replacement, "movies", &json!({}))
+            .await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    assert!(
+        !emby_db::repo::libraries::get_all(&pool)
+            .await
+            .unwrap()
+            .iter()
+            .any(|lib| lib.name == replacement)
+    );
+    assert_eq!(
+        emby_db::repo::collections::get_item_ids(&pool, col_id)
+            .await
+            .unwrap(),
+        member_ids
+    );
     assert_eq!(unchanged.config, broken);
     assert_eq!(unchanged.last_synced_at, original.last_synced_at);
     emby_db::repo::smart_collections::upsert(

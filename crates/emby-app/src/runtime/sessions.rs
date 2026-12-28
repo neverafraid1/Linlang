@@ -712,12 +712,12 @@ impl AppState {
     }
 
     pub async fn invalidate_user_authorization_cache(&self, user_id: Uuid) {
-        self.session_cache.advance_auth_cache_epoch();
-        self.authorization.invalidate_local_user(user_id);
-        self.session_cache
-            .remove_cached_user_sessions(user_id)
-            .await;
-        self.authorization.invalidate_shared_user(user_id).await;
+        let authorization = self.authorization.invalidate_user(user_id);
+        tokio::join!(
+            biased;
+            self.session_cache.remove_cached_user_sessions(user_id),
+            authorization,
+        );
         self.media_cache
             .invalidate_user_media_read_cache(user_id)
             .await;
@@ -725,12 +725,15 @@ impl AppState {
 
     pub async fn invalidate_all_caches(&self) -> Result<(), RedisCacheError> {
         self.session_cache.clear_local();
-        self.authorization.clear_local();
-        self.media_cache.clear_local();
-        self.runtime_config.write().await.client_network = None;
-        if let Some(redis) = &self.redis {
-            redis.delete_all_prefixed_critical().await?;
-        }
-        Ok(())
+        self.authorization
+            .invalidate_all(async {
+                self.media_cache.clear_local();
+                self.runtime_config.write().await.client_network = None;
+                if let Some(redis) = &self.redis {
+                    redis.delete_all_prefixed_critical().await?;
+                }
+                Ok(())
+            })
+            .await
     }
 }

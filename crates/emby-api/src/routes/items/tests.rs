@@ -829,8 +829,20 @@ fn catalog_cache_scope_sorts_without_normalizing_or_deduplicating_tags() {
     assert_eq!(
         scope,
         format!(
-            "libraries={libraries}:parent=:recursive=false:types=movie,movie,series:rating=Some(12):tags=A,A,z:inc=true"
+            r#"v2:libraries={libraries}:parent=:recursive=false:types=["movie","movie","series"]:rating=Some(12):tags=["A","A","z"]:inc=true"#
         )
+    );
+    let scope_for = |tags: Vec<String>| {
+        let mut scoped = access.clone();
+        scoped.tag_visibility_policy = Some(TagVisibilityPolicy {
+            tags,
+            inclusive: false,
+        });
+        catalog_cache_key_fragment(&scoped, None, false, None)
+    };
+    assert_ne!(
+        scope_for(vec!["a,b".into()]),
+        scope_for(vec!["a".into(), "b".into()])
     );
 }
 

@@ -6,8 +6,8 @@ use crate::error::DbResult;
 use chrono::Utc;
 use sea_orm::{
     ActiveValue::Set,
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, DerivePartialModel, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DerivePartialModel, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
     sea_query::{Expr, LockType},
 };
 use serde_json::Value as JsonValue;
@@ -255,13 +255,35 @@ pub async fn create_with_optional_playstate_copy(
 }
 
 pub async fn update_password(pool: &PgPool, id: Uuid, password_hash: &str) -> DbResult<()> {
-    Users::update_many()
-        .col_expr(Column::PasswordHash, Expr::val(password_hash.to_owned()))
-        .filter(Column::Id.eq(id))
-        .exec(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
+    change_password(pool, id, None, password_hash, None).await?;
     Ok(())
+}
+
+/// Verify the password snapshot in the write itself, then revoke every
+/// affected session before committing the credential change.
+pub async fn change_password(
+    pool: &PgPool,
+    id: Uuid,
+    expected_hash: Option<&str>,
+    password_hash: &str,
+    keep_session_id: Option<&str>,
+) -> DbResult<Vec<(String, Option<String>)>> {
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let mut update = Users::update_many()
+        .col_expr(Column::PasswordHash, Expr::val(password_hash.to_owned()))
+        .filter(Column::Id.eq(id));
+    if let Some(expected) = expected_hash {
+        update = update.filter(Column::PasswordHash.eq(expected));
+    }
+    let changed = update.exec(&tx).await.map_err(orm_err)?;
+    if changed.rows_affected != 1 {
+        return Err(crate::DbError::Conflict(
+            "User or credentials changed during password update".into(),
+        ));
+    }
+    let revoked = super::sessions::revoke_user_tx(&tx, id, keep_session_id, None).await?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok(revoked)
 }
 
 pub async fn update_policy(pool: &PgPool, id: Uuid, policy: &JsonValue) -> DbResult<()> {
@@ -404,47 +426,13 @@ async fn apply_policy_and_revoke_sessions_in_tx(
         return Ok(None);
     };
 
-    if revoke_all_tokens {
-        // arch-guard: allow-raw-sql(atomic DELETE USING + UPDATE CTE revoking all user session tokens)
-        let stmt = Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            r#"WITH revoked AS (
-                   DELETE FROM session_access_tokens AS tokens
-                   USING sessions
-                   WHERE tokens.session_id = sessions.id
-                     AND sessions.user_id = $1
-                   RETURNING tokens.session_id
-               )
-               UPDATE sessions
-               SET is_active = FALSE,
-                   now_playing_item_id = NULL,
-                   now_playing_position_ticks = NULL
-               WHERE user_id = $1
-                  OR id IN (SELECT session_id FROM revoked)"#,
-            [id.into()],
-        );
-        tx.execute_raw(stmt).await.map_err(orm_err)?;
-    } else if let Some(allowed_devices) = enabled_devices {
-        // arch-guard: allow-raw-sql(atomic DELETE USING + UPDATE CTE revoking disallowed device session tokens)
-        let stmt = Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            r#"WITH revoked AS (
-                   DELETE FROM session_access_tokens AS tokens
-                   USING sessions
-                   WHERE tokens.session_id = sessions.id
-                     AND sessions.user_id = $1
-                     AND NOT (sessions.device_id = ANY($2))
-                   RETURNING tokens.session_id
-               )
-               UPDATE sessions
-               SET is_active = FALSE,
-                   now_playing_item_id = NULL,
-                   now_playing_position_ticks = NULL
-               WHERE (user_id = $1 AND NOT (device_id = ANY($2)))
-                  OR id IN (SELECT session_id FROM revoked)"#,
-            [id.into(), allowed_devices.to_vec().into()],
-        );
-        tx.execute_raw(stmt).await.map_err(orm_err)?;
+    if revoke_all_tokens || enabled_devices.is_some() {
+        let allowed = if revoke_all_tokens {
+            None
+        } else {
+            enabled_devices
+        };
+        super::sessions::revoke_user_tx(tx, id, None, allowed).await?;
     }
     Ok(Some(row))
 }
@@ -522,14 +510,24 @@ where
     Ok(updated.is_some())
 }
 
-pub async fn touch_login(pool: &PgPool, id: Uuid) -> DbResult<()> {
-    Users::update_many()
+/// Claim the user before the device and sessions. PostgreSQL rechecks the
+/// verified credentials and policy after any concurrent writer commits.
+pub(super) async fn touch_login_tx(tx: &DatabaseTransaction, user: &UserRow) -> DbResult<()> {
+    let result = Users::update_many()
         .col_expr(Column::LastLoginAt, Expr::current_timestamp())
         .col_expr(Column::LastActivityAt, Expr::current_timestamp())
-        .filter(Column::Id.eq(id))
-        .exec(&orm_db(pool))
+        .filter(Column::Id.eq(user.id))
+        .filter(Column::IsDisabled.eq(false))
+        .filter(Column::PasswordHash.eq(user.password_hash.as_str()))
+        .filter(Column::Policy.eq(user.policy.clone()))
+        .exec(tx)
         .await
         .map_err(orm_err)?;
+    if result.rows_affected != 1 {
+        return Err(crate::DbError::Conflict(
+            "Credentials or policy changed during login".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -690,6 +688,8 @@ where
                     .select_only()
                     .columns([Column::Id, Column::Name])
                     .filter(crate::orm::col_eq_any(Column::Id, user_ids.clone()))
+                    .order_by_asc(Column::Id)
+                    .lock_exclusive()
                     .into_tuple::<(Uuid, String)>()
                     .all(&tx)
                     .await
@@ -702,6 +702,9 @@ where
                         .exec(&tx)
                         .await
                         .map_err(orm_err)?;
+                    for (uid, _) in &found {
+                        super::sessions::revoke_user_tx(&tx, *uid, None, None).await?;
+                    }
                     let by_id: std::collections::HashMap<Uuid, String> =
                         found.into_iter().collect();
                     for uid in user_ids {

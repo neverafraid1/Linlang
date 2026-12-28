@@ -4,6 +4,7 @@ impl axum::extract::FromRef<ApiState> for HlsSegments {
     fn from_ref(state: &ApiState) -> Self {
         Self::new(
             emby_catalog::access::CatalogAccess::new(state.db.clone(), state.authorization.clone()),
+            state.media_cache.clone(),
             state.transcode_manager.clone(),
         )
     }

@@ -18,7 +18,10 @@ impl HlsSessionHandle {
             Ok(content) => PlaylistOutcome::Ready(content),
             Err(error) => {
                 tracing::warn!(playlist = %self.playlist_path.display(), %error, "HLS playlist did not become ready");
-                if retry_hw && self.exit_failed.load(std::sync::atomic::Ordering::Acquire) {
+                if retry_hw
+                    && self.hardware
+                    && self.exit_failed.load(std::sync::atomic::Ordering::Acquire)
+                {
                     PlaylistOutcome::HardwareFailed
                 } else {
                     PlaylistOutcome::NotReady
@@ -229,10 +232,16 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_or_disabled_retry_never_reports_hardware_failure() {
-        for (failed, retry) in [(false, true), (true, false), (true, true)] {
+        for (failed, retry, hardware) in [
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+            (true, true, true),
+        ] {
             let (_tx, exit_rx) = tokio::sync::watch::channel(true);
             let dir = tempfile::tempdir().unwrap();
             let handle = HlsSessionHandle {
+                hardware,
                 playlist_path: dir.path().join("missing.m3u8"),
                 exit_rx,
                 exit_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(failed)),
@@ -242,7 +251,7 @@ mod tests {
                     handle.playlist(retry).await,
                     PlaylistOutcome::HardwareFailed
                 ),
-                failed && retry
+                failed && retry && hardware
             );
         }
     }

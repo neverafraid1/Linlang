@@ -444,7 +444,7 @@ pub struct ScrapeQueueItem {
 // external_lists / external_list_items
 // ============================================================
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalListRow {
     pub id: i64,
     pub name: String,

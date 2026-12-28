@@ -59,13 +59,20 @@ pub enum LibraryDeleteScope {
     RuleConversion,
 }
 
+fn valid_virtual_target(row: &LibraryRow) -> bool {
+    row.paths.as_array().is_some_and(Vec::is_empty)
+        && VirtualLibraryConfig::is_valid_collection_type(&row.r#type)
+}
+
 pub(super) async fn check_scope(
     tx: &DatabaseTransaction,
     row: &LibraryRow,
     scope: LibraryDeleteScope,
 ) -> DbResult<()> {
     let config = virtual_policy(row)?;
-    if scope != LibraryDeleteScope::Administrator && config.is_none() {
+    if (scope != LibraryDeleteScope::Administrator && config.is_none())
+        || (config.is_some() && !valid_virtual_target(row))
+    {
         return Err(DbError::ValidationError("目标已不是虚拟媒体库".into()));
     }
     let configured = config.as_ref().and_then(|cfg| cfg.external_list_id);
@@ -108,8 +115,7 @@ pub(in crate::repo) fn owns_target(row: &LibraryRow, list_id: i64) -> DbResult<b
     Ok(virtual_policy(row)?.is_some_and(|cfg| {
         cfg.mode == VirtualLibraryMode::ExternalList
             && cfg.external_list_id == Some(list_id)
-            && row.paths.as_array().is_some_and(Vec::is_empty)
-            && VirtualLibraryConfig::is_valid_collection_type(&row.r#type)
+            && valid_virtual_target(row)
     }))
 }
 

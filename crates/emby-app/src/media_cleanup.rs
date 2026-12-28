@@ -4,7 +4,7 @@ use crate::runtime::WsMessage;
 use crate::{AppError, AppResult, runtime::AppState};
 use emby_catalog::{
     access::{policy_allows, require_item_row_access},
-    removal::{MediaRemoval, item_tree_paths},
+    removal::MediaRemoval,
 };
 use emby_media::strm::{MediaSource, read_strm_file, resolve_strm_target};
 use serde_json::{Value, json};
@@ -61,7 +61,12 @@ impl ContentDeletion {
         };
         require_item_row_access(state.catalog_access(), user_id, &row).await?;
         Ok(Some(
-            item_tree_paths(&state.db, uid, row.is_folder, row.path.as_deref()).await?,
+            MediaRemoval::tree(&state.db, &row)
+                .await?
+                .paths()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
         ))
     }
     pub async fn delete(&self, user_id: Uuid, is_admin: bool, item_id: i64) -> AppResult<()> {
@@ -83,8 +88,8 @@ impl ContentDeletion {
                 DeleteCollectionOutcome::NotFound => return Ok(()),
             };
             state.media_cache.invalidate_media_resource_kind(item_id);
-            crate::image_store::remove_unreferenced_image_paths(state, &removed_images).await;
             state.media_cache.invalidate_media_read_cache().await;
+            crate::image_store::remove_unreferenced_image_paths(state, &removed_images).await;
             return Ok(());
         }
         if let Some(playlist) = emby_db::repo::playlists::get_by_id(&state.db, item_id).await? {
@@ -102,68 +107,32 @@ impl ContentDeletion {
     }
 }
 
-fn is_remote_item_path(path: &str) -> bool {
-    emby_media::strm::is_remote_target(path)
-}
-
-async fn path_is_within_library(
-    state: &AppState,
-    library_id: i64,
-    path: &FsPath,
-) -> AppResult<bool> {
-    let Some(parent) = path.parent() else {
-        return Ok(false);
-    };
-    let Ok(parent) = tokio::fs::canonicalize(parent).await else {
-        return Ok(false);
-    };
-    let Some(library) = emby_db::repo::libraries::get_by_id(&state.db, library_id).await? else {
-        return Ok(false);
-    };
-    for root in library.paths.as_array().into_iter().flatten() {
-        let Some(root) = root.as_str() else {
-            continue;
-        };
-        let Ok(root) = tokio::fs::canonicalize(root).await else {
-            continue;
-        };
-        if parent.starts_with(root) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
+/// Resolve the directory, not the final component. Unlinking a symlink
+/// removes the wrapper itself, never the file it points at.
 async fn prepare_library_item_file_removal(
-    state: &AppState,
-    library_id: i64,
+    roots: &[PathBuf],
     path: &str,
 ) -> AppResult<Option<PathBuf>> {
-    if is_remote_item_path(path) {
-        return Ok(None);
-    }
-    let path = PathBuf::from(path);
+    let path = FsPath::new(path);
     if !path.is_absolute() {
         return Ok(None);
     }
-    let metadata = match tokio::fs::symlink_metadata(&path).await {
+    let metadata = match tokio::fs::symlink_metadata(path).await {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(AppError::IoError(std::io::Error::new(
-                error.kind(),
-                format!("Cannot inspect item file {}: {error}", path.display()),
-            )));
-        }
+        Err(error) => return Err(error.into()),
     };
-    if metadata.file_type().is_dir() {
+    if metadata.is_dir() {
         return Ok(None);
     }
-    if !path_is_within_library(state, library_id, &path).await? {
-        tracing::warn!(path = %path.display(), library_id = %library_id, "Refusing to delete item file outside library roots");
+    let parent = tokio::fs::canonicalize(path.parent().ok_or(AppError::DeletionDenied)?).await?;
+    if !roots.iter().any(|root| parent.starts_with(root)) {
+        tracing::warn!(path=%path.display(),"Refusing to delete item file outside library roots");
         return Err(AppError::DeletionDenied);
     }
-    Ok(Some(path))
+    Ok(Some(
+        parent.join(path.file_name().ok_or(AppError::DeletionDenied)?),
+    ))
 }
 
 async fn remove_prepared_file(path: &FsPath, description: &str) -> AppResult<()> {
@@ -204,13 +173,7 @@ async fn prepare_deep_strm_target_file(strm_path: &str) -> AppResult<Option<Path
         return Ok(None);
     }
 
-    let content = match read_strm_file(&strm_path).await {
-        Ok(content) => content,
-        Err(error) => {
-            tracing::warn!(path = %strm_path.display(), %error, "Cannot read STRM target during deep deletion");
-            return Ok(None);
-        }
-    };
+    let content = read_strm_file(&strm_path).await?;
     let Some(MediaSource::Local { path: target }) = resolve_strm_target(&strm_path, &content)
     else {
         // Remote URLs, including HTTP(S), are never fetched or deleted.
@@ -245,34 +208,6 @@ async fn remove_deep_strm_target_file(strm_path: &str) -> AppResult<()> {
     remove_prepared_file(&target, "deep STRM target").await
 }
 
-async fn prepare_deep_library_strm_target_file(
-    state: &AppState,
-    library_id: i64,
-    strm_path: &str,
-) -> AppResult<Option<PathBuf>> {
-    let path = PathBuf::from(strm_path);
-    if !path.is_absolute() || !is_strm_file_path(strm_path) {
-        return Ok(None);
-    }
-    // The target may intentionally live outside the virtual folder, but the
-    // STRM wrapper itself must be a file managed by this library. This keeps
-    // a stale or tampered database row from turning deep deletion into an
-    // arbitrary-path operation.
-    if !path_is_within_library(state, library_id, &path).await? {
-        tracing::warn!(path = %path.display(), library_id = %library_id, "Refusing deep deletion for STRM outside library roots");
-        return Err(AppError::DeletionDenied);
-    }
-    prepare_deep_strm_target_file(strm_path).await
-}
-
-async fn library_deep_delete_enabled(state: &AppState, library_id: i64) -> AppResult<bool> {
-    Ok(emby_db::repo::libraries::get_by_id(&state.db, library_id)
-        .await?
-        .map(|library| deep_delete_setting(&library.options))
-        .transpose()?
-        .unwrap_or(false))
-}
-
 struct PendingRemoval<'a> {
     indexing: &'a crate::runtime::IndexingState,
     library_id: i64,
@@ -298,11 +233,8 @@ impl Drop for PendingRemoval<'_> {
 }
 
 async fn apply_removal(state: &AppState, plan: MediaRemoval) -> AppResult<()> {
-    let MediaRemoval {
-        library_id,
-        item_ids,
-        paths,
-    } = plan;
+    let library_id = plan.library_id;
+    let paths = plan.paths();
     // Validate every wrapper before deleting a target. This avoids the
     // previously possible partial deletion when a later wrapper was outside
     // its library root or otherwise could not be inspected.
@@ -311,7 +243,7 @@ async fn apply_removal(state: &AppState, plan: MediaRemoval) -> AppResult<()> {
     let owner = state.clone();
     tokio::spawn(async move {
         let _locks = locks;
-        commit_removal(&owner, library_id, item_ids, wrapper_files, deep_targets).await
+        commit_removal(&owner, plan, wrapper_files, deep_targets).await
     })
     .await
     .map_err(|error| AppError::InternalError(format!("Deletion worker failed: {error}")))?
@@ -340,11 +272,11 @@ async fn lock_removals(
 
 async fn commit_removal(
     state: &AppState,
-    library_id: i64,
-    item_ids: Vec<i64>,
+    plan: MediaRemoval,
     wrapper_files: Vec<PathBuf>,
     deep_targets: Vec<PathBuf>,
 ) -> AppResult<()> {
+    let library_id = plan.library_id;
     // Filesystem and PostgreSQL cannot share one transaction. The complete
     // preflight above makes predictable failures happen before any target is
     // removed; unexpected runtime failures rollback suppression markers and are
@@ -366,6 +298,7 @@ async fn commit_removal(
         .has_deleted_webhook_subscribers()
         && !state.indexing.is_library_import_active(library_id)
     {
+        let item_ids: Vec<_> = plan.versions.iter().map(|v| v.0).collect();
         match emby_db::repo::items::get_by_ids(&state.db, &item_ids).await {
             Ok(rows) => rows
                 .iter()
@@ -386,7 +319,9 @@ async fn commit_removal(
         Vec::new()
     };
 
-    let cleanup = emby_db::repo::items::delete_many(&state.db, &item_ids).await?;
+    let cleanup =
+        emby_db::repo::items::delete_planned_versions(&state.db, library_id, &plan.versions)
+            .await?;
     // The catalog has committed. Keep suppressing the resulting watcher events.
     pending.paths.clear();
     for id in &cleanup.version_ids {
@@ -446,34 +381,57 @@ async fn prune_empty_item_parent_dirs(
 async fn prepare_removals(
     state: &AppState,
     library_id: i64,
-    paths: &[String],
+    paths: &[&str],
 ) -> AppResult<(Vec<PathBuf>, Vec<PathBuf>)> {
+    // Read roots and destructive policy once for the entire batch. Mixed
+    // snapshots could authorize a path using a different library policy.
+    let library = emby_db::repo::libraries::get_by_id(&state.db, library_id)
+        .await?
+        .ok_or(AppError::DeletionDenied)?;
+    let deep = deep_delete_setting(&library.options)?;
+    let mut roots = Vec::new();
+    for raw in library.paths.as_array().ok_or(AppError::DeletionDenied)? {
+        let root = raw
+            .as_str()
+            .filter(|root| FsPath::new(root).is_absolute())
+            .ok_or(AppError::DeletionDenied)?;
+        match tokio::fs::canonicalize(root).await {
+            Ok(root) => roots.push(root),
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
     let mut wrapper_files = Vec::new();
-    for path in paths {
-        if let Some(path) = prepare_library_item_file_removal(state, library_id, path).await? {
-            wrapper_files.push(path);
-        }
-    }
-
-    let deep_delete = library_deep_delete_enabled(state, library_id).await?;
     let mut deep_targets = Vec::new();
-    if deep_delete {
-        for path in paths {
-            if let Some(target) =
-                prepare_deep_library_strm_target_file(state, library_id, path).await?
-            {
-                deep_targets.push(target);
-            }
+    for &path in paths {
+        if emby_media::strm::is_remote_target(path) {
+            continue;
         }
-        deep_targets.sort_unstable();
-        deep_targets.dedup();
+        let Some(wrapper) = prepare_library_item_file_removal(&roots, path).await? else {
+            continue;
+        };
+        if deep
+            && is_strm_file_path(path)
+            && let Some(target) = prepare_deep_strm_target_file(path).await?
+        {
+            deep_targets.push(target);
+        }
+        wrapper_files.push(wrapper);
     }
+    wrapper_files.sort_unstable();
+    wrapper_files.dedup();
+    deep_targets.sort_unstable();
+    deep_targets.dedup();
 
     Ok((wrapper_files, deep_targets))
 }
 
 fn deep_delete_setting(options: &Value) -> AppResult<bool> {
-    match options.get("LinlangDeepDelete") {
+    match options
+        .as_object()
+        .ok_or(AppError::DeletionDenied)?
+        .get("LinlangDeepDelete")
+    {
         None => Ok(false),
         Some(Value::Bool(value)) => Ok(*value),
         Some(_) => Err(AppError::ValidationError(
@@ -486,9 +444,24 @@ mod tests {
     use super::*;
     #[test]
     fn deep_delete_requires_a_boolean() {
+        assert!(deep_delete_setting(&Value::Null).is_err());
+        assert!(deep_delete_setting(&json!([])).is_err());
         assert!(!deep_delete_setting(&json!({})).unwrap());
         assert!(deep_delete_setting(&json!({"LinlangDeepDelete":true})).unwrap());
         assert!(deep_delete_setting(&json!({"LinlangDeepDelete":"true"})).is_err());
+    }
+    #[tokio::test]
+    async fn deletion_rejects_paths_outside_configured_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        tokio::fs::create_dir(&root).await.unwrap();
+        let outside = dir.path().join("outside");
+        tokio::fs::write(&outside, b"untouched").await.unwrap();
+        let roots = [tokio::fs::canonicalize(root).await.unwrap()];
+        assert!(matches!(
+            prepare_library_item_file_removal(&roots, outside.to_str().unwrap()).await,
+            Err(AppError::DeletionDenied)
+        ));
     }
     #[tokio::test]
     async fn overlapping_removals_lock_each_shared_path_once() {
@@ -524,6 +497,13 @@ mod tests {
         let target = root.join("movie.mkv");
         let strm = root.join("movie.strm");
         tokio::fs::write(&target, b"media").await.unwrap();
+        tokio::fs::write(&strm, [0xff]).await.unwrap();
+        assert!(
+            prepare_deep_strm_target_file(&strm.to_string_lossy())
+                .await
+                .is_err()
+        );
+        assert!(strm.exists() && target.exists());
         tokio::fs::write(&strm, format!("{}\n", target.display()))
             .await
             .unwrap();

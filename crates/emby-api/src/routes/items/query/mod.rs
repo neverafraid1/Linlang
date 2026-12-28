@@ -935,10 +935,10 @@ pub(super) async fn get_item_counts(
         cache_tags.sort();
         cache_tags.dedup();
         format!(
-            "item-counts:{visibility_user_id}:admin={admin_bypass}:favorite={favorite_scope}:libraries={}:rating={:?}:tags={}:inc={policy_inclusive}",
+            "item-counts:v2:{visibility_user_id}:admin={admin_bypass}:favorite={favorite_scope}:libraries={}:rating={:?}:tags={}:inc={policy_inclusive}",
             crate::state::hash_sorted_id_list(&visible_libraries),
             rating_limit,
-            cache_tags.join(","),
+            serde_json::json!(cache_tags),
         )
     } else {
         String::new()

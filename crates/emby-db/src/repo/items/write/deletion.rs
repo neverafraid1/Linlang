@@ -33,7 +33,7 @@ pub async fn delete(pool: &PgPool, id: i64) -> DbResult<DeletedMediaCleanup> {
 /// being no surviving version.  Keeping all three deletion stages in the same
 /// transaction avoids both per-file commits and transient orphan rows.
 pub async fn delete_many(pool: &PgPool, ids: &[i64]) -> DbResult<DeletedMediaCleanup> {
-    delete_candidates(&orm_db(pool), ids, None).await
+    delete_candidates(&orm_db(pool), ids, None, None).await
 }
 
 /// Only reconcile paths that still match the scanner's snapshot after locking.
@@ -45,15 +45,33 @@ pub async fn delete_many_matching_paths(
     let ids: Vec<_> = candidates.iter().map(|(id, _)| *id).collect();
     let paths = candidates
         .iter()
-        .map(|(id, path)| (*id, path.as_str()))
+        .map(|(id, path)| (*id, Some(path.as_str())))
         .collect();
-    delete_candidates(&orm_db(pool), &ids, Some(&paths)).await
+    delete_candidates(&orm_db(pool), &ids, Some(&paths), None).await
 }
+
+/// A user deletion includes pathless folders. Unlike scanner reconciliation,
+/// a changed path or library invalidates the operation for the entire group.
+pub async fn delete_planned_versions(
+    pool: &PgPool,
+    library_id: i64,
+    versions: &[(i64, Option<String>)],
+) -> DbResult<DeletedMediaCleanup> {
+    let ids: Vec<_> = versions.iter().map(|v| v.0).collect();
+    let paths = versions
+        .iter()
+        .map(|(id, path)| (*id, path.as_deref()))
+        .collect();
+    delete_candidates(&orm_db(pool), &ids, Some(&paths), Some(library_id)).await
+}
+
+type ExpectedPaths<'a> = HashSet<(i64, Option<&'a str>)>;
 
 async fn delete_candidates(
     db: &DatabaseConnection,
     ids: &[i64],
-    paths: Option<&HashSet<(i64, &str)>>,
+    paths: Option<&ExpectedPaths<'_>>,
+    library_id: Option<i64>,
 ) -> DbResult<DeletedMediaCleanup> {
     if ids.is_empty() {
         return Ok(DeletedMediaCleanup::default());
@@ -62,6 +80,14 @@ async fn delete_candidates(
         let tx = db.begin().await.map_err(orm_err)?;
         pin_version_libraries(&tx, ids, None).await?;
         let deletion = lock_deletion_versions(&tx, ids, paths, &[]).await?;
+        if let Some(library) = library_id
+            && (deletion.targets.len() != ids.len()
+                || deletion.versions.iter().any(|v| v.library_id != library))
+        {
+            return Err(crate::DbError::Conflict(
+                "Media changed during deletion".into(),
+            ));
+        }
         if !deletion.lock_parents(&tx, None, Vec::new()).await? {
             tx.rollback().await.map_err(orm_err)?;
             continue;
@@ -81,7 +107,7 @@ pub(super) struct LockedDeletion {
 pub(super) async fn lock_deletion_versions(
     tx: &DatabaseTransaction,
     ids: &[i64],
-    paths: Option<&HashSet<(i64, &str)>>,
+    paths: Option<&ExpectedPaths<'_>>,
     parent_ids: &[i64],
 ) -> DbResult<LockedDeletion> {
     let rows = lock_version_families(tx, ids, parent_ids).await?;
@@ -89,13 +115,7 @@ pub(super) async fn lock_deletion_versions(
     let targets: Vec<_> = rows
         .iter()
         .filter(|v| requested.contains(&v.id))
-        .filter(|v| {
-            paths.is_none_or(|paths| {
-                v.path
-                    .as_deref()
-                    .is_some_and(|p| paths.contains(&(v.id, p)))
-            })
-        })
+        .filter(|v| paths.is_none_or(|paths| paths.contains(&(v.id, v.path.as_deref()))))
         .map(|v| (v.id, v.entity_id))
         .collect();
     let affected: HashSet<_> = targets.iter().map(|&(_, entity)| entity).collect();

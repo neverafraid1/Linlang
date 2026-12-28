@@ -1,6 +1,6 @@
 //! Repository for `playlists` and content-addressed `playlist_items` tables.
 
-use crate::error::DbResult;
+use crate::error::{DbError, DbResult};
 use chrono::Utc;
 use sea_orm::{
     ActiveValue::Set,
@@ -93,7 +93,11 @@ pub async fn insert(
 }
 
 async fn lock_playlist_orm(tx: &DatabaseTransaction, playlist_id: i64) -> DbResult<()> {
-    lock_id_exists(tx, Playlists, Col::Id, playlist_id, LockType::Update).await?;
+    if !lock_id_exists(tx, Playlists, Col::Id, playlist_id, LockType::Update).await? {
+        return Err(DbError::NotFound(format!(
+            "Playlist {playlist_id} not found"
+        )));
+    }
     Ok(())
 }
 
@@ -470,89 +474,148 @@ pub async fn get_visible_item_count(
     Ok(saturating_count(count))
 }
 
+type VisibleReorder<'a> = Box<dyn FnOnce(&[(i64, bool)]) -> Option<Vec<i64>> + Send + 'a>;
+
+enum EntryAction<'a> {
+    Add(&'a [i64]),
+    Remove(&'a [i64]),
+    Reorder(&'a [i64]),
+    MoveVisible {
+        libraries: &'a [i64],
+        policy: VisibilityPolicy<'a>,
+        reorder: VisibleReorder<'a>,
+    },
+}
+
 pub async fn add_items(pool: &PgPool, playlist_id: i64, item_ids: &[i64]) -> DbResult<i32> {
-    if item_ids.is_empty() {
-        return Ok(0);
+    let count = change_entries(pool, playlist_id, EntryAction::Add(item_ids)).await?;
+    Ok(i32::try_from(count).unwrap_or(i32::MAX))
+}
+
+pub async fn remove_entries(pool: &PgPool, playlist_id: i64, entry_ids: &[i64]) -> DbResult<usize> {
+    change_entries(pool, playlist_id, EntryAction::Remove(entry_ids)).await
+}
+
+pub async fn reorder_entries(
+    pool: &PgPool,
+    playlist_id: i64,
+    ordered_entry_ids: &[i64],
+) -> DbResult<()> {
+    change_entries(pool, playlist_id, EntryAction::Reorder(ordered_entry_ids))
+        .await
+        .map(|_| ())
+}
+
+pub async fn reorder_visible_with(
+    pool: &PgPool,
+    playlist_id: i64,
+    libraries: &[i64],
+    policy: VisibilityPolicy<'_>,
+    reorder: impl FnOnce(&[(i64, bool)]) -> Option<Vec<i64>> + Send,
+) -> DbResult<bool> {
+    let action = EntryAction::MoveVisible {
+        libraries,
+        policy,
+        reorder: Box::new(reorder),
+    };
+    Ok(change_entries(pool, playlist_id, action).await? != 0)
+}
+
+async fn change_entries(
+    pool: &PgPool,
+    playlist_id: i64,
+    action: EntryAction<'_>,
+) -> DbResult<usize> {
+    match &action {
+        EntryAction::Add([])
+        | EntryAction::Remove([])
+        | EntryAction::Reorder([])
+        | EntryAction::MoveVisible { libraries: [], .. } => return Ok(0),
+        _ => {}
     }
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let resolved_keys = ordered_version_keys_orm(&tx, item_ids).await?;
-    if resolved_keys.is_empty() {
-        tx.commit().await.map_err(orm_err)?;
-        return Ok(0);
-    }
-
-    // Serialize additions before allocating per-playlist IDs and positions.
+    // Imports and additions both lock versions and entities before the parent.
+    // Existing entry IDs need no media locks. Read slots only under the parent lock.
+    let keys = if let EntryAction::Add(ids) = action {
+        ordered_version_keys_orm(&tx, ids).await?
+    } else {
+        Vec::new()
+    };
     lock_playlist_orm(&tx, playlist_id).await?;
+    let count = match action {
+        EntryAction::Add(_) => {
+            let count = keys.len();
+            if count > 0 {
+                append_locked_entries(&tx, playlist_id, keys).await?;
+            }
+            count
+        }
+        EntryAction::Remove(ids) => remove_locked_entries(&tx, playlist_id, ids).await?,
+        EntryAction::Reorder(ids) => reorder_entries_on(&tx, playlist_id, ids).await?,
+        EntryAction::MoveVisible {
+            libraries,
+            policy,
+            reorder,
+        } => {
+            let slots = visible_slots(&tx, playlist_id, libraries, policy).await?;
+            if let Some(ids) = reorder(&slots) {
+                reorder_entries_on(&tx, playlist_id, &ids).await?
+            } else {
+                0
+            }
+        }
+    };
+    tx.commit().await.map_err(orm_err)?;
+    Ok(count)
+}
+
+async fn remove_locked_entries(
+    tx: &DatabaseTransaction,
+    playlist_id: i64,
+    entry_ids: &[i64],
+) -> DbResult<usize> {
+    let removed = PlaylistItems::delete_many()
+        .filter(ItemCol::PlaylistId.eq(playlist_id))
+        .filter(col_eq_any(ItemCol::EntryId, entry_ids.to_vec()))
+        .exec(tx)
+        .await
+        .map_err(orm_err)?;
+    Ok(usize::try_from(removed.rows_affected).unwrap_or(usize::MAX))
+}
+
+async fn append_locked_entries(
+    tx: &DatabaseTransaction,
+    playlist_id: i64,
+    resolved_keys: Vec<String>,
+) -> DbResult<()> {
     let (max_entry_id, max_order) = PlaylistItems::find()
         .select_only()
         .column_as(ItemCol::EntryId.max(), "max_entry_id")
         .column_as(ItemCol::SortOrder.max(), "max_order")
         .filter(ItemCol::PlaylistId.eq(playlist_id))
         .into_tuple::<(Option<i64>, Option<i32>)>()
-        .one(&tx)
+        .one(tx)
         .await
         .map_err(orm_err)?
         .unwrap_or_default();
 
-    let item_count = i32::try_from(resolved_keys.len()).unwrap_or(i32::MAX);
     insert_playlist_entries_orm(
-        &tx,
+        tx,
         playlist_id,
         resolved_keys,
         max_entry_id.unwrap_or(0).saturating_add(1),
         max_order.unwrap_or(-1).saturating_add(1),
     )
-    .await?;
-    tx.commit().await.map_err(orm_err)?;
-    Ok(item_count)
+    .await
 }
 
-pub async fn remove_entries(pool: &PgPool, playlist_id: i64, entry_ids: &[i64]) -> DbResult<()> {
-    if entry_ids.is_empty() {
-        return Ok(());
-    }
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    lock_playlist_orm(&tx, playlist_id).await?;
-    PlaylistItems::delete_many()
-        .filter(ItemCol::PlaylistId.eq(playlist_id))
-        .filter(col_eq_any(ItemCol::EntryId, entry_ids.to_vec()))
-        .exec(&tx)
-        .await
-        .map_err(orm_err)?;
-    tx.commit().await.map_err(orm_err)
-}
-
-/// Reorder playlist entries by providing their numeric PlaylistItemIds.
-pub async fn reorder_entries(
-    pool: &PgPool,
-    playlist_id: i64,
-    ordered_entry_ids: &[i64],
-) -> DbResult<()> {
-    if ordered_entry_ids.is_empty() {
-        return Ok(());
-    }
-
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    lock_playlist_orm(&tx, playlist_id).await?;
-    reorder_entries_on(&tx, playlist_id, ordered_entry_ids).await?;
-    tx.commit().await.map_err(orm_err)
-}
-
-/// Serialize with add/remove/import on the parent row. Resolve both the
-/// persisted slots and their visibility in one statement after taking the lock.
-pub async fn reorder_visible_with(
-    pool: &PgPool,
+async fn visible_slots(
+    tx: &DatabaseTransaction,
     playlist_id: i64,
     libraries: &[i64],
     policy: VisibilityPolicy<'_>,
-    reorder: impl FnOnce(&[(i64, bool)]) -> Option<Vec<i64>>,
-) -> DbResult<bool> {
-    if libraries.is_empty() {
-        return Ok(false);
-    }
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    lock_playlist_orm(&tx, playlist_id).await?;
-    let slots = PlaylistItems::find()
+) -> DbResult<Vec<(i64, bool)>> {
+    PlaylistItems::find()
         .select_only()
         .column(ItemCol::EntryId)
         .column_as(
@@ -563,22 +626,16 @@ pub async fn reorder_visible_with(
         .order_by_asc(ItemCol::SortOrder)
         .order_by_asc(ItemCol::EntryId)
         .into_tuple::<(i64, bool)>()
-        .all(&tx)
+        .all(tx)
         .await
-        .map_err(orm_err)?;
-    let order = reorder(&slots);
-    if let Some(ids) = &order {
-        reorder_entries_on(&tx, playlist_id, ids).await?;
-    }
-    tx.commit().await.map_err(orm_err)?;
-    Ok(order.is_some())
+        .map_err(orm_err)
 }
 
 async fn reorder_entries_on(
     tx: &DatabaseTransaction,
     playlist_id: i64,
     ordered_entry_ids: &[i64],
-) -> DbResult<()> {
+) -> DbResult<usize> {
     let sort_orders: Vec<i32> = (0..ordered_entry_ids.len())
         .map(|index| i32::try_from(index).unwrap_or(i32::MAX))
         .collect();
@@ -605,6 +662,26 @@ async fn reorder_entries_on(
             sort_orders.into(),
         ],
     );
-    tx.execute_raw(stmt).await.map_err(orm_err)?;
-    Ok(())
+    let result = tx.execute_raw(stmt).await.map_err(orm_err)?;
+    Ok(usize::try_from(result.rows_affected()).unwrap_or(usize::MAX))
+}
+
+#[cfg(test)]
+mod entry_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn empty_membership_changes_skip_the_transaction_and_visible_callback() {
+        let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        assert_eq!(add_items(&pool, 1, &[]).await.unwrap(), 0);
+        remove_entries(&pool, 1, &[]).await.unwrap();
+        reorder_entries(&pool, 1, &[]).await.unwrap();
+        assert!(
+            !reorder_visible_with(&pool, 1, &[], VisibilityPolicy::default(), |_| {
+                panic!("no visible libraries")
+            })
+            .await
+            .unwrap()
+        );
+    }
 }

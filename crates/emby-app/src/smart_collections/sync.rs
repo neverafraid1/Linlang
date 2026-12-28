@@ -12,7 +12,9 @@ use emby_catalog::virtual_libraries::{apply_rules, physical_library_ids};
 
 static SMART_COLLECTION_SYNC_LOCKS: OnceLock<KeyedAsyncLocks<i64>> = OnceLock::new();
 
-pub async fn lock_smart_collection_sync(collection_id: i64) -> tokio::sync::OwnedMutexGuard<()> {
+pub(super) async fn lock_smart_collection_sync(
+    collection_id: i64,
+) -> tokio::sync::OwnedMutexGuard<()> {
     SMART_COLLECTION_SYNC_LOCKS
         .get_or_init(KeyedAsyncLocks::default)
         .lock_for(collection_id)
@@ -37,7 +39,7 @@ pub fn parse_smart_collection_config(raw: &Value) -> AppResult<VirtualLibraryCon
 const DEFAULT_SMART_COLLECTION_MAX_ITEMS: i64 = 200;
 const MAX_SMART_COLLECTION_MAX_ITEMS: i64 = 500;
 
-pub async fn evaluate_smart_collection_matched_ids(
+pub(super) async fn evaluate_smart_collection_matched_ids(
     state: &crate::runtime::AppState,
     collection_id: i64,
     collection_type: &str,
@@ -86,31 +88,22 @@ pub async fn evaluate_smart_collection_matched_ids(
         .map_err(Into::into)
 }
 
-pub async fn sync_smart_collection_members_locked(
+pub(super) async fn sync_smart_collection_members_locked(
     state: &crate::runtime::AppState,
-    collection_id: i64,
-    collection_type: &str,
-    config: &VirtualLibraryConfig,
+    current: &emby_db::models::SmartCollectionRow,
     _guard: &tokio::sync::OwnedMutexGuard<()>,
 ) -> AppResult<i32> {
-    let ordered_version_ids =
-        evaluate_smart_collection_matched_ids(state, collection_id, collection_type, config)
+    let config = parse_smart_collection_config(&current.config)?;
+    let ordered_version_ids = evaluate_smart_collection_matched_ids(
+        state,
+        current.collection_id,
+        &current.collection_type,
+        &config,
+    )
+    .await?;
+    let matched_count =
+        emby_db::repo::smart_collections::refresh_members(&state.db, current, &ordered_version_ids)
             .await?;
-
-    let synced = emby_db::repo::collections::replace_items_ordered(
-        &state.db,
-        collection_id,
-        &ordered_version_ids,
-    )
-    .await?;
-    let matched_count = i32::try_from(synced).unwrap_or(i32::MAX);
-    emby_db::repo::smart_collections::update_sync_stats(
-        &state.db,
-        collection_id,
-        matched_count,
-        chrono::Utc::now(),
-    )
-    .await?;
     state.media_cache.invalidate_media_read_cache().await;
     Ok(matched_count)
 }
@@ -120,36 +113,24 @@ pub async fn sync_smart_collection_members_locked(
 pub async fn refresh_all_smart_collections(state: &crate::runtime::AppState) -> AppResult<usize> {
     let rows = emby_db::repo::smart_collections::list_all(&state.db).await?;
     let mut refreshed = 0usize;
+    let mut first_failure = None;
     for row in rows {
-        let sync_guard = lock_smart_collection_sync(row.collection_id).await;
-        let Some(current) =
-            emby_db::repo::smart_collections::get_by_collection_id(&state.db, row.collection_id)
-                .await?
-        else {
-            continue;
-        };
-        let config = parse_smart_collection_config(&current.config)?;
-        match sync_smart_collection_members_locked(
-            state,
-            current.collection_id,
-            &current.collection_type,
-            &config,
-            &sync_guard,
-        )
-        .await
-        {
+        match super::execute(state, super::RuleAction::Sync(row.collection_id)).await {
             Ok(_) => refreshed += 1,
+            // Another administrator can remove the rule after list_all.
+            Err(crate::AppError::NotFound(_)) => continue,
             Err(error) => {
                 tracing::warn!(
-                    collection_id = current.collection_id,
-                    name = %current.name,
+                    collection_id = row.collection_id,
+                    name = %row.name,
                     %error,
                     "Failed to refresh smart collection"
                 );
+                first_failure.get_or_insert(error);
             }
         }
     }
-    Ok(refreshed)
+    first_failure.map_or(Ok(refreshed), Err)
 }
 
 #[cfg(test)]

@@ -2,8 +2,8 @@ use super::*;
 
 pub(crate) use emby_app::user_helpers::{
     default_user_configuration, default_user_policy, dummy_password_hash,
-    effective_user_configuration, effective_user_configuration_with_global, effective_user_policy,
-    generate_password_reset_pin, password_hash_for, verify_password,
+    effective_user_configuration_with_global, effective_user_policy, generate_password_reset_pin,
+    password_hash_for, verify_password,
 };
 
 pub(super) async fn verify_password_off_thread(
@@ -31,10 +31,32 @@ pub(super) struct UserPrimaryImage {
     pub(super) aspect_ratio: Option<f64>,
 }
 
+pub(super) enum UserFields {
+    Public,
+    Private { subtitle_mode: String },
+}
+
+impl UserFields {
+    // Validate the response configuration before provisioning a user or
+    // issuing a session. Keep the same snapshot through response rendering.
+    pub(super) async fn private(state: &ApiState) -> ApiResult<Self> {
+        let subtitle_mode = state
+            .runtime_config
+            .read()
+            .await
+            .playback_track_preferences
+            .as_ref()
+            .map_err(Clone::clone)?
+            .subtitle_mode
+            .clone();
+        Ok(Self::Private { subtitle_mode })
+    }
+}
+
 pub(super) fn user_row_to_emby_json(
     row: &emby_db::models::UserRow,
     server_id: &str,
-    include_private_fields: bool,
+    fields: &UserFields,
     primary_image: Option<&UserPrimaryImage>,
 ) -> Value {
     let prefix = row
@@ -48,7 +70,7 @@ pub(super) fn user_row_to_emby_json(
     if let Some(prefix) = prefix {
         item.insert("Prefix".into(), json!(prefix));
     }
-    if include_private_fields {
+    if matches!(fields, UserFields::Private { .. }) {
         item.insert("DateCreated".into(), json!(emby_date(row.created_at)));
     }
     item.insert("Id".into(), json!(row.id.simple().to_string()));
@@ -63,7 +85,7 @@ pub(super) fn user_row_to_emby_json(
         "HasConfiguredPassword".into(),
         json!(!row.password_hash.is_empty()),
     );
-    if !include_private_fields {
+    if matches!(fields, UserFields::Public) {
         item.insert(
             "LastLoginDate".into(),
             json!(emby_date(row.last_login_at.unwrap_or(row.created_at))),
@@ -73,7 +95,7 @@ pub(super) fn user_row_to_emby_json(
             json!(emby_date(row.last_activity_at.unwrap_or(row.created_at))),
         );
     }
-    if include_private_fields {
+    if let UserFields::Private { subtitle_mode } = fields {
         if let Some(last_login) = row.last_login_at {
             item.insert("LastLoginDate".into(), json!(emby_date(last_login)));
         }
@@ -82,7 +104,7 @@ pub(super) fn user_row_to_emby_json(
         }
         item.insert(
             "Configuration".into(),
-            effective_user_configuration(&row.configuration),
+            effective_user_configuration_with_global(&row.configuration, subtitle_mode),
         );
         item.insert("Policy".into(), effective_user_policy(&row.policy));
     }
@@ -121,71 +143,20 @@ pub(super) async fn user_rows_to_emby_json(
 ) -> ApiResult<Vec<Value>> {
     let user_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
     let primary_images = user_primary_images(state, &user_ids).await?;
-    let global_subtitle_mode = if include_private_fields {
-        Some(
-            state
-                .runtime_config
-                .read()
-                .await
-                .playback_track_preferences
-                .as_ref()
-                .map_err(Clone::clone)?
-                .subtitle_mode
-                .clone(),
-        )
+    let fields = if include_private_fields {
+        UserFields::private(state).await?
     } else {
-        None
+        UserFields::Public
     };
     Ok(rows
         .iter()
         .map(|row| {
-            let mut value = user_row_to_emby_json(
+            user_row_to_emby_json(
                 row,
                 &state.config.server_id,
-                include_private_fields,
+                &fields,
                 primary_images.get(&row.id),
-            );
-            if let Some(ref mode) = global_subtitle_mode
-                && let Some(obj) = value.as_object_mut()
-            {
-                obj.insert(
-                    "Configuration".into(),
-                    effective_user_configuration_with_global(&row.configuration, mode),
-                );
-            }
-            value
+            )
         })
         .collect())
-}
-
-pub(super) async fn user_row_to_emby_json_with_state(
-    state: &ApiState,
-    row: &emby_db::models::UserRow,
-    include_private_fields: bool,
-) -> ApiResult<Value> {
-    let primary_images = user_primary_images(state, &[row.id]).await?;
-    let mut value = user_row_to_emby_json(
-        row,
-        &state.config.server_id,
-        include_private_fields,
-        primary_images.get(&row.id),
-    );
-    if include_private_fields {
-        let global_subtitle_mode = state
-            .runtime_config
-            .read()
-            .await
-            .playback_track_preferences
-            .as_ref()
-            .map_err(Clone::clone)?
-            .subtitle_mode
-            .clone();
-        if let Some(obj) = value.as_object_mut() {
-            obj.insert(
-                "Configuration".into(),
-                effective_user_configuration_with_global(&row.configuration, &global_subtitle_mode),
-            );
-        }
-    }
-    Ok(value)
 }

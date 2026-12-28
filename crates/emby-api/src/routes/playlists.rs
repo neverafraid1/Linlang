@@ -17,6 +17,7 @@ use crate::catalog::params::get_instant_mix;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 use crate::state::ApiState;
+use emby_catalog::playlists::PlaylistEdit;
 use emby_catalog::projection::{ItemProjection, project_item_dto_with_image_options};
 use emby_dto::misc::{AddToPlaylistResult, PlaylistCreationResult};
 
@@ -101,7 +102,6 @@ async fn create_playlist(
             &parse_playlist_item_ids(ids.as_deref())?,
         )
         .await?;
-    state.media_cache.invalidate_media_read_cache().await;
 
     Ok(Json(PlaylistCreationResult {
         id: id.to_string(),
@@ -198,15 +198,8 @@ async fn add_playlist_items(
 ) -> ApiResult<impl IntoResponse> {
     let uid = parse_playlist_id(&id)?;
     let playlist = state.actor(&auth).playlist(uid).await?;
-    let item_added_count = if let Some(ids_str) = q.ids.as_deref() {
-        let added = playlist
-            .add(&parse_playlist_item_ids(Some(ids_str))?)
-            .await?;
-        state.media_cache.invalidate_media_read_cache().await;
-        added
-    } else {
-        0
-    };
+    let ids = parse_playlist_item_ids(q.ids.as_deref())?;
+    let item_added_count = playlist.edit(PlaylistEdit::Add(&ids)).await?;
     Ok(Json(AddToPlaylistResult {
         id: uid.to_string(),
         item_added_count,
@@ -227,11 +220,8 @@ async fn remove_playlist_items(
 ) -> ApiResult<impl IntoResponse> {
     let uid = parse_playlist_id(&id)?;
     let playlist = state.actor(&auth).playlist(uid).await?;
-    if let Some(ids_str) = q.entry_ids.as_deref() {
-        let entry_ids = parse_entry_id_list(Some(ids_str))?;
-        playlist.remove(&entry_ids).await?;
-        state.media_cache.invalidate_media_read_cache().await;
-    }
+    let ids = parse_entry_id_list(q.entry_ids.as_deref())?;
+    playlist.edit(PlaylistEdit::RemoveEntries(&ids)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -297,9 +287,12 @@ async fn move_playlist_item(
         .parse::<i64>()
         .map_err(|_| ApiError::ValidationError("Invalid playlist item ID".into()))?;
     let playlist = state.actor(&auth).playlist(playlist_id).await?;
-    if playlist.move_entry(entry_id, new_index).await? {
-        state.media_cache.invalidate_media_read_cache().await;
-    }
+    playlist
+        .edit(PlaylistEdit::Move {
+            entry_id,
+            visible_index: new_index,
+        })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

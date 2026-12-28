@@ -29,7 +29,7 @@ impl HlsSegmentOwnerMeta {
 
 impl TranscodeManager {
     /// Look up the owning HLS session/item metadata for a segment owned by `user_id`
-    /// when `access_epoch` advanced and DB ACL/policy revalidation is required.
+    /// when an epoch advanced and DB ACL/policy revalidation is required.
     pub fn hls_segment_owner_meta(
         &self,
         user_id: &str,
@@ -41,6 +41,7 @@ impl TranscodeManager {
             return None;
         }
         Some(HlsSegmentOwnerMeta {
+            generation: output.generation,
             storage_id: storage_id.to_string(),
             session_id: output.session_id.clone(),
             item_id: output.access.item_id.clone(),
@@ -48,22 +49,56 @@ impl TranscodeManager {
         })
     }
 
-    /// Advance the stored `access_epoch` of an HLS output after a fresh DB ACL &
-    /// playback policy check succeeded, returning subsequent segments to the 0-DB fast path.
-    pub fn refresh_hls_output_access_epoch(
+    /// Publish both epochs only for the exact input and generation verified by the caller.
+    pub fn refresh_hls_output_epochs(
         &self,
-        storage_id: &str,
+        meta: &HlsSegmentOwnerMeta,
         user_id: &str,
+        input: &str,
         access_epoch: u64,
-    ) {
-        if let Some(output) = self.hls_outputs.get(storage_id)
+        catalog_epoch: u64,
+    ) -> bool {
+        let Some(session) = self.hls_sessions.get(&meta.session_id) else {
+            return false;
+        };
+        if session.storage_id != meta.storage_id || session.params.input != input {
+            return false;
+        }
+        if let Some(output) = self.hls_outputs.get(&meta.storage_id)
+            && output.generation == meta.generation
             && output.access.user_id == user_id
         {
-            output
-                .access
-                .access_epoch
-                .store(access_epoch, Ordering::Release);
+            output.access.refresh_epochs(access_epoch, catalog_epoch);
+            return true;
         }
+        false
+    }
+
+    /// An ACL lookup may finish after the client has reused its PlaySessionId.
+    /// Retire just the generation that triggered that lookup.
+    pub async fn retire_hls_output(&self, meta: &HlsSegmentOwnerMeta) {
+        let lock = self.session_locks.lock_for(meta.session_id.clone());
+        let _gate = lock.lock().await;
+        let Some(output) = self.hls_outputs.get(&meta.storage_id) else {
+            return;
+        };
+        if output.generation != meta.generation || output.session_id != meta.session_id {
+            return;
+        }
+        let target = HlsOutputTarget {
+            storage_id: meta.storage_id.clone(),
+            generation: meta.generation,
+            output_dir: output.output_dir.clone(),
+        };
+        drop(output);
+        self.stop_locked(
+            &meta.session_id,
+            StopTargets {
+                active_generation: Some(meta.generation),
+                outputs: vec![target],
+            },
+        )
+        .await;
     }
 
     /// Resolve a generated HLS segment while enforcing item ownership.
@@ -79,13 +114,14 @@ impl TranscodeManager {
 
     /// Resolve a generated HLS segment in memory using the opaque 32-hex
     /// `storage_id` prefix, verifying user ownership, requested item/source
-    /// binding, and access epoch so steady-state segment fetches avoid PG.
+    /// binding, and both epochs so steady-state segment fetches avoid PG.
     pub async fn resolve_hls_segment_for_request(
         &self,
         requested_item_id: &str,
         media_source_id: Option<&str>,
         user_id: &str,
         access_epoch: u64,
+        catalog_epoch: u64,
         segment_name: &str,
     ) -> MediaResult<Option<PathBuf>> {
         self.segment_path(segment_name, user_id, |access| {
@@ -96,6 +132,7 @@ impl TranscodeManager {
                 Some(requested_item_id),
                 media_source_id,
             ) && access.access_epoch.load(Ordering::Acquire) == access_epoch
+                && access.catalog_epoch.load(Ordering::Acquire) == catalog_epoch
         })
         .await
     }

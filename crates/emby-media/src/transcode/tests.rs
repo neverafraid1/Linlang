@@ -61,16 +61,6 @@ fn active_play_method_prefers_tasks_and_respects_explicit_sessions() {
     );
 }
 
-async fn wait_until_inactive(manager: &TranscodeManager, session_id: &str) {
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while manager.active_tasks.contains_key(session_id) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("child process did not become inactive");
-}
-
 #[tokio::test]
 async fn direct_stream_start_waits_for_the_same_session_lock_as_hls() {
     let manager = TranscodeManager::new("/unused/ffmpeg", std::env::temp_dir());
@@ -99,13 +89,13 @@ async fn cancel_terminates_the_tracked_child() {
     let manager = TranscodeManager::new("/unused/ffmpeg", std::env::temp_dir());
     let mut command = Command::new("/bin/sh");
     command
-        .args(["-c", "sleep 30"])
+        .args(["-c", "kill -STOP $$"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
     let child = command.spawn().unwrap();
 
-    manager.track_child(
+    let (_, mut exit) = manager.track_child(
         child,
         test_task("cancel-test"),
         None,
@@ -114,7 +104,8 @@ async fn cancel_terminates_the_tracked_child() {
         manager.acquire_transcode_slot().unwrap(),
     );
     assert!(manager.cancel("cancel-test"));
-    wait_until_inactive(&manager, "cancel-test").await;
+    assert!(exit.wait_for(|done| *done).await.is_ok());
+    assert!(!manager.active_tasks.contains_key("cancel-test"));
     assert!(!manager.cancel("cancel-test"));
 }
 
@@ -139,7 +130,7 @@ async fn immediately_exiting_child_does_not_leave_a_stale_task() {
         manager.acquire_transcode_slot().unwrap(),
     );
     assert!(exit_rx.wait_for(|exited| *exited).await.is_ok());
-    wait_until_inactive(&manager, "short-test").await;
+    assert!(!manager.active_tasks.contains_key("short-test"));
 }
 
 #[tokio::test]
@@ -191,6 +182,7 @@ async fn hls_segments_are_scoped_to_their_item_and_output_directory() {
                 Some("mediasource_item-a"),
                 "user-a",
                 7,
+                3,
                 &segment_name,
             )
             .await
@@ -213,13 +205,21 @@ async fn hls_segments_are_scoped_to_their_item_and_output_directory() {
         assert_eq!(owner.matches_request(Some(id), source), allowed);
         assert_eq!(
             manager
-                .resolve_hls_segment_for_request(id, source, "user-a", 7, &segment_name)
+                .resolve_hls_segment_for_request(id, source, "user-a", 7, 3, &segment_name)
                 .await
                 .unwrap()
                 .is_some(),
             allowed
         );
     }
+    // A catalog change alone must be enough to invalidate a cached segment.
+    assert!(
+        manager
+            .resolve_hls_segment_for_request("parent-a", None, "user-a", 7, 4, &segment_name)
+            .await
+            .unwrap()
+            .is_none()
+    );
     // Mismatched media source or advanced access epoch must miss the memory fast path.
     assert!(
         manager
@@ -228,6 +228,7 @@ async fn hls_segments_are_scoped_to_their_item_and_output_directory() {
                 Some("mediasource_other"),
                 "user-a",
                 7,
+                3,
                 &segment_name,
             )
             .await
@@ -241,6 +242,7 @@ async fn hls_segments_are_scoped_to_their_item_and_output_directory() {
                 Some("mediasource_item-a"),
                 "user-a",
                 8,
+                3,
                 &segment_name,
             )
             .await
@@ -269,7 +271,14 @@ async fn hls_segments_are_scoped_to_their_item_and_output_directory() {
             .is_none()
     );
 
-    manager.cleanup_hls("session-a").await;
+    // Simulate an ACL lookup racing a replacement, even with the same storage ID.
+    manager.hls_outputs.get_mut(&storage_id).unwrap().generation = Uuid::new_v4();
+    manager.retire_hls_output(&owner).await;
+    assert!(output_dir.exists());
+    let current = manager
+        .hls_segment_owner_meta("user-a", &segment_name)
+        .unwrap();
+    manager.retire_hls_output(&current).await;
     assert!(!output_dir.exists());
     let _ = tokio::fs::remove_dir_all(root).await;
 }
@@ -306,7 +315,7 @@ async fn matching_hls_playlist_reuses_the_existing_process_output() {
             session_id: "session-a".into(),
             generation: Uuid::new_v4(),
             access: Arc::clone(&access),
-            output_dir,
+            output_dir: output_dir.clone(),
             last_access_unix: Arc::new(AtomicI64::new(0)),
             completed_at_unix: Arc::new(AtomicI64::new(0)),
             completed_successfully: Arc::new(AtomicBool::new(false)),
@@ -345,6 +354,7 @@ async fn matching_hls_playlist_reuses_the_existing_process_output() {
     // Any epoch change or bitrate change must miss memory reuse.
     let mut stale_meta = request_meta.clone();
     stale_meta.access_epoch += 1;
+    stale_meta.catalog_epoch += 1;
     assert!(
         manager
             .try_reuse_hls_session("session-a", "device-a", "user-a", &stale_meta, &candidate)
@@ -356,13 +366,43 @@ async fn matching_hls_playlist_reuses_the_existing_process_output() {
         .unwrap()
         .storage_id
         .clone();
-    manager.refresh_hls_output_access_epoch(&storage_id, "user-b", stale_meta.access_epoch);
+    let segment = format!("{storage_id}_00000.ts");
+    let owner = manager.hls_segment_owner_meta("user-a", &segment).unwrap();
+    let refresh = |user: &str, input: &str| {
+        manager.refresh_hls_output_epochs(
+            &owner,
+            user,
+            input,
+            stale_meta.access_epoch,
+            stale_meta.catalog_epoch,
+        )
+    };
+    assert!(!refresh("user-b", &params.input));
+    assert!(!refresh("user-a", "/media/changed.mkv"));
     assert!(
         manager
             .try_reuse_hls_session("session-a", "device-a", "user-a", &stale_meta, &candidate,)
             .is_none()
     );
-    manager.refresh_hls_output_access_epoch(&storage_id, "user-a", stale_meta.access_epoch);
+    assert!(refresh("user-a", &params.input));
+    tokio::fs::create_dir_all(&output_dir).await.unwrap();
+    tokio::fs::write(output_dir.join(&segment), b"segment")
+        .await
+        .unwrap();
+    assert_eq!(
+        manager
+            .resolve_hls_segment_for_request(
+                "item-a",
+                None,
+                "user-a",
+                stale_meta.access_epoch,
+                stale_meta.catalog_epoch,
+                &segment,
+            )
+            .await
+            .unwrap(),
+        Some(output_dir.join(&segment)),
+    );
     assert!(
         manager
             .try_reuse_hls_session("session-a", "device-a", "user-a", &stale_meta, &candidate,)

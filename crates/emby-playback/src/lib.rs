@@ -4,7 +4,10 @@ use dashmap::DashMap;
 use emby_core::concurrency::KeyedAsyncLocks;
 use std::{
     collections::VecDeque,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -126,6 +129,8 @@ struct StoppedInstance {
 /// Only the lifecycle lock holder may change the active instance.
 struct PlaybackSessionRuntime {
     active: Option<PlaybackRuntimeSnapshot>,
+    // Shared with queued heartbeats, including entries awaiting a retry.
+    progress_revoked: Option<Arc<AtomicBool>>,
     recently_stopped: VecDeque<StoppedInstance>,
     cached_at: Instant,
 }
@@ -134,6 +139,7 @@ impl Default for PlaybackSessionRuntime {
     fn default() -> Self {
         Self {
             active: None,
+            progress_revoked: None,
             recently_stopped: VecDeque::new(),
             cached_at: Instant::now(),
         }
@@ -199,6 +205,12 @@ impl PlaybackSessionRuntime {
         self.cached_at = now;
     }
 
+    fn supersede_progress(&mut self) {
+        if let Some(revoked) = self.progress_revoked.take() {
+            revoked.store(true, Ordering::Release);
+        }
+    }
+
     pub fn finish(&mut self, item_id: i64, play_session_id: Option<String>, now: Instant) {
         if self
             .active
@@ -207,6 +219,7 @@ impl PlaybackSessionRuntime {
         {
             return;
         }
+        self.supersede_progress();
         let previous = self.active.take();
         let id = play_session_id.or_else(|| previous.and_then(|entry| entry.play_session_id));
         self.remember_stop(item_id, id, now);
@@ -251,14 +264,31 @@ impl PlaybackRuntime {
         runtime.target(kind, item_id, play_session_id, Instant::now())
     }
 
-    fn update_playback_session(
+    /// Called under the session lifecycle lock when a synchronous write
+    /// replaces the position, even for a restart with the same client IDs.
+    pub fn supersede_progress(&self, session_id: &str) {
+        if let Some(mut runtime) = self.playback_runtimes.get_mut(session_id) {
+            runtime.supersede_progress();
+        }
+    }
+
+    pub fn progress_write(&self, session_id: &str) -> progress::ProgressWrite {
+        let revoked = self.update_playback_session(session_id, |runtime| {
+            Arc::clone(runtime.progress_revoked.get_or_insert_with(Arc::default))
+        });
+        progress::ProgressWrite {
+            lock: self.lifecycle_lock(session_id),
+            revoked,
+        }
+    }
+
+    fn update_playback_session<T>(
         &self,
         session_id: &str,
-        update: impl FnOnce(&mut PlaybackSessionRuntime),
-    ) {
+        update: impl FnOnce(&mut PlaybackSessionRuntime) -> T,
+    ) -> T {
         if let Some(mut runtime) = self.playback_runtimes.get_mut(session_id) {
-            update(&mut runtime);
-            return;
+            return update(&mut runtime);
         }
         if self.playback_runtimes.len() >= PLAYBACK_ACTIVITY_CACHE_LIMIT
             && let Some(oldest) = self
@@ -266,14 +296,15 @@ impl PlaybackRuntime {
                 .iter()
                 .min_by_key(|entry| entry.value().cached_at)
                 .map(|entry| entry.key().clone())
+            && let Some((_, mut retired)) = self.playback_runtimes.remove(&oldest)
         {
-            self.playback_runtimes.remove(&oldest);
+            retired.supersede_progress();
         }
         let mut runtime = self
             .playback_runtimes
             .entry(session_id.to_string())
             .or_default();
-        update(&mut runtime);
+        update(&mut runtime)
     }
 
     pub fn activate(&self, session_id: &str, snapshot: PlaybackRuntimeSnapshot) {

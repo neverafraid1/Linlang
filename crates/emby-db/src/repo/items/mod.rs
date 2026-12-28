@@ -46,7 +46,7 @@ pub use lookup::{
     list_library_paths_under_prefix, list_library_physical_paths_after,
     list_library_video_items_after, list_marker_episodes, list_marker_series,
     list_recent_episodes_for_catch_up_page, locked_hierarchy_targets,
-    playback_history_item_meta_by_versions, playlist_targets,
+    playback_history_item_meta_by_versions, playlist_targets, removal_candidates,
     tv_child_candidates_by_series_providers, user_data_keys_for_versions,
     version_candidates_by_emby_import, version_candidates_by_paths,
 };
@@ -67,7 +67,7 @@ pub use write::{
     DeletedMediaCleanup, EpisodeStructureUpdate, MediaItemInsert, MediaItemUpdate, MigrationWrite,
     RenamedPathOutcome, add_entity_tags_for_version, apply_manual_identification, delete,
     delete_many, delete_many_matching_paths, delete_orphaned_synthetic_tv_containers,
-    edit_media_streams, insert, insert_migrated_item, insert_with_status,
+    delete_planned_versions, edit_media_streams, insert, insert_migrated_item, insert_with_status,
     invalidate_media_info_for_version, mark_chapters_probed_empty, merge_chapter_images,
     merge_intro_markers, migrate_renamed_directory_paths, migrate_renamed_file_path,
     persist_probed_media, remove_alternate_media_sources, remove_entity_tags_for_version,

@@ -830,8 +830,7 @@ mod tests {
     #[tokio::test]
     async fn pre_policy_epoch_prevents_caching_stale_visible_library_ids_after_revocation() {
         let db = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
-        let epoch = std::sync::Arc::default();
-        let authorization = AuthorizationCache::new(None, std::sync::Arc::clone(&epoch));
+        let authorization = AuthorizationCache::new(None, std::sync::Arc::default());
         let service = AccessService {
             db: &db,
             authorization: &authorization,
@@ -853,8 +852,7 @@ mod tests {
         // revokes library access before visible_library_ids finishes caching.
         let epoch_before_policy = service.authorization.visible_library_ids_epoch();
         let stale_policy = user_policy(service, user_id).await.unwrap();
-        epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        authorization.invalidate_local_user(user_id);
+        authorization.invalidate_user(user_id).await;
 
         let computed = resolve_and_cache_visible_library_ids_at_epoch(
             service,

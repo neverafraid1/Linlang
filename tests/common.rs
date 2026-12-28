@@ -87,7 +87,14 @@ async fn persist_background_updates(
 
     let mut positions = Vec::with_capacity(progress.len());
     let mut resume = Vec::with_capacity(progress.len());
-    for update in progress.values() {
+    let mut guards = Vec::with_capacity(progress.len());
+    let mut updates: Vec<_> = progress.values().collect();
+    updates.sort_unstable_by(|a, b| a.session_id.cmp(&b.session_id));
+    for update in updates {
+        let Some(guard) = update.write.lock_current().await else {
+            continue;
+        };
+        guards.push(guard);
         let session_id = update.session_id.clone();
         positions.push((session_id, update.item_id, update.position_ticks));
         if !update.user_id.is_nil() {
@@ -103,7 +110,9 @@ async fn persist_background_updates(
         }
     }
     sessions::update_now_playing_positions_batch(&state.db, &positions).await?;
-    for user_id in playstate::record_playback_progress_batch(&state.db, &resume).await? {
+    let users = playstate::record_playback_progress_batch(&state.db, &resume).await?;
+    drop(guards);
+    for user_id in users {
         state
             .media_cache
             .invalidate_user_media_read_cache(user_id)
@@ -818,6 +827,35 @@ async fn http_heartbeats_flush_progress_and_activity() -> Result<(), Box<dyn std
         .await?
         .ok_or("missing resume position")?;
     assert_eq!(resume.playback_position_ticks, latest);
+
+    // Keep the heartbeat queued until the same session has restarted the
+    // same movie. Even a reused PlaySessionId must not admit the old batch.
+    for stop in [true, false] {
+        let mut reports = vec![("/Sessions/Playing/Progress", 4_000_000_000_i64)];
+        if stop {
+            reports.push(("/Sessions/Playing/Stopped", 5_000_000_000));
+        }
+        reports.push(("/Sessions/Playing", 100_000_000));
+        for (path, position) in reports {
+            let response = app
+                .post_auth(path, &token)
+                .json(&serde_json::json!({
+                    "ItemId": item_id.to_string(), "PlaySessionId": name, "PositionTicks": position
+                }))
+                .send()
+                .await?;
+            assert_eq!(response.status(), 204);
+        }
+        app.flush_background_workers().await?;
+        let restarted = sessions::get_by_id(&pool, &session_id)
+            .await?
+            .ok_or("missing restart")?;
+        assert_eq!(restarted.now_playing_position_ticks, Some(100_000_000));
+        let resume = playstate::get(&pool, user_id, item_id)
+            .await?
+            .ok_or("missing resume")?;
+        assert_eq!(resume.playback_position_ticks, 5_000_000_000);
+    }
 
     emby_db::repo::users::delete(&pool, user_id).await?;
     emby_db::repo::libraries::delete(&pool, library).await?;

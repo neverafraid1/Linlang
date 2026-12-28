@@ -127,6 +127,14 @@ impl PosterizarrConfig {
         self.enabled && self.enable_ws_sync
     }
 
+    pub(super) fn client_config(&self) -> emby_metadata::posterizarr::PosterizarrClientConfig<'_> {
+        emby_metadata::posterizarr::PosterizarrClientConfig {
+            server_url: &self.server_url,
+            api_key: &self.api_key,
+            timeout_ms: self.timeout_ms,
+        }
+    }
+
     pub fn to_runtime_config(&self) -> PosterizarrRuntimeConfig {
         PosterizarrRuntimeConfig {
             enabled: self.enabled,

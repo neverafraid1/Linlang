@@ -4,11 +4,47 @@ use std::sync::LazyLock;
 
 use emby_core::concurrency::{KeyedAsyncLocks, until_cancelled};
 use emby_core::error::{AppError, AppResult};
-use emby_core::state::AppState;
+use emby_core::state::{AppState, RuntimeConfig};
 use emby_db::repo::{items, scrape_tracking};
+use emby_metadata::posterizarr::PosterizarrClientConfig;
+use emby_metadata::provider::{ProviderBundle, ProviderConfig, ProviderResources};
 pub use emby_metadata::scraper::ScrapeRequest;
 use emby_metadata::scraper::{ScrapeOutcome, scrape_item_full};
 use tokio::sync::{OwnedMutexGuard, watch};
+
+/// Adapt the current runtime snapshot at the application boundary. Each job
+/// shares the process-wide gates and token cache but owns its client policy.
+pub fn provider_bundle(
+    state: &AppState,
+    rt: &RuntimeConfig,
+    language: &str,
+    country_code: &str,
+) -> AppResult<ProviderBundle> {
+    let posterizarr = &rt.posterizarr;
+    ProviderBundle::new(
+        ProviderConfig {
+            tmdb_api_key: rt.tmdb_api_key.as_deref(),
+            tvdb_api_key: rt.tvdb_api_key.as_deref(),
+            fanart_api_key: rt.fanart_api_key.as_deref(),
+            bangumi_access_token: rt.bangumi_access_token.as_deref(),
+            proxy_url: rt.http_proxy.as_deref(),
+            language,
+            country_code,
+            posterizarr: posterizarr.enabled.then_some(PosterizarrClientConfig {
+                server_url: &posterizarr.server_url,
+                api_key: &posterizarr.api_key,
+                timeout_ms: posterizarr.timeout_ms,
+            }),
+        },
+        ProviderResources {
+            tmdb: state.tmdb_rate_limiter.clone(),
+            tvdb: state.tvdb_rate_limiter.clone(),
+            fanart: state.fanart_rate_limiter.clone(),
+            bangumi: state.bangumi_rate_limiter.clone(),
+            tvdb_token: state.tvdb_token.clone(),
+        },
+    )
+}
 
 // Serialize an automatic attempt with a manual one for the same version,
 // including the final queue acknowledgement, without holding a DB connection.

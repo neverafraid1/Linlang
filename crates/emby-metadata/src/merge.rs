@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use emby_scanner::nfo::field_locked;
+use emby_core::metadata_fields::field_locked;
 
 use crate::provider::{MediaType, MetadataResult, PersonInfo, normalized_search_key};
 

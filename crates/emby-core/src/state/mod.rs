@@ -311,6 +311,10 @@ pub fn non_empty_config_value(value: Option<String>) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+// The SDK owns login and invalidation. This transitional state only stores
+// the current key and a single in-flight or completed authentication.
+type TvdbLogin = (String, Arc<tokio::sync::OnceCell<Arc<str>>>);
+
 /// 全局应用状态，通过 Axum State 提取器注入所有路由 Handler
 #[derive(Clone)]
 pub struct AppState {
@@ -432,7 +436,7 @@ pub struct AppState {
     pub video_preview_semaphore: Arc<Semaphore>,
     /// TVDB clients are intentionally short lived on manual API paths. Share
     /// their JWT so those requests do not perform a login for every item.
-    pub tvdb_token: Arc<RwLock<Option<(String, String)>>>,
+    pub tvdb_token: Arc<RwLock<Option<TvdbLogin>>>,
 
     /// 文件系统事件发送端（有界通道，背压保护）
     pub fs_event_tx: mpsc::Sender<FsEvent>,

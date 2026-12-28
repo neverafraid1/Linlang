@@ -364,8 +364,12 @@ pub(super) async fn delete_media_versions_and_files(
     for id in &cleanup.version_ids {
         state.invalidate_media_resource_kind(*id);
     }
+    let config = &state.config;
     emby_media::artifacts::remove_deleted_media_artifacts(
-        &state.config,
+        emby_media::artifacts::ArtifactDirs {
+            cache_dir: &config.cache_dir,
+            data_dir: &config.data_dir,
+        },
         &cleanup.version_ids,
         &cleanup.media_paths,
     )

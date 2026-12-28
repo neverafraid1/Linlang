@@ -8,7 +8,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use emby_core::concurrency::ProviderRateLimiter;
 use emby_core::error::{AppError, AppResult};
-use emby_core::state::TMDB_MIN_INTERVAL;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use reqwest::Method;
 use serde::Deserialize;
@@ -364,30 +363,19 @@ pub struct TmdbProvider {
 }
 
 impl TmdbProvider {
-    pub fn with_proxy(api_key: String, max_concurrent: usize, proxy_url: Option<&str>) -> Self {
-        // JWT tokens start with "eyJ" (base64 of `{"`)
+    pub(crate) fn new(
+        api_key: String,
+        client: reqwest::Client,
+        rate_limiter: Arc<ProviderRateLimiter>,
+    ) -> Self {
         let use_bearer = api_key.starts_with("eyJ");
-
         Self {
-            http: ProviderHttp::new(
-                "TMDB",
-                TMDB_BASE,
-                proxy_url,
-                max_concurrent,
-                TMDB_MIN_INTERVAL,
-            ),
+            http: ProviderHttp::new("TMDB", TMDB_BASE, client, rate_limiter),
             api_key,
             use_bearer,
             language: "zh-CN".into(),
             country_code: "US".into(),
         }
-    }
-
-    /// Reuse an application-wide provider gate when callers may construct
-    /// short-lived clients for different request paths.
-    pub fn with_shared_rate_limiter(mut self, rate_limiter: Arc<ProviderRateLimiter>) -> Self {
-        self.http.rate_limiter = rate_limiter;
-        self
     }
 
     pub fn with_language(mut self, language: impl Into<String>) -> Self {
@@ -1601,10 +1589,9 @@ mod tests {
     }
 
     #[test]
-    fn can_replace_the_instance_rate_limiter() {
+    fn uses_the_injected_rate_limiter() {
         let limiter = Arc::new(ProviderRateLimiter::new(2, std::time::Duration::ZERO));
-        let provider = TmdbProvider::with_proxy("key".into(), 1, None)
-            .with_shared_rate_limiter(limiter.clone());
+        let provider = TmdbProvider::new("key".into(), reqwest::Client::new(), limiter.clone());
 
         assert!(Arc::ptr_eq(&provider.http.rate_limiter, &limiter));
     }
@@ -1640,8 +1627,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_path_traversal_external_ids_before_network() {
-        let provider = TmdbProvider::with_proxy("key".into(), 1, Some("http://127.0.0.1:1"));
+    async fn rejects_path_traversal_external_ids_before_network() -> anyhow::Result<()> {
+        let provider = TmdbProvider::new(
+            "key".into(),
+            crate::provider::metadata_http_client(Some("http://127.0.0.1:1"))?,
+            Arc::new(ProviderRateLimiter::new(1, std::time::Duration::ZERO)),
+        );
         for bad_id in ["../account", "123/credits", "123?api_key=x", "abc", ""] {
             let err = provider
                 .get_metadata(bad_id, MediaType::Movie, None)
@@ -1660,5 +1651,6 @@ mod tests {
                 "expected ValidationError for collection '{bad_id}', got {col_err:?}"
             );
         }
+        Ok(())
     }
 }

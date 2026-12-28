@@ -490,6 +490,36 @@ mod tests {
                     )
         self.write(path, original)
 
+    def test_w2_merge_does_not_depend_on_scanner(self) -> None:
+        self.write_b15_workspace()
+        self.write_b15_baseline()
+        self.assert_forbidden_rust("crates/emby-metadata/src/merge.rs", (
+            "use emby_scanner::nfo::field_locked;",
+            "use emby_scanner as scanner;",
+        ))
+        self.assert_forbidden_rust("crates/emby-metadata/src/merge/fields.rs", (
+            "pub use emby_scanner::nfo::*;",
+        ))
+
+    def test_w2_narrow_inputs(self) -> None:
+        self.write_b15_workspace()
+        self.write_b15_baseline()
+        media = "crates/emby-media/src/artifacts.rs"
+        metadata = "crates/emby-metadata/src/provider.rs"
+        self.assert_forbidden_rust(media, (
+            "use emby_core::config::{AppConfig as Config};",
+            "fn cleanup(cfg: &emby_core::config::AppConfig) {}",
+        ))
+        self.assert_forbidden_rust(metadata, (
+            "pub use emby_core::state::{AppState as State};",
+            "fn build(rt: &emby_core::state::RuntimeConfig) {}",
+            "use emby_core::config::AppConfig;",
+            "fn from_app_state() {}",
+        ))
+        self.write(media, "// AppConfig\nstruct ArtifactDirs;")
+        self.write(metadata, 'const LABEL: &str = "AppState"; struct ProviderConfig;')
+        self.assert_clean()
+
     def test_w1_cover_render_rejects_every_workspace_dependency(self) -> None:
         self.check_isolated_manifest("emby-cover-render")
         self.write_b15_baseline()

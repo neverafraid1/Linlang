@@ -3,7 +3,6 @@ use std::time::Duration;
 use emby_core::{
     concurrency::until_cancelled,
     error::{AppError, AppResult},
-    posterizarr::PosterizarrRuntimeConfig,
 };
 use reqwest::{Client, Response, StatusCode};
 use tokio::sync::watch;
@@ -15,9 +14,15 @@ use crate::provider::{
 
 const LIMIT: usize = 25 * 1024 * 1024;
 
+pub struct PosterizarrClientConfig<'a> {
+    pub server_url: &'a str,
+    pub api_key: &'a str,
+    pub timeout_ms: u64,
+}
+
 #[derive(Clone)]
 pub struct PosterizarrImageFetcher {
-    config: PosterizarrRuntimeConfig,
+    server_url: String,
     client: Client,
     pub(crate) cancel_rx: Option<watch::Receiver<bool>>,
 }
@@ -133,10 +138,10 @@ fn asset(media: MediaType, kind: &str) -> Option<(&'static str, &'static str)> {
 }
 
 impl PosterizarrImageFetcher {
-    pub fn new(config: PosterizarrRuntimeConfig) -> Result<Self, &'static str> {
-        let client = http_client(config.timeout_ms, &config.api_key)?;
+    pub fn new(config: PosterizarrClientConfig<'_>) -> Result<Self, &'static str> {
+        let client = http_client(config.timeout_ms, config.api_key)?;
         Ok(Self {
-            config,
+            server_url: config.server_url.to_owned(),
             client,
             cancel_rx: None,
         })
@@ -165,7 +170,7 @@ impl PosterizarrImageFetcher {
         };
         let url = format!(
             "{}/api/provider/v1/asset/{media_name}/{id}",
-            self.config.server_url
+            self.server_url
         );
         let request = |scope: Option<&str>| {
             self.client
@@ -248,13 +253,10 @@ mod tests {
 
     async fn run(statuses: &[u16]) -> anyhow::Result<PosterizarrFetchResult> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let fetcher = PosterizarrImageFetcher::new(PosterizarrRuntimeConfig {
-            enabled: true,
-            server_url: format!("http://{}", listener.local_addr()?),
-            api_key: "test-key".into(),
+        let fetcher = PosterizarrImageFetcher::new(PosterizarrClientConfig {
+            server_url: &format!("http://{}", listener.local_addr()?),
+            api_key: "test-key",
             timeout_ms: 2000,
-            auto_dispatch: false,
-            dispatch_episodes: false,
         })
         .map_err(anyhow::Error::msg)?;
         let server = async {
@@ -310,8 +312,12 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_wins_before_send() -> anyhow::Result<()> {
-        let mut client =
-            PosterizarrImageFetcher::new(Default::default()).map_err(anyhow::Error::msg)?;
+        let mut client = PosterizarrImageFetcher::new(PosterizarrClientConfig {
+            server_url: "http://127.0.0.1:1",
+            api_key: "",
+            timeout_ms: 2000,
+        })
+        .map_err(anyhow::Error::msg)?;
         let (_tx, rx) = watch::channel(true);
         client.cancel_rx = Some(rx);
         let ids = AssetIds {

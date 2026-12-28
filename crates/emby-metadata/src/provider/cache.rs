@@ -339,7 +339,15 @@ mod tests {
 
     #[test]
     fn keys_are_normalized_and_exclude_credentials() -> AppResult<()> {
-        let http = ProviderHttp::new("test", "https://example.test/v3", None, 1, Duration::ZERO);
+        let http = ProviderHttp::new(
+            "test",
+            "https://example.test/v3",
+            reqwest::Client::new(),
+            Arc::new(emby_core::concurrency::ProviderRateLimiter::new(
+                1,
+                Duration::ZERO,
+            )),
+        );
         let a = cache_key(
             &http,
             "/search/movie?query=A%20B&api_key=private",

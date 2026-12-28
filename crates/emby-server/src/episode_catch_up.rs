@@ -20,9 +20,8 @@ use emby_db::repo::{
     items::{CatchUpEpisodeRow, list_recent_episodes_for_catch_up_page},
     libraries, tasks,
 };
-use emby_metadata::scraper::{
-    ProviderBundle, ScrapeOptions, ScrapeOutcome, is_placeholder_episode_title,
-};
+use emby_metadata::provider::ProviderBundle;
+use emby_metadata::scraper::{ScrapeOptions, ScrapeOutcome, is_placeholder_episode_title};
 use futures_util::{StreamExt, stream};
 use serde_json::Value;
 use tracing::{debug, info, warn};
@@ -144,7 +143,7 @@ pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result
         scrape_opts.refresh_non_chinese_title =
             refresh_non_chinese && lang.to_ascii_lowercase().starts_with("zh");
 
-        let providers = ProviderBundle::from_app_state(state, &rt, &lang, &country)
+        let providers = emby_app::metadata_scrape::provider_bundle(state, &rt, &lang, &country)?
             .with_cancellation(cancel_rx.clone())
             .without_response_cache();
         if !providers.has_effective_sources_for_options(&scrape_opts) {

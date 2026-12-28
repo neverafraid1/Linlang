@@ -11,14 +11,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 use emby_core::concurrency::KeyedAsyncLocks;
 use emby_core::error::{AppError, AppResult};
 
 use futures_util::{StreamExt, stream};
 use sqlx::PgPool;
-use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use crate::images::{StoredImageBlob, download_image};
@@ -32,6 +31,7 @@ use crate::provider::{
     MetadataSearchQuery, MetadataSearchResult, PersonInfo, RemoteImageResult, score_search_result,
     shared_http_client, title_search_candidates,
 };
+use emby_core::metadata_fields::field_locked;
 use emby_db::models::MediaItemRow;
 use emby_db::repo::{
     episode_catalog::{RemoteEpisodeCatalogEntry, replace_series_catalog},
@@ -47,7 +47,7 @@ use emby_db::repo::{
     },
     scrape_tracking::{ScrapeResult, finish_scrape_attempt, sanitize_scrape_error},
 };
-use emby_scanner::nfo::{NfoMetadata, field_locked, parse_file};
+use emby_scanner::nfo::{NfoMetadata, parse_file};
 use emby_scanner::nfo_writer::{NfoWriteActor, NfoWriteData, nfo_path_for_media_item, write_nfo};
 use emby_scanner::provider_ids::{
     clean_release_title, extract_provider_ids_from_path, is_release_year, strip_provider_id_tags,

@@ -362,7 +362,7 @@ fn is_item_artwork_locked(row: &MediaItemRow) -> bool {
             entry.as_str().is_some_and(|field| {
                 let trimmed = field.trim();
                 trimmed.eq_ignore_ascii_case("Images")
-                    || emby_scanner::nfo::field_locked(
+                    || emby_core::metadata_fields::field_locked(
                         std::slice::from_ref(&trimmed.to_owned()),
                         "Images",
                     )
@@ -480,7 +480,7 @@ async fn session(
     .await
     .map_err(|_| "WebSocket timed out")?
     .map_err(|_| "WebSocket connection failed")?;
-    let fetcher = PosterizarrImageFetcher::new(config.to_runtime_config())?;
+    let fetcher = PosterizarrImageFetcher::new(config.client_config())?;
     let client = http_client(config.timeout_ms, &config.api_key)?;
     service.status(config, Status::Connected, None);
     let mut ping = tokio::time::interval(Duration::from_secs(30));
@@ -675,8 +675,8 @@ mod tests {
                 .await
                 .expect("bind listener");
             let cfg = test_config(listener.local_addr().expect("local addr"));
-            let fetcher = PosterizarrImageFetcher::new(cfg.to_runtime_config())
-                .expect("build provider fetcher");
+            let fetcher =
+                PosterizarrImageFetcher::new(cfg.client_config()).expect("build provider fetcher");
             let client = http_client(cfg.timeout_ms, &cfg.api_key).expect("build http client");
 
             let png_bytes = b"\x89PNG\r\n\x1a\nfake-png".to_vec();
@@ -726,7 +726,7 @@ mod tests {
             .expect("bind listener");
         let cfg = test_config(listener.local_addr().expect("local addr"));
         let fetcher =
-            PosterizarrImageFetcher::new(cfg.to_runtime_config()).expect("build provider fetcher");
+            PosterizarrImageFetcher::new(cfg.client_config()).expect("build provider fetcher");
         let client = http_client(cfg.timeout_ms, &cfg.api_key).expect("build http client");
 
         let server = serve_requests(&listener, 2, |line, headers| {
@@ -772,7 +772,7 @@ mod tests {
             .expect("bind listener");
         let cfg = test_config(listener.local_addr().expect("local addr"));
         let fetcher =
-            PosterizarrImageFetcher::new(cfg.to_runtime_config()).expect("build provider fetcher");
+            PosterizarrImageFetcher::new(cfg.client_config()).expect("build provider fetcher");
         let client = http_client(cfg.timeout_ms, &cfg.api_key).expect("build http client");
 
         let server = serve_requests(&listener, 1, |line, _| {

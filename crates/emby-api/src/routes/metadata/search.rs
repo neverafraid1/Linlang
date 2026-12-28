@@ -82,7 +82,7 @@ pub(super) async fn search_remote(
     }
 
     if item_type.eq_ignore_ascii_case("BoxSet") {
-        let cfg = metadata_provider_config(&state, &Value::Null).await;
+        let cfg = metadata_provider_config(&state, &Value::Null).await?;
         let Some(provider) = cfg.providers.tmdb else {
             return Ok(Json(json!([])));
         };
@@ -127,7 +127,7 @@ pub(super) async fn search_remote(
 
     let media_type = media_type_from_item_type(item_type);
     let lib_opts = search_library_options(&state, &body, search_info, item_type).await?;
-    let provider_cfg = metadata_provider_config(&state, &lib_opts).await;
+    let provider_cfg = metadata_provider_config(&state, &lib_opts).await?;
     let scrape_opts = ScrapeOptions::from_library_options(&lib_opts, item_type);
 
     let query = emby_metadata::provider::MetadataSearchQuery {
@@ -450,7 +450,7 @@ pub(super) async fn apply_search_result(
                 q.replace_all_images.unwrap_or(false),
                 refresh_claim,
             )
-            .await;
+            .await?;
             return Ok(StatusCode::NO_CONTENT);
         }
         None => {}

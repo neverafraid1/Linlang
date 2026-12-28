@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 
 mod provider_tests {
     use std::collections::HashMap;
@@ -753,9 +754,14 @@ mod provider_tests {
 
     #[test]
     fn provider_bundle_effective_sources_respect_bangumi_opt_in() {
-        let bangumi_only = super::ProviderBundle {
+        let bangumi_only = crate::provider::ProviderBundle {
             bangumi: Some(std::sync::Arc::new(crate::bangumi::BangumiProvider::new(
-                None, 2,
+                None,
+                reqwest::Client::new(),
+                std::sync::Arc::new(emby_core::concurrency::ProviderRateLimiter::new(
+                    2,
+                    std::time::Duration::ZERO,
+                )),
             ))),
             ..Default::default()
         };

@@ -17,7 +17,7 @@ use emby_metadata::{
         MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
         RemoteImageResult,
     },
-    scraper::{ProviderBundle, ScrapeOptions, ScrapeOutcome, ScrapeSource, scrape_item_full},
+    scraper::{ScrapeOptions, ScrapeOutcome, ScrapeSource, scrape_item_full},
 };
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
@@ -462,7 +462,7 @@ impl MetadataProvider for FailingMetadataProvider {
 
 async fn scrape(f: &Fixture, state: &AppState, id: i64) -> Result<ScrapeOutcome> {
     let runtime = state.runtime_config.read().await.clone();
-    let bundle = ProviderBundle::from_app_state(state, &runtime, "en", "US");
+    let bundle = emby_app::metadata_scrape::provider_bundle(state, &runtime, "en", "US")?;
     let mut opts = ScrapeOptions::from_library_options(&options(), "Movie");
     opts.library_name = Some("Movies".into());
     let tmdb = MockProvider("TheMovieDb", f);
@@ -577,7 +577,7 @@ async fn posterizarr_fast_hit_or_ordered_fallback_and_dispatch() -> Result<()> {
 
         // Provider errors in a Posterizarr + TMDB library must propagate rather than turn into Updated.
         let runtime = state.runtime_config.read().await.clone();
-        let bundle = ProviderBundle::from_app_state(&state, &runtime, "en", "US");
+        let bundle = emby_app::metadata_scrape::provider_bundle(&state, &runtime, "en", "US")?;
         let tmdb_and_posterizarr = json!({"TypeOptions":[{
             "Type":"Movie",
             "MetadataFetchers":["TheMovieDb"],

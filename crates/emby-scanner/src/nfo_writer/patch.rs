@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use quick_xml::{Reader, events::Event};
 
-use crate::nfo::{NfoActor, PROVIDERS, field_locked, managed_provider, managed_tags, parse_str};
+use crate::nfo::{NfoActor, parse_str};
+use emby_core::metadata_fields::{PROVIDERS, field_locked, managed_provider, managed_tags};
 
 struct Child<'a> {
     name: String,

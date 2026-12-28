@@ -18,8 +18,8 @@ use emby_core::state::{
 };
 use emby_db::models::LibraryRow;
 use emby_db::repo::{items, libraries};
-use emby_media::artifacts::{remove_deleted_media_artifacts, remove_version_caches};
-use emby_metadata::scraper::ProviderBundle;
+use emby_media::artifacts::remove_version_caches;
+use emby_metadata::provider::ProviderBundle;
 use emby_scanner::scanner::{ScanOptions, ScanTarget, scan_targets_stream_with_options_cancelable};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -2864,7 +2864,7 @@ async fn scan_single_library(
         rebased_sidecars,
         protection,
     )
-    .await;
+    .await?;
     if !is_incremental_scan && !scan.mounts_healthy().await {
         return Ok(());
     }
@@ -2884,7 +2884,7 @@ impl LibraryScan {
         is_incremental_scan: bool,
         changed_sidecars: HashSet<PathBuf>,
         protection: &SharedMountProtection,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         let scan_start_generation =
             with_mount_protection(protection, |guard| guard.delete_breaker.generation(lib.id));
         let opts = &effective_options;
@@ -2904,11 +2904,11 @@ impl LibraryScan {
 
         let cancel_rx = cancel_rx.unwrap_or_else(|| state.subscribe_job_shutdown());
         let (metadata_lang, provider_bundle) =
-            crate::metadata_resume::scan_providers(state, rt, opts, cancel_rx.clone());
+            crate::metadata_resume::scan_providers(state, rt, opts, cancel_rx.clone())?;
         let read_series_local_metadata =
             emby_metadata::scraper::ScrapeOptions::from_library_options(opts, "Series")
                 .read_local_metadata;
-        Self {
+        Ok(Self {
             protection: Arc::clone(protection),
             delete_settings_ready: ensure_delete_settings(state).await,
             scan_start_generation,
@@ -2933,7 +2933,7 @@ impl LibraryScan {
             provider_bundle,
             metadata_lang,
             proxy_url: rt.http_proxy.clone(),
-        }
+        })
     }
 
     fn pending_renames(&self) -> Vec<Arc<RenamePaths>> {
@@ -3427,10 +3427,19 @@ async fn remove_deleted_media_cache(
     for id in &cleanup.version_ids {
         state.invalidate_media_resource_kind(*id);
     }
-    remove_deleted_media_artifacts(&state.config, &cleanup.version_ids, &cleanup.media_paths).await;
+    let config = &state.config;
+    emby_media::artifacts::remove_deleted_media_artifacts(
+        emby_media::artifacts::ArtifactDirs {
+            cache_dir: &config.cache_dir,
+            data_dir: &config.data_dir,
+        },
+        &cleanup.version_ids,
+        &cleanup.media_paths,
+    )
+    .await;
     if let Err(error) = emby_metadata::images::remove_unreferenced_image_paths(
         &state.db,
-        &state.config.cache_dir,
+        &config.cache_dir,
         &cleanup.image_paths,
     )
     .await
@@ -3871,7 +3880,7 @@ mod tests {
             HashSet::new(),
             &protection,
         )
-        .await;
+        .await?;
         let mut ingestion = scan
             .discover(vec![ScanTarget::RecursiveDir(root.clone())])
             .await?;

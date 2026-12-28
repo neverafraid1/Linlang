@@ -1,7 +1,7 @@
 //! MetadataProvider trait — the plugin interface for all metadata sources.
 //!
 //! Implement this trait to add a new metadata provider (TMDB, TVDB, Douban, etc.).
-//! Providers are registered in AppState and called by the scraping engine.
+//! The caller supplies shared provider resources and per-job configuration.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
@@ -17,8 +17,10 @@ use tokio::sync::{SemaphorePermit, watch};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 mod cache;
+mod resources;
 use cache::ProviderResponseCache;
 pub(crate) use cache::get_artwork_response;
+pub use resources::{ProviderBundle, ProviderConfig, ProviderResources, TvdbTokenCache};
 
 static RESPONSE_CACHE: LazyLock<Arc<ProviderResponseCache>> = LazyLock::new(Arc::default);
 
@@ -174,16 +176,15 @@ impl ProviderHttp {
     pub(crate) fn new(
         name: &'static str,
         base_url: &str,
-        proxy_url: Option<&str>,
-        max_concurrent: usize,
-        min_interval: Duration,
+        client: Client,
+        rate_limiter: Arc<ProviderRateLimiter>,
     ) -> Self {
         Self {
             cache: RESPONSE_CACHE.clone(),
             name,
             base_url: base_url.to_owned(),
-            client: metadata_http_client(proxy_url, name),
-            rate_limiter: Arc::new(ProviderRateLimiter::new(max_concurrent, min_interval)),
+            client,
+            rate_limiter,
             cancel_rx: None,
             bypass_cache: false,
         }
@@ -280,15 +281,12 @@ impl ProviderResponse<'_> {
     }
 }
 
-/// Build or reuse a 30s metadata HTTP client, falling back to a direct
-/// connection if the configured proxy URL is invalid.
-fn metadata_http_client(proxy_url: Option<&str>, provider_name: &str) -> Client {
-    shared_http_client(proxy_url, Duration::from_secs(30)).unwrap_or_else(|error| {
-        tracing::warn!(
-            error = %error.without_url(),
-            "Invalid metadata proxy for {provider_name}, connecting directly"
-        );
-        shared_http_client(None, Duration::from_secs(30)).unwrap_or_else(|_| Client::new())
+pub(crate) fn metadata_http_client(proxy_url: Option<&str>) -> AppResult<Client> {
+    shared_http_client(proxy_url, Duration::from_secs(30)).map_err(|_| {
+        // The underlying error can contain proxy credentials.
+        AppError::InternalError(
+            "Cannot initialize metadata HTTP client. Check the proxy configuration.".into(),
+        )
     })
 }
 

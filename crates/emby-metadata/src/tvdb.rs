@@ -9,15 +9,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use emby_core::concurrency::ProviderRateLimiter;
 use emby_core::error::{AppError, AppResult};
-use emby_core::state::TVDB_MIN_INTERVAL;
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
-use tokio::sync::RwLock;
 
 use crate::provider::{
     EpisodeCatalogEntry, MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery,
     MetadataSearchResult, PersonInfo, ProviderHttp, ProviderResponse, RemoteImageResult,
-    provider_year, validate_numeric_external_id,
+    TvdbTokenCache, provider_year, validate_numeric_external_id,
 };
 
 const TVDB_BASE: &str = "https://api4.thetvdb.com/v4";
@@ -27,7 +25,7 @@ pub struct TvdbProvider {
     pub(crate) http: ProviderHttp,
     api_key: String,
     /// Cached JWT token
-    token: Arc<RwLock<Option<(String, String)>>>,
+    token: TvdbTokenCache,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -150,31 +148,17 @@ impl From<TvdbCatalogEpisode> for EpisodeCatalogEntry {
 }
 
 impl TvdbProvider {
-    pub fn with_proxy(api_key: String, max_concurrent: usize, proxy_url: Option<&str>) -> Self {
+    pub(crate) fn new(
+        api_key: String,
+        client: reqwest::Client,
+        rate_limiter: Arc<ProviderRateLimiter>,
+        token: TvdbTokenCache,
+    ) -> Self {
         Self {
-            http: ProviderHttp::new(
-                "TVDB",
-                TVDB_BASE,
-                proxy_url,
-                max_concurrent,
-                TVDB_MIN_INTERVAL,
-            ),
+            http: ProviderHttp::new("TVDB", TVDB_BASE, client, rate_limiter),
             api_key,
-            token: Arc::new(RwLock::new(None)),
+            token,
         }
-    }
-
-    /// Reuse an application-wide provider gate when callers may construct
-    /// short-lived clients for different request paths.
-    pub fn with_shared_rate_limiter(mut self, rate_limiter: Arc<ProviderRateLimiter>) -> Self {
-        self.http.rate_limiter = rate_limiter;
-        self
-    }
-
-    /// Reuse the authenticated JWT across short-lived provider instances.
-    pub fn with_shared_token(mut self, token: Arc<RwLock<Option<(String, String)>>>) -> Self {
-        self.token = token;
-        self
     }
 
     /// TVDB stores translations under ISO 639-3 codes while the Emby API and
@@ -219,26 +203,40 @@ impl TvdbProvider {
         Ok(auth.data.token)
     }
 
-    /// Get or refresh the JWT token.
-    async fn get_token(&self) -> AppResult<String> {
-        {
-            let guard = self.http.cancellable(self.token.read()).await?;
-            if let Some((api_key, token)) = guard.as_ref()
-                && api_key == &self.api_key
-            {
-                return Ok(token.clone());
+    /// Only selection of the current login slot needs the cache lock. A cancelled
+    /// initializer releases the cell so another job can authenticate independently.
+    async fn get_token(&self) -> AppResult<Arc<str>> {
+        let slot = {
+            let mut current = self.http.cancellable(self.token.write()).await?;
+            match current.as_ref() {
+                Some((key, slot)) if key == &self.api_key => slot.clone(),
+                _ => {
+                    let slot = Arc::new(tokio::sync::OnceCell::new());
+                    *current = Some((self.api_key.clone(), slot.clone()));
+                    slot
+                }
             }
-        }
+        };
+        let token = self
+            .http
+            .cancellable(
+                slot.get_or_try_init(|| async { self.authenticate().await.map(Arc::<str>::from) }),
+            )
+            .await??;
+        Ok(token.clone())
+    }
 
-        let mut guard = self.http.cancellable(self.token.write()).await?;
-        if let Some((api_key, token)) = guard.as_ref()
-            && api_key == &self.api_key
+    async fn invalidate_token(&self, rejected: &Arc<str>) -> AppResult<()> {
+        let mut current = self.http.cancellable(self.token.write()).await?;
+        // A late 401 must not evict a replacement, even if the issuer returned
+        // the same JWT text to two distinct login attempts.
+        if let Some((key, slot)) = current.as_ref()
+            && key == &self.api_key
+            && slot.get().is_some_and(|token| Arc::ptr_eq(token, rejected))
         {
-            return Ok(token.clone());
+            *current = None;
         }
-        let token = self.authenticate().await?;
-        *guard = Some((self.api_key.clone(), token.clone()));
-        Ok(token)
+        Ok(())
     }
 
     async fn authorized_get(&self, path: &str, token: &str) -> AppResult<ProviderResponse<'_>> {
@@ -258,19 +256,7 @@ impl TvdbProvider {
         let mut resp = self.authorized_get(path, &token).await?;
         if resp.status() == StatusCode::UNAUTHORIZED {
             drop(resp);
-            // Token expired — only clear it when this request still observes
-            // the rejected value. Concurrent requests may already have
-            // refreshed it; clearing that replacement would make every 401
-            // perform another login under a scrape burst.
-            {
-                let mut current_token = self.http.cancellable(self.token.write()).await?;
-                if current_token
-                    .as_ref()
-                    .is_some_and(|(api_key, current)| api_key == &self.api_key && current == &token)
-                {
-                    *current_token = None;
-                }
-            }
+            self.invalidate_token(&token).await?;
             let new_token = self.get_token().await?;
             resp = self.authorized_get(path, &new_token).await?;
         }
@@ -1113,21 +1099,53 @@ mod shared_limiter_tests {
     use super::{TvdbCharacter, TvdbProvider, parse_tvdb_characters};
 
     #[test]
-    fn can_replace_the_instance_rate_limiter() {
+    fn uses_the_injected_rate_limiter() {
         let limiter = Arc::new(ProviderRateLimiter::new(2, std::time::Duration::ZERO));
-        let provider = TvdbProvider::with_proxy("key".into(), 1, None)
-            .with_shared_rate_limiter(limiter.clone());
+        let provider = TvdbProvider::new(
+            "key".into(),
+            reqwest::Client::new(),
+            limiter.clone(),
+            Default::default(),
+        );
 
         assert!(Arc::ptr_eq(&provider.http.rate_limiter, &limiter));
     }
 
     #[test]
     fn can_share_authentication_across_provider_instances() {
-        let token = Arc::new(tokio::sync::RwLock::new(None));
-        let provider =
-            TvdbProvider::with_proxy("key".into(), 1, None).with_shared_token(token.clone());
+        let token = crate::provider::TvdbTokenCache::default();
+        let provider = TvdbProvider::new(
+            "key".into(),
+            reqwest::Client::new(),
+            Arc::new(ProviderRateLimiter::new(1, std::time::Duration::ZERO)),
+            token.clone(),
+        );
 
         assert!(Arc::ptr_eq(&provider.token, &token));
+    }
+
+    #[tokio::test]
+    async fn stale_unauthorized_response_cannot_clear_a_new_login() -> anyhow::Result<()> {
+        let slot = Arc::new(tokio::sync::OnceCell::new_with(Some(Arc::<str>::from(
+            "same-jwt",
+        ))));
+        let cache = Arc::new(tokio::sync::RwLock::new(Some(("current".into(), slot))));
+        let provider = TvdbProvider::new(
+            "current".into(),
+            reqwest::Client::new(),
+            Arc::new(ProviderRateLimiter::new(1, std::time::Duration::ZERO)),
+            cache.clone(),
+        );
+        let token = provider.get_token().await?;
+        provider.invalidate_token(&Arc::from("same-jwt")).await?;
+        assert!(cache.read().await.is_some());
+        let mut other = provider.clone();
+        other.api_key = "other".into();
+        other.invalidate_token(&token).await?;
+        assert!(cache.read().await.is_some());
+        provider.invalidate_token(&token).await?;
+        assert!(cache.read().await.is_none());
+        Ok(())
     }
 
     #[test]

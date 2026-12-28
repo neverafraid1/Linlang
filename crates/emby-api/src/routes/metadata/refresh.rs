@@ -19,7 +19,7 @@ pub(super) async fn refresh_item_metadata(
         return Ok(StatusCode::NO_CONTENT);
     };
     if let Some(collection) = emby_db::repo::collections::get_by_id(&state.db, item_id).await? {
-        refresh_collection(state, collection, replace_images, refresh_claim).await;
+        refresh_collection(state, collection, replace_images, refresh_claim).await?;
         return Ok(StatusCode::NO_CONTENT);
     }
 
@@ -340,7 +340,7 @@ impl RefreshQuery {
 
 pub(super) struct MetadataProviderConfig {
     pub(super) library_name: Option<String>,
-    pub(super) providers: emby_metadata::scraper::ProviderBundle,
+    pub(super) providers: emby_metadata::provider::ProviderBundle,
     pub(super) proxy_url: Option<String>,
     pub(super) language: String,
     prefer_mediainfo_sidecar: bool,
@@ -356,7 +356,7 @@ pub(super) async fn refresh_library_config(
         .ok_or_else(|| AppError::NotFound("Library unavailable".into()))?;
     let options =
         crate::routes::system::effective_library_options(&library.options, &library.r#type);
-    let mut cfg = metadata_provider_config(state, &options).await;
+    let mut cfg = metadata_provider_config(state, &options).await?;
     cfg.library_name = Some(library.name);
     Ok((options, cfg))
 }
@@ -364,7 +364,7 @@ pub(super) async fn refresh_library_config(
 pub(super) async fn metadata_provider_config(
     state: &ApiState,
     lib_opts: &Value,
-) -> MetadataProviderConfig {
+) -> AppResult<MetadataProviderConfig> {
     let rt = state.runtime_config.read().await;
     let language = lib_opts
         .get("PreferredMetadataLanguage")
@@ -380,17 +380,15 @@ pub(super) async fn metadata_provider_config(
         .filter(|v| !v.is_empty())
         .map(str::to_ascii_uppercase)
         .unwrap_or_else(|| rt.effective_metadata_country().to_string());
-    MetadataProviderConfig {
+    Ok(MetadataProviderConfig {
         library_name: None,
-        providers: emby_metadata::scraper::ProviderBundle::from_app_state(
-            state, &rt, &language, &country,
-        )
-        .with_cancellation(state.subscribe_job_shutdown()),
+        providers: emby_app::metadata_scrape::provider_bundle(state, &rt, &language, &country)?
+            .with_cancellation(state.subscribe_job_shutdown()),
         language,
         proxy_url: rt.http_proxy.clone(),
         prefer_mediainfo_sidecar: rt.enhancements.prefer_strm_mediainfo_sidecar,
         persist_media_info_mode: rt.enhancements.persist_media_info_mode,
-    }
+    })
 }
 
 pub(super) fn media_type_from_item_type(item_type: &str) -> MediaType {
@@ -573,9 +571,9 @@ pub(super) async fn refresh_collection(
     collection: emby_db::models::CollectionRow,
     replace_images: bool,
     refresh_claim: emby_core::concurrency::InflightGuard<i64>,
-) {
+) -> AppResult<()> {
     if collection.is_locked {
-        return;
+        return Ok(());
     }
     let Some(tmdb_id) = collection
         .provider_ids
@@ -585,11 +583,11 @@ pub(super) async fn refresh_collection(
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
     else {
-        return;
+        return Ok(());
     };
-    let cfg = metadata_provider_config(&state, &Value::Null).await;
+    let cfg = metadata_provider_config(&state, &Value::Null).await?;
     let Some(provider) = cfg.providers.tmdb else {
-        return;
+        return Ok(());
     };
     let collection_id = collection.id;
 
@@ -645,4 +643,5 @@ pub(super) async fn refresh_collection(
             }
         }
     });
+    Ok(())
 }

@@ -985,6 +985,24 @@ def w1_source_violations(crate, src, files, modules):
                     yield path, line, "b15-native-ffi", "ffmpeg_sys_next requires native-probe"
 
 
+def w2_source_violations(crate, src, files):
+    forbidden = {
+        "emby-media": {"AppConfig", "AppState", "RuntimeConfig"},
+        "emby-metadata": {"AppConfig", "AppState", "RuntimeConfig", "from_app_state"},
+    }.get(crate)
+    if not forbidden:
+        return
+    for path, file in files.items():
+        merge = crate == "emby-metadata" and (
+            path == src / "merge.rs" or path.is_relative_to(src / "merge")
+        )
+        for word, line in zip(file.words, file.lines):
+            if merge and word == "emby_scanner":
+                yield path, line, "b15-merge-purity", "merge must use shared metadata field rules"
+            if word in forbidden:
+                yield path, line, "b15-narrow-inputs", f"{crate} must not depend on {word}"
+
+
 def source_violations(root: Path, ceiling: int):
     exemptions = []
     for crate, (rule, _) in SOURCE_RULES.items():
@@ -1003,6 +1021,7 @@ def source_violations(root: Path, ceiling: int):
                 modules[path] = list(module_declarations(words, pairs, directory, path.parent, gate=gate))
 
         yield from w1_source_violations(crate, src, files, modules)
+        yield from w2_source_violations(crate, src, files)
         excluded = gated_modules(src, modules) if crate == "emby-api" else set()
         for path, (references, lines) in findings.items():
             if path in excluded:
@@ -2386,6 +2405,7 @@ def cleanup_wave(key: str) -> str:
             or (package == "emby-api" and module.startswith("routes::system::tasks"))):
         return "W1"
     if (package == "emby-core" or (package == "emby-metadata" and domain == "provider")
+            or parts[:3] == ["emby-app", "metadata_scrape", "provider_bundle"]
             or (package == "emby-app" and domain == "tasks")
             or (package == "emby-api" and domain in ("middleware", "state"))):
         return "W2"

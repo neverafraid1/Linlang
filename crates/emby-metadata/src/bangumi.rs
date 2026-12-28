@@ -11,7 +11,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use emby_core::concurrency::ProviderRateLimiter;
 use emby_core::error::{AppError, AppResult};
-use emby_core::state::{BANGUMI_MIN_INTERVAL, non_empty_config_value};
 use reqwest::header::{ACCEPT, USER_AGENT};
 use reqwest::{Method, RequestBuilder};
 use serde::Deserialize;
@@ -286,30 +285,15 @@ pub struct BangumiProvider {
 }
 
 impl BangumiProvider {
-    pub fn new(access_token: Option<String>, max_concurrent: usize) -> Self {
-        Self::with_proxy(access_token, max_concurrent, None)
-    }
-
-    pub fn with_proxy(
+    pub(crate) fn new(
         access_token: Option<String>,
-        max_concurrent: usize,
-        proxy_url: Option<&str>,
+        client: reqwest::Client,
+        rate_limiter: Arc<ProviderRateLimiter>,
     ) -> Self {
         Self {
-            http: ProviderHttp::new(
-                "Bangumi",
-                BANGUMI_BASE,
-                proxy_url,
-                max_concurrent,
-                BANGUMI_MIN_INTERVAL,
-            ),
-            access_token: non_empty_config_value(access_token),
+            http: ProviderHttp::new("Bangumi", BANGUMI_BASE, client, rate_limiter),
+            access_token,
         }
-    }
-
-    pub fn with_shared_rate_limiter(mut self, rate_limiter: Arc<ProviderRateLimiter>) -> Self {
-        self.http.rate_limiter = rate_limiter;
-        self
     }
 
     #[cfg(test)]
@@ -322,11 +306,13 @@ impl BangumiProvider {
             http: ProviderHttp::new(
                 "Bangumi",
                 base_url.as_ref(),
-                None,
-                max_concurrent,
-                std::time::Duration::ZERO,
+                reqwest::Client::new(),
+                Arc::new(ProviderRateLimiter::new(
+                    max_concurrent,
+                    std::time::Duration::ZERO,
+                )),
             ),
-            access_token: non_empty_config_value(access_token),
+            access_token,
         }
     }
 

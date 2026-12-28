@@ -12,7 +12,8 @@ use emby_core::library_options::effective_library_options;
 use emby_core::state::{AppState, RuntimeConfig};
 use emby_db::models::{LibraryRow, ScrapeQueueItem};
 use emby_db::repo::{items, libraries, scrape_tracking};
-use emby_metadata::scraper::{ProviderBundle, ScrapeOutcome};
+use emby_metadata::provider::ProviderBundle;
+use emby_metadata::scraper::ScrapeOutcome;
 use serde_json::Value;
 use tokio::sync::watch;
 use tracing::warn;
@@ -29,7 +30,7 @@ pub(crate) fn scan_providers(
     rt: &RuntimeConfig,
     opts: &Value,
     cancel: watch::Receiver<bool>,
-) -> (String, ProviderBundle) {
+) -> AppResult<(String, ProviderBundle)> {
     let language = opts
         .get("PreferredMetadataLanguage")
         .and_then(Value::as_str)
@@ -43,9 +44,9 @@ pub(crate) fn scan_providers(
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_uppercase)
         .unwrap_or_else(|| rt.effective_metadata_country().to_string());
-    let providers =
-        ProviderBundle::from_app_state(state, rt, language, &country).with_cancellation(cancel);
-    (language.to_owned(), providers)
+    let providers = emby_app::metadata_scrape::provider_bundle(state, rt, language, &country)?
+        .with_cancellation(cancel);
+    Ok((language.to_owned(), providers))
 }
 
 fn compute_scrape_resume_wait(
@@ -230,7 +231,8 @@ async fn load_or_build_resume_context<'a>(
             let built = match libraries::get_by_id(&state.db, library_id).await? {
                 Some(lib) => {
                     let options = effective_library_options(&lib.options, &lib.r#type);
-                    let (language, providers) = scan_providers(state, rt, &options, cancel.clone());
+                    let (language, providers) =
+                        scan_providers(state, rt, &options, cancel.clone())?;
                     Some(LibraryResumeContext {
                         lib,
                         options,

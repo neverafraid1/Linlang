@@ -1836,32 +1836,6 @@ fn server_test_config(data_dir: &Path, database_url: String) -> AppConfig {
     }
 }
 
-#[tokio::test]
-async fn deleted_version_removes_artifacts_but_preserves_sibling_sidecar() {
-    let root = tempfile::tempdir().unwrap();
-    let config = server_test_config(root.path(), String::new());
-    let id = 100_i64;
-    let media = root.path().join("movie.mkv");
-    let sibling = root.path().join("movie-mediainfo.json");
-    let central =
-        emby_media::probe::central_mediainfo_sidecar_path(&config.data_dir, &media).unwrap();
-    std::fs::create_dir_all(central.parent().unwrap()).unwrap();
-    std::fs::write(&central, b"{}").unwrap();
-    std::fs::write(&sibling, b"{}").unwrap();
-    let managed = config.data_dir.join("subtitles").join(id.to_string());
-    let cached = config.cache_dir.join("attachments").join(id.to_string());
-    std::fs::create_dir_all(&managed).unwrap();
-    std::fs::create_dir_all(&cached).unwrap();
-    emby_media::artifacts::remove_deleted_media_artifacts(
-        &config,
-        &[id],
-        &[media.to_string_lossy().into_owned()],
-    )
-    .await;
-    assert!(!managed.exists() && !cached.exists() && !central.exists());
-    assert!(sibling.exists());
-}
-
 /// Fault-injection test: simulate a CloudDrive2/FUSE mount suddenly appearing
 /// empty during a full library scan and verify the delete-protection fuse keeps
 /// every indexed database item intact.

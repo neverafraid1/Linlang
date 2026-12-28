@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use emby_core::error::{AppError, AppResult};
+use emby_core::metadata_fields::{PROVIDERS, managed_provider};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use tokio::io::AsyncReadExt;
@@ -47,38 +48,6 @@ pub struct NfoMetadata {
     pub episode: Option<i32>,
     /// Episode title
     pub episode_title: Option<String>,
-}
-
-/// Compare XML tag names and the equivalent API lock names.
-pub fn field_locked(fields: &[String], field: &str) -> bool {
-    fn key(name: &str) -> &str {
-        match name {
-            "title" => "name",
-            "sorttitle" => "sortname",
-            "plot" => "overview",
-            "year" => "productionyear",
-            "premiered" | "aired" => "premieredate",
-            "rating" => "communityrating",
-            "mpaa" => "officialrating",
-            "genre" => "genres",
-            "studio" => "studios",
-            "tag" => "tags",
-            "country" => "productionlocations",
-            "actor" | "director" | "credits" | "people" | "actors" => "cast",
-            "uniqueid" => "providerids",
-            tag if managed_tags().any(|provider| provider == tag) => "providerids",
-            "set" => "collection",
-            "episode" => "indexnumber",
-            _ => name,
-        }
-    }
-    if fields.is_empty() {
-        return false;
-    }
-    let lower = field.to_ascii_lowercase();
-    fields
-        .iter()
-        .any(|f| key(&f.trim().to_ascii_lowercase()) == key(&lower))
 }
 
 /// An actor entry in an NFO file.
@@ -240,54 +209,6 @@ impl NfoParseState {
     }
 }
 
-pub(crate) struct ProviderTag {
-    pub key: &'static str,
-    pub tag: &'static str,
-    aliases: &'static [&'static str],
-    unique_ids: &'static [&'static str],
-}
-
-pub(crate) const PROVIDERS: &[ProviderTag] = &[
-    ProviderTag {
-        key: "Tmdb",
-        tag: "tmdbid",
-        aliases: &["tmdb"],
-        unique_ids: &["tmdb", "themoviedb"],
-    },
-    ProviderTag {
-        key: "Imdb",
-        tag: "imdbid",
-        aliases: &["imdb"],
-        unique_ids: &["imdb"],
-    },
-    ProviderTag {
-        key: "Tvdb",
-        tag: "tvdbid",
-        aliases: &["tvdb"],
-        unique_ids: &["tvdb", "thetvdb"],
-    },
-    ProviderTag {
-        key: "Bangumi",
-        tag: "bangumiid",
-        aliases: &["bangumi", "bgmid", "bgm"],
-        unique_ids: &["bangumi", "bgm", "bgm.tv"],
-    },
-];
-
-pub(crate) fn managed_tags() -> impl Iterator<Item = &'static str> {
-    PROVIDERS
-        .iter()
-        .flat_map(|p| std::iter::once(p.tag).chain(p.aliases.iter().copied()))
-}
-
-pub(crate) fn managed_provider(id: &str) -> Option<&'static ProviderTag> {
-    PROVIDERS.iter().find(|p| {
-        p.unique_ids
-            .iter()
-            .any(|name| id.eq_ignore_ascii_case(name))
-    })
-}
-
 impl NfoActor {
     fn apply_text(&mut self, tag: &str, text: String) {
         match tag {
@@ -385,10 +306,7 @@ fn apply_nfo_text(meta: &mut NfoMetadata, state: &NfoParseState, text: String) {
             meta.provider_ids.insert("Unknown".into(), text);
         }
         _ => {
-            if let Some(p) = PROVIDERS
-                .iter()
-                .find(|p| p.tag == tag || p.aliases.contains(&tag))
-            {
+            if let Some(p) = PROVIDERS.iter().find(|p| p.matches_tag(tag)) {
                 meta.provider_ids.insert(p.key.into(), text);
             }
         }
@@ -411,6 +329,7 @@ fn parse_integer(value: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use emby_core::metadata_fields::field_locked;
 
     const MOVIE_NFO: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <movie>

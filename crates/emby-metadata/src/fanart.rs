@@ -8,7 +8,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use emby_core::concurrency::ProviderRateLimiter;
 use emby_core::error::AppResult;
-use emby_core::state::FANART_MIN_INTERVAL;
 use reqwest::Method;
 use serde_json::Value;
 
@@ -53,24 +52,15 @@ pub struct FanartProvider {
 }
 
 impl FanartProvider {
-    pub fn with_proxy(api_key: String, max_concurrent: usize, proxy_url: Option<&str>) -> Self {
+    pub(crate) fn new(
+        api_key: String,
+        client: reqwest::Client,
+        rate_limiter: Arc<ProviderRateLimiter>,
+    ) -> Self {
         Self {
-            http: ProviderHttp::new(
-                "FanArt",
-                FANART_BASE,
-                proxy_url,
-                max_concurrent,
-                FANART_MIN_INTERVAL,
-            ),
+            http: ProviderHttp::new("FanArt", FANART_BASE, client, rate_limiter),
             api_key,
         }
-    }
-
-    /// Reuse an application-wide provider gate when callers may construct
-    /// short-lived clients for different request paths.
-    pub fn with_shared_rate_limiter(mut self, rate_limiter: Arc<ProviderRateLimiter>) -> Self {
-        self.http.rate_limiter = rate_limiter;
-        self
     }
 
     async fn get_json(&self, path: &str) -> AppResult<Value> {
@@ -242,10 +232,9 @@ mod tests {
     use super::{FanartProvider, MediaType, parse_images};
 
     #[test]
-    fn can_replace_the_instance_rate_limiter() {
+    fn uses_the_injected_rate_limiter() {
         let limiter = Arc::new(ProviderRateLimiter::new(2, std::time::Duration::ZERO));
-        let provider = FanartProvider::with_proxy("key".into(), 1, None)
-            .with_shared_rate_limiter(limiter.clone());
+        let provider = FanartProvider::new("key".into(), reqwest::Client::new(), limiter.clone());
 
         assert!(Arc::ptr_eq(&provider.http.rate_limiter, &limiter));
     }

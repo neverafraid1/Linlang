@@ -7,7 +7,6 @@ use tokio::time::timeout;
 
 use super::*;
 use crate::fanart::FanartProvider;
-use crate::scraper::ProviderBundle;
 use crate::tmdb::TmdbProvider;
 use crate::tvdb::TvdbProvider;
 
@@ -88,16 +87,18 @@ impl MockServer {
     fn connect(&self, http: &mut ProviderHttp) {
         http.base_url.clone_from(&self.url);
         http.cache = self.cache.clone();
-        http.client = Client::builder()
+    }
+
+    fn client(&self) -> Client {
+        Client::builder()
             .no_proxy()
             .timeout(TIMEOUT)
             .build()
-            .unwrap();
-        http.rate_limiter = self.limiter.clone();
+            .unwrap()
     }
 
     fn tmdb(&self) -> TmdbProvider {
-        let mut provider = TmdbProvider::with_proxy("key".into(), 1, None);
+        let mut provider = TmdbProvider::new("key".into(), self.client(), self.limiter.clone());
         self.connect(&mut provider.http);
         provider
     }
@@ -127,7 +128,7 @@ async fn fanart_retries_with_exponential_backoff_without_header() {
     let images = r#"{"movieposter":[{"url":"poster"}]}"#;
     let replies = [BUSY, BUSY, BUSY, (200, None, images)];
     let server = MockServer::start(replies).await;
-    let mut provider = FanartProvider::with_proxy("key".into(), 1, None);
+    let mut provider = FanartProvider::new("key".into(), server.client(), server.limiter.clone());
     server.connect(&mut provider.http);
     let result = provider.get_images("1", MediaType::Movie).await.unwrap();
     assert_eq!(result[0].url, "poster");
@@ -173,6 +174,62 @@ async fn queued_sibling_observes_429_cooldown_before_retry() {
 }
 
 #[tokio::test]
+async fn tvdb_login_does_not_hold_cache_write_lock_and_cancelled_leader_yields()
+-> anyhow::Result<()> {
+    let server = MockServer::start([
+        (200, None, r#"{"data":{"token":"shared"}}"#),
+        (200, None, r#"{"data":[]}"#),
+    ])
+    .await;
+    let cache = TvdbTokenCache::default();
+    let mut provider = TvdbProvider::new(
+        "key".into(),
+        server.client(),
+        server.limiter.clone(),
+        cache.clone(),
+    );
+    server.connect(&mut provider.http);
+    let mut leader = provider.clone();
+    let (tx, rx) = watch::channel(false);
+    leader.http.cancel_rx = Some(rx);
+    let permit = server
+        .limiter
+        .acquire(None)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("closed limiter"))?;
+    let query = MetadataSearchQuery {
+        name: "Shared login".into(),
+        ..Default::default()
+    };
+    let other = MetadataSearchQuery {
+        name: "Independent search".into(),
+        ..Default::default()
+    };
+    let first = leader.search(&query);
+    let second = provider.search(&other);
+    tokio::pin!(first, second);
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(
+        cache.try_write().is_ok(),
+        "login must not lock the token cache during HTTP"
+    );
+    assert!(futures_util::poll!(&mut second).is_pending());
+    tx.send(true)?;
+    assert!(matches!(first.await, Err(AppError::ServiceUnavailable(_))));
+    drop(permit);
+    timeout(TIMEOUT, second).await??;
+    let requests = server.finish().await;
+    assert!(requests[0].raw.starts_with("POST /login "));
+    assert!(
+        requests[1]
+            .raw
+            .to_ascii_lowercase()
+            .contains("authorization: bearer shared")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn tvdb_retries_429_on_get_login_and_refreshed_get() {
     let server = MockServer::start([
         (200, None, r#"{"data":{"token":"old"}}"#),
@@ -184,7 +241,12 @@ async fn tvdb_retries_429_on_get_login_and_refreshed_get() {
         (200, None, r#"{"data":[{"tvdb_id":"42","name":"Example"}]}"#),
     ])
     .await;
-    let mut provider = TvdbProvider::with_proxy("key".into(), 1, None);
+    let mut provider = TvdbProvider::new(
+        "key".into(),
+        server.client(),
+        server.limiter.clone(),
+        Default::default(),
+    );
     server.connect(&mut provider.http);
     let query = MetadataSearchQuery {
         name: "Example".into(),
@@ -210,7 +272,12 @@ async fn tvdb_refreshes_only_once_on_repeated_401() {
     let login = (200, None, r#"{"data":{"token":"token"}}"#);
     let rejected = (401, None, "");
     let server = MockServer::start([login, rejected, login, rejected]).await;
-    let mut provider = TvdbProvider::with_proxy("key".into(), 1, None);
+    let mut provider = TvdbProvider::new(
+        "key".into(),
+        server.client(),
+        server.limiter.clone(),
+        Default::default(),
+    );
     server.connect(&mut provider.http);
     let query = MetadataSearchQuery::default();
     let error = provider.search(&query).await.unwrap_err();
@@ -434,7 +501,12 @@ async fn cached_tvdb_search_skips_reauthentication_and_separates_years() -> AppR
     };
     for year in [2020, 2020, 2021] {
         query.year = Some(year);
-        let mut provider = TvdbProvider::with_proxy("key".into(), 1, None);
+        let mut provider = TvdbProvider::new(
+            "key".into(),
+            server.client(),
+            server.limiter.clone(),
+            Default::default(),
+        );
         server.connect(&mut provider.http);
         let results = provider.search(&query).await?;
         assert_eq!(results[0].external_id, "42");
@@ -616,7 +688,12 @@ async fn tvdb_search_matches_chinese_translations_aliases_and_preserves_remote_i
         }]}"#,
     );
     let server = MockServer::start([login, hits]).await;
-    let mut tvdb = TvdbProvider::with_proxy("key".into(), 1, None);
+    let mut tvdb = TvdbProvider::new(
+        "key".into(),
+        server.client(),
+        server.limiter.clone(),
+        Default::default(),
+    );
     server.connect(&mut tvdb.http);
 
     let query = MetadataSearchQuery {

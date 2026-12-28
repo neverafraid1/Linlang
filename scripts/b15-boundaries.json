@@ -4268,6 +4268,26 @@
       "count": 3,
       "wave": "W4"
     },
+    "emby-app / metadata_scrape / provider_bundle / AppState / bangumi_rate_limiter": {
+      "count": 1,
+      "wave": "W2"
+    },
+    "emby-app / metadata_scrape / provider_bundle / AppState / fanart_rate_limiter": {
+      "count": 1,
+      "wave": "W2"
+    },
+    "emby-app / metadata_scrape / provider_bundle / AppState / tmdb_rate_limiter": {
+      "count": 1,
+      "wave": "W2"
+    },
+    "emby-app / metadata_scrape / provider_bundle / AppState / tvdb_rate_limiter": {
+      "count": 1,
+      "wave": "W2"
+    },
+    "emby-app / metadata_scrape / provider_bundle / AppState / tvdb_token": {
+      "count": 1,
+      "wave": "W2"
+    },
     "emby-app / metadata_scrape / run_inner / AppState / config": {
       "count": 1,
       "wave": "W4"
@@ -5128,26 +5148,6 @@
       "count": 1,
       "wave": "W2"
     },
-    "emby-metadata / scraper::sources / from_app_state / AppState / bangumi_rate_limiter": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-metadata / scraper::sources / from_app_state / AppState / fanart_rate_limiter": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-metadata / scraper::sources / from_app_state / AppState / tmdb_rate_limiter": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-metadata / scraper::sources / from_app_state / AppState / tvdb_rate_limiter": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "emby-metadata / scraper::sources / from_app_state / AppState / tvdb_token": {
-      "count": 1,
-      "wave": "W4"
-    },
     "linlang-server / clouddrive_bridge / dispatch_cloud_change / AppState / db": {
       "count": 1,
       "wave": "W5"
@@ -5321,7 +5321,7 @@
       "wave": "W5"
     },
     "linlang-server / scanner_service / remove_deleted_media_cache / AppState / config": {
-      "count": 2,
+      "count": 1,
       "wave": "W5"
     },
     "linlang-server / scanner_service / remove_deleted_media_cache / AppState / db": {

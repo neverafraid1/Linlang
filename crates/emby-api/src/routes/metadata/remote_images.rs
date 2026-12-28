@@ -179,7 +179,7 @@ pub(super) async fn get_remote_images(
     let bangumi_id = resolved_ids.bangumi_id;
 
     let lib_opts = item_library_options(&state.db, item_id).await?;
-    let providers = metadata_provider_config(&state, &lib_opts).await.providers;
+    let providers = metadata_provider_config(&state, &lib_opts).await?.providers;
     let scrape_opts = ScrapeOptions::from_library_options(&lib_opts, &row.r#type);
     let provider_order = remote_image_provider_order(
         &scrape_opts.image_fetcher_order,
@@ -251,7 +251,7 @@ pub(super) async fn get_collection_remote_images(
         return Ok(remote_images_payload(Vec::new(), query, vec!["TheMovieDb"]));
     };
     let Some(provider) = metadata_provider_config(state, &Value::Null)
-        .await
+        .await?
         .providers
         .tmdb
     else {

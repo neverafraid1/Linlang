@@ -7,6 +7,8 @@ use std::path::Path;
 
 use emby_core::error::{AppError, AppResult};
 
+use emby_core::metadata_fields::PROVIDERS;
+
 mod patch;
 
 /// Metadata to write into an NFO file.
@@ -158,7 +160,7 @@ fn build_nfo_xml(data: &NfoWriteData) -> String {
     write_opt_tag(&mut xml, "premiered", data.premiered.as_deref());
     write_opt_tag(&mut xml, "status", data.status.as_deref());
 
-    for provider in crate::nfo::PROVIDERS {
+    for provider in PROVIDERS {
         let value = match provider.key {
             "Tmdb" => &data.tmdb_id,
             "Imdb" => &data.imdb_id,
@@ -217,7 +219,7 @@ fn build_nfo_xml(data: &NfoWriteData) -> String {
         if let Some(order) = actor.order {
             let _ = writeln!(xml, "    <order>{order}</order>");
         }
-        for provider in crate::nfo::PROVIDERS {
+        for provider in PROVIDERS {
             let tag = provider.tag;
             if let Some(id) = actor.provider_ids.get(provider.key) {
                 let _ = writeln!(xml, "    <{tag}>{}</{tag}>", escape_xml(id));

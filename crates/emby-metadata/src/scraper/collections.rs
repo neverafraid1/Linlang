@@ -104,16 +104,10 @@ pub async fn sync_library_tmdb_collection(
         return Ok(());
     }
 
-    let owned_tmdb;
-    let tmdb = if let Some(provider) = shared_tmdb {
-        provider
-    } else {
-        let Some(provider) = collection_provider(pool, collection_id, proxy_url, language).await
-        else {
-            return Ok(());
-        };
-        owned_tmdb = provider;
-        &owned_tmdb
+    // A job without TMDB access can still maintain local collection membership.
+    // Never rediscover credentials or bypass its limiter and cancellation signal.
+    let Some(tmdb) = shared_tmdb else {
+        return Ok(());
     };
     if (created || existing_overview_missing)
         && let Err(error) =
@@ -152,34 +146,6 @@ pub async fn sync_library_tmdb_collection(
         "Synced automatic TMDB movie collection"
     );
     Ok(())
-}
-
-pub(super) async fn collection_provider(
-    pool: &PgPool,
-    collection_id: i64,
-    proxy_url: Option<&str>,
-    language: &str,
-) -> Option<crate::tmdb::TmdbProvider> {
-    // Best-effort collection metadata + artwork enrichment when TMDB API key is configured
-    // (DB runtime settings with environment fallback, matching AppConfig::from_env).
-    let settings = match emby_db::repo::settings::get_all(pool).await {
-        Ok(settings) => settings,
-        Err(error) => {
-            warn!(collection_id = %collection_id, %error, "Failed to read settings for TMDB collection enrichment");
-            HashMap::new()
-        }
-    };
-    let tmdb_key = settings
-        .get("tmdb_api_key")
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            std::env::var("TMDB_API_KEY")
-                .ok()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-        })?;
-    Some(crate::tmdb::TmdbProvider::with_proxy(tmdb_key, 2, proxy_url).with_language(language))
 }
 
 async fn refresh_collection_metadata(

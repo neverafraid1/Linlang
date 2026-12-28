@@ -1,4 +1,5 @@
 use super::*;
+use crate::provider::ProviderBundle;
 
 /// Per-image-type download constraint from `TypeOptions[].ImageOptions`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,112 +282,7 @@ pub struct ScrapeSource<'a> {
     pub provider: &'a dyn MetadataProvider,
 }
 
-/// Shared factory for TMDB / TVDB / FanArt / Bangumi providers wired to the
-/// process-wide `AppState` rate limiters and TVDB token cache.
-#[derive(Clone, Default)]
-pub struct ProviderBundle {
-    pub posterizarr: Option<Arc<PosterizarrImageFetcher>>,
-    pub tmdb: Option<Arc<crate::tmdb::TmdbProvider>>,
-    pub tvdb: Option<Arc<crate::tvdb::TvdbProvider>>,
-    pub fanart: Option<Arc<crate::fanart::FanartProvider>>,
-    pub bangumi: Option<Arc<crate::bangumi::BangumiProvider>>,
-}
-
 impl ProviderBundle {
-    pub fn from_app_state(
-        state: &emby_core::state::AppState,
-        rt: &emby_core::state::RuntimeConfig,
-        language: &str,
-        country_code: &str,
-    ) -> Self {
-        let proxy_url = rt.http_proxy.as_deref();
-        let tmdb = emby_core::state::non_empty_config_value(rt.tmdb_api_key.clone()).map(|key| {
-            Arc::new(
-                crate::tmdb::TmdbProvider::with_proxy(key, 5, proxy_url)
-                    .with_shared_rate_limiter(state.tmdb_rate_limiter.clone())
-                    .with_language(language)
-                    .with_country(country_code),
-            )
-        });
-        let tvdb = emby_core::state::non_empty_config_value(rt.tvdb_api_key.clone()).map(|key| {
-            Arc::new(
-                crate::tvdb::TvdbProvider::with_proxy(key, 3, proxy_url)
-                    .with_shared_rate_limiter(state.tvdb_rate_limiter.clone())
-                    .with_shared_token(state.tvdb_token.clone()),
-            )
-        });
-        let fanart =
-            emby_core::state::non_empty_config_value(rt.fanart_api_key.clone()).map(|key| {
-                Arc::new(
-                    crate::fanart::FanartProvider::with_proxy(key, 3, proxy_url)
-                        .with_shared_rate_limiter(state.fanart_rate_limiter.clone()),
-                )
-            });
-        let bangumi = Some(Arc::new(
-            crate::bangumi::BangumiProvider::with_proxy(
-                emby_core::state::non_empty_config_value(rt.bangumi_access_token.clone()),
-                2,
-                proxy_url,
-            )
-            .with_shared_rate_limiter(state.bangumi_rate_limiter.clone()),
-        ));
-        let posterizarr = rt
-            .posterizarr
-            .enabled
-            .then(|| PosterizarrImageFetcher::new(rt.posterizarr.clone()).map(Arc::new))
-            .transpose()
-            .unwrap_or_else(|_| {
-                warn!("Cannot initialize Posterizarr");
-                None
-            });
-        Self {
-            tmdb,
-            tvdb,
-            fanart,
-            bangumi,
-            posterizarr,
-        }
-    }
-
-    /// Bind cancellation to this job without changing other users of the same
-    /// rate limiters or token cache, even if the bundle was already cloned.
-    pub fn with_cancellation(mut self, cancel_rx: watch::Receiver<bool>) -> Self {
-        if let Some(tmdb) = &mut self.tmdb {
-            Arc::make_mut(tmdb).http.cancel_rx = Some(cancel_rx.clone());
-        }
-        if let Some(tvdb) = &mut self.tvdb {
-            Arc::make_mut(tvdb).http.cancel_rx = Some(cancel_rx.clone());
-        }
-        if let Some(bangumi) = &mut self.bangumi {
-            Arc::make_mut(bangumi).http.cancel_rx = Some(cancel_rx.clone());
-        }
-        if let Some(fetcher) = &mut self.posterizarr {
-            Arc::make_mut(fetcher).cancel_rx = Some(cancel_rx.clone());
-        }
-        if let Some(fanart) = &mut self.fanart {
-            Arc::make_mut(fanart).http.cancel_rx = Some(cancel_rx);
-        }
-        self
-    }
-
-    /// Bypass reads from the shared response cache on explicit refreshes and
-    /// catch-up runs while still populating the cache with the fresh response.
-    pub fn without_response_cache(mut self) -> Self {
-        if let Some(tmdb) = &mut self.tmdb {
-            Arc::make_mut(tmdb).http.bypass_cache = true;
-        }
-        if let Some(tvdb) = &mut self.tvdb {
-            Arc::make_mut(tvdb).http.bypass_cache = true;
-        }
-        if let Some(fanart) = &mut self.fanart {
-            Arc::make_mut(fanart).http.bypass_cache = true;
-        }
-        if let Some(bangumi) = &mut self.bangumi {
-            Arc::make_mut(bangumi).http.bypass_cache = true;
-        }
-        self
-    }
-
     fn available(&self) -> impl Iterator<Item = &dyn MetadataProvider> {
         [
             self.tmdb.as_deref().map(|p| p as &dyn MetadataProvider),

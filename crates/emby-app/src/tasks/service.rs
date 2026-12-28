@@ -61,6 +61,7 @@ struct TaskServiceInner {
     run_cancellations: DashMap<String, TaskCancellationLedger>,
     pending_settlement: DashMap<PendingRunKey, PendingSettlement>,
     pending_settlement_tracker: ActiveJobTracker,
+    permanent_settlement_failures: AtomicUsize,
     settlement_retry_running: AtomicBool,
     settlement_notify: Arc<Notify>,
     claiming: ActiveJobTracker,
@@ -99,8 +100,20 @@ static LOST_ACK_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(DashMa
 static RETRY_WORKER_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(DashMap::new);
 
 #[cfg(test)]
-static FAIL_NEXT_SETTLEMENTS: LazyLock<DashMap<usize, VecDeque<String>>> =
-    LazyLock::new(DashMap::new);
+#[derive(Default)]
+struct SettlementFaults {
+    attempts: usize,
+    errors: VecDeque<AppError>,
+}
+
+#[cfg(test)]
+static SETTLEMENT_FAULTS: LazyLock<DashMap<usize, SettlementFaults>> = LazyLock::new(DashMap::new);
+
+#[cfg(test)]
+fn settlement_connection_reset(message: String) -> AppError {
+    let error = std::io::Error::new(std::io::ErrorKind::ConnectionReset, message);
+    AppError::DatabaseError(error.into())
+}
 
 #[cfg(test)]
 enum ClaimCommitFault {
@@ -123,7 +136,7 @@ impl Drop for TaskServiceInner {
             BEFORE_CANCEL_DB_GATES.remove(&id);
             AFTER_CANCEL_PERSIST_GATES.remove(&id);
             LOST_ACK_GATES.remove(&id);
-            FAIL_NEXT_SETTLEMENTS.remove(&id);
+            SETTLEMENT_FAULTS.remove(&id);
             RETRY_WORKER_GATES.remove(&id);
             CLAIM_COMMIT_FAULTS.remove(&id);
         }
@@ -328,6 +341,7 @@ impl TaskService {
             run_cancellations: DashMap::new(),
             pending_settlement: DashMap::new(),
             pending_settlement_tracker: ActiveJobTracker::new(),
+            permanent_settlement_failures: AtomicUsize::new(0),
             settlement_retry_running: AtomicBool::new(false),
             settlement_notify: Arc::new(Notify::new()),
             claiming: ActiveJobTracker::new(),
@@ -446,6 +460,18 @@ impl TaskService {
         self.inner.pending_settlement_tracker.active_count()
     }
 
+    pub fn permanent_settlement_failure_count(&self) -> usize {
+        self.inner
+            .permanent_settlement_failures
+            .load(Ordering::Relaxed)
+    }
+
+    pub(super) fn record_permanent_settlement_failure(&self) {
+        self.inner
+            .permanent_settlement_failures
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub async fn wait_for_pending_settlements(&self, timeout: Duration) -> bool {
         self.inner
             .pending_settlement_tracker
@@ -454,7 +480,7 @@ impl TaskService {
     }
 
     /// Retry each pending terminal write once. Count only rows updated by this
-    /// pass and return the last error if any writes still need a retry.
+    /// pass and return the last error, including permanent failures.
     pub async fn settle_pending_undelivered(&self) -> AppResult<usize> {
         // Release all map references before removing entries or awaiting the database.
         let mut keys: Vec<_> = self
@@ -683,7 +709,7 @@ impl TaskService {
         if completion.is_some()
             && Self::wait_at_gate(&LOST_ACK_GATES, Arc::as_ptr(&self.inner) as usize).await
         {
-            return Err(AppError::InternalError(
+            return Err(settlement_connection_reset(
                 "lost terminal write acknowledgement".into(),
             ));
         }
@@ -769,7 +795,7 @@ impl TaskService {
                 preserve_user_stop,
             } => TerminalWrite::supervised(outcome, *reason, *preserve_user_stop),
         };
-        let completion = self
+        let completion = match self
             .try_persist_terminal_write(
                 &guard.key.task_key,
                 guard.key.started_at,
@@ -777,23 +803,13 @@ impl TaskService {
                 tasks::RowLockMode::Nowait,
             )
             .await
-            .inspect_err(|error| {
-                if error.sqlstate_code().as_deref() == Some("55P03") {
-                    tracing::warn!(
-                        task_key = %guard.key.task_key,
-                        started_at = %guard.key.started_at,
-                        %error,
-                        "Scheduled task row is locked, deferring completion"
-                    );
-                } else {
-                    tracing::error!(
-                        task_key = %guard.key.task_key,
-                        started_at = %guard.key.started_at,
-                        %error,
-                        "Cannot record scheduled task completion, retaining ownership"
-                    );
-                }
-            })?;
+        {
+            Ok(completion) => completion,
+            Err(error) => {
+                self.handle_settlement_error(&mut guard, &error);
+                return Err(error);
+            }
+        };
         let updated = completion.is_some();
         if let Some(completion) = completion
             && write.should_emit_webhook(&completion)
@@ -804,6 +820,36 @@ impl TaskService {
         self.notify();
         drop(guard.pending.take());
         Ok(updated)
+    }
+
+    fn handle_settlement_error(&self, guard: &mut PendingSettlementGuard<'_>, error: &AppError) {
+        let task_key = &guard.key.task_key;
+        let started_at = guard.key.started_at;
+        if !error.is_retryable_db_error() {
+            tracing::error!(
+                %task_key,
+                %started_at,
+                sqlstate = error.sqlstate_code().as_deref(),
+                %error,
+                "Permanent failure recording scheduled task completion"
+            );
+            self.record_permanent_settlement_failure();
+            drop(guard.pending.take());
+        } else if error.sqlstate_code().as_deref() == Some("55P03") {
+            tracing::warn!(
+                %task_key,
+                %started_at,
+                %error,
+                "Scheduled task row is locked, deferring completion"
+            );
+        } else {
+            tracing::error!(
+                %task_key,
+                %started_at,
+                %error,
+                "Cannot record scheduled task completion, retaining ownership"
+            );
+        }
     }
 
     fn guard_pending_claim(
@@ -1011,21 +1057,33 @@ impl TaskService {
     }
 
     #[cfg(test)]
+    pub(crate) fn settlement_attempt_count(&self) -> usize {
+        SETTLEMENT_FAULTS
+            .get(&(Arc::as_ptr(&self.inner) as usize))
+            .map_or(0, |faults| faults.attempts)
+    }
+
+    #[cfg(test)]
     pub(crate) fn fail_next_settlement(&self, message: impl Into<String>) {
+        self.fail_next_settlement_error(settlement_connection_reset(message.into()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_settlement_error(&self, error: AppError) {
         let id = Arc::as_ptr(&self.inner) as usize;
-        FAIL_NEXT_SETTLEMENTS
+        SETTLEMENT_FAULTS
             .entry(id)
             .or_default()
-            .push_back(message.into());
+            .errors
+            .push_back(error);
     }
 
     #[cfg(test)]
     fn take_injected_settlement_error(&self) -> Option<AppError> {
         let id = Arc::as_ptr(&self.inner) as usize;
-        FAIL_NEXT_SETTLEMENTS
-            .get_mut(&id)?
-            .pop_front()
-            .map(AppError::InternalError)
+        let mut faults = SETTLEMENT_FAULTS.entry(id).or_default();
+        faults.attempts += 1;
+        faults.errors.pop_front()
     }
 
     pub async fn list(
@@ -1033,7 +1091,6 @@ impl TaskService {
         hidden: Option<bool>,
         enabled: Option<bool>,
     ) -> AppResult<Vec<tasks::ScheduledTaskRow>> {
-        super::ensure_builtin_tasks(self.db()).await?;
         if !is_enabled_filter_includes_builtin_tasks(enabled) {
             return Ok(Vec::new());
         }
@@ -1041,7 +1098,6 @@ impl TaskService {
     }
 
     pub async fn get(&self, id: &str) -> AppResult<Option<tasks::ScheduledTaskRow>> {
-        super::ensure_builtin_tasks(self.db()).await?;
         tasks::get_by_id(self.db(), id).await
     }
 
@@ -1088,7 +1144,6 @@ impl TaskService {
     }
 
     async fn cancel_by_id(&self, id: &str) -> AppResult<tasks::CancelTaskResult> {
-        super::ensure_builtin_tasks(self.db()).await?;
         if self.is_stopping() {
             return Err(stopping_error());
         }
@@ -1176,8 +1231,6 @@ impl TaskService {
     }
 
     async fn claim_manual(&self, id: &str, permit: TaskPermit) -> AppResult<StartTaskResult> {
-        self.ensure_accepting_claims()?;
-        super::ensure_builtin_tasks(self.db()).await?;
         self.ensure_accepting_claims()?;
         #[cfg(test)]
         Self::wait_at_gate(&BEFORE_START_GATES, Arc::as_ptr(&self.inner) as usize).await;

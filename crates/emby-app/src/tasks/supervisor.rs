@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use emby_core::error::AppError;
 use emby_core::jobs::CancelReason;
 use emby_core::state::AppState;
 use emby_core::webhook::{TaskWebhookKind, WebhookEvent};
@@ -165,6 +166,7 @@ pub(super) const TASK_COMPLETION_RETRY_DELAYS: [Duration; 3] = [
 pub(super) async fn retry_task_completion_write<T, E, F, Fut, S, DelayFut>(
     key: &str,
     delays: &[Duration],
+    is_retryable: impl Fn(&E) -> bool,
     mut write_op: F,
     mut backoff: S,
 ) -> Result<T, E>
@@ -179,6 +181,7 @@ where
     loop {
         match write_op().await {
             Ok(value) => return Ok(value),
+            Err(error) if !is_retryable(&error) => return Err(error),
             Err(error) => {
                 let Some(&delay) = delays.get(attempt) else {
                     return Err(error);
@@ -215,6 +218,7 @@ async fn finish_scheduled_task(
     let completion = retry_task_completion_write(
         key,
         &TASK_COMPLETION_RETRY_DELAYS,
+        AppError::is_retryable_db_error,
         || {
             service.try_persist_supervised_completion(
                 key,
@@ -239,7 +243,7 @@ async fn finish_scheduled_task(
             service.notify();
             drop(claim);
         }
-        Err(error) => {
+        Err(error) if error.is_retryable_db_error() => {
             error!(task_key = %key, %started_at, %error, "Deferring scheduled task completion");
             service.retain_failed_supervised_settlement(
                 key.to_owned(),
@@ -248,6 +252,17 @@ async fn finish_scheduled_task(
                 reason,
                 snapshot.preserve_user_stop,
             );
+        }
+        Err(error) => {
+            error!(
+                task_key = %key,
+                %started_at,
+                sqlstate = error.sqlstate_code().as_deref(),
+                %error,
+                "Permanent failure recording scheduled task completion"
+            );
+            service.record_permanent_settlement_failure();
+            drop(claim);
         }
     }
 }

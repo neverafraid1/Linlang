@@ -51,6 +51,8 @@ pub enum AppError {
     OrmDatabaseError {
         code: Option<String>,
         message: String,
+        /// Connection or transport failure when no SQLSTATE is available.
+        retryable: bool,
     },
 
     #[error("媒体探测错误: {path} - {reason}")]
@@ -83,6 +85,34 @@ impl AppError {
             Self::OrmDatabaseError { code, .. } => code.as_deref().map(std::borrow::Cow::Borrowed),
             _ => None,
         }
+    }
+
+    /// A server SQLSTATE takes precedence over connection-level error metadata.
+    pub fn is_retryable_db_error(&self) -> bool {
+        if let Some(code) = self.sqlstate_code() {
+            return matches!(code.as_ref(), "55P03" | "40001" | "40P01")
+                || code.starts_with("08")
+                || code.starts_with("53")
+                || code.starts_with("57P");
+        }
+        match self {
+            Self::DatabaseError(error) => Self::is_transient_sqlx_transport(error),
+            Self::OrmDatabaseError { retryable, .. } => *retryable,
+            _ => false,
+        }
+    }
+
+    /// Preserve the transport classification when SeaORM shares the driver error.
+    pub fn is_transient_sqlx_transport(error: &sqlx::Error) -> bool {
+        matches!(
+            error,
+            sqlx::Error::Io(_)
+                | sqlx::Error::PoolTimedOut
+                | sqlx::Error::PoolClosed
+                | sqlx::Error::WorkerCrashed
+                | sqlx::Error::Protocol(_)
+                | sqlx::Error::Tls(_)
+        )
     }
 
     /// Returns `true` when a database query expected a row that was not found.
@@ -190,6 +220,76 @@ mod tests {
     use super::*;
     use axum::body::to_bytes;
 
+    #[test]
+    fn sqlstate_retry_allowlist_takes_precedence_over_connection_metadata() {
+        let transient = ["55P03", "40001", "40P01", "08006", "53300", "57P01"];
+        let permanent = [
+            "22P02", "23514", "42P01", "0A000", "25P02", "26000", "44000", "57014", "40003",
+            "55000", "XX000",
+        ];
+        for (expected, codes) in [(true, &transient[..]), (false, &permanent[..])] {
+            for &code in codes {
+                let error = AppError::OrmDatabaseError {
+                    code: Some(code.into()),
+                    message: String::new(),
+                    retryable: !expected,
+                };
+                assert_eq!(error.is_retryable_db_error(), expected, "{code}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_driver_transport_and_pool_errors_retry_without_sqlstate() {
+        use sqlx::Error as Driver;
+
+        for error in [
+            Driver::Io(std::io::ErrorKind::ConnectionReset.into()),
+            Driver::PoolTimedOut,
+            Driver::PoolClosed,
+            Driver::WorkerCrashed,
+            Driver::Protocol("connection".into()),
+            Driver::Tls("handshake".into()),
+        ] {
+            assert!(AppError::DatabaseError(error).is_retryable_db_error());
+        }
+        for error in [
+            Driver::Configuration("url".into()),
+            Driver::InvalidArgument("argument".into()),
+            Driver::RowNotFound,
+            Driver::TypeNotFound {
+                type_name: "type".into(),
+            },
+            Driver::ColumnIndexOutOfBounds { index: 1, len: 1 },
+            Driver::ColumnNotFound("column".into()),
+            Driver::ColumnDecode {
+                index: "column".into(),
+                source: "value".into(),
+            },
+            Driver::Encode("value".into()),
+            Driver::Decode("value".into()),
+            Driver::AnyDriverError("mapping".into()),
+            Driver::Migrate(Box::new(sqlx::migrate::MigrateError::VersionMissing(1))),
+            Driver::InvalidSavePointStatement,
+            Driver::BeginFailed,
+        ] {
+            assert!(!AppError::DatabaseError(error).is_retryable_db_error());
+        }
+        for error in [
+            AppError::InternalError("connection reset".into()),
+            AppError::ValidationError("bad input".into()),
+            AppError::NotFound("task".into()),
+            AppError::IoError(std::io::ErrorKind::ConnectionReset.into()),
+            AppError::OrmDatabaseError {
+                code: None,
+                message: "pool timed out".into(),
+                retryable: false,
+            },
+        ] {
+            assert!(!error.is_retryable_db_error());
+        }
+    }
+
     #[tokio::test]
     async fn plain_text_errors_preserve_emby_status_and_body() {
         let response = AppError::plain_text_status(
@@ -231,6 +331,7 @@ mod tests {
         let orm_resp = AppError::OrmDatabaseError {
             code: Some("23505".into()),
             message: "SELECT secret FROM users".into(),
+            retryable: false,
         }
         .into_response();
         assert_eq!(orm_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use emby_core::error::{AppError, AppResult};
 use emby_core::state::{AppState, TaskCancellationGuard};
 use emby_db::repo::tasks;
 use futures_util::future::BoxFuture;
@@ -37,7 +38,9 @@ impl TaskExecution {
         let key = key.as_str();
         let (provider, direction) = match key {
             super::REFRESH_LIBRARY_TASK_KEY => {
-                let Some((cancel_rx, _guard)) = register_task_unless_cancelling(&state, key).await
+                let Some((cancel_rx, _guard)) = register_task_unless_cancelling(&state, key)
+                    .await
+                    .map_err(cancellation_check_error)?
                 else {
                     return Ok(());
                 };
@@ -65,7 +68,9 @@ impl TaskExecution {
             super::TRAKT_EXPORT_TASK_KEY => (ScrobbleProvider::Trakt, SyncDirection::Export),
             _ => return Err("Scheduled task is not implemented by Linlang.".into()),
         };
-        let Some((mut cancel_rx, _guard)) = register_task_unless_cancelling(&state, key).await
+        let Some((mut cancel_rx, _guard)) = register_task_unless_cancelling(&state, key)
+            .await
+            .map_err(cancellation_check_error)?
         else {
             return Ok(());
         };
@@ -84,16 +89,22 @@ impl TaskExecution {
 async fn register_task_unless_cancelling(
     state: &AppState,
     key: &str,
-) -> Option<(watch::Receiver<bool>, TaskCancellationGuard)> {
+) -> AppResult<Option<(watch::Receiver<bool>, TaskCancellationGuard)>> {
     let registration = state.register_task_cancellation(key);
-    if tasks::is_cancelling(&state.db, key).await.unwrap_or(false) {
-        return None;
+    if tasks::is_cancelling(&state.db, key).await? {
+        return Ok(None);
     }
-    Some(registration)
+    Ok(Some(registration))
+}
+
+fn cancellation_check_error(err: AppError) -> String {
+    format!("Failed to check scheduled task cancellation state: {err}")
 }
 
 async fn run_refresh_external_lists_task(state: &AppState, task_key: &str) -> Result<(), String> {
-    let Some((cancel_rx, _cancel_guard)) = register_task_unless_cancelling(state, task_key).await
+    let Some((cancel_rx, _cancel_guard)) = register_task_unless_cancelling(state, task_key)
+        .await
+        .map_err(cancellation_check_error)?
     else {
         return Ok(());
     };
@@ -126,7 +137,9 @@ async fn run_refresh_external_lists_task(state: &AppState, task_key: &str) -> Re
 }
 
 async fn run_refresh_library_covers_task(state: &AppState, task_key: &str) -> Result<(), String> {
-    let Some((cancel_rx, _cancel_guard)) = register_task_unless_cancelling(state, task_key).await
+    let Some((cancel_rx, _cancel_guard)) = register_task_unless_cancelling(state, task_key)
+        .await
+        .map_err(cancellation_check_error)?
     else {
         return Ok(());
     };
@@ -168,8 +181,9 @@ async fn run_refresh_library_covers_task(state: &AppState, task_key: &str) -> Re
 }
 
 async fn prune_playback_history(task_state: &AppState, task_key: &str) -> Result<(), String> {
-    let Some((cancel_rx, _cancel_guard)) =
-        register_task_unless_cancelling(task_state, task_key).await
+    let Some((cancel_rx, _cancel_guard)) = register_task_unless_cancelling(task_state, task_key)
+        .await
+        .map_err(cancellation_check_error)?
     else {
         return Ok(());
     };

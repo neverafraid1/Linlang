@@ -2840,7 +2840,7 @@ async fn full_scan_respects_tripped_realtime_delete_breaker_below_min_items() ->
     Ok(())
 }
 
-fn shutdown_test_state() -> anyhow::Result<AppState> {
+pub(super) fn shutdown_test_state() -> anyhow::Result<AppState> {
     let url = "postgres://localhost:1/unused";
     let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy(url)?;
     let config = server_test_config(Path::new("."), url.into());

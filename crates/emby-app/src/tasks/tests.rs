@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -7,14 +8,19 @@ use emby_core::jobs::{CancelReason, JobCancellationRegistry};
 use emby_core::state::AppState;
 use emby_db::repo::tasks::ClaimedTaskRun;
 use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::timeout;
 
+use super::execution::TaskExecution;
 use super::scheduler::{bounded_schedule_delay, run_scheduler_loop};
 use super::supervisor::{
     TASK_COMPLETION_RETRY_DELAYS, retry_task_completion_write, run_scheduled_worker,
 };
-use super::{REFRESH_LIBRARY_TASK_KEY, TaskCommand, TaskScheduler, TaskService};
+use super::{
+    REFRESH_LIBRARY_TASK_KEY, ScanHandle, ServerTaskHooks, TaskCommand, TaskScheduler, TaskService,
+};
+use crate::scrobble::ScrobbleState;
 
 #[test]
 fn enabled_filter_does_not_treat_missing_triggers_as_disabled() {
@@ -55,6 +61,47 @@ async fn closed_lazy_task_service(
     let (state, _, _) = AppState::new(pool, config, fs_tx, None);
     let (service, commands) = TaskService::channel(state.clone(), capacity);
     Ok((state, service, commands))
+}
+
+#[tokio::test]
+async fn failed_cancellation_check_never_starts_library_scan() -> anyhow::Result<()> {
+    struct UnexpectedWorker;
+
+    impl ScanHandle for UnexpectedWorker {
+        fn refresh_library(&self, _: watch::Receiver<bool>) -> BoxFuture<'_, Result<(), String>> {
+            panic!("scan started without a cancellation decision")
+        }
+    }
+
+    impl ServerTaskHooks for UnexpectedWorker {
+        fn detect_markers(&self) -> BoxFuture<'_, Result<(), String>> {
+            panic!("unexpected marker detection")
+        }
+
+        fn refresh_chapter_images(&self) -> BoxFuture<'_, Result<(), String>> {
+            panic!("unexpected chapter refresh")
+        }
+
+        fn refresh_recent_episodes(&self) -> BoxFuture<'_, Result<(), String>> {
+            panic!("unexpected episode refresh")
+        }
+    }
+
+    let (state, _service, _commands) = closed_lazy_task_service(1).await?;
+    let execution = TaskExecution {
+        scan: Arc::new(UnexpectedWorker),
+        hooks: Arc::new(UnexpectedWorker),
+        scrobble: Arc::new(ScrobbleState::new()),
+    };
+    let result = execution
+        .run(state.clone(), REFRESH_LIBRARY_TASK_KEY.into())
+        .await;
+    assert!(matches!(
+        result,
+        Err(message) if message.contains("Failed to check scheduled task cancellation state")
+    ));
+    assert!(!state.cancel_running_task(REFRESH_LIBRARY_TASK_KEY));
+    Ok(())
 }
 
 #[tokio::test]
@@ -324,21 +371,30 @@ async fn scheduled_cleanup_has_a_deadline_only_after_shutdown() -> anyhow::Resul
     Ok(())
 }
 
+pub(super) fn settlement_sqlstate(code: &str) -> AppError {
+    AppError::OrmDatabaseError {
+        code: Some(code.into()),
+        message: "injected terminal write failure".into(),
+        retryable: false,
+    }
+}
+
 #[tokio::test]
 async fn scheduled_task_completion_retries_transient_db_failures_with_backoff() -> anyhow::Result<()>
 {
     let backoff = [150, 400, 1000].map(Duration::from_millis);
     assert_eq!(TASK_COMPLETION_RETRY_DELAYS, backoff);
-    for (failures, expected, attempts) in [(2, Ok("recorded"), 3usize), (4, Err(4), 4)] {
+    for (failures, attempts) in [(2, 3usize), (4, 4)] {
         let mut writes = 0usize;
         let mut delays = Vec::new();
         let outcome = retry_task_completion_write(
             REFRESH_LIBRARY_TASK_KEY,
             &TASK_COMPLETION_RETRY_DELAYS,
+            AppError::is_retryable_db_error,
             || {
                 writes += 1;
                 std::future::ready(if writes <= failures {
-                    Err(writes)
+                    Err(settlement_sqlstate("40001"))
                 } else {
                     Ok("recorded")
                 })
@@ -348,11 +404,42 @@ async fn scheduled_task_completion_retries_transient_db_failures_with_backoff() 
                 std::future::ready(())
             },
         );
-        assert_eq!(timeout(Duration::from_secs(1), outcome).await?, expected);
+        let result = timeout(Duration::from_secs(1), outcome).await?;
+        if failures < attempts {
+            assert_eq!(result?, "recorded");
+        } else {
+            assert!(matches!(
+                result,
+                Err(error) if error.sqlstate_code().as_deref() == Some("40001")
+            ));
+        }
         assert_eq!(writes, attempts);
         assert_eq!(delays, backoff[..attempts - 1]);
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn permanent_completion_failure_stops_after_one_write_without_backoff() {
+    let mut attempts = 0;
+    let mut delays = Vec::new();
+    let outcome = retry_task_completion_write(
+        REFRESH_LIBRARY_TASK_KEY,
+        &TASK_COMPLETION_RETRY_DELAYS,
+        AppError::is_retryable_db_error,
+        || {
+            attempts += 1;
+            std::future::ready(Err::<(), _>(settlement_sqlstate("22P02")))
+        },
+        |delay| {
+            delays.push(delay);
+            std::future::ready(())
+        },
+    )
+    .await;
+    assert!(matches!(outcome, Err(error) if error.sqlstate_code().as_deref() == Some("22P02")));
+    assert_eq!(attempts, 1);
+    assert!(delays.is_empty());
 }
 
 #[tokio::test]

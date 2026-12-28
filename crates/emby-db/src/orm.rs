@@ -155,6 +155,7 @@ pub(crate) fn orm_err(err: DbErr) -> AppError {
                     AppError::OrmDatabaseError {
                         code,
                         message: shared.to_string(),
+                        retryable: AppError::is_transient_sqlx_transport(&shared),
                     }
                 }
             }
@@ -162,6 +163,7 @@ pub(crate) fn orm_err(err: DbErr) -> AppError {
         other => AppError::OrmDatabaseError {
             code: None,
             message: other.to_string(),
+            retryable: matches!(other, DbErr::Conn(_) | DbErr::ConnectionAcquire(_)),
         },
     }
 }
@@ -259,9 +261,21 @@ mod tests {
         let arc = std::sync::Arc::new(sqlx::Error::PoolTimedOut);
         let _clone = std::sync::Arc::clone(&arc);
         let shared = orm_err(sea_orm::DbErr::Exec(sea_orm::RuntimeErr::SqlxError(arc)));
+        assert!(shared.is_retryable_db_error());
         assert!(matches!(
             shared,
             emby_core::error::AppError::OrmDatabaseError { code: None, .. }
         ));
+
+        let decode = Arc::new(sqlx::Error::Decode("invalid value".into()));
+        let shared = orm_err(DbErr::Conn(RuntimeErr::SqlxError(Arc::clone(&decode))));
+        assert!(!shared.is_retryable_db_error());
+
+        for acquire_err in [
+            sea_orm::ConnAcquireErr::Timeout,
+            sea_orm::ConnAcquireErr::ConnectionClosed,
+        ] {
+            assert!(orm_err(DbErr::ConnectionAcquire(acquire_err)).is_retryable_db_error());
+        }
     }
 }

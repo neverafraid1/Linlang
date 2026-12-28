@@ -228,6 +228,9 @@ impl TestApp {
         let (fs_event_tx, fs_event_rx) = mpsc::channel(100);
         let (app_state, activity_rx, progress_rx) =
             AppState::new(pool, config.clone(), fs_event_tx, None);
+        emby_app::tasks::ensure_builtin_tasks(&app_state.db)
+            .await
+            .expect("Failed to seed built-in scheduled tasks");
         let background_flush_tx = matches!(playback, PlaybackMode::ProgressAndActivity)
             .then(|| start_background_workers(app_state.clone(), activity_rx, progress_rx));
         let (app_state, webhook_rx) = if enable_webhooks {

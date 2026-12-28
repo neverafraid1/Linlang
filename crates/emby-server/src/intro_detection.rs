@@ -146,7 +146,7 @@ pub async fn detect_intro_markers_scoped(
         _task_cancel_guard = Some(guard);
         // Perform one DB check after registering the watch channel so a cancel
         // request that arrived before registration is still observed.
-        let already_cancelled = tasks_is_cancelling(&state.db, task_key).await;
+        let already_cancelled = tasks_is_cancelling(&state.db, task_key).await?;
         CancellationMonitor::new(task_rx, already_cancelled, &cancelled, &cancel_tx)
     } else {
         CancellationMonitor(None)
@@ -273,18 +273,11 @@ pub async fn detect_intro_markers_scoped(
     Ok(())
 }
 
-pub(crate) async fn tasks_is_cancelling(pool: &emby_db::PgPool, task_key: &str) -> bool {
-    match emby_db::repo::tasks::is_cancelling(pool, task_key).await {
-        Ok(cancelling) => cancelling,
-        Err(error) => {
-            warn!(
-                task_key,
-                %error,
-                "Failed to check scheduled task cancellation state"
-            );
-            false
-        }
-    }
+pub(crate) async fn tasks_is_cancelling(
+    pool: &emby_db::PgPool,
+    task_key: &str,
+) -> emby_core::error::AppResult<bool> {
+    tasks::is_cancelling(pool, task_key).await
 }
 
 fn external_ids(provider_ids: &Value, series_id: i64) -> Vec<String> {

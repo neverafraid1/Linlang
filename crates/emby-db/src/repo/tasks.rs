@@ -1,13 +1,15 @@
 //! Persistent scheduled-task definitions and execution state.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use chrono::{DateTime, Utc};
+use emby_core::concurrency::lock_unpoisoned;
 use emby_core::error::{AppError, AppResult};
 use sea_orm::{
     ActiveValue::Set,
-    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    Statement,
     prelude::DateTimeWithTimeZone,
     sea_query::{Expr, LockBehavior, LockType, OnConflict, Query, UpdateStatement},
 };
@@ -17,7 +19,7 @@ use sqlx::PgPool;
 use crate::{
     DbTransaction,
     entities::scheduled_tasks::{ActiveModel, Column, Entity as ScheduledTasks, Model},
-    orm::{col_eq_any, fetch_optional_value, orm_db, orm_err},
+    orm::{fetch_optional_value, orm_db, orm_err},
 };
 
 #[derive(Debug, Clone)]
@@ -172,25 +174,33 @@ pub async fn delete_by_keys(pool: &PgPool, keys: &[&str]) -> AppResult<()> {
     }
     let keys: Vec<String> = keys.iter().map(|&key| key.to_owned()).collect();
     ScheduledTasks::delete_many()
-        .filter(col_eq_any(Column::Key, keys))
+        .filter(crate::orm::col_eq_any(Column::Key, keys))
         .exec(&orm_db(pool))
         .await
         .map_err(orm_err)?;
     Ok(())
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn has_blocked_lock_waiter(pool: &PgPool, blocker_pid: i32) -> AppResult<bool> {
+    Ok(blocked_lock_waiter_pid(pool, blocker_pid).await?.is_some())
+}
+
+/// Identify the next backend in a row-lock queue without relying on timing.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn blocked_lock_waiter_pid(pool: &PgPool, blocker_pid: i32) -> AppResult<Option<i32>> {
+    use sea_orm::sea_query::Alias;
+
     let select = Query::select()
-        .expr(Expr::cust_with_values(
-            "EXISTS (SELECT 1 FROM pg_stat_activity
-                     WHERE wait_event_type = 'Lock' AND $1 = ANY(pg_blocking_pids(pid)))",
+        .column(Alias::new("pid"))
+        .from(Alias::new("pg_stat_activity"))
+        .and_where(Expr::cust_with_values(
+            "wait_event_type = 'Lock' AND $1 = ANY(pg_blocking_pids(pid))",
             [blocker_pid],
         ))
+        .limit(1)
         .take();
-    fetch_optional_value(&orm_db(pool), &select)
-        .await?
-        .ok_or_else(|| AppError::InternalError("Missing lock waiter probe result".into()))
+    fetch_optional_value(&orm_db(pool), &select).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,56 +230,103 @@ fn idle_task() -> Expr {
 
 // A failed commit can leave a deferred settlement for a run that never became
 // visible in PostgreSQL. Keep its identity reserved across transaction rollbacks.
-static CLAIM_STARTED_AT_FLOOR_US: AtomicI64 = AtomicI64::new(0);
+static CLAIM_CLOCKS: LazyLock<Mutex<HashMap<String, TaskClaimClock>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn reserve_claim_floor() -> DateTime<Utc> {
-    let now_us = Utc::now().timestamp_micros();
-    let mut prev = CLAIM_STARTED_AT_FLOOR_US.load(Ordering::SeqCst);
-    let reserved_us = loop {
-        let next = prev.saturating_add(1).max(now_us);
-        match CLAIM_STARTED_AT_FLOOR_US.compare_exchange_weak(
-            prev,
-            next,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        ) {
-            Ok(_) => break next,
-            Err(current) => prev = current,
+#[derive(Default)]
+struct TaskClaimClock {
+    in_flight: usize,
+    floor_us: i64,
+    offset_us: i64,
+    has_run: bool,
+}
+
+// An UPDATE waiting behind another claimant cannot see its returned timestamp
+// yet. Give overlapping statements distinct offsets from the same database time.
+struct TaskClaimTicket<'a> {
+    id: &'a str,
+    floor: DateTime<Utc>,
+    offset_us: i64,
+}
+
+impl<'a> TaskClaimTicket<'a> {
+    fn reserve(id: &'a str) -> AppResult<Self> {
+        let mut clocks = lock_unpoisoned(&CLAIM_CLOCKS);
+        let clock = clocks.entry(id.to_owned()).or_default();
+        let now_us = Utc::now().timestamp_micros();
+        let floor_us = clock.floor_us.saturating_add(1).max(now_us);
+        let floor = DateTime::from_timestamp_micros(floor_us).ok_or_else(|| {
+            AppError::InternalError(format!("Claim timestamp out of range for task {id}"))
+        })?;
+        clock.in_flight += 1;
+        clock.offset_us = clock.offset_us.saturating_add(1);
+        clock.floor_us = floor_us;
+        Ok(Self {
+            id,
+            floor,
+            offset_us: clock.offset_us,
+        })
+    }
+
+    fn advance(&self, started_at: DateTime<Utc>) {
+        let mut clocks = lock_unpoisoned(&CLAIM_CLOCKS);
+        if let Some(clock) = clocks.get_mut(self.id) {
+            clock.floor_us = clock.floor_us.max(started_at.timestamp_micros());
+            clock.has_run = true;
         }
-    };
-    DateTime::from_timestamp_micros(reserved_us).unwrap_or_else(Utc::now)
+    }
 }
 
-fn advance_claim_floor(started_at: DateTime<Utc>) {
-    CLAIM_STARTED_AT_FLOOR_US.fetch_max(started_at.timestamp_micros(), Ordering::SeqCst);
+impl Drop for TaskClaimTicket<'_> {
+    fn drop(&mut self) {
+        let mut clocks = lock_unpoisoned(&CLAIM_CLOCKS);
+        let Some(clock) = clocks.get_mut(self.id) else {
+            return;
+        };
+        clock.in_flight -= 1;
+        if clock.in_flight != 0 {
+            return;
+        }
+        clock.offset_us = 0;
+        // Requests for arbitrary unknown IDs must not grow the map forever.
+        if !clock.has_run {
+            clocks.remove(self.id);
+        }
+    }
 }
 
-// Finishing a run moves its timestamp into the result and clears started_at.
-// Advance by at least one PostgreSQL timestamp tick even if the clock steps back.
-fn monotonic_started_at_expr(floor: DateTime<Utc>) -> Expr {
-    Expr::cust_with_values(
+// Both claim paths use the same expression. Only bind placeholders or fixed
+// UNNEST column references are interpolated here.
+fn monotonic_started_at_sql(floor: &'static str, offset: &'static str) -> String {
+    format!(
         r"GREATEST(
-            clock_timestamp(),
-            $1::timestamptz,
-            COALESCE(started_at + INTERVAL '1 microsecond', '-infinity'::timestamptz),
+            clock_timestamp() + ({offset} * INTERVAL '1 microsecond'),
+            {floor},
+            COALESCE(started_at + ({offset} * INTERVAL '1 microsecond'), '-infinity'::timestamptz),
             CASE
                 WHEN jsonb_typeof(last_execution_result->'StartTimeUtc') = 'string'
-                     AND (last_execution_result->>'StartTimeUtc') ~ '^\d{4}-\d{2}-\d{2}T'
+                     AND (last_execution_result->>'StartTimeUtc') ~ '^\d{{4}}-\d{{2}}-\d{{2}}T'
                 THEN (last_execution_result->>'StartTimeUtc')::timestamptz
-                     + INTERVAL '1 microsecond'
+                     + ({offset} * INTERVAL '1 microsecond')
                 ELSE '-infinity'::timestamptz
             END
-        )",
-        [floor.fixed_offset()],
+        )"
     )
 }
 
-fn start_task_update(floor: DateTime<Utc>) -> UpdateStatement {
+fn monotonic_started_at_expr(ticket: &TaskClaimTicket<'_>) -> Expr {
+    Expr::cust_with_values(
+        monotonic_started_at_sql("$1::timestamptz", "$2::bigint"),
+        [sea_orm::Value::from(ticket.floor), ticket.offset_us.into()],
+    )
+}
+
+fn start_task_update(ticket: &TaskClaimTicket<'_>) -> UpdateStatement {
     Query::update()
         .table(ScheduledTasks)
         .value(Column::State, "Running")
         .value(Column::CurrentProgress, 0.0_f32)
-        .value(Column::StartedAt, monotonic_started_at_expr(floor))
+        .value(Column::StartedAt, monotonic_started_at_expr(ticket))
         .value(Column::NextRunAt, Option::<DateTime<Utc>>::None)
         .take()
 }
@@ -303,7 +360,8 @@ async fn start_returning_run_conn(
     conn: &impl ConnectionTrait,
     id: &str,
 ) -> AppResult<StartTaskRunResult> {
-    let update = start_task_update(reserve_claim_floor())
+    let ticket = TaskClaimTicket::reserve(id)?;
+    let update = start_task_update(&ticket)
         .and_where(Column::Id.eq(id))
         .and_where(idle_task())
         .returning(Query::returning().columns([Column::Key, Column::StartedAt]))
@@ -312,7 +370,7 @@ async fn start_returning_run_conn(
         let (key, started_at): (String, DateTimeWithTimeZone) =
             row.try_get_many_by_index().map_err(orm_err)?;
         let started_at = started_at.with_timezone(&Utc);
-        advance_claim_floor(started_at);
+        ticket.advance(started_at);
         return Ok(StartTaskRunResult::Started(ClaimedTaskRun {
             key,
             started_at,
@@ -359,14 +417,14 @@ pub async fn request_cancel_returning_run(
         .value(Column::State, "Cancelling")
         .and_where(Column::Id.eq(id))
         .and_where(Column::State.eq("Running"))
+        .and_where(Column::StartedAt.is_not_null())
         .returning(Query::returning().columns([Column::Key, Column::StartedAt]))
         .take();
     if let Some(row) = db.query_one(&update).await.map_err(orm_err)? {
         let (key, started_at): (String, Option<DateTimeWithTimeZone>) =
             row.try_get_many_by_index().map_err(orm_err)?;
         let Some(started_at) = started_at else {
-            // Without a run identity it is unsafe to signal a worker by key.
-            return Ok(CancelTaskRunResult::NotRunning);
+            return Err(missing_run_identity(id, &key, "Cancelling"));
         };
         return Ok(CancelTaskRunResult::CancelRequested(ClaimedTaskRun {
             key,
@@ -384,6 +442,9 @@ pub async fn request_cancel_returning_run(
     };
     let (key, state, started_at): (String, String, Option<DateTimeWithTimeZone>) =
         row.try_get_many_by_index().map_err(orm_err)?;
+    if matches!(state.as_str(), "Running" | "Cancelling") && started_at.is_none() {
+        return Err(missing_run_identity(id, &key, &state));
+    }
     if state == "Cancelling"
         && let Some(started_at) = started_at
     {
@@ -393,6 +454,12 @@ pub async fn request_cancel_returning_run(
         }));
     }
     Ok(CancelTaskRunResult::NotRunning)
+}
+
+fn missing_run_identity(id: &str, key: &str, state: &str) -> AppError {
+    AppError::InternalError(format!(
+        "Scheduled task {id} ({key}) is in state {state} with NULL started_at"
+    ))
 }
 
 pub async fn set_schedule(
@@ -535,30 +602,53 @@ pub async fn claim_due_task_runs_tx(
     if claimed.is_empty() {
         return Ok(Vec::new());
     }
+    let tickets = claimed
+        .iter()
+        .map(|(id, _)| TaskClaimTicket::reserve(id))
+        .collect::<AppResult<Vec<_>>>()?;
+    let update = start_locked_tasks_statement(&tickets);
     // UPDATE RETURNING has no ordering guarantee. Match each timestamp back
     // to the locked row before handing the batch to the queue.
-    let ids: Vec<_> = claimed.iter().map(|(id, _)| id.clone()).collect();
-    let update = start_task_update(reserve_claim_floor())
-        .and_where(col_eq_any(Column::Id, ids))
-        .returning(Query::returning().columns([Column::Id, Column::StartedAt]))
-        .take();
     let mut starts = HashMap::with_capacity(claimed.len());
-    for row in conn.query_all(&update).await.map_err(orm_err)? {
+    for row in conn.query_all_raw(update).await.map_err(orm_err)? {
         let (id, started_at): (String, DateTimeWithTimeZone) =
             row.try_get_many_by_index().map_err(orm_err)?;
-        let started_at = started_at.with_timezone(&Utc);
-        advance_claim_floor(started_at);
-        starts.insert(id, started_at);
+        starts.insert(id, started_at.with_timezone(&Utc));
     }
     claimed
-        .into_iter()
-        .map(|(id, key)| {
-            let started_at = starts.remove(&id).ok_or_else(|| {
+        .iter()
+        .zip(&tickets)
+        .map(|((id, key), ticket)| {
+            let started_at = starts.remove(id).ok_or_else(|| {
                 AppError::InternalError(format!("Missing start timestamp for locked task {id}"))
             })?;
-            Ok(ClaimedTaskRun { key, started_at })
+            ticket.advance(started_at);
+            Ok(ClaimedTaskRun {
+                key: key.clone(),
+                started_at,
+            })
         })
         .collect()
+}
+
+fn start_locked_tasks_statement(tickets: &[TaskClaimTicket<'_>]) -> Statement {
+    let ids: Vec<_> = tickets.iter().map(|ticket| ticket.id.to_owned()).collect();
+    let floors: Vec<_> = tickets.iter().map(|ticket| ticket.floor).collect();
+    let offsets: Vec<_> = tickets.iter().map(|ticket| ticket.offset_us).collect();
+    let started_at = monotonic_started_at_sql("v.floor_at", "v.offset_us");
+    // arch-guard: allow-raw-sql(PostgreSQL UNNEST binds one floor and offset per locked row)
+    Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        format!(
+            "UPDATE scheduled_tasks
+             SET state = 'Running', current_progress = 0,
+                 started_at = {started_at}, next_run_at = NULL
+             FROM unnest($1::text[], $2::timestamptz[], $3::bigint[]) AS v(id, floor_at, offset_us)
+             WHERE scheduled_tasks.id = v.id
+             RETURNING scheduled_tasks.id, scheduled_tasks.started_at"
+        ),
+        [ids.into(), floors.into(), offsets.into()],
+    )
 }
 
 /// Returns seconds until the earliest idle scheduled task becomes due according
@@ -861,6 +951,25 @@ mod tests {
 
     fn unique(prefix: &str) -> &'static str {
         Box::leak(format!("{prefix}-{}", uuid::Uuid::new_v4()).into_boxed_str())
+    }
+
+    #[test]
+    fn claim_offsets_reset_only_after_the_last_overlapping_ticket_drops() -> TestResult {
+        let id = unique("clock");
+        let first = TaskClaimTicket::reserve(id)?;
+        let second = TaskClaimTicket::reserve(id)?;
+        assert_eq!((first.offset_us, second.offset_us), (1, 2));
+        let future = truncate_to_micros(Utc::now() + Duration::hours(1));
+        first.advance(future);
+        drop(first);
+        let third = TaskClaimTicket::reserve(id)?;
+        assert_eq!(third.offset_us, 3);
+        assert_eq!(third.floor, future + Duration::microseconds(1));
+        drop((second, third));
+        let next = TaskClaimTicket::reserve(id)?;
+        assert_eq!(next.offset_us, 1);
+        assert_eq!(next.floor, future + Duration::microseconds(2));
+        Ok(())
     }
 
     fn empty_schedule() -> Value {
@@ -1179,7 +1288,9 @@ mod tests {
             assert_eq!(row.state, "Running");
             assert_eq!(row.started_at, Some(run.started_at));
             if row_id == id {
-                assert!(run.started_at > run3.started_at);
+                assert_eq!(run.started_at, run3.started_at + Duration::microseconds(1));
+            } else {
+                assert!(run.started_at < future - Duration::minutes(30));
             }
         }
         delete_tasks(&pool, &[id, other.0, first.0]).await
@@ -1272,6 +1383,7 @@ mod tests {
         assert!(running.started_at.is_some());
 
         let tx_lock = crate::begin_tx(&pool).await?;
+        let blocker_pid = tx_lock.backend_pid().await?;
         let updated_triggers = test_schedule_hours(4);
         ScheduledTasks::update_many()
             .col_expr(Column::Triggers, Expr::val(updated_triggers.clone()))
@@ -1279,14 +1391,19 @@ mod tests {
             .exec(tx_lock.conn())
             .await?;
         let pool_clone = pool.clone();
-        let mut handle =
+        let handle =
             tokio::spawn(
                 async move { finish_task(&pool_clone, key, None, false, test_next_run).await },
             );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !has_blocked_lock_waiter(&pool, blocker_pid).await? {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, AppError>(())
+        })
+        .await??;
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(80), &mut handle)
-                .await
-                .is_err(),
+            !handle.is_finished(),
             "finish_task returned before the trigger update committed"
         );
         tx_lock.commit().await?;
@@ -1304,6 +1421,33 @@ mod tests {
         let result = assert_finished(&row, "Completed", test_next_run)?;
         assert!(result.get("ErrorMessage").is_none());
         delete_tasks(&pool, &[id]).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL 18"]
+    async fn request_cancel_rejects_active_rows_without_run_identity() -> TestResult {
+        let _guard = TASK_TESTS.read().await;
+        let pool = crate::pool::migrated_test_pool(4).await?;
+        for state in ["Running", "Cancelling"] {
+            let (id, key) = insert_task(&pool, empty_schedule(), None).await?;
+            ScheduledTasks::update_many()
+                .col_expr(Column::State, Expr::val(state))
+                .filter(Column::Id.eq(id))
+                .exec(&orm_db(&pool))
+                .await?;
+            let result = request_cancel_returning_run(&pool, id).await;
+            let row = task_row(&pool, id).await?;
+            delete_tasks(&pool, &[id]).await?;
+            assert!(matches!(
+                result,
+                Err(AppError::InternalError(message))
+                    if message.contains(id) && message.contains(key) && message.contains(state)
+                        && message.contains("NULL started_at")
+            ));
+            assert_eq!(row.state, state);
+            assert_eq!(row.started_at, None);
+        }
+        Ok(())
     }
 
     #[tokio::test]

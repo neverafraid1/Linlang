@@ -18,7 +18,10 @@ impl ServerTaskHooks for ServerTaskAdapters {
     fn detect_markers(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             let key = tasks::INTRO_MARKERS_TASK_KEY;
-            if intro_detection::tasks_is_cancelling(&self.state.db, key).await {
+            if intro_detection::tasks_is_cancelling(&self.state.db, key)
+                .await
+                .map_err(|error| error.to_string())?
+            {
                 return Ok(());
             }
             intro_detection::detect_intro_markers_for_task(&self.state, None, Some(key))
@@ -48,4 +51,20 @@ impl ServerTaskHooks for ServerTaskAdapters {
             .map_err(|error| error.to_string())
         })
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn marker_detection_propagates_cancellation_check_failure() -> anyhow::Result<()> {
+    let state = crate::tests::shutdown_test_state()?;
+    state.db.close().await;
+    let check =
+        intro_detection::tasks_is_cancelling(&state.db, tasks::INTRO_MARKERS_TASK_KEY).await;
+    let Err(error) = check else {
+        anyhow::bail!("closed pool returned a cancellation decision");
+    };
+    assert!(error.is_retryable_db_error());
+    let adapters = ServerTaskAdapters::new(state);
+    assert_eq!(adapters.detect_markers().await, Err(error.to_string()));
+    Ok(())
 }

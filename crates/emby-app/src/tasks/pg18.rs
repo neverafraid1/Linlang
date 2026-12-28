@@ -18,7 +18,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use super::tests::task_test_config;
+use super::tests::{settlement_sqlstate, task_test_config};
 use super::{
     ScanHandle, ServerTaskHooks, StartTaskResult, TaskCommand, TaskService, TaskSupervisor,
 };
@@ -27,6 +27,7 @@ use crate::scrobble::ScrobbleState;
 async fn task_app_state() -> anyhow::Result<(AppState, mpsc::Receiver<FsEvent>)> {
     let url = std::env::var("TEST_DATABASE_URL")?;
     let pool = emby_db::pool::scheduled_task_test_pool(&url).await?;
+    super::ensure_builtin_tasks(&pool).await?;
     let config = task_test_config(url);
     let (fs_tx, fs_events) = mpsc::channel(1);
     let (state, _, _) = AppState::new(pool, config, fs_tx, None);
@@ -103,7 +104,6 @@ async fn managed_catch_up_toggle_preserves_custom_daily_and_interval_triggers() 
 {
     let (_state, service, _commands, _fs_events) = task_test_state(1).await?;
     let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
-    super::ensure_builtin_tasks(service.db()).await?;
     let initial = idle_task(&service, id).await?;
     assert_eq!(initial.triggers, json!([]));
     assert_eq!(initial.next_run_at, None);
@@ -148,7 +148,6 @@ async fn managed_catch_up_toggle_does_not_reschedule_running_task() -> anyhow::R
     let (_state, service, _commands, _fs_events) = task_test_state(1).await?;
     let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
     let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
-    super::ensure_builtin_tasks(service.db()).await?;
     assert_eq!(
         tasks::start_returning_key(service.db(), id).await?,
         tasks::StartTaskKeyResult::Started(key.into())
@@ -274,7 +273,6 @@ async fn assert_cancelled_run(
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn dropped_manual_dispatch_on_full_task_queue_leaves_task_idle() -> anyhow::Result<()> {
     let (state, service, mut commands, _fs_events) = task_test_state(1).await?;
-    super::ensure_builtin_tasks(service.db()).await?;
     let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
 
     for release_slot in [false, true] {
@@ -406,7 +404,6 @@ async fn startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_s
 async fn closed_task_receiver_prevents_database_claim() -> anyhow::Result<()> {
     let (state, service, commands, _fs_events) = task_test_state(1).await?;
     insert_startup_tasks(service.db(), &["due"]).await?;
-    super::ensure_builtin_tasks(service.db()).await?;
     tasks::initialize_next_runs_with(service.db(), super::triggers::initial_run).await?;
     drop(commands);
 
@@ -433,7 +430,6 @@ async fn closed_task_receiver_prevents_database_claim() -> anyhow::Result<()> {
 async fn receiver_dropped_after_reservation_prevents_claim_before_persistence() -> anyhow::Result<()>
 {
     let (manual_state, manual_service, commands, _fs_events) = task_test_state(1).await?;
-    super::ensure_builtin_tasks(manual_service.db()).await?;
     let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
     let mut dispatch = Box::pin(manual_service.dispatch_by_id(id));
     assert!(futures_util::poll!(&mut dispatch).is_pending());
@@ -479,7 +475,6 @@ async fn receiver_dropped_after_reservation_prevents_claim_before_persistence() 
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn receiver_dropped_during_persistence_settles_committed_run() -> anyhow::Result<()> {
     let (manual_state, manual_service, commands, _fs_events) = task_test_state(1).await?;
-    super::ensure_builtin_tasks(manual_service.db()).await?;
     let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
     let (persisted_rx, resume_tx) = manual_service.arm_after_persist_gate();
     let producer = manual_service.clone();
@@ -524,7 +519,6 @@ async fn receiver_dropped_during_persistence_settles_committed_run() -> anyhow::
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn failed_undelivered_settlement_retains_ownership_until_recovery() -> anyhow::Result<()> {
     let (manual_state, manual_service, commands, _fs_events) = task_test_state(1).await?;
-    super::ensure_builtin_tasks(manual_service.db()).await?;
     let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
     let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
     let (manual_ready, resume_manual) = manual_service.arm_retry_worker_gate();
@@ -563,7 +557,7 @@ async fn failed_undelivered_settlement_retains_ownership_until_recovery() -> any
         service.fail_next_settlement("transient settlement failure 2");
         assert!(matches!(
             service.settle_pending_undelivered().await,
-            Err(AppError::InternalError(_))
+            Err(AppError::DatabaseError(_))
         ));
         assert_eq!(service.pending_undelivered_count(), 1);
         assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
@@ -712,7 +706,6 @@ async fn assert_automatic_recovery(
 async fn operational_retry_recovers_undelivered_run_without_manual_call() -> anyhow::Result<()> {
     let failures = ["transient db outage 1", "transient db outage 2"];
     let (state, service, commands, _fs_events) = task_test_state(1).await?;
-    super::ensure_builtin_tasks(service.db()).await?;
     let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
     let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
     dispatch_with_failed_settlement(&service, commands, id, Dispatch::Manual, &failures).await?;
@@ -744,7 +737,6 @@ async fn operational_retry_recovers_undelivered_run_without_manual_call() -> any
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn stale_settlement_retry_does_not_cancel_newer_run() -> anyhow::Result<()> {
     let (state, stale_service, commands, _fs_events) = task_test_state(1).await?;
-    super::ensure_builtin_tasks(stale_service.db()).await?;
     let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
     let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
     let (retry_ready, resume_retry) = stale_service.arm_retry_worker_gate();
@@ -891,7 +883,6 @@ async fn late_failed_settlement_does_not_overwrite_newer_pending_run() -> anyhow
 async fn dropped_manual_dispatch_after_reservation_completes_claim_and_handoff()
 -> anyhow::Result<()> {
     let (state, service, mut commands, _fs_events) = task_test_state(1).await?;
-    super::ensure_builtin_tasks(service.db()).await?;
     let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
     let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
     let blocker = emby_db::begin_tx(service.db()).await?;
@@ -1144,7 +1135,6 @@ async fn server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel
         let (stop, shutdown) = watch::channel(false);
         let supervisor = server.spawn(&service, commands, shutdown);
         let key = super::REFRESH_LIBRARY_TASK_KEY;
-        super::ensure_builtin_tasks(service.db()).await?;
         let id = tasks::get_by_key(service.db(), key)
             .await?
             .context("missing library refresh task")?
@@ -1230,7 +1220,9 @@ async fn shutdown_during_claim_settles_late_registration_exactly_once() -> anyho
             }
             Dispatch::Scheduled => {
                 // The batch has committed. Let the supervisor exit before registration.
-                insert_startup_tasks(service.db(), &[key]).await?;
+                let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+                let triggers = json!([{"Type": "StartupTrigger"}]);
+                assert!(tasks::set_schedule(service.db(), id, triggers, None).await?);
                 tasks::initialize_next_runs_with(service.db(), super::triggers::initial_run)
                     .await?;
                 let supervisor = server.spawn(&service, commands, shutdown.clone());
@@ -1241,7 +1233,7 @@ async fn shutdown_during_claim_settles_late_registration_exactly_once() -> anyho
                 begin_shutdown();
                 timeout(SUPERVISOR_TIMEOUT, supervisor).await??;
                 assert!(service.sender().is_closed());
-                (key, dispatch, None)
+                (id, dispatch, None)
             }
         };
         let started_at = assert_running_task(&service, id).await?;
@@ -1538,9 +1530,9 @@ async fn ambiguous_claim_commit_rollback_and_deferred_retry_never_affect_newer_r
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn rolled_back_future_claim_never_cancels_subsequent_claim() -> anyhow::Result<()> {
     let (_state, service, _commands, events) = supervisor_test_state().await?;
-    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
-    let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
-    super::ensure_builtin_tasks(service.db()).await?;
+    let id = "rolled-back-future";
+    let key = id;
+    insert_startup_tasks(service.db(), &[id]).await?;
     let future = (Utc::now() + chrono::Duration::hours(1)).trunc_subsecs(6);
     tasks::set_last_execution_result_for_test(service.db(), id, json!({ "StartTimeUtc": future }))
         .await?;
@@ -1586,6 +1578,121 @@ async fn with_lock_test_tasks(
         Ok(result) => result,
         Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+async fn wait_for_blocked_claim(
+    pool: &emby_db::PgPool,
+    blocker_pid: i32,
+    dispatch: &mut (impl Future<Output = AppResult<StartTaskResult>> + Unpin),
+) -> anyhow::Result<i32> {
+    let waiter = async {
+        loop {
+            if let Some(pid) = tasks::blocked_lock_waiter_pid(pool, blocker_pid).await? {
+                return Ok::<_, anyhow::Error>(pid);
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        result = dispatch => anyhow::bail!("claim returned before lock release: {result:?}"),
+        pid = timeout(SUPERVISOR_TIMEOUT, waiter) => {
+            pid.with_context(|| format!("no PostgreSQL waiter behind backend {blocker_pid}"))?
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn overlapping_future_claims_rollback_never_cancels_winner_or_pollutes_other_task()
+-> anyhow::Result<()> {
+    with_lock_test_tasks(4, async |state, key_a, key_b| {
+        let (state, service, _commands, events) = supervisor_channels(state, 2);
+        let pool = service.db();
+        let future = (Utc::now() + chrono::Duration::hours(1)).trunc_subsecs(6);
+        tasks::set_last_execution_result_for_test(pool, key_a, json!({"StartTimeUtc": future}))
+            .await?;
+        let blocker = emby_db::begin_tx(pool).await?;
+        assert!(tasks::lock_task_by_key_tx(&blocker, key_a).await?);
+        let blocker_pid = blocker.backend_pid().await?;
+        let (retry_ready, resume_retry) = service.arm_retry_worker_gate();
+        service.fail_next_claim_commit_rollback();
+        service.fail_next_settlement("defer recovery until the winner commits");
+
+        // Keep both UPDATEs inside PostgreSQL before either can return its timestamp.
+        // The first waiter holds the tuple lock while waiting for the blocker.
+        let mut first = Box::pin(service.dispatch_by_id(key_a));
+        let first_pid = wait_for_blocked_claim(pool, blocker_pid, &mut first).await?;
+        let mut second = Box::pin(service.dispatch_by_id(key_a));
+        wait_for_blocked_claim(pool, first_pid, &mut second).await?;
+        blocker.rollback().await?;
+
+        assert!(matches!(
+            timeout(SUPERVISOR_TIMEOUT, first).await?,
+            Err(AppError::InternalError(message)) if message == "claim commit failed before commit"
+        ));
+        assert_eq!(
+            timeout(SUPERVISOR_TIMEOUT, second).await??,
+            StartTaskResult::Started
+        );
+        timeout(SUPERVISOR_TIMEOUT, retry_ready).await??;
+        let stale = future + chrono::Duration::microseconds(1);
+        let winner = future + chrono::Duration::microseconds(2);
+        assert!(service.has_pending_run(key_a, stale));
+        assert_eq!(assert_running_task(&service, key_a).await?, winner);
+        assert_eq!(service.settle_pending_undelivered().await?, 0);
+        assert!(!service.has_pending_run(key_a, stale));
+        resume_and_drain_settlements(&service, resume_retry).await;
+        assert_eq!(assert_running_task(&service, key_a).await?, winner);
+        assert!(events.is_empty());
+
+        dispatch_started(&service, key_b).await?;
+        let unrelated = assert_running_task(&service, key_b).await?;
+        assert!(unrelated < future - chrono::Duration::minutes(30));
+        TaskSupervisor::settle_queued(&service);
+        assert!(state.wait_for_active_jobs(SUPERVISOR_TIMEOUT).await);
+        idle_task(&service, key_a).await?;
+        idle_task(&service, key_b).await?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn locked_task_row_does_not_block_unrelated_task_controls() -> anyhow::Result<()> {
+    with_lock_test_tasks(2, async |state, _, key_b| {
+        let (state, service, _commands, _events) = supervisor_channels(state, 1);
+        let tx_lock = emby_db::begin_tx(service.db()).await?;
+        // Roll back the catalogue seed so no built-in rows are left in the shared table.
+        super::catalog::ensure_builtin_tasks_tx(&tx_lock).await?;
+        assert!(tasks::lock_task_by_key_tx(&tx_lock, super::REFRESH_LIBRARY_TASK_KEY).await?);
+        timeout(Duration::from_secs(3), async {
+            let rows = service.list(None, None).await?;
+            assert!(rows.iter().any(|row| row.id == key_b));
+            let task = service
+                .get(key_b)
+                .await?
+                .context("missing unrelated task")?;
+            assert_eq!(task.state, "Idle");
+            assert_eq!(
+                service.dispatch_by_id(key_b).await?,
+                StartTaskResult::Started
+            );
+            assert!(matches!(
+                service.request_cancel(key_b).await?,
+                tasks::CancelTaskResult::CancelRequested(key) if key == key_b
+            ));
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("unrelated controls waited on the locked catalogue")??;
+        tx_lock.rollback().await?;
+        TaskSupervisor::settle_queued(&service);
+        let result = terminal_result(&state, &service, key_b).await?;
+        assert_eq!(result["Status"], "Cancelled");
+        Ok(())
+    })
+    .await
 }
 
 async fn wait_for_unblocked_run(
@@ -1883,7 +1990,6 @@ async fn user_cancel_before_registration_beats_later_shutdown() -> anyhow::Resul
 }
 
 async fn library_refresh_id(service: &TaskService) -> anyhow::Result<String> {
-    super::ensure_builtin_tasks(service.db()).await?;
     let task = tasks::get_by_key(service.db(), super::REFRESH_LIBRARY_TASK_KEY)
         .await?
         .context("missing library refresh task")?;
@@ -2076,6 +2182,89 @@ async fn assert_retained_terminal_write(
     Ok(())
 }
 
+async fn assert_transient_sqlstates_retained(
+    state: &AppState,
+    service: &TaskService,
+    key: &str,
+    started_at: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    // The initial I/O fault and both retryable SQLSTATEs must retain the same run.
+    for transient in ["55P03", "40001"] {
+        assert!(service.has_pending_run(key, started_at));
+        service.fail_next_settlement_error(settlement_sqlstate(transient));
+        assert!(matches!(
+            service.settle_pending_undelivered().await,
+            Err(error) if error.sqlstate_code().as_deref() == Some(transient)
+        ));
+        assert_eq!(service.pending_undelivered_count(), 1);
+        assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+    }
+    assert!(service.has_pending_run(key, started_at));
+    Ok(())
+}
+
+async fn assert_permanent_settlement_released(
+    state: &AppState,
+    service: &TaskService,
+    id: &str,
+    key: &str,
+    started_at: DateTime<Utc>,
+    events: &mpsc::Receiver<WebhookEvent>,
+) -> anyhow::Result<()> {
+    assert_eq!(service.permanent_settlement_failure_count(), 1);
+    assert_eq!(service.pending_undelivered_count(), 0);
+    assert!(!service.has_pending_run(key, started_at));
+    assert_no_claims(state, service).await;
+    assert!(!state.cancel_running_task(key));
+    assert_eq!(service.settle_pending_undelivered().await?, 0);
+    // A failed write leaves the row for startup recovery and must not emit success.
+    assert_eq!(assert_running_task(service, id).await?, started_at);
+    assert!(events.is_empty());
+    Ok(())
+}
+
+async fn check_permanent_settlement(code: &str, deferred: bool) -> anyhow::Result<()> {
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
+    let (state, service, _commands, events) = supervisor_test_state().await?;
+    let resume = if deferred {
+        service.fail_next_claim_commit_lost_ack();
+        Some(defer_claim_recovery(&service, id, "connection reset").await?)
+    } else {
+        dispatch_started(&service, id).await?;
+        None
+    };
+    let started_at = assert_running_task(&service, id).await?;
+    if deferred {
+        assert_transient_sqlstates_retained(&state, &service, key, started_at).await?;
+    }
+    assert_eq!(service.permanent_settlement_failure_count(), 0);
+    let before = service.settlement_attempt_count();
+    service.fail_next_settlement_error(settlement_sqlstate(code));
+    if let Some(resume) = resume {
+        assert!(matches!(
+            service.settle_pending_undelivered().await,
+            Err(error) if error.sqlstate_code().as_deref() == Some(code)
+        ));
+        assert!(resume.send(()).is_ok());
+    } else {
+        TaskSupervisor::settle_queued(&service);
+        assert!(state.wait_for_active_jobs(SUPERVISOR_TIMEOUT).await);
+    }
+    assert_eq!(service.settlement_attempt_count(), before + 1);
+    assert_permanent_settlement_released(&state, &service, id, key, started_at, &events).await
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn permanent_settlement_error_stops_retry_and_releases_ownership() -> anyhow::Result<()> {
+    for code in ["22P02", "42P01", "23514"] {
+        check_permanent_settlement(code, false).await?;
+        check_permanent_settlement(code, true).await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn exhausted_terminal_write_retries_retain_ownership_until_recovery() -> anyhow::Result<()> {
@@ -2187,7 +2376,6 @@ async fn lost_terminal_commit_ack_still_wakes_scheduler_without_duplicate_webhoo
     let mut wakeups = Vec::new();
     for exhaust_immediate in [false, true] {
         let (state, service, commands, events) = supervisor_test_state().await?;
-        super::ensure_builtin_tasks(service.db()).await?;
         let hourly = json!([{"Type": "IntervalTrigger", "IntervalTicks": 36_000_000_000_i64}]);
         let next = super::next_run_after(&hourly, Utc::now());
         assert!(tasks::set_schedule(service.db(), id, hourly, next).await?);

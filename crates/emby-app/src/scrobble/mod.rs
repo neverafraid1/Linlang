@@ -24,6 +24,6 @@ pub use provider::{
 };
 pub use state::{ScrobbleLogEntry, ScrobbleState};
 pub use sync::{
-    ExportSyncReport, ImportSyncReport, SyncDirection, export_user, import_newly_identified_items,
-    import_user, run_scheduled_provider_sync,
+    ExportSyncReport, ImportSyncReport, LibrarySyncBatch, SyncDirection, export_user,
+    import_newly_identified_items, import_user, run_scheduled_provider_sync,
 };

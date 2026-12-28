@@ -57,7 +57,7 @@ async fn probe_interrupt_callback_aborts_stalled_remote_and_expired_local_probes
     let addr = listener.local_addr().unwrap();
     let stall_server = tokio::spawn(async move {
         if let Ok((_socket, _)) = listener.accept().await {
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            std::future::pending::<()>().await;
         }
     });
     let started = std::time::Instant::now();
@@ -160,9 +160,7 @@ async fn scan_probe_respects_background_cpu_budget_while_playback_bypasses_it() 
     });
     tokio::pin!(scan_fut);
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(50), &mut scan_fut)
-            .await
-            .is_err(),
+        futures_util::poll!(&mut scan_fut).is_pending(),
         "scan probe should wait while background_cpu_budget is exhausted"
     );
 
@@ -188,44 +186,9 @@ async fn blocked_scan_probes_do_not_starve_foreground_playback_probe_semaphore()
     let cpu_budget = Arc::new(Semaphore::new(1));
     let held_cpu = Arc::clone(&cpu_budget).acquire_owned().await.unwrap();
 
-    let make_scan = |probe_sem: Arc<Semaphore>, budget: Arc<Semaphore>| {
-        let path = missing.clone();
-        let dir = data_dir.clone();
-        tokio::spawn(async move {
-            let src = MediaSource::local(path.as_path());
-            resolve_media_probe(MediaProbeRequest {
-                intent: ProbeIntent::Scan,
-                source: &src,
-                media_path: Some(path.as_path()),
-                data_dir: dir.as_path(),
-                prefer_sidecar: false,
-                persist_mode: emby_core::state::MediaInfoPersistMode::Off,
-                allow_live_probe: true,
-                allow_remote_strm_probe: false,
-                remote_strm_interval_ms: 0,
-                probe_semaphore: &probe_sem,
-                background_cpu_budget: Some(&budget),
-                background_probe_gate: None,
-                remote_strm_throttle: None,
-                known_sibling_sidecar: None,
-                check_central_sidecar: false,
-                known_local_file_size: None,
-            })
-            .await
-        })
-    };
-
-    let scan1 = make_scan(Arc::clone(&probe_semaphore), Arc::clone(&cpu_budget));
-    let scan2 = make_scan(Arc::clone(&probe_semaphore), Arc::clone(&cpu_budget));
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-
-    // Even with 2 Scan probes queued behind `cpu_budget`, neither should hold
-    // a `probe_semaphore` permit, so foreground `Playback` proceeds immediately.
-    assert_eq!(probe_semaphore.available_permits(), 2);
-    let playback_res = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+    let probe = |intent| {
         resolve_media_probe(MediaProbeRequest {
-            intent: ProbeIntent::Playback,
+            intent,
             source: &source,
             media_path: Some(missing.as_path()),
             data_dir: data_dir.as_path(),
@@ -241,15 +204,32 @@ async fn blocked_scan_probes_do_not_starve_foreground_playback_probe_semaphore()
             known_sibling_sidecar: None,
             check_central_sidecar: false,
             known_local_file_size: None,
-        }),
+        })
+    };
+
+    // For a local scan with no sidecar, gate or throttle, the first wait is
+    // acquisition of the exhausted CPU budget. Poll both into that queue.
+    let scan1 = probe(ProbeIntent::Scan);
+    let scan2 = probe(ProbeIntent::Scan);
+    tokio::pin!(scan1, scan2);
+    assert!(futures_util::poll!(&mut scan1).is_pending());
+    assert!(futures_util::poll!(&mut scan2).is_pending());
+
+    // Even with 2 Scan probes queued behind `cpu_budget`, neither should hold
+    // a `probe_semaphore` permit, so foreground `Playback` proceeds immediately.
+    assert_eq!(probe_semaphore.available_permits(), 2);
+    let playback_res = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        probe(ProbeIntent::Playback),
     )
     .await
     .expect("queued scan probes must not starve foreground PlaybackInfo probes");
     assert!(playback_res.is_err());
 
     drop(held_cpu);
-    let _ = scan1.await;
-    let _ = scan2.await;
+    let (first, second) = tokio::join!(scan1, scan2);
+    assert!(first.is_err() && second.is_err());
+    assert_eq!(cpu_budget.available_permits(), 1);
 }
 
 #[test]

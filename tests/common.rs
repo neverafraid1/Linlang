@@ -329,9 +329,6 @@ impl TestApp {
                 .expect("Test server failed");
         });
 
-        // Give the server a moment to start accepting connections
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()

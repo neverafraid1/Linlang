@@ -25,13 +25,13 @@ use super::history::{EpisodeHistoryEntry, build_history_payload_chunks};
 use super::matching::ResolvedEpisode;
 use super::provider::ExternalMediaIds;
 use super::state::{AccountKey, CachedAccountPolicy, PROGRESS_RATE_LIMIT_BACKOFF, ScrobbleState};
+use super::sync::{LibrarySyncBatch, import_newly_identified_items};
 
 const MAX_QUEUE_PER_ACCOUNT: usize = 64;
 const MAX_CONCURRENT_ACCOUNTS: usize = 4;
 const REALTIME_RATE_WAIT_BUDGET: Duration = Duration::from_secs(30);
 const SHUTDOWN_RATE_WAIT_BUDGET: Duration = Duration::from_secs(2);
 const SYNC_BATCH_CHUNK_SIZE: usize = 100;
-const MAX_PENDING_LIBRARY_SYNC_ITEMS: usize = 50_000;
 
 #[derive(Debug, Clone)]
 struct QueuedWork {
@@ -101,9 +101,9 @@ pub fn start_scrobble_dispatcher(
         let mut in_flight_accounts: HashSet<AccountKey> = HashSet::new();
         let mut in_flight_tasks: HashMap<tokio::task::Id, AccountKey> = HashMap::new();
         let mut active_tasks: JoinSet<AccountKey> = JoinSet::new();
-        let mut pending_library_items: HashSet<i64> = HashSet::new();
+        let mut pending_library_items = LibrarySyncBatch::default();
         let mut library_sync_deadline: Option<tokio::time::Instant> = None;
-        let mut library_sync_tasks: JoinSet<Option<Vec<i64>>> = JoinSet::new();
+        let mut library_sync_tasks: JoinSet<LibrarySyncBatch> = JoinSet::new();
         let mut shutting_down = false;
 
         loop {
@@ -127,7 +127,7 @@ pub fn start_scrobble_dispatcher(
             }
 
             if shutting_down {
-                pending_library_items.clear();
+                pending_library_items = LibrarySyncBatch::default();
                 library_sync_deadline = None;
                 if !active_tasks.is_empty() {
                     if let Some(joined) = active_tasks.join_next_with_id().await {
@@ -148,7 +148,7 @@ pub fn start_scrobble_dispatcher(
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
                         shutting_down = true;
-                        pending_library_items.clear();
+                        pending_library_items = LibrarySyncBatch::default();
                         library_sync_deadline = None;
                         while let Ok(event) = rx.try_recv() {
                             if !matches!(event, ScrobbleEvent::LibraryItemsIdentified { .. }) {
@@ -179,10 +179,10 @@ pub fn start_scrobble_dispatcher(
                         }
                     }
                 }
-                _ = wait_for_optional_deadline(library_sync_deadline), if library_sync_deadline.is_some() => {
+                _ = wait_for_optional_deadline(library_sync_deadline), if library_sync_deadline.is_some() && library_sync_tasks.is_empty() => {
                     library_sync_deadline = None;
                     if !pending_library_items.is_empty() {
-                        let item_ids: Vec<i64> = pending_library_items.drain().collect();
+                        let batch = std::mem::take(&mut pending_library_items);
                         let state_clone = app_state.clone();
                         let scrobble_clone = Arc::clone(&scrobble_state);
                         let mut task_shutdown_rx = shutdown_rx.clone();
@@ -190,7 +190,7 @@ pub fn start_scrobble_dispatcher(
                             run_post_scrape_library_sync(
                                 state_clone,
                                 scrobble_clone,
-                                item_ids,
+                                batch,
                                 &mut task_shutdown_rx,
                             )
                             .await
@@ -207,11 +207,11 @@ pub fn start_scrobble_dispatcher(
                 }
                 Some(joined) = library_sync_tasks.join_next(), if !library_sync_tasks.is_empty() => {
                     match joined {
-                        Ok(Some(retry_ids)) if !shutting_down && !*shutdown_rx.borrow() => {
+                        Ok(retry) if !shutting_down && !*shutdown_rx.borrow() => {
                             record_library_items_for_debounce(
                                 &mut pending_library_items,
                                 &mut library_sync_deadline,
-                                retry_ids,
+                                retry,
                                 debounce_duration,
                             );
                         }
@@ -236,61 +236,37 @@ async fn wait_for_optional_deadline(deadline: Option<tokio::time::Instant>) {
 async fn run_post_scrape_library_sync(
     app_state: AppState,
     scrobble_state: Arc<ScrobbleState>,
-    item_ids: Vec<i64>,
+    batch: LibrarySyncBatch,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> Option<Vec<i64>> {
-    let retry_ids = item_ids.clone();
-    match crate::scrobble::sync::import_newly_identified_items(
-        &app_state,
-        &scrobble_state,
-        item_ids,
-        shutdown_rx,
-    )
-    .await
-    {
-        Ok(true) => {
-            debug!(
-                count = retry_ids.len(),
-                "Re-queuing newly identified scrobble items because an account sync was busy"
-            );
-            Some(retry_ids)
-        }
-        Ok(false) | Err(ScrobbleClientError::Cancelled) => None,
+) -> LibrarySyncBatch {
+    match import_newly_identified_items(&app_state, &scrobble_state, batch, shutdown_rx).await {
+        Ok(retry) => return retry,
+        Err(ScrobbleClientError::Cancelled) => {}
         Err(ScrobbleClientError::Database(error)) => {
-            debug!(
+            warn!(
                 %error,
-                count = retry_ids.len(),
-                "Re-queuing newly identified scrobble items after transient database error"
+                sqlstate = error.sqlstate_code().as_deref(),
+                "Permanent database failure loading post-scrape accounts, dropping batch without retry"
             );
-            Some(retry_ids)
         }
-        Err(error) => {
-            debug!(%error, "Post-scrape scrobble sync skipped or failed");
-            None
-        }
+        Err(error) => warn!(%error, "Post-scrape scrobble sync failed"),
     }
+    LibrarySyncBatch::default()
 }
 
 fn record_library_items_for_debounce(
-    pending: &mut HashSet<i64>,
+    pending: &mut LibrarySyncBatch,
     deadline: &mut Option<tokio::time::Instant>,
-    item_ids: Vec<i64>,
+    batch: impl Into<LibrarySyncBatch>,
     debounce_duration: Duration,
 ) {
-    if item_ids.is_empty() {
+    let batch = batch.into();
+    if batch.is_empty() {
         return;
     }
-    for id in item_ids {
-        if pending.len() >= MAX_PENDING_LIBRARY_SYNC_ITEMS {
-            break;
-        }
-        pending.insert(id);
-    }
-    if pending.is_empty() {
-        return;
-    }
+    pending.merge(batch);
     let next = tokio::time::Instant::now() + debounce_duration;
-    if pending.len() >= MAX_PENDING_LIBRARY_SYNC_ITEMS {
+    if pending.is_full() {
         deadline.get_or_insert(next);
     } else {
         *deadline = Some(next);
@@ -1744,21 +1720,21 @@ mod tests {
 
     #[test]
     fn record_library_items_for_debounce_merges_requeued_items_and_sets_wakeup() {
-        let mut pending = HashSet::new();
+        let mut pending = LibrarySyncBatch::default();
         let mut deadline = None;
         let debounce = Duration::from_secs(15);
 
         record_library_items_for_debounce(&mut pending, &mut deadline, vec![10, 20], debounce);
-        assert_eq!(pending.len(), 2);
+        assert_eq!(pending, LibrarySyncBatch::from(vec![10, 20]));
         assert!(deadline.is_some());
 
-        // Simulating drain + busy lock re-queue while new item 30 arrived.
-        let drained: Vec<i64> = pending.drain().collect();
+        // Simulating drain + transient load failure while new item 30 arrived.
+        let drained = std::mem::take(&mut pending);
         deadline = None;
-        record_library_items_for_debounce(&mut pending, &mut deadline, vec![30], debounce);
+        record_library_items_for_debounce(&mut pending, &mut deadline, vec![20, 30], debounce);
         record_library_items_for_debounce(&mut pending, &mut deadline, drained, debounce);
 
-        assert_eq!(pending, [10_i64, 20, 30].into_iter().collect());
+        assert_eq!(pending, LibrarySyncBatch::from(vec![10, 20, 30]));
         assert!(deadline.is_some());
     }
 }

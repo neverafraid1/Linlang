@@ -1,4 +1,12 @@
 use super::*;
+use emby_core::concurrency::KeyedAsyncLocks;
+use std::io::{self, Write};
+use std::sync::LazyLock;
+
+fn sidecar_file_name(media_path: &Path) -> Option<String> {
+    let stem = media_path.file_stem()?.to_str().filter(|s| !s.is_empty())?;
+    Some(format!("{stem}-mediainfo.json"))
+}
 
 /// Return candidate sibling `-mediainfo.json` sidecar paths for any media file
 /// (`.strm` or local/mounted video file).
@@ -30,10 +38,7 @@ fn is_strm_path(path: &Path) -> bool {
 /// Build the central mirrored `-mediainfo.json` path under `{data_dir}/mediainfo/...`
 /// for a media or `.strm` path, stripping root/parent traversal segments.
 pub fn central_mediainfo_sidecar_path(data_dir: &Path, media_path: &Path) -> Option<PathBuf> {
-    let stem = media_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())?;
+    let file_name = sidecar_file_name(media_path)?;
     let mut out = data_dir.join("mediainfo");
     if let Some(parent) = media_path.parent() {
         for component in parent.components() {
@@ -42,7 +47,7 @@ pub fn central_mediainfo_sidecar_path(data_dir: &Path, media_path: &Path) -> Opt
             }
         }
     }
-    out.push(format!("{stem}-mediainfo.json"));
+    out.push(file_name);
     Some(out)
 }
 
@@ -63,13 +68,13 @@ pub async fn probe_mediainfo_sidecar(
         .await
 }
 
-async fn sidecar_io<T>(operation: impl Future<Output = std::io::Result<T>>) -> std::io::Result<T> {
+async fn sidecar_read_io<T>(operation: impl Future<Output = io::Result<T>>) -> io::Result<T> {
     tokio::time::timeout(std::time::Duration::from_secs(15), operation)
         .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "MediaInfo I/O timed out"))?
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "MediaInfo I/O timed out"))?
 }
 
-async fn read_mediainfo_sidecar(candidate: &Path) -> std::io::Result<Option<Vec<u8>>> {
+async fn read_mediainfo_sidecar(candidate: &Path) -> io::Result<Option<Vec<u8>>> {
     use tokio::io::AsyncReadExt;
 
     let meta = tokio::fs::metadata(candidate).await?;
@@ -89,7 +94,7 @@ async fn read_mediainfo_sidecar(candidate: &Path) -> std::io::Result<Option<Vec<
     Ok((bytes.len() as u64 <= MAX_MEDIAINFO_SIDECAR_BYTES).then_some(bytes))
 }
 
-async fn local_media_size(path: &Path) -> std::io::Result<Option<i64>> {
+async fn local_media_size(path: &Path) -> io::Result<Option<i64>> {
     let meta = tokio::fs::metadata(path).await?;
     Ok(i64::try_from(meta.len())
         .ok()
@@ -123,14 +128,14 @@ enum SidecarReadOutcome {
 }
 
 async fn read_mediainfo_candidate(candidate: &Path) -> SidecarReadOutcome {
-    match sidecar_io(read_mediainfo_sidecar(candidate)).await {
+    match sidecar_read_io(read_mediainfo_sidecar(candidate)).await {
         Ok(Some(bytes)) => SidecarReadOutcome::Bytes(bytes),
         Ok(None) => SidecarReadOutcome::Skip,
-        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
             tracing::warn!(path = %candidate.display(), %error, "Sidecar read timed out");
             SidecarReadOutcome::TimedOut
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => SidecarReadOutcome::Skip,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => SidecarReadOutcome::Skip,
         Err(error) => {
             tracing::warn!(
                 path = %candidate.display(),
@@ -213,9 +218,9 @@ pub async fn lookup_sidecar(
         };
         if !local_size_checked {
             local_size_checked = true;
-            local_disk_size = match sidecar_io(local_media_size(media_path)).await {
+            local_disk_size = match sidecar_read_io(local_media_size(media_path)).await {
                 Ok(size) => size,
-                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                     return SidecarLookup::Retry;
                 }
                 Err(_) => None,
@@ -243,13 +248,73 @@ pub async fn lookup_sidecar(
     }
 }
 
+static MUTATIONS: LazyLock<KeyedAsyncLocks<PathBuf>> = LazyLock::new(KeyedAsyncLocks::default);
+
+// Normalize the lock key lexically. The mirror directories and target may
+// not exist yet, and the OS must still resolve the original path for I/O.
+fn mutation_key(target: &Path) -> io::Result<PathBuf> {
+    let mut key = PathBuf::new();
+    for component in std::path::absolute(target)?.components() {
+        if component == std::path::Component::ParentDir {
+            key.pop();
+        } else {
+            key.push(component);
+        }
+    }
+    Ok(key)
+}
+
+async fn mutate_sidecar(
+    target: &Path,
+    operation: impl FnOnce(&Path) -> io::Result<()> + Send + 'static,
+) -> io::Result<()> {
+    let guard = MUTATIONS.lock_for(mutation_key(target)?).lock_owned().await;
+    let target = target.to_owned();
+    // Cancelling the caller drops only the join handle. The blocking worker
+    // owns the lock through the syscall and any temporary file cleanup.
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        operation(&target)
+    })
+    .await?
+}
+
+// runtime-guard: allow-blocking(spawn_blocking via mutate_sidecar)
+fn remove_sidecar(target: &Path) -> io::Result<()> {
+    std::fs::remove_file(target)
+}
+
+// runtime-guard: allow-blocking(spawn_blocking via mutate_sidecar)
+fn stage_sidecar(
+    target: &Path,
+    create_parent: bool,
+    bytes: &[u8],
+) -> io::Result<tempfile::TempPath> {
+    let parent = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    if create_parent {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".linlang-").suffix(".tmp");
+    #[cfg(unix)]
+    {
+        // Preserve create_new's normal file mode subject to the process umask.
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut file = builder.tempfile_in(parent)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    Ok(file.into_temp_path())
+}
+
 /// Remove any centrally mirrored `-mediainfo.json` sidecar for `media_path`
 /// under `{data_dir}/mediainfo/...` (e.g. when a file is replaced or deleted).
 pub async fn delete_central_mediainfo_sidecar(data_dir: &Path, media_path: &Path) {
     let Some(path) = central_mediainfo_sidecar_path(data_dir, media_path) else {
         return;
     };
-    if let Err(error) = sidecar_io(tokio::fs::remove_file(&path)).await
+    if let Err(error) = mutate_sidecar(&path, remove_sidecar).await
         && error.kind() != std::io::ErrorKind::NotFound
     {
         tracing::warn!(
@@ -267,13 +332,8 @@ pub async fn persist_mediainfo_sidecar(
     data_dir: &Path,
     media_path: &Path,
     probe_result: &ProbeResult,
-) -> Result<Option<PathBuf>, std::io::Error> {
+) -> io::Result<Option<PathBuf>> {
     use emby_core::state::MediaInfoPersistMode;
-    use tokio::io::AsyncWriteExt;
-
-    if mode == MediaInfoPersistMode::Off {
-        return Ok(None);
-    }
 
     if !probe_result.has_av_stream() {
         return Ok(None);
@@ -281,28 +341,13 @@ pub async fn persist_mediainfo_sidecar(
 
     let target = match mode {
         MediaInfoPersistMode::Off => return Ok(None),
-        MediaInfoPersistMode::Central => {
-            let Some(path) = central_mediainfo_sidecar_path(data_dir, media_path) else {
-                return Ok(None);
-            };
-            if let Some(parent) = path.parent() {
-                sidecar_io(tokio::fs::create_dir_all(parent)).await?;
-            }
-            path
-        }
-        MediaInfoPersistMode::Alongside => {
-            let Some(parent) = media_path.parent() else {
-                return Ok(None);
-            };
-            let Some(stem) = media_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-            else {
-                return Ok(None);
-            };
-            parent.join(format!("{stem}-mediainfo.json"))
-        }
+        MediaInfoPersistMode::Central => central_mediainfo_sidecar_path(data_dir, media_path),
+        MediaInfoPersistMode::Alongside => media_path
+            .parent()
+            .and_then(|parent| sidecar_file_name(media_path).map(|name| parent.join(name))),
+    };
+    let Some(target) = target else {
+        return Ok(None);
     };
 
     // Never persist raw remote STRM URLs (which may contain expiring signed
@@ -318,34 +363,124 @@ pub async fn persist_mediainfo_sidecar(
         "MediaSourceInfo": &sanitized_source
     }]);
     let bytes = serde_json::to_vec_pretty(&payload)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
 
-    let file_name = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("mediainfo.json");
-    let temporary_path = target.with_file_name(format!(
-        ".{file_name}.linlang-{}.tmp",
-        uuid::Uuid::new_v4().simple()
-    ));
-
-    let write_result = sidecar_io(async {
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary_path)
-            .await?;
-        file.write_all(&bytes).await?;
-        file.flush().await?;
-        drop(file);
-        tokio::fs::rename(&temporary_path, &target).await
+    let create_parent = mode == MediaInfoPersistMode::Central;
+    mutate_sidecar(&target, move |path| {
+        // On rename failure, drop the returned TempPath here, under the lock.
+        stage_sidecar(path, create_parent, &bytes)?
+            .persist(path)
+            .map_err(|e| e.error)
     })
-    .await;
+    .await?;
+    Ok(Some(target))
+}
 
-    if let Err(error) = write_result {
-        let _ = sidecar_io(tokio::fs::remove_file(&temporary_path)).await;
-        return Err(error);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emby_core::state::MediaInfoPersistMode;
+    use tokio::sync::oneshot;
+
+    fn sample() -> io::Result<ProbeResult> {
+        parse_mediainfo_sidecar(
+            br#"{"MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264"}]}"#,
+            "movie.mkv",
+        )
+        .map_err(io::Error::other)
     }
 
-    Ok(Some(target))
+    #[tokio::test]
+    async fn persist_and_delete_queue_in_order_for_the_same_target() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let media = Path::new("movie.mkv");
+        let target = central_mediainfo_sidecar_path(root.path(), media)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let sample = sample()?;
+
+        // Hold the FIFO lock so both public operations queue before either runs.
+        let lock = MUTATIONS.lock_for(mutation_key(&target)?);
+        let held = lock.lock().await;
+        let persist =
+            persist_mediainfo_sidecar(MediaInfoPersistMode::Central, root.path(), media, &sample);
+        let delete = delete_central_mediainfo_sidecar(root.path(), media);
+        tokio::pin!(persist, delete);
+        assert!(futures_util::poll!(&mut persist).is_pending());
+        assert!(futures_util::poll!(&mut delete).is_pending());
+        drop(held);
+
+        let (written, ()) = tokio::join!(persist, delete);
+        assert_eq!(written?.as_ref(), Some(&target));
+        assert_eq!(std::fs::read_dir(root.path().join("mediainfo"))?.count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropped_caller_cannot_release_a_staged_rename() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("movie-mediainfo.json");
+        let alias = root.path().join("child/../movie-mediainfo.json");
+        std::fs::create_dir(root.path().join("child"))?;
+        let (staged, ready) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        let mut caller = Box::pin(mutate_sidecar(&alias, move |path| {
+            let temp = stage_sidecar(path, false, b"first")?;
+            assert!(staged.send(temp.to_path_buf()).is_ok());
+            resume.blocking_recv().map_err(io::Error::other)?;
+            temp.persist(path).map_err(|e| e.error)
+        }));
+        assert!(futures_util::poll!(&mut caller).is_pending());
+        let temporary = ready.await.map_err(io::Error::other)?;
+        drop(caller);
+
+        let lock = MUTATIONS.lock_for(mutation_key(&target)?);
+        assert!(lock.try_lock().is_err());
+        assert_eq!(std::fs::read(&temporary)?, b"first");
+        let second = mutate_sidecar(&target, remove_sidecar);
+        tokio::pin!(second);
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert!(release.send(()).is_ok());
+        second.await?;
+        assert!(!target.try_exists()?);
+        assert!(!temporary.try_exists()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_rename_cleans_up_before_the_next_mutation() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let media = Path::new("movie.mkv");
+        let target = central_mediainfo_sidecar_path(root.path(), media)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        std::fs::create_dir_all(&target)?;
+        let sample = sample()?;
+        let persist =
+            persist_mediainfo_sidecar(MediaInfoPersistMode::Central, root.path(), media, &sample);
+        let check = mutate_sidecar(&target, |path| {
+            assert_eq!(
+                std::fs::read_dir(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?.count(),
+                1
+            );
+            assert!(path.is_dir());
+            Ok(())
+        });
+        let (failed, checked) = tokio::join!(biased; persist, check);
+        assert!(failed.is_err());
+        checked
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sidecar_reads_keep_their_own_deadline() {
+        use std::time::Duration;
+
+        let start = tokio::time::Instant::now();
+        let read = sidecar_read_io::<()>(std::future::pending());
+        tokio::pin!(read);
+        assert!(futures_util::poll!(&mut read).is_pending());
+        tokio::time::advance(Duration::from_secs(14)).await;
+        assert!(futures_util::poll!(&mut read).is_pending());
+        // The paused clock advances to the timer's next tick.
+        assert!(matches!(read.await, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+        assert_eq!(start.elapsed().as_secs(), 15);
+    }
 }

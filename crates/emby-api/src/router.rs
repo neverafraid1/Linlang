@@ -174,8 +174,28 @@ fn build_api_routes(state: &ApiState) -> Router<ApiState> {
         .merge(routes::images::router())
         .merge(routes::subtitles::router())
         .merge(routes::metadata::router().with_state(state.metadata(state.images.remote.clone())))
-        .merge(routes::system::router())
-        .merge(routes::encoding::router())
+        .merge(
+            routes::system::router().with_state(routes::system::SystemRoutes {
+                config: state.config.clone(),
+                runtime_config: state.runtime_config.clone(),
+                accounts: state.accounts(),
+                tasks: state.tasks.clone(),
+                configuration: state.configuration(
+                    state.branding.clone(),
+                    emby_app::configuration::LiveLimits {
+                        logging: state.logging.clone(),
+                        transcode_manager: state.transcode_manager.clone(),
+                        images: state.images.remote.clone(),
+                        item_dto: state.browse.item_dto_gate(),
+                        passwords: state.password_verification_gate.clone(),
+                    },
+                ),
+                server_control_tx: state.server_control_tx.clone(),
+                session_cache: state.session_cache.clone(),
+                log_broadcast_tx: state.log_broadcast_tx.clone(),
+            }),
+        )
+        .merge(routes::encoding::router().with_state(state.encoders.clone()))
         .merge(
             routes::enhancements::router().with_state(routes::enhancements::EnhancementRoutes {
                 service: state.enhancements(),
@@ -184,7 +204,10 @@ fn build_api_routes(state: &ApiState) -> Router<ApiState> {
         )
         .merge(routes::clouddrive::router().with_state(state.cloud_admin(state.clouddrive.clone())))
         .merge(routes::direct_link::router())
-        .merge(routes::posterizarr::router())
+        .merge(
+            routes::posterizarr::router()
+                .with_state(state.posterizarr_admin(state.posterizarr.clone())),
+        )
         .merge(
             routes::emby_migration::router()
                 .with_state(state.migration_service(state.playback_reporting.clone())),
@@ -217,7 +240,10 @@ fn build_api_routes(state: &ApiState) -> Router<ApiState> {
                 state.transcode_manager.clone(),
             )),
         )
-        .merge(routes::misc::router())
+        .merge(routes::misc::router().with_state(routes::misc::MiscRoutes {
+            branding: state.branding.clone(),
+            browse: state.browse.clone(),
+        }))
         .merge(
             routes::websocket::router().with_state(routes::websocket::Sockets {
                 accounts: state.accounts(),

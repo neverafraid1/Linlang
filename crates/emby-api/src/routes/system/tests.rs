@@ -1,14 +1,13 @@
 use super::{
-    available_type_options_for_content_type, config_section_defaults, config_section_setting_key,
-    config_value_matches_default, default_library_options, effective_library_options,
+    available_type_options_for_content_type, default_library_options, effective_library_options,
     endpoint_info, normalize_mac_address, resolve_client_ip_with_networks,
-    resolved_hardware_acceleration_setting, scan_log_lines_from_reader, stage_bounded_i64,
+    scan_log_lines_from_reader,
 };
 use crate::access::resolve_client_ip;
-use crate::error::ApiError;
+
 use axum::http::{HeaderMap, HeaderValue};
 use serde_json::json;
-use std::collections::HashMap;
+
 use std::net::{IpAddr, Ipv4Addr};
 
 #[test]
@@ -32,88 +31,6 @@ fn default_library_options_match_emby_empty_image_rule() {
     assert_eq!(
         options["TypeOptions"][2]["ImageFetchers"],
         json!(["TheMovieDb", "Image Capture"])
-    );
-}
-
-#[test]
-fn hardware_acceleration_setting_resolves_explicit_and_legacy_values() {
-    assert_eq!(
-        resolved_hardware_acceleration_setting(&HashMap::new()),
-        "none"
-    );
-    assert_eq!(
-        resolved_hardware_acceleration_setting(&HashMap::from([(
-            "configuration_section_Encoding_EnableHardwareEncoding".into(),
-            "true".into()
-        )])),
-        "auto"
-    );
-    assert_eq!(
-        resolved_hardware_acceleration_setting(&HashMap::from([
-            ("hardware_acceleration".into(), "vaapi".into()),
-            (
-                "configuration_section_Encoding_EnableHardwareEncoding".into(),
-                "false".into()
-            )
-        ])),
-        "vaapi"
-    );
-}
-
-#[test]
-fn bounded_settings_stage_only_valid_integers() {
-    let mut updates = Vec::new();
-    for body in [json!({}), json!({"Limit": "10"}), json!({"Limit": 1.5})] {
-        assert!(matches!(
-            stage_bounded_i64(&body, &mut updates, "limit", "Limit", 1, 90),
-            Ok(None)
-        ));
-    }
-    for value in [0, 91] {
-        let body = json!({"Limit": value});
-        assert!(matches!(
-            stage_bounded_i64(&body, &mut updates, "limit", "Limit", 1, 90),
-            Err(ApiError::ValidationError(message))
-                if message == "Limit must be between 1 and 90"
-        ));
-    }
-    assert!(updates.is_empty());
-    for value in [1_i64, 90] {
-        let body = json!({"Limit": value});
-        assert!(matches!(
-            stage_bounded_i64(&body, &mut updates, "limit", "Limit", 1, 90),
-            Ok(Some(staged)) if staged == value
-        ));
-    }
-    assert_eq!(
-        updates,
-        vec![
-            ("limit", Some("1".to_string())),
-            ("limit", Some("90".to_string())),
-        ]
-    );
-}
-
-#[test]
-fn configuration_sections_expose_only_known_emby_sections_and_types() {
-    let metadata = config_section_defaults("Metadata").unwrap();
-    let encoding = config_section_defaults("Encoding").unwrap();
-
-    assert_eq!(metadata["UseFileCreationTimeForDateAdded"], true);
-    assert_eq!(encoding["CodecConfigurations"], json!([]));
-    assert_eq!(encoding["EnableHardwareEncoding"], false);
-    assert!(config_section_defaults("Playback").is_none());
-    assert!(config_value_matches_default(
-        &encoding["H264Crf"],
-        &json!(18)
-    ));
-    assert!(!config_value_matches_default(
-        &encoding["H264Crf"],
-        &json!("18")
-    ));
-    assert_eq!(
-        config_section_setting_key("Encoding", "H264Crf"),
-        "configuration_section_Encoding_H264Crf"
     );
 }
 

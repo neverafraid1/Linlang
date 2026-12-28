@@ -4,6 +4,10 @@ pub type AppResult<T> = Result<T, AppError>;
 
 #[derive(Debug, Error)]
 pub enum AppError {
+    #[error("Sequence contains no matching element")]
+    UnknownConfigSection,
+    #[error(transparent)]
+    Playback(#[from] emby_playback::PlaybackError),
     #[error("{0}")]
     InvalidBrowseFilter(String),
     #[error("Favorite counts require a user")]

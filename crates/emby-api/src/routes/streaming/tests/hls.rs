@@ -57,8 +57,9 @@ async fn hls_playlist_refresh_and_segment_fetch_with_media_source_id_avoid_db_qu
         )
         .await;
     let default_h264 = state
-        .software_encoder_settings
-        .seed_defaults("V-E-libx264", state.authorization.global_cache_epoch());
+        .encoders
+        .seed_defaults("V-E-libx264", state.authorization.global_cache_epoch())
+        .unwrap();
     let mut params = TranscodeParams {
         input: "/media/movie.mkv".into(),
         video_codec: Some("h264".into()),
@@ -69,7 +70,7 @@ async fn hls_playlist_refresh_and_segment_fetch_with_media_source_id_avoid_db_qu
         hls_timestamp_map: Some(0),
         ..Default::default()
     };
-    crate::encoder::apply_to(default_h264, &mut params);
+    emby_app::encoder::apply_to(default_h264, &mut params);
 
     let request_meta = emby_media::transcode::HlsRequestMetadata {
         requested_item_id: "42".into(),
@@ -446,8 +447,9 @@ async fn copy_copy_remux_enforces_enable_playback_remuxing_and_head_hls_never_sp
         )
         .await;
     let default_h264 = state
-        .software_encoder_settings
-        .seed_defaults("V-E-libx264", state.authorization.global_cache_epoch());
+        .encoders
+        .seed_defaults("V-E-libx264", state.authorization.global_cache_epoch())
+        .unwrap();
     let mut params = TranscodeParams {
         input: "/media/movie.mkv".into(),
         video_codec: Some("h264".into()),
@@ -458,7 +460,7 @@ async fn copy_copy_remux_enforces_enable_playback_remuxing_and_head_hls_never_sp
         hls_timestamp_map: Some(0),
         ..Default::default()
     };
-    crate::encoder::apply_to(default_h264, &mut params);
+    emby_app::encoder::apply_to(default_h264, &mut params);
     let request_meta = emby_media::transcode::HlsRequestMetadata {
         requested_item_id: "42".into(),
         media_source_id: None,

@@ -7,7 +7,7 @@ pub(super) async fn get_codec_parameters(
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let definition = resolve_codec_parameter_definition(&state, &query).await?;
-    let mut object = editor_object(&state.software_encoder_settings.read(&definition).await?);
+    let mut object = editor_object(&state.read(&definition).await?);
     object["SupportedPresets"] = json!(definition.supported_presets);
     object["SupportedProfiles"] = json!(definition.supported_profiles);
     object["EditorTitle"] = json!(definition.display_name);
@@ -53,7 +53,7 @@ async fn resolve_codec_parameter_definition(
             message: "Value cannot be null. (Parameter 'key')".into(),
         })?;
     let definition = codec_parameter_definition(codec_id).ok_or_else(codec_not_found_error)?;
-    let available = video_codec_info(state).await?;
+    let available = state.video_codec_info().await?;
     if !available
         .iter()
         .any(|codec| codec.get("Id").and_then(Value::as_str) == Some(codec_id))
@@ -82,10 +82,7 @@ async fn save_codec_parameters(
         });
     }
     let object = parse_encoding_json_object(body, definition.type_name)?;
-    state
-        .software_encoder_settings
-        .save(definition, &object)
-        .await?;
+    state.save(definition, &object).await?;
     Ok(())
 }
 

@@ -30,8 +30,60 @@ struct Snapshot {
 #[derive(Default)]
 pub struct PosterizarrService {
     snapshot: Mutex<Snapshot>,
+    updates: tokio::sync::Mutex<()>,
     logs: Mutex<VecDeque<PosterizarrLogEntry>>,
     pub config_notify: Arc<Notify>,
+}
+
+#[derive(Clone)]
+pub struct PosterizarrAdmin {
+    pool: emby_db::PgPool,
+    settings: Arc<RuntimeConfigStore>,
+    service: Arc<PosterizarrService>,
+    jobs: crate::runtime::JobRuntime,
+}
+impl crate::runtime::AppState {
+    pub fn posterizarr_admin(&self, service: Arc<PosterizarrService>) -> PosterizarrAdmin {
+        PosterizarrAdmin {
+            pool: self.db.clone(),
+            settings: self.runtime_config.clone(),
+            service,
+            jobs: self.jobs.clone(),
+        }
+    }
+}
+impl PosterizarrAdmin {
+    async fn ready(&self) -> AppResult<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self.service.updates.lock().await;
+        if self.service.load_failure() {
+            self.service.load(&self.pool, &self.settings).await?;
+        }
+        Ok(guard)
+    }
+    pub async fn config(&self) -> AppResult<PosterizarrConfigView> {
+        let _guard = self.ready().await?;
+        Ok(self.service.config_view())
+    }
+    pub async fn update(
+        self,
+        patch: UpdatePosterizarrConfigPayload,
+    ) -> AppResult<PosterizarrConfigView> {
+        let jobs = self.jobs.clone();
+        jobs.run_owned(async move {
+            let _guard = self.ready().await?;
+            self.service.save(&self.pool, &self.settings, patch).await?;
+            Ok(self.service.config_view())
+        })
+        .await
+    }
+    pub async fn logs(&self) -> AppResult<Vec<PosterizarrLogEntry>> {
+        let _guard = self.ready().await?;
+        Ok(self.service.logs())
+    }
+    pub async fn test(&self, request: &PosterizarrTestRequest) -> AppResult<PosterizarrTestResult> {
+        drop(self.ready().await?);
+        self.service.test_connection(request).await
+    }
 }
 
 impl PosterizarrService {
@@ -89,24 +141,29 @@ impl PosterizarrService {
         raw: Option<&str>,
     ) -> AppResult<()> {
         let result = match (available, raw) {
-            (true, Some(value)) => serde_json::from_str::<PosterizarrConfig>(value)
-                .ok()
-                .and_then(|saved| saved.merge_update(Default::default()).ok()),
-            (true, None) => Some(PosterizarrConfig::default()),
-            (false, _) => None,
-        };
-        let loaded = result.is_some();
-        self.publish(result.unwrap_or_default(), loaded);
-        self.sync_to_runtime_config(settings).await;
-        if !loaded {
-            return Err(AppError::ServiceUnavailable(
+            (true, Some(raw)) => PosterizarrConfig::decode(raw),
+            (true, None) => Ok(PosterizarrConfig::default()),
+            (false, _) => Err(AppError::ServiceUnavailable(
                 "Posterizarr configuration unavailable".into(),
-            ));
+            )),
+        };
+        match result {
+            Ok(config) => {
+                self.publish(config, true);
+                self.sync_to_runtime_config(settings).await;
+                Ok(())
+            }
+            Err(error) => {
+                // Withdraw active credentials while the stored configuration is invalid.
+                // No default configuration may be edited or written back in this state.
+                self.publish(PosterizarrConfig::default(), false);
+                self.sync_to_runtime_config(settings).await;
+                Err(error)
+            }
         }
-        Ok(())
     }
 
-    pub async fn save(
+    async fn save(
         &self,
         pool: &emby_db::PgPool,
         settings: &RuntimeConfigStore,
@@ -264,6 +321,39 @@ async fn post_arr(config: &PosterizarrConfig, body: &Value) -> Result<(), PostAr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn corrupt_settings_disable_dispatch_and_cannot_be_published_as_a_valid_patch_base()
+    -> AppResult<()> {
+        let settings = RuntimeConfigStore::default();
+        let service = PosterizarrService::default();
+        for bad in [
+            r#"{"EnableWsSyncc":true}"#,
+            r#"{"TimeoutMs":5}"#,
+            r#"{"ApiKey":"orphan"}"#,
+            r#"{"ServerUrl":" https://example.org "}"#,
+        ] {
+            service
+                .load_persisted(
+                    &settings,
+                    true,
+                    Some(r#"{"Enabled":true,"ServerUrl":"https://example.org"}"#),
+                )
+                .await?;
+            assert!(settings.read().await.posterizarr.enabled);
+            assert!(
+                service
+                    .load_persisted(&settings, true, Some(bad))
+                    .await
+                    .is_err()
+            );
+            assert!(service.load_failure());
+            assert!(!settings.read().await.posterizarr.enabled);
+        }
+        service.load_persisted(&settings, true, None).await?;
+        assert!(!service.load_failure());
+        Ok(())
+    }
 
     #[test]
     fn publication_is_consistent_and_history_is_bounded() {

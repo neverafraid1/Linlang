@@ -10,7 +10,7 @@ pub(super) struct StreamState {
     pub(super) delivery: crate::delivery::DeliveryState,
     pub(super) strm_relay: emby_media::strm::StrmRelayHandler,
     pub(super) execution: StreamExecution,
-    software_encoder_settings: Arc<crate::encoder::EncoderCache>,
+    encoders: Arc<emby_app::encoder::EncoderService>,
 }
 impl axum::extract::FromRef<ApiState> for StreamState {
     fn from_ref(state: &ApiState) -> Self {
@@ -26,7 +26,7 @@ impl axum::extract::FromRef<ApiState> for StreamState {
                 state.transcode_manager.clone(),
                 state.runtime_config.clone(),
             ),
-            software_encoder_settings: state.software_encoder_settings.clone(),
+            encoders: state.encoders.clone(),
         }
     }
 }
@@ -47,7 +47,7 @@ pub(super) async fn build_transcode_params_without_item(
     play_session_id: Option<String>,
 ) -> crate::ApiResult<TranscodeParams> {
     let encoder_settings = state
-        .software_encoder_settings
+        .encoders
         .load(
             state.catalog_access().authorization.global_cache_epoch(),
             &video_codec,
@@ -86,7 +86,7 @@ pub(super) async fn build_transcode_params_without_item(
         ..Default::default()
     };
     if let Some(settings) = encoder_settings {
-        crate::encoder::apply_to(settings, &mut params);
+        emby_app::encoder::apply_to(settings, &mut params);
     }
     Ok(params)
 }

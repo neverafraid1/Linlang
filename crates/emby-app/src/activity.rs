@@ -151,6 +151,48 @@ fn activity_item_name(item: &emby_db::models::MediaItemRow) -> String {
 }
 
 impl<'a> ActivityLog<'a> {
+    pub async fn entries(
+        &self,
+        start: i64,
+        limit: Option<i64>,
+        min_date: Option<chrono::DateTime<chrono::Utc>>,
+        include_total: bool,
+    ) -> AppResult<serde_json::Value> {
+        use emby_catalog::presentation::emby_date;
+        use serde_json::{Value, json};
+        let (rows, total) =
+            emby_db::repo::activity::get_entries(self.db, start, limit, min_date, include_total)
+                .await?;
+        let items: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                let mut item = serde_json::Map::new();
+                item.insert("Id".into(), json!(r.id));
+                item.insert("Name".into(), json!(r.name));
+                item.insert("Type".into(), json!(r.r#type));
+                if let Some(item_id) = r.item_id {
+                    item.insert("ItemId".into(), json!(item_id.to_string()));
+                }
+                item.insert("Date".into(), json!(emby_date(r.date)));
+                if let Some(user_id) = r.activity_user_id {
+                    item.insert("UserId".into(), json!(user_id.to_string()));
+                }
+                if let Some(short_overview) = r.short_overview.as_deref() {
+                    item.insert("ShortOverview".into(), json!(short_overview));
+                }
+                if let Some(overview) = r.overview.as_deref() {
+                    item.insert("Overview".into(), json!(overview));
+                }
+                item.insert("Severity".into(), json!(r.severity));
+                Value::Object(item)
+            })
+            .collect();
+        Ok(json!({
+            "Items": items,
+            "TotalRecordCount": if include_total { total } else { 0 }
+        }))
+    }
+
     pub(crate) fn new(db: &'a emby_db::PgPool, runtime_config: &'a RuntimeConfigStore) -> Self {
         Self { db, runtime_config }
     }

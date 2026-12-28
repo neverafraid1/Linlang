@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) async fn get_subtitle_options(
-    State(state): State<ApiState>,
+    State(state): State<CodecState>,
     Extension(_auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<impl IntoResponse> {
     let defaults = subtitle_options_defaults();
@@ -139,7 +139,7 @@ pub(super) fn subtitle_options_with_capabilities(mut options: Value) -> Value {
 }
 
 pub(super) async fn update_subtitle_options(
-    State(state): State<ApiState>,
+    State(state): State<CodecState>,
     Extension(auth): Extension<AuthenticatedUser>,
     body: Bytes,
 ) -> ApiResult<impl IntoResponse> {

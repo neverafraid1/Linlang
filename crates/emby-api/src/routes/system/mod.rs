@@ -21,30 +21,33 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use emby_app::runtime::non_empty_config_value;
-use emby_core::{
-    config::{
-        DEFAULT_ITEM_DETAIL_CACHE_LIMIT, DEFAULT_MAX_CONCURRENT_TRANSCODES, DEFAULT_SERVER_NAME,
-        MAX_CONCURRENT_TRANSCODES_LIMIT, MAX_DATABASE_MAX_CONNECTIONS,
-        MAX_IMAGE_RENDER_CONCURRENCY, MAX_ITEM_DETAIL_CACHE_LIMIT, MAX_ITEM_DTO_CONCURRENCY,
-        MAX_PASSWORD_VERIFICATION_CONCURRENCY, MIN_DATABASE_MAX_CONNECTIONS,
-        MIN_ITEM_DETAIL_CACHE_LIMIT, database_max_connections_env_override,
-        default_image_render_concurrency, default_item_dto_concurrency,
-        default_password_verification_concurrency, resolved_hardware_acceleration_setting,
-    },
-    linlang_version,
-};
-use emby_playback::track_selection::PLAYBACK_TRACK_PREFERENCES_SETTING_KEY;
-use emby_playback::track_selection::PlaybackTrackPreferences;
+use emby_core::{config::DEFAULT_SERVER_NAME, linlang_version};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::access::{
-    client_network_settings, is_in_endpoint_network, resolve_client_ip_with_networks,
-};
+use crate::access::{is_in_endpoint_network, network_settings, resolve_client_ip_with_networks};
 use crate::middleware::auth::AuthenticatedUser;
-use crate::state::{ApiState, ServerControl, WsConnectionGuard, normalize_log_level};
-use emby_catalog::presentation::emby_date;
+use crate::state::{ServerControl, WsConnectionGuard};
+use std::sync::Arc;
+#[derive(Clone)]
+pub(crate) struct SystemRoutes {
+    pub(crate) config: Arc<emby_core::config::AppConfig>,
+    pub(crate) runtime_config: Arc<emby_app::runtime::RuntimeConfigStore>,
+    pub(crate) accounts: emby_app::authentication::Accounts,
+    pub(crate) configuration: emby_app::configuration::Configuration,
+    pub(crate) tasks: Option<emby_app::tasks::TaskService>,
+    pub(crate) server_control_tx: Option<tokio::sync::watch::Sender<ServerControl>>,
+    pub(crate) session_cache: emby_app::runtime::SessionRegistry,
+    pub(crate) log_broadcast_tx: Arc<tokio::sync::broadcast::Sender<String>>,
+}
+impl SystemRoutes {
+    fn task_service(&self) -> ApiResult<&emby_app::tasks::TaskService> {
+        self.tasks.as_ref().ok_or_else(|| {
+            ApiError::ServiceUnavailable("Scheduled task service is unavailable".into())
+        })
+    }
+}
+
 use std::{
     collections::BTreeSet,
     net::{IpAddr, SocketAddr},
@@ -80,8 +83,8 @@ struct PublicSystemState {
     runtime_config: std::sync::Arc<emby_app::runtime::RuntimeConfigStore>,
 }
 
-impl axum::extract::FromRef<ApiState> for PublicSystemState {
-    fn from_ref(state: &ApiState) -> Self {
+impl axum::extract::FromRef<SystemRoutes> for PublicSystemState {
+    fn from_ref(state: &SystemRoutes) -> Self {
         Self {
             server_id: state.config.server_id.clone(),
             runtime_config: state.runtime_config.clone(),
@@ -102,7 +105,7 @@ where
         .route("/System/Ping", get(ping).post(ping))
 }
 
-pub fn router() -> Router<ApiState> {
+pub(crate) fn router() -> Router<SystemRoutes> {
     Router::new()
         .route("/System/Info", get(get_system_info))
         .merge(public_router())
@@ -278,18 +281,7 @@ fn operating_system_name() -> &'static str {
     }
 }
 
-fn configured_secret(
-    settings: &std::collections::HashMap<String, String>,
-    key: &str,
-) -> Option<String> {
-    non_empty_config_value(settings.get(key).cloned())
-}
-
-fn masked_secret(secret: &Option<String>) -> Option<&'static str> {
-    secret.as_ref().map(|_| "********")
-}
-
-async fn build_system_info(state: &ApiState) -> Value {
+async fn build_system_info(state: &SystemRoutes) -> Value {
     let wake_on_lan_info = collect_wake_on_lan_info().await;
     json!({
         "SystemUpdateLevel": "Release",
@@ -303,7 +295,7 @@ async fn build_system_info(state: &ApiState) -> Value {
         "SupportsWakeServer": false,
         "WebSocketPortNumber": state.config.server_port as i32,
         "CompletedInstallations": [],
-        "CanSelfRestart": state.can_control_server(),
+        "CanSelfRestart": state.server_control_tx.is_some(),
         "CanSelfUpdate": false,
         "CanLaunchWebBrowser": false,
         "HttpServerPortNumber": state.config.server_port as i32,
@@ -323,7 +315,7 @@ async fn build_system_info(state: &ApiState) -> Value {
 }
 
 async fn get_system_info(
-    State(state): State<ApiState>,
+    State(state): State<SystemRoutes>,
     Extension(_auth): Extension<AuthenticatedUser>,
 ) -> impl IntoResponse {
     let mut info = build_system_info(&state).await;
@@ -459,11 +451,11 @@ fn parse_activity_min_date(value: &str) -> ApiResult<chrono::DateTime<chrono::Ut
 }
 
 async fn get_activity_log(
-    State(state): State<ApiState>,
+    State(state): State<SystemRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<ActivityLogQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    require_server_feature(&state.accounts(), &auth, "ManageServer").await?;
+    require_server_feature(&state.accounts, &auth, "ManageServer").await?;
     let start = q.start_index.unwrap_or(0).max(0);
     let limit = q.limit.map(|value| value.max(0));
     let min_date = q
@@ -472,46 +464,24 @@ async fn get_activity_log(
         .filter(|value| !value.trim().is_empty())
         .map(parse_activity_min_date)
         .transpose()?;
-    let (rows, total) =
-        emby_db::repo::activity::get_entries(&state.db, start, limit, min_date, q.limit.is_some())
-            .await?;
-    let items: Vec<Value> = rows
-        .iter()
-        .map(|r| {
-            let mut item = serde_json::Map::new();
-            item.insert("Id".into(), json!(r.id));
-            item.insert("Name".into(), json!(r.name));
-            item.insert("Type".into(), json!(r.r#type));
-            if let Some(item_id) = r.item_id {
-                item.insert("ItemId".into(), json!(item_id.to_string()));
-            }
-            item.insert("Date".into(), json!(emby_date(r.date)));
-            if let Some(user_id) = r.activity_user_id {
-                item.insert("UserId".into(), json!(user_id.to_string()));
-            }
-            if let Some(short_overview) = r.short_overview.as_deref() {
-                item.insert("ShortOverview".into(), json!(short_overview));
-            }
-            if let Some(overview) = r.overview.as_deref() {
-                item.insert("Overview".into(), json!(overview));
-            }
-            item.insert("Severity".into(), json!(r.severity));
-            Value::Object(item)
-        })
-        .collect();
-    Ok(Json(json!({
-        "Items": items,
-        "TotalRecordCount": if q.limit.is_some() { total } else { 0 }
-    })))
+    Ok(Json(
+        state
+            .accounts
+            .activity_log()
+            .entries(start, limit, min_date, q.limit.is_some())
+            .await?,
+    ))
 }
 
 async fn control_server(
-    State(state): State<ApiState>,
+    State(state): State<SystemRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     action: ServerControl,
 ) -> ApiResult<impl IntoResponse> {
-    require_server_feature(&state.accounts(), &auth, "ManageServer").await?;
-    if !state.request_server_control(action) {
+    require_server_feature(&state.accounts, &auth, "ManageServer").await?;
+    if let Some(sender) = &state.server_control_tx {
+        sender.send_replace(action);
+    } else {
         return Err(ApiError::PlainText {
             status: StatusCode::SERVICE_UNAVAILABLE,
             message: "Server process control is unavailable.".into(),
@@ -521,12 +491,12 @@ async fn control_server(
 }
 
 async fn get_endpoint_info(
-    State(state): State<ApiState>,
+    State(state): State<SystemRoutes>,
     Extension(_auth): Extension<AuthenticatedUser>,
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<impl IntoResponse> {
-    let (is_behind_proxy, local_networks) = client_network_settings(&state).await?;
+    let (is_behind_proxy, local_networks) = network_settings(&state.accounts).await?;
     let peer_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
     let client_ip =
         resolve_client_ip_with_networks(&headers, peer_ip, is_behind_proxy, &local_networks);

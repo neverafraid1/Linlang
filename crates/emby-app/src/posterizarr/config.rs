@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 pub const POSTERIZARR_SETTING_KEY: &str = "linlang_posterizarr_v1";
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(default, rename_all = "PascalCase")]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "PascalCase")]
 pub struct PosterizarrConfig {
     pub enabled: bool,
     pub server_url: String,
@@ -80,6 +80,19 @@ fn origin(url: &str) -> String {
 }
 
 impl PosterizarrConfig {
+    pub(super) fn decode(raw: &str) -> AppResult<Self> {
+        let unavailable =
+            || AppError::ServiceUnavailable("Posterizarr configuration unavailable".into());
+        let stored: Self = serde_json::from_str(raw).map_err(|_| unavailable())?;
+        let checked = stored
+            .merge_update(Default::default())
+            .map_err(|_| unavailable())?;
+        if checked != stored {
+            return Err(unavailable());
+        }
+        Ok(stored)
+    }
+
     pub fn merge_update(&self, patch: UpdatePosterizarrConfigPayload) -> AppResult<Self> {
         let current = origin(&self.server_url);
         if let Some(expected) = patch.expected_server_origin

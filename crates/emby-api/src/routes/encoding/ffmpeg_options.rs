@@ -1,12 +1,12 @@
 use super::*;
 
 pub(super) async fn get_ffmpeg_options(
-    State(state): State<ApiState>,
+    State(state): State<CodecState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
-    let original_encoder_path = state.config.ffmpeg_path.display().to_string();
-    let original_probe_path = state.config.ffprobe_path.display().to_string();
+    let original_encoder_path = state.ffmpeg_path.display().to_string();
+    let original_probe_path = state.ffprobe_path.display().to_string();
     let is_linux = cfg!(target_os = "linux");
     let is_windows = cfg!(target_os = "windows");
     let defaults = ffmpeg_options_defaults();
@@ -33,7 +33,7 @@ pub(super) async fn get_ffmpeg_options(
 }
 
 pub(super) async fn update_ffmpeg_options(
-    State(_state): State<ApiState>,
+    State(_state): State<CodecState>,
     Extension(auth): Extension<AuthenticatedUser>,
     body: Bytes,
 ) -> ApiResult<impl IntoResponse> {

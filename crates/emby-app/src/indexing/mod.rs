@@ -2510,7 +2510,9 @@ mod tests {
         });
         tokio::pin!(recovery);
         assert!(futures_util::poll!(&mut recovery).is_pending());
-        assert!(state.system_config_update_lock.try_lock().is_err());
+        assert!(
+            futures_util::poll!(std::pin::pin!(state.runtime_config.lock_updates())).is_pending()
+        );
         assert!(!runtime.try_read()?.delete_settings_ready);
         let retry = recover_delete_settings(runtime, async { panic!("duplicate settings read") });
         tokio::pin!(retry);
@@ -2519,7 +2521,7 @@ mod tests {
         assert!(recovery.await);
         assert!(retry.await);
         // A ready policy must not need the update mutex or a database connection.
-        let _admin = state.system_config_update_lock.lock().await;
+        let _admin = state.runtime_config.lock_updates().await;
         let indexer = state.indexer();
         let fast_path = ensure_delete_settings(&indexer);
         tokio::pin!(fast_path);

@@ -1204,6 +1204,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
+ "tracing-subscriber",
  "urlencoding",
  "uuid",
 ]

@@ -5,7 +5,7 @@ use emby_core::error::{DomainError, DomainResult};
 /// Serialize read/modify/publish operations separately from access to the live snapshot.
 #[derive(Default)]
 pub struct RuntimeConfigStore {
-    pub(super) system_config_update_lock: Arc<tokio::sync::Mutex<()>>,
+    system_config_update_lock: tokio::sync::Mutex<()>,
     snapshot: RwLock<RuntimeConfig>,
 }
 

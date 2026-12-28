@@ -269,6 +269,10 @@ impl From<emby_app::AppError> for ApiError {
             AppError::InvalidBrowseFilter(message) => {
                 Self::plain_text_status(StatusCode::INTERNAL_SERVER_ERROR, message)
             }
+            AppError::Playback(inner) => inner.into(),
+            AppError::UnknownConfigSection => {
+                Self::plain_text_status(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+            }
             AppError::NotFound(inner) => Self::NotFound(inner),
             AppError::Conflict(inner) => Self::Conflict(inner),
             AppError::StaleScrobbleBinding => ScrobbleClientError::StaleBinding.into(),

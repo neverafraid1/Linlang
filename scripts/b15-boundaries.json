@@ -16,14 +16,9 @@
         "unresolved state.db": 1,
         "unresolved state.direct_link": 1
       },
-      "emby-api / routes::encoding::codec_parameters / get_codec_parameters": {
-        "unresolved state.software_encoder_settings": 1
-      },
-      "emby-api / routes::encoding::codec_parameters / save_codec_parameters": {
-        "unresolved state.software_encoder_settings": 1
-      },
-      "emby-api / routes::encoding::inventory / video_codec_info": {
-        "unresolved state.video_codec_info": 1
+      "emby-api / routes::misc / from_ref": {
+        "unresolved state.branding": 1,
+        "unresolved state.browse": 1
       },
       "emby-api / routes::scrobble / clear_logs": {
         "unresolved state.scrobble": 1
@@ -61,7 +56,7 @@
       },
       "emby-api / routes::streaming::params / build_transcode_params_without_item": {
         "call result .authorization": 1,
-        "unresolved state.software_encoder_settings": 1
+        "unresolved state.encoders": 1
       },
       "emby-api / routes::streaming::params / try_prepare_reusable_hls": {
         "call result .authorization": 2,
@@ -74,8 +69,35 @@
         "unresolved state.config": 1,
         "unresolved state.runtime_config": 1
       },
+      "emby-api / routes::system / build_system_info": {
+        "unresolved state.config": 3,
+        "unresolved state.server_control_tx": 1
+      },
+      "emby-api / routes::system / control_server": {
+        "unresolved state.server_control_tx": 1
+      },
+      "emby-api / routes::system / from_ref": {
+        "unresolved state.config": 1,
+        "unresolved state.runtime_config": 1
+      },
       "emby-api / routes::system / get_public_system_info": {
         "unresolved state.runtime_config": 1
+      },
+      "emby-api / routes::system / get_system_info": {
+        "unresolved state.runtime_config": 1
+      },
+      "emby-api / routes::system::logs / collect_log_files": {
+        "unresolved state.config": 1
+      },
+      "emby-api / routes::system::logs / open_log_file": {
+        "unresolved state.config": 1
+      },
+      "emby-api / routes::system::logs / stream_log_file": {
+        "unresolved state.session_cache": 2
+      },
+      "emby-api / routes::system::logs / stream_log_lines": {
+        "unresolved state.config": 1,
+        "unresolved state.log_broadcast_tx": 1
       },
       "emby-api / routes::websocket / handle_socket": {
         "unresolved state.ws_admin_broadcast_tx": 1,
@@ -430,6 +452,31 @@
       },
       "emby-app / browse::views / user_has_visible_collections": {
         "unresolved state.db": 1
+      },
+      "emby-app / configuration / apply_live_limits": {
+        "unresolved state.media_cache": 1
+      },
+      "emby-app / configuration / commit_configuration": {
+        "unresolved state.db": 1,
+        "unresolved state.runtime_config": 2
+      },
+      "emby-app / configuration / get_configuration": {
+        "unresolved state.config": 3,
+        "unresolved state.db": 1,
+        "unresolved state.runtime_config": 1
+      },
+      "emby-app / configuration / get_metadata_provider_settings": {
+        "unresolved state.db": 1
+      },
+      "emby-app / configuration / read_config_section": {
+        "unresolved state.db": 1
+      },
+      "emby-app / configuration / update_config_section": {
+        "unresolved state.runtime_config": 1
+      },
+      "emby-app / configuration / update_configuration": {
+        "unresolved state.branding": 1,
+        "unresolved state.runtime_config": 1
       },
       "emby-app / cover_generator::artwork / read_local_entity_posters": {
         "unresolved state.db": 1
@@ -1429,12 +1476,14 @@
   "state_fields": {
     "ApiState": [
       "backup_operation",
+      "branding",
       "browse",
       "clouddrive",
       "direct_link",
+      "encoders",
       "images",
       "inner",
-      "log_filter",
+      "logging",
       "login_rate_limiter",
       "media_extraction_locks",
       "media_extraction_semaphore",
@@ -1442,15 +1491,12 @@
       "playback",
       "playback_reporting",
       "posterizarr",
-      "posterizarr_config_update_lock",
       "scrobble",
       "server_control_tx",
       "session_updates",
-      "software_encoder_settings",
       "strm_relay",
       "tasks",
       "transcode_manager",
-      "video_codec_info",
       "webhooks"
     ],
     "AppState": [
@@ -1473,7 +1519,6 @@
       "scrobble_tx",
       "search_index_rebuild_running",
       "session_cache",
-      "system_config_update_lock",
       "webhook_has_deleted_subscribers",
       "webhook_tx",
       "ws_admin_broadcast_tx",
@@ -1617,19 +1662,31 @@
       "count": 1,
       "wave": "W5"
     },
+    "emby-api / router / build_api_routes / ApiState / branding": {
+      "count": 2,
+      "wave": "W5"
+    },
     "emby-api / router / build_api_routes / ApiState / browse": {
-      "count": 1,
+      "count": 3,
       "wave": "W5"
     },
     "emby-api / router / build_api_routes / ApiState / clouddrive": {
       "count": 2,
       "wave": "W5"
     },
-    "emby-api / router / build_api_routes / ApiState / images": {
+    "emby-api / router / build_api_routes / ApiState / encoders": {
       "count": 1,
       "wave": "W5"
     },
+    "emby-api / router / build_api_routes / ApiState / images": {
+      "count": 2,
+      "wave": "W5"
+    },
     "emby-api / router / build_api_routes / ApiState / inner": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-api / router / build_api_routes / ApiState / logging": {
       "count": 1,
       "wave": "W5"
     },
@@ -1638,7 +1695,7 @@
       "wave": "W5"
     },
     "emby-api / router / build_api_routes / ApiState / password_verification_gate": {
-      "count": 1,
+      "count": 2,
       "wave": "W5"
     },
     "emby-api / router / build_api_routes / ApiState / playback": {
@@ -1649,12 +1706,16 @@
       "count": 2,
       "wave": "W5"
     },
+    "emby-api / router / build_api_routes / ApiState / posterizarr": {
+      "count": 1,
+      "wave": "W5"
+    },
     "emby-api / router / build_api_routes / ApiState / scrobble": {
       "count": 2,
       "wave": "W5"
     },
     "emby-api / router / build_api_routes / ApiState / server_control_tx": {
-      "count": 1,
+      "count": 2,
       "wave": "W5"
     },
     "emby-api / router / build_api_routes / ApiState / session_updates": {
@@ -1662,15 +1723,31 @@
       "wave": "W5"
     },
     "emby-api / router / build_api_routes / ApiState / tasks": {
-      "count": 1,
+      "count": 2,
       "wave": "W5"
     },
     "emby-api / router / build_api_routes / ApiState / transcode_manager": {
-      "count": 3,
+      "count": 4,
       "wave": "W5"
     },
     "emby-api / router / build_api_routes / ApiState / webhooks": {
       "count": 2,
+      "wave": "W5"
+    },
+    "emby-api / router / build_api_routes / AppState / config": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-api / router / build_api_routes / AppState / log_broadcast_tx": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-api / router / build_api_routes / AppState / runtime_config": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-api / router / build_api_routes / AppState / session_cache": {
+      "count": 1,
       "wave": "W5"
     },
     "emby-api / router / build_api_routes / AppState / ws_admin_broadcast_tx": {
@@ -1721,30 +1798,6 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::encoding / from_ref / ApiState / software_encoder_settings": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::encoding / from_ref / ApiState / video_codec_info": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::encoding / from_ref / AppState / config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::encoding::editor / save_encoding_options / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::encoding::editor / saved_encoding_options / AppState / db": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / routes::encoding::ffmpeg_options / get_ffmpeg_options / AppState / config": {
-      "count": 2,
-      "wave": "W3"
-    },
     "emby-api / routes::items::delete / from_ref / ApiState / inner": {
       "count": 1,
       "wave": "W3"
@@ -1773,22 +1826,6 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::posterizarr / from_ref / ApiState / posterizarr": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::posterizarr / from_ref / ApiState / posterizarr_config_update_lock": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::posterizarr / from_ref / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::posterizarr / from_ref / AppState / runtime_config": {
-      "count": 1,
-      "wave": "W5"
-    },
     "emby-api / routes::streaming::active_encodings / from_ref / ApiState / transcode_manager": {
       "count": 1,
       "wave": "W3"
@@ -1809,7 +1846,7 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::streaming::params / from_ref / ApiState / software_encoder_settings": {
+    "emby-api / routes::streaming::params / from_ref / ApiState / encoders": {
       "count": 1,
       "wave": "W3"
     },
@@ -1869,94 +1906,6 @@
       "count": 1,
       "wave": "W3"
     },
-    "emby-api / routes::system / build_system_info / AppState / config": {
-      "count": 3,
-      "wave": "W5"
-    },
-    "emby-api / routes::system / from_ref / AppState / config": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::system / from_ref / AppState / runtime_config": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::system / get_activity_log / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::system / get_system_info / AppState / runtime_config": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::system::configuration / apply_live_limits / ApiState / transcode_manager": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::system::configuration / apply_live_limits / AppState / media_cache": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::system::configuration / commit_configuration / ApiState / transcode_manager": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::system::configuration / commit_configuration / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::system::configuration / commit_configuration / AppState / runtime_config": {
-      "count": 2,
-      "wave": "W5"
-    },
-    "emby-api / routes::system::configuration / get_configuration / AppState / config": {
-      "count": 3,
-      "wave": "W5"
-    },
-    "emby-api / routes::system::configuration / get_configuration / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::system::configuration / get_configuration / AppState / runtime_config": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::system::configuration / get_metadata_provider_settings / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::system::configuration / read_config_section / AppState / db": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::system::configuration / update_config_section / AppState / system_config_update_lock": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::system::configuration / update_configuration / AppState / system_config_update_lock": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::system::logs / collect_log_files / AppState / config": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::system::logs / open_log_file / AppState / config": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::system::logs / stream_log_file / AppState / session_cache": {
-      "count": 2,
-      "wave": "W5"
-    },
-    "emby-api / routes::system::logs / stream_log_lines / AppState / config": {
-      "count": 1,
-      "wave": "W5"
-    },
-    "emby-api / routes::system::logs / stream_log_lines / AppState / log_broadcast_tx": {
-      "count": 1,
-      "wave": "W5"
-    },
     "emby-api / routes::taxonomy / serve_genre_image / ApiState / browse": {
       "count": 1,
       "wave": "W3"
@@ -1968,10 +1917,6 @@
     "emby-api / routes::taxonomy / serve_genre_image / AppState / media_cache": {
       "count": 1,
       "wave": "W3"
-    },
-    "emby-api / state / can_control_server / ApiState / server_control_tx": {
-      "count": 1,
-      "wave": "W2"
     },
     "emby-api / state / deref / ApiState / inner": {
       "count": 1,
@@ -2017,19 +1962,7 @@
       "count": 1,
       "wave": "W2"
     },
-    "emby-api / state / new / AppState / db": {
-      "count": 1,
-      "wave": "W2"
-    },
-    "emby-api / state / request_server_control / ApiState / server_control_tx": {
-      "count": 1,
-      "wave": "W2"
-    },
     "emby-api / state / set_item_dto_concurrency / ApiState / browse": {
-      "count": 1,
-      "wave": "W2"
-    },
-    "emby-api / state / set_log_level / ApiState / log_filter": {
       "count": 1,
       "wave": "W2"
     },
@@ -2037,19 +1970,11 @@
       "count": 1,
       "wave": "W2"
     },
-    "emby-api / state / task_service / ApiState / tasks": {
-      "count": 1,
-      "wave": "W2"
-    },
-    "emby-api / state / validate_log_level / ApiState / log_filter": {
-      "count": 1,
-      "wave": "W2"
-    },
     "emby-api / state / with_clouddrive / ApiState / clouddrive": {
       "count": 1,
       "wave": "W2"
     },
-    "emby-api / state / with_log_filter / ApiState / log_filter": {
+    "emby-api / state / with_log_filter / ApiState / logging": {
       "count": 1,
       "wave": "W2"
     },
@@ -2068,46 +1993,6 @@
     "emby-api / state / with_tasks / ApiState / tasks": {
       "count": 1,
       "wave": "W2"
-    },
-    "emby-api / state::branding / cached_branding_snapshot / AppState / authorization": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / state::branding / cached_branding_snapshot / AppState / config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / state::branding / cached_branding_snapshot / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / state::branding / invalidate_branding_cache / AppState / config": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / state::branding / load_branding_settings / AppState / authorization": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / state::branding / load_branding_settings / AppState / db": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / state::branding / load_branding_settings / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / state::branding / store_branding_snapshot / AppState / authorization": {
-      "count": 1,
-      "wave": "W3"
-    },
-    "emby-api / state::branding / store_branding_snapshot / AppState / config": {
-      "count": 2,
-      "wave": "W3"
-    },
-    "emby-api / state::branding / store_branding_snapshot / AppState / media_cache": {
-      "count": 1,
-      "wave": "W3"
     },
     "emby-api / state::images / acquire_rendered_image_disk_write_permit / ApiState / images": {
       "count": 1,
@@ -2257,6 +2142,18 @@
       "count": 1,
       "wave": "W3"
     },
+    "emby-app / branding / branding / AppState / authorization": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / branding / branding / AppState / db": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / branding / branding / AppState / media_cache": {
+      "count": 1,
+      "wave": "W5"
+    },
     "emby-app / browse / browse / AppState / config": {
       "count": 1,
       "wave": "W3"
@@ -2286,6 +2183,26 @@
       "wave": "W3"
     },
     "emby-app / clouddrive::admin / cloud_admin / AppState / db": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / configuration / configuration / AppState / config": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / configuration / configuration / AppState / db": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / configuration / configuration / AppState / jobs": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / configuration / configuration / AppState / media_cache": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / configuration / configuration / AppState / runtime_config": {
       "count": 1,
       "wave": "W5"
     },
@@ -2320,6 +2237,14 @@
     "emby-app / emby_migration / migration_service / AppState / ws_admin_broadcast_tx": {
       "count": 1,
       "wave": "W5"
+    },
+    "emby-app / encoder / encoder_service / AppState / config": {
+      "count": 2,
+      "wave": "W3"
+    },
+    "emby-app / encoder / encoder_service / AppState / db": {
+      "count": 1,
+      "wave": "W3"
     },
     "emby-app / enhancements / enhancements / AppState / budget": {
       "count": 1,
@@ -2516,6 +2441,18 @@
     "emby-app / playback_reporting::reports / reports / AppState / playback_reporting_queue": {
       "count": 1,
       "wave": "W3"
+    },
+    "emby-app / posterizarr / posterizarr_admin / AppState / db": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / posterizarr / posterizarr_admin / AppState / jobs": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "emby-app / posterizarr / posterizarr_admin / AppState / runtime_config": {
+      "count": 1,
+      "wave": "W5"
     },
     "emby-app / resource_ids / resources / AppState / db": {
       "count": 1,
@@ -2806,6 +2743,10 @@
       "wave": "W5"
     },
     "linlang-server / main / main / ApiState / direct_link": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "linlang-server / main / main / ApiState / logging": {
       "count": 1,
       "wave": "W5"
     },

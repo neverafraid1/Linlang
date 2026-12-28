@@ -554,7 +554,7 @@ async fn main() {
     {
         load_runtime_config(&app_state, &settings, settings_loaded).await;
         if let Some(level) = configured_log_level
-            && let Err(error) = api_state.set_log_level(&level)
+            && let Err(error) = api_state.logging.set_log_level(&level)
         {
             warn!(%error, "Ignoring invalid persisted log level");
         }

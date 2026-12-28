@@ -32,58 +32,11 @@ pub(super) fn editor_root(id: &str, display_name: &str) -> Value {
 }
 
 pub(super) async fn saved_encoding_options(
-    state: &ApiState,
+    state: &CodecState,
     setting_key: &str,
     defaults: &Value,
 ) -> ApiResult<Value> {
-    let mut effective = defaults.clone();
-    let Some(saved) = emby_db::repo::settings::get(&state.db, setting_key).await? else {
-        return Ok(effective);
-    };
-    let saved = match serde_json::from_str::<Value>(&saved) {
-        Ok(saved) => saved,
-        Err(error) => {
-            tracing::warn!(
-                setting_key,
-                %error,
-                "Ignoring malformed saved encoding options JSON; falling back to defaults"
-            );
-            return Ok(effective);
-        }
-    };
-    merge_saved_encoding_options(&mut effective, &saved);
-    Ok(effective)
-}
-
-/// Keep configuration migrations forward-compatible: earlier Linlang releases
-/// persisted partial editor objects, while Emby returns every nested default.
-/// Only fields already present in the current default schema are restored.
-pub(super) fn merge_saved_encoding_options(defaults: &mut Value, saved: &Value) {
-    let (Some(default_fields), Some(saved_fields)) = (defaults.as_object_mut(), saved.as_object())
-    else {
-        return;
-    };
-    for (key, default_value) in default_fields {
-        let Some(saved_value) = saved_fields.get(key) else {
-            continue;
-        };
-        if default_value.is_object() && saved_value.is_object() {
-            merge_saved_encoding_options(default_value, saved_value);
-        } else if json_value_kind(default_value) == json_value_kind(saved_value) {
-            *default_value = saved_value.clone();
-        }
-    }
-}
-
-fn json_value_kind(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "bool",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
+    Ok(state.options(setting_key, defaults).await?)
 }
 
 pub(super) fn parse_encoding_json_object(
@@ -102,7 +55,7 @@ pub(super) fn parse_encoding_json_object(
 }
 
 pub(super) async fn save_encoding_options(
-    state: &ApiState,
+    state: &CodecState,
     auth: &AuthenticatedUser,
     setting_key: &str,
     defaults: &Value,
@@ -122,11 +75,9 @@ pub(super) async fn save_encoding_options(
         .as_object()
         .into_iter()
         .flat_map(|fields| fields.keys().map(String::as_str));
-    let encoded = serde_json::to_string(&filtered_encoding_fields(allowed_keys, &object))
-        .map_err(|error| ApiError::InternalError(error.to_string()))?;
-    emby_db::repo::settings::set(&state.db, setting_key, &encoded)
-        .await
-        .map_err(Into::into)
+    let fields = filtered_encoding_fields(allowed_keys, &object);
+    state.save_options(setting_key, defaults, &fields).await?;
+    Ok(())
 }
 
 fn encoding_type_error(type_name: &str, body: &[u8]) -> ApiError {

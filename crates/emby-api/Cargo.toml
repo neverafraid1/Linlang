@@ -46,6 +46,7 @@ urlencoding = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+emby-app = { path = "../emby-app", features = ["test-support"] }
 emby-db = { path = "../emby-db", features = ["test-support"] }
 serde_urlencoded = "0.7"
 tempfile = { workspace = true }

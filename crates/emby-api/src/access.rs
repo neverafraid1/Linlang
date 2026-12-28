@@ -156,14 +156,10 @@ pub(crate) fn resolve_client_ip_with_networks(
     peer_ip
 }
 
-async fn network_settings(state: &Accounts) -> ApiResult<(bool, Vec<String>)> {
+pub(crate) async fn network_settings(state: &Accounts) -> ApiResult<(bool, Vec<String>)> {
     let config = state.network_settings().await?;
     Ok((config.is_behind_proxy, config.local_networks))
 }
-pub(super) async fn client_network_settings(state: &ApiState) -> ApiResult<(bool, Vec<String>)> {
-    network_settings(&state.accounts()).await
-}
-
 pub(crate) async fn resolve_request_ip_string(
     state: &Accounts,
     headers: &HeaderMap,

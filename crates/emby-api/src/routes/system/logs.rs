@@ -9,7 +9,7 @@ pub(super) struct LogFilesQuery {
     limit: Option<i64>,
 }
 
-async fn collect_log_files(state: &ApiState) -> ApiResult<Vec<Value>> {
+async fn collect_log_files(state: &SystemRoutes) -> ApiResult<Vec<Value>> {
     let log_dir = state.config.data_dir.join("logs");
     let mut files: Vec<Value> = Vec::new();
     let mut entries = match tokio::fs::read_dir(&log_dir).await {
@@ -60,20 +60,20 @@ async fn collect_log_files(state: &ApiState) -> ApiResult<Vec<Value>> {
 
 /// GET /System/Logs — 返回日志文件数组（符合 Emby 4.10 契约）
 pub(super) async fn list_log_files(
-    State(state): State<ApiState>,
+    State(state): State<SystemRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<impl IntoResponse> {
-    require_server_feature(&state.accounts(), &auth, "ManageServer").await?;
+    require_server_feature(&state.accounts, &auth, "ManageServer").await?;
     let files = collect_log_files(&state).await?;
     Ok(Json(files))
 }
 
 pub(super) async fn query_log_files(
-    State(state): State<ApiState>,
+    State(state): State<SystemRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<LogFilesQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    require_server_feature(&state.accounts(), &auth, "ManageServer").await?;
+    require_server_feature(&state.accounts, &auth, "ManageServer").await?;
     let files = collect_log_files(&state).await?;
     let total = files.len() as i64;
     let start = query.start_index.unwrap_or(0).max(0) as usize;
@@ -90,11 +90,11 @@ pub(super) async fn query_log_files(
 }
 
 async fn open_log_file(
-    state: &ApiState,
+    state: &SystemRoutes,
     auth: &AuthenticatedUser,
     name: &str,
 ) -> ApiResult<tokio::fs::File> {
-    require_server_feature(&state.accounts(), auth, "ManageServer").await?;
+    require_server_feature(&state.accounts, auth, "ManageServer").await?;
     let safe_name = validate_log_name(name)?;
     let log_path = state.config.data_dir.join("logs").join(safe_name);
     tokio::fs::File::open(log_path).await.map_err(|error| {
@@ -108,7 +108,7 @@ async fn open_log_file(
 
 /// GET /System/Logs/{Name} — 返回日志文件内容（纯文本）
 pub(super) async fn get_log_by_name(
-    State(state): State<ApiState>,
+    State(state): State<SystemRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     axum::extract::Path(name): axum::extract::Path<String>,
 ) -> ApiResult<impl IntoResponse> {
@@ -127,11 +127,11 @@ pub(super) async fn get_log_by_name(
 /// or admin demotion immediately terminates the stream.
 pub(super) async fn stream_log_lines(
     ws: WebSocketUpgrade,
-    State(state): State<ApiState>,
+    State(state): State<SystemRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    require_server_feature(&state.accounts(), &auth, "ManageServer").await?;
+    require_server_feature(&state.accounts, &auth, "ManageServer").await?;
     let safe_name = validate_log_name(&name)?.to_owned();
     let logs_dir = state.config.data_dir.join("logs");
     let log_path = logs_dir.join(&safe_name);
@@ -213,7 +213,7 @@ async fn send_log_lines(socket: &mut WebSocket, lines: Vec<String>) -> bool {
 
 async fn stream_log_file(
     mut socket: WebSocket,
-    state: ApiState,
+    state: SystemRoutes,
     auth: AuthenticatedUser,
     log_path: std::path::PathBuf,
     initial_offset: u64,
@@ -320,7 +320,7 @@ pub(super) struct LogCompatQuery {
 }
 
 pub(super) async fn get_log_compat(
-    State(state): State<ApiState>,
+    State(state): State<SystemRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<LogCompatQuery>,
 ) -> ApiResult<impl IntoResponse> {
@@ -371,7 +371,7 @@ pub(super) async fn scan_log_lines_from_reader<R: tokio::io::AsyncRead + Unpin>(
 }
 
 pub(super) async fn get_log_lines(
-    State(state): State<ApiState>,
+    State(state): State<SystemRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     axum::extract::Path(name): axum::extract::Path<String>,
     Query(q): Query<LogLinesQuery>,

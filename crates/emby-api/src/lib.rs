@@ -4,7 +4,7 @@ pub mod access;
 mod artwork;
 mod catalog;
 mod delivery;
-mod encoder;
+
 pub mod error;
 pub use error::{ApiError, ApiResult};
 

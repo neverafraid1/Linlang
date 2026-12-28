@@ -1,60 +1,6 @@
 use super::*;
 
 #[test]
-fn encoder_editor_and_command_use_the_same_effective_parameters() {
-    use emby_media::command::{TranscodeParams, build_stream_args};
-
-    let complete = json!({
-        "Preset": "slow", "ConstantRateFactor": 20, "UseAbrMode": false,
-        "ThreadCount": 4, "ProfileLimit": "AvcProfileHigh", "X264Options": "aq-mode=3"
-    });
-    for (id, codec, supplied, preset, crf) in [
-        ("V-E-libx264", "h264", json!({}), "veryfast", 23),
-        ("V-E-libx265", "hevc", json!({}), "veryfast", 28),
-        ("V-E-libx264", "h264", json!({"Preset": "fast"}), "fast", 23),
-        (
-            "V-E-libx265",
-            "hevc",
-            json!({"ConstantRateFactor": 18}),
-            "veryfast",
-            18,
-        ),
-        ("V-E-libx264", "h264", complete.clone(), "slow", 20),
-    ] {
-        let definition = codec_parameter_definition(id).unwrap();
-        let update = definition
-            .resolve_update(supplied.as_object().unwrap())
-            .unwrap();
-        let stored = serde_json::to_value(&update).unwrap();
-        let settings = definition.decode_saved(&stored.to_string()).unwrap();
-        let editor = editor_object(&settings);
-        assert_eq!(editor["Preset"], preset);
-        assert_eq!(editor["ConstantRateFactor"], crf);
-        let mut params = TranscodeParams {
-            video_codec: Some(codec.into()),
-            ..Default::default()
-        };
-        crate::encoder::apply_to(settings, &mut params);
-        let args = build_stream_args(&params);
-        assert!(args.windows(2).any(|pair| pair == ["-preset", preset]));
-        let crf = crf.to_string();
-        assert!(args.windows(2).any(|pair| pair == ["-crf", crf.as_str()]));
-        if codec == "h264" {
-            let options = editor["X264Options"].as_str().unwrap();
-            assert!(
-                args.windows(2)
-                    .any(|pair| pair == ["-x264-params", options])
-            );
-        }
-        if supplied == complete {
-            assert_eq!(stored, complete);
-            assert!(args.windows(2).any(|pair| pair == ["-threads", "4"]));
-            assert!(args.windows(2).any(|pair| pair == ["-profile:v", "high"]));
-        }
-    }
-}
-
-#[test]
 fn invalid_codec_updates_and_corrupt_stored_parameters_are_rejected() {
     let definition = codec_parameter_definition("V-E-libx264").unwrap();
     for invalid in [
@@ -107,14 +53,15 @@ fn encoding_updates_only_keep_root_known_fields() {
 }
 
 #[test]
-fn saved_encoding_options_preserve_new_nested_defaults() {
+fn saved_encoding_options_preserve_new_nested_defaults() -> Result<(), String> {
+    use emby_app::encoder::merge_saved_encoding_options;
     let mut effective = tone_map_options_defaults();
     let legacy_saved = json!({
         "EnableSoftwareToneMapping": true,
         "HardwareToneMapOptions": {},
         "SoftwareToneMapOptions": {"ToneMapSizeLimit": "720p"}
     });
-    merge_saved_encoding_options(&mut effective, &legacy_saved);
+    merge_saved_encoding_options(&mut effective, &legacy_saved)?;
 
     assert_eq!(effective["EnableSoftwareToneMapping"], true);
     assert_eq!(
@@ -131,12 +78,24 @@ fn saved_encoding_options_preserve_new_nested_defaults() {
     );
 
     let mut subtitles = subtitle_options_defaults();
-    merge_saved_encoding_options(
-        &mut subtitles,
-        &json!({"CensorCcWarning": false, "SubtitleOptionsAppearance": {}}),
+    assert!(
+        merge_saved_encoding_options(
+            &mut subtitles,
+            &json!({"CensorCcWarning": false, "SubtitleOptionsAppearance": {}}),
+        )
+        .is_err()
+    );
+    assert!(merge_saved_encoding_options(&mut subtitles, &json!({"unknown":true})).is_err());
+    assert!(
+        merge_saved_encoding_options(
+            &mut subtitles,
+            &json!({"SubtitleOptionsAppearance":{"unknown":true}})
+        )
+        .is_err()
     );
     assert!(subtitles["CensorCcWarning"]["CensorCcWarning"].is_object());
     assert!(subtitles["SubtitleOptionsAppearance"]["StyleOverrideOptions"].is_object());
+    Ok(())
 }
 
 #[test]
@@ -182,57 +141,4 @@ fn subtitle_options_keep_embys_nested_configuration_shape() {
         Some(9)
     );
     assert_eq!(options["SubtitleOptionsOcr"]["OcrModels"], json!([]));
-}
-
-#[test]
-fn video_codec_information_uses_embys_software_catalog() {
-    let encoders = r#"
- V....D libx264              libx264 H.264
- V....D libx265              libx265 H.265
- V.S... mpeg4                MPEG-4 part 2
- V..... msmpeg4              MPEG-4 part 2 Microsoft variant version 3
- V....D libvpx               libvpx VP8
- V....D libvpx-vp9           libvpx VP9
- V....D libaom-av1           libaom AV1
-"#;
-    let codecs = video_codec_info_from_encoder_listing(encoders);
-    assert_eq!(
-        codecs
-            .iter()
-            .map(|codec| codec["Id"].as_str().expect("codec id"))
-            .collect::<Vec<_>>(),
-        vec![
-            "V-E-libx264",
-            "V-E-libx265",
-            "V-E-mpeg4",
-            "V-E-msmpeg4",
-            "V-E-libvpx",
-        ]
-    );
-    assert_eq!(codecs[0]["MaxBitRate"], "781 Mbit/s");
-    assert_eq!(
-        codecs[0]["ProfileAndLevelInformation"]
-            .as_array()
-            .map(Vec::len),
-        Some(6)
-    );
-    assert_eq!(codecs[1]["MaxBitRate"], "234 Mbit/s");
-    for (codec, count, gray_index) in [(&codecs[0], 15, 13usize), (&codecs[1], 18, 15)] {
-        let formats = &codec["SupportedColorFormats"];
-        let labels = &codec["SupportedColorFormatStrings"];
-        assert_eq!(formats.as_array().map(Vec::len), Some(count));
-        assert_eq!(labels.as_array().map(Vec::len), Some(count));
-        assert_eq!(formats[gray_index], "gray");
-        assert_eq!(labels[gray_index], "GRAY8");
-        assert_eq!(labels[gray_index + 1], "GRAY10");
-    }
-    assert_eq!(codecs[0]["SupportedPresets"][0], "superfast");
-    assert_eq!(codecs[1]["SupportedPresets"][0], "ultrafast");
-    assert_eq!(
-        codecs[1]["SupportedProfiles"],
-        json!(["HevcProfileMain", "HevcProfileMain10"])
-    );
-    assert_eq!(codecs[2]["SupportsParameters"], false);
-    assert_eq!(codecs[3]["VideoMediaType"], "msmpeg4v3");
-    assert_eq!(codecs[4]["MinConstantRateFactor"], 4);
 }

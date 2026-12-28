@@ -330,6 +330,9 @@ impl Browse {
         self.item_dto_gate
             .set_limit(limit.clamp(1, emby_core::config::MAX_ITEM_DTO_CONCURRENCY));
     }
+    pub fn item_dto_gate(&self) -> Arc<DynamicGate> {
+        self.item_dto_gate.clone()
+    }
     fn catalog_access(&self) -> emby_catalog::access::AccessService<'_> {
         self.libraries.catalog_access()
     }

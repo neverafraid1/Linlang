@@ -250,7 +250,6 @@ pub struct AppState {
 
     /// Shared with runtime_config so scanner recovery and administrative saves
     /// publish settings in the same order as their database operations.
-    pub system_config_update_lock: Arc<tokio::sync::Mutex<()>>,
 
     /// 防止手动/后台中文搜索索引重建并发重入
     pub search_index_rebuild_running: Arc<AtomicBool>,
@@ -388,7 +387,6 @@ impl AppState {
             search_index_rebuild_running: Arc::new(AtomicBool::new(false)),
             config,
             redis,
-            system_config_update_lock: Arc::clone(&runtime_config.system_config_update_lock),
             playback_progress_tx,
             webhook_tx: None,
             posterizarr_dispatch_tx: None,

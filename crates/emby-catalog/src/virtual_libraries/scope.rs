@@ -20,7 +20,7 @@ fn physical_library_matches_collection_type(lib_type: &str, collection_type: &st
 /// expose virtual libraries or libraries outside a viewer's grants.
 pub async fn physical_library_ids(
     pool: &emby_db::PgPool,
-    source_ids: &[i64],
+    source_ids: Option<&[i64]>,
     access: Option<&UserAccessContext>,
     automatic_type: Option<&str>,
 ) -> DbResult<Vec<i64>> {
@@ -33,7 +33,10 @@ pub async fn physical_library_ids(
     if visible.as_ref().is_some_and(HashSet::is_empty) {
         return Ok(Vec::new());
     }
-    let requested: HashSet<_> = source_ids.iter().copied().collect();
+    if source_ids.is_some_and(<[i64]>::is_empty) {
+        return Ok(Vec::new());
+    }
+    let requested: HashSet<_> = source_ids.into_iter().flatten().copied().collect();
     let mut ids: Vec<_> = emby_db::repo::libraries::get_all(pool)
         .await?
         .into_iter()
@@ -55,7 +58,7 @@ pub async fn physical_library_ids(
 
 pub async fn visible_physical_library_ids(
     pool: &emby_db::PgPool,
-    source_ids: &[i64],
+    source_ids: Option<&[i64]>,
     access: &UserAccessContext,
 ) -> DbResult<Vec<i64>> {
     physical_library_ids(pool, source_ids, Some(access), None).await

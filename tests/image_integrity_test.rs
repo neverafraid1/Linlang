@@ -21,40 +21,11 @@ async fn missing_image_files_are_pruned_and_item_tags_are_repaired() {
             .fetch_one(&pool)
             .await
             .expect("Cannot create test library");
-    let entity_id: i64 = sqlx::query_scalar(
-        r#"INSERT INTO media_entities
-           (name, type, library_id, image_tags, backdrop_image_tags)
-           VALUES ('Image integrity movie', 'Movie', $1,
-                   '{"Primary":"keep"}'::jsonb, '["stale"]'::jsonb)
-           RETURNING id"#,
-    )
-    .bind(library_id)
-    .fetch_one(&pool)
-    .await
-    .expect("Cannot create test media entity");
-    let presentation_id: i64 = sqlx::query_scalar(
-        "INSERT INTO media_presentations (entity_id, library_id) VALUES ($1, $2) RETURNING id",
-    )
-    .bind(entity_id)
-    .bind(library_id)
-    .fetch_one(&pool)
-    .await
-    .expect("Cannot create test presentation");
-    let _version_id: i64 = sqlx::query_scalar(
-        r#"INSERT INTO media_versions (entity_id, library_id, presentation_id, path)
-           VALUES ($1, $2, $3, '/media/image-integrity.mkv')
-           RETURNING id"#,
-    )
-    .bind(entity_id)
-    .bind(library_id)
-    .bind(presentation_id)
-    .fetch_one(&pool)
-    .await
-    .expect("Cannot create test media version");
+    let (entity_id, _) = insert_image_test_version(&pool, library_id, "Movie").await;
     let existing_image_id: i64 = sqlx::query_scalar(
         r#"INSERT INTO images
-           (owner_id, owner_type, image_type, image_index, path, tag, size, format)
-           VALUES ($1, 'Entity', 'Primary', 0, $2, 'keep', 5, 'jpg')
+           (entity_id, image_type, image_index, path, tag, size, format)
+           VALUES ($1, 'Primary', 0, $2, 'keep', 5, 'jpg')
            RETURNING id"#,
     )
     .bind(entity_id)
@@ -64,8 +35,8 @@ async fn missing_image_files_are_pruned_and_item_tags_are_repaired() {
     .expect("Cannot create existing test image record");
     let missing_image_id: i64 = sqlx::query_scalar(
         r#"INSERT INTO images
-           (owner_id, owner_type, image_type, image_index, path, tag, size, format)
-           VALUES ($1, 'Entity', 'Backdrop', 0, $2, 'stale', 5, 'jpg')
+           (entity_id, image_type, image_index, path, tag, size, format)
+           VALUES ($1, 'Backdrop', 0, $2, 'stale', 5, 'jpg')
            RETURNING id"#,
     )
     .bind(entity_id)
@@ -91,7 +62,7 @@ async fn missing_image_files_are_pruned_and_item_tags_are_repaired() {
             .await
             .expect("Cannot query existing image");
     let (image_tags, backdrop_tags): (serde_json::Value, serde_json::Value) =
-        sqlx::query_as("SELECT image_tags, backdrop_image_tags FROM media_entities WHERE id = $1")
+        sqlx::query_as("SELECT image_tags, backdrop_image_tags FROM catalog_entries WHERE id = $1")
             .bind(entity_id)
             .fetch_one(&pool)
             .await
@@ -128,38 +99,11 @@ async fn batch_media_deletion_reclaims_artwork_only_after_the_last_owner() {
 
     let mut version_ids = Vec::new();
     for index in 0..2 {
-        let entity_id: i64 = sqlx::query_scalar(
-            "INSERT INTO media_entities (name, type, library_id) VALUES ($1, 'Movie', $2) RETURNING id",
-        )
-        .bind(format!("Shared artwork movie {index}"))
-        .bind(library_id)
-        .fetch_one(&pool)
-        .await
-        .expect("Cannot create test media entity");
-        let presentation_id: i64 = sqlx::query_scalar(
-            "INSERT INTO media_presentations (entity_id, library_id) VALUES ($1, $2) RETURNING id",
-        )
-        .bind(entity_id)
-        .bind(library_id)
-        .fetch_one(&pool)
-        .await
-        .expect("Cannot create test presentation");
-        let version_id: i64 = sqlx::query_scalar(
-            r#"INSERT INTO media_versions (entity_id, library_id, presentation_id, path)
-               VALUES ($1, $2, $3, $4)
-               RETURNING id"#,
-        )
-        .bind(entity_id)
-        .bind(library_id)
-        .bind(presentation_id)
-        .bind(format!("/media/shared-artwork-{index}.mkv"))
-        .fetch_one(&pool)
-        .await
-        .expect("Cannot create test media version");
+        let (entity_id, version_id) = insert_image_test_version(&pool, library_id, "Movie").await;
         sqlx::query(
             r#"INSERT INTO images
-               (owner_id, owner_type, image_type, image_index, path, tag, size, format)
-               VALUES ($1, 'Entity', 'Primary', 0, $2, $3, 5, 'jpg')"#,
+               (entity_id, image_type, image_index, path, tag, size, format)
+               VALUES ($1, 'Primary', 0, $2, $3, 5, 'jpg')"#,
         )
         .bind(entity_id)
         .bind(&shared_path)
@@ -199,42 +143,16 @@ async fn concurrent_version_deletions_do_not_leave_a_canonical_entity_orphan() {
             .fetch_one(&pool)
             .await
             .expect("Cannot create test library");
-    let entity_id: i64 = sqlx::query_scalar(
-        "INSERT INTO media_entities (name, type, library_id) VALUES ('Concurrent movie', 'Movie', $1) RETURNING id",
-    )
-    .bind(library_id)
-    .fetch_one(&pool)
-    .await
-    .expect("Cannot create test entity");
-    let presentation_id: i64 = sqlx::query_scalar(
-        r#"INSERT INTO media_presentations (entity_id, library_id, source_group)
-           VALUES ($1, $2, 'concurrent-group')
-           RETURNING id"#,
-    )
-    .bind(entity_id)
-    .bind(library_id)
-    .fetch_one(&pool)
-    .await
-    .expect("Cannot create test presentation");
-    let mut versions = Vec::new();
-    for index in 0..2 {
-        let version_id: i64 = sqlx::query_scalar(
-            r#"INSERT INTO media_versions
-                   (entity_id, library_id, presentation_id, path, source_group)
-               VALUES ($1, $2, $3, $4, 'concurrent-group')
-               RETURNING id"#,
-        )
-        .bind(entity_id)
-        .bind(library_id)
-        .bind(presentation_id)
-        .bind(format!("/media/concurrent-delete-{index}.mkv"))
-        .fetch_one(&pool)
+    let mut film = crate::common::empty_media_insert("Concurrent".into(), "Movie", library_id);
+    film.source_group = Some("concurrent-group".into());
+    let (first_version, entity_id, _) = emby_db::repo::items::insert_with_status(&pool, &film)
         .await
-        .expect("Cannot create test media version");
-        versions.push(version_id);
-    }
-    let (first_version, second_version) = (versions[0], versions[1]);
-
+        .unwrap();
+    film.path = Some("/media/concurrent-delete-2.mkv".into());
+    let (second_version, sibling, _) = emby_db::repo::items::insert_with_status(&pool, &film)
+        .await
+        .unwrap();
+    assert_eq!(entity_id, sibling);
     let first_pool = pool.clone();
     let second_pool = pool.clone();
     let (first, second) = tokio::join!(
@@ -264,8 +182,7 @@ async fn concurrent_version_deletions_do_not_leave_a_canonical_entity_orphan() {
 async fn parent_deletions_clean_polymorphic_images_and_concurrent_image_swaps_do_not_collide() {
     let pool = test_pool_with_size(8).await;
 
-    // 1. Concurrent swap_owner_image_index on the same entity must not collide
-    //    on i32::MIN and must keep media_entities.backdrop_image_tags synced.
+    // Concurrent swaps must preserve unique nonnegative indices and the projection order.
     let suffix = Uuid::new_v4().simple().to_string();
     let library_id: i64 =
         sqlx::query_scalar("INSERT INTO libraries (name, type) VALUES ($1, 'movies') RETURNING id")
@@ -273,14 +190,7 @@ async fn parent_deletions_clean_polymorphic_images_and_concurrent_image_swaps_do
             .fetch_one(&pool)
             .await
             .expect("Cannot create test library");
-    let entity_id: i64 = sqlx::query_scalar(
-        "INSERT INTO media_entities (name, type, library_id) VALUES ('Swap Movie', 'Movie', $1) RETURNING id",
-    )
-    .bind(library_id)
-    .fetch_one(&pool)
-    .await
-    .expect("Cannot create test entity");
-
+    let (entity_id, _) = insert_image_test_version(&pool, library_id, "Movie").await;
     for index in 0..4i32 {
         emby_db::repo::images::upsert_owner_image(
             &pool,
@@ -319,7 +229,7 @@ async fn parent_deletions_clean_polymorphic_images_and_concurrent_image_swaps_do
     assert!(r2.unwrap().unwrap());
 
     let backdrop_tags: serde_json::Value =
-        sqlx::query_scalar("SELECT backdrop_image_tags FROM media_entities WHERE id = $1")
+        sqlx::query_scalar("SELECT backdrop_image_tags FROM catalog_entries WHERE id = $1")
             .bind(entity_id)
             .fetch_one(&pool)
             .await
@@ -350,14 +260,13 @@ async fn parent_deletions_clean_polymorphic_images_and_concurrent_image_swaps_do
         .await
         .expect("Cannot delete test library");
     assert_eq!(removed_lib_paths.len(), 5);
-    let remaining_lib_images: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM images WHERE (owner_type = 'Library' AND owner_id = $1) OR (owner_type = 'Entity' AND owner_id = $2)",
-    )
-    .bind(library_id)
-    .bind(entity_id)
-    .fetch_one(&pool)
-    .await
-    .expect("Cannot count remaining library images");
+    let remaining_lib_images: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM images WHERE library_id = $1 OR entity_id = $2")
+            .bind(library_id)
+            .bind(entity_id)
+            .fetch_one(&pool)
+            .await
+            .expect("Cannot count remaining library images");
     assert_eq!(remaining_lib_images, 0);
 
     // 3. Deleting a collection removes its polymorphic 'Collection' images.
@@ -404,34 +313,14 @@ async fn insert_image_test_version(
     library_id: i64,
     item_type: &str,
 ) -> (i64, i64) {
-    let entity_id: i64 = sqlx::query_scalar(
-        "INSERT INTO media_entities (name, type, library_id) VALUES ($1, $2, $3) RETURNING id",
-    )
-    .bind(format!("Image target {item_type}"))
-    .bind(item_type)
-    .bind(library_id)
-    .fetch_one(pool)
-    .await
-    .expect("Cannot create test entity");
-    let presentation_id: i64 = sqlx::query_scalar(
-        "INSERT INTO media_presentations (entity_id, library_id) VALUES ($1, $2) RETURNING id",
-    )
-    .bind(entity_id)
-    .bind(library_id)
-    .fetch_one(pool)
-    .await
-    .expect("Cannot create test presentation");
-    let version_id = sqlx::query_scalar(
-        r#"INSERT INTO media_versions (entity_id, library_id, presentation_id, path)
-           VALUES ($1, $2, $3, $4) RETURNING id"#,
-    )
-    .bind(entity_id)
-    .bind(library_id)
-    .bind(presentation_id)
-    .bind(format!("/media/image-target-{entity_id}.mkv"))
-    .fetch_one(pool)
-    .await
-    .expect("Cannot create test version");
+    let row = crate::common::empty_media_insert(
+        format!("Image target {item_type}"),
+        item_type,
+        library_id,
+    );
+    let (version_id, entity_id, _) = emby_db::repo::items::insert_with_status(pool, &row)
+        .await
+        .unwrap();
     (entity_id, version_id)
 }
 
@@ -445,8 +334,8 @@ async fn media_version_image_target_joins_ownership_and_image_in_one_query() {
     let path = format!("/cache/image-target-{movie_id}.jpg");
     let image_id: i64 = sqlx::query_scalar(
         r#"INSERT INTO images
-           (owner_id, owner_type, image_type, image_index, path, tag, width, height, size, format)
-           VALUES ($1, 'Entity', 'Primary', 0, $2, 'poster', 600, 900, 128, 'jpg')
+           (entity_id, image_type, image_index, path, tag, width, height, size, format)
+           VALUES ($1, 'Primary', 0, $2, 'poster', 600, 900, 128, 'jpg')
            RETURNING id"#,
     )
     .bind(movie_id)
@@ -500,8 +389,8 @@ async fn backfill_dimensions_if_missing_updates_null_once_and_skips_concurrent_r
     let path = format!("/cache/image-backfill-{library_id}.jpg");
     let image_id: i64 = sqlx::query_scalar(
         r#"INSERT INTO images
-           (owner_id, owner_type, image_type, image_index, path, tag, width, height, size, format)
-           VALUES ($1, 'Library', 'Primary', 0, $2, 'current', NULL, NULL, 128, 'jpg')
+           (library_id, image_type, image_index, path, tag, width, height, size, format)
+           VALUES ($1, 'Primary', 0, $2, 'current', NULL, NULL, 128, 'jpg')
            RETURNING id"#,
     )
     .bind(library_id)

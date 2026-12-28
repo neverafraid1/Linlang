@@ -739,8 +739,6 @@ async fn chinese_pinyin_search_traditional_simplified_and_az_prefixes() {
                 media_sources: serde_json::json!([]),
                 media_streams: serde_json::json!([]),
                 provider_ids: serde_json::json!({}),
-                image_tags: serde_json::json!({}),
-                backdrop_image_tags: serde_json::json!([]),
                 people,
                 genres: serde_json::json!([]),
                 studios: serde_json::json!([]),
@@ -756,9 +754,6 @@ async fn chinese_pinyin_search_traditional_simplified_and_az_prefixes() {
         )
         .await
         .unwrap();
-        emby_db::repo::people::materialize_item_credits(&pool, id)
-            .await
-            .unwrap();
         inserted_ids.push(id);
     }
 
@@ -1005,8 +1000,6 @@ async fn test_p0_data_safety_refresh_chapters_strm_and_task_triggers() {
             media_sources: serde_json::json!([]),
             media_streams: serde_json::json!([]),
             provider_ids: serde_json::json!({}),
-            image_tags: serde_json::json!({ "Primary": "locked-tag-1" }),
-            backdrop_image_tags: serde_json::json!([]),
             people: serde_json::json!([]),
             genres: serde_json::json!(["科幻"]),
             studios: serde_json::json!([]),
@@ -1025,6 +1018,7 @@ async fn test_p0_data_safety_refresh_chapters_strm_and_task_triggers() {
     )
     .await
     .unwrap();
+    crate::common::set_artwork(&pool, item_id, &[("Primary", "locked-tag-1")]).await;
 
     let mut refresh_events = app.state.inner.ws_admin_broadcast_tx.subscribe();
     let refresh_resp = app
@@ -1298,8 +1292,6 @@ async fn test_xhigh_review_regressions() {
             media_sources: serde_json::json!([]),
             media_streams: serde_json::json!([]),
             provider_ids: serde_json::json!({}),
-            image_tags: serde_json::json!({}),
-            backdrop_image_tags: serde_json::json!([]),
             people: serde_json::json!([]),
             genres: serde_json::json!([]),
             studios: serde_json::json!([]),
@@ -1332,8 +1324,6 @@ async fn test_xhigh_review_regressions() {
             media_sources: serde_json::json!([]),
             media_streams: serde_json::json!([]),
             provider_ids: serde_json::json!({}),
-            image_tags: serde_json::json!({}),
-            backdrop_image_tags: serde_json::json!([]),
             people: serde_json::json!([]),
             genres: serde_json::json!([]),
             studios: serde_json::json!([]),
@@ -1366,8 +1356,6 @@ async fn test_xhigh_review_regressions() {
             media_sources: serde_json::json!([]),
             media_streams: serde_json::json!([]),
             provider_ids: serde_json::json!({}),
-            image_tags: serde_json::json!({}),
-            backdrop_image_tags: serde_json::json!([]),
             people: serde_json::json!([]),
             genres: serde_json::json!([]),
             studios: serde_json::json!([]),
@@ -1401,8 +1389,6 @@ async fn test_xhigh_review_regressions() {
             media_sources: serde_json::json!([]),
             media_streams: serde_json::json!([]),
             provider_ids: serde_json::json!({}),
-            image_tags: serde_json::json!({}),
-            backdrop_image_tags: serde_json::json!([]),
             people: serde_json::json!([]),
             genres: serde_json::json!([]),
             studios: serde_json::json!([]),
@@ -1530,8 +1516,6 @@ async fn test_xhigh_review_regressions() {
             media_sources: serde_json::json!([{"Id": "s1"}]),
             media_streams: serde_json::json!([{"Type": "Video", "Codec": "hevc"}]),
             provider_ids: serde_json::json!({}),
-            image_tags: serde_json::json!({}),
-            backdrop_image_tags: serde_json::json!([]),
             people: serde_json::json!([]),
             genres: serde_json::json!([]),
             studios: serde_json::json!([]),
@@ -1576,8 +1560,6 @@ async fn test_xhigh_review_regressions() {
             media_sources: serde_json::json!([]),
             media_streams: serde_json::json!([]),
             provider_ids: serde_json::json!({}),
-            image_tags: serde_json::json!({}),
-            backdrop_image_tags: serde_json::json!([]),
             people: serde_json::json!([]),
             genres: serde_json::json!([]),
             studios: serde_json::json!([]),
@@ -1608,23 +1590,18 @@ async fn test_xhigh_review_regressions() {
         204,
         "Merging two ungrouped versions must succeed without violating singleton presentation unique constraint"
     );
-    let merged_rows: Vec<(i64, Option<String>)> = sqlx::query_as(
-        "SELECT presentation_id, source_group FROM media_versions WHERE id = ANY($1) ORDER BY id",
+    let merged_rows: Vec<(i64, Option<String>, String)> = sqlx::query_as(
+        "SELECT p.id, p.source_group, p.grouping_mode FROM media_versions v
+         JOIN media_presentations p ON p.id=v.presentation_id WHERE v.id = ANY($1) ORDER BY v.id",
     )
     .bind(vec![movie1_id, movie2_id])
     .fetch_all(&pool)
     .await
     .unwrap();
     assert_eq!(merged_rows.len(), 2);
-    assert_eq!(merged_rows[0].0, merged_rows[1].0);
-    assert!(
-        merged_rows[0]
-            .1
-            .as_deref()
-            .is_some_and(|g| g.starts_with("manual:")),
-        "Merged ungrouped versions should receive a deterministic manual source_group"
-    );
-    assert_eq!(merged_rows[0].1, merged_rows[1].1);
+    assert_eq!(merged_rows[0], merged_rows[1]);
+    assert_eq!(merged_rows[0].1, None);
+    assert_eq!(merged_rows[0].2, "manual");
 
     // 5. BoxSet SearchTerm filtering (pinyin + Chinese substring)
     let col1_name = format!("复仇者联盟合集 {suffix}");
@@ -1836,8 +1813,6 @@ async fn test_stage4_consolidation_regressions() {
                 { "Type": "Audio", "Codec": "aac", "Index": 1, "Channels": 2, "Language": "eng" }
             ]),
             provider_ids: serde_json::json!({ "Tmdb": format!("99001{suffix}") }),
-            image_tags: serde_json::json!({ "Primary": "tag-v1" }),
-            backdrop_image_tags: serde_json::json!([]),
             people: serde_json::json!([]),
             genres: serde_json::json!([unique_genre.clone()]),
             studios: serde_json::json!([]),
@@ -1869,8 +1844,8 @@ async fn test_stage4_consolidation_regressions() {
 
     // Attach an entity Primary image + intro markers + strm_target
     sqlx::query(
-        r#"INSERT INTO images (owner_id, owner_type, image_type, image_index, path, tag, format)
-           VALUES ($1, 'Entity', 'Primary', 0, $2, 'tag-v1', 'jpeg')"#,
+        r#"INSERT INTO images (entity_id, image_type, image_index, path, tag, format)
+           VALUES ($1, 'Primary', 0, $2, 'tag-v1', 'jpeg')"#,
     )
     .bind(movie_entity_id)
     .bind(format!("/tmp/linlang-stage4-poster-{suffix}.jpg"))
@@ -1983,13 +1958,11 @@ async fn test_stage4_consolidation_regressions() {
             .await
             .unwrap();
     assert!(!edited_locked);
-    let image_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM images WHERE owner_type = 'Entity' AND owner_id = $1",
-    )
-    .bind(movie_entity_id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let image_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM images WHERE entity_id = $1")
+        .bind(movie_entity_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(
         image_count, 1,
         "Singleton external ID edit must preserve existing entity images"
@@ -2010,8 +1983,6 @@ async fn test_stage4_consolidation_regressions() {
             tags: serde_json::json!(["Stage4Secret"]),
             media_sources: serde_json::json!([]),
             media_streams: serde_json::json!([]),
-            image_tags: serde_json::json!({}),
-            backdrop_image_tags: serde_json::json!([]),
             people: serde_json::json!([]),
             studios: serde_json::json!([]),
             chapters: serde_json::json!([]),
@@ -2062,8 +2033,6 @@ async fn test_stage4_consolidation_regressions() {
             media_sources: serde_json::json!([]),
             media_streams: serde_json::json!([]),
             provider_ids: serde_json::json!({}),
-            image_tags: serde_json::json!({}),
-            backdrop_image_tags: serde_json::json!([]),
             people: serde_json::json!([]),
             genres: serde_json::json!([]),
             studios: serde_json::json!([]),
@@ -2095,8 +2064,6 @@ async fn test_stage4_consolidation_regressions() {
             media_sources: serde_json::json!([]),
             media_streams: serde_json::json!([]),
             provider_ids: serde_json::json!({}),
-            image_tags: serde_json::json!({}),
-            backdrop_image_tags: serde_json::json!([]),
             people: serde_json::json!([]),
             genres: serde_json::json!([]),
             studios: serde_json::json!([]),
@@ -2128,8 +2095,6 @@ async fn test_stage4_consolidation_regressions() {
             media_sources: serde_json::json!([]),
             media_streams: serde_json::json!([]),
             provider_ids: serde_json::json!({}),
-            image_tags: serde_json::json!({}),
-            backdrop_image_tags: serde_json::json!([]),
             people: serde_json::json!([]),
             genres: serde_json::json!([]),
             studios: serde_json::json!([]),
@@ -2162,8 +2127,6 @@ async fn test_stage4_consolidation_regressions() {
             media_sources: serde_json::json!([]),
             media_streams: serde_json::json!([]),
             provider_ids: serde_json::json!({}),
-            image_tags: serde_json::json!({}),
-            backdrop_image_tags: serde_json::json!([]),
             people: serde_json::json!([]),
             genres: serde_json::json!([]),
             studios: serde_json::json!([]),

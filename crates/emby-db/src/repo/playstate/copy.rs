@@ -19,7 +19,7 @@ pub(in crate::repo) async fn copy_tx(
 ) -> DbResult<()> {
     // Keep the playstate copy server-side, with a single column list for both sides.
     let fields = [
-        DataCol::DataKey,
+        DataCol::ContentId,
         DataCol::PlaybackPositionTicks,
         DataCol::PlayCount,
         DataCol::IsFavorite,

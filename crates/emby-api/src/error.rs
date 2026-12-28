@@ -184,7 +184,8 @@ impl From<emby_media::MediaError> for ApiError {
             MediaError::Forbidden(inner) => Self::Forbidden(inner),
             MediaError::ValidationError(inner) => Self::ValidationError(inner),
             MediaError::InternalError(inner) => Self::InternalError(inner),
-            MediaError::MediaProbeError { path, reason } => Self::MediaProbeError { path, reason },
+            MediaError::MediaProbeError { path, reason }
+            | MediaError::ProbeTimeout { path, reason } => Self::MediaProbeError { path, reason },
             MediaError::NativeProbeUnavailable => Self::NativeProbeUnavailable,
             MediaError::TranscodeError(inner) => Self::TranscodeError(inner),
             MediaError::IoError(inner) => Self::IoError(inner),
@@ -211,9 +212,13 @@ impl From<emby_metadata::MetadataError> for ApiError {
         match error {
             MetadataError::NotFound(inner) => Self::NotFound(inner),
             MetadataError::ValidationError(inner) => Self::ValidationError(inner),
-            MetadataError::BadGateway(inner) => Self::BadGateway(inner),
+            MetadataError::BadGateway(inner) | MetadataError::TransientGateway(inner) => {
+                Self::BadGateway(inner)
+            }
             MetadataError::GatewayTimeout(inner) => Self::GatewayTimeout(inner),
-            MetadataError::ServiceUnavailable(inner) => Self::ServiceUnavailable(inner),
+            MetadataError::ServiceUnavailable(inner)
+            | MetadataError::RateLimited(inner)
+            | MetadataError::Cancelled(inner) => Self::ServiceUnavailable(inner),
             MetadataError::InternalError(inner) => Self::InternalError(inner),
             MetadataError::IoError(inner) => Self::IoError(inner),
             MetadataError::Db(inner) => inner.into(),

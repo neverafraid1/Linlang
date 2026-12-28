@@ -399,8 +399,6 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
             path: Some(format!("{}/ThreeBody.1080p.mkv", temp_dir.display())),
             media_sources: json!([]),
             media_streams: json!([]),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             tags: json!([]),
             chapters: json!([]),
             external_urls: json!([]),
@@ -426,8 +424,6 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
             path: Some(format!("{}/ThreeBody.4K.mkv", temp_dir.display())),
             media_sources: json!([]),
             media_streams: json!([]),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -472,8 +468,6 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             genres: json!([]),
             studios: json!([]),
             tags: json!([]),
@@ -501,8 +495,6 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -529,8 +521,6 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -560,8 +550,6 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -592,8 +580,6 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -625,8 +611,6 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -658,8 +642,6 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
             path: Some(format!("{}/S01E02.1080p.mkv", series_dir.display())),
             media_sources: json!([]),
             media_streams: json!([]),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -691,8 +673,6 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
             path: Some(format!("{}/S01E02.4K.mkv", series_dir.display())),
             media_sources: json!([]),
             media_streams: json!([]),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -736,8 +716,6 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -1163,16 +1141,13 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
         "Playlist browse must honor Chinese pinyin search"
     );
 
-    // Bug #11: Partial library_item_counts must not undercount across libraries
-    emby_db::repo::items::refresh_library_item_counts(&pool, lib_a)
-        .await
-        .unwrap();
-    // Deliberately delete lib_b's library_item_counts rows to simulate unrefreshed library
-    sqlx::query("DELETE FROM library_item_counts WHERE library_id = $1")
-        .bind(lib_b)
-        .execute(&pool)
-        .await
-        .unwrap();
+    // The same snapshot must include every visible library.
+    let legacy: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.library_item_counts') IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!legacy);
     let multi_lib_counts = emby_db::repo::items::count_by_type_for_user_in_libraries(
         &pool,
         None,
@@ -1191,10 +1166,7 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
         .map(|(_, c)| *c)
         .unwrap_or(0);
     // lib_a has 3 collapsed Movie entities (mv_v1/v2, part1, part2); lib_b has 1 (mv_b) => total 4
-    assert_eq!(
-        movie_count, 4,
-        "Partial library_item_counts coverage must not undercount movies across [lib_a, lib_b]"
-    );
+    assert_eq!(movie_count, 4, "Live counts must cover both libraries");
 
     // Bug #13: Secondary multi-version episode StartItemId & AdjacentTo + separator-tolerant AdditionalParts
     let ep2_v2_pub = ep2_v2;
@@ -1558,7 +1530,7 @@ async fn item_response(request: reqwest::RequestBuilder) -> serde_json::Value {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn virtual_episode_pages_exclude_local_and_undated_entries_before_counting() {
     use crate::common::{insert_test_library, insert_test_series_and_episodes, unique_tmdb_id};
     use chrono::{Duration, Utc};
@@ -1630,7 +1602,7 @@ async fn virtual_episode_pages_exclude_local_and_undated_entries_before_counting
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn box_set_pages_apply_compact_search_visibility_and_favorites_before_paging() {
     use crate::common::{insert_test_library, insert_test_series_and_episodes, unique_tmdb_id};
     use emby_db::repo::{collections, libraries, users};
@@ -1688,7 +1660,7 @@ async fn box_set_pages_apply_compact_search_visibility_and_favorites_before_pagi
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn box_set_membership_changes_advance_modified_time_and_etag_only_once() {
     use crate::common::{insert_test_library, insert_test_series_and_episodes, unique_tmdb_id};
     use emby_db::repo::{collections, libraries, users};
@@ -1738,7 +1710,7 @@ async fn box_set_membership_changes_advance_modified_time_and_etag_only_once() {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn public_library_options_update_retains_import_marker_and_path_credentials() {
     use emby_db::repo::{libraries, users};
     use serde_json::json;
@@ -1780,7 +1752,7 @@ async fn public_library_options_update_retains_import_marker_and_path_credential
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn show_episodes_lite_fast_path_preserves_parity_and_rich_fields() {
     use crate::common::{empty_media_insert, insert_test_library, unique_tmdb_id};
     use emby_db::repo::{items, libraries, users};
@@ -1797,12 +1769,17 @@ async fn show_episodes_lite_fast_path_preserves_parity_and_rich_fields() {
     series_insert.is_folder = true;
     series_insert.path = Some(format!("/media/{name}"));
     series_insert.provider_ids = json!({ "Tmdb": tmdb.to_string() });
-    series_insert.image_tags = json!({
-        "Primary": "series-primary-tag",
-        "Logo": "series-logo-tag"
-    });
-    series_insert.backdrop_image_tags = json!(["series-bd-1"]);
     let series_id = items::insert(&pool, &series_insert).await.unwrap();
+    crate::common::set_artwork(
+        &pool,
+        series_id,
+        &[
+            ("Primary", "series-primary-tag"),
+            ("Logo", "series-logo-tag"),
+            ("Backdrop", "series-bd-1"),
+        ],
+    )
+    .await;
 
     let mut season1_insert = empty_media_insert("Season 1".into(), "Season", library);
     season1_insert.is_folder = true;
@@ -1832,8 +1809,8 @@ async fn show_episodes_lite_fast_path_preserves_parity_and_rich_fields() {
     ep_s2e1_insert.run_time_ticks = Some(27_000_000_000);
     ep_s2e1_insert.width = Some(1920);
     ep_s2e1_insert.height = Some(1080);
-    ep_s2e1_insert.image_tags = json!({ "Primary": "ep-s2e1-tag" });
     let ep_s2e1 = items::insert(&pool, &ep_s2e1_insert).await.unwrap();
+    crate::common::set_artwork(&pool, ep_s2e1, &[("Primary", "ep-s2e1-tag")]).await;
 
     let mut ep_s1e2_insert = empty_media_insert("Second Chapter".into(), "Episode", library);
     ep_s1e2_insert.parent_id = Some(season1_id);
@@ -1848,7 +1825,6 @@ async fn show_episodes_lite_fast_path_preserves_parity_and_rich_fields() {
     ep_s1e2_insert.height = Some(1080);
     ep_s1e2_insert.container = Some("mkv".into());
     ep_s1e2_insert.size = Some(1_200_000_000);
-    ep_s1e2_insert.image_tags = json!({ "Primary": "ep-s1e2-tag" });
     ep_s1e2_insert.media_sources = json!([{
         "Container": "mkv",
         "RunTimeTicks": 25_000_000_000_i64,
@@ -1880,13 +1856,20 @@ async fn show_episodes_lite_fast_path_preserves_parity_and_rich_fields() {
         "Id": format!("tmdb:person:{tmdb}"),
         "Role": "Protagonist",
         "Type": "Actor",
-        "PrimaryImageTag": "actor-portrait-tag"
     }]);
     ep_s1e2_insert.chapters = json!([
         { "StartPositionTicks": 0, "Name": "Opening" },
         { "StartPositionTicks": 900_000_000_i64, "Name": "Main" }
     ]);
     let ep_s1e2 = items::insert(&pool, &ep_s1e2_insert).await.unwrap();
+    sqlx::query(
+        "UPDATE people SET primary_image_tag = 'actor-portrait-tag' WHERE identity_key = $1",
+    )
+    .bind(format!("tmdb:person:{tmdb}"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    crate::common::set_artwork(&pool, ep_s1e2, &[("Primary", "ep-s1e2-tag")]).await;
 
     let mut ep_s1e1_v1_insert = empty_media_insert("First Chapter".into(), "Episode", library);
     ep_s1e1_v1_insert.parent_id = Some(season1_id);
@@ -1899,8 +1882,8 @@ async fn show_episodes_lite_fast_path_preserves_parity_and_rich_fields() {
     ep_s1e1_v1_insert.run_time_ticks = Some(26_000_000_000);
     ep_s1e1_v1_insert.width = Some(1920);
     ep_s1e1_v1_insert.height = Some(1080);
-    ep_s1e1_v1_insert.image_tags = json!({ "Primary": "ep-s1e1-tag" });
     let ep_s1e1_v1 = items::insert(&pool, &ep_s1e1_v1_insert).await.unwrap();
+    crate::common::set_artwork(&pool, ep_s1e1_v1, &[("Primary", "ep-s1e1-tag")]).await;
 
     let mut ep_s1e1_v2_insert = empty_media_insert("First Chapter".into(), "Episode", library);
     ep_s1e1_v2_insert.parent_id = Some(season1_id);
@@ -2105,8 +2088,8 @@ async fn show_episodes_lite_fast_path_preserves_parity_and_rich_fields() {
     let mut series_b_insert = empty_media_insert(format!("Other Show {name}"), "Series", library);
     series_b_insert.is_folder = true;
     series_b_insert.path = Some(format!("/media/{name}_b"));
-    series_b_insert.image_tags = json!({ "Primary": "show-b-primary-tag" });
     let series_b_id = items::insert(&pool, &series_b_insert).await.unwrap();
+    crate::common::set_artwork(&pool, series_b_id, &[("Primary", "show-b-primary-tag")]).await;
     let mut season_b_insert = empty_media_insert("Season 1".into(), "Season", library);
     season_b_insert.is_folder = true;
     season_b_insert.path = Some(format!("/media/{name}_b/Season 1"));
@@ -2189,7 +2172,7 @@ async fn show_episodes_lite_fast_path_preserves_parity_and_rich_fields() {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn show_episodes_cache_invalidates_on_playstate_and_metadata_updates() {
     use crate::common::{empty_media_insert, insert_test_library, unique_tmdb_id};
     use emby_db::repo::{items, libraries, users};
@@ -2207,7 +2190,6 @@ async fn show_episodes_cache_invalidates_on_playstate_and_metadata_updates() {
     series_insert.path = Some(format!("/media/{name}"));
     series_insert.provider_ids = json!({ "Tmdb": tmdb.to_string() });
     let series_id = items::insert(&pool, &series_insert).await.unwrap();
-
     let mut ep1_insert = empty_media_insert("Pilot".into(), "Episode", library);
     ep1_insert.parent_id = Some(series_id);
     ep1_insert.series_id = Some(series_id);
@@ -2321,6 +2303,7 @@ async fn seaorm_episode_structure_split_tag_edits_and_metadata_reset_contracts()
     let first = items::insert(&pool, &season).await?;
     season.name = "Season 2".into();
     season.index_number = Some(2);
+    season.path = None;
     let second = items::insert(&pool, &season).await?;
 
     let mut episode = empty_media_insert("Pilot".into(), "Episode", library);
@@ -2348,9 +2331,13 @@ async fn seaorm_episode_structure_split_tag_edits_and_metadata_reset_contracts()
     assert_eq!(target.supply_number(&pool, series, 9).await?, numbered);
     let before = items::get_by_id(&pool, edited).await?.unwrap();
     assert_eq!(before.parent_index_number, Some(1));
-    let original_key = format!("episode:tmdb:{tmdb}:s1:e1");
-    let keys = items::user_data_keys_for_versions(&pool, &[first, sibling, edited]).await?;
-    assert_eq!(keys[&first], format!("season:tmdb:{tmdb}:s1"));
+    let original_key =
+        crate::common::content_for_alias(&pool, &format!("episode:tmdb:{tmdb}:s1:e1")).await;
+    let keys = items::content_ids_for_versions(&pool, &[first, sibling, edited]).await?;
+    assert_eq!(
+        keys[&first],
+        crate::common::content_for_alias(&pool, &format!("season:tmdb:{tmdb}:s1")).await
+    );
     assert_eq!(keys[&sibling], original_key);
     assert_eq!(keys[&edited], original_key);
 
@@ -2398,9 +2385,12 @@ async fn seaorm_episode_structure_split_tag_edits_and_metadata_reset_contracts()
     assert_eq!(unchanged.season_id, Some(first));
     assert_eq!(unchanged.index_number, Some(1));
     assert_eq!(unchanged.original_title, before.original_title);
-    let keys = items::user_data_keys_for_versions(&pool, &[sibling, edited]).await?;
+    let keys = items::content_ids_for_versions(&pool, &[sibling, edited]).await?;
     assert_eq!(keys[&sibling], original_key);
-    assert_eq!(keys[&edited], format!("episode:tmdb:{tmdb}:s2:e3"));
+    assert_eq!(
+        keys[&edited],
+        crate::common::content_for_alias(&pool, &format!("episode:tmdb:{tmdb}:s2:e3")).await
+    );
 
     let entity = moved.entity_id;
     let search_keys = || {
@@ -2497,9 +2487,19 @@ async fn seaorm_episode_structure_split_tag_edits_and_metadata_reset_contracts()
 
     // Clearing the series identity also invalidates keys of unedited descendants.
     items::reset_metadata_fields_for_versions(&pool, &[series]).await?;
-    let keys = items::user_data_keys_for_versions(&pool, &[sibling, edited]).await?;
-    assert_eq!(keys[&sibling], format!("entity:{}", unchanged.entity_id));
-    assert_eq!(keys[&edited], format!("entity:{entity}"));
+    let keys = items::content_ids_for_versions(&pool, &[sibling, edited]).await?;
+    assert_ne!(keys[&sibling], original_key);
+    assert_ne!(keys[&sibling], keys[&edited]);
+    for id in keys.values() {
+        assert!(
+            !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM content_keys WHERE content_id = $1)"
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await?
+        );
+    }
 
     libraries::delete(&pool, library).await?;
     Ok(())

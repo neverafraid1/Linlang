@@ -104,8 +104,6 @@ async fn identify_clears_stale_provider_ids_on_target_and_series_descendants() {
             tmdb_collection_name: Some("Old Col".into()),
             media_sources: json!([]),
             media_streams: json!([]),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -139,8 +137,6 @@ async fn identify_clears_stale_provider_ids_on_target_and_series_descendants() {
             }),
             media_sources: json!([]),
             media_streams: json!([]),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -335,8 +331,6 @@ async fn image_upload_validates_payload_and_appends_backdrops() {
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -529,8 +523,6 @@ async fn manual_metadata_edits_preserve_omissions_and_replace_provider_bindings(
             community_rating: Some(8.5),
             media_sources: json!([]),
             media_streams: json!([]),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             genres: json!([]),
             studios: json!([]),
             tags: json!([]),
@@ -569,7 +561,8 @@ async fn manual_metadata_edits_preserve_omissions_and_replace_provider_bindings(
     assert_eq!(response.status(), 204);
     let renamed = items::get_by_id(&pool, id).await.unwrap().unwrap();
     assert_eq!(renamed.name, "Edited");
-    assert_eq!(renamed.people, people);
+    assert_eq!(renamed.people, before.people);
+    assert_eq!(renamed.people[0]["Role"], people[0]["Role"]);
     assert_eq!(renamed.locked_fields, json!(["Overview"]));
     assert_eq!(renamed.provider_ids, before.provider_ids);
     assert_eq!(renamed.production_year, Some(2021));
@@ -602,7 +595,7 @@ async fn manual_metadata_edits_preserve_omissions_and_replace_provider_bindings(
     assert_eq!(cleared.community_rating, None);
     assert_eq!(cleared.provider_ids, json!({}));
     assert!(bindings().await.unwrap().is_empty());
-    assert_eq!(cleared.people, people);
+    assert_eq!(cleared.people, before.people);
     assert_eq!(cleared.locked_fields, json!(["Overview"]));
 
     let _ = items::delete(&pool, id).await;
@@ -756,8 +749,6 @@ async fn test_rendered_image_cache_respects_source_mime_and_head_prunes_missing_
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -933,8 +924,6 @@ async fn test_season_scrape_sets_index_number_and_conflicting_nfo_drops_stale_pr
             provider_ids: json!({ "Tmdb": "1396" }),
             media_sources: json!([]),
             media_streams: json!([]),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -982,8 +971,6 @@ async fn test_season_scrape_sets_index_number_and_conflicting_nfo_drops_stale_pr
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -1082,8 +1069,6 @@ async fn test_season_scrape_sets_index_number_and_conflicting_nfo_drops_stale_pr
             }),
             media_sources: json!([]),
             media_streams: json!([]),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),

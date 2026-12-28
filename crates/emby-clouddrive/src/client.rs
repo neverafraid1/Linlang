@@ -220,11 +220,26 @@ impl CloudDriveClient {
         self.cached_mounts(None).await
     }
 
-    pub(crate) async fn manages_path(&self, path: &str) -> bool {
-        if self.overrides.iter().any(|r| {
+    fn matches_override(&self, path: &str) -> bool {
+        self.overrides.iter().any(|r| {
             PathFormat::is_under(path, &r.to).is_some()
                 || PathFormat::is_under(path, &r.from).is_some()
-        }) {
+        })
+    }
+
+    pub(crate) async fn isolate_probe(&self, path: &str) -> bool {
+        self.matches_override(path)
+            || self
+                .mount_cache
+                .read()
+                .await
+                .last_good
+                .as_ref()
+                .is_none_or(|(mounts, _)| self.matches_mount(path, mounts))
+    }
+
+    pub(crate) async fn manages_path(&self, path: &str) -> bool {
+        if self.matches_override(path) {
             return true;
         }
         // Include waiting for an in-flight admin or monitor refresh in the playback budget.
@@ -236,6 +251,10 @@ impl CloudDriveClient {
                 None => return true,
             },
         };
+        self.matches_mount(path, &mounts)
+    }
+
+    fn matches_mount(&self, path: &str, mounts: &[MountPoint]) -> bool {
         mounts.iter().any(|m| {
             m.is_mounted
                 && !m.mount_path.is_empty()
@@ -629,6 +648,18 @@ impl CloudDriveClient {
         let cloud_path = PathResolver::server_path_to_cloud_path(path, &mounts, &self.overrides)
             .unwrap_or_else(|| PathFormat::canonical(path));
 
+        self.refresh_cloud_folder(cloud_path).await
+    }
+
+    // A scanner path is always local. Never reinterpret an unmatched path
+    // as a virtual CloudDrive path or fetch a mount list for a local failure.
+    pub(crate) async fn refresh_mounted_folder(&self, path: &str) -> Option<NotifyFolderResultDto> {
+        let mounts = self.last_known_good_mounts().await?;
+        let cloud_path = PathResolver::server_path_to_cloud_path(path, &mounts, &self.overrides)?;
+        Some(self.refresh_cloud_folder(cloud_path).await)
+    }
+
+    async fn refresh_cloud_folder(&self, cloud_path: String) -> NotifyFolderResultDto {
         // Drain GetSubFiles incrementally without buffering child objects in memory.
         match self.stream_sub_files(&cloud_path, true, |_| Ok(())).await {
             Ok(()) => NotifyFolderResultDto {
@@ -683,8 +714,11 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+        assert!(client.isolate_probe("/unknown/a").await);
+        assert!(client.isolate_probe("/media/a").await);
         assert!(client.manages_path("/media/a").await);
         client.mount_cache.write().await.last_good = Some((vec![], Instant::now()));
+        assert!(!client.isolate_probe("/local/a").await);
         assert!(!client.manages_path("/local/a").await);
         *client.mount_cache.write().await = MountCacheState {
             last_good: Some((
@@ -698,7 +732,9 @@ mod tests {
             )),
             last_failure: Some(("offline".into(), Instant::now())),
         };
+        assert!(client.isolate_probe("/mnt/cd2/a").await);
         assert!(client.manages_path("/mnt/cd2/a").await);
+        assert!(!client.isolate_probe("/local/a").await);
         assert!(!client.manages_path("/local/a").await);
     }
 
@@ -800,7 +836,23 @@ mod tests {
         })
         .unwrap();
 
-        let res = client.notify_folder_changed("/media/115/Movies").await;
+        assert!(
+            client
+                .refresh_mounted_folder("/media/115/Movies")
+                .await
+                .is_none()
+        );
+        client.get_mount_points_cached().await.unwrap();
+        assert!(
+            client
+                .refresh_mounted_folder("/local/Movies")
+                .await
+                .is_none()
+        );
+        let res = client
+            .refresh_mounted_folder("/media/115/Movies")
+            .await
+            .unwrap();
         assert!(res.refreshed, "expected refresh success: {res:?}");
         assert_eq!(res.cloud_path.as_deref(), Some("/115open/Media/Movies"));
         assert_eq!(

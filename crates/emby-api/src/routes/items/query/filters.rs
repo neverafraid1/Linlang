@@ -251,13 +251,11 @@ pub(super) async fn apply_shared_items_query_filters(
     }
 
     apply_person_filters(
-        state,
         query,
         q.person_ids.as_deref(),
         q.persons.as_deref(),
         q.person_types.as_deref(),
-    )
-    .await?;
+    );
 
     let mut genres = csv_or_pipe_values(q.genres.as_deref());
     let genre_id_tokens = csv_or_pipe_values(q.genre_ids.as_deref());

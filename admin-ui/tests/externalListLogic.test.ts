@@ -34,6 +34,7 @@ function makeList(overrides: Partial<ExternalList> = {}): ExternalList {
     TargetCollectionId: null,
     ShowMissingItems: true,
     CollectionType: 'movies',
+    SourceScope: 'selected',
     SourceLibraryIds: [],
     PinnedItemIds: [],
     MaxItems: null,
@@ -194,6 +195,17 @@ test('extractTmdbListId extracts numeric IDs from raw numbers and TMDB URLs', ()
   assert.equal(extractTmdbListId('-10'), null)
   assert.equal(extractTmdbListId('https://www.themoviedb.org/movie/550'), null)
   assert.equal(extractTmdbListId('https://example.com/list/8254123'), null)
+})
+
+test('empty selected sources and all visible libraries stay distinct', () => {
+  for (const scope of ['selected', 'all_visible'] as const) {
+    const draft = createExternalListDraft(makeList({ SourceScope: scope, SourceLibraryIds: [] }))
+    const result = validateExternalListDraft({ ...draft, sourceUrl: 'linaspurinis/top-250-movies' })
+    assert.ok(result.ok)
+    assert.equal(result.payload.SourceScope, scope)
+    assert.equal(result.updatePayload.SourceScope, scope)
+    assert.deepEqual(result.updatePayload.SourceLibraryIds, [])
+  }
 })
 
 test('validateExternalListDraft validates name, source, maxItems, pinned IDs, and round-trips drafts', () => {

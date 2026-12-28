@@ -437,8 +437,10 @@ export default function ExternalListModal({
               <Field
                 label="限定来源物理媒体库"
                 hint={
-                  draft.sourceLibraryIds.length === 0
-                    ? '未限定来源：从全部有权限的物理媒体库中匹配榜单条目'
+                  draft.sourceScope === 'all_visible'
+                    ? '从全部有权限的物理媒体库中匹配榜单条目'
+                    : draft.sourceLibraryIds.length === 0
+                      ? '未选择来源库，不匹配任何本地条目'
                     : `已限定 ${draft.sourceLibraryIds.length} 个物理媒体库参与匹配`
                 }
               >
@@ -447,7 +449,9 @@ export default function ExternalListModal({
                   allLabel="全部有权限的物理媒体库"
                   value={draft.sourceLibraryIds}
                   disabled={saving}
-                  onChange={sourceLibraryIds => updateDraft({ sourceLibraryIds })}
+                  allSelected={draft.sourceScope === 'all_visible'}
+                  onSelectAll={() => updateDraft({ sourceScope: 'all_visible', sourceLibraryIds: [] })}
+                  onChange={sourceLibraryIds => updateDraft({ sourceScope: 'selected', sourceLibraryIds })}
                 />
               </Field>
             </div>

@@ -18,6 +18,8 @@ pub struct Model {
     pub source_group: Option<String>,
     pub date_created: DateTimeWithTimeZone,
     pub date_modified: Option<DateTimeWithTimeZone>,
+    #[sea_orm(column_type = "Text")]
+    pub grouping_mode: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -30,13 +30,14 @@ pub async fn create_pool(database_url: &str, max_connections: u32) -> DbResult<P
 }
 
 /// 运行所有待执行的数据库迁移
-/// 迁移文件位于 workspace 根目录的 migrations/ 目录
+/// 迁移文件位于 workspace 根目录的 migrations/pg19/ 目录
 /// 注意：此函数在运行时执行，不需要编译时数据库连接
 pub async fn run_migrations(pool: &PgPool) -> DbResult<()> {
     // Production images place migrations beside the process working directory,
     // while workspace test packages run with their own package directory as cwd.
-    let runtime_path = std::path::Path::new("./migrations");
-    let workspace_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
+    let runtime_path = std::path::Path::new("./migrations/pg19");
+    let workspace_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations/pg19");
     let migration_path = if tokio::fs::metadata(runtime_path)
         .await
         .is_ok_and(|m| m.is_dir())
@@ -48,6 +49,11 @@ pub async fn run_migrations(pool: &PgPool) -> DbResult<()> {
     let migrator = sqlx::migrate::Migrator::new(migration_path)
         .await
         .map_err(sqlx::Error::from)?;
+    if !migrator.iter().any(|m| m.version == 14) {
+        return Err(crate::DbError::ValidationError(
+            "Missing PG19 database baseline".into(),
+        ));
+    }
     migrator.run(pool).await.map_err(sqlx::Error::from)?;
     Ok(())
 }
@@ -182,7 +188,7 @@ pub async fn reset_public_schema(database_url: &str) -> DbResult<()> {
 pub enum LockFreeMaintenanceOp {
     AnalyzeMediaEntities,
     AnalyzeMediaVersions,
-    AnalyzePersonLibraryCredits,
+    AnalyzePersonCredits,
     AnalyzeImages,
     AnalyzeUserItemData,
     AnalyzeActivityLog,
@@ -196,7 +202,7 @@ impl LockFreeMaintenanceOp {
         match self {
             Self::AnalyzeMediaEntities => "ANALYZE media_entities",
             Self::AnalyzeMediaVersions => "ANALYZE media_versions",
-            Self::AnalyzePersonLibraryCredits => "ANALYZE person_library_credits",
+            Self::AnalyzePersonCredits => "ANALYZE person_credits",
             Self::AnalyzeImages => "ANALYZE images",
             Self::AnalyzeUserItemData => "ANALYZE user_item_data",
             Self::AnalyzeActivityLog => "ANALYZE activity_log",
@@ -217,7 +223,7 @@ impl LockFreeMaintenanceOp {
         match self {
             Self::AnalyzeMediaEntities => Some("media_entities"),
             Self::AnalyzeMediaVersions => Some("media_versions"),
-            Self::AnalyzePersonLibraryCredits => Some("person_library_credits"),
+            Self::AnalyzePersonCredits => Some("person_credits"),
             Self::AnalyzeImages => Some("images"),
             Self::AnalyzeUserItemData => Some("user_item_data"),
             Self::AnalyzeActivityLog => Some("activity_log"),
@@ -253,10 +259,7 @@ pub(crate) async fn execute_lock_free_maintenance(
 mod tests {
     use super::*;
     use crate::error::DbError;
-    use crate::repo::tasks::{TaskDefinition, get_by_id, upsert_definitions_tx};
     use futures_util::FutureExt;
-
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[tokio::test]
     async fn scheduled_task_test_pool_rejects_shared_and_template_databases() {
@@ -294,37 +297,5 @@ mod tests {
             // Validation must finish on the first poll, before DNS or TCP can block.
             assert!(assert_rejected(url).now_or_never().is_some(), "{url}");
         }
-    }
-
-    #[tokio::test]
-    #[ignore = "requires disposable linlang_ci_app_test PostgreSQL 18"]
-    async fn scheduled_task_test_pool_creates_isolated_session_temp_table() -> TestResult {
-        let url = std::env::var("TEST_DATABASE_URL")?;
-        let pool_a = scheduled_task_test_pool(&url).await?;
-        let pool_b = scheduled_task_test_pool(&url).await?;
-        let public = migrated_test_pool(2).await?;
-        let suffix = uuid::Uuid::new_v4();
-        let task = TaskDefinition {
-            id: Box::leak(format!("session-task-{suffix}").into_boxed_str()),
-            key: Box::leak(format!("session-key-{suffix}").into_boxed_str()),
-            name: "Session isolation",
-            description: "Visible only to the inserting session",
-            category: "Test",
-            triggers: serde_json::json!([]),
-        };
-        let tx = crate::begin_tx(&pool_a).await?;
-        upsert_definitions_tx(&tx, std::slice::from_ref(&task)).await?;
-        tx.commit().await?;
-        let row = get_by_id(&pool_a, task.id)
-            .await?
-            .ok_or("missing session task")?;
-        assert_eq!(row.key, task.key);
-        assert!(get_by_id(&pool_b, task.id).await?.is_none());
-        assert!(get_by_id(&public, task.id).await?.is_none());
-
-        pool_a.close().await;
-        pool_b.close().await;
-        public.close().await;
-        Ok(())
     }
 }

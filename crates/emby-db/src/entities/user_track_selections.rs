@@ -7,10 +7,8 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub user_id: Uuid,
-    #[sea_orm(primary_key, auto_increment = false, column_type = "Text")]
-    pub scope_type: String,
     #[sea_orm(primary_key, auto_increment = false)]
-    pub scope_id: i64,
+    pub version_id: i64,
     #[sea_orm(primary_key, auto_increment = false, column_type = "Text")]
     pub track_type: String,
     #[sea_orm(column_type = "JsonBinary")]
@@ -21,6 +19,14 @@ pub struct Model {
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
     #[sea_orm(
+        belongs_to = "super::media_versions::Entity",
+        from = "Column::VersionId",
+        to = "super::media_versions::Column::Id",
+        on_update = "NoAction",
+        on_delete = "Cascade"
+    )]
+    MediaVersions,
+    #[sea_orm(
         belongs_to = "super::users::Entity",
         from = "Column::UserId",
         to = "super::users::Column::Id",
@@ -28,6 +34,12 @@ pub enum Relation {
         on_delete = "Cascade"
     )]
     Users,
+}
+
+impl Related<super::media_versions::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::MediaVersions.def()
+    }
 }
 
 impl Related<super::users::Entity> for Entity {

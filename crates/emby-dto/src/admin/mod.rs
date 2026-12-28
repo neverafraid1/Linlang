@@ -172,6 +172,7 @@ fn export_bindings() -> Result<(), Box<dyn std::error::Error>> {
         VirtualLibraryTemplatesResponse,
         ExternalListProviderDto,
         ExternalListOutputModeDto,
+        ExternalListSourceScopeDto,
         ExternalListDto,
         ExternalListListResponse,
         CreateExternalListRequest,

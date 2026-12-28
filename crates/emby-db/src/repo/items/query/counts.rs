@@ -1,13 +1,12 @@
-//! Search window totals, compact library rollups and exact live aggregates.
-use super::{ItemQuery, QueryPlan, has_extra_filters};
+//! Search window totals, exact live aggregates.
+use super::{ItemQuery, QueryPlan};
 use crate::error::DbResult;
 use crate::{
-    entities::library_item_counts::Column as CountCol,
     orm::{fetch_optional_value, orm_err},
-    repo::items::{counts::compact_library_counts, derived_total_from_page},
+    repo::items::derived_total_from_page,
 };
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, DbErr,
+    DatabaseConnection, DbErr,
     sea_query::{Asterisk, Expr, Func},
 };
 
@@ -17,52 +16,6 @@ pub(super) fn should_use_window_total_count(q: &ItemQuery, effective_limit: Opti
         && q.name_contains
             .as_deref()
             .is_some_and(|term| !term.trim().is_empty())
-}
-
-/// Returns the item type when a query exactly matches the compact per-library
-/// count read model. Keep this deliberately narrow: every other ItemQuery
-/// filter must use the live aggregate so Emby response counts stay exact.
-pub(in crate::repo::items) fn compact_library_total_type(q: &ItemQuery) -> Option<&str> {
-    let has_library_scope = q.library_id.is_some()
-        || q.library_ids
-            .as_deref()
-            .is_some_and(|library_ids| !library_ids.is_empty());
-    let item_type = match (q.item_type.as_deref(), q.item_types.as_deref()) {
-        (Some(single), None) => single,
-        (None, Some([single])) => single.as_str(),
-        (Some(single), Some([only])) if single == only => single,
-        _ => return None,
-    };
-    if !has_library_scope
-        || !q.collapse_media_versions
-        || q.force_empty
-        || q.series_id.is_some()
-        || q.season_id.is_some()
-        || q.parent_index_number.is_some()
-        || q.exclude_item_types.is_some()
-        || q.parental_rating_limit.is_some()
-        || q.is_folder == Some(true)
-        || q.policy_blocked_tags.is_some()
-        || has_extra_filters(q)
-    {
-        return None;
-    }
-
-    matches!(item_type, "Movie" | "Episode").then_some(item_type)
-}
-
-async fn count_compact_library_items(
-    db: &DatabaseConnection,
-    q: &ItemQuery,
-    item_type: &str,
-    min_expected: i64,
-) -> DbResult<Option<i64>> {
-    let mut query = compact_library_counts(q.library_id, q.library_ids.as_deref());
-    query.and_where(CountCol::ItemType.eq(item_type));
-    Ok(fetch_optional_value::<(String, i64)>(db, &query)
-        .await?
-        .map(|(_, total)| total)
-        .filter(|&n| n >= min_expected))
 }
 
 async fn live_count(db: &DatabaseConnection, plan: &QueryPlan<'_>) -> DbResult<i64> {
@@ -93,11 +46,6 @@ pub(super) async fn total_count(
         // Empty first page. Past-the-end pages still need a live count.
         0
     } else if let Some(total) = derived_total_from_page(plan.start, plan.limit, rows) {
-        total
-    } else if let Some(kind) = compact_library_total_type(q)
-        && let Some(total) =
-            count_compact_library_items(db, q, kind, plan.start.saturating_add(rows as i64)).await?
-    {
         total
     } else {
         live_count(db, plan).await?

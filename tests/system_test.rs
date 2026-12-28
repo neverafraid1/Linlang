@@ -669,7 +669,7 @@ async fn test_advanced_performance_configuration_roundtrip_and_validation() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL 18"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn b15_protocol_methods_errors_and_websocket_aliases_are_stable() {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;

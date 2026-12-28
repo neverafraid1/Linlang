@@ -349,12 +349,12 @@ struct AddToPlaylistInfoQuery {
 }
 
 fn add_to_playlist_info(
-    requested_keys: &[String],
-    existing_keys: &std::collections::HashSet<String>,
+    requested_keys: &[i64],
+    existing_keys: &std::collections::HashSet<i64>,
 ) -> Value {
     let contains_duplicates = requested_keys
         .iter()
-        .any(|data_key| existing_keys.contains(data_key));
+        .any(|content_id| existing_keys.contains(content_id));
     json!({
         "ContainsDuplicates": contains_duplicates,
         "ItemCount": requested_keys.len(),
@@ -401,9 +401,9 @@ mod tests {
 
     #[test]
     fn add_to_playlist_info_matches_emby_duplicate_and_count_rules() {
-        let first = "movie:tmdb:27205".to_string();
-        let second = "movie:tmdb:157336".to_string();
-        let existing = HashSet::from([first.clone()]);
+        let first = 101;
+        let second = 102;
+        let existing = HashSet::from([first]);
 
         assert_eq!(
             add_to_playlist_info(std::slice::from_ref(&first), &existing),

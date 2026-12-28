@@ -6,10 +6,12 @@
 
 Linlang 是 Rust 2024 工作区：`emby-core` 负责配置和共享状态，`emby-dto` 定义 API 类型，
 `emby-db` 封装 PostgreSQL，`emby-api` 提供 Axum 路由；扫描、元数据、媒体处理和服务入口
-分别位于 `crates/` 下的对应 crate。集成测试在 `tests/`，数据库迁移在 `migrations/`。
+分别位于 `crates/` 下的对应 crate。集成测试在 `tests/`，数据库迁移在 `migrations/pg19/`。
 
 管理端使用 React、TypeScript 和 Vite，源码位于 `admin-ui/src/`。Docker 定义在 `docker/`，
 使用与运维专题文档位于 `docs/`。
+
+[数据库设计评审](database/README.md)包含 42 张基线表的逐表分析、目标数据字典和独立空库验证脚本。应用只加载 [PG19 空库基线](../migrations/pg19/014_media_catalog.sql)及其后续迁移。旧库处理见[建库边界](guide/postgresql-19.md)。
 
 ```text
 Emby 客户端或 Web 管理端
@@ -24,7 +26,7 @@ PostgreSQL Redis  扫描/元数据/FFmpeg
 
 ## 本地环境
 
-使用仓库固定的 Rust 工具链，并安装 Node.js LTS、npm、PostgreSQL 和 FFmpeg 开发库。先启动
+使用仓库固定的 Rust 工具链，并安装 Node.js LTS、npm、PostgreSQL 19 和 FFmpeg 开发库。先启动
 开发数据库和 Redis：
 
 ```sh
@@ -54,11 +56,21 @@ npm run dev
 ```sh
 cargo fmt --all -- --check
 cargo check --workspace --all-targets --locked
-cargo clippy --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+python3 scripts/check-arch-boundaries.py
+python3 scripts/check-runtime-guards.py
 cargo test --workspace --exclude emby-integration-tests --locked
 
-DATABASE_URL=postgres://linlang:password@localhost:5432/linlang_test \
-  cargo test --package emby-integration-tests -- --include-ignored
+# 仅在隔离开发实例中执行。建库失败时退出，避免复用已有库。
+(
+  set -eu
+  db=linlang_ci_integration_test
+  docker compose -f docker/docker-compose.dev.yml exec -T db createdb -U linlang "$db"
+  trap 'docker compose -f docker/docker-compose.dev.yml exec -T db dropdb -U linlang "$db"' EXIT
+  export DATABASE_URL="postgres://linlang:password@localhost:5432/$db"
+  export TEST_DATABASE_URL="$DATABASE_URL"
+  cargo test --package emby-integration-tests --locked -- --include-ignored --test-threads=1
+)
 ```
 
 管理端使用 `npm run build` 同时进行 TypeScript 检查。变更公开 API 时，还应针对真实 Emby

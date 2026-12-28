@@ -1,7 +1,7 @@
 use sea_orm::{
     ActiveValue::{NotSet, Set},
     ColumnTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait, ExprTrait,
-    FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Select, TransactionTrait,
+    QueryFilter, QuerySelect, TransactionTrait,
     sea_query::{Expr, Query},
 };
 
@@ -11,11 +11,11 @@ use crate::entities::{
     media_presentations::{self, Column as PresCol, Entity as Presentations},
     media_versions::{self, Column as VerCol, Entity as MediaVersions},
 };
-use crate::orm::{fetch_optional, fetch_optional_value, orm_db, orm_err};
-use crate::repo::items::version_locks::{
-    lock_source_group, lock_versions_ordered_mixed, pin_library_key_share,
-    required_entity_id_for_version_tx,
-};
+use crate::orm::{fetch_optional_value, orm_db, orm_err};
+use crate::projections::media_item::Catalog;
+use crate::repo::items::provider_bindings::{self, ProviderSource};
+use crate::repo::items::version_locks::{self as locks, lock_source_group, pin_library_key_share};
+use emby_core::media_name::{is_movie_segment, movie_release_signature};
 
 pub(super) fn parent_versions(row: &MediaItemInsert) -> Vec<i64> {
     [row.parent_id, row.series_id, row.season_id]
@@ -31,33 +31,81 @@ pub(super) fn series_version(row: &MediaItemInsert) -> Option<i64> {
     }
 }
 
-pub(super) fn series_provider_query(series_id: i64) -> Select<MediaEntities> {
-    let entity = Query::select()
-        .column(VerCol::EntityId)
-        .from(MediaVersions)
-        .and_where(VerCol::Id.eq(series_id))
+pub(super) async fn series_providers(
+    tx: &DatabaseTransaction,
+    id: Option<i64>,
+) -> DbResult<Option<JsonValue>> {
+    let Some(id) = id else { return Ok(None) };
+    let query = Query::select()
+        .column(Catalog::ProviderIds)
+        .from(Catalog::Table)
+        .and_where(Expr::col(EntCol::Id).in_subquery(version_entity(id)))
         .take();
-    MediaEntities::find()
-        .select_only()
-        .column(EntCol::ProviderIds)
-        .filter(EntCol::Id.in_subquery(entity))
+    fetch_optional_value(tx, &query).await
 }
 
-/// Call after locking all referenced parent versions. The series cannot move
-/// between reading its entity ID and taking the entity lock.
-pub(super) async fn locked_series_providers(
+/// Resolve only public version IDs here. Library roots are represented by
+/// library_id and are never stored as a self-reference to a catalog item.
+pub(super) struct Parents {
+    pub browse: Option<i64>,
+    pub tv: Option<i64>,
+    pub kind: Option<&'static str>,
+}
+
+pub(super) async fn resolve_parents(
     tx: &DatabaseTransaction,
-    row: &MediaItemInsert,
-) -> DbResult<Option<JsonValue>> {
-    let Some(series_id) = series_version(row) else {
-        return Ok(None);
+    library: i64,
+    item_type: &str,
+    parent: Option<i64>,
+    series: Option<i64>,
+    season: Option<i64>,
+) -> DbResult<Parents> {
+    let parent = parent.filter(|&id| id != library);
+    let ids: Vec<_> = [parent, series, season].into_iter().flatten().collect();
+    if ids.is_empty() {
+        return Ok(Parents {
+            browse: None,
+            tv: None,
+            kind: None,
+        });
+    }
+    let query = Query::select()
+        .column((MediaVersions, VerCol::Id))
+        .columns([EntCol::Id, EntCol::Type, EntCol::TvParentId].map(|col| (MediaEntities, col)))
+        .from(MediaVersions)
+        .inner_join(
+            MediaEntities,
+            Expr::col((MediaEntities, EntCol::Id)).equals((MediaVersions, VerCol::EntityId)),
+        )
+        .and_where(VerCol::LibraryId.eq(library))
+        .and_where(col_eq_any(VerCol::Id, ids))
+        .take();
+    let rows: Vec<(i64, i64, String, Option<i64>)> = fetch_values(tx, &query).await?;
+    let owner = |id: i64| {
+        rows.iter().find(|r| r.0 == id).ok_or_else(|| {
+            DbError::ValidationError(format!("Parent {id} is outside library {library}"))
+        })
     };
-    series_provider_query(series_id)
-        .lock_shared()
-        .into_tuple::<JsonValue>()
-        .one(tx)
-        .await
-        .map_err(orm_err)
+    let show = series.map(owner).transpose()?;
+    let season = season.map(owner).transpose()?;
+    if show.is_some_and(|r| r.2 != "Series" || !matches!(item_type, "Season" | "Episode"))
+        || season.is_some_and(|r| {
+            r.2 != "Season" || item_type != "Episode" || show.is_some_and(|s| r.3 != Some(s.1))
+        })
+    {
+        return Err(DbError::ValidationError("Inconsistent TV parents".into()));
+    }
+    let tv = season.or(show);
+    let browse = parent
+        .map(owner)
+        .transpose()?
+        .map(|r| r.1)
+        .filter(|&id| tv.is_none_or(|t| t.1 != id));
+    Ok(Parents {
+        browse,
+        tv: tv.map(|r| r.1),
+        kind: tv.map(|_| if season.is_some() { "Season" } else { "Series" }),
+    })
 }
 
 pub(super) fn insert_keys(
@@ -65,19 +113,14 @@ pub(super) fn insert_keys(
     provider_ids: &JsonValue,
     series_providers: Option<&JsonValue>,
 ) -> EntityUserDataKeys {
-    let mut keys = user_data_key::derive_entity_user_data_keys(
+    user_data_key::derive_entity_user_data_keys(
         0,
         &row.item_type,
         provider_ids,
         series_providers,
         row.parent_index_number,
         row.index_number,
-    );
-    // The BEFORE INSERT trigger fills in the real entity ID for fallback keys.
-    if user_data_key::is_entity_fallback_key(&keys.canonical_key) {
-        keys.canonical_key.clear();
-    }
-    keys
+    )
 }
 
 pub async fn insert(pool: &PgPool, row: &MediaItemInsert) -> DbResult<i64> {
@@ -116,89 +159,79 @@ async fn insert_or_replace(
         .filter(|s| !s.is_empty());
     let parents = parent_versions(row);
     let extracted = extract_insert_fields(row);
-    if group.is_none() && replace_id.is_none() && parents.is_empty() {
-        let inserted = insert_independent(db, row, &extracted).await?;
-        return Ok((
-            inserted.id,
-            inserted.entity_id,
-            true,
-            DeletedMediaCleanup::default(),
-        ));
-    }
-
-    loop {
+    let bindings = provider_bindings::provider_pairs(&row.provider_ids)?;
+    for _ in 0..4 {
         let tx = db.begin().await.map_err(orm_err)?;
         if let Some(group) = group {
             lock_source_group(&tx, row.library_id, &row.item_type, group).await?;
         }
-        let deletion = if let Some(id) = replace_id {
-            pin_version_libraries(&tx, &[id], Some(row.library_id)).await?;
-            lock_deletion_versions(&tx, &[id], None, &parents).await?
+        locks::lock_provider_identities(&tx, row.library_id, &row.item_type, &bindings).await?;
+        let observed = series_providers(&tx, series_version(row)).await?;
+        let aliases = insert_keys(row, &row.provider_ids, observed.as_ref());
+        let scopes: Vec<_> = aliases
+            .confirmed()
+            .filter_map(user_data_key::cross_library_key_lock_scope)
+            .collect();
+        lock_udk_scopes_advisory_orm(&tx, &scopes).await?;
+        let to_replace = replace_id.as_slice();
+        if replace_id.is_some() {
+            pin_version_libraries(&tx, to_replace, Some(row.library_id)).await?;
         } else {
             pin_library_key_share(&tx, row.library_id).await?;
-            lock_versions_ordered_mixed(&tx, &[], &parents).await?;
-            LockedDeletion::default()
-        };
-
+        }
+        let destination = insert_destination(&tx, row, group, replace_id).await?;
+        let versions = locks::lock_catalog(
+            &tx,
+            to_replace,
+            &parents,
+            destination.map(|x| x.entity).as_slice(),
+            destination.and_then(|x| x.group).as_slice(),
+        )
+        .await?;
+        if destination != insert_destination(&tx, row, group, replace_id).await?
+            || observed != series_providers(&tx, series_version(row)).await?
+        {
+            tx.rollback().await.map_err(orm_err)?;
+            continue;
+        }
+        let deletion = LockedDeletion::from_versions(versions, to_replace, None);
         if let Some(id) = replace_id
             && deletion.targets.is_empty()
         {
             return Err(DbError::NotFound(format!("Item {id} not found")));
         }
-
-        // Lock the union of old and new presentations, then their entities.
-        // The source group can disappear while waiting for a concurrent delete.
-        let destination = insert_destination(&tx, row, group, replace_id).await?;
-        let mut entities = Vec::new();
-        if let Some((_, id)) = destination {
-            entities.push(id);
-        } else if replace_id.is_some()
-            && let Some(series_id) = series_version(row)
-        {
-            entities.push(required_entity_id_for_version_tx(&tx, series_id).await?);
-        }
-        let presentations = destination.map(|(id, _)| id);
-        if !deletion.lock_parents(&tx, presentations, entities).await?
-            || destination != insert_destination(&tx, row, group, replace_id).await?
-        {
-            tx.rollback().await.map_err(orm_err)?;
-            continue;
-        }
-
         let cleanup = deletion.execute(&tx).await?;
         let (id, entity_id, created) = match destination {
-            Some((presentation_id, entity_id)) => {
-                let id = insert_version(
+            Some(target) => {
+                let mode = InsertMode::Scan(group);
+                let id = match target.group {
+                    Some(presentation) => {
+                        insert_version(&tx, row, &extracted, mode, presentation, target.entity)
+                            .await?
+                    }
+                    None => insert_singleton(&tx, row, &extracted, mode, target.entity).await?,
+                };
+                (id, target.entity, false)
+            }
+            None => {
+                let (id, entity_id) = insert_new_entity(
                     &tx,
                     row,
                     &extracted,
+                    &row.provider_ids,
+                    &aliases,
                     InsertMode::Scan(group),
-                    presentation_id,
-                    entity_id,
                 )
                 .await?;
-                (id, entity_id, false)
-            }
-            None => {
-                let series = locked_series_providers(&tx, row).await?;
-                let (id, entity_id) =
-                    insert_scanned_entity(&tx, row, &extracted, group, series.as_ref()).await?;
                 (id, entity_id, true)
             }
         };
         tx.commit().await.map_err(orm_err)?;
         return Ok((id, entity_id, created, cleanup));
     }
-}
-
-fn scanned_key(row: &MediaItemInsert, series: Option<&JsonValue>) -> String {
-    user_data_key::derive_entity_user_data_key_for_insert(
-        &row.item_type,
-        &row.provider_ids,
-        series,
-        row.parent_index_number,
-        row.index_number,
-    )
+    Err(DbError::Conflict(
+        "Version ownership changed while inserting".into(),
+    ))
 }
 
 fn insert_search_keys(
@@ -213,138 +246,30 @@ fn insert_search_keys(
     )
 }
 
-#[derive(FromQueryResult)]
-struct InsertedVersion {
-    id: i64,
-    entity_id: i64,
+#[derive(PartialEq, Eq, Clone, Copy)]
+struct Destination {
+    entity: i64,
+    group: Option<i64>,
 }
 
-/// The library pin gates all three writes. An empty key lets the entity's
-/// BEFORE INSERT trigger use NEW.id. The version trigger selects the primary.
-async fn insert_independent(
-    db: &DatabaseConnection,
-    row: &MediaItemInsert,
-    extracted: &ExtractedInsertFields,
-) -> DbResult<InsertedVersion> {
-    let (search_text, pinyin_sort_name) = insert_search_keys(row, extracted);
-    // arch-guard: allow-raw-sql(PostgreSQL writable CTE pins the library and publishes the independent scan in one statement)
-    let stmt = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        r#"WITH pinned AS (
-               SELECT id FROM libraries WHERE id = $1 FOR KEY SHARE
-           ), entity AS (
-               INSERT INTO media_entities (
-                   library_id, name, original_title, sort_name, type,
-                   index_number, parent_index_number, production_year, community_rating,
-                   official_rating, date_created, date_modified, premiere_date, end_date,
-                   is_folder, overview, tagline, provider_ids, image_tags, backdrop_image_tags,
-                   people, genres, studios, tags, external_urls, remote_trailers, locked_fields,
-                   extra_data, search_text, pinyin_sort_name, is_locked,
-                   tmdb_collection_id, tmdb_collection_name, user_data_key
-               )
-               SELECT id, $2, $3, $4, $5,
-                      $6, $7, $8, $9,
-                      $10, $11, $12, $13, $14,
-                      $15, $16, $17, $18, $19, $20,
-                      $21, $22, $23, $24, $25, $26, $27,
-                      $28, $29, $30, $31, $32, $33, $34
-                 FROM pinned
-               RETURNING id
-           ), presentation AS (
-               INSERT INTO media_presentations (entity_id, library_id, date_created, date_modified)
-               SELECT id, $1, $11, $12 FROM entity
-               RETURNING id, entity_id
-           ), version AS (
-               INSERT INTO media_versions (
-                   entity_id, presentation_id, library_id, entity_type, date_created, date_modified,
-                   path, is_synthetic, run_time_ticks, video_codec, audio_codec, width, height,
-                   average_frame_rate, container, size, media_sources, media_streams, chapters,
-                   extra_data, strm_target, intro_start_ticks, intro_end_ticks, credits_start_ticks
-               )
-               SELECT entity_id, id, $1, $5, $11, $12,
-                      $35, $36, $37, $38, $39, $40, $41,
-                      $42, $43, $44, $45, $46, $47,
-                      $48, $49, $50, $51, $52
-                 FROM presentation
-               RETURNING id, entity_id
-           ) SELECT id, entity_id FROM version"#,
-        [
-            row.library_id.into(),
-            row.name.clone().into(),
-            row.original_title.clone().into(),
-            row.sort_name.clone().into(),
-            row.item_type.clone().into(),
-            row.index_number.into(),
-            row.parent_index_number.into(),
-            row.production_year.into(),
-            normalized_community_rating(row.community_rating).into(),
-            row.official_rating.clone().into(),
-            row.date_created.into(),
-            row.date_modified.into(),
-            row.premiere_date.into(),
-            row.end_date.into(),
-            row.is_folder.into(),
-            row.overview.clone().into(),
-            row.tagline.clone().into(),
-            row.provider_ids.clone().into(),
-            row.image_tags.clone().into(),
-            row.backdrop_image_tags.clone().into(),
-            row.people.clone().into(),
-            row.genres.clone().into(),
-            row.studios.clone().into(),
-            row.tags.clone().into(),
-            row.external_urls.clone().into(),
-            row.remote_trailers.clone().into(),
-            row.locked_fields.clone().into(),
-            extracted.entity_extra_data.clone().into(),
-            search_text.into(),
-            pinyin_sort_name.into(),
-            extracted.is_locked.into(),
-            extracted.tmdb_collection_id.clone().into(),
-            extracted.tmdb_collection_name.clone().into(),
-            scanned_key(row, None).into(),
-            row.path.clone().into(),
-            row.is_synthetic.into(),
-            row.run_time_ticks.into(),
-            row.video_codec.clone().into(),
-            row.audio_codec.clone().into(),
-            row.width.into(),
-            row.height.into(),
-            row.average_frame_rate.into(),
-            row.container.clone().into(),
-            row.size.into(),
-            row.media_sources.clone().into(),
-            row.media_streams.clone().into(),
-            row.chapters.clone().into(),
-            extracted.version_extra_data.clone().into(),
-            extracted.strm_target.clone().into(),
-            extracted.intro_start_ticks.into(),
-            extracted.intro_end_ticks.into(),
-            extracted.credits_start_ticks.into(),
-        ],
-    );
-    fetch_optional(db, stmt)
-        .await?
-        .ok_or_else(|| DbError::NotFound(format!("Library {} not found", row.library_id)))
-}
-
-async fn insert_scanned_entity(
-    tx: &DatabaseTransaction,
-    row: &MediaItemInsert,
-    extracted: &ExtractedInsertFields,
-    group: Option<&str>,
-    series: Option<&JsonValue>,
-) -> DbResult<(i64, i64)> {
-    let key = scanned_key(row, series);
-    insert_new_entity(
-        tx,
-        row,
-        extracted,
-        &row.provider_ids,
-        &key,
-        InsertMode::Scan(group),
-    )
-    .await
+fn same_release(row: &MediaItemInsert, existing: &str, path: Option<&str>) -> bool {
+    let (incoming, year) = movie_release_signature(&row.name);
+    if incoming.is_empty() {
+        return false;
+    }
+    let matches = |title: &str| {
+        let (name, released) = movie_release_signature(title);
+        name == incoming
+            && year
+                .or(row.production_year)
+                .zip(released)
+                .is_none_or(|(a, b)| a == b)
+    };
+    // A scrape may have translated the title since the first file arrived.
+    matches(existing)
+        || path
+            .and_then(|path| Path::new(path).file_stem()?.to_str())
+            .is_some_and(matches)
 }
 
 async fn insert_destination(
@@ -352,36 +277,120 @@ async fn insert_destination(
     row: &MediaItemInsert,
     group: Option<&str>,
     replace_id: Option<i64>,
-) -> DbResult<Option<(i64, i64)>> {
-    let Some(group) = group else {
-        return Ok(None);
-    };
-    // A singleton presentation removed by this replacement cannot be reused.
-    let mut destination = Presentations::find()
-        .select_only()
-        .columns([PresCol::Id, PresCol::EntityId])
-        .inner_join(MediaEntities)
-        .filter(PresCol::LibraryId.eq(row.library_id))
-        .filter(PresCol::SourceGroup.eq(group))
-        .filter(EntCol::Type.eq(row.item_type.as_str()));
-    if let Some(id) = replace_id {
-        let siblings = Query::select()
+) -> DbResult<Option<Destination>> {
+    let trusted = user_data_key::trusted_provider_pairs_from_json(&row.provider_ids);
+    let owner = provider_bindings::matching_provider_owner(
+        tx,
+        row.library_id,
+        &row.item_type,
+        ProviderSource::Incoming {
+            series_id: row.series_id,
+        },
+        &trusted,
+    )
+    .await?;
+    // A confirmed local identity may own several groups. Never infer that
+    // every file in its directory belongs to the same group.
+    let mut target = owner.map(|entity| Destination {
+        entity,
+        group: None,
+    });
+    if let (Some(id), Some(entity)) = (replace_id, owner) {
+        let other = MediaVersions::find()
+            .select_only()
             .column(VerCol::Id)
-            .from(MediaVersions)
-            .and_where(
-                Expr::col((MediaVersions, VerCol::PresentationId))
-                    .equals((Presentations, PresCol::Id)),
-            )
-            .and_where(VerCol::Id.ne(id))
-            .take();
-        destination = destination.filter(Expr::exists(siblings));
+            .filter(VerCol::EntityId.eq(entity))
+            .filter(VerCol::Id.ne(id))
+            .into_tuple::<i64>()
+            .one(tx)
+            .await
+            .map_err(orm_err)?;
+        if other.is_none() {
+            // Deleting the last version also removes its entity.
+            return Ok(None);
+        }
     }
-    destination
-        .order_by_asc(PresCol::Id)
-        .into_tuple::<(i64, i64)>()
-        .one(tx)
-        .await
-        .map_err(orm_err)
+    let Some(group) = group else {
+        return Ok(target);
+    };
+    let episode = row.item_type == "Episode";
+    if !episode
+        && row
+            .path
+            .as_deref()
+            .and_then(|p| Path::new(p).file_stem()?.to_str())
+            .is_some_and(is_movie_segment)
+    {
+        return Ok(target);
+    }
+    let mut query = Query::select();
+    query
+        .columns([PresCol::Id, PresCol::EntityId].map(|col| (Presentations, col)))
+        .column((Catalog::Table, EntCol::Name))
+        .column((MediaVersions, VerCol::Path))
+        .from(Presentations)
+        .inner_join(
+            Catalog::Table,
+            Expr::col((Presentations, PresCol::EntityId)).equals((Catalog::Table, EntCol::Id)),
+        )
+        .inner_join(
+            MediaVersions,
+            Expr::col((MediaVersions, VerCol::PresentationId)).equals((Presentations, PresCol::Id)),
+        )
+        .and_where(PresCol::LibraryId.eq(row.library_id))
+        .and_where(PresCol::GroupingMode.eq("auto"))
+        .and_where(PresCol::SourceGroup.eq(group))
+        .and_where(Expr::col((Catalog::Table, EntCol::Type)).eq(row.item_type.as_str()));
+    if let Some(id) = replace_id {
+        query.and_where(VerCol::Id.ne(id));
+    }
+    if let Some(id) = owner {
+        query.and_where(PresCol::EntityId.eq(id));
+    } else if !trusted.is_empty() {
+        // Unmatched new evidence must not disappear in an old group.
+        return Ok(None);
+    }
+    if let Some(year) = row.production_year {
+        let year_col = Expr::col((Catalog::Table, EntCol::ProductionYear));
+        query.and_where(year_col.clone().is_null().or(year_col.eq(year)));
+    }
+    if episode {
+        let (Some(number), Some(parent)) = (row.index_number, row.season_id.or(row.series_id))
+        else {
+            return Ok(target);
+        };
+        query
+            .and_where(
+                Expr::col((Catalog::Table, EntCol::TvParentId)).in_subquery(version_entity(parent)),
+            )
+            .and_where(Expr::col((Catalog::Table, EntCol::IndexNumber)).eq(number));
+        if let Some(season) = row.parent_index_number {
+            query.and_where(Expr::col((Catalog::Table, Catalog::ParentIndexNumber)).eq(season));
+        } else if row.season_id.is_none() {
+            return Ok(target);
+        }
+    }
+    let rows = fetch_values::<(i64, i64, String, Option<String>)>(tx, &query).await?;
+    for (id, entity, title, path) in rows {
+        if !episode && owner.is_none() && !same_release(row, &title, path.as_deref()) {
+            continue;
+        }
+        if target
+            .and_then(|t| t.group)
+            .is_some_and(|previous| previous != id)
+        {
+            // Multiple compatible groups have no unambiguous winner.
+            return Ok(owner.map(|entity| Destination {
+                entity,
+                group: None,
+            }));
+        }
+        target = Some(Destination {
+            entity,
+            group: Some(id),
+        });
+    }
+    Ok(target)
 }
 
 #[derive(Clone, Copy)]
@@ -404,20 +413,30 @@ pub(super) async fn insert_new_entity(
     row: &MediaItemInsert,
     extracted: &ExtractedInsertFields,
     provider_ids: &JsonValue,
-    user_data_key: &str,
+    aliases: &EntityUserDataKeys,
     mode: InsertMode<'_>,
 ) -> DbResult<(i64, i64)> {
     let (search_text, pinyin_sort_name) = insert_search_keys(row, extracted);
+    let parents = resolve_parents(
+        tx,
+        row.library_id,
+        &row.item_type,
+        row.parent_id,
+        row.series_id,
+        row.season_id,
+    )
+    .await?;
+    let content_id = user_data_key::for_insert(tx, &row.item_type, aliases).await?;
     let entity_id = MediaEntities::insert(media_entities::ActiveModel {
         name: Set(row.name.clone()),
         original_title: Set(row.original_title.clone()),
         sort_name: Set(row.sort_name.clone()),
         r#type: Set(row.item_type.clone()),
-        parent_id: Set(row.parent_id),
-        series_id: Set(row.series_id),
-        season_id: Set(row.season_id),
+        browse_parent_id: Set(parents.browse),
+        tv_parent_id: Set(parents.tv),
+        tv_parent_type: Set(parents.kind.map(str::to_owned)),
         index_number: Set(row.index_number),
-        parent_index_number: Set(row.parent_index_number),
+        observed_season_number: Set(row.parent_index_number),
         production_year: Set(row.production_year),
         community_rating: Set(normalized_community_rating(row.community_rating)),
         official_rating: Set(row.official_rating.clone()),
@@ -429,10 +448,6 @@ pub(super) async fn insert_new_entity(
         library_id: Set(row.library_id),
         overview: Set(row.overview.clone()),
         tagline: Set(row.tagline.clone()),
-        provider_ids: Set(provider_ids.clone()),
-        image_tags: Set(row.image_tags.clone()),
-        backdrop_image_tags: Set(row.backdrop_image_tags.clone()),
-        people: Set(row.people.clone()),
         genres: Set(row.genres.clone()),
         studios: Set(row.studios.clone()),
         tags: Set(row.tags.clone()),
@@ -445,13 +460,17 @@ pub(super) async fn insert_new_entity(
         is_locked: Set(extracted.is_locked),
         tmdb_collection_id: Set(extracted.tmdb_collection_id.clone()),
         tmdb_collection_name: Set(extracted.tmdb_collection_name.clone()),
-        user_data_key: Set(user_data_key.to_owned()),
+        content_id: Set(content_id),
         ..Default::default()
     })
     .exec(tx)
     .await
     .map_err(orm_err)?
     .last_insert_id;
+    let bindings = provider_bindings::provider_pairs(provider_ids)?;
+    provider_bindings::insert_bindings(tx, entity_id, row.library_id, &row.item_type, bindings)
+        .await?;
+    crate::repo::people::replace_credits(tx, entity_id, &row.people).await?;
     let version_id = insert_singleton(tx, row, extracted, mode, entity_id).await?;
     Ok((version_id, entity_id))
 }
@@ -521,12 +540,10 @@ async fn insert_version(
         media_streams: Set(row.media_streams.clone()),
         chapters: Set(row.chapters.clone()),
         extra_data: Set(extracted.version_extra_data.clone()),
-        source_group: Set(mode.source_group().map(str::to_owned)),
         strm_target: Set(extracted.strm_target.clone()),
         intro_start_ticks: Set(extracted.intro_start_ticks),
         intro_end_ticks: Set(extracted.intro_end_ticks),
         credits_start_ticks: Set(extracted.credits_start_ticks),
-        ..Default::default()
     };
     Ok(MediaVersions::insert(version)
         .exec(tx)

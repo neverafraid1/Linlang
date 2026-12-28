@@ -28,14 +28,10 @@ async fn insert_show(pool: &PgPool, library: i64) -> Result<Show> {
     show.production_year = Some(2024);
     show.provider_ids = json!({"Tmdb": tmdb});
     let series = items::insert(pool, &show).await?;
-    // Plain item insertion stores the JSON. Scanner reconciliation also indexes the identity.
-    sqlx::query("INSERT INTO media_entity_provider_ids (entity_id, library_id, media_type, provider, external_id)
-        SELECT entity_id, library_id, 'Series', 'tmdb', $1 FROM media_versions WHERE id = $2")
-        .bind(&tmdb).bind(series).execute(pool).await?;
-
     let mut folder = empty_media_insert("Season 1".into(), "Season", library);
     folder.is_folder = true;
     folder.is_synthetic = true;
+    folder.path = None;
     folder.series_id = Some(series);
     folder.parent_id = Some(series);
     folder.index_number = Some(1);
@@ -159,7 +155,26 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
         items::cover_candidates(&pool, &[first]).await?[0].entity_id,
         full.entity_id
     );
-    assert!(!items::user_data_keys_for_versions(&pool, &[first]).await?[&first].is_empty());
+    assert!(items::content_ids_for_versions(&pool, &[first]).await?[&first] > 0);
+
+    let shared = insert_test_library(&pool, "Other mount", "movies").await;
+    let mut copy = empty_media_insert("Shared file".into(), "Movie", shared);
+    copy.path = Some(path.clone());
+    let other = items::insert(&pool, &copy).await?;
+    assert!(matches!(
+        items::get_by_path(&pool, &path).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    for (owner, version) in [(library, first), (shared, other)] {
+        assert_eq!(
+            items::get_by_path_in_library(&pool, owner, &path)
+                .await?
+                .unwrap()
+                .id,
+            version
+        );
+    }
+    emby_db::repo::libraries::delete(&pool, shared).await?;
 
     // A backdated insert must follow the first version in the preview sweep.
     movie.date_created -= chrono::Duration::days(1);
@@ -383,7 +398,7 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
     )));
 
     sqlx::query(
-        "UPDATE media_entities SET parent_id = $1, is_locked = TRUE WHERE primary_version_id = $2",
+        "UPDATE media_entities SET browse_parent_id = (SELECT entity_id FROM media_versions WHERE id=$1), is_locked = TRUE WHERE primary_version_id = $2",
     )
     .bind(season)
     .bind(series)
@@ -417,8 +432,11 @@ async fn assert_genres_plan(pool: &PgPool, library: i64) -> Result<()> {
     let mut tx = pool.begin().await?;
     // Give the planner a realistic population of nonmatching rows even on an empty test DB.
     sqlx::query(
-        "INSERT INTO media_entities (library_id, type, name)
-        SELECT $1, 'Movie', 'Other ' || n FROM generate_series(1, 3000) n",
+        "WITH content AS (
+           INSERT INTO content_identities (type) SELECT 'Movie' FROM generate_series(1,3000) RETURNING id
+         )
+         INSERT INTO media_entities (library_id, type, name, content_id)
+         SELECT $1, 'Movie', 'Other ' || id, id FROM content",
     )
     .bind(library)
     .execute(&mut *tx)
@@ -484,10 +502,13 @@ async fn hierarchy_tv_folder_counts_policy_isolation_and_next_up_lite_projection
             assert_eq!(paths[&id], Some(format!("{}/S01E01.mkv", show.path)));
             assert_eq!(runtimes[&id], Some(200));
         }
-        assert!(people.contains(&(show.series, json!([{"Name":"Guest", "Type":"Actor"}]))));
+        assert!(people.iter().any(|(id, cast)| *id == show.series
+            && cast[0]["Name"] == "Guest"
+            && cast[0]["Type"] == "Actor"
+            && cast[0]["PublicId"].is_string()));
     }
     sqlx::query(
-        "INSERT INTO images (owner_id, image_type, image_index, path, tag)
+        "INSERT INTO images (entity_id, image_type, image_index, path, tag)
         SELECT entity_id, 'Backdrop', n, 'image-' || n, 'tag-' || n
         FROM media_versions CROSS JOIN (VALUES (2), (1)) AS slots(n) WHERE id = $1",
     )

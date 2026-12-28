@@ -539,7 +539,7 @@ pub async fn update_now_playing_positions_batch(
     let item_ids: Vec<i64> = updates.iter().map(|(_, iid, _)| *iid).collect();
     let positions: Vec<i64> = updates.iter().map(|(_, _, pos)| *pos).collect();
 
-    // arch-guard: allow-raw-sql(PG18 3-array UNNEST batch update guarded by live now_playing_item_id)
+    // arch-guard: allow-raw-sql(PG19 3-array UNNEST batch update guarded by live now_playing_item_id)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
         r#"WITH updates AS (

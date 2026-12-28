@@ -5,9 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use emby_core::concurrency::{InflightClaimSet, InflightGuard, lock_unpoisoned};
-use emby_db::repo::people::{
-    PortraitSnapshot, cache_item_person_projection, claim_metadata_refreshes,
-};
+use emby_db::repo::people::{PortraitSnapshot, claim_metadata_refreshes};
 use sqlx::PgPool;
 use tokio::sync::mpsc;
 use tracing::warn;
@@ -20,7 +18,6 @@ const WORKERS: usize = 2;
 
 pub(super) struct ActorBatch {
     pub pool: PgPool,
-    pub item_id: i64,
     pub provider: TmdbProvider,
     pub client: reqwest::Client,
     pub cache_dir: PathBuf,
@@ -47,12 +44,6 @@ impl Job {
             self.credit,
         )
         .await;
-        // Refresh the projection once, after the last person in this batch.
-        if let Some(batch) = Arc::into_inner(batch)
-            && let Err(error) = cache_item_person_projection(&batch.pool, batch.item_id).await
-        {
-            warn!(%error, "Cannot refresh person image projection");
-        }
     }
 }
 

@@ -783,7 +783,7 @@ fn assert_pg_command(
 }
 
 #[test]
-#[ignore = "Requires disposable PostgreSQL 18 + pg_dump/pg_restore 18"]
+#[ignore = "Requires disposable PostgreSQL + matching pg_dump/pg_restore"]
 fn postgres_dump_restore_and_automatic_rollback() {
     use emby_db::repo::settings;
 

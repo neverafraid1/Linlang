@@ -220,7 +220,7 @@ async fn summarize_external_list_visible_targets(
     }
     let visible_physical_ids = crate::virtual_libraries::physical_library_ids(
         pool,
-        &list.source_library_ids,
+        list.source_library_ids.as_deref(),
         viewer,
         None,
     )

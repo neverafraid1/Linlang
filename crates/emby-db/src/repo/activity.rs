@@ -15,14 +15,12 @@ use uuid::Uuid;
 
 pub use crate::pool::LockFreeMaintenanceOp;
 use crate::{
-    entities::{
-        activity_log::{
-            ActiveModel as ActivityActiveModel, Column as ActCol, Entity as ActivityLog,
-            Model as ActivityModel,
-        },
-        activity_log_user_ids::{
-            ActiveModel as UserMapActiveModel, Column as UserMapCol, Entity as ActivityLogUserIds,
-        },
+    entities::activity_log::{
+        ActiveModel as ActivityActiveModel, Column as ActCol, Entity as ActivityLog,
+        Model as ActivityModel,
+    },
+    entities::activity_log_user_ids::{
+        ActiveModel as UserMapActiveModel, Column as UserMapCol, Entity as ActivityLogUserIds,
     },
     models::ActivityLogRow,
     orm::{fetch_optional, orm_db, orm_err},

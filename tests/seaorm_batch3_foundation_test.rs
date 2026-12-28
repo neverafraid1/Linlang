@@ -48,14 +48,15 @@ async fn check_foundation(pool: PgPool) -> Result<()> {
     let mut item = empty_media_insert("小猫".into(), "Movie", library);
     item.path = Some("/media/cat.mkv".into());
     item.sort_name = None;
-    item.people = json!([{"Id": "actor-1", "Name": "小明", "Type": "Actor"}]);
+    item.people =
+        json!([{"Id": "actor-1", "Name": "小明", "Type": "Actor", "ProviderIds":{"Tmdb":"42"}}]);
     item.extra_data = json!({"SeriesName": "故事"});
     let movie = items::insert(&pool, &item).await?;
     let playlist = playlists::insert(&pool, "watch", user, None).await?;
     let collection = collections::insert(&pool, "动物", Some(user), false).await?;
     let person: i64 = sqlx::query_scalar(
-        "INSERT INTO people (identity_key, name, overview, premiere_date, provider_ids)
-         VALUES ('actor-1', '小明', 'biography', '2000-01-02 08:00:00+08', '{\"Tmdb\":\"42\"}')
+        "UPDATE people SET overview='biography', premiere_date='2000-01-02 08:00:00+08'
+         WHERE identity_key='actor-1'
          RETURNING id",
     )
     .fetch_one(&pool)
@@ -172,7 +173,14 @@ async fn check_foundation(pool: PgPool) -> Result<()> {
             assert_eq!(row.name, "大狗");
             assert_eq!(
                 row.people,
-                if lite { json!([]) } else { item.people.clone() }
+                if lite {
+                    json!([])
+                } else {
+                    let mut cast = item.people.clone();
+                    cast[0]["PublicId"] = json!(person.to_string());
+                    cast[0]["SortOrder"] = json!(0);
+                    cast
+                }
             );
         }
     }
@@ -184,10 +192,12 @@ async fn check_keyset_boundary(pool: &PgPool, library: i64) -> Result<()> {
     // The original row is current. The last stale row falls on a second
     // page in each table, with NULL and empty title fields in the same batch.
     sqlx::query(
-        "WITH entities AS (
-            INSERT INTO media_entities (library_id, type, name, original_title, sort_name, search_text)
-            SELECT $1, 'Movie', 'movie ' || i, CASE WHEN i % 2 = 0 THEN '' END,
-                   'sort ' || i, 'stale' FROM generate_series(1, 500) AS g(i)
+        "WITH contents AS (
+            INSERT INTO content_identities(type) SELECT 'Movie' FROM generate_series(1,500) RETURNING id
+        ), entities AS (
+            INSERT INTO media_entities (library_id, type, name, original_title, sort_name, search_text, content_id)
+            SELECT $1, 'Movie', 'movie ' || id, CASE WHEN id % 2 = 0 THEN '' END,
+                   'sort ' || id, 'stale', id FROM contents
         ), actors AS (
             INSERT INTO people (identity_key, name, search_text)
             SELECT 'key-' || i, 'person ' || i, 'stale' FROM generate_series(1, 500) AS g(i)

@@ -61,7 +61,7 @@ impl ScrapeSession<'_> {
 
     pub(super) async fn no_metadata(
         &self,
-        last_provider_error: Option<String>,
+        last_provider_error: Option<anyhow::Error>,
     ) -> anyhow::Result<ScrapeOutcome> {
         let name = self.name;
         // Without a trusted provider identity there is no safe way to join a
@@ -69,12 +69,13 @@ impl ScrapeSession<'_> {
         // against its provisional entity, while existing metadata & artwork
         // remain untouched even during forced refreshes.
         let artwork = self.load_local_artwork(self.item_id).await?;
+        // Successfully importing a poster says nothing about a failed lookup.
+        if let Some(error) = last_provider_error {
+            return Err(error);
+        }
         debug!("No metadata found for '{}'", name);
         if !artwork.added {
-            return match last_provider_error {
-                Some(error) => Err(anyhow::anyhow!(error)),
-                None => Ok(ScrapeOutcome::NoMatch),
-            };
+            return Ok(ScrapeOutcome::NoMatch);
         }
         info!("Imported local images for '{}'", name);
         Ok(ScrapeOutcome::Updated {

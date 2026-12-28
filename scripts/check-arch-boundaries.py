@@ -31,22 +31,22 @@ ROOT = Path(__file__).resolve().parents[1]
 # Post-extraction baseline in crates/emby-api/src/routes/ (down from 12 to 7).
 MAX_API_ROUTE_COMPLEXITY_EXEMPTIONS = 7
 B15_BASELINE = "scripts/b15-boundaries.json"
-B15_PG18_LEDGER = "scripts/b15-pg18-tests.json"
-PG18_RULE = "b15-pg18-ledger"
-APP_PG18_FILTER = "tasks::pg18::"
-B15_W1_PG18_MIGRATION_ORIGINS = {
+B15_PG19_LEDGER = "scripts/b15-pg19-tests.json"
+PG19_RULE = "b15-pg19-ledger"
+APP_PG19_FILTER = "tasks::pg19::"
+B15_W1_PG19_MIGRATION_ORIGINS = {
     "dropped_manual_dispatch_on_full_queue_leaves_task_idle",
     "startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_slots",
     "shutdown_settles_claims_still_in_the_event_queue",
     "server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel_webhook",
 }
-B15_SERVER_PG18_ORIGINS = {
+B15_SERVER_PG19_ORIGINS = {
     "crates/emby-server/src/scanner_service.rs": {
         "full_scan_reconcile_aborts_when_mount_backoff_recorded_even_with_mass_delete",
         "settings_retry_recovers_strict_limits_before_enabling_deletions",
     },
     "crates/emby-server/src/tests.rs": {
-        *B15_W1_PG18_MIGRATION_ORIGINS,
+        *B15_W1_PG19_MIGRATION_ORIGINS,
         "empty_minority_mount_blocks_realtime_and_full_library_deletion",
         "full_and_incremental_scans_defer_pending_rename_destination",
         "full_scan_aborts_when_mount_sentinel_file_missing",
@@ -2760,7 +2760,7 @@ def cargo_test_roots(member: Path) -> set[Path]:
 
 
 # rustc 1.100.1 --test --print cfg on x86_64-unknown-linux-gnu.
-PG18_TARGET_CFG = {
+PG19_TARGET_CFG = {
     "panic": "unwind",
     "target_os": "linux",
     "target_family": "unix",
@@ -2812,7 +2812,7 @@ def cfg_or(*values: bool | None) -> bool | None:
 
 
 def cfg_eval(expr: list[str], *, proc_macro: bool = False, native_off: bool = False) -> bool | None:
-    """Evaluate either the PG18 target or all targets without native probing."""
+    """Evaluate either the PG19 target or all targets without native probing."""
     if native_off:
         if len(expr) == 1:
             return {"true": True, "false": False}.get(expr[0])
@@ -2832,8 +2832,8 @@ def cfg_eval(expr: list[str], *, proc_macro: bool = False, native_off: bool = Fa
             return None
         if expr[0] == "feature":
             return False
-        if expr[0] in PG18_TARGET_CFG:
-            target = PG18_TARGET_CFG[expr[0]]
+        if expr[0] in PG19_TARGET_CFG:
+            target = PG19_TARGET_CFG[expr[0]]
             return value in target if isinstance(target, frozenset) else value == target
         return None
     if len(expr) < 3 or expr[1] != "(" or expr[-1] != ")":
@@ -3166,7 +3166,7 @@ def delivery_violations(root):
         return
     if not FFMPEG_ENV.intersection(workflow_env(fields, {})):
         for name, (_, body) in jobs.items():
-            if name in ("verify", "pg18-integration") or not any("emby-cover-render" in s for s in body):
+            if name in ("verify", "pg19-integration") or not any("emby-cover-render" in s for s in body):
                 continue
             try:
                 if standalone_job(workflow_fields(body)):
@@ -3194,7 +3194,7 @@ def postgres_database(url: str) -> str:
     return name
 
 
-class Pg18Command(NamedTuple):
+class Pg19Command(NamedTuple):
     package: str
     test_database: str | None
     fallback_database: str | None
@@ -3309,16 +3309,20 @@ def cargo_ignored_tests(args, env, packages, *, unconditional=True):
     test_db = postgres_database(env["TEST_DATABASE_URL"]) if "TEST_DATABASE_URL" in env else None
     fallback = postgres_database(env["DATABASE_URL"]) if "DATABASE_URL" in env else None
     for package in sorted(selected):
-        yield Pg18Command(package, test_db, fallback, tuple(filters), "--exact" in harness,
+        yield Pg19Command(package, test_db, fallback, tuple(filters), "--exact" in harness,
                           tuple(skips), unconditional, workspace_wide, tuple(selectors))
 
 
-def pg18_ci(source, packages):
+def pg19_ci(source, packages):
     lines = [s for s in source.splitlines() if s.strip() and not s.lstrip().startswith("#")]
-    for key in ("jobs", "pg18-integration"):
+    for key in ("jobs", "pg19-integration"):
         _, lines = workflow_fields(lines).get(key, ("", []))
     job = workflow_fields(lines)
     job_condition = workflow_condition(job)
+    services = workflow_fields(job.get("services", ("", []))[1])
+    postgres = workflow_fields(services.get("postgres", ("", []))[1])
+    if workflow_scalar(postgres.get("image", ("", []))) != "postgres:19-trixie":
+        raise ValueError("pg19-integration requires postgres:19-trixie")
     databases, commands = set(), []
     for condition, env, script in workflow_steps(job):
         unconditional = job_condition == condition == "unconditional"
@@ -3365,7 +3369,7 @@ def named_fields(entry, *keys):
     return isinstance(entry, dict) and all(nonempty(entry.get(key)) for key in keys)
 
 
-def pg18_group_errors(groups, destinations, possible_inventory, databases, commands):
+def pg19_group_errors(groups, destinations, possible_inventory, databases, commands):
     owners = defaultdict(set)
     for name, group in groups.items():
         if (not nonempty(name) or not named_fields(group, "package", "database")
@@ -3374,8 +3378,8 @@ def pg18_group_errors(groups, destinations, possible_inventory, databases, comma
             yield f"invalid ci_group {name!r}"
             continue
         package, database, selector = group["package"], group["database"], group["filter"]
-        if package == "emby-app" and selector != APP_PG18_FILTER:
-            yield f"{name}: emby-app requires filter {APP_PG18_FILTER!r}"
+        if package == "emby-app" and selector != APP_PG19_FILTER:
+            yield f"{name}: emby-app requires filter {APP_PG19_FILTER!r}"
         owners[database].add(package)
         runs = [c for c in commands if c.unconditional and not c.workspace_wide
                 and c.package == package and c.test_database == database
@@ -3392,12 +3396,12 @@ def pg18_group_errors(groups, destinations, possible_inventory, databases, comma
 
     # Conditional and additional steps can still run, including suites outside the ledger.
     if any(c.workspace_wide for c in commands):
-        yield "pg18-integration forbids workspace-wide ignored tests. Select packages with -p or --package."
+        yield "pg19-integration forbids workspace-wide ignored tests. Select packages with -p or --package."
     for command in commands:
         if command.package == "emby-app" and (
-            not command.filters or any(not f.startswith(APP_PG18_FILTER) for f in command.filters)
+            not command.filters or any(not f.startswith(APP_PG19_FILTER) for f in command.filters)
         ):
-            yield f"emby-app: ignored CI tests must be scoped to {APP_PG18_FILTER!r}"
+            yield f"emby-app: ignored CI tests must be scoped to {APP_PG19_FILTER!r}"
         targets = {command.test_database, command.fallback_database} - {None}
         if not targets or "" in targets:
             yield f"{command.package}: missing or invalid PostgreSQL URL in TEST_DATABASE_URL or DATABASE_URL"
@@ -3415,14 +3419,14 @@ def pg18_group_errors(groups, destinations, possible_inventory, databases, comma
         names = ", ".join(sorted(packages))
         if (not database.endswith("_test")
                 or database.lower() in ("linlang_ci_test", "linlang_backup_test", "linger_live_test")):
-            yield f"{names}: {database} is not a disposable PG18 test database"
+            yield f"{names}: {database} is not a disposable PG19 test database"
         if database not in databases:
-            yield f"{names}: pg18-integration does not unconditionally create {database}"
+            yield f"{names}: pg19-integration does not unconditionally create {database}"
         if len(packages) > 1:
-            yield f"PG18 database {database} is shared by {names}"
+            yield f"PG19 database {database} is shared by {names}"
 
 
-def pg18_registration_errors(data, definite_inventory, possible_inventory, destinations):
+def pg19_registration_errors(data, definite_inventory, possible_inventory, destinations):
     counts = Counter()
     origins, registered, migrated = set(), set(), set()
 
@@ -3434,8 +3438,8 @@ def pg18_registration_errors(data, definite_inventory, possible_inventory, desti
         if (owner, test) in registered:
             yield f"duplicate destination {owner} {test}"
         registered.add((owner, test))
-        if owner == "emby-app" and not test.startswith(APP_PG18_FILTER):
-            yield f"{label}: expected a test under {APP_PG18_FILTER}"
+        if owner == "emby-app" and not test.startswith(APP_PG19_FILTER):
+            yield f"{label}: expected a test under {APP_PG19_FILTER}"
         if group not in data["ci_groups"]:
             yield f"{label}: unknown ci_group {group!r}"
         # A possible exclusion disqualifies only the harness in which it occurs.
@@ -3443,16 +3447,16 @@ def pg18_registration_errors(data, definite_inventory, possible_inventory, desti
         targets = definite_inventory(owner)[0].get(test, set()) - excluded
         destinations[group].append((owner, test, targets))
         if not targets and excluded:
-            yield f"{owner} {test}: backup/live-service tests must not be registered as PG18"
+            yield f"{owner} {test}: backup/live-service tests must not be registered as PG19"
         elif not targets:
-            yield f"{label}: missing ignored PG18 test {owner} {test}"
+            yield f"{label}: missing ignored PG19 test {owner} {test}"
 
     for index, entry in enumerate(data["tests"]):
         if (not named_fields(entry, "origin_package", "origin_file", "origin_test")
-                or entry.get("kind") != "pg18" or entry.get("environment") != "TEST_DATABASE_URL"
+                or entry.get("kind") != "pg19" or entry.get("environment") != "TEST_DATABASE_URL"
                 or not isinstance(entry.get("destinations"), list) or not entry["destinations"]
                 or ("notes" in entry and not nonempty(entry["notes"]))):
-            yield f"invalid PG18 entry tests[{index}]"
+            yield f"invalid PG19 entry tests[{index}]"
             continue
         package, path, name = entry["origin_package"], entry["origin_file"], entry["origin_test"]
         origin = package, path, name
@@ -3460,7 +3464,7 @@ def pg18_registration_errors(data, definite_inventory, possible_inventory, desti
             yield f"duplicate origin {package} {path} {name}"
         origins.add(origin)
         counts[path] += 1
-        moving = name in B15_W1_PG18_MIGRATION_ORIGINS
+        moving = name in B15_W1_PG19_MIGRATION_ORIGINS
         expected_owner = "emby-app" if moving else "linlang-server"
         for dest in entry["destinations"]:
             yield from register(dest, name)
@@ -3472,30 +3476,30 @@ def pg18_registration_errors(data, definite_inventory, possible_inventory, desti
 
     for index, entry in enumerate(data.get("additional_tests", [])):
         label = f"additional_tests[{index}]"
-        if (not isinstance(entry, dict) or entry.get("kind") != "pg18"
+        if (not isinstance(entry, dict) or entry.get("kind") != "pg19"
                 or entry.get("environment") != "TEST_DATABASE_URL"
                 or ("notes" in entry and not nonempty(entry["notes"]))):
-            yield f"invalid PG18 entry {label}"
+            yield f"invalid PG19 entry {label}"
             continue
         yield from register(entry, label)
 
-    expected = {path: len(names) for path, names in B15_SERVER_PG18_ORIGINS.items()}
+    expected = {path: len(names) for path, names in B15_SERVER_PG19_ORIGINS.items()}
     if (data.get("origin_counts") != expected or counts != expected
             or any(type(n) is not int for n in data["origin_counts"].values())):
         yield f"origin_counts and registered tests must match {expected}"
-    for path, names in B15_SERVER_PG18_ORIGINS.items():
+    for path, names in B15_SERVER_PG19_ORIGINS.items():
         for name in sorted(names):
             if ("linlang-server", path, name) not in origins:
                 yield f"missing frozen server origin {path} {name}"
     migrations = data.get("w1_migration_origins")
     if (not isinstance(migrations, list) or not all(map(nonempty, migrations))
-            or Counter(migrations) != Counter(B15_W1_PG18_MIGRATION_ORIGINS)):
+            or Counter(migrations) != Counter(B15_W1_PG19_MIGRATION_ORIGINS)):
         yield "w1_migration_origins must contain exactly the four frozen W1 task origins"
 
     if len(migrated) < 5:
         yield "the four W1 origins require at least five distinct emby-app destinations"
     if sum(owner == "linlang-server" for owner, _ in registered) != 24:
-        yield "W1 requires exactly 24 linlang-server PG18 destinations"
+        yield "W1 requires exactly 24 linlang-server PG19 destinations"
 
     packages = {"linlang-server", "emby-app"}
     packages.update(group["package"] for group in data["ci_groups"].values()
@@ -3504,7 +3508,7 @@ def pg18_registration_errors(data, definite_inventory, possible_inventory, desti
         label = "server" if package == "linlang-server" else package
         for test in sorted(possible_inventory(package)[0]):
             if (package, test) not in registered:
-                yield f"unregistered ignored {label} PG18 test {test}"
+                yield f"unregistered ignored {label} PG19 test {test}"
 
     documented = set()
     for entry in data.get("excluded_tests", []):
@@ -3518,19 +3522,19 @@ def pg18_registration_errors(data, definite_inventory, possible_inventory, desti
         documented.add((owner, test))
 
 
-def pg18_ledger_violations(root: Path):
-    path = root / B15_PG18_LEDGER
+def pg19_ledger_violations(root: Path):
+    path = root / B15_PG19_LEDGER
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
-        yield path, getattr(error, "lineno", 1), PG18_RULE, f"cannot read ledger: {error}"
+        yield path, getattr(error, "lineno", 1), PG19_RULE, f"cannot read ledger: {error}"
         return
     if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
             or data["schema_version"] != 1 or data.get("wave") != "W3"
             or not isinstance(data.get("tests"), list) or not isinstance(data.get("ci_groups"), dict)
             or not isinstance(data.get("additional_tests", []), list)
             or not data["ci_groups"] or not isinstance(data.get("excluded_tests", []), list)):
-        yield path, 1, PG18_RULE, "invalid PG18 ledger schema"
+        yield path, 1, PG19_RULE, "invalid PG19 ledger schema"
         return
 
     try:
@@ -3538,7 +3542,7 @@ def pg18_ledger_violations(root: Path):
         packages = {name: path.parent for name, path, *_ in members if name}
         versions = package_versions(root, members)
         workflow = root / ".github/workflows/ci.yml"
-        condition, databases, commands = pg18_ci(workflow.read_text(encoding="utf-8"), versions)
+        condition, databases, commands = pg19_ci(workflow.read_text(encoding="utf-8"), versions)
         package_commands = defaultdict(list)
         for command in commands:
             package_commands[command.package].append(command)
@@ -3552,14 +3556,14 @@ def pg18_ledger_violations(root: Path):
             return ignored_test_targets(packages.get(package), possible=True, commands=package_commands[package])
 
         destinations = defaultdict(list)
-        for error in pg18_registration_errors(data, definite_inventory, possible_inventory, destinations):
-            yield path, 1, PG18_RULE, error
+        for error in pg19_registration_errors(data, definite_inventory, possible_inventory, destinations):
+            yield path, 1, PG19_RULE, error
         if condition != "unconditional":
-            yield workflow, 1, PG18_RULE, f"pg18-integration job is {condition}, must be unconditional"
-        for error in pg18_group_errors(data["ci_groups"], destinations, possible_inventory, databases, commands):
-            yield path, 1, PG18_RULE, error
+            yield workflow, 1, PG19_RULE, f"pg19-integration job is {condition}, must be unconditional"
+        for error in pg19_group_errors(data["ci_groups"], destinations, possible_inventory, databases, commands):
+            yield path, 1, PG19_RULE, error
     except (OSError, ValueError) as error:
-        yield path, 1, PG18_RULE, f"cannot check PG18 workspace or workflow: {error}"
+        yield path, 1, PG19_RULE, f"cannot check PostgreSQL workspace or workflow: {error}"
 
 
 def main(
@@ -3585,8 +3589,8 @@ def main(
             or (root / B15_BASELINE).is_file()
             or ((root / "Cargo.toml").is_file() and (root / "crates/emby-server/Cargo.toml").is_file())):
         violations.extend(b15_violations(root, write_baseline=args.write_b15_baseline and not violations))
-    if root.resolve() == ROOT.resolve() or (root / B15_PG18_LEDGER).is_file():
-        violations.extend(pg18_ledger_violations(root))
+    if root.resolve() == ROOT.resolve() or (root / B15_PG19_LEDGER).is_file():
+        violations.extend(pg19_ledger_violations(root))
     for path, line, rule, message in violations:
         relative = path.relative_to(root).as_posix()
         print(f"{relative}:{line}: {rule}: {message}", file=sys.stderr)

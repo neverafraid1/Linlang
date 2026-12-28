@@ -3,26 +3,38 @@
 use sea_orm::entity::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-#[sea_orm(table_name = "library_item_counts")]
+#[sea_orm(table_name = "external_list_sources")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
+    pub list_id: i64,
+    #[sea_orm(primary_key, auto_increment = false)]
     pub library_id: i64,
-    #[sea_orm(primary_key, auto_increment = false, column_type = "Text")]
-    pub item_type: String,
-    pub item_count: i64,
-    pub refreshed_at: DateTimeWithTimeZone,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
     #[sea_orm(
+        belongs_to = "super::external_lists::Entity",
+        from = "Column::ListId",
+        to = "super::external_lists::Column::Id",
+        on_update = "NoAction",
+        on_delete = "Cascade"
+    )]
+    ExternalLists,
+    #[sea_orm(
         belongs_to = "super::libraries::Entity",
         from = "Column::LibraryId",
         to = "super::libraries::Column::Id",
         on_update = "NoAction",
-        on_delete = "Cascade"
+        on_delete = "Restrict"
     )]
     Libraries,
+}
+
+impl Related<super::external_lists::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::ExternalLists.def()
+    }
 }
 
 impl Related<super::libraries::Entity> for Entity {

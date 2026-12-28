@@ -37,6 +37,9 @@ pub struct ScanResult {
     #[cfg(test)]
     pub items: Vec<DiscoveredItem>,
     pub total_files_scanned: usize,
+    /// A disappearing entry may be harmless for discovery, but does not
+    /// prove absence for a destructive incremental reconciliation.
+    pub incomplete: bool,
     pub errors: Vec<String>,
     /// Directory timeouts that stopped traversal of the current target.
     pub timed_out_directories: Vec<PathBuf>,
@@ -52,6 +55,36 @@ pub struct ScanOptions {
     /// Ignore non-STRM sample video files smaller than this byte threshold (SampleIgnoreSize).
     /// 0 disables sample filtering.
     pub sample_ignore_size: u64,
+}
+
+impl ScanOptions {
+    /// Missing filtered entries are not evidence of physical deletion. Sample
+    /// filtering needs a size check, so conservatively preserve such rows.
+    pub fn covers_media_path(&self, root: &Path, path: &Path) -> bool {
+        let Ok(relative) = path.strip_prefix(root) else {
+            return false;
+        };
+        if !is_media_file(path)
+            || relative
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || (self.ignore_hidden && relative.ancestors().any(is_hidden))
+            || (self.sample_ignore_size > 0 && !is_strm_file(path) && is_sample_media_path(path))
+        {
+            return false;
+        }
+        !path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                self.ignore_extensions.iter().any(|ignored| {
+                    ignored
+                        .trim()
+                        .trim_start_matches('.')
+                        .eq_ignore_ascii_case(ext)
+                })
+            })
+    }
 }
 
 /// A scan root specifying whether traversal should recurse into subdirectories.
@@ -116,6 +149,7 @@ pub async fn scan_targets_stream_with_options_cancelable(
     let ignored_extensions = normalized_ignored_extensions(options);
     for target in targets {
         if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            combined.incomplete = true;
             break;
         }
         if !scan_tree(
@@ -130,6 +164,7 @@ pub async fn scan_targets_stream_with_options_cancelable(
         )
         .await
         {
+            combined.incomplete = true;
             break;
         }
     }
@@ -186,11 +221,7 @@ async fn classify_file(
     }
     if is_media_file(&path) {
         if options.sample_ignore_size > 0 && !is_strm_file(&path) && is_sample_media_path(&path) {
-            let meta = match traversal_io(timeout, tokio::fs::metadata(&path)).await {
-                Ok(meta) => meta,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(err) => return Err(err),
-            };
+            let meta = traversal_io(timeout, tokio::fs::metadata(&path)).await?;
             if meta.len() < options.sample_ignore_size {
                 debug!(
                     size = meta.len(),
@@ -228,6 +259,7 @@ async fn process_directory_entry(
     let ft = match traversal_io(timeout, entry.file_type()).await {
         Ok(ft) => ft,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            result.incomplete = true;
             debug!(
                 "Skipping vanished directory entry {}: {error}",
                 path.display()
@@ -246,6 +278,7 @@ async fn process_directory_entry(
             match traversal_io(timeout, tokio::fs::metadata(&path)).await {
                 Ok(meta) => meta,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    result.incomplete = true;
                     debug!(
                         "Skipping broken/dangling symlink {}: {error}",
                         path.display()
@@ -270,6 +303,7 @@ async fn process_directory_entry(
                 classify_file(files, path, options, ignored_extensions, timeout).await
         {
             if error.kind() == std::io::ErrorKind::NotFound {
+                result.incomplete = true;
                 return Some(());
             }
             directory_error(result, dir, error);
@@ -279,6 +313,7 @@ async fn process_directory_entry(
         && let Err(error) = classify_file(files, path, options, ignored_extensions, timeout).await
     {
         if error.kind() == std::io::ErrorKind::NotFound {
+            result.incomplete = true;
             return Some(());
         }
         directory_error(result, dir, error);
@@ -355,7 +390,10 @@ async fn read_directory_files_with(
         let entry = match traversal_io(timeout, stream.next_entry()).await {
             Ok(Some(entry)) => entry,
             Ok(None) => break,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                result.incomplete = true;
+                continue;
+            }
             Err(error) => {
                 directory_error(result, dir, error);
                 return None;
@@ -405,6 +443,7 @@ async fn resolve_visited_dir_key(
                 .map(VisitedDirKey),
         ),
         Err(error) if !is_root && error.kind() == std::io::ErrorKind::NotFound => {
+            result.incomplete = true;
             debug!("Skipping vanished subdirectory {}: {error}", dir.display());
             Err(false)
         }
@@ -527,6 +566,7 @@ async fn scan_tree(
         match resolve_visited_dir_key(&dir, depth == 0, result).await {
             Ok(Some(key)) => {
                 if !visited_dirs.insert(key.clone()) {
+                    result.incomplete = true;
                     debug!(
                         "Skipping active ancestor directory (symlink cycle): {}",
                         dir.display()
@@ -560,6 +600,7 @@ async fn scan_tree(
         subdirs.sort_unstable();
 
         if is_bdmv_stream && media_files.len() != 1 {
+            result.incomplete = true;
             debug!(
                 streams = media_files.len(),
                 "Skipping ambiguous Blu-ray transport stream directory: {}",
@@ -572,6 +613,9 @@ async fn scan_tree(
             return false;
         }
 
+        if recursive && depth >= MAX_SCAN_DIRECTORY_DEPTH && !subdirs.is_empty() {
+            result.incomplete = true;
+        }
         push_recursive_subdirs(&mut stack, &dir, depth, recursive, subdirs);
     }
 
@@ -1006,6 +1050,28 @@ fn is_hidden(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconciliation_preserves_files_excluded_by_scan_options() {
+        let options = ScanOptions {
+            ignore_hidden: true,
+            ignore_extensions: vec![" .mp4 ".into()],
+            sample_ignore_size: 10,
+        };
+        for path in [
+            "/lib/.hidden/a.mkv",
+            "/lib/b.MP4",
+            "/lib/sample.mkv",
+            "/lib/../x.mkv",
+            "/other/a.mkv",
+        ] {
+            assert!(
+                !options.covers_media_path(Path::new("/lib"), Path::new(path)),
+                "{path}"
+            );
+        }
+        assert!(options.covers_media_path(Path::new("/lib"), Path::new("/lib/title.mkv")));
+    }
 
     #[test]
     fn hidden_detection() {
@@ -1515,6 +1581,10 @@ mod tests {
         )
         .await
         .expect("transient NotFound must not abort directory listing");
+        assert!(
+            result.incomplete,
+            "vanished entries cannot authorize scoped deletion"
+        );
 
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         assert!(batch.media.contains(&keep_movie));

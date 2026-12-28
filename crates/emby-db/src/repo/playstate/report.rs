@@ -8,7 +8,7 @@ use crate::{
     orm::orm_err,
     repo::{
         activity, locks::pin_users_ordered,
-        user_data_key::resolve_single_version_data_key_locked_in_tx,
+        user_data_key::resolve_single_version_content_id_locked_in_tx,
     },
 };
 use chrono::{DateTime, Utc};
@@ -161,7 +161,7 @@ pub async fn commit_report(pool: &PgPool, report: ReportWrite<'_>) -> DbResult<b
     // Pin activity owners before touching sessions to avoid inverting login
     // and user-deletion transactions, which take the user lock first.
     let key = if history.is_some() {
-        resolve_single_version_data_key_locked_in_tx(&tx, item_id).await?
+        resolve_single_version_content_id_locked_in_tx(&tx, item_id).await?
     } else {
         None
     };

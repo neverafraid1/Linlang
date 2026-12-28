@@ -1,40 +1,7 @@
-//! Handwritten SeaORM identifiers and query-result models for internal PG18
-//! MVCC rollup tables whose primary keys (`bigint[]` and `xid8`) intentionally
-//! use non-`TryFromU64` PostgreSQL types excluded from `sea-orm-cli` codegen,
-//! plus the 42-table schema completeness registry.
-
-use sea_orm::{DeriveIden, EntityName, FromQueryResult, Iden};
-
+//! Schema coverage check shared with the black-box integration suite.
 use crate::entities;
+use sea_orm::EntityName;
 
-/// `public.person_library_set_counts` (`PRIMARY KEY (library_ids bigint[])`).
-#[derive(Debug, Clone, Copy, DeriveIden)]
-pub(crate) enum PersonLibrarySetCountsIden {
-    #[sea_orm(iden = "person_library_set_counts")]
-    Table,
-    LibraryIds,
-    IdentityCount,
-    NameCount,
-}
-
-#[derive(Debug, Clone, FromQueryResult)]
-pub(crate) struct PersonLibrarySetCountRow {
-    pub library_ids: Vec<i64>,
-    pub identity_count: i64,
-    pub name_count: i64,
-}
-
-/// `public.person_count_dirty` (`PRIMARY KEY (xid xid8)`).
-#[derive(Debug, Clone, Copy, DeriveIden)]
-pub(crate) enum PersonCountDirtyIden {
-    #[sea_orm(iden = "person_count_dirty")]
-    Table,
-    Xid,
-}
-
-/// Returns the sorted list of all 42 `public` PostgreSQL base tables covered by
-/// [`crate::entities`] (40 generated standard-PK tables) and [`crate::entities_ext`]
-/// (2 internal PG18 rollup tables).
 pub fn covered_seaorm_table_names() -> Vec<String> {
     let mut names = vec![
         entities::activity_log::Entity.table_name().to_owned(),
@@ -44,6 +11,8 @@ pub fn covered_seaorm_table_names() -> Vec<String> {
         entities::api_keys::Entity.table_name().to_owned(),
         entities::collection_items::Entity.table_name().to_owned(),
         entities::collections::Entity.table_name().to_owned(),
+        entities::content_identities::Entity.table_name().to_owned(),
+        entities::content_keys::Entity.table_name().to_owned(),
         entities::devices::Entity.table_name().to_owned(),
         entities::emby_import_job_libraries::Entity
             .table_name()
@@ -52,12 +21,13 @@ pub fn covered_seaorm_table_names() -> Vec<String> {
         entities::external_list_items::Entity
             .table_name()
             .to_owned(),
+        entities::external_list_pins::Entity.table_name().to_owned(),
+        entities::external_list_sources::Entity
+            .table_name()
+            .to_owned(),
         entities::external_lists::Entity.table_name().to_owned(),
         entities::images::Entity.table_name().to_owned(),
         entities::libraries::Entity.table_name().to_owned(),
-        entities::library_item_counts::Entity
-            .table_name()
-            .to_owned(),
         entities::media_entities::Entity.table_name().to_owned(),
         entities::media_entity_provider_ids::Entity
             .table_name()
@@ -71,7 +41,7 @@ pub fn covered_seaorm_table_names() -> Vec<String> {
             .to_owned(),
         entities::people::Entity.table_name().to_owned(),
         entities::person_credits::Entity.table_name().to_owned(),
-        entities::person_library_credits::Entity
+        entities::person_provider_ids::Entity
             .table_name()
             .to_owned(),
         entities::playback_activity::Entity.table_name().to_owned(),
@@ -84,6 +54,9 @@ pub fn covered_seaorm_table_names() -> Vec<String> {
             .table_name()
             .to_owned(),
         entities::scheduled_tasks::Entity.table_name().to_owned(),
+        entities::scrobble_excluded_libraries::Entity
+            .table_name()
+            .to_owned(),
         entities::server_settings::Entity.table_name().to_owned(),
         entities::session_access_tokens::Entity
             .table_name()
@@ -101,12 +74,13 @@ pub fn covered_seaorm_table_names() -> Vec<String> {
         entities::user_scrobble_accounts::Entity
             .table_name()
             .to_owned(),
+        entities::user_series_track_selections::Entity
+            .table_name()
+            .to_owned(),
         entities::user_track_selections::Entity
             .table_name()
             .to_owned(),
         entities::users::Entity.table_name().to_owned(),
-        PersonCountDirtyIden::Table.to_string(),
-        PersonLibrarySetCountsIden::Table.to_string(),
     ];
     names.sort();
     names

@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::error::DbResult;
+use crate::projections::media_item::Catalog;
 use sea_orm::{
     ExprTrait, JoinType, Order,
     sea_query::{Alias, Asterisk, Expr, Func, NullOrdering, Query, SelectStatement},
@@ -14,7 +15,6 @@ use uuid::Uuid;
 use crate::{
     entities::{
         media_entities::{Column as EntCol, Entity as MediaEntities},
-        media_versions::{Column as VerCol, Entity as MediaVersions},
         user_item_data::{Column as UserCol, Entity as UserItemData},
     },
     orm::{alias_col_eq_any, fetch_rows, orm_db},
@@ -172,9 +172,9 @@ fn seed_query(
         .from_as(UserItemData, "uid")
         .join_as(
             JoinType::InnerJoin,
-            MediaEntities,
+            Catalog::Table,
             source,
-            Expr::col((source, EntCol::UserDataKey)).equals(("uid", UserCol::DataKey)),
+            Expr::col((source, EntCol::ContentId)).equals(("uid", UserCol::ContentId)),
         )
         .and_where(Expr::col(("uid", UserCol::UserId)).eq(user_id))
         .and_where(alias_col_eq_any(
@@ -199,7 +199,6 @@ fn direct_seeds(user_id: Uuid, seed_days: i32, allowed_library_ids: &[i64]) -> S
         .column(("uid", UserCol::IsFavorite))
         .column(("uid", UserCol::PlayCount))
         .and_where(Expr::col(("me", EntCol::Type)).is_in(["Movie", "Series"]))
-        .and_where(Expr::cust("me.user_data_key <> ''"))
         .order_by(("uid", UserCol::IsFavorite), Order::Desc)
         .order_by_expr_with_nulls(last_played(), Order::Desc, NullOrdering::Last)
         .order_by(("me", EntCol::Id), Order::Desc);
@@ -224,15 +223,9 @@ fn episode_series_seeds(
         .expr_as(play_count, "play_count")
         .join_as(
             JoinType::InnerJoin,
-            MediaVersions,
-            "sv",
-            Expr::col(("sv", VerCol::Id)).equals(("ep", EntCol::SeriesId)),
-        )
-        .join_as(
-            JoinType::InnerJoin,
             MediaEntities,
             "s",
-            Expr::col(("s", EntCol::Id)).equals(("sv", VerCol::EntityId)),
+            Expr::col(("s", EntCol::Id)).equals(("ep", Catalog::SeriesEntityId)),
         )
         .and_where(alias_col_eq_any(
             Alias::new("s"),
@@ -240,9 +233,8 @@ fn episode_series_seeds(
             allowed_library_ids.to_vec(),
         ))
         .and_where(Expr::col(("ep", EntCol::Type)).eq(Expr::Constant("Episode".into())))
-        .and_where(Expr::col(("ep", EntCol::SeriesId)).is_not_null())
+        .and_where(Expr::col(("ep", Catalog::SeriesEntityId)).is_not_null())
         .and_where(Expr::col(("s", EntCol::Type)).eq("Series"))
-        .and_where(Expr::cust("ep.user_data_key <> ''"))
         .group_by_col(("s", EntCol::Id))
         .order_by("is_favorite", Order::Desc)
         .order_by_expr_with_nulls(last_played().max(), Order::Desc, NullOrdering::Last)
@@ -291,7 +283,10 @@ mod tests {
             ("ep", episode_series_seeds(Uuid::nil(), 30, &[1])),
         ] {
             let sql = DbBackend::Postgres.build(&query).sql;
-            assert!(sql.contains(&format!("{alias}.user_data_key <> ''")));
+            assert!(
+                sql.replace('"', "")
+                    .contains(&format!("{alias}.content_id"))
+            );
             assert!(sql.contains("uid.is_favorite = TRUE"));
             assert!(sql.contains("uid.played = TRUE"));
             if alias == "ep" {

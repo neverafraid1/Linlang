@@ -411,6 +411,7 @@ export interface ExternalListFormDraft {
   outputMode: ExternalListOutputMode
   showMissingItems: boolean
   collectionType: VirtualCollectionType
+  sourceScope: ExternalList["SourceScope"]
   sourceLibraryIds: string[]
   pinnedItemIdsText: string
   maxItems: string
@@ -459,6 +460,7 @@ export function createExternalListDraft(
         : 'virtual_library',
     showMissingItems: initial?.ShowMissingItems ?? true,
     collectionType: normalizeVirtualCollectionType(initial?.CollectionType ?? 'movies'),
+    sourceScope: initial?.SourceScope ?? 'selected',
     sourceLibraryIds: [...(initial?.SourceLibraryIds ?? [])],
     pinnedItemIdsText: (initial?.PinnedItemIds ?? []).join(', '),
     maxItems: initial?.MaxItems == null ? '' : String(initial.MaxItems),
@@ -578,7 +580,8 @@ export function validateExternalListDraft(
     ...(outputMode === 'collection' ? { Overview: draft.overview.trim() } : {}),
     ShowMissingItems: Boolean(draft.showMissingItems),
     CollectionType: normalizeVirtualCollectionType(draft.collectionType),
-    SourceLibraryIds: sourceLibraryIds,
+    SourceScope: draft.sourceScope,
+    SourceLibraryIds: draft.sourceScope === 'all_visible' ? [] : sourceLibraryIds,
     PinnedItemIds: parseIdTokens(draft.pinnedItemIdsText),
     MaxItems: maxItems,
     AutoRefreshHours: draft.autoRefreshHours,

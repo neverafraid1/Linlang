@@ -56,7 +56,9 @@ struct MockServer {
 }
 
 impl MockServer {
-    async fn start<const N: usize>(replies: [Reply; N]) -> Self {
+    async fn start<const N: usize, B: AsRef<str> + Send + 'static>(
+        replies: [(u16, Option<u64>, B); N],
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let requests = tokio::spawn(async move {
@@ -67,6 +69,7 @@ impl MockServer {
                 let header = retry_after
                     .map(|seconds| format!("Retry-After: {seconds}\r\n"))
                     .unwrap_or_default();
+                let body = body.as_ref();
                 let response = format!(
                     "HTTP/1.1 {status} Status\r\n{header}Connection: close\r\n\
                      Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -143,9 +146,12 @@ async fn four_429s_return_service_unavailable() {
     let server = MockServer::start([BUSY; 4]).await;
     let tmdb = server.tmdb();
     let error = tmdb.get_collection_metadata("1", None).await.unwrap_err();
-    assert!(matches!(error, MetadataError::ServiceUnavailable(_)));
+    assert!(matches!(error, MetadataError::RateLimited(_)));
     let expected = "TMDB 请求触发限流（HTTP 429），请稍后重试";
     assert_eq!(error.to_string(), expected);
+    let cached = tmdb.get_collection_metadata("1", None).await.unwrap_err();
+    assert!(matches!(cached, MetadataError::RateLimited(_)));
+    assert_eq!(cached.to_string(), expected);
     assert_eq!(server.finish().await.len(), 4);
 }
 
@@ -215,10 +221,7 @@ async fn tvdb_login_does_not_hold_cache_write_lock_and_cancelled_leader_yields()
     );
     assert!(futures_util::poll!(&mut second).is_pending());
     tx.send(true)?;
-    assert!(matches!(
-        first.await,
-        Err(MetadataError::ServiceUnavailable(_))
-    ));
+    assert!(matches!(first.await, Err(MetadataError::Cancelled(_))));
     drop(permit);
     timeout(TIMEOUT, second).await??;
     let requests = server.finish().await;
@@ -336,7 +339,8 @@ async fn cancellation_aborts_429_wait_and_preserves_shared_cooldown() {
         .unwrap()
         .unwrap()
         .unwrap_err();
-    assert!(matches!(error, MetadataError::ServiceUnavailable(_)));
+    assert!(error.is_cancelled());
+    assert!(!error.is_retryable());
     assert!(error.to_string().contains("取消"));
     assert!(sibling.http.rate_limiter.cooldown_remaining().is_some());
     let acquire = sibling.http.rate_limiter.acquire(None);
@@ -357,6 +361,128 @@ async fn simultaneous_clients_share_one_successful_get() -> ProviderResult<()> {
         assert_eq!(result.title.as_deref(), Some("Example"));
     }
     assert_eq!(server.finish().await.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bangumi_episode_cooldown_is_scoped_to_subject_type_page_and_auth() -> ProviderResult<()> {
+    use crate::bangumi::BangumiProvider;
+
+    let page = serde_json::json!({
+        "total": 101,
+        "data": vec![serde_json::json!({"id":1,"ep":1}); 100]
+    });
+    let server = MockServer::start([
+        (503, None, String::new()),
+        (200, None, page.to_string()),
+        (504, None, String::new()),
+        (502, None, String::new()),
+        (500, None, String::new()),
+    ])
+    .await;
+    let mut public = BangumiProvider::new(None, server.client(), server.limiter.clone());
+    server.connect(&mut public.http);
+    for episode in 1..=12 {
+        let id = format!("621073:1:{episode}");
+        let error = public
+            .get_metadata(&id, MediaType::Episode, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, MetadataError::TransientGateway(_)));
+        assert!(error.to_string().contains("503"));
+    }
+
+    let mut authenticated = BangumiProvider::new(
+        Some("token".into()),
+        server.client(),
+        server.limiter.clone(),
+    );
+    server.connect(&mut authenticated.http);
+    for (provider, id, status) in [
+        (&public, "621074:1:1", "504"),
+        (&public, "621074:1:2", "504"),
+        (&public, "621073:0:1", "502"),
+        (&authenticated, "621073:1:1", "500"),
+    ] {
+        let error = provider
+            .get_metadata(id, MediaType::Episode, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(status), "{error}");
+    }
+
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 5);
+    for (request, query) in requests.iter().zip([
+        "subject_id=621073&type=0&limit=100&offset=0",
+        "subject_id=621074&type=0&limit=100&offset=0",
+        "subject_id=621074&type=0&limit=100&offset=100",
+        "subject_id=621073&type=1&limit=100&offset=0",
+        "subject_id=621073&type=0&limit=100&offset=0",
+    ]) {
+        assert!(
+            request
+                .raw
+                .starts_with(&format!("GET /v0/episodes?{query} "))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn simultaneous_forced_refreshes_share_one_fetch_and_clear_cooldown() -> ProviderResult<()> {
+    let server = MockServer::start([(503, None, ""), COLLECTION, (502, None, "")]).await;
+    let normal = server.tmdb();
+    let mut forced = server.tmdb();
+    forced.http.bypass_cache = true;
+    for _ in 0..2 {
+        let error = normal.get_collection_metadata("1", None).await.unwrap_err();
+        assert!(matches!(error, MetadataError::TransientGateway(_)));
+    }
+
+    let permit = server.limiter.acquire(None).await;
+    let leader = forced.get_collection_metadata("1", None);
+    let follower = forced.get_collection_metadata("1", None);
+    tokio::pin!(leader, follower);
+    assert!(futures_util::poll!(&mut leader).is_pending());
+    assert!(futures_util::poll!(&mut follower).is_pending());
+    drop(permit);
+    let (first, second) = tokio::try_join!(leader, follower)?;
+    for item in [
+        first,
+        second,
+        normal.get_collection_metadata("1", None).await?,
+    ] {
+        assert_eq!(item.title.as_deref(), Some("Example"));
+    }
+    // A failed manual refresh must report its error and preserve valid data.
+    assert!(matches!(
+        forced.get_collection_metadata("1", None).await,
+        Err(MetadataError::TransientGateway(_))
+    ));
+    assert_eq!(
+        normal
+            .get_collection_metadata("1", None)
+            .await?
+            .title
+            .as_deref(),
+        Some("Example")
+    );
+    assert_eq!(server.finish().await.len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn permanent_upstream_failures_do_not_start_a_cooldown() -> ProviderResult<()> {
+    let server = MockServer::start([(401, None, ""), (501, None, ""), COLLECTION]).await;
+    let normal = server.tmdb();
+    for code in [401, 501] {
+        let error = normal.get_collection_metadata("1", None).await.unwrap_err();
+        assert!(!error.is_retryable());
+        assert!(error.to_string().contains(&code.to_string()));
+    }
+    normal.get_collection_metadata("1", None).await?;
+    assert_eq!(server.finish().await.len(), 3);
     Ok(())
 }
 
@@ -390,7 +516,7 @@ async fn cancelling_waiter_leaves_leader_and_its_cache_entry_intact() -> anyhow:
     tx.send(true)?;
     assert!(matches!(
         timeout(TIMEOUT, waiter).await?,
-        Err(MetadataError::ServiceUnavailable(_))
+        Err(MetadataError::Cancelled(_))
     ));
     drop(permit);
     assert_eq!(leader.await?.title.as_deref(), Some("Example"));
@@ -483,7 +609,7 @@ async fn cancelled_leader_hands_request_to_waiter() -> anyhow::Result<()> {
     tx.send(true)?;
     assert!(matches!(
         timeout(TIMEOUT, leader).await?,
-        Err(MetadataError::ServiceUnavailable(_))
+        Err(MetadataError::Cancelled(_))
     ));
     drop(permit);
     let result = timeout(TIMEOUT, waiter).await??;
@@ -719,4 +845,28 @@ async fn tvdb_search_matches_chinese_translations_aliases_and_preserves_remote_i
     assert!(score_search_result(&query, &results[0]) >= MIN_AUTO_MATCH_SCORE);
     assert_eq!(server.finish().await.len(), 2);
     Ok(())
+}
+
+#[tokio::test]
+async fn tmdb_incomplete_alias_search_does_not_return_an_unmatched_candidate() {
+    let weak_hit = (
+        200,
+        None,
+        r#"{"results":[{"id":999,"title":"Completely Different"}]}"#,
+    );
+    for (language, expected) in [
+        ("zh-CN", "language=en-US"),
+        ("en-US", "/movie/999/alternative_titles"),
+    ] {
+        let server = MockServer::start([weak_hit, (503, None, "{}")]).await;
+        let query = MetadataSearchQuery {
+            name: "Missing Title".into(),
+            media_type: Some(MediaType::Movie),
+            language: Some(language.into()),
+            ..Default::default()
+        };
+        let result = server.tmdb().search(&query).await;
+        assert!(matches!(result, Err(error) if error.is_retryable()));
+        assert!(server.finish().await[1].raw.contains(expected));
+    }
 }

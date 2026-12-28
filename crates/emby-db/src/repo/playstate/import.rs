@@ -37,7 +37,7 @@ pub struct MergeImportedUserDataStats {
 }
 
 /// Atomic watch-state snapshot shared between Emby filter-query fusion
-/// (`user_sync.rs`) and batch `data_key` deduplication (`playstate::import`).
+/// (`user_sync.rs`) and batch `content_id` deduplication (`playstate::import`).
 #[derive(Debug, Clone)]
 pub struct WatchStateSnapshot {
     pub played: bool,
@@ -134,11 +134,11 @@ const SOURCE_HAS_WATCH_SQL: &str = "(
 
 /// Non-destructively merges a batch of imported Emby user item states into
 /// `user_item_data` inside a single transaction following Linlang's strict
-/// lock hierarchy (Tier 1d -> Tier 2a -> Tier 2c -> Tier 3 ordered by `data_key COLLATE "C"`).
+/// lock hierarchy (Tier 1d -> Tier 2a -> Tier 2c -> Tier 3 ordered by `content_id`).
 ///
 /// Guarantees:
-/// - Deduplicates multiple source versions resolving to the same `data_key`
-///   within the batch (preventing PG18 `ON CONFLICT DO UPDATE` cardinality errors).
+/// - Deduplicates multiple source versions resolving to the same `content_id`
+///   within the batch (preventing PG19 `ON CONFLICT DO UPDATE` cardinality errors).
 /// - Protects local manual "Mark Unplayed" resets (`playback_position_updated_at IS NOT NULL`)
 ///   and newer local watch/rewatch progress against older or undated source records.
 pub async fn merge_imported_user_data_batch(
@@ -153,7 +153,7 @@ pub async fn merge_imported_user_data_batch(
     let refs: Vec<ResolvedMediaRef> = entries.iter().map(|e| e.media_ref.clone()).collect();
     let resolved_keys = resolve_media_refs_locked_orm(&tx, &refs).await?;
 
-    let mut aggregated: BTreeMap<String, AggregatedUserItemData> = BTreeMap::new();
+    let mut aggregated: BTreeMap<i64, AggregatedUserItemData> = BTreeMap::new();
     let mut skipped = 0usize;
     for (entry, maybe_resolved) in entries.iter().zip(resolved_keys) {
         let Some(resolved) = maybe_resolved else {
@@ -173,7 +173,7 @@ pub async fn merge_imported_user_data_batch(
             is_deferred: resolved.is_deferred,
         };
         aggregated
-            .entry(resolved.data_key)
+            .entry(resolved.content_id)
             .and_modify(|existing| existing.merge_with(candidate.clone()))
             .or_insert(candidate);
     }
@@ -200,7 +200,7 @@ pub async fn merge_imported_user_data_batch(
             .map(|(key, item)| {
                 let snapshot = item.snapshot;
                 json!({
-                    "data_key": key,
+                    "content_id": key,
                     "played": snapshot.played,
                     "play_count": snapshot.play_count,
                     "playback_position_ticks": snapshot.playback_position_ticks,
@@ -216,7 +216,7 @@ pub async fn merge_imported_user_data_batch(
         format!("({SOURCE_HAS_WATCH_SQL} AND ({LOCAL_HAS_NO_WATCH_SQL} OR {SOURCE_IS_NEWER_SQL}))");
     let hide_update_clause = if any_hide_set {
         format!(
-            "CASE WHEN EXCLUDED.data_key IN (SELECT data_key FROM incoming WHERE hide_from_resume IS NOT NULL)
+            "CASE WHEN EXCLUDED.content_id IN (SELECT content_id FROM incoming WHERE hide_from_resume IS NOT NULL)
                    AND ({LOCAL_HAS_NO_WATCH_SQL} OR {SOURCE_IS_NEWER_SQL})
                   THEN EXCLUDED.hide_from_resume ELSE user_item_data.hide_from_resume END"
         )
@@ -229,17 +229,17 @@ pub async fn merge_imported_user_data_batch(
         r#"WITH incoming AS {cte_mod}(
                SELECT *
                  FROM jsonb_to_recordset($2::jsonb) AS inc(
-                     data_key text, played boolean, play_count integer, playback_position_ticks bigint,
+                     content_id bigint, played boolean, play_count integer, playback_position_ticks bigint,
                      is_favorite boolean, last_played_date timestamptz, rating real, hide_from_resume boolean
                  )
            )
            INSERT INTO user_item_data (
-               user_id, data_key, playback_position_ticks, play_count,
+               user_id, content_id, playback_position_ticks, play_count,
                is_favorite, played, last_played_date, rating,
                hide_from_resume, playback_position_updated_at
            )
            SELECT $1,
-                  inc.data_key,
+                  inc.content_id,
                   inc.playback_position_ticks,
                   inc.play_count,
                   inc.is_favorite,
@@ -249,8 +249,8 @@ pub async fn merge_imported_user_data_batch(
                   COALESCE(inc.hide_from_resume, FALSE),
                   inc.last_played_date
              FROM incoming AS inc
-            ORDER BY inc.data_key COLLATE "C"
-           ON CONFLICT (user_id, data_key) DO UPDATE SET
+            ORDER BY inc.content_id
+           ON CONFLICT (user_id, content_id) DO UPDATE SET
                is_favorite = user_item_data.is_favorite OR EXCLUDED.is_favorite,
                rating = COALESCE(user_item_data.rating, EXCLUDED.rating),
                played = CASE WHEN {use_watch} THEN EXCLUDED.played ELSE user_item_data.played END,

@@ -17,26 +17,45 @@ use crate::{
     repo::{
         locks::pin_users_ordered,
         user_data_key::{
-            resolve_single_version_data_key_locked_orm, resolve_version_data_keys_locked_orm,
+            resolve_single_version_content_id_locked_orm, resolve_version_content_ids_locked_orm,
         },
     },
 };
 
+#[cfg(test)]
+pub(crate) async fn seed_content_progress(
+    db: &sea_orm::DatabaseConnection,
+    user_id: Uuid,
+    content_id: i64,
+) -> Result<crate::entities::user_item_data::Model, sea_orm::DbErr> {
+    use crate::entities::user_item_data;
+    use sea_orm::ActiveModelTrait;
+
+    user_item_data::ActiveModel {
+        user_id: Set(user_id),
+        content_id: Set(content_id),
+        playback_position_ticks: Set(12345),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+}
+
 async fn with_locked_version_key(
     pool: &PgPool,
     item_id: i64,
-    write: impl AsyncFnOnce(&DatabaseTransaction, String) -> DbResult<()>,
+    write: impl AsyncFnOnce(&DatabaseTransaction, i64) -> DbResult<()>,
 ) -> DbResult<()> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    if let Some(data_key) = resolve_single_version_data_key_locked_orm(&tx, item_id).await? {
-        write(&tx, data_key).await?;
+    if let Some(content_id) = resolve_single_version_content_id_locked_orm(&tx, item_id).await? {
+        write(&tx, content_id).await?;
     }
     tx.commit().await.map_err(orm_err)?;
     Ok(())
 }
 
 fn user_item_conflict() -> OnConflict {
-    OnConflict::columns([Column::UserId, Column::DataKey])
+    OnConflict::columns([Column::UserId, Column::ContentId])
 }
 
 const FIRST_PLAYED_DATE: &str =
@@ -63,7 +82,7 @@ pub async fn update_from_user_data(
     if is_explicit_reset(played, play_count, position_ticks) {
         return mark_unplayed(pool, user_id, item_id).await;
     }
-    with_locked_version_key(pool, item_id, async move |tx, data_key| {
+    with_locked_version_key(pool, item_id, async move |tx, content_id| {
         let mut conflict = user_item_conflict();
         conflict.update_columns([
             Column::PlaybackPositionTicks,
@@ -87,7 +106,7 @@ pub async fn update_from_user_data(
             .into_table(UserItemData)
             .columns([
                 Column::UserId,
-                Column::DataKey,
+                Column::ContentId,
                 Column::PlaybackPositionTicks,
                 Column::Played,
                 Column::PlayCount,
@@ -96,7 +115,7 @@ pub async fn update_from_user_data(
             ])
             .values([
                 Expr::val(user_id),
-                Expr::val(data_key),
+                Expr::val(content_id),
                 Expr::val(position_ticks),
                 Expr::val(played),
                 Expr::val(play_count.unwrap_or_default()),
@@ -130,8 +149,8 @@ pub async fn record_playback_progress(
     else {
         return Ok(());
     };
-    with_locked_version_key(pool, item_id, async move |tx, data_key| {
-        record_playback_progress_on(tx, user_id, data_key, position_ticks, played, reported_at)
+    with_locked_version_key(pool, item_id, async move |tx, content_id| {
+        record_playback_progress_on(tx, user_id, content_id, position_ticks, played, reported_at)
             .await
     })
     .await
@@ -140,7 +159,7 @@ pub async fn record_playback_progress(
 pub(super) async fn record_playback_progress_on(
     tx: &DatabaseTransaction,
     user_id: Uuid,
-    data_key: String,
+    content_id: i64,
     position_ticks: i64,
     played: bool,
     reported_at: DateTime<Utc>,
@@ -148,7 +167,7 @@ pub(super) async fn record_playback_progress_on(
     let reported_at = Some(reported_at.fixed_offset());
     UserItemData::insert(user_item_data::ActiveModel {
         user_id: Set(user_id),
-        data_key: Set(data_key),
+        content_id: Set(content_id),
         playback_position_ticks: Set(position_ticks),
         played: Set(played),
         last_played_date: Set(reported_at),
@@ -223,7 +242,7 @@ pub async fn record_playback_progress_batch(
         .iter()
         .map(|(_, _, item_id, ..)| *item_id)
         .collect();
-    let key_map = resolve_version_data_keys_locked_orm(&tx, &all_item_ids).await?;
+    let key_map = resolve_version_content_ids_locked_orm(&tx, &all_item_ids).await?;
     let mut user_ids: Vec<_> = normalized
         .iter()
         .filter_map(|(_, user_id, item_id, ..)| key_map.contains_key(item_id).then_some(*user_id))
@@ -239,7 +258,7 @@ pub async fn record_playback_progress_batch(
     user_ids.clear();
     let mut session_ids = Vec::with_capacity(normalized.len());
     let mut item_ids = Vec::with_capacity(normalized.len());
-    let mut data_keys = Vec::with_capacity(normalized.len());
+    let mut content_ids = Vec::with_capacity(normalized.len());
     let mut positions = Vec::with_capacity(normalized.len());
     let mut played = Vec::with_capacity(normalized.len());
     let mut reported_at = Vec::with_capacity(normalized.len());
@@ -248,13 +267,13 @@ pub async fn record_playback_progress_batch(
         if pinned_users.binary_search(&user_id).is_err() {
             continue;
         }
-        let Some(data_key) = key_map.get(&item_id) else {
+        let Some(content_id) = key_map.get(&item_id) else {
             continue;
         };
         session_ids.push(session_id.clone());
         user_ids.push(user_id);
         item_ids.push(item_id);
-        data_keys.push(data_key.clone());
+        content_ids.push(*content_id);
         positions.push(position_ticks);
         played.push(is_played);
         // The binary timestamptz[] binding already truncates to microseconds.
@@ -264,12 +283,12 @@ pub async fn record_playback_progress_batch(
     let sql = format!(
         r#"WITH incoming AS (
                 SELECT *
-                FROM UNNEST($1::text[], $2::uuid[], $3::bigint[], $4::text[], $5::bigint[], $6::boolean[], $7::timestamptz[])
-                    AS update(session_id, user_id, item_id, data_key, position_ticks, played, reported_at)
+                FROM UNNEST($1::text[], $2::uuid[], $3::bigint[], $4::bigint[], $5::bigint[], $6::boolean[], $7::timestamptz[])
+                    AS update(session_id, user_id, item_id, content_id, position_ticks, played, reported_at)
             ), valid AS (
-                SELECT DISTINCT ON (update.user_id, update.data_key)
+                SELECT DISTINCT ON (update.user_id, update.content_id)
                        update.user_id,
-                       update.data_key,
+                       update.content_id,
                        update.position_ticks,
                        update.played,
                        update.reported_at
@@ -278,20 +297,20 @@ pub async fn record_playback_progress_batch(
                   ON session.id = update.session_id
                  AND session.user_id = update.user_id
                  AND session.now_playing_item_id = update.item_id
-                ORDER BY update.user_id, update.data_key,
+                ORDER BY update.user_id, update.content_id,
                          update.reported_at DESC, update.session_id
             ), ordered AS (
-                SELECT user_id, data_key, position_ticks, played, reported_at
+                SELECT user_id, content_id, position_ticks, played, reported_at
                 FROM valid
-                ORDER BY user_id, data_key COLLATE "C"
+                ORDER BY user_id, content_id
             ), persisted AS (
                 INSERT INTO user_item_data (
-                    user_id, data_key, playback_position_ticks, played,
+                    user_id, content_id, playback_position_ticks, played,
                     last_played_date, playback_position_updated_at, hide_from_resume
                 )
-                SELECT user_id, data_key, position_ticks, played, reported_at, reported_at, FALSE
+                SELECT user_id, content_id, position_ticks, played, reported_at, reported_at, FALSE
                 FROM ordered
-                ON CONFLICT (user_id, data_key) DO UPDATE SET
+                ON CONFLICT (user_id, content_id) DO UPDATE SET
                     playback_position_ticks = EXCLUDED.playback_position_ticks,
                     played = EXCLUDED.played,
                     last_played_date = {FIRST_PLAYED_DATE},
@@ -310,7 +329,7 @@ pub async fn record_playback_progress_batch(
             session_ids.into(),
             user_ids.into(),
             item_ids.into(),
-            data_keys.into(),
+            content_ids.into(),
             positions.into(),
             played.into(),
             reported_at.into(),
@@ -390,8 +409,8 @@ pub async fn record_playback_started(
     item_id: i64,
     started_at: DateTime<Utc>,
 ) -> DbResult<()> {
-    with_locked_version_key(pool, item_id, async move |tx, data_key| {
-        record_playback_started_on(tx, user_id, data_key, started_at).await
+    with_locked_version_key(pool, item_id, async move |tx, content_id| {
+        record_playback_started_on(tx, user_id, content_id, started_at).await
     })
     .await
 }
@@ -399,13 +418,13 @@ pub async fn record_playback_started(
 pub(super) async fn record_playback_started_on(
     tx: &DatabaseTransaction,
     user_id: Uuid,
-    data_key: String,
+    content_id: i64,
     started_at: DateTime<Utc>,
 ) -> DbResult<()> {
     let started_at = Some(started_at.fixed_offset());
     UserItemData::insert(user_item_data::ActiveModel {
         user_id: Set(user_id),
-        data_key: Set(data_key),
+        content_id: Set(content_id),
         play_count: Set(1),
         last_played_date: Set(started_at),
         playback_position_updated_at: Set(started_at),
@@ -436,8 +455,8 @@ async fn locked_user_version_keys(
     tx: &DatabaseTransaction,
     user_id: Uuid,
     item_ids: &[i64],
-) -> DbResult<Vec<String>> {
-    let key_map = resolve_version_data_keys_locked_orm(tx, item_ids).await?;
+) -> DbResult<Vec<i64>> {
+    let key_map = resolve_version_content_ids_locked_orm(tx, item_ids).await?;
     if key_map.is_empty() || pin_users_ordered(tx, &[user_id]).await?.is_empty() {
         return Ok(Vec::new());
     }
@@ -471,19 +490,19 @@ pub async fn mark_played_many(
         tx.commit().await.map_err(orm_err)?;
         return Ok(());
     }
-    // Insert in ascending `data_key` order so Tier 3 row locks strictly match
-    // `merge_content_keys_in_tx`'s `(user_id, data_key)` lock order.
-    // arch-guard: allow-raw-sql(UNNEST keeps played upserts in C-collated data key lock order)
+    // Insert in ascending `content_id` order so Tier 3 row locks strictly match
+    // `merge_content_keys_in_tx`'s `(user_id, content_id)` lock order.
+    // arch-guard: allow-raw-sql(UNNEST keeps played upserts in numeric content ID lock order)
     let statement = Statement::from_sql_and_values(
         DbBackend::Postgres,
         r#"INSERT INTO user_item_data (
-                user_id, data_key, playback_position_ticks, played, play_count,
+                user_id, content_id, playback_position_ticks, played, play_count,
                 last_played_date, playback_position_updated_at, hide_from_resume
            )
-           SELECT $1, data_key, 0, TRUE, 1, $3, NOW(), FALSE
-           FROM UNNEST($2::text[]) AS data_key
-           ORDER BY data_key COLLATE "C"
-           ON CONFLICT (user_id, data_key) DO UPDATE SET
+           SELECT $1, content_id, 0, TRUE, 1, $3, NOW(), FALSE
+           FROM UNNEST($2::bigint[]) AS content_id
+           ORDER BY content_id
+           ON CONFLICT (user_id, content_id) DO UPDATE SET
                played = TRUE,
                playback_position_ticks = 0,
                play_count = GREATEST(user_item_data.play_count, 1),
@@ -511,17 +530,17 @@ pub async fn mark_unplayed_many(pool: &PgPool, user_id: Uuid, item_ids: &[i64]) 
         tx.commit().await.map_err(orm_err)?;
         return Ok(());
     }
-    // arch-guard: allow-raw-sql(UNNEST keeps manual resets in C-collated data key lock order)
+    // arch-guard: allow-raw-sql(UNNEST keeps manual resets in numeric content ID lock order)
     let statement = Statement::from_sql_and_values(
         DbBackend::Postgres,
         r#"INSERT INTO user_item_data (
-                user_id, data_key, played, playback_position_ticks,
+                user_id, content_id, played, playback_position_ticks,
                 playback_position_updated_at, hide_from_resume
            )
-           SELECT $1, data_key, FALSE, 0, NOW(), FALSE
-           FROM UNNEST($2::text[]) AS data_key
-           ORDER BY data_key COLLATE "C"
-           ON CONFLICT (user_id, data_key) DO UPDATE SET
+           SELECT $1, content_id, FALSE, 0, NOW(), FALSE
+           FROM UNNEST($2::bigint[]) AS content_id
+           ORDER BY content_id
+           ON CONFLICT (user_id, content_id) DO UPDATE SET
                played = FALSE,
                playback_position_ticks = 0,
                play_count = 0,
@@ -541,10 +560,10 @@ pub async fn set_favorite(
     item_id: i64,
     is_favorite: bool,
 ) -> DbResult<()> {
-    with_locked_version_key(pool, item_id, async move |tx, data_key| {
+    with_locked_version_key(pool, item_id, async move |tx, content_id| {
         UserItemData::insert(user_item_data::ActiveModel {
             user_id: Set(user_id),
-            data_key: Set(data_key),
+            content_id: Set(content_id),
             is_favorite: Set(is_favorite),
             ..Default::default()
         })
@@ -569,10 +588,10 @@ pub async fn set_hide_from_resume(
     item_id: i64,
     hide: bool,
 ) -> DbResult<()> {
-    with_locked_version_key(pool, item_id, async move |tx, data_key| {
+    with_locked_version_key(pool, item_id, async move |tx, content_id| {
         UserItemData::insert(user_item_data::ActiveModel {
             user_id: Set(user_id),
-            data_key: Set(data_key),
+            content_id: Set(content_id),
             hide_from_resume: Set(hide),
             ..Default::default()
         })

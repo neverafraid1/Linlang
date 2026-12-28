@@ -5,7 +5,7 @@ use sea_orm::entity::prelude::*;
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
 #[sea_orm(table_name = "libraries")]
 pub struct Model {
-    #[sea_orm(primary_key)]
+    #[sea_orm(primary_key, unique_key = "libraries_id_kind_key")]
     pub id: i64,
     #[sea_orm(column_type = "Text")]
     pub name: String,
@@ -17,35 +17,33 @@ pub struct Model {
     pub options: Json,
     pub created_at: DateTimeWithTimeZone,
     pub last_scan_at: Option<DateTimeWithTimeZone>,
+    #[sea_orm(column_type = "Text", unique_key = "libraries_id_kind_key")]
+    pub kind: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
+    #[sea_orm(has_many = "super::external_list_sources::Entity")]
+    ExternalListSources,
     #[sea_orm(has_many = "super::external_lists::Entity")]
     ExternalLists,
-    #[sea_orm(has_many = "super::library_item_counts::Entity")]
-    LibraryItemCounts,
+    #[sea_orm(has_many = "super::images::Entity")]
+    Images,
     #[sea_orm(has_many = "super::media_entities::Entity")]
     MediaEntities,
-    #[sea_orm(has_many = "super::media_versions::Entity")]
-    MediaVersions,
-    #[sea_orm(has_many = "super::metadata_scrape_queue::Entity")]
-    MetadataScrapeQueue,
-    #[sea_orm(has_many = "super::person_credits::Entity")]
-    PersonCredits,
-    #[sea_orm(has_many = "super::person_library_credits::Entity")]
-    PersonLibraryCredits,
+    #[sea_orm(has_many = "super::scrobble_excluded_libraries::Entity")]
+    ScrobbleExcludedLibraries,
 }
 
-impl Related<super::external_lists::Entity> for Entity {
+impl Related<super::external_list_sources::Entity> for Entity {
     fn to() -> RelationDef {
-        Relation::ExternalLists.def()
+        Relation::ExternalListSources.def()
     }
 }
 
-impl Related<super::library_item_counts::Entity> for Entity {
+impl Related<super::images::Entity> for Entity {
     fn to() -> RelationDef {
-        Relation::LibraryItemCounts.def()
+        Relation::Images.def()
     }
 }
 
@@ -55,27 +53,22 @@ impl Related<super::media_entities::Entity> for Entity {
     }
 }
 
-impl Related<super::media_versions::Entity> for Entity {
+impl Related<super::scrobble_excluded_libraries::Entity> for Entity {
     fn to() -> RelationDef {
-        Relation::MediaVersions.def()
+        Relation::ScrobbleExcludedLibraries.def()
     }
 }
 
-impl Related<super::metadata_scrape_queue::Entity> for Entity {
+impl Related<super::external_lists::Entity> for Entity {
     fn to() -> RelationDef {
-        Relation::MetadataScrapeQueue.def()
+        super::external_list_sources::Relation::ExternalLists.def()
     }
-}
-
-impl Related<super::person_credits::Entity> for Entity {
-    fn to() -> RelationDef {
-        Relation::PersonCredits.def()
-    }
-}
-
-impl Related<super::person_library_credits::Entity> for Entity {
-    fn to() -> RelationDef {
-        Relation::PersonLibraryCredits.def()
+    fn via() -> Option<RelationDef> {
+        Some(
+            super::external_list_sources::Relation::Libraries
+                .def()
+                .rev(),
+        )
     }
 }
 

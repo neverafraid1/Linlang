@@ -1,4 +1,4 @@
-//! PostgreSQL 18 regressions for playback reporting.
+//! PostgreSQL 19 regressions for playback reporting.
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};

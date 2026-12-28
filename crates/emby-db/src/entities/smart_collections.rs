@@ -15,14 +15,16 @@ pub struct Model {
     pub last_synced_at: Option<DateTimeWithTimeZone>,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
+    #[sea_orm(column_type = "Text")]
+    pub management: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
     #[sea_orm(
         belongs_to = "super::collections::Entity",
-        from = "Column::CollectionId",
-        to = "super::collections::Column::Id",
+        from = "(Column::CollectionId, Column::Management)",
+        to = "(super::collections::Column::Id, super::collections::Column::Management)",
         on_update = "NoAction",
         on_delete = "Cascade"
     )]

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::error::{DbError, DbResult};
+use crate::projections::media_item::Catalog;
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveValue::Set,
@@ -19,8 +20,9 @@ use uuid::Uuid;
 pub use super::playstate::{RemoteResumeUpdate, RemoteUnwatchedUpdate, RemoteWatchedUpdate};
 use crate::{
     entities::{
-        media_entities::{Column as EntCol, Entity as MediaEntities, Relation as EntRel},
-        media_versions::{Column as VerCol, Entity as MediaVersions, Relation as VerRel},
+        media_entities::{Column as EntCol, Entity as MediaEntities},
+        media_versions::{Column as VerCol, Entity as MediaVersions},
+        scrobble_excluded_libraries as exclusions,
         user_item_data::{Column as UidCol, Entity as UserItemData},
         user_scrobble_accounts::{
             ActiveModel as AccountActiveModel, Column as AccCol, Entity as UserScrobbleAccounts,
@@ -34,7 +36,7 @@ use crate::{
         VisibilityPolicy,
         locks::{lock_id_exists, pin_libraries_ordered},
         seaorm_visibility_condition,
-        user_data_key::resolve_version_data_keys_locked_orm,
+        user_data_key::resolve_version_content_ids_locked_orm,
     },
 };
 
@@ -58,7 +60,7 @@ query_result! {
         pub version_id: i64,
         pub entity_type: String,
         pub library_id: i64,
-        pub data_key: String,
+        pub content_id: i64,
         pub name: String,
         pub production_year: Option<i32>,
         pub provider_ids: JsonValue,
@@ -87,7 +89,7 @@ query_result! {
     pub struct SyncableMovieRow {
         pub version_id: i64,
         pub library_id: i64,
-        pub data_key: String,
+        pub content_id: i64,
         pub name: String,
         pub production_year: Option<i32>,
         pub provider_ids: JsonValue,
@@ -125,7 +127,7 @@ query_result! {
     pub struct SyncableEpisodeRow {
         pub version_id: i64,
         pub library_id: i64,
-        pub data_key: String,
+        pub content_id: i64,
         pub name: String,
         pub season_number: Option<i32>,
         pub episode_number: Option<i32>,
@@ -153,7 +155,7 @@ query_result! {
     pub struct SyncableSeriesRow {
         pub version_id: i64,
         pub library_id: i64,
-        pub data_key: String,
+        pub content_id: i64,
         pub name: String,
         pub production_year: Option<i32>,
         pub provider_ids: JsonValue,
@@ -193,7 +195,46 @@ END";
 const NEXTVAL_BINDING_SEQ_SQL: &str =
     "nextval('public.user_scrobble_accounts_binding_version_seq')";
 
-fn account_model_to_row(m: AccountModel) -> UserScrobbleAccountRow {
+#[derive(FromQueryResult)]
+struct AccountSnapshot {
+    #[sea_orm(nested)]
+    account: AccountModel,
+    excluded_library_ids: Vec<i64>,
+}
+
+// Read options and exclusions from one statement snapshot. Mixing a binding
+// from an older revision with a later scope could send a now excluded title.
+fn accounts() -> sea_orm::Select<UserScrobbleAccounts> {
+    UserScrobbleAccounts::find().column_as(Expr::cust(
+        "ARRAY(SELECT x.library_id FROM scrobble_excluded_libraries x
+          WHERE x.user_id=user_scrobble_accounts.user_id AND x.provider=user_scrobble_accounts.provider
+          ORDER BY x.library_id)"),"excluded_library_ids")
+}
+
+async fn excluded_libraries(
+    tx: &DatabaseTransaction,
+    user_id: Uuid,
+    provider: &str,
+) -> DbResult<Vec<i64>> {
+    use exclusions::Column as Ex;
+    exclusions::Entity::find()
+        .select_only()
+        .column(Ex::LibraryId)
+        .filter(Ex::UserId.eq(user_id))
+        .filter(Ex::Provider.eq(provider))
+        .order_by_asc(Ex::LibraryId)
+        .into_tuple::<i64>()
+        .all(tx)
+        .await
+        .map_err(orm_err)
+}
+
+fn account_model_to_row(
+    AccountSnapshot {
+        account: m,
+        excluded_library_ids,
+    }: AccountSnapshot,
+) -> UserScrobbleAccountRow {
     UserScrobbleAccountRow {
         user_id: m.user_id,
         provider: m.provider,
@@ -209,7 +250,7 @@ fn account_model_to_row(m: AccountModel) -> UserScrobbleAccountRow {
         import_watched_enabled: m.import_watched_enabled,
         import_playback_progress: m.import_playback_progress,
         skip_unwatched_import: m.skip_unwatched_import,
-        excluded_library_ids: m.excluded_library_ids,
+        excluded_library_ids,
         binding_version: m.binding_version,
         last_activities: m.last_activities,
         last_etags: m.last_etags,
@@ -235,7 +276,10 @@ pub async fn get(
     provider: &str,
 ) -> DbResult<Option<UserScrobbleAccountRow>> {
     let db = orm_db(pool);
-    let row = UserScrobbleAccounts::find_by_id((user_id, provider.to_owned()))
+    let row = accounts()
+        .filter(AccCol::UserId.eq(user_id))
+        .filter(AccCol::Provider.eq(provider))
+        .into_model::<AccountSnapshot>()
         .one(&db)
         .await
         .map_err(orm_err)?;
@@ -245,11 +289,12 @@ pub async fn get(
 /// Lists all enabled accounts whose owning Linlang user is NOT disabled.
 pub async fn list_enabled_active(pool: &PgPool) -> DbResult<Vec<UserScrobbleAccountRow>> {
     let db = orm_db(pool);
-    let rows = UserScrobbleAccounts::find()
+    let rows = accounts()
         .join(JoinType::InnerJoin, AccRel::Users.def())
         .filter(active_account_condition())
         .order_by_asc(AccCol::UserId)
         .order_by_asc(AccCol::Provider)
+        .into_model::<AccountSnapshot>()
         .all(&db)
         .await
         .map_err(orm_err)?;
@@ -276,11 +321,12 @@ pub async fn list_enabled_active_by_provider(
     provider: &str,
 ) -> DbResult<Vec<UserScrobbleAccountRow>> {
     let db = orm_db(pool);
-    let rows = UserScrobbleAccounts::find()
+    let rows = accounts()
         .join(JoinType::InnerJoin, AccRel::Users.def())
         .filter(AccCol::Provider.eq(provider))
         .filter(active_account_condition())
         .order_by_asc(AccCol::UserId)
+        .into_model::<AccountSnapshot>()
         .all(&db)
         .await
         .map_err(orm_err)?;
@@ -301,6 +347,7 @@ pub async fn upsert_tokens(
     token_expires_at: DateTime<Utc>,
 ) -> DbResult<UserScrobbleAccountRow> {
     let db = orm_db(pool);
+    let tx = db.begin().await.map_err(orm_err)?;
     let saved = UserScrobbleAccounts::insert(AccountActiveModel {
         user_id: Set(user_id),
         provider: Set(provider.to_owned()),
@@ -336,10 +383,15 @@ pub async fn upsert_tokens(
             .value(AccCol::UpdatedAt, Expr::current_timestamp())
             .to_owned(),
     )
-    .exec_with_returning(&db)
+    .exec_with_returning(&tx)
     .await
     .map_err(orm_err)?;
-    Ok(account_model_to_row(saved))
+    let excluded_library_ids = excluded_libraries(&tx, user_id, provider).await?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok(account_model_to_row(AccountSnapshot {
+        account: saved,
+        excluded_library_ids,
+    }))
 }
 
 /// Atomically persists rotated tokens ONLY if `refresh_token` still matches
@@ -358,6 +410,7 @@ pub async fn update_tokens_if_refresh_matches(
     new_expires_at: DateTime<Utc>,
 ) -> Result<UserScrobbleAccountRow, BindingWriteError> {
     let db = orm_db(pool);
+    let tx = db.begin().await.map_err(orm_err)?;
     let rows = UserScrobbleAccounts::update_many()
         .col_expr(AccCol::AccessToken, Expr::val(new_access_token.to_owned()))
         .col_expr(
@@ -375,13 +428,19 @@ pub async fn update_tokens_if_refresh_matches(
         .filter(AccCol::RefreshToken.eq(expected_refresh_token))
         .filter(AccCol::BindingVersion.eq(expected_binding_version))
         .filter(AccCol::Enabled.eq(true))
-        .exec_with_returning(&db)
+        .exec_with_returning(&tx)
         .await
         .map_err(orm_err)?;
-    rows.into_iter()
+    let account = rows
+        .into_iter()
         .next()
-        .map(account_model_to_row)
-        .ok_or(BindingWriteError::StaleBinding)
+        .ok_or(BindingWriteError::StaleBinding)?;
+    let excluded_library_ids = excluded_libraries(&tx, user_id, provider).await?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok(account_model_to_row(AccountSnapshot {
+        account,
+        excluded_library_ids,
+    }))
 }
 
 /// Updates user sync options. Resets incremental sync cursors whenever
@@ -411,6 +470,35 @@ pub async fn update_options(
         .map_err(orm_err)?
         .ok_or(BindingWriteError::StaleBinding)?;
 
+    let mut excluded_library_ids = options.excluded_library_ids.clone();
+    excluded_library_ids.sort_unstable();
+    excluded_library_ids.dedup();
+    let changed = excluded_libraries(&tx, user_id, provider).await? != excluded_library_ids;
+    if changed {
+        use exclusions::Column as Ex;
+        let pinned = pin_libraries_ordered(&tx, &excluded_library_ids).await?;
+        if pinned.len() != excluded_library_ids.len() {
+            return Err(DbError::ValidationError("Unknown excluded library".into()).into());
+        }
+        exclusions::Entity::delete_many()
+            .filter(Ex::UserId.eq(user_id))
+            .filter(Ex::Provider.eq(provider))
+            .exec(&tx)
+            .await
+            .map_err(orm_err)?;
+        if !excluded_library_ids.is_empty() {
+            exclusions::Entity::insert_many(excluded_library_ids.iter().map(|&id| {
+                exclusions::ActiveModel {
+                    user_id: Set(user_id),
+                    provider: Set(provider.to_owned()),
+                    library_id: Set(id),
+                }
+            }))
+            .exec_without_returning(&tx)
+            .await
+            .map_err(orm_err)?;
+        }
+    }
     let options_changed = current.enabled != options.enabled
         || current.scrobble_enabled != options.scrobble_enabled
         || current.sync_manual_playstate != options.sync_manual_playstate
@@ -419,7 +507,7 @@ pub async fn update_options(
         || current.import_watched_enabled != options.import_watched_enabled
         || current.import_playback_progress != options.import_playback_progress
         || current.skip_unwatched_import != options.skip_unwatched_import
-        || current.excluded_library_ids != options.excluded_library_ids;
+        || changed;
 
     let mut upd = UserScrobbleAccounts::update_many()
         .col_expr(AccCol::Enabled, Expr::val(options.enabled))
@@ -441,10 +529,6 @@ pub async fn update_options(
         .col_expr(
             AccCol::SkipUnwatchedImport,
             Expr::val(options.skip_unwatched_import),
-        )
-        .col_expr(
-            AccCol::ExcludedLibraryIds,
-            Expr::val(options.excluded_library_ids.clone()),
         )
         .col_expr(AccCol::UpdatedAt, Expr::current_timestamp());
 
@@ -469,7 +553,10 @@ pub async fn update_options(
         .ok_or(BindingWriteError::StaleBinding)?;
 
     tx.commit().await.map_err(orm_err)?;
-    Ok(account_model_to_row(updated))
+    Ok(account_model_to_row(AccountSnapshot {
+        account: updated,
+        excluded_library_ids,
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -587,7 +674,6 @@ pub async fn resolve_media_targets(
         return Ok(Vec::new());
     }
     let db = orm_db(pool);
-    let sv = Alias::new("sv");
     let se = Alias::new("se");
 
     let mut select = MediaVersions::find()
@@ -595,11 +681,14 @@ pub async fn resolve_media_targets(
         .column_as(VerCol::Id, "version_id")
         .column_as(EntCol::Type, "entity_type")
         .column(EntCol::LibraryId)
-        .column_as(EntCol::UserDataKey, "data_key")
+        .column_as(EntCol::ContentId, "content_id")
         .column(EntCol::Name)
         .column(EntCol::ProductionYear)
-        .column(EntCol::ProviderIds)
-        .column_as(EntCol::ParentIndexNumber, "season_number")
+        .expr(Expr::col((MediaEntities, Catalog::ProviderIds)))
+        .column_as(
+            Expr::col((MediaEntities, Catalog::ParentIndexNumber)),
+            "season_number",
+        )
         .column_as(EntCol::IndexNumber, "episode_number")
         .column_as(Expr::cust(EPISODE_END_NUMBER_SQL), "episode_end_number")
         .column_as(VerCol::Path, "media_path")
@@ -609,20 +698,25 @@ pub async fn resolve_media_targets(
             "series_year",
         )
         .column_as(
-            Expr::col((se.clone(), EntCol::ProviderIds)),
+            Expr::col((se.clone(), Catalog::ProviderIds)),
             "series_provider_ids",
         )
         .column(VerCol::RunTimeTicks)
-        .join(JoinType::InnerJoin, VerRel::MediaEntities2.def())
-        .join_as(JoinType::LeftJoin, EntRel::MediaVersions1.def(), sv.clone())
         .filter(col_eq_any(VerCol::Id, version_ids.to_vec()));
 
-    QueryTrait::query(&mut select).join_as(
-        JoinType::LeftJoin,
-        MediaEntities,
-        se.clone(),
-        Expr::col((se, EntCol::Id)).equals((sv, VerCol::EntityId)),
-    );
+    QueryTrait::query(&mut select)
+        .join_as(
+            JoinType::InnerJoin,
+            Catalog::Table,
+            MediaEntities,
+            Expr::col((MediaEntities, EntCol::Id)).equals((MediaVersions, VerCol::EntityId)),
+        )
+        .join_as(
+            JoinType::LeftJoin,
+            Catalog::Table,
+            se.clone(),
+            Expr::col((se, EntCol::Id)).equals((MediaEntities, Catalog::SeriesEntityId)),
+        );
 
     select
         .into_model::<ScrobbleMediaTargetQueryRow>()
@@ -634,7 +728,7 @@ pub async fn resolve_media_targets(
 
 /// Lists deduplicated local movies accessible to `user_id` under their
 /// `UserAccessContext` (visible libraries minus excluded libraries, parental
-/// rating limit, and tag policy). Deduplicates by `user_data_key` AFTER
+/// rating limit, and tag policy). Deduplicates by `content_id` AFTER
 /// applying library/policy filters so cross-library copies and multi-version
 /// files collapse to one canonical sync candidate.
 #[allow(clippy::too_many_arguments)]
@@ -746,8 +840,8 @@ fn attach_primary_version_and_user_data_joins<E: EntityTrait>(
             JoinType::LeftJoin,
             UserItemData,
             Condition::all().add(UidCol::UserId.eq(user_id)).add(
-                Expr::col((UidCol::DataKey.entity_name(), UidCol::DataKey))
-                    .equals((EntCol::UserDataKey.entity_name(), EntCol::UserDataKey)),
+                Expr::col((UidCol::ContentId.entity_name(), UidCol::ContentId))
+                    .equals((EntCol::ContentId.entity_name(), EntCol::ContentId)),
             ),
         );
 }
@@ -761,6 +855,9 @@ fn apply_syncable_entity_filters(
     policy_inclusive: bool,
     version_ids: Option<&[i64]>,
 ) -> sea_orm::Select<MediaEntities> {
+    QueryTrait::query(&mut select)
+        .from_clear()
+        .from_as(Catalog::Table, MediaEntities);
     select = select
         // Fixed type literals let generic plans use the catalog and episode partial indexes.
         .filter(Expr::col((MediaEntities, EntCol::Type)).eq(item_type))
@@ -786,7 +883,7 @@ fn apply_syncable_entity_filters(
         select = select.filter(EntCol::Id.in_subquery(entity_subquery));
     }
     select
-        .order_by_asc(EntCol::UserDataKey)
+        .order_by_asc(EntCol::ContentId)
         .order_by_asc(EntCol::DateCreated)
         .order_by_asc(EntCol::Id)
 }
@@ -807,13 +904,13 @@ async fn list_syncable_movies_impl(
     let db = orm_db(pool);
     let mut select = MediaEntities::find()
         .select_only()
-        .distinct_on([(EntCol::UserDataKey.entity_name(), EntCol::UserDataKey)])
+        .distinct_on([(EntCol::ContentId.entity_name(), EntCol::ContentId)])
         .column_as(VerCol::Id, "version_id")
         .column(EntCol::LibraryId)
-        .column_as(EntCol::UserDataKey, "data_key")
+        .column_as(EntCol::ContentId, "content_id")
         .column(EntCol::Name)
         .column(EntCol::ProductionYear)
-        .column(EntCol::ProviderIds)
+        .expr(Expr::col((MediaEntities, Catalog::ProviderIds)))
         .column(VerCol::RunTimeTicks)
         .column_as(
             Expr::cust("COALESCE(user_item_data.played, FALSE)"),
@@ -882,17 +979,19 @@ async fn list_syncable_episodes_impl(
         return Ok(Vec::new());
     }
     let db = orm_db(pool);
-    let sv = Alias::new("sv");
     let se = Alias::new("se");
 
     let mut select = MediaEntities::find()
         .select_only()
-        .distinct_on([(EntCol::UserDataKey.entity_name(), EntCol::UserDataKey)])
+        .distinct_on([(EntCol::ContentId.entity_name(), EntCol::ContentId)])
         .column_as(VerCol::Id, "version_id")
         .column(EntCol::LibraryId)
-        .column_as(EntCol::UserDataKey, "data_key")
+        .column_as(EntCol::ContentId, "content_id")
         .column(EntCol::Name)
-        .column_as(EntCol::ParentIndexNumber, "season_number")
+        .column_as(
+            Expr::col((MediaEntities, Catalog::ParentIndexNumber)),
+            "season_number",
+        )
         .column_as(EntCol::IndexNumber, "episode_number")
         .column_as(Expr::cust(EPISODE_END_NUMBER_SQL), "episode_end_number")
         .column_as(VerCol::Path, "media_path")
@@ -902,10 +1001,13 @@ async fn list_syncable_episodes_impl(
             "series_year",
         )
         .column_as(
-            Expr::col((se.clone(), EntCol::ProviderIds)),
+            Expr::col((se.clone(), Catalog::ProviderIds)),
             "series_provider_ids",
         )
-        .column_as(EntCol::ProviderIds, "episode_provider_ids")
+        .column_as(
+            Expr::col((MediaEntities, Catalog::ProviderIds)),
+            "episode_provider_ids",
+        )
         .column(VerCol::RunTimeTicks)
         .column_as(
             Expr::cust("COALESCE(user_item_data.played, FALSE)"),
@@ -923,20 +1025,12 @@ async fn list_syncable_episodes_impl(
         .column(UidCol::PlaybackPositionUpdatedAt);
 
     attach_primary_version_and_user_data_joins(&mut select, user_id);
-    QueryTrait::query(&mut select)
-        .join_as(
-            JoinType::LeftJoin,
-            MediaVersions,
-            sv.clone(),
-            Expr::col((sv.clone(), VerCol::Id))
-                .equals((EntCol::SeriesId.entity_name(), EntCol::SeriesId)),
-        )
-        .join_as(
-            JoinType::LeftJoin,
-            MediaEntities,
-            se.clone(),
-            Expr::col((se, EntCol::Id)).equals((sv, VerCol::EntityId)),
-        );
+    QueryTrait::query(&mut select).join_as(
+        JoinType::LeftJoin,
+        Catalog::Table,
+        se.clone(),
+        Expr::col((se, EntCol::Id)).equals((MediaEntities, Catalog::SeriesEntityId)),
+    );
 
     let select = apply_syncable_entity_filters(
         select,
@@ -970,13 +1064,13 @@ pub async fn list_syncable_series(
     let db = orm_db(pool);
     let mut select = MediaEntities::find()
         .select_only()
-        .distinct_on([(EntCol::UserDataKey.entity_name(), EntCol::UserDataKey)])
+        .distinct_on([(EntCol::ContentId.entity_name(), EntCol::ContentId)])
         .column_as(VerCol::Id, "version_id")
         .column(EntCol::LibraryId)
-        .column_as(EntCol::UserDataKey, "data_key")
+        .column_as(EntCol::ContentId, "content_id")
         .column(EntCol::Name)
         .column(EntCol::ProductionYear)
-        .column(EntCol::ProviderIds);
+        .expr(Expr::col((MediaEntities, Catalog::ProviderIds)));
 
     QueryTrait::query(&mut select).join(
         JoinType::InnerJoin,
@@ -1014,7 +1108,7 @@ async fn lock_matching_updates<'a, T>(
     provider: &str,
     expected_binding_version: i64,
     updates: &'a [T],
-    identity: impl Fn(&T) -> (i64, &str),
+    identity: impl Fn(&T) -> (i64, i64),
 ) -> Result<Vec<&'a T>, BindingWriteError> {
     if !lock_id_exists(tx, Users, UserCol::Id, user_id, LockType::KeyShare).await? {
         return Err(BindingWriteError::StaleBinding);
@@ -1049,12 +1143,12 @@ async fn lock_matching_updates<'a, T>(
         .into_iter()
         .filter_map(|(id, library)| pinned.binary_search(&library).is_ok().then_some(id))
         .collect();
-    let keys = resolve_version_data_keys_locked_orm(tx, &version_ids).await?;
+    let keys = resolve_version_content_ids_locked_orm(tx, &version_ids).await?;
     Ok(updates
         .iter()
         .filter(|u| {
             let (version_id, expected) = identity(u);
-            keys.get(&version_id).map(String::as_str) == Some(expected)
+            keys.get(&version_id).copied() == Some(expected)
         })
         .collect())
 }
@@ -1079,7 +1173,7 @@ pub async fn apply_remote_watched_batch(
         provider,
         expected_binding_version,
         updates,
-        |u| (u.version_id, u.expected_user_data_key.as_str()),
+        |u| (u.version_id, u.expected_content_id),
     )
     .await?;
     let affected = super::playstate::remote::watched_tx(&tx, user_id, updates).await?;
@@ -1107,7 +1201,7 @@ pub async fn apply_remote_unwatched_batch(
         provider,
         expected_binding_version,
         updates,
-        |u| (u.version_id, u.expected_user_data_key.as_str()),
+        |u| (u.version_id, u.expected_content_id),
     )
     .await?;
     let affected = super::playstate::remote::unwatched_tx(&tx, user_id, updates).await?;
@@ -1138,7 +1232,7 @@ pub async fn apply_remote_resume_batch(
         provider,
         expected_binding_version,
         updates,
-        |u| (u.version_id, u.expected_user_data_key.as_str()),
+        |u| (u.version_id, u.expected_content_id),
     )
     .await?;
     let affected = super::playstate::remote::resume_tx(&tx, user_id, updates).await?;

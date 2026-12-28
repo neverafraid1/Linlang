@@ -62,7 +62,7 @@ W0_TEST_DEPENDENCIES = (
 W0_PRODUCTION_EDGES = {
     (source, target) for source, targets in W0_DEPENDENCIES.items() for target in targets
 }
-PG18_LEDGER = "scripts/b15-pg18-tests.json"
+PG19_LEDGER = "scripts/b15-pg19-tests.json"
 CI_WORKFLOW = ".github/workflows/ci.yml"
 RELEASE_WORKFLOW = ".github/workflows/release.yml"
 MEDIA = "crates/emby-media"
@@ -90,7 +90,7 @@ native-probe = ["emby-media/native-probe"]
 ffmpeg-static = ["native-probe", "emby-media/ffmpeg-static"]"""
 SERVER_TESTS = "crates/emby-server/src/tests.rs"
 SCANNER_SERVICE = "crates/emby-server/src/scanner_service.rs"
-APP_PG18_TESTS = f"{APP}/src/tasks/pg18.rs"
+APP_PG19_TESTS = f"{APP}/src/tasks/pg19.rs"
 STARTUP_ORIGIN = "startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_slots"
 W1_MIGRATION_ORIGINS = (
     "dropped_manual_dispatch_on_full_queue_leaves_task_idle",
@@ -131,11 +131,11 @@ W0_SERVER_ORIGINS = (
 
 W1_SERVER_ORIGINS = tuple(name for name in W0_SERVER_ORIGINS if name not in W1_MIGRATION_ORIGINS)
 W1_APP_NAMES = (*W1_MIGRATION_ORIGINS, "full_fs_queue_does_not_block_dispatch")
-W1_APP_TESTS = {f"tasks::pg18::{name}" for name in W1_APP_NAMES}
+W1_APP_TESTS = {f"tasks::pg19::{name}" for name in W1_APP_NAMES}
 RETAINED_ORIGIN = "graceful_shutdown_flushes_buffered_playback_progress_and_activity"
 
 
-def pg18_test(name: str) -> str:
+def pg19_test(name: str) -> str:
     return f"""#[tokio::test(flavor = "current_thread")]
 #[ignore]
 async fn {name}() {{
@@ -276,18 +276,18 @@ pub struct ApiState {
         prefix = f"{path}:{line}: {rule}: "
         self.assertRegex(output, rf"(?m)^{re.escape(prefix)}.*" + ".*".join(map(re.escape, details)))
 
-    def write_pg18_config(self, ledger: dict) -> None:
+    def write_pg19_config(self, ledger: dict) -> None:
         """Give each declared CI group a matching step and a disposable database."""
-        self.write(PG18_LEDGER, json.dumps(ledger, indent=2))
+        self.write(PG19_LEDGER, json.dumps(ledger, indent=2))
         groups = ledger["ci_groups"]
         databases = " ".join(group["database"] for group in groups.values())
         workflow = f"""on: [push]
 jobs:
-  pg18-integration:
+  pg19-integration:
     runs-on: ubuntu-24.04
     services:
       postgres:
-        image: postgres:18
+        image: postgres:19-trixie
         env:
           POSTGRES_DB: linlang_ci_test
           POSTGRES_USER: linlang
@@ -311,21 +311,21 @@ jobs:
                 command = f"|\n          {command}"
             workflow += f"""
 
-      - name: Test {package} against PostgreSQL 18
+      - name: Test {package} against PostgreSQL 19
         env:
           TEST_DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/{group['database']}
         run: {command}"""
         self.write(CI_WORKFLOW, workflow)
 
-    def write_pg18_workspace(self) -> dict:
+    def write_pg19_workspace(self) -> dict:
         self.write_b15_workspace(baseline=True)
         self.append_fixture("crates/emby-server/src/main.rs", """mod scanner_service;
 #[cfg(test)]
 mod tests;""")
         self.write(f"{APP}/src/lib.rs", "mod tasks;")
-        self.write(f"{APP}/src/tasks/mod.rs", "#[cfg(test)]\nmod pg18;")
+        self.write(f"{APP}/src/tasks/mod.rs", "#[cfg(test)]\nmod pg19;")
         scanner_tests = "\n\n".join(f"""    #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL 19 test database"]
     async fn {name}() {{
         let _ = std::env::var("TEST_DATABASE_URL");
     }}""" for name in W0_SCANNER_ORIGINS)
@@ -344,7 +344,7 @@ mod tests;""")
                     "destinations": [{
                         "package": "linlang-server", "test": f"{module}::{name}", "ci_group": "server",
                     }],
-                    "kind": "pg18",
+                    "kind": "pg19",
                     "environment": "TEST_DATABASE_URL",
                 })
         ledger = {
@@ -359,7 +359,7 @@ mod tests;""")
                 },
                 "app": {
                     "package": "emby-app", "database": "linlang_ci_app_test",
-                    "filter": "tasks::pg18::", "environment": "TEST_DATABASE_URL",
+                    "filter": "tasks::pg19::", "environment": "TEST_DATABASE_URL",
                 },
             },
             "w1_migration_origins": list(W1_MIGRATION_ORIGINS),
@@ -372,24 +372,24 @@ mod tests;""")
                 if name == W1_MIGRATION_ORIGINS[0]:
                     names.append(W1_APP_NAMES[-1])
                 self.set_app_destinations(test, *names)
-        self.write_w1_pg18_destinations(ledger)
+        self.write_w1_pg19_destinations(ledger)
         return ledger
 
     def set_app_destinations(self, entry: dict, *names: str) -> None:
         entry["destinations"] = [
-            {"package": "emby-app", "test": f"tasks::pg18::{name}", "ci_group": "app"}
+            {"package": "emby-app", "test": f"tasks::pg19::{name}", "ci_group": "app"}
             for name in names
         ]
 
-    def write_additional_pg18_test(self) -> dict:
-        ledger = self.write_pg18_workspace()
-        self.append_fixture(APP_PG18_TESTS, pg18_test("late_registration"))
+    def write_additional_pg19_test(self) -> dict:
+        ledger = self.write_pg19_workspace()
+        self.append_fixture(APP_PG19_TESTS, pg19_test("late_registration"))
         ledger["additional_tests"] = [{
-            "package": "emby-app", "test": "tasks::pg18::late_registration", "ci_group": "app",
-            "environment": "TEST_DATABASE_URL", "kind": "pg18",
+            "package": "emby-app", "test": "tasks::pg19::late_registration", "ci_group": "app",
+            "environment": "TEST_DATABASE_URL", "kind": "pg19",
         }]
-        self.write_pg18_config(ledger)
-        self.assert_pg18_errors()
+        self.write_pg19_config(ledger)
+        self.assert_pg19_errors()
         return ledger
 
     def assert_ignored_pg_tests(self, package: str, expected: set[str]) -> None:
@@ -397,20 +397,20 @@ mod tests;""")
         self.assertIsNotNone(collect, "missing collect_ignored_pg_tests(root, package)")
         self.assertEqual(collect(self.root, package), expected)
 
-    def assert_pg18_errors(self, *expected: str) -> None:
-        errors = [message for *_, message in self.guard.pg18_ledger_violations(self.root)]
+    def assert_pg19_errors(self, *expected: str) -> None:
+        errors = [message for *_, message in self.guard.pg19_ledger_violations(self.root)]
         self.assertCountEqual(errors, expected)
 
-    def assert_pg18_violation(self, *, count: int | None = None) -> None:
+    def assert_pg19_violation(self, *, count: int | None = None) -> None:
         status, output = self.run_guard()
-        self.assertIn(": b15-pg18-ledger: ", output)
+        self.assertIn(": b15-pg19-ledger: ", output)
         self.assertEqual(status, 1, output)
-        violations = list(self.guard.pg18_ledger_violations(self.root))
+        violations = list(self.guard.pg19_ledger_violations(self.root))
         self.assertTrue(violations)
         if count is not None:
             self.assertEqual(len(violations), count)
         for path, line, rule, message in violations:
-            self.assertEqual(rule, "b15-pg18-ledger")
+            self.assertEqual(rule, "b15-pg19-ledger")
             relative = path.relative_to(self.root).as_posix()
             self.assert_b15_diagnostic(output, relative, line, rule, message)
 
@@ -418,7 +418,7 @@ mod tests;""")
         self.append_fixture(f"{APP}/src/lib.rs", "mod backup;")
         self.write(f"{APP}/src/backup/mod.rs", "#[cfg(test)]\nmod tests;")
         self.write(f"{APP}/src/backup/tests.rs", """#[test]
-#[ignore = "Requires disposable PostgreSQL 18 + pg_dump/pg_restore 18"]
+#[ignore = "Requires disposable PostgreSQL + matching pg_dump/pg_restore"]
 fn postgres_dump_restore_and_automatic_rollback() {
     let _ = std::env::var("LINLANG_BACKUP_TEST_DATABASE_URL");
 }""")
@@ -730,9 +730,9 @@ mod tests {
     def test_w1_task_queue_rejects_filesystem_sender(self) -> None:
         tasks = f"{APP}/src/tasks"
         self.write(f"{APP}/src/lib.rs", "mod tasks;")
-        self.write(f"{tasks}/mod.rs", "mod service;\n#[cfg(test)]\nmod pg18;")
+        self.write(f"{tasks}/mod.rs", "mod service;\n#[cfg(test)]\nmod pg19;")
         fill = "fn fill(state: &AppState) { let _ = state.fs_event_tx.try_send(event); }"
-        self.write(APP_PG18_TESTS, "use emby_core::state::{FsEvent, FsEventKind};\n" + fill)
+        self.write(APP_PG19_TESTS, "use emby_core::state::{FsEvent, FsEventKind};\n" + fill)
         self.write(f"{tasks}/service.rs", "fn dispatch(tx: Tx) { let _ = tx.try_send(cmd); }")
         self.assert_clean()
 
@@ -752,11 +752,11 @@ mod tests {
         self.assert_forbidden_rust(
             f"{tasks}/service.rs", (gate + source for gate in gates for source in snippets)
         )
-        # The pg18 filename alone must never exempt a production module.
+        # The pg19 filename alone must never exempt a production module.
         for gate in gates:
-            with self.subTest(module="pg18", gate=gate):
-                self.write(f"{tasks}/mod.rs", f"{gate}mod pg18;")
-                self.assert_w1_rejected(APP_PG18_TESTS)
+            with self.subTest(module="pg19", gate=gate):
+                self.write(f"{tasks}/mod.rs", f"{gate}mod pg19;")
+                self.assert_w1_rejected(APP_PG19_TESTS)
 
     def assert_rejected_edits(self, path: str, edits: Iterable[tuple[str, str]]) -> None:
         """Check independent changes against one known-good file."""
@@ -1088,19 +1088,19 @@ jobs:
             [self.root / DOCKERFILE] * 4 + [self.root / RELEASE_WORKFLOW],
         )
 
-    def write_w1_pg18_destinations(self, ledger: dict) -> None:
+    def write_w1_pg19_destinations(self, ledger: dict) -> None:
         """Keep Rust registration, the ledger and CI in sync even for invalid migrations."""
         destinations = [dest for test in ledger["tests"] for dest in test["destinations"]]
         destinations.extend(ledger["additional_tests"])
         for package, prefix, path in (
             ("linlang-server", "tests::", SERVER_TESTS),
-            ("emby-app", "tasks::pg18::", APP_PG18_TESTS),
+            ("emby-app", "tasks::pg19::", APP_PG19_TESTS),
         ):
             self.write(path, "\n\n".join(
-                pg18_test(dest["test"].removeprefix(prefix)) for dest in destinations
+                pg19_test(dest["test"].removeprefix(prefix)) for dest in destinations
                 if dest["package"] == package and dest["test"].startswith(prefix)
             ))
-        self.write_pg18_config(ledger)
+        self.write_pg19_config(ledger)
 
     def check_w1_workspace_edges(self, snapshot: dict) -> None:
         self.assertEqual(len(snapshot["production_packages"]), 13)
@@ -1127,7 +1127,7 @@ jobs:
             path.write_text(original, encoding="utf-8")
 
     def test_w1_migrated_pg_tests_require_application_ci_filter(self) -> None:
-        ledger = self.write_pg18_workspace()
+        ledger = self.write_pg19_workspace()
         snapshot = json.loads((self.root / B15_BASELINE).read_text(encoding="utf-8"))
         # Test the wave lock separately. Exercise the semantic checks with the
         # writer's schema so a schema error cannot satisfy every negative case.
@@ -1136,14 +1136,14 @@ jobs:
             self.assertEqual(snapshot["wave"], "W3")
 
         self.write(f"{APP}/src/lib.rs", "mod tasks;")
-        self.write(f"{APP}/src/tasks/mod.rs", "#[cfg(test)]\nmod pg18;")
+        self.write(f"{APP}/src/tasks/mod.rs", "#[cfg(test)]\nmod pg19;")
         ledger["ci_groups"]["app"] = {
             "package": "emby-app", "database": "linlang_ci_app_test",
-            "filter": "tasks::pg18::", "environment": "TEST_DATABASE_URL",
+            "filter": "tasks::pg19::", "environment": "TEST_DATABASE_URL",
         }
 
         def app_test(name: str) -> dict:
-            return {"package": "emby-app", "test": f"tasks::pg18::{name}", "ci_group": "app"}
+            return {"package": "emby-app", "test": f"tasks::pg19::{name}", "ci_group": "app"}
 
         origins = {entry["origin_test"]: i for i, entry in enumerate(ledger["tests"])}
         migrated = [origins[name] for name in W1_MIGRATION_ORIGINS]
@@ -1152,18 +1152,18 @@ jobs:
         split = migrated[0]
         ledger["tests"][split]["destinations"].append(app_test("full_fs_queue_does_not_block_dispatch"))
         ledger["additional_tests"] = [
-            dict(app_test("late_registration"), environment="TEST_DATABASE_URL", kind="pg18"),
+            dict(app_test("late_registration"), environment="TEST_DATABASE_URL", kind="pg19"),
         ]
-        self.write_w1_pg18_destinations(ledger)
+        self.write_w1_pg19_destinations(ledger)
         self.assertEqual(len(self.guard.collect_ignored_pg_tests(self.root, "linlang-server")), 24)
         self.assertEqual(len(self.guard.collect_ignored_pg_tests(self.root, "emby-app")), 6)
         self.assert_clean()
         self.check_w1_workspace_edges(snapshot)
 
         with self.subTest(case="downgrade ledger"):
-            self.write_pg18_config(dict(ledger, wave="W0"))
-            self.assert_pg18_violation()
-        self.write_pg18_config(ledger)
+            self.write_pg19_config(dict(ledger, wave="W0"))
+            self.assert_pg19_violation()
+        self.write_pg19_config(ledger)
         with self.subTest(case="downgrade baseline"):
             self.write(B15_BASELINE, json.dumps(dict(snapshot, wave="W0")))
             self.assert_w1_rejected(B15_BASELINE)
@@ -1188,15 +1188,15 @@ jobs:
                 changed = deepcopy(ledger)
                 task, server = changed["tests"][index], changed["tests"][retained]
                 task["destinations"], server["destinations"] = server["destinations"], task["destinations"]
-                self.write_pg18_config(changed)
-                self.assert_pg18_violation()
+                self.write_pg19_config(changed)
+                self.assert_pg19_violation()
 
         with self.subTest(case="only four migrated destinations"):
             changed = deepcopy(ledger)
             extra = changed["tests"][split]["destinations"].pop()
-            changed["additional_tests"].append(dict(extra, environment="TEST_DATABASE_URL", kind="pg18"))
-            self.write_pg18_config(changed)
-            self.assert_pg18_violation()
+            changed["additional_tests"].append(dict(extra, environment="TEST_DATABASE_URL", kind="pg19"))
+            self.write_pg19_config(changed)
+            self.assert_pg19_violation()
 
         for count in (23, 25):
             with self.subTest(server_count=count):
@@ -1208,42 +1208,42 @@ jobs:
                     entry["destinations"].append({
                         "package": "linlang-server", "test": "tests::extra_flush", "ci_group": "server",
                     })
-                self.write_w1_pg18_destinations(changed)
+                self.write_w1_pg19_destinations(changed)
                 self.assertEqual(len(self.guard.collect_ignored_pg_tests(self.root, "linlang-server")), count)
-                self.assert_pg18_violation()
+                self.assert_pg19_violation()
 
-        self.write_w1_pg18_destinations(ledger)
+        self.write_w1_pg19_destinations(ledger)
         workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
         self.assert_clean()
-        for selector in (None, "", "tasks::", "tasks::pg18::startup"):
+        for selector in (None, "", "tasks::", "tasks::pg19::startup"):
             with self.subTest(ledger_and_ci_filter=selector):
                 changed = deepcopy(ledger)
                 changed["ci_groups"]["app"]["filter"] = selector
-                self.write_pg18_config(changed)
-                self.assert_pg18_violation()
+                self.write_pg19_config(changed)
+                self.assert_pg19_violation()
         with self.subTest(case="missing ledger filter"):
             changed = deepcopy(ledger)
             del changed["ci_groups"]["app"]["filter"]
-            self.write(PG18_LEDGER, json.dumps(changed))
+            self.write(PG19_LEDGER, json.dumps(changed))
             self.write(CI_WORKFLOW, workflow)
-            self.assert_pg18_violation()
+            self.assert_pg19_violation()
 
-        self.write_pg18_config(ledger)
-        command = "cargo test --package emby-app --locked tasks::pg18:: -- --ignored"
+        self.write_pg19_config(ledger)
+        command = "cargo test --package emby-app --locked tasks::pg19:: -- --ignored"
         self.assertEqual(workflow.count(command), 1)
         unfiltered = "cargo test -p emby-app -- --ignored"
         for replacement in (
             "true",
             unfiltered,
-            command.replace("tasks::pg18::", "''"),
-            command.replace("tasks::pg18::", "tasks::pg18::startup"),
+            command.replace("tasks::pg19::", "''"),
+            command.replace("tasks::pg19::", "tasks::pg19::startup"),
             command + "\n          " + unfiltered,
             command + f" --skip {STARTUP_ORIGIN}",
             command + " --skip late_registration",
         ):
             with self.subTest(ci_command=replacement):
                 self.write(CI_WORKFLOW, workflow.replace(command, replacement))
-                self.assert_pg18_violation()
+                self.assert_pg19_violation()
 
     def test_b15_resolves_workspace_alias_target_and_optional_edges(self) -> None:
         self.write_b15_workspace()
@@ -2214,8 +2214,8 @@ fn read(state: &AppState) { let _ = state.db; }""")
         })
         self.assertEqual(self.guard.collect_route_edges(self.root), {"items / images / external": 1})
 
-    def test_b15_pg18_ledger_rejects_disappeared_test(self) -> None:
-        ledger = self.write_pg18_workspace()
+    def test_b15_pg19_ledger_rejects_disappeared_test(self) -> None:
+        ledger = self.write_pg19_workspace()
         self.assert_clean()
         expected = {f"tests::{name}" for name in W0_SERVER_ORIGINS}
         expected.update(f"scanner_service::tests::{name}" for name in W0_SCANNER_ORIGINS)
@@ -2224,12 +2224,12 @@ fn read(state: &AppState) { let _ = state.db; }""")
         self.assertEqual(len(expected), 24)
         self.assert_ignored_pg_tests("linlang-server", expected)
         self.assert_ignored_pg_tests("emby-app", W1_APP_TESTS)
-        self.assertEqual(list(self.guard.pg18_ledger_violations(self.root)), [])
+        self.assertEqual(list(self.guard.pg19_ledger_violations(self.root)), [])
 
         # Choose an origin outside W1 so its removal cannot trip the W1 list check.
         name = "watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only"
         source = (self.root / SERVER_TESTS).read_text(encoding="utf-8")
-        original = pg18_test(name)
+        original = pg19_test(name)
         for case, replacement in (
             ("deleted", ""),
             ("no longer ignored", original.replace("#[ignore]\n", "")),
@@ -2237,65 +2237,65 @@ fn read(state: &AppState) { let _ = state.db; }""")
         ):
             with self.subTest(case=case):
                 self.write(SERVER_TESTS, source.replace(original, replacement))
-                self.assert_pg18_violation()
+                self.assert_pg19_violation()
 
         self.write(SERVER_TESTS, source.replace(original, ""))
         ledger["tests"] = [test for test in ledger["tests"] if test["origin_test"] != name]
-        self.write_pg18_config(ledger)
-        self.assert_pg18_violation()
+        self.write_pg19_config(ledger)
+        self.assert_pg19_violation()
 
         # Lowering the declared count must not erase a historical origin either.
         ledger["origin_counts"][SERVER_TESTS] -= 1
-        self.write_pg18_config(ledger)
-        self.assert_pg18_violation()
+        self.write_pg19_config(ledger)
+        self.assert_pg19_violation()
 
-    def test_b15_pg18_ledger_rejects_duplicate_destination(self) -> None:
-        ledger = self.write_pg18_workspace()
+    def test_b15_pg19_ledger_rejects_duplicate_destination(self) -> None:
+        ledger = self.write_pg19_workspace()
         self.assert_clean()
         first, second = ledger["tests"][:2]
         # Keep every original destination covered in both cases.
         destinations = first["destinations"]
         destinations.append(second["destinations"][0])
-        self.write_pg18_config(ledger)
-        self.assert_pg18_violation()
+        self.write_pg19_config(ledger)
+        self.assert_pg19_violation()
 
         destinations[1] = destinations[0]
-        self.write_pg18_config(ledger)
-        self.assert_pg18_violation()
+        self.write_pg19_config(ledger)
+        self.assert_pg19_violation()
 
-    def test_b15_pg18_ledger_requires_matching_ci_group(self) -> None:
-        ledger = self.write_pg18_workspace()
+    def test_b15_pg19_ledger_requires_matching_ci_group(self) -> None:
+        ledger = self.write_pg19_workspace()
         entry = next(t for t in ledger["tests"] if t["origin_test"] == STARTUP_ORIGIN)
         self.assert_clean()
         destination = entry["destinations"][0]
         destination["ci_group"] = "unknown"
-        self.write_pg18_config(ledger)
-        self.assert_pg18_violation()
+        self.write_pg19_config(ledger)
+        self.assert_pg19_violation()
 
         destination["ci_group"] = "server"
-        self.write_pg18_config(ledger)
-        self.assert_pg18_violation()
+        self.write_pg19_config(ledger)
+        self.assert_pg19_violation()
 
         destination["ci_group"] = "app"
-        self.write_pg18_config(ledger)
+        self.write_pg19_config(ledger)
         workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
         for case, changed in (
-            ("no filter", workflow.replace(" tasks::pg18::", "")),
-            ("wrong filter", workflow.replace("tasks::pg18::", "tasks::other::")),
+            ("no filter", workflow.replace(" tasks::pg19::", "")),
+            ("wrong filter", workflow.replace("tasks::pg19::", "tasks::other::")),
             ("missing step", workflow.rsplit("      - name:", 1)[0]),
             ("template database", workflow.replace("/linlang_ci_app_test", "/linlang_ci_test")),
         ):
             with self.subTest(case=case):
                 self.write(CI_WORKFLOW, changed)
-                self.assert_pg18_violation()
+                self.assert_pg19_violation()
 
         # Even matching CI and ledger filters must select the destination.
         ledger["ci_groups"]["app"]["filter"] = "tasks::other::"
-        self.write_pg18_config(ledger)
-        self.assert_pg18_violation()
+        self.write_pg19_config(ledger)
+        self.assert_pg19_violation()
 
-    def test_b15_pg18_ledger_validates_cargo_package_versions(self) -> None:
-        self.write_pg18_workspace()
+    def test_b15_pg19_ledger_validates_cargo_package_versions(self) -> None:
+        self.write_pg19_workspace()
         workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
         selector = "--package linlang-server"
         self.assertEqual(workflow.count(selector), 1)
@@ -2320,15 +2320,15 @@ fn read(state: &AppState) { let _ = state.db; }""")
                     if valid:
                         self.assert_clean()
                     else:
-                        self.assert_pg18_violation()
+                        self.assert_pg19_violation()
 
         check_selectors("explicit")
         self.append_fixture("Cargo.toml", '[workspace.package]\nversion = "0.1.0"')
         self.write(manifest, server.replace('version = "0.1.0"', "version.workspace = true"))
         check_selectors("inherited")
 
-    def test_b15_pg18_ledger_excludes_backup_and_live_services(self) -> None:
-        ledger = self.write_pg18_workspace()
+    def test_b15_pg19_ledger_excludes_backup_and_live_services(self) -> None:
+        ledger = self.write_pg19_workspace()
         self.write_excluded_ignored_tests()
         self.assert_clean()
         excluded = [
@@ -2348,77 +2348,77 @@ fn read(state: &AppState) { let _ = state.db; }""")
                     "filter": test, "environment": "TEST_DATABASE_URL",
                 }
                 destinations.append({"package": package, "test": test, "ci_group": group})
-                self.write_pg18_config(ledger)
-                self.assert_pg18_violation()
+                self.write_pg19_config(ledger)
+                self.assert_pg19_violation()
             destinations.pop()
             del ledger["ci_groups"][group]
 
-        self.write_pg18_config(ledger)
+        self.write_pg19_config(ledger)
         self.assert_ignored_pg_tests("emby-app", W1_APP_TESTS)
         self.assert_clean()
 
         # Dropping both filters would also run the destructive backup test.
         ledger["ci_groups"]["app"]["filter"] = None
-        self.write_pg18_config(ledger)
-        self.assert_pg18_violation()
+        self.write_pg19_config(ledger)
+        self.assert_pg19_violation()
 
-    def test_b15_pg18_ledger_supports_split_test(self) -> None:
-        ledger = self.write_pg18_workspace()
+    def test_b15_pg19_ledger_supports_split_test(self) -> None:
+        ledger = self.write_pg19_workspace()
         first = "startup_recovers_interrupted_tasks"
         second = "scheduler_claims_only_reserved_slots"
         entry = next(t for t in ledger["tests"] if t["origin_test"] == STARTUP_ORIGIN)
         self.set_app_destinations(entry, first, second)
-        self.write_w1_pg18_destinations(ledger)
+        self.write_w1_pg19_destinations(ledger)
         self.assert_clean()
-        source = (self.root / APP_PG18_TESTS).read_text(encoding="utf-8")
-        self.write(APP_PG18_TESTS, source.replace(pg18_test(second), ""))
-        self.assert_pg18_violation()
+        source = (self.root / APP_PG19_TESTS).read_text(encoding="utf-8")
+        self.write(APP_PG19_TESTS, source.replace(pg19_test(second), ""))
+        self.assert_pg19_violation()
 
-    def test_b15_pg18_ledger_rejects_deleted_additional_test(self) -> None:
-        self.write_additional_pg18_test()
-        self.write(APP_PG18_TESTS, "\n\n".join(pg18_test(name) for name in W1_APP_NAMES))
-        self.assert_pg18_errors(
-            "additional_tests[0]: missing ignored PG18 test emby-app tasks::pg18::late_registration"
+    def test_b15_pg19_ledger_rejects_deleted_additional_test(self) -> None:
+        self.write_additional_pg19_test()
+        self.write(APP_PG19_TESTS, "\n\n".join(pg19_test(name) for name in W1_APP_NAMES))
+        self.assert_pg19_errors(
+            "additional_tests[0]: missing ignored PG19 test emby-app tasks::pg19::late_registration"
         )
 
-    def test_b15_pg18_ledger_rejects_unregistered_app_test(self) -> None:
-        self.write_additional_pg18_test()
-        self.append_fixture(APP_PG18_TESTS, pg18_test("unlisted"))
-        self.assert_pg18_errors("unregistered ignored emby-app PG18 test tasks::pg18::unlisted")
+    def test_b15_pg19_ledger_rejects_unregistered_app_test(self) -> None:
+        self.write_additional_pg19_test()
+        self.append_fixture(APP_PG19_TESTS, pg19_test("unlisted"))
+        self.assert_pg19_errors("unregistered ignored emby-app PG19 test tasks::pg19::unlisted")
 
-    def test_b15_pg18_ledger_rejects_additional_test_duplicating_a_migration(self) -> None:
-        ledger = self.write_additional_pg18_test()
-        test = f"tasks::pg18::{STARTUP_ORIGIN}"
+    def test_b15_pg19_ledger_rejects_additional_test_duplicating_a_migration(self) -> None:
+        ledger = self.write_additional_pg19_test()
+        test = f"tasks::pg19::{STARTUP_ORIGIN}"
         ledger["additional_tests"].append(dict(ledger["additional_tests"][0], test=test))
-        self.write_pg18_config(ledger)
-        self.assert_pg18_errors(f"duplicate destination emby-app {test}")
+        self.write_pg19_config(ledger)
+        self.assert_pg19_errors(f"duplicate destination emby-app {test}")
 
-    def test_b15_pg18_ledger_validates_additional_test_schema_and_ci_filter(self) -> None:
-        ledger = self.write_additional_pg18_test()
+    def test_b15_pg19_ledger_validates_additional_test_schema_and_ci_filter(self) -> None:
+        ledger = self.write_additional_pg19_test()
         entry = ledger["additional_tests"][0]
         for invalid in (None, {}, [None], [dict(entry, kind="unit")],
                         [dict(entry, environment="DATABASE_URL")], [dict(entry, ci_group="")]):
             with self.subTest(invalid=invalid):
                 ledger["additional_tests"] = invalid
-                self.write_pg18_config(ledger)
-                self.assert_pg18_violation()
+                self.write_pg19_config(ledger)
+                self.assert_pg19_violation()
 
         ledger["additional_tests"] = [entry]
         ledger["ci_groups"]["app"]["filter"] = STARTUP_ORIGIN
-        self.write_pg18_config(ledger)
-        self.assert_pg18_errors(
-            "app: emby-app requires filter 'tasks::pg18::'",
-            "emby-app: ignored CI tests must be scoped to 'tasks::pg18::'",
+        self.write_pg19_config(ledger)
+        self.assert_pg19_errors(
+            "app: emby-app requires filter 'tasks::pg19::'",
+            "emby-app: ignored CI tests must be scoped to 'tasks::pg19::'",
             *(msg for test in W1_APP_TESTS if STARTUP_ORIGIN not in test for msg in (
                 f"app: filter {STARTUP_ORIGIN!r} misses {test}",
                 f"app: CI filters do not run {test}",
             )),
-            f"app: filter {STARTUP_ORIGIN!r} misses tasks::pg18::late_registration",
-            "app: CI filters do not run tasks::pg18::late_registration",
+            f"app: filter {STARTUP_ORIGIN!r} misses tasks::pg19::late_registration",
+            "app: CI filters do not run tasks::pg19::late_registration",
         )
 
-    def test_b15_pg18_ledger_rejects_disconnected_modules(self) -> None:
-        ledger = self.write_pg18_workspace()
+    def test_b15_pg19_ledger_rejects_disconnected_modules(self) -> None:
+        ledger = self.write_pg19_workspace()
         self.assert_clean()
         main = "crates/emby-server/src/main.rs"
         source = (self.root / main).read_text(encoding="utf-8")
@@ -2429,7 +2429,7 @@ fn read(state: &AppState) { let _ = state.db; }""")
                 f"scanner_service::tests::{name}" for name in W0_SCANNER_ORIGINS
             })
         with self.subTest(module="tests", check="ledger"):
-            self.assert_pg18_violation()
+            self.assert_pg19_violation()
 
         self.write(main, source)
         migrated = W1_APP_TESTS
@@ -2437,28 +2437,28 @@ fn read(state: &AppState) { let _ = state.db; }""")
         self.assert_clean()
         tasks = f"{APP}/src/tasks/mod.rs"
         self.write(tasks, "")
-        self.assertTrue((self.root / APP_PG18_TESTS).is_file())
-        with self.subTest(module="tasks::pg18", check="inventory"):
+        self.assertTrue((self.root / APP_PG19_TESTS).is_file())
+        with self.subTest(module="tasks::pg19", check="inventory"):
             self.assert_ignored_pg_tests("emby-app", set())
-        with self.subTest(module="tasks::pg18", check="ledger"):
-            self.assert_pg18_violation()
+        with self.subTest(module="tasks::pg19", check="ledger"):
+            self.assert_pg19_violation()
 
         # The declaration determines the module name even when the file has another name.
-        (self.root / APP_PG18_TESTS).rename(self.root / APP / "src/tasks/startup.rs")
-        self.write(tasks, '#[cfg(test)]\n#[path = "startup.rs"]\nmod pg18;')
+        (self.root / APP_PG19_TESTS).rename(self.root / APP / "src/tasks/startup.rs")
+        self.write(tasks, '#[cfg(test)]\n#[path = "startup.rs"]\nmod pg19;')
         with self.subTest(target="lib.rs with #[path]"):
             self.assert_ignored_pg_tests("emby-app", migrated)
             self.assert_clean()
 
         # Match the workspace's explicit integration test target outside src/.
         self.append_fixture("tests/Cargo.toml", '[[test]]\nname = "integration"\npath = "integration.rs"')
-        self.write("tests/integration.rs", pg18_test("integration_smoke"))
+        self.write("tests/integration.rs", pg19_test("integration_smoke"))
         with self.subTest(target="[[test]]"):
             self.assert_clean()
             self.assert_ignored_pg_tests("emby-integration-tests", {"integration_smoke"})
 
-    def test_b15_pg18_ledger_respects_test_build_cfg(self) -> None:
-        ledger = self.write_pg18_workspace()
+    def test_b15_pg19_ledger_respects_test_build_cfg(self) -> None:
+        ledger = self.write_pg19_workspace()
         self.assert_clean()
         main = "crates/emby-server/src/main.rs"
         source = (self.root / main).read_text(encoding="utf-8")
@@ -2471,7 +2471,7 @@ fn read(state: &AppState) { let _ = state.db; }""")
             if expected == server:
                 self.assert_clean()
             else:
-                self.assert_pg18_violation(count=len(server - expected))
+                self.assert_pg19_violation(count=len(server - expected))
 
         for cfg in (
             "all(test, unix)", 'all(test, target_os = "linux")',
@@ -2535,13 +2535,13 @@ fn read(state: &AppState) { let _ = state.db; }""")
                 self.write(SERVER_TESTS, inner + "\n" + tests)
                 assert_server_tests(expected)
 
-        startup = pg18_test(RETAINED_ORIGIN)
-        missing = f"{RETAINED_ORIGIN}: missing ignored PG18 test linlang-server tests::{RETAINED_ORIGIN}"
+        startup = pg19_test(RETAINED_ORIGIN)
+        missing = f"{RETAINED_ORIGIN}: missing ignored PG19 test linlang-server tests::{RETAINED_ORIGIN}"
         for predicate, errors in (("custom_unknown_cfg", [missing]), ("proc_macro", [])):
             with self.subTest(required=predicate):
                 gated = f"#[cfg_attr({predicate}, cfg(any()))]\n{startup}"
                 self.write(SERVER_TESTS, tests.replace(startup, gated))
-                self.assert_pg18_errors(*errors)
+                self.assert_pg19_errors(*errors)
 
         for gated in (
             "#[cfg(any())]\n" + startup,
@@ -2556,17 +2556,17 @@ fn read(state: &AppState) { let _ = state.db; }""")
 
         self.write(SERVER_TESTS, tests)
         self.assert_clean()
-        self.write(f"{APP}/src/tasks/mod.rs", "#[cfg(any())]\nmod pg18;")
+        self.write(f"{APP}/src/tasks/mod.rs", "#[cfg(any())]\nmod pg19;")
         self.assert_ignored_pg_tests("emby-app", set())
-        self.assert_pg18_violation()
+        self.assert_pg19_violation()
 
-    def test_b15_pg18_ledger_audits_possibly_reachable_tests(self) -> None:
-        self.write_pg18_workspace()
+    def test_b15_pg19_ledger_audits_possibly_reachable_tests(self) -> None:
+        self.write_pg19_workspace()
         member = self.root / "crates/emby-server"
         self.append_fixture("crates/emby-server/src/main.rs", "mod extra;")
         registered, _ = self.guard.ignored_test_inventory(member)
         errors = (
-            "unregistered ignored server PG18 test extra::unlisted",
+            "unregistered ignored server PG19 test extra::unlisted",
             "linlang-server: CI must filter out ignored backup/live-service tests",
         )
         normal = "#[test] #[ignore]"
@@ -2587,13 +2587,13 @@ fn read(state: &AppState) { let _ = state.db; }""")
 fn unlisted() {{ let _ = std::env::var("TEST_DATABASE_URL"); }}
 {attrs}
 fn backup() {{ let _ = std::env::var("LINLANG_BACKUP_TEST_DATABASE_URL"); }}""")
-                self.assert_pg18_errors(*(errors if reach != "disabled" else ()))
+                self.assert_pg19_errors(*(errors if reach != "disabled" else ()))
                 expected = (registered | {"extra::unlisted"}, {"extra::backup"})
                 self.assertEqual(self.guard.ignored_test_inventory(member),
                                  expected if reach == "definite" else (registered, set()))
 
-    def test_b15_pg18_ledger_audits_conditional_module_paths(self) -> None:
-        self.write_pg18_workspace()
+    def test_b15_pg19_ledger_audits_conditional_module_paths(self) -> None:
+        self.write_pg19_workspace()
         self.append_fixture("crates/emby-server/src/main.rs", """
 #[cfg_attr(custom_unknown_cfg, path = "alt_tests.rs")]
 mod extra;
@@ -2609,8 +2609,8 @@ mod inline { mod nested; }""")
             self.write(f"crates/emby-server/src/{file}", f"""
 #[test] #[ignore] fn {name}() {{}}
 #[test] #[ignore = "pg_dump"] fn backup_{name}() {{}}""")
-        self.assert_pg18_errors(
-            *(f"unregistered ignored server PG18 test {module}::{name}" for _, module, name in cases),
+        self.assert_pg19_errors(
+            *(f"unregistered ignored server PG19 test {module}::{name}" for _, module, name in cases),
             "linlang-server: CI must filter out ignored backup/live-service tests",
         )
         member = self.root / "crates/emby-server"
@@ -2622,32 +2622,32 @@ mod inline { mod nested; }""")
             {f"{module}::backup_{name}" for _, module, name in cases},
         ))
 
-    def test_b15_pg18_ledger_checks_possible_exclusions(self) -> None:
-        ledger = self.write_pg18_workspace()
+    def test_b15_pg19_ledger_checks_possible_exclusions(self) -> None:
+        ledger = self.write_pg19_workspace()
         test = f"tests::{RETAINED_ORIGIN}"
         ledger["excluded_tests"] = [{
             "package": "linlang-server", "test": test, "environment": "LINLANG_BACKUP_TEST_DATABASE_URL",
         }]
-        self.write_pg18_config(ledger)
+        self.write_pg19_config(ledger)
         source = (self.root / SERVER_TESTS).read_text(encoding="utf-8")
-        startup = pg18_test(RETAINED_ORIGIN)
+        startup = pg19_test(RETAINED_ORIGIN)
         for predicate in ("custom_unknown_cfg", "windows"):
             with self.subTest(predicate=predicate):
                 extra = f'#[cfg_attr({predicate}, ignore = "pg_restore")]'
                 changed = startup.replace("#[ignore]", f"#[ignore]\n{extra}")
                 self.write(SERVER_TESTS, source.replace(startup, changed))
                 if predicate == "windows":
-                    self.assert_pg18_errors(f"invalid or duplicate excluded test linlang-server {test}")
+                    self.assert_pg19_errors(f"invalid or duplicate excluded test linlang-server {test}")
                 else:
-                    self.assert_pg18_errors(
-                        f"linlang-server {test}: backup/live-service tests must not be registered as PG18",
+                    self.assert_pg19_errors(
+                        f"linlang-server {test}: backup/live-service tests must not be registered as PG19",
                         "linlang-server: CI must filter out ignored backup/live-service tests",
                     )
 
-    def test_pg18_ci_selects_registered_cargo_targets(self) -> None:
-        self.write_pg18_workspace()
+    def test_pg19_ci_selects_registered_cargo_targets(self) -> None:
+        self.write_pg19_workspace()
         workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
-        self.assert_pg18_errors()
+        self.assert_pg19_errors()
         for package, valid, invalid, count in (
             ("linlang-server", ("--bin linlang-server", "--bin=linlang-server", "--bins",
                                 "--tests", "--benches", "--all-targets", "--lib --bins"),
@@ -2662,22 +2662,22 @@ mod inline { mod nested; }""")
                 with self.subTest(package=package, flags=flags):
                     self.write(CI_WORKFLOW, workflow.replace(command, f"{command} {flags}"))
                     if flags in valid:
-                        self.assert_pg18_errors()
+                        self.assert_pg19_errors()
                     else:
-                        errors = list(self.guard.pg18_ledger_violations(self.root))
+                        errors = list(self.guard.pg19_ledger_violations(self.root))
                         self.assertEqual(len(errors), count, errors)
                         self.assertTrue(all("CI filters do not run" in msg for *_, msg in errors))
 
-    def test_pg18_ci_plural_selectors_catch_excluded_library_tests(self) -> None:
-        self.write_pg18_workspace()
+    def test_pg19_ci_plural_selectors_catch_excluded_library_tests(self) -> None:
+        self.write_pg19_workspace()
         self.write_excluded_ignored_tests()
         workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
         workflow = workflow.replace("for db in ", "for db in linlang_ci_extra_test ")
-        self.assert_pg18_errors()
+        self.assert_pg19_errors()
         for package in ("emby-clouddrive", "emby-app"):
             errors = [f"{package}: CI must filter out ignored backup/live-service tests"]
             if package == "emby-app":
-                errors.append("emby-app: ignored CI tests must be scoped to 'tasks::pg18::'")
+                errors.append("emby-app: ignored CI tests must be scoped to 'tasks::pg19::'")
             for flag in ("--tests", "--benches"):
                 with self.subTest(package=package, flag=flag):
                     self.write(CI_WORKFLOW, workflow + f"""
@@ -2685,10 +2685,10 @@ mod inline { mod nested; }""")
         env:
           TEST_DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/linlang_ci_extra_test
         run: cargo test -p {package} {flag} -- --ignored""")
-                    self.assert_pg18_errors(*errors)
+                    self.assert_pg19_errors(*errors)
 
-    def test_pg18_cargo_selectors_respect_target_defaults_and_overrides(self) -> None:
-        self.write_pg18_workspace()
+    def test_pg19_cargo_selectors_respect_target_defaults_and_overrides(self) -> None:
+        self.write_pg19_workspace()
         self.append_fixture(f"{APP}/Cargo.toml", """[[bin]]
 name = "disabled"
 test = false
@@ -2725,8 +2725,8 @@ bench = false""")
                 command, = self.guard.cargo_ignored_tests(args, {}, {"emby-app": "0.1.0"})
                 self.assertEqual({t.name for t in targets if command.selects_target({t})}, expected)
 
-    def test_pg18_ci_disabled_library_requires_explicit_selection(self) -> None:
-        self.write_pg18_workspace()
+    def test_pg19_ci_disabled_library_requires_explicit_selection(self) -> None:
+        self.write_pg19_workspace()
         workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
         command = "cargo test --package emby-app"
         self.append_fixture(f"{APP}/Cargo.toml", "[lib]\ntest = false")
@@ -2735,15 +2735,15 @@ bench = false""")
             with self.subTest(flags=flags):
                 self.write(CI_WORKFLOW, workflow.replace(command, f"{command} {flags}"))
                 if flags in ("", "--tests"):
-                    errors = list(self.guard.pg18_ledger_violations(self.root))
+                    errors = list(self.guard.pg19_ledger_violations(self.root))
                     self.assertEqual(len(errors), len(W1_APP_TESTS))
                     for test in W1_APP_TESTS:
                         self.assertTrue(any(test in msg for *_, msg in errors), test)
                 else:
-                    self.assert_pg18_errors()
+                    self.assert_pg19_errors()
 
-    def test_pg18_ci_explicit_targets_still_check_disabled_exclusions(self) -> None:
-        self.write_pg18_workspace()
+    def test_pg19_ci_explicit_targets_still_check_disabled_exclusions(self) -> None:
+        self.write_pg19_workspace()
         workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
         command = "cargo test --package linlang-server"
         manifest = (self.root / SERVER / "Cargo.toml").read_text(encoding="utf-8")
@@ -2755,7 +2755,7 @@ bench = false"""
         self.write(f"{SERVER}/Cargo.toml", disabled)
         self.append_fixture(f"{SERVER}/src/lib.rs", '#[test] #[ignore = "pg_dump"] fn backup() {}')
         self.write(f"{SERVER}/src/bin/offline.rs", 'fn main() {}\n#[test] #[ignore = "live local"] fn live() {}')
-        self.write(f"{SERVER}/examples/demo.rs", "fn main() {}\n" + pg18_test("non_default"))
+        self.write(f"{SERVER}/examples/demo.rs", "fn main() {}\n" + pg19_test("non_default"))
         for possible in (False, True):
             with self.subTest(possible=possible):
                 pg, excluded = self.guard.ignored_test_inventory(self.root / SERVER, possible=possible)
@@ -2764,40 +2764,40 @@ bench = false"""
         for flags in ("", "--tests", "--benches", "--bin linlang-server"):
             with self.subTest(flags=flags):
                 self.write(CI_WORKFLOW, workflow.replace(command, f"{command} {flags}"))
-                self.assert_pg18_errors()
+                self.assert_pg19_errors()
         for flags in ("--tests --lib", "--bin linlang-server --bin offline", "--bins", "--all-targets"):
             with self.subTest(flags=flags):
                 self.write(CI_WORKFLOW, workflow.replace(command, f"{command} {flags}"))
                 errors = ["linlang-server: CI must filter out ignored backup/live-service tests"]
                 if flags == "--all-targets":
-                    errors.append("unregistered ignored server PG18 test non_default")
-                self.assert_pg18_errors(*errors)
+                    errors.append("unregistered ignored server PG19 test non_default")
+                self.assert_pg19_errors(*errors)
         self.write(f"{SERVER}/Cargo.toml", disabled.replace("bench = false", "bench = true", 1))
         self.write(CI_WORKFLOW, workflow.replace(command, f"{command} --benches"))
-        self.assert_pg18_errors("linlang-server: CI must filter out ignored backup/live-service tests")
+        self.assert_pg19_errors("linlang-server: CI must filter out ignored backup/live-service tests")
 
-    def test_pg18_ci_requires_each_destination_in_a_selected_target(self) -> None:
-        self.write_pg18_workspace()
+    def test_pg19_ci_requires_each_destination_in_a_selected_target(self) -> None:
+        self.write_pg19_workspace()
         workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
         command = "cargo test --package linlang-server"
         source = (self.root / SERVER_TESTS).read_text(encoding="utf-8")
-        moved = pg18_test(RETAINED_ORIGIN)
+        moved = pg19_test(RETAINED_ORIGIN)
         self.assertEqual(source.count(moved), 1)
         self.write(SERVER_TESTS, source.replace(moved, ""))
         self.append_fixture(f"{SERVER}/Cargo.toml", '[[test]]\nname = "retained"\npath = "checks.rs"')
         self.write(f"{SERVER}/checks.rs", f"mod tests {{\n{moved}\n}}")
-        self.assert_pg18_errors()
+        self.assert_pg19_errors()
         for flags in ("--bins --test retained", "--bin linlang-server --test=retained", "--bins --tests"):
             with self.subTest(flags=flags):
                 self.write(CI_WORKFLOW, workflow.replace(command, f"{command} {flags}"))
-                self.assert_pg18_errors()
+                self.assert_pg19_errors()
         for flags in ("--bins", "--bins --test wrong", "--bins --example retained"):
             with self.subTest(flags=flags):
                 self.write(CI_WORKFLOW, workflow.replace(command, f"{command} {flags}"))
-                self.assert_pg18_errors(f"server: CI filters do not run tests::{RETAINED_ORIGIN}")
+                self.assert_pg19_errors(f"server: CI filters do not run tests::{RETAINED_ORIGIN}")
 
-    def test_pg18_ci_checks_exclusions_only_in_selected_targets(self) -> None:
-        self.write_pg18_workspace()
+    def test_pg19_ci_checks_exclusions_only_in_selected_targets(self) -> None:
+        self.write_pg19_workspace()
         workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
         command = "cargo test --package linlang-server"
         # The library's excluded test has the same libtest name as a retained binary test.
@@ -2808,14 +2808,14 @@ bench = false"""
         for flags in ("--bin linlang-server", "--bins", "--bins --test other"):
             with self.subTest(flags=flags):
                 self.write(CI_WORKFLOW, workflow.replace(command, f"{command} {flags}"))
-                self.assert_pg18_errors()
+                self.assert_pg19_errors()
         for flags in ("", "--all-targets", "--bins --lib", "--bins --test live", "--bins --tests"):
             with self.subTest(flags=flags):
                 self.write(CI_WORKFLOW, workflow.replace(command, f"{command} {flags}"))
-                self.assert_pg18_errors("linlang-server: CI must filter out ignored backup/live-service tests")
+                self.assert_pg19_errors("linlang-server: CI must filter out ignored backup/live-service tests")
 
-    def test_b15_pg18_proc_macro_cfg_is_target_specific(self) -> None:
-        self.write_pg18_workspace()
+    def test_b15_pg19_proc_macro_cfg_is_target_specific(self) -> None:
+        self.write_pg19_workspace()
         self.append_fixture(f"{APP}/Cargo.toml", """[lib]
 proc-macro = true
 [[bin]]
@@ -2843,8 +2843,8 @@ path = "external.rs"
         self.assertEqual(self.guard.ignored_test_inventory(self.root / APP, possible=True),
                          (expected | {"nested::possible_library"}, set()))
 
-    def test_b15_pg18_ledger_rejects_disabled_or_conditional_ci_steps(self) -> None:
-        ledger = self.write_pg18_workspace()
+    def test_b15_pg19_ledger_rejects_disabled_or_conditional_ci_steps(self) -> None:
+        ledger = self.write_pg19_workspace()
         self.assert_clean()
         workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
 
@@ -2860,7 +2860,7 @@ path = "external.rs"
             "${{ 'false' }}",
         )
         for package in ("linlang-server", "emby-app"):
-            step = f"Test {package} against PostgreSQL 18"
+            step = f"Test {package} against PostgreSQL 19"
             for condition in ("true", "${{ true }}", "success()", "${{ success() }}"):
                 with self.subTest(step=step, condition=condition):
                     condition_step(step, condition)
@@ -2872,34 +2872,44 @@ path = "external.rs"
             ):
                 with self.subTest(step=step, condition=condition):
                     condition_step(step, condition)
-                    self.assert_pg18_violation()
+                    self.assert_pg19_violation()
 
         main_only = "github.ref == 'refs/heads/main'"
         for condition in ("${{ false }}", main_only, *conditions_without_coverage):
             with self.subTest(step="create databases", condition=condition):
                 condition_step("Create isolated test databases", condition)
-                self.assert_pg18_violation()
-        job = "  pg18-integration:\n"
+                self.assert_pg19_violation()
+        job = "  pg19-integration:\n"
         self.assertEqual(workflow.count(job), 1)
         for condition in ("false", "${{ false }}", main_only):
-            with self.subTest(job="pg18-integration", condition=condition):
+            with self.subTest(job="pg19-integration", condition=condition):
                 self.write(CI_WORKFLOW, workflow.replace(job, f"{job}    if: {condition}\n"))
-                self.assert_pg18_violation()
+                self.assert_pg19_violation()
 
-    def test_b15_pg18_ledger_requires_independent_databases_per_package(self) -> None:
-        ledger = self.write_pg18_workspace()
+    def test_postgres_job_rejects_old_or_unpinned_server(self) -> None:
+        self.write_pg19_workspace()
+        workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
+        for image in ("postgres:18-trixie", "postgres:latest"):
+            with self.subTest(image=image):
+                self.write(CI_WORKFLOW, workflow.replace("postgres:19-trixie", image))
+                self.assert_pg19_errors(
+                    "cannot check PostgreSQL workspace or workflow: pg19-integration requires postgres:19-trixie"
+                )
+
+    def test_b15_pg19_ledger_requires_independent_databases_per_package(self) -> None:
+        ledger = self.write_pg19_workspace()
         # These suites share the job but have no historical server ledger entries.
         workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
         workflow = workflow.replace("for db in ", "for db in linlang_db_unit_test linlang_ci_integration_test ")
         url = "postgres://linlang:password@127.0.0.1:5432/"
         workflow += f"""
-      - name: Test database repositories against PostgreSQL 18
+      - name: Test database repositories against PostgreSQL 19
         env:
           TEST_DATABASE_URL: {url}linlang_db_unit_test
           DATABASE_URL: {url}linlang_db_unit_test
         run: cargo test --package emby-db --locked -- --ignored
 
-      - name: Test API integration against PostgreSQL 18
+      - name: Test API integration against PostgreSQL 19
         env:
           TEST_DATABASE_URL: {url}linlang_ci_integration_test
         run: cargo test --package emby-integration-tests --locked -- --include-ignored"""
@@ -2918,16 +2928,16 @@ path = "external.rs"
             with self.subTest(case=case):
                 self.assertIn(original, workflow)
                 self.write(CI_WORKFLOW, workflow.replace(original, replacement))
-                self.assert_pg18_violation()
+                self.assert_pg19_violation()
 
         with self.subTest(case="app and server groups share a database"):
             ledger["ci_groups"]["app"]["database"] = "linlang_ci_server_test"
-            self.write(PG18_LEDGER, json.dumps(ledger, indent=2))
+            self.write(PG19_LEDGER, json.dumps(ledger, indent=2))
             self.write(CI_WORKFLOW, workflow.replace("/linlang_ci_app_test", server))
-            self.assert_pg18_violation()
+            self.assert_pg19_violation()
 
-    def test_b15_pg18_ledger_rejects_workspace_wide_ignored_invocations(self) -> None:
-        ledger = self.write_pg18_workspace()
+    def test_b15_pg19_ledger_rejects_workspace_wide_ignored_invocations(self) -> None:
+        ledger = self.write_pg19_workspace()
         self.write_excluded_ignored_tests()
         workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
         workflow = workflow.replace("for db in ", "for db in linlang_ci_extra_test ")
@@ -2944,7 +2954,7 @@ path = "external.rs"
         env:
           TEST_DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/{database}
         run: {command}""")
-                self.assert_pg18_violation()
+                self.assert_pg19_violation()
 
         workspace = "cargo test --workspace --locked -- --ignored"
         wildcard = "cargo test -p '*' --locked -- --ignored"
@@ -2976,9 +2986,9 @@ path = "external.rs"
             "cargo test -p emby-db --locked -- --ignored", "${{ false }}", "linlang_ci_server_test",
         )
 
-    def test_repository_b15_pg18_ledger_is_complete_and_portable(self) -> None:
+    def test_repository_b15_pg19_ledger_is_complete_and_portable(self) -> None:
         root = self.guard.ROOT
-        path = root / PG18_LEDGER
+        path = root / PG19_LEDGER
         self.assertTrue(path.is_file(), path)
         raw = path.read_bytes().decode("utf-8")
         ledger = json.loads(raw)
@@ -3002,29 +3012,38 @@ path = "external.rs"
         self.assertEqual(server_tests, self.guard.collect_ignored_pg_tests(root, "linlang-server"))
 
         app_filter = ledger["ci_groups"]["app"]["filter"]
-        self.assertEqual(app_filter, "tasks::pg18::")
+        self.assertEqual(app_filter, "tasks::pg19::")
         migrated = {dest["test"] for dest in destinations if dest["package"] == "emby-app"}
         self.assertEqual(len(migrated), 5)
-        entries = ledger["additional_tests"]
+        entries = [e for e in ledger["additional_tests"] if e["package"] == "emby-app"]
         additional = {entry["test"] for entry in entries}
-        self.assertEqual(len(entries), 43)
+        self.assertEqual(len(entries), 44)
         self.assertEqual([entry["test"] for entry in entries], sorted(additional))
         self.assertTrue(migrated.isdisjoint(additional))
         for entry in entries:
             self.assertEqual(entry, {
                 "package": "emby-app", "test": entry["test"], "ci_group": "app",
-                "environment": "TEST_DATABASE_URL", "kind": "pg18",
+                "environment": "TEST_DATABASE_URL", "kind": "pg19",
             })
         app_pg_tests = self.guard.collect_ignored_pg_tests(root, "emby-app")
-        self.assertEqual(len(app_pg_tests), 48)
+        self.assertEqual(len(app_pg_tests), 49)
         self.assertEqual(migrated | additional, app_pg_tests)
         self.assertTrue(all(test.startswith(app_filter) for test in app_pg_tests))
+
+        db_tests = self.guard.collect_ignored_pg_tests(root, "emby-db")
+        self.assertEqual(len(db_tests), 21)
+        self.assertIn("orm::schema_tests::target_schema_roundtrip", db_tests)
+        self.assertEqual(ledger["additional_tests"], entries + [
+            {"package": "emby-db", "test": test, "ci_group": "db",
+             "environment": "TEST_DATABASE_URL", "kind": "pg19"}
+            for test in sorted(db_tests)
+        ])
 
         self.assertEqual(len(ledger["excluded_tests"]), 5)
         for package in ("emby-core", "emby-clouddrive"):
             with self.subTest(package=package):
                 self.assertEqual(self.guard.collect_ignored_pg_tests(root, package), set())
-        self.assertEqual(list(self.guard.pg18_ledger_violations(root)), [])
+        self.assertEqual(list(self.guard.pg19_ledger_violations(root)), [])
 
     def test_repository_b15_baseline_snapshot_is_complete_and_portable(self) -> None:
         root = self.guard.ROOT

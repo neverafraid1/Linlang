@@ -168,7 +168,7 @@ pub async fn backfill_search_indexes(
         // Optimistic concurrency guard: only commit derived keys if the source
         // title columns have not changed since this batch was read (so a
         // concurrent scrape or rename can never be overwritten by stale keys).
-        // arch-guard: allow-raw-sql(PG18 UPDATE FROM UNNEST batch backfill with optimistic source guards)
+        // arch-guard: allow-raw-sql(PG19 UPDATE FROM UNNEST batch backfill with optimistic source guards)
         let stmt = Statement::from_sql_and_values(
             DbBackend::Postgres,
             r#"UPDATE media_entities AS target
@@ -234,7 +234,7 @@ pub async fn backfill_search_indexes(
             src_names.push(row.name);
         }
 
-        // arch-guard: allow-raw-sql(PG18 UPDATE FROM UNNEST batch backfill with optimistic source guards)
+        // arch-guard: allow-raw-sql(PG19 UPDATE FROM UNNEST batch backfill with optimistic source guards)
         let stmt = Statement::from_sql_and_values(
             DbBackend::Postgres,
             r#"UPDATE people AS target
@@ -291,7 +291,7 @@ pub async fn backfill_search_indexes(
             src_names.push(row.name);
         }
 
-        // arch-guard: allow-raw-sql(PG18 UPDATE FROM UNNEST batch backfill with optimistic source guards)
+        // arch-guard: allow-raw-sql(PG19 UPDATE FROM UNNEST batch backfill with optimistic source guards)
         let stmt = Statement::from_sql_and_values(
             DbBackend::Postgres,
             r#"UPDATE collections AS target

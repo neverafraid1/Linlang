@@ -623,57 +623,11 @@ async fn insert_test_movie(
     tmdb: u64,
     runtime_ticks: i64,
 ) -> i64 {
-    let data_key = format!("movie:tmdb:{tmdb}");
-    let provider_ids = json!({ "Tmdb": tmdb.to_string() });
-    let entity_id: i64 = sqlx::query_scalar(
-        r#"INSERT INTO media_entities
-             (library_id, name, type, production_year, provider_ids, user_data_key)
-           VALUES ($1, $2, 'Movie', $3, $4, $5)
-           RETURNING id"#,
-    )
-    .bind(library_id)
-    .bind(name)
-    .bind(year)
-    .bind(&provider_ids)
-    .bind(&data_key)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-
-    let presentation_id: i64 = sqlx::query_scalar(
-        r#"INSERT INTO media_presentations (entity_id, library_id)
-           VALUES ($1, $2)
-           RETURNING id"#,
-    )
-    .bind(entity_id)
-    .bind(library_id)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-
-    let version_id: i64 = sqlx::query_scalar(
-        r#"INSERT INTO media_versions
-             (entity_id, presentation_id, library_id, path, run_time_ticks)
-           VALUES ($1, $2, $3, $4, $5)
-           RETURNING id"#,
-    )
-    .bind(entity_id)
-    .bind(presentation_id)
-    .bind(library_id)
-    .bind(format!("/media/{name}-ent-{entity_id}.mkv"))
-    .bind(runtime_ticks)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-
-    sqlx::query("UPDATE media_entities SET primary_version_id = $2 WHERE id = $1")
-        .bind(entity_id)
-        .bind(version_id)
-        .execute(pool)
-        .await
-        .unwrap();
-
-    version_id
+    let mut movie = crate::common::empty_media_insert(name.into(), "Movie", library_id);
+    movie.production_year = Some(year);
+    movie.provider_ids = json!({"Tmdb": tmdb.to_string()});
+    movie.run_time_ticks = Some(runtime_ticks);
+    emby_db::repo::items::insert(pool, &movie).await.unwrap()
 }
 
 async fn build_scrobble_test_app() -> (
@@ -1882,7 +1836,7 @@ impl ImportFixture {
         assert!(local.played);
         RemoteUnwatchedUpdate {
             version_id: local.version_id,
-            expected_user_data_key: local.data_key,
+            expected_content_id: local.content_id,
             observed_updated_at: local.playback_position_updated_at,
             observed_last_played_at: local.last_played_date,
         }
@@ -1902,7 +1856,8 @@ async fn scrobble_write_waits_for_user_deletion_before_locking_binding() {
     let tmdb = crate::common::unique_tmdb_id();
     let updates = [RemoteWatchedUpdate {
         version_id: insert_test_movie(&pool, library, &name, 2024, tmdb, 100_000_000_000).await,
-        expected_user_data_key: format!("movie:tmdb:{tmdb}"),
+        expected_content_id: crate::common::content_for_alias(&pool, &format!("movie:tmdb:{tmdb}"))
+            .await,
         watched_at: Some(Utc::now()),
         plays: 1,
     }];
@@ -1991,6 +1946,7 @@ async fn terminal_oauth_error_invalidates_pending_options_update() {
 async fn test_scrobble_reconnect_rejects_stale_playback_tokens_and_cursors() {
     let f = ImportFixture::new().await;
     let version_id = f.movie(781001).await;
+    let expected_content_id = crate::common::content_for_version(&f.pool, version_id).await;
     let (pool, user, old) = (&f.pool, f.user_id, f.binding);
     let disconnect = f
         .app
@@ -2006,19 +1962,19 @@ async fn test_scrobble_reconnect_rejects_stale_playback_tokens_and_cursors() {
     let now = Utc::now();
     let watched = [RemoteWatchedUpdate {
         version_id,
-        expected_user_data_key: "movie:tmdb:781001".into(),
+        expected_content_id,
         watched_at: Some(now),
         plays: 1,
     }];
     let resume = [RemoteResumeUpdate {
         version_id,
-        expected_user_data_key: "movie:tmdb:781001".into(),
+        expected_content_id,
         paused_at: now,
         position_ticks: 42,
     }];
     let unmark = [RemoteUnwatchedUpdate {
         version_id,
-        expected_user_data_key: "movie:tmdb:781001".into(),
+        expected_content_id,
         observed_updated_at: None,
         observed_last_played_at: None,
     }];
@@ -2105,25 +2061,27 @@ async fn test_scrobble_reidentification_skips_all_snapshot_writes() {
         .unwrap()
         .pop()
         .unwrap()
-        .data_key;
-    sqlx::query(
-        "UPDATE media_entities SET user_data_key = 'movie:tmdb:781003', provider_ids = $2
-          WHERE primary_version_id = $1",
+        .content_id;
+    emby_db::repo::items::update_metadata(
+        pool,
+        version_id,
+        &emby_db::repo::items::MediaItemUpdate {
+            provider_ids: Some(json!({"Tmdb":"781003"})),
+            replace_provider_ids: true,
+            ..Default::default()
+        },
     )
-    .bind(version_id)
-    .bind(json!({"Tmdb":"781003"}))
-    .execute(pool)
     .await
     .unwrap();
     let resume = [RemoteResumeUpdate {
         version_id,
-        expected_user_data_key: key.clone(),
+        expected_content_id: key,
         position_ticks: 12345,
         paused_at: Utc::now(),
     }];
     let watched = [RemoteWatchedUpdate {
         version_id,
-        expected_user_data_key: key.clone(),
+        expected_content_id: key,
         watched_at: Some(Utc::now()),
         plays: 5,
     }];
@@ -2145,15 +2103,15 @@ async fn test_scrobble_reidentification_skips_all_snapshot_writes() {
             .unwrap()
             .is_none()
     );
-    sqlx::query("INSERT INTO user_item_data (user_id, data_key, played) VALUES ($1, $2, TRUE)")
+    sqlx::query("INSERT INTO user_item_data (user_id, content_id, played) VALUES ($1, $2, TRUE)")
         .bind(user)
-        .bind("movie:tmdb:781003")
+        .bind(crate::common::content_for_version(pool, version_id).await)
         .execute(pool)
         .await
         .unwrap();
     let unmark = [RemoteUnwatchedUpdate {
         version_id,
-        expected_user_data_key: key,
+        expected_content_id: key,
         observed_updated_at: None,
         observed_last_played_at: None,
     }];
@@ -2235,12 +2193,13 @@ async fn test_scrobble_undated_watches_preserve_resume_and_resets() {
         .unwrap();
     sqlx::query(
         "INSERT INTO user_item_data
-             (user_id, data_key, played, play_count, last_played_date, playback_position_updated_at)
-         VALUES ($1, 'movie:tmdb:781007', FALSE, 0, $2, $3)",
+             (user_id, content_id, played, play_count, last_played_date, playback_position_updated_at)
+         VALUES ($1, $4, FALSE, 0, $2, $3)",
     )
     .bind(f.user_id)
     .bind(now - ChronoDuration::days(3))
     .bind(now)
+    .bind(crate::common::content_for_version(&f.pool, direct_reset).await)
     .execute(&f.pool)
     .await
     .unwrap();
@@ -2975,18 +2934,21 @@ async fn test_scrobble_multi_episode_episode_ids_and_trakt_collection_specs() {
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query("UPDATE media_entities SET provider_ids = $2 WHERE primary_version_id = $1")
-        .bind(eps[1])
-        .bind(json!({ "Tmdb": "62085", "Tvdb": "349232" }))
-        .execute(&pool)
+    for (version, providers) in [
+        (eps[1], json!({"Tmdb":"62085", "Tvdb":"349232"})),
+        (eps[2], json!({"Tvdb":"1012346"})),
+    ] {
+        emby_db::repo::items::update_metadata(
+            &pool,
+            version,
+            &emby_db::repo::items::MediaItemUpdate {
+                provider_ids: Some(providers),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
-    sqlx::query("UPDATE media_entities SET provider_ids = $2 WHERE primary_version_id = $1")
-        .bind(eps[2])
-        .bind(json!({ "Tvdb": "1012346" }))
-        .execute(&pool)
-        .await
-        .unwrap();
+    }
 
     emby_db::repo::scrobble::upsert_tokens(
         &pool,

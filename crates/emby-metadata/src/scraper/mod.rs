@@ -42,9 +42,7 @@ use emby_db::repo::{
         find_canonical_entity_row_by_provider, find_scraped_episode_by_hierarchy,
         propagate_season_name, propagate_series_name, update_metadata,
     },
-    people::{
-        PersonMetadataRefresh, PersonStub, PortraitSnapshot, complete_claimed_metadata_refresh,
-    },
+    people::{PersonMetadataRefresh, PortraitSnapshot, complete_claimed_metadata_refresh},
     scrape_tracking::{ScrapeResult, finish_scrape_attempt, sanitize_scrape_error},
 };
 use emby_scanner::nfo::{NfoMetadata, parse_file};
@@ -158,6 +156,15 @@ pub struct ScrapeRequest<'a> {
     pub options: &'a ScrapeOptions,
 }
 
+fn retryable_scrape_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<MetadataError>()
+        .is_some_and(MetadataError::is_retryable)
+        || error
+            .downcast_ref::<emby_db::DbError>()
+            .is_some_and(emby_db::DbError::is_retryable_db_error)
+}
+
 /// Scrape one version, recording the result against the surviving version.
 pub async fn scrape_item_full(
     pool: &PgPool,
@@ -174,8 +181,19 @@ pub async fn scrape_item_full(
             Ok(ScrapeOutcome::NoMatch) => ScrapeResult::NoMatch,
             Ok(ScrapeOutcome::SkippedLocked) => ScrapeResult::Locked,
             Err(err) => {
+                // A cancelled request leaves the durable job and its budget intact.
+                if err
+                    .downcast_ref::<MetadataError>()
+                    .is_some_and(MetadataError::is_cancelled)
+                {
+                    return result;
+                }
                 error = err.to_string();
-                ScrapeResult::Failed(&error)
+                if retryable_scrape_error(err) {
+                    ScrapeResult::RetryableFailure(&error)
+                } else {
+                    ScrapeResult::PermanentFailure(&error)
+                }
             }
         };
         finish_scrape_attempt(pool, version_id, status).await?;
@@ -439,7 +457,7 @@ async fn refresh_related_metadata(
     let item_type = session.item_type;
     let lang = session.lang;
     if update.people.is_some() {
-        materialize_people(
+        enqueue_person_enrichment(
             pool,
             metadata_item_id,
             merged,

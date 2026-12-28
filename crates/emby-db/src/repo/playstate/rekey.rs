@@ -1,6 +1,6 @@
 //! Merge inactive content keys after the coordinator locks affected owners.
 
-use crate::error::DbResult;
+use crate::error::{DbError, DbResult};
 use sea_orm::{ConnectionTrait, DatabaseTransaction, DbBackend, Statement};
 use uuid::Uuid;
 
@@ -8,17 +8,17 @@ use crate::orm::orm_err;
 
 fn merge_playstate_sql() -> String {
     // 1a. Merge user_item_data rows strictly obeying Tier 3b ascending
-    // `(user_id, data_key)` lock order:
-    // - Lock ONLY inactive source rows (`data_key = ANY($1)`). Step 0 already
+    // `(user_id, content_id)` lock order:
+    // - Lock ONLY inactive source rows (`content_id = ANY($1)`). Step 0 already
     //   proved zero live `media_entities` reference them, so concurrent normal
     //   playstate writes can never contend on these source keys.
     // - Do NOT pre-lock existing target rows before the UPSERT; instead let the
     //   ordered `INSERT ... ORDER BY user_id, new_key ON CONFLICT DO UPDATE`
-    //   acquire and fuse target rows in strictly ascending `(user_id, data_key)`
+    //   acquire and fuse target rows in strictly ascending `(user_id, content_id)`
     //   order (identical to `mark_played_many` / `mark_unplayed_many`),
     //   eliminating cross-library missing-target-key deadlocks.
-    // - Keep `(played, playback_position_ticks, hide_from_resume, playback_position_updated_at)`
-    //   together from the newest update so a newer rewatch is never swallowed by an old `played=true`.
+    // - Never resolve conflicting ratings or resume points by recency.
+    //   Explicit local resets still suppress old imported history.
     // Single source of truth for watch-state dominance & explicit manual-reset
     // protection during content-key merges (mirrors `playstate::merge_imported_user_data_batch`).
     let row_is_explicit_unplayed = |p: &str| {
@@ -47,14 +47,22 @@ fn merge_playstate_sql() -> String {
     format!(
         r#"WITH raw_mapping AS (
                SELECT old_key, new_key
-                 FROM UNNEST($1::text[], $2::text[]) AS m(old_key, new_key)
+                 FROM UNNEST($1::bigint[], $2::bigint[]) AS m(old_key, new_key)
            ),
            locked_sources AS (
                SELECT u.*, m.new_key
                  FROM user_item_data u
-                 JOIN raw_mapping m ON m.old_key = u.data_key
-                ORDER BY u.user_id, u.data_key COLLATE "C"
+                 JOIN raw_mapping m ON m.old_key = u.content_id
+                ORDER BY u.user_id, u.content_id
                   FOR UPDATE OF u
+           ),
+           conflicts AS (
+               SELECT user_id, new_key
+                 FROM locked_sources
+                GROUP BY user_id, new_key
+               HAVING COUNT(DISTINCT rating) > 1
+                   OR COUNT(DISTINCT (played, playback_position_ticks))
+                      FILTER (WHERE played OR playback_position_ticks > 0) > 1
            ),
            aggregated AS (
                SELECT DISTINCT ON (user_id, new_key)
@@ -74,18 +82,19 @@ fn merge_playstate_sql() -> String {
                          COALESCE(playback_position_updated_at, last_played_date) DESC NULLS LAST,
                          (played OR playback_position_ticks > 0 OR play_count > 0) DESC,
                          played DESC, playback_position_ticks DESC,
-                         locked_sources.play_count DESC, data_key COLLATE "C" ASC
+                         locked_sources.play_count DESC, content_id ASC
            ),
            upserted AS (
                INSERT INTO user_item_data (
-                   user_id, data_key, playback_position_ticks, play_count, is_favorite,
+                   user_id, content_id, playback_position_ticks, play_count, is_favorite,
                    played, last_played_date, rating, hide_from_resume, playback_position_updated_at
                )
                SELECT user_id, new_key, playback_position_ticks, play_count, is_favorite,
                       played, last_played_date, rating, hide_from_resume, playback_position_updated_at
-                 FROM aggregated
-                ORDER BY user_id, new_key COLLATE "C"
-               ON CONFLICT (user_id, data_key) DO UPDATE SET
+                 FROM aggregated a
+                WHERE NOT EXISTS (SELECT FROM conflicts c WHERE c.user_id=a.user_id AND c.new_key=a.new_key)
+                ORDER BY user_id, new_key
+               ON CONFLICT (user_id, content_id) DO UPDATE SET
                    playback_position_ticks = CASE WHEN {excluded_wins} THEN EXCLUDED.playback_position_ticks ELSE user_item_data.playback_position_ticks END,
                    played = CASE WHEN {excluded_wins} THEN EXCLUDED.played ELSE user_item_data.played END,
                    hide_from_resume = CASE WHEN {excluded_wins} THEN EXCLUDED.hide_from_resume ELSE user_item_data.hide_from_resume END,
@@ -105,25 +114,31 @@ fn merge_playstate_sql() -> String {
                        ELSE GREATEST(user_item_data.last_played_date, EXCLUDED.last_played_date)
                    END,
                    rating = COALESCE(user_item_data.rating, EXCLUDED.rating)
-               RETURNING 1
+               WHERE (user_item_data.rating IS NULL OR EXCLUDED.rating IS NULL
+                         OR user_item_data.rating = EXCLUDED.rating)
+                 AND (NOT (user_item_data.played OR user_item_data.playback_position_ticks > 0)
+                      OR NOT (EXCLUDED.played OR EXCLUDED.playback_position_ticks > 0)
+                      OR (user_item_data.played, user_item_data.playback_position_ticks)
+                         = (EXCLUDED.played, EXCLUDED.playback_position_ticks))
+               RETURNING user_id, content_id
            )
-           SELECT DISTINCT src.user_id, src.data_key
+           SELECT src.user_id, src.content_id, dst.user_id IS NOT NULL AS merged
              FROM locked_sources src
-            WHERE EXISTS (SELECT 1 FROM upserted)"#
+             LEFT JOIN upserted dst ON dst.user_id=src.user_id AND dst.content_id=src.new_key"#
     )
 }
 
 const DELETE_MIGRATED_PLAYSTATE_SQL: &str = r#"DELETE FROM user_item_data u
-                USING UNNEST($1::uuid[], $2::text[]) AS migrated(user_id, data_key)
+                USING UNNEST($1::uuid[], $2::bigint[]) AS migrated(user_id, content_id)
                 WHERE u.user_id = migrated.user_id
-                  AND u.data_key = migrated.data_key"#;
+                  AND u.content_id = migrated.content_id"#;
 
 pub(in crate::repo) async fn merge_tx(
     tx: &DatabaseTransaction,
-    old: &[String],
-    new: &[String],
+    old: &[i64],
+    new: &[i64],
 ) -> DbResult<()> {
-    // arch-guard: allow-raw-sql(PG18 ordered FOR UPDATE and windowed playstate merge with reset-aware ON CONFLICT)
+    // arch-guard: allow-raw-sql(PG19 ordered FOR UPDATE and windowed playstate merge with reset-aware ON CONFLICT)
     let statement = Statement::from_sql_and_values(
         DbBackend::Postgres,
         merge_playstate_sql(),
@@ -131,10 +146,19 @@ pub(in crate::repo) async fn merge_tx(
     );
     let migrated = tx.query_all_raw(statement).await.map_err(orm_err)?;
     if !migrated.is_empty() {
+        // The upsert checks the current target even when another transaction
+        // creates it while we wait. Any skipped pair aborts the whole move.
+        for row in &migrated {
+            if !row.try_get::<bool>("", "merged").map_err(orm_err)? {
+                return Err(DbError::Conflict(
+                    "Content has incompatible playback positions or ratings".into(),
+                ));
+            }
+        }
         // Never delete a concurrent write that was absent from locked_sources.
-        let (users, keys): (Vec<Uuid>, Vec<String>) = migrated
+        let (users, keys): (Vec<Uuid>, Vec<i64>) = migrated
             .into_iter()
-            .map(|row| row.try_get_many_by_index::<(Uuid, String)>())
+            .map(|row| row.try_get_many_by_index::<(Uuid, i64)>())
             .collect::<Result<_, _>>()
             .map_err(orm_err)?;
         // arch-guard: allow-raw-sql(DELETE USING paired UNNEST removes only the exact locked and merged sources)

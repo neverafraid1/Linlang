@@ -6,7 +6,7 @@ use sea_orm::entity::prelude::*;
 #[sea_orm(table_name = "remote_episode_catalog")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
-    pub series_id: i64,
+    pub series_entity_id: i64,
     #[sea_orm(column_type = "Text")]
     pub provider: String,
     #[sea_orm(primary_key, auto_increment = false)]
@@ -20,23 +20,25 @@ pub struct Model {
     pub premiere_date: Option<DateTimeWithTimeZone>,
     pub production_year: Option<i32>,
     pub updated_at: DateTimeWithTimeZone,
+    #[sea_orm(column_type = "Text")]
+    pub series_type: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
     #[sea_orm(
-        belongs_to = "super::media_versions::Entity",
-        from = "Column::SeriesId",
-        to = "super::media_versions::Column::Id",
+        belongs_to = "super::media_entities::Entity",
+        from = "(Column::SeriesEntityId, Column::SeriesType)",
+        to = "(super::media_entities::Column::Id, super::media_entities::Column::Type)",
         on_update = "NoAction",
         on_delete = "Cascade"
     )]
-    MediaVersions,
+    MediaEntities,
 }
 
-impl Related<super::media_versions::Entity> for Entity {
+impl Related<super::media_entities::Entity> for Entity {
     fn to() -> RelationDef {
-        Relation::MediaVersions.def()
+        Relation::MediaEntities.def()
     }
 }
 

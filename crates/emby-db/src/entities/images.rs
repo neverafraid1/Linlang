@@ -7,11 +7,8 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i64,
-    #[sea_orm(unique_key = "images_owner_type_id_index_unique")]
-    pub owner_id: i64,
-    #[sea_orm(column_type = "Text", unique_key = "images_owner_type_id_index_unique")]
+    #[sea_orm(column_type = "Text")]
     pub image_type: String,
-    #[sea_orm(unique_key = "images_owner_type_id_index_unique")]
     pub image_index: i32,
     #[sea_orm(column_type = "Text")]
     pub path: String,
@@ -22,11 +19,70 @@ pub struct Model {
     pub size: Option<i64>,
     #[sea_orm(column_type = "Text", nullable)]
     pub format: Option<String>,
-    #[sea_orm(column_type = "Text", unique_key = "images_owner_type_id_index_unique")]
-    pub owner_type: String,
+    pub entity_id: Option<i64>,
+    pub library_id: Option<i64>,
+    pub collection_id: Option<i64>,
+    pub genre_id: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-pub enum Relation {}
+pub enum Relation {
+    #[sea_orm(
+        belongs_to = "super::collections::Entity",
+        from = "Column::CollectionId",
+        to = "super::collections::Column::Id",
+        on_update = "NoAction",
+        on_delete = "Cascade"
+    )]
+    Collections,
+    #[sea_orm(
+        belongs_to = "super::libraries::Entity",
+        from = "Column::LibraryId",
+        to = "super::libraries::Column::Id",
+        on_update = "NoAction",
+        on_delete = "Cascade"
+    )]
+    Libraries,
+    #[sea_orm(
+        belongs_to = "super::media_entities::Entity",
+        from = "Column::EntityId",
+        to = "super::media_entities::Column::Id",
+        on_update = "NoAction",
+        on_delete = "Cascade"
+    )]
+    MediaEntities,
+    #[sea_orm(
+        belongs_to = "super::taxonomy_items::Entity",
+        from = "Column::GenreId",
+        to = "super::taxonomy_items::Column::Id",
+        on_update = "NoAction",
+        on_delete = "Cascade"
+    )]
+    TaxonomyItems,
+}
+
+impl Related<super::collections::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::Collections.def()
+    }
+}
+
+impl Related<super::libraries::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::Libraries.def()
+    }
+}
+
+impl Related<super::media_entities::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::MediaEntities.def()
+    }
+}
+
+impl Related<super::taxonomy_items::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::TaxonomyItems.def()
+    }
+}
 
 impl ActiveModelBehavior for ActiveModel {}

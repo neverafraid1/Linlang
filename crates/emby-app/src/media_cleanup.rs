@@ -399,9 +399,6 @@ async fn commit_removal(state: &ContentDeletion, plan: MediaRemoval, epoch: u64)
         tracing::error!(%library_id, %error, "Catalog commit failed after file removal");
     })?;
     pending.paths.clear();
-    // Invalidate after refreshing the materialized counts. A failed refresh
-    // still must not skip notifications or cleanup for a committed deletion.
-    let counts = items::refresh_library_item_counts(&state.db, library_id).await;
     state.invalidate(&cleanup.version_ids).await;
     if !summaries.is_empty()
         && let Some(tx) = &state.webhook
@@ -438,7 +435,6 @@ async fn commit_removal(state: &ContentDeletion, plan: MediaRemoval, epoch: u64)
     )
     .await;
     state.clean_images(&cleanup.image_paths).await;
-    counts?;
     tracing::info!(%library_id, version_count = cleanup.version_ids.len(), deep_target_count = files.targets.len(), "Deleted media versions");
     Ok(())
 }
@@ -607,6 +603,8 @@ mod tests {
             tokio::fs::write(path, b"media").await.unwrap();
         }
         let library = LibraryRow {
+            kind: "physical".into(),
+            external_list_id: None,
             id: 2,
             name: "test".into(),
             r#type: "movies".into(),

@@ -3,6 +3,9 @@
 //! `sea-orm` stays strictly internal to `emby-db`: upstream crates pass `&PgPool`
 //! or the opaque [`DbTransaction`] handle and receive [`DbResult<T>`].
 
+#[cfg(test)]
+mod schema_tests;
+
 use crate::error::{DbError, DbResult};
 use chrono::{DateTime, Utc};
 use sea_orm::{

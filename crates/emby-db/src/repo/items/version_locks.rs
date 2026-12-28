@@ -1,15 +1,15 @@
-//! Shared version write primitives. Acquire advisory locks (source group,
-//! presentation, provider identities, then user-data scopes) before any rows.
+//! Reserve a missing source group or provider identity before taking row locks.
+//! Existing presentations are protected by the membership write itself.
 //! Writers that touch version families pin the library FOR KEY SHARE before locking versions.
-//! Lock versions, presentations, then entities in ascending ID order within
-//! each table. User and curation state follows all three media tables.
+//! Lock entities, presentations and versions in that order, by ascending ID.
+//! User and curation state follows the catalog locks.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DbError, DbResult};
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend,
-    DbErr, DerivePartialModel, EntityTrait, ExprTrait, FromQueryResult, QueryFilter, QueryOrder,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr,
+    DerivePartialModel, EntityTrait, ExprTrait, FromQueryResult, QueryFilter, QueryOrder,
     QuerySelect, Statement, TransactionTrait,
     sea_query::{Expr, InsertStatement, LockType, Query},
 };
@@ -23,7 +23,7 @@ use crate::{
         media_presentations::{Column as PresCol, Entity as Presentations},
         media_versions::{Column as VerCol, Entity as MediaVersions},
     },
-    orm::{col_eq_any, col_in_scope, col_ne_all, fetch_optional_row, orm_err},
+    orm::{col_eq_any, col_in_scope, fetch_optional_row, orm_err},
     repo::{lock_text_advisory_orm, locks::pin_libraries_ordered},
 };
 
@@ -35,13 +35,6 @@ pub(super) async fn lock_source_group(
 ) -> DbResult<()> {
     let key = format!("source-group:{library_id}:{item_type}:{source_group}");
     lock_text_advisory_orm(tx, &key).await
-}
-
-pub(super) async fn lock_presentation(
-    tx: &DatabaseTransaction,
-    presentation_id: i64,
-) -> DbResult<()> {
-    lock_text_advisory_orm(tx, &format!("presentation:{presentation_id}")).await
 }
 
 fn ordered_identities(identities: &[(String, String)]) -> impl Iterator<Item = &(String, String)> {
@@ -66,12 +59,11 @@ struct ScopeQueryRow {
     presentation_id: i64,
     library_id: i64,
     item_type: String,
-    source_group: Option<String>,
     is_synthetic: bool,
 }
 
-/// Re-read the scope after waiting, since a concurrent split can change it.
-pub(super) async fn lock_version_scope_advisory(
+/// Optimistic scope. Membership writers validate it after locking the affected rows.
+pub(super) async fn version_scope(
     tx: &DatabaseTransaction,
     version_id: i64,
 ) -> DbResult<(i64, i64, String, bool)> {
@@ -79,13 +71,8 @@ pub(super) async fn lock_version_scope_advisory(
         .column((MediaVersions, VerCol::PresentationId))
         .column((MediaVersions, VerCol::LibraryId))
         .expr_as(Expr::col((MediaEntities, EntCol::Type)), "item_type")
-        .column((Presentations, PresCol::SourceGroup))
         .column((MediaVersions, VerCol::IsSynthetic))
         .from(MediaVersions)
-        .inner_join(
-            Presentations,
-            Expr::col((MediaVersions, VerCol::PresentationId)).equals((Presentations, PresCol::Id)),
-        )
         .inner_join(
             MediaEntities,
             Expr::col((MediaVersions, VerCol::EntityId)).equals((MediaEntities, EntCol::Id)),
@@ -93,41 +80,14 @@ pub(super) async fn lock_version_scope_advisory(
         .and_where(VerCol::Id.eq(version_id))
         .take();
 
-    let read_scope = async |sp: &DatabaseTransaction| {
-        fetch_optional_row::<ScopeQueryRow>(sp, &query)
-            .await?
-            .ok_or_else(|| orm_err(DbErr::RecordNotFound("version scope".into())))
-    };
-    for _ in 0..4 {
-        // A failed attempt must release the presentation before requesting
-        // a different source group. RELEASE retains the successful locks.
-        let sp = tx.begin().await.map_err(orm_err)?;
-        let scope = read_scope(&sp).await?;
-        if let Some(group) = scope
-            .source_group
-            .as_deref()
-            .map(str::trim)
-            .filter(|g| !g.is_empty())
-        {
-            lock_source_group(&sp, scope.library_id, &scope.item_type, group).await?;
-        }
-        lock_presentation(&sp, scope.presentation_id).await?;
-        let live = read_scope(&sp).await?;
-        if live.source_group != scope.source_group || live.presentation_id != scope.presentation_id
-        {
-            sp.rollback().await.map_err(orm_err)?;
-            continue;
-        }
-        sp.commit().await.map_err(orm_err)?;
-        return Ok((
-            live.presentation_id,
-            live.library_id,
-            live.item_type,
-            live.is_synthetic,
-        ));
-    }
-    Err(DbError::InternalError(
-        "Media version presentation changed repeatedly while acquiring locks".into(),
+    let scope = fetch_optional_row::<ScopeQueryRow>(tx, &query)
+        .await?
+        .ok_or_else(|| orm_err(DbErr::RecordNotFound("version scope".into())))?;
+    Ok((
+        scope.presentation_id,
+        scope.library_id,
+        scope.item_type,
+        scope.is_synthetic,
     ))
 }
 
@@ -158,7 +118,8 @@ fn mixed_lock_plan(update_ids: &[i64], share_only_ids: &[i64]) -> Vec<(i64, Lock
 
 /// Plan overlaps at full strength up front. Batching only consecutive runs
 /// keeps FOR UPDATE and FOR SHARE in one global ascending order.
-pub(super) async fn lock_versions_ordered_mixed(
+#[cfg(test)]
+async fn lock_versions_ordered_mixed(
     tx: &DatabaseTransaction,
     update_ids: &[i64],
     share_only_ids: &[i64],
@@ -227,25 +188,6 @@ pub(super) async fn lock_entities_ordered(
         .map_err(orm_err)
 }
 
-/// Check after locking the entities so no unlocked sibling can be selected
-/// by a deferred primary-version FK check.
-pub(super) async fn version_membership_locked(
-    tx: &DatabaseTransaction,
-    entities: &[i64],
-    locked: &[i64],
-) -> DbResult<bool> {
-    let missing = MediaVersions::find()
-        .select_only()
-        .column(VerCol::Id)
-        .filter(col_eq_any(VerCol::EntityId, entities.to_vec()))
-        .filter(col_ne_all(VerCol::Id, locked.to_vec()))
-        .into_tuple::<i64>()
-        .one(tx)
-        .await
-        .map_err(orm_err)?;
-    Ok(missing.is_none())
-}
-
 /// Pin all affected libraries before locking any version. Replacement may
 /// involve a second library, which must participate in the same ordered pass.
 pub(super) async fn pin_version_libraries(
@@ -274,7 +216,8 @@ pub(super) async fn pin_version_libraries(
 
 #[derive(DerivePartialModel)]
 #[sea_orm(entity = "MediaVersions")]
-pub(super) struct LockedVersion {
+pub(in crate::repo) struct LockedVersion {
+    pub is_synthetic: bool,
     pub library_id: i64,
     pub id: i64,
     pub presentation_id: i64,
@@ -283,56 +226,174 @@ pub(super) struct LockedVersion {
     pub path: Option<String>,
 }
 
-/// Include requested versions directly even if they move while we wait.
-/// Parent FK targets participate in the same ordered pass as all siblings.
+/// Lock the closure of a catalog edit before publishing any change. The
+/// caller pins the libraries first. The optimistic ID lookup takes no locks.
+/// An item lock prevents siblings from joining or leaving while we collect
+/// presentations and versions. Parent-only readers may coexist.
+pub(super) async fn lock_catalog(
+    tx: &DatabaseTransaction,
+    versions: &[i64],
+    parent_versions: &[i64],
+    extra_entities: &[i64],
+    extra_groups: &[i64],
+) -> DbResult<Vec<LockedVersion>> {
+    if versions.is_empty() && parent_versions.is_empty() {
+        lock_entities_ordered(tx, extra_entities).await?;
+        lock_presentations_ordered(tx, extra_groups).await?;
+        return Ok(Vec::new());
+    }
+    let update = lock_item_rows(
+        tx,
+        versions,
+        parent_versions,
+        extra_entities,
+        LockType::Update,
+    )
+    .await?;
+    lock_members(tx, update, parent_versions, extra_groups).await
+}
+
+/// Editing an item or a file's runtime does not change its membership.
+/// Stabilize the version → item mapping without blocking unrelated files or FK checks.
+pub(in crate::repo) async fn lock_item_for_edit(
+    tx: &DatabaseTransaction,
+    id: i64,
+) -> DbResult<i64> {
+    pin_version_libraries(tx, &[id], None).await?;
+    lock_item_rows(tx, &[id], &[], &[], LockType::NoKeyUpdate)
+        .await?
+        .first()
+        .copied()
+        .ok_or_else(|| DbError::NotFound(format!("Item {id} not found")))
+}
+
+/// Resolve owners optimistically. Roll back only the locks of a stale plan
+/// if a competing writer moved a file before its original item was locked.
+pub(super) async fn lock_item_rows(
+    tx: &DatabaseTransaction,
+    versions: &[i64],
+    parent_versions: &[i64],
+    extra_entities: &[i64],
+    mode: LockType,
+) -> DbResult<Vec<i64>> {
+    let requested: BTreeSet<_> = versions.iter().copied().collect();
+    let all: Vec<_> = versions.iter().chain(parent_versions).copied().collect();
+    let owners = || {
+        MediaVersions::find()
+            .select_only()
+            .columns([VerCol::Id, VerCol::EntityId])
+            .filter(col_in_scope(VerCol::Id, all.iter().copied()))
+            .order_by_asc(VerCol::Id)
+            .into_tuple::<(i64, i64)>()
+    };
+    for _ in 0..4 {
+        let snapshot = owners().all(tx).await.map_err(orm_err)?;
+        let mut update = Vec::new();
+        let mut share = Vec::new();
+        for &(v, e) in &snapshot {
+            if requested.contains(&v) {
+                update.push(e);
+            } else {
+                share.push(e);
+            }
+        }
+        let sp = tx.begin().await.map_err(orm_err)?;
+        let mut affected = update.clone();
+        affected.extend_from_slice(extra_entities);
+        let plan = mixed_lock_plan(&affected, &share);
+        for run in plan.chunk_by(|a, b| a.1 == b.1) {
+            let ids = run.iter().map(|&(id, _)| id).collect::<Vec<_>>();
+            MediaEntities::find()
+                .select_only()
+                .column(EntCol::Id)
+                .filter(col_eq_any(EntCol::Id, ids))
+                .order_by_asc(EntCol::Id)
+                .lock(if run[0].1 == LockType::Update {
+                    mode
+                } else {
+                    LockType::Share
+                })
+                .into_tuple::<i64>()
+                .all(&sp)
+                .await
+                .map_err(orm_err)?;
+        }
+        if owners().all(&sp).await.map_err(orm_err)? != snapshot {
+            sp.rollback().await.map_err(orm_err)?;
+            continue;
+        }
+        sp.commit().await.map_err(orm_err)?;
+        return Ok(update);
+    }
+    Err(DbError::Conflict(
+        "Version ownership changed while locking the catalog".into(),
+    ))
+}
+
+/// Readers of mutable membership use the same ordered pass as writers.
+/// They need only the requested items and versions, never their siblings.
+pub(in crate::repo) async fn lock_version_owners(
+    tx: &DatabaseTransaction,
+    ids: &[i64],
+) -> DbResult<Vec<LockedVersion>> {
+    lock_catalog(tx, &[], ids, &[], &[]).await
+}
+
+async fn lock_members(
+    tx: &DatabaseTransaction,
+    update: Vec<i64>,
+    parents: &[i64],
+    extra_groups: &[i64],
+) -> DbResult<Vec<LockedVersion>> {
+    let mut groups = extra_groups.to_vec();
+    let mut members = Vec::new();
+    if !update.is_empty() {
+        let rows = MediaVersions::find()
+            .select_only()
+            .columns([VerCol::Id, VerCol::PresentationId])
+            .filter(col_in_scope(VerCol::EntityId, update))
+            .into_tuple::<(i64, i64)>()
+            .all(tx)
+            .await
+            .map_err(orm_err)?;
+        for (v, g) in rows {
+            members.push(v);
+            groups.push(g);
+        }
+    }
+    lock_presentations_ordered(tx, &groups).await?;
+    let plan = mixed_lock_plan(&members, parents);
+    let mut locked = Vec::with_capacity(plan.len());
+    for run in plan.chunk_by(|a, b| a.1 == b.1) {
+        let rows = MediaVersions::find()
+            .filter(col_in_scope(VerCol::Id, run.iter().map(|v| v.0)))
+            .order_by_asc(VerCol::Id)
+            .lock(run[0].1)
+            .into_partial_model::<LockedVersion>()
+            .all(tx)
+            .await
+            .map_err(orm_err)?;
+        locked.extend(rows);
+    }
+    Ok(locked)
+}
+
 pub(super) async fn lock_version_families(
     tx: &DatabaseTransaction,
     ids: &[i64],
-    parent_ids: &[i64],
+    parents: &[i64],
 ) -> DbResult<Vec<LockedVersion>> {
-    let families = Query::select()
-        .column(VerCol::EntityId)
-        .from(MediaVersions)
-        .and_where(col_eq_any(VerCol::Id, ids.to_vec()))
-        .take();
-    // Preserve the indexable ANY(ARRAY(SELECT ...)) predicate under OR.
-    let entity_ids =
-        Expr::cust_with_expr("ARRAY $1", Expr::SubQuery(None, Box::new(families.into())));
-    MediaVersions::find()
-        .filter(
-            Condition::any()
-                .add(col_eq_any(VerCol::Id, ids.to_vec()))
-                .add(col_eq_any(VerCol::Id, parent_ids.to_vec()))
-                .add(col_eq_any(VerCol::EntityId, entity_ids)),
-        )
-        .order_by_asc(VerCol::Id)
-        .lock_exclusive()
-        .into_partial_model::<LockedVersion>()
-        .all(tx)
-        .await
-        .map_err(orm_err)
+    lock_catalog(tx, ids, parents, &[], &[]).await
 }
 
-/// A new sibling discovered after taking entity locks requires a fresh
-/// transaction so the next version lock still precedes every entity lock.
 pub(super) async fn begin_version_change(
     db: &DatabaseConnection,
     ids: &[i64],
 ) -> DbResult<DatabaseTransaction> {
-    loop {
-        let tx = db.begin().await.map_err(orm_err)?;
-        pin_version_libraries(&tx, ids, None).await?;
-        let versions = lock_version_families(&tx, ids, &[]).await?;
-        let locked: Vec<_> = versions.iter().map(|v| v.id).collect();
-        let presentations: Vec<_> = versions.iter().map(|v| v.presentation_id).collect();
-        let entities: Vec<_> = versions.iter().map(|v| v.entity_id).collect();
-        lock_presentations_ordered(&tx, &presentations).await?;
-        lock_entities_ordered(&tx, &entities).await?;
-        if version_membership_locked(&tx, &entities, &locked).await? {
-            return Ok(tx);
-        }
-        tx.rollback().await.map_err(orm_err)?;
-    }
+    let tx = db.begin().await.map_err(orm_err)?;
+    pin_version_libraries(&tx, ids, None).await?;
+    lock_version_families(&tx, ids, &[]).await?;
+    Ok(tx)
 }
 
 async fn inserted_id(tx: &DatabaseTransaction, insert: &InsertStatement) -> DbResult<i64> {
@@ -354,18 +415,28 @@ pub(super) async fn create_provisional_entity(
         EntCol::Name,
         EntCol::SortName,
         EntCol::Type,
-        EntCol::ParentId,
-        EntCol::SeriesId,
-        EntCol::SeasonId,
+        EntCol::BrowseParentId,
+        EntCol::TvParentId,
+        EntCol::TvParentType,
         EntCol::IndexNumber,
-        EntCol::ParentIndexNumber,
+        EntCol::ObservedSeasonNumber,
         EntCol::IsFolder,
         EntCol::LibraryId,
         EntCol::SearchText,
         EntCol::PinyinSortName,
     ];
+    let kind = MediaEntities::find_by_id(source_entity_id)
+        .select_only()
+        .column(EntCol::Type)
+        .into_tuple::<String>()
+        .one(tx)
+        .await
+        .map_err(orm_err)?
+        .ok_or_else(|| orm_err(DbErr::RecordNotFound("missing insert source".into())))?;
+    let content = crate::repo::user_data_key::allocate(tx, &kind).await?;
     let source = Query::select()
         .columns(local)
+        .expr(Expr::val(content))
         .expr(Expr::current_timestamp())
         .expr(Expr::current_timestamp())
         .from(MediaEntities)
@@ -374,11 +445,11 @@ pub(super) async fn create_provisional_entity(
     let mut insert = Query::insert();
     insert
         .into_table(MediaEntities)
-        .columns(
-            local
-                .into_iter()
-                .chain([EntCol::DateCreated, EntCol::DateModified]),
-        )
+        .columns(local.into_iter().chain([
+            EntCol::ContentId,
+            EntCol::DateCreated,
+            EntCol::DateModified,
+        ]))
         .select_from(source)
         .map_err(|err| DbError::InternalError(err.to_string()))?
         .returning_col(EntCol::Id);
@@ -390,7 +461,7 @@ pub(super) async fn move_presentation_to_entity(
     presentation_id: i64,
     current_entity_id: i64,
     target_entity_id: i64,
-) -> DbResult<Option<String>> {
+) -> DbResult<Option<i64>> {
     if current_entity_id == target_entity_id {
         return Ok(None);
     }
@@ -426,17 +497,29 @@ pub(super) async fn split_version_into_singleton_presentation(
     source_entity_id: i64,
 ) -> DbResult<(i64, i64)> {
     let entity_id = create_provisional_entity(tx, source_entity_id).await?;
+    let protect = Query::update()
+        .table(Presentations)
+        .value(PresCol::GroupingMode, "manual")
+        .and_where(PresCol::Id.eq(source_presentation_id))
+        .take();
+    tx.execute(&protect).await.map_err(orm_err)?;
     let source = Query::select()
         .expr(Expr::val(entity_id))
         .column(PresCol::LibraryId)
-        .expr(Expr::val(None::<String>))
+        .column(PresCol::SourceGroup)
+        .expr(Expr::val("manual"))
         .from(Presentations)
         .and_where(PresCol::Id.eq(source_presentation_id))
         .take();
     let mut insert = Query::insert();
     insert
         .into_table(Presentations)
-        .columns([PresCol::EntityId, PresCol::LibraryId, PresCol::SourceGroup])
+        .columns([
+            PresCol::EntityId,
+            PresCol::LibraryId,
+            PresCol::SourceGroup,
+            PresCol::GroupingMode,
+        ])
         .select_from(source)
         .map_err(|err| DbError::InternalError(err.to_string()))?
         .returning_col(PresCol::Id);
@@ -445,7 +528,6 @@ pub(super) async fn split_version_into_singleton_presentation(
         .table(MediaVersions)
         .value(VerCol::EntityId, entity_id)
         .value(VerCol::PresentationId, presentation_id)
-        .value(VerCol::SourceGroup, None::<String>)
         .value(VerCol::DateModified, Expr::current_timestamp())
         .and_where(VerCol::Id.eq(version_id))
         .and_where(VerCol::PresentationId.eq(source_presentation_id))
@@ -484,7 +566,6 @@ pub(super) async fn clear_entity_provider_identity_tx(
         .map_err(orm_err)?;
     let update = Query::update()
         .table(MediaEntities)
-        .value(EntCol::ProviderIds, serde_json::json!({}))
         .value(EntCol::TmdbCollectionId, None::<String>)
         .value(EntCol::TmdbCollectionName, None::<String>)
         .value(EntCol::DateModified, Expr::current_timestamp())
@@ -504,7 +585,7 @@ pub(super) async fn migrate_version_references(
     if old_ids.is_empty() {
         return Ok(());
     }
-    // arch-guard: allow-raw-sql(PG18 paired UNNEST maps session playback references in one UPDATE FROM)
+    // arch-guard: allow-raw-sql(PG19 paired UNNEST maps session playback references in one UPDATE FROM)
     let sessions = Statement::from_sql_and_values(
         DbBackend::Postgres,
         "UPDATE sessions t SET now_playing_item_id = m.new_id
@@ -513,7 +594,7 @@ pub(super) async fn migrate_version_references(
         [old_ids.to_vec().into(), new_ids.to_vec().into()],
     );
     tx.execute_raw(sessions).await.map_err(orm_err)?;
-    // arch-guard: allow-raw-sql(PG18 paired UNNEST maps activity log references in one UPDATE FROM)
+    // arch-guard: allow-raw-sql(PG19 paired UNNEST maps activity log references in one UPDATE FROM)
     let activity = Statement::from_sql_and_values(
         DbBackend::Postgres,
         "UPDATE activity_log t SET item_id = m.new_id
@@ -534,8 +615,7 @@ mod tests {
     };
     use crate::orm::orm_db;
     use sea_orm::{ActiveModelTrait, Set, sea_query::LockBehavior};
-    use serde_json::json;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -597,7 +677,7 @@ mod tests {
                 name: Set("Example".into()),
                 r#type: Set("Movie".into()),
                 index_number: Set(Some(7)),
-                provider_ids: Set(json!({"Tmdb": "123"})),
+                content_id: Set(crate::repo::user_data_key::allocate(&tx, "Movie").await?),
                 tmdb_collection_id: Set(Some("456".into())),
                 tmdb_collection_name: Set(Some("Box set".into())),
                 ..Default::default()
@@ -623,7 +703,7 @@ mod tests {
                 library_id: Set(library),
                 entity_id: Set(eid),
                 presentation_id: Set(pid),
-                source_group: Set(if eid == entity { group.clone() } else { None }),
+
                 path: Set(Some(format!("/{library}/{name}.mkv"))),
                 run_time_ticks: Set(ticks),
                 ..Default::default()
@@ -651,7 +731,7 @@ mod tests {
     }
 
     async fn try_advisory_lock(probe: &DatabaseTransaction, key: String) -> TestResult<bool> {
-        // arch-guard: allow-raw-sql(PG18 nonblocking transaction advisory lock probe on the exact hashed key)
+        // arch-guard: allow-raw-sql(PG19 nonblocking transaction advisory lock probe on the exact hashed key)
         let stmt = Statement::from_sql_and_values(
             DbBackend::Postgres,
             "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
@@ -665,82 +745,86 @@ mod tests {
     }
 
     async fn wait_for_peer(blocker: &DatabaseTransaction) -> TestResult {
-        // arch-guard: allow-raw-sql(PG18 pg_blocking_pids synchronizes the test with the waiting transaction)
+        // arch-guard: allow-raw-sql(PG19 pg_blocking_pids synchronizes the test with the waiting transaction)
         let waiting = Statement::from_string(
             DbBackend::Postgres,
             "SELECT EXISTS (SELECT FROM pg_locks
                  WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
         );
+        let started = Instant::now();
         while !blocker
             .query_one_raw(waiting.clone())
             .await?
             .ok_or("missing lock observation")?
             .try_get_by_index::<bool>(0)?
         {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            if started.elapsed() > Duration::from_secs(10) {
+                return Err("peer never waited for the row lock".into());
+            }
+            tokio::task::yield_now().await;
         }
         Ok(())
     }
 
     #[tokio::test]
-    #[ignore = "requires PostgreSQL 18"]
-    async fn advisory_retry_releases_the_previous_group_on_rename_or_clear() -> TestResult {
-        for next in [Some("renamed"), None] {
-            let (db, f) = seed_family().await?;
-            // Only a singleton presentation can lose its source group.
-            if next.is_none() {
-                MediaVersions::delete_by_id(f.second).exec(&db).await?;
-            }
-            let blocker = db.begin().await?;
-            lock_presentation(&blocker, f.presentation).await?;
-            let editor = db.begin().await?;
-            let rename = async {
-                // The editor has taken G1 and is waiting on the presentation.
-                wait_for_peer(&blocker).await?;
-                Presentations::update_many()
-                    .col_expr(PresCol::SourceGroup, Expr::val(next.map(str::to_owned)))
-                    .filter(PresCol::Id.eq(f.presentation))
-                    .exec(&blocker)
-                    .await?;
-                MediaVersions::update_many()
-                    .col_expr(VerCol::SourceGroup, Expr::val(next.map(str::to_owned)))
-                    .filter(VerCol::PresentationId.eq(f.presentation))
-                    .exec(&blocker)
-                    .await?;
-                blocker.commit().await?;
-                TestResult::Ok(())
-            };
-            let lock =
-                async { TestResult::Ok(lock_version_scope_advisory(&editor, f.first).await?) };
-            let (scope, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-                tokio::try_join!(lock, rename)
-            })
-            .await??;
-            assert_eq!(scope, (f.presentation, f.library, "Movie".into(), false));
-
-            let probe = db.begin().await?;
-            let group = |name: &str| format!("source-group:{}:Movie:{name}", f.library);
-            assert!(try_advisory_lock(&probe, group(&format!("group-{}", f.library))).await?);
-            if let Some(name) = next {
-                assert!(!try_advisory_lock(&probe, group(name)).await?);
-            }
-            assert!(!try_advisory_lock(&probe, format!("presentation:{}", f.presentation)).await?);
-            probe.rollback().await?;
-            editor.rollback().await?;
-            libraries::Entity::delete_by_id(f.library).exec(&db).await?;
-        }
+    #[ignore = "requires PostgreSQL"]
+    async fn item_edit_rechecks_the_owner_without_locking_files_or_groups() -> TestResult {
+        let (db, f) = seed_family().await?;
+        let blocker = db.begin().await?;
+        lock_entities_ordered(&blocker, &[f.entity]).await?;
+        let editor = db.begin().await?;
+        let redirect = async {
+            wait_for_peer(&blocker).await?;
+            let target = create_provisional_entity(&blocker, f.entity).await?;
+            move_presentation_to_entity(&blocker, f.presentation, f.entity, target).await?;
+            blocker.commit().await?;
+            TestResult::Ok(target)
+        };
+        let edit = async { TestResult::Ok(lock_item_for_edit(&editor, f.first).await?) };
+        let (locked, target) = tokio::try_join!(edit, redirect)?;
+        assert_eq!(locked, target);
+        let probe = db.begin().await?;
+        assert!(
+            MediaEntities::find_by_id(target)
+                .lock_with_behavior(LockType::NoKeyUpdate, LockBehavior::SkipLocked)
+                .one(&probe)
+                .await?
+                .is_none()
+        );
+        assert!(
+            MediaEntities::find_by_id(target)
+                .lock_with_behavior(LockType::KeyShare, LockBehavior::Nowait)
+                .one(&probe)
+                .await?
+                .is_some()
+        );
+        Presentations::find_by_id(f.presentation)
+            .lock_with_behavior(LockType::Update, LockBehavior::Nowait)
+            .one(&probe)
+            .await?
+            .ok_or("missing presentation")?;
+        let available = MediaVersions::find()
+            .filter(VerCol::EntityId.eq(target))
+            .lock_with_behavior(LockType::Update, LockBehavior::Nowait)
+            .all(&probe)
+            .await?;
+        assert_eq!(available.len(), 2);
+        probe.rollback().await?;
+        editor.rollback().await?;
+        libraries::Entity::delete_by_id(f.library).exec(&db).await?;
         Ok(())
     }
 
     #[tokio::test]
-    #[ignore = "requires PostgreSQL 18"]
+    #[ignore = "requires PostgreSQL"]
     async fn advisory_and_mixed_locks_serialize_opposite_orders() -> TestResult {
         let (db, f) = seed_family().await?;
         let tx = db.begin().await?;
         assert_eq!(
-            lock_version_scope_advisory(&tx, f.first).await?,
+            version_scope(&tx, f.first).await?,
             (f.presentation, f.library, "Movie".into(), false)
         );
+        lock_source_group(&tx, f.library, "Movie", &format!("group-{}", f.library)).await?;
         let pairs = [
             ("tmdb".into(), "123".into()),
             ("imdb".into(), "tt1".into()),
@@ -750,7 +834,6 @@ mod tests {
         let probe = db.begin().await?;
         for key in [
             format!("source-group:{}:Movie:group-{}", f.library, f.library),
-            format!("presentation:{}", f.presentation),
             format!("{}:Movie:imdb:tt1", f.library),
             format!("{}:Movie:tmdb:123", f.library),
         ] {
@@ -793,16 +876,13 @@ mod tests {
         let middle = [f.second];
         let reversed = [f.parent, f.second, f.first];
         let shared = [f.second, f.parent];
-        tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::try_join!(contend(&outside, &shared), contend(&middle, &reversed))
-        })
-        .await??;
+        tokio::try_join!(contend(&outside, &shared), contend(&middle, &reversed))?;
         libraries::Entity::delete_by_id(f.library).exec(&db).await?;
         Ok(())
     }
 
     #[tokio::test]
-    #[ignore = "requires PostgreSQL 18"]
+    #[ignore = "requires PostgreSQL"]
     async fn family_locks_cover_siblings_parents_and_membership() -> TestResult {
         let (db, f) = seed_family().await?;
         let tx = db.begin().await?;
@@ -821,21 +901,23 @@ mod tests {
             lock_entities_ordered(&tx, &[e, f.entity, e]).await?,
             [f.entity, e]
         );
-        assert!(!version_membership_locked(&tx, &[f.entity], &[f.second]).await?);
-        assert!(version_membership_locked(&tx, &[f.entity, e], &ids).await?);
+        assert_eq!(
+            sorted_ids(&entity_version_ids(&tx, f.entity).await?),
+            [f.first, f.second]
+        );
         tx.rollback().await?;
 
-        // Grow the family after the version SELECT takes its snapshot. The
-        // change must retry the full lock sequence to include this sibling.
+        // Insert a sibling while a competing editor waits for the item lock.
+        // Its subsequent group and version scan must include the new sibling.
         let blocker = db.begin().await?;
-        lock_versions_ordered_mixed(&blocker, &[f.first], &[]).await?;
+        lock_entities_ordered(&blocker, &[f.entity]).await?;
         let grow_family = async {
             wait_for_peer(&blocker).await?;
             media_versions::ActiveModel {
                 library_id: Set(f.library),
                 entity_id: Set(f.entity),
                 presentation_id: Set(f.presentation),
-                source_group: Set(Some(format!(" group-{} ", f.library))),
+
                 path: Set(Some(format!("/{}/new.mkv", f.library))),
                 ..Default::default()
             }
@@ -846,10 +928,7 @@ mod tests {
         };
         let requested = [f.second];
         let change = async { TestResult::Ok(begin_version_change(&db, &requested).await?) };
-        let (tx, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::try_join!(change, grow_family)
-        })
-        .await??;
+        let (tx, ()) = tokio::try_join!(change, grow_family)?;
         let probe = db.begin().await?;
         let unlocked = media_versions::Entity::find()
             .select_only()
@@ -881,7 +960,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires PostgreSQL 18"]
+    #[ignore = "requires PostgreSQL"]
     async fn split_and_move_promote_primaries_and_reclaim_only_unused_entities() -> TestResult {
         let (db, f) = seed_family().await?;
         let tx = begin_version_change(&db, &[f.second]).await?;
@@ -892,7 +971,13 @@ mod tests {
             .ok_or("no shell")?;
         assert_eq!((shell.library_id, shell.index_number), (f.library, Some(7)));
         assert_eq!(shell.name, "Example");
-        assert_eq!(shell.provider_ids, json!({}));
+        assert!(
+            media_entity_provider_ids::Entity::find()
+                .filter(media_entity_provider_ids::Column::EntityId.eq(provisional))
+                .one(&tx)
+                .await?
+                .is_none()
+        );
         assert!(shell.tmdb_collection_id.is_none());
         assert!(delete_entity_if_unused(&tx, provisional).await?.is_some());
         assert!(
@@ -912,12 +997,19 @@ mod tests {
             .one(&tx)
             .await?
             .ok_or("no split version")?;
-        assert_eq!((version.presentation_id, version.source_group), (pid, None));
+        assert_eq!(version.presentation_id, pid);
         let group = media_presentations::Entity::find_by_id(pid)
             .one(&tx)
             .await?
             .ok_or("no split group")?;
-        assert_eq!((group.entity_id, group.source_group), (eid, None));
+        assert_eq!(group.entity_id, eid);
+        assert_eq!(group.source_group, Some(format!(" group-{} ", f.library)));
+        assert_eq!(group.grouping_mode, "manual");
+        let original = Presentations::find_by_id(f.presentation)
+            .one(&tx)
+            .await?
+            .ok_or("source group")?;
+        assert_eq!(original.grouping_mode, "manual");
         let primary = async |id: i64| {
             media_entities::Entity::find_by_id(id)
                 .select_only()
@@ -929,7 +1021,7 @@ mod tests {
         assert_eq!(primary(f.entity).await?, Some(f.first));
         assert_eq!(primary(eid).await?, Some(f.second));
         images::ActiveModel {
-            owner_id: Set(eid),
+            entity_id: Set(Some(eid)),
             image_type: Set("Primary".into()),
             path: Set("split.jpg".into()),
             tag: Set("split".into()),
@@ -939,17 +1031,21 @@ mod tests {
         .await?;
         let image = async || {
             images::Entity::find()
-                .filter(images::Column::OwnerId.eq(eid))
-                .filter(images::Column::OwnerType.eq("Entity"))
+                .filter(images::Column::EntityId.eq(eid))
                 .one(&tx)
                 .await
         };
         assert!(delete_entity_if_unused(&tx, eid).await?.is_none());
         assert!(image().await?.is_some());
         assert_eq!(move_presentation_to_entity(&tx, pid, eid, eid).await?, None);
+        let content_id = media_entities::Entity::find_by_id(eid)
+            .one(&tx)
+            .await?
+            .ok_or("missing singleton")?
+            .content_id;
         assert_eq!(
             move_presentation_to_entity(&tx, pid, eid, f.entity).await?,
-            Some(format!("entity:{eid}"))
+            Some(content_id)
         );
         assert!(image().await?.is_none());
         assert!(
@@ -969,7 +1065,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires PostgreSQL 18"]
+    #[ignore = "requires PostgreSQL"]
     async fn clear_bindings_and_migrate_both_version_references() -> TestResult {
         let (db, f) = seed_family().await?;
         let tx = begin_version_change(&db, &[f.first]).await?;
@@ -994,7 +1090,6 @@ mod tests {
             .one(&tx)
             .await?
             .ok_or("missing entity")?;
-        assert_eq!(entity.provider_ids, json!({}));
         assert!(entity.tmdb_collection_id.is_none() && entity.tmdb_collection_name.is_none());
 
         let session = sessions::ActiveModel {
@@ -1037,12 +1132,12 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires PostgreSQL 18"]
+    #[ignore = "requires PostgreSQL"]
     async fn missing_rows_and_stale_presentation_writes_keep_the_original_errors() -> TestResult {
         let (db, f) = seed_family().await?;
         let tx = db.begin().await?;
         assert!(
-            lock_version_scope_advisory(&tx, -1)
+            version_scope(&tx, -1)
                 .await
                 .is_err_and(|e| e.is_db_not_found())
         );

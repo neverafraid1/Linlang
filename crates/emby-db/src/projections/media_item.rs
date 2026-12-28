@@ -10,10 +10,35 @@ use sea_orm::{
 use serde_json::Value as JsonValue;
 
 use crate::{
-    entities::{media_entities::Column as EntityCol, media_versions::Column as VersionCol},
-    models::MediaItemRow,
-    orm::orm_err,
+    entities::media_entities::Column as EntityCol, entities::media_versions::Column as VersionCol,
+    models::MediaItemRow, orm::orm_err,
 };
+
+/// Derived columns of the non-materialized catalog projection. Use the
+/// generated entity columns for every attribute persisted on the item.
+#[derive(Clone, Copy, sea_orm::DeriveIden)]
+pub(crate) enum Catalog {
+    #[sea_orm(iden = "catalog_entries")]
+    Table,
+    SeriesEntityId,
+    SeasonEntityId,
+    ParentId,
+    SeriesId,
+    SeasonId,
+    ParentIndexNumber,
+    ProviderIds,
+    ImageTags,
+    BackdropImageTags,
+    People,
+}
+
+/// PostgreSQL computes these columns. They must be queryable but never part of
+/// the generated version ActiveModel sent to INSERT or UPDATE.
+#[derive(Clone, Copy, sea_orm::DeriveIden)]
+pub(crate) enum VersionComputed {
+    HasSubtitles,
+    MediaSourceRunTimeTicks,
+}
 
 #[derive(FromQueryResult)]
 struct MediaItemLiteQueryRow {
@@ -187,7 +212,6 @@ pub(crate) fn apply_media_item_projection(
             VersionCol::AverageFrameRate,
             VersionCol::Container,
             VersionCol::Size,
-            VersionCol::MediaSourceRunTimeTicks,
             VersionCol::StrmTarget,
             VersionCol::IntroStartTicks,
             VersionCol::IntroEndTicks,
@@ -195,6 +219,10 @@ pub(crate) fn apply_media_item_projection(
         ]
         .map(version),
     );
+    select.column((
+        version_alias.clone(),
+        VersionComputed::MediaSourceRunTimeTicks,
+    ));
     select.columns(
         [
             EntityCol::Guid,
@@ -203,11 +231,7 @@ pub(crate) fn apply_media_item_projection(
             EntityCol::OriginalTitle,
             EntityCol::SortName,
             EntityCol::Type,
-            EntityCol::ParentId,
-            EntityCol::SeriesId,
-            EntityCol::SeasonId,
             EntityCol::IndexNumber,
-            EntityCol::ParentIndexNumber,
             EntityCol::ProductionYear,
             EntityCol::CommunityRating,
             EntityCol::OfficialRating,
@@ -218,14 +242,23 @@ pub(crate) fn apply_media_item_projection(
             EntityCol::LibraryId,
             EntityCol::Overview,
             EntityCol::Tagline,
-            EntityCol::ProviderIds,
-            EntityCol::ImageTags,
-            EntityCol::BackdropImageTags,
             EntityCol::IsLocked,
             EntityCol::TmdbCollectionId,
             EntityCol::TmdbCollectionName,
         ]
         .map(entity),
+    );
+    select.columns(
+        [
+            Catalog::ParentId,
+            Catalog::SeriesId,
+            Catalog::SeasonId,
+            Catalog::ParentIndexNumber,
+            Catalog::ProviderIds,
+            Catalog::ImageTags,
+            Catalog::BackdropImageTags,
+        ]
+        .map(|col| (entity_alias.clone(), col)),
     );
     select.expr_as(
         Func::greatest([
@@ -242,6 +275,7 @@ pub(crate) fn apply_media_item_projection(
     );
 
     if !lite {
+        select.column((entity_alias.clone(), Catalog::People));
         select.columns(
             [
                 VersionCol::MediaSources,
@@ -252,7 +286,6 @@ pub(crate) fn apply_media_item_projection(
         );
         select.columns(
             [
-                EntityCol::People,
                 EntityCol::Genres,
                 EntityCol::Studios,
                 EntityCol::Tags,
@@ -377,15 +410,17 @@ mod tests {
 
         let pool = crate::pool::migrated_test_pool(2).await?;
         let tx = crate::begin_tx(&pool).await?;
-        // arch-guard: allow-raw-sql(PG18 test fixture inserts two versions in one data-modifying CTE)
+        // arch-guard: allow-raw-sql(PG19 test fixture inserts two versions in one data-modifying CTE)
         let seed = Statement::from_string(
             DbBackend::Postgres,
             r#"
             WITH library AS (
                 INSERT INTO libraries (name, type) VALUES ('projection', 'movies') RETURNING id
+            ), content AS (
+                INSERT INTO content_identities (type) VALUES ('Movie') RETURNING id
             ), entity AS (
-                INSERT INTO media_entities (library_id, type, name, tags)
-                SELECT id, 'Movie', 'Example', '["Drama"]' FROM library RETURNING id, library_id
+                INSERT INTO media_entities (library_id, content_id, type, name, tags)
+                SELECT library.id,content.id, 'Movie', 'Example', '["Drama"]' FROM library,content RETURNING id, library_id
             ), presentation AS (
                 INSERT INTO media_presentations (entity_id, library_id)
                 SELECT id, library_id FROM entity CROSS JOIN generate_series(1, 2) RETURNING id, entity_id, library_id
@@ -410,7 +445,7 @@ mod tests {
             );
             select
                 .expr_as(Expr::cust("COUNT(*) OVER ()"), Alias::new("matches"))
-                .from(media_entities::Entity)
+                .from_as(super::Catalog::Table, media_entities::Entity)
                 .inner_join(
                     media_versions::Entity,
                     Expr::col((media_entities::Entity, super::EntityCol::Id))
@@ -429,12 +464,12 @@ mod tests {
             );
 
             let cols = media_item_select_list_sql("e", "v", lite);
-            // arch-guard: allow-raw-sql(PG18 test embeds a projection in a parameterized CTE with a window count)
+            // arch-guard: allow-raw-sql(PG19 test embeds a projection in a parameterized CTE with a window count)
             let stmt = Statement::from_sql_and_values(
                 DbBackend::Postgres,
                 format!(
                     "WITH page AS (SELECT {cols}, COUNT(*) OVER () AS total
-                    FROM media_entities e JOIN media_versions v ON v.entity_id = e.id
+                    FROM catalog_entries e JOIN media_versions v ON v.entity_id = e.id
                     WHERE e.id = $1 LIMIT 1) SELECT * FROM page"
                 ),
                 [entity_id.into()],

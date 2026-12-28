@@ -6,7 +6,6 @@ pub(super) struct ProgressReporter<'a> {
     pub(super) state: &'a AppState,
     pub(super) job_id: Uuid,
     pub(super) progress: MigrationProgress,
-    pub(super) dirty_libraries: HashSet<i64>,
     pub(super) pending_hierarchy: PendingHierarchy,
     pub(super) completed: bool,
     last_report: Option<(Instant, String)>,
@@ -22,7 +21,6 @@ impl<'a> ProgressReporter<'a> {
                 message: "正在读取源 Emby 配置".into(),
                 ..Default::default()
             },
-            dirty_libraries: HashSet::new(),
             pending_hierarchy: PendingHierarchy::default(),
             completed: false,
             last_report: None,

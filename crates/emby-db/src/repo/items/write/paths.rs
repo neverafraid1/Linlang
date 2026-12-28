@@ -176,7 +176,6 @@ fn in_directory(col: impl ColumnTrait, dir: &str) -> Condition {
 struct VersionPathQueryRow {
     id: i64,
     path: Option<String>,
-    source_group: Option<String>,
 }
 
 async fn apply_rename(
@@ -192,9 +191,10 @@ async fn apply_rename(
 
     let candidates = match rename {
         Rename::File { old, .. } => Condition::all().add(VerCol::Path.eq(old)),
-        Rename::Directory { old, .. } => Condition::any()
-            .add(in_directory(VerCol::Path, old))
-            .add(in_directory(VerCol::SourceGroup, old)),
+        Rename::Directory { old, new } => {
+            rename_presentations(tx, library_id, old, new).await?;
+            in_directory(VerCol::Path, old)
+        }
     };
     // Allow a batch enqueue holding a queue row to take KEY SHARE on
     // another version for its foreign key check.
@@ -270,11 +270,8 @@ async fn apply_rename(
             return Err(err);
         }
     }
-    if let Rename::Directory { old, new } = rename {
-        rename_presentations(tx, library_id, old, new).await?;
-    }
     if !affected_ids.is_empty() {
-        rename_queued_paths(tx, library_id, &affected_ids, rename).await?;
+        rename_queued_paths(tx, &affected_ids, rename).await?;
     }
     Ok(RenamedPathOutcome {
         migrated_count: affected_ids.len(),
@@ -294,17 +291,10 @@ async fn update_renamed_versions(
     let mut path_rows = HashMap::new();
     for version in versions {
         let path = version.path.as_deref().and_then(|p| rename.rewrite(p));
-        let group = match rename {
-            Rename::File { .. } => None,
-            Rename::Directory { .. } => version
-                .source_group
-                .as_deref()
-                .and_then(|g| rename.rewrite(g)),
-        };
         if path.is_some() {
             path_rows.insert(version.id, changes.len());
         }
-        changes.push(serde_json::json!({"id": version.id, "path": path, "source_group": group}));
+        changes.push(serde_json::json!({"id": version.id, "path": path}));
     }
     if !path_rows.is_empty() {
         let media = MediaVersions::find()
@@ -335,14 +325,13 @@ async fn update_renamed_versions(
         DbBackend::Postgres,
         "UPDATE media_versions AS v
             SET path = COALESCE(r.path, v.path),
-                source_group = COALESCE(r.source_group, v.source_group),
                 media_sources = COALESCE(r.media_sources, v.media_sources),
                 media_streams = COALESCE(r.media_streams, v.media_streams),
                 container = CASE WHEN v.strm_target IS NULL THEN COALESCE($2::text, v.container)
                                  ELSE v.container END,
                 date_modified = CURRENT_TIMESTAMP
            FROM jsonb_to_recordset($1::jsonb) AS r(
-               id bigint, path text, source_group text, media_sources jsonb, media_streams jsonb
+               id bigint, path text, media_sources jsonb, media_streams jsonb
            )
           WHERE v.id = r.id",
         [JsonValue::Array(changes).into(), extension.into()],
@@ -351,7 +340,7 @@ async fn update_renamed_versions(
     Ok(())
 }
 
-// Tier 2b: take presentation locks only after all Tier 2a version locks.
+// A directory changes the matching hint once per group, before locking files.
 async fn rename_presentations(
     tx: &DatabaseTransaction,
     library_id: i64,
@@ -391,7 +380,7 @@ async fn rename_presentations(
 #[derive(DerivePartialModel, serde::Serialize)]
 #[sea_orm(entity = "MetadataScrapeQueue")]
 struct QueuedPathQueryRow {
-    item_id: i64,
+    version_id: i64,
     media_path: Option<String>,
     nfo_path: Option<String>,
     image_paths: JsonValue,
@@ -399,22 +388,20 @@ struct QueuedPathQueryRow {
 
 async fn rename_queued_paths(
     tx: &DatabaseTransaction,
-    library_id: i64,
     ids: &[i64],
     rename: Rename<'_>,
 ) -> DbResult<()> {
     let queue = || {
         MetadataScrapeQueue::find()
-            .filter(QueueCol::LibraryId.eq(library_id))
-            .filter(col_eq_any(QueueCol::ItemId, ids.to_vec()))
-            .order_by_asc(QueueCol::ItemId)
+            .filter(col_eq_any(QueueCol::VersionId, ids.to_vec()))
+            .order_by_asc(QueueCol::VersionId)
     };
 
     for _ in 0..8 {
         let sp = tx.begin().await.map_err(orm_err)?;
         let locked_ids = queue()
             .select_only()
-            .column(QueueCol::ItemId)
+            .column(QueueCol::VersionId)
             .lock(LockType::NoKeyUpdate)
             .into_tuple::<i64>()
             .all(&sp)
@@ -425,7 +412,7 @@ async fn rename_queued_paths(
         // on an existing row. Check membership in a fresh READ COMMITTED snapshot.
         let visible_ids = queue()
             .select_only()
-            .column(QueueCol::ItemId)
+            .column(QueueCol::VersionId)
             .into_tuple::<i64>()
             .all(&sp)
             .await
@@ -439,7 +426,7 @@ async fn rename_queued_paths(
 
         for batch in locked_ids.chunks(RENAME_BATCH_SIZE) {
             let mut rows = MetadataScrapeQueue::find()
-                .filter(col_in_scope(QueueCol::ItemId, batch.iter().copied()))
+                .filter(col_in_scope(QueueCol::VersionId, batch.iter().copied()))
                 .into_partial_model::<QueuedPathQueryRow>()
                 .all(&sp)
                 .await
@@ -457,9 +444,9 @@ async fn rename_queued_paths(
                         image_paths = COALESCE(r.image_paths, 'null'::jsonb),
                         updated_at = CURRENT_TIMESTAMP
                    FROM jsonb_to_recordset($1::jsonb) AS r(
-                       item_id bigint, media_path text, nfo_path text, image_paths jsonb
+                       version_id bigint, media_path text, nfo_path text, image_paths jsonb
                    )
-                  WHERE q.item_id = r.item_id",
+                  WHERE q.version_id = r.version_id",
                 [payload.into()],
             );
             sp.execute_raw(stmt).await.map_err(orm_err)?;

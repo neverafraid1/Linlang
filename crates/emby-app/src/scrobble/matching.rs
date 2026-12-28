@@ -445,14 +445,14 @@ pub(super) fn match_watched_movies(
         if let Some(remote) = index.find(&ids, None) {
             changes.watched.push(RemoteWatchedUpdate {
                 version_id: local.version_id,
-                expected_user_data_key: local.data_key.clone(),
+                expected_content_id: local.content_id,
                 watched_at: remote.last_watched_at,
                 plays: remote.plays,
             });
         } else if reverse && local.played {
             changes.unwatched.push(RemoteUnwatchedUpdate {
                 version_id: local.version_id,
-                expected_user_data_key: local.data_key.clone(),
+                expected_content_id: local.content_id,
                 observed_updated_at: local.playback_position_updated_at,
                 observed_last_played_at: local.last_played_date,
             });
@@ -479,14 +479,14 @@ pub(super) fn match_watched_episodes(
         {
             changes.watched.push(RemoteWatchedUpdate {
                 version_id: local.version_id,
-                expected_user_data_key: local.data_key.clone(),
+                expected_content_id: local.content_id,
                 watched_at,
                 plays,
             });
         } else if reverse && local.played {
             changes.unwatched.push(RemoteUnwatchedUpdate {
                 version_id: local.version_id,
-                expected_user_data_key: local.data_key.clone(),
+                expected_content_id: local.content_id,
                 observed_updated_at: local.playback_position_updated_at,
                 observed_last_played_at: local.last_played_date,
             });
@@ -533,7 +533,7 @@ fn resume_ticks_from_progress(progress: f64, runtime_ticks: i64) -> Option<i64> 
 pub(super) fn match_resume_movies(
     local_movies: &[SyncableMovieRow],
     remote_playback: &[RemotePlaybackItem],
-    watched_at_by_data_key: &HashMap<String, DateTime<Utc>>,
+    watched_at_by_content_id: &HashMap<i64, DateTime<Utc>>,
 ) -> Vec<RemoteResumeUpdate> {
     let index = playback_index(remote_playback, true);
     let mut updates = Vec::new();
@@ -548,8 +548,8 @@ pub(super) fn match_resume_movies(
         let Some(remote) = index.find(&local_ids, None) else {
             continue;
         };
-        if watched_at_by_data_key
-            .get(&local.data_key)
+        if watched_at_by_content_id
+            .get(&local.content_id)
             .is_some_and(|watched_at| *watched_at >= remote.paused_at)
         {
             continue;
@@ -557,7 +557,7 @@ pub(super) fn match_resume_movies(
         if let Some(position_ticks) = resume_ticks_from_progress(remote.progress, runtime) {
             updates.push(RemoteResumeUpdate {
                 version_id: local.version_id,
-                expected_user_data_key: local.data_key.clone(),
+                expected_content_id: local.content_id,
                 position_ticks,
                 paused_at: remote.paused_at,
             });
@@ -569,7 +569,7 @@ pub(super) fn match_resume_movies(
 pub(super) fn match_resume_episodes(
     local_episodes: &[SyncableEpisodeRow],
     remote_playback: &[RemotePlaybackItem],
-    watched_at_by_data_key: &HashMap<String, DateTime<Utc>>,
+    watched_at_by_content_id: &HashMap<i64, DateTime<Utc>>,
 ) -> Vec<RemoteResumeUpdate> {
     let index = playback_index(remote_playback, false);
     let ep_id_index = playback_episode_id_index(remote_playback);
@@ -585,8 +585,8 @@ pub(super) fn match_resume_episodes(
         let Some(remote) = remote else {
             continue;
         };
-        if watched_at_by_data_key
-            .get(&local.data_key)
+        if watched_at_by_content_id
+            .get(&local.content_id)
             .is_some_and(|watched_at| *watched_at >= remote.paused_at)
         {
             continue;
@@ -594,7 +594,7 @@ pub(super) fn match_resume_episodes(
         if let Some(position_ticks) = resume_ticks_from_progress(remote.progress, runtime) {
             updates.push(RemoteResumeUpdate {
                 version_id: local.version_id,
-                expected_user_data_key: local.data_key.clone(),
+                expected_content_id: local.content_id,
                 position_ticks,
                 paused_at: remote.paused_at,
             });
@@ -667,7 +667,7 @@ mod tests {
         let local = SyncableMovieRow {
             version_id: 101,
             library_id: 10,
-            data_key: "movie:tmdb:101".into(),
+            content_id: 101,
             name: "Movie".into(),
             production_year: None,
             provider_ids: json!({"Tmdb":"101"}),
@@ -686,7 +686,7 @@ mod tests {
         );
         let changes = match_watched_movies(movies, &[], true);
         let candidate = &changes.unwatched[0];
-        assert_eq!(candidate.expected_user_data_key, local.data_key);
+        assert_eq!(candidate.expected_content_id, local.content_id);
         assert_eq!(
             candidate.observed_updated_at,
             local.playback_position_updated_at
@@ -700,7 +700,7 @@ mod tests {
         };
         let changes = match_watched_movies(movies, &[remote], true);
         assert!(changes.unwatched.is_empty());
-        assert_eq!(changes.watched[0].expected_user_data_key, local.data_key);
+        assert_eq!(changes.watched[0].expected_content_id, local.content_id);
         assert_eq!(changes.watched[0].watched_at, None);
     }
 
@@ -709,7 +709,7 @@ mod tests {
         let ep_special = SyncableEpisodeRow {
             version_id: 100,
             library_id: 10,
-            data_key: "ep:special".into(),
+            content_id: 11,
             name: "Special".into(),
             season_number: Some(0),
             episode_number: Some(1),
@@ -728,7 +728,7 @@ mod tests {
         };
         let ep_missing_season = SyncableEpisodeRow {
             version_id: 101,
-            data_key: "ep:missing".into(),
+            content_id: 12,
             season_number: None,
             ..ep_special.clone()
         };
@@ -748,7 +748,7 @@ mod tests {
             match_watched_episodes(&[ep_special.clone(), ep_missing_season], &remote, true);
         assert_eq!(changes.watched.len(), 1);
         assert_eq!(changes.watched[0].version_id, ep_special.version_id);
-        assert_eq!(changes.watched[0].expected_user_data_key, "ep:special");
+        assert_eq!(changes.watched[0].expected_content_id, 11);
         assert_eq!(changes.watched[0].watched_at, None);
         assert!(changes.unwatched.is_empty());
     }
@@ -759,7 +759,7 @@ mod tests {
         let mk_movie = |tmdb: i64| SyncableMovieRow {
             version_id: tmdb,
             library_id: 10,
-            data_key: format!("movie:tmdb:{tmdb}"),
+            content_id: tmdb,
             name: format!("Movie {tmdb}"),
             production_year: Some(2024),
             provider_ids: json!({ "Tmdb": tmdb.to_string() }),
@@ -867,7 +867,7 @@ mod tests {
             "only valid (0, 100) progress should produce a resume update; got {updates:?}"
         );
         assert_eq!(updates[0].version_id, movies[5].version_id);
-        assert_eq!(updates[0].expected_user_data_key, movies[5].data_key);
+        assert_eq!(updates[0].expected_content_id, movies[5].content_id);
         assert_eq!(updates[0].position_ticks, 42_500_000_000);
     }
 
@@ -878,7 +878,7 @@ mod tests {
         let combined = SyncableEpisodeRow {
             version_id: 200,
             library_id: 10,
-            data_key: "ep:combined:s1e1-2".into(),
+            content_id: 13,
             name: "Pilot Parts 1 & 2".into(),
             season_number: Some(1),
             episode_number: Some(1),
@@ -951,7 +951,7 @@ mod tests {
         let anime_ep = SyncableEpisodeRow {
             version_id: 300,
             library_id: 10,
-            data_key: "ep:anime:s2e1".into(),
+            content_id: 14,
             name: "Cour 2 Ep 1".into(),
             season_number: Some(2),
             episode_number: Some(1),
@@ -1017,7 +1017,7 @@ mod tests {
         let movie = SyncableMovieRow {
             version_id: 400,
             library_id: 10,
-            data_key: "movie:tmdb:438631".into(),
+            content_id: 438631,
             name: "Dune".into(),
             production_year: Some(2021),
             provider_ids: json!({ "Tmdb": "438631" }),

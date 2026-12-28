@@ -150,8 +150,6 @@ async fn hills_numeric_playback_stop_persists_resume_position() {
             path: Some(format!("/media/{library_id}.mkv")),
             run_time_ticks: Some(36_000_000_000),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -939,7 +937,7 @@ impl PlaybackFixture {
             r#"SELECT u.playback_position_ticks, u.playback_position_updated_at
                FROM media_versions v
                JOIN media_entities e ON e.id = v.entity_id
-               JOIN user_item_data u ON u.data_key = e.user_data_key
+               JOIN user_item_data u ON u.content_id = e.content_id
                WHERE v.id = $1 AND u.user_id = $2"#,
         )
         .bind(item)

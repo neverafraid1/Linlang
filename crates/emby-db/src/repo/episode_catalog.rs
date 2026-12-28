@@ -4,9 +4,9 @@ use crate::error::DbResult;
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveValue::Set,
-    ColumnTrait, DbBackend, DerivePartialModel, EntityTrait, FromQueryResult, QueryFilter,
-    QueryOrder, Statement, TransactionTrait,
-    sea_query::{LockType, NullOrdering},
+    ColumnTrait, DbBackend, EntityTrait, FromQueryResult, JoinType, QueryFilter, QueryOrder,
+    QuerySelect, RelationTrait, Statement, TransactionTrait,
+    sea_query::{NullOrdering, Query},
 };
 use sqlx::PgPool;
 
@@ -14,11 +14,10 @@ use super::{VisibilityPolicy, positional_policy_filter};
 use crate::repo::pagination::{PagedResult, SortDirection};
 use crate::{
     entities::{
-        media_versions,
+        media_entities as items, media_versions,
         remote_episode_catalog::{ActiveModel, Column, Entity as RemoteEpisodeCatalog},
     },
     orm::{col_eq_any, fetch_all, orm_db, orm_err},
-    repo::locks::lock_id_exists,
 };
 
 #[derive(Debug, Clone)]
@@ -44,8 +43,7 @@ query_result! {
         pub production_year: Option<i32>,
     }
 
-    #[derive(Debug, DerivePartialModel)]
-    #[sea_orm(entity = "RemoteEpisodeCatalog")]
+    #[derive(Debug, FromQueryResult)]
     struct RemoteEpisodeCatalogPartial;
 }
 
@@ -86,24 +84,27 @@ pub async fn replace_series_catalog(
     entries: &[RemoteEpisodeCatalogEntry],
 ) -> DbResult<()> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    // Tier 2a: lock parent Series `media_versions` row FOR SHARE BEFORE
-    // deleting/inserting `remote_episode_catalog` so PostgreSQL's implicit FK
-    // `KEY SHARE` check never inverts lock order against Series hierarchy merge.
-    if !lock_id_exists(
-        &tx,
-        media_versions::Entity,
-        media_versions::Column::Id,
-        series_id,
-        LockType::Share,
-    )
-    .await?
-    {
-        tx.commit().await.map_err(orm_err)?;
-        return Ok(());
-    }
-
+    // Serialize replacements on the actual series, including an empty catalog.
+    let owner = Query::select()
+        .column(media_versions::Column::EntityId)
+        .from(media_versions::Entity)
+        .and_where(media_versions::Column::Id.eq(series_id))
+        .take();
+    let series_entity_id = items::Entity::find()
+        .select_only()
+        .column(items::Column::Id)
+        .filter(items::Column::Id.in_subquery(owner))
+        .filter(items::Column::Type.eq("Series"))
+        .lock_exclusive()
+        .into_tuple::<i64>()
+        .one(&tx)
+        .await
+        .map_err(orm_err)?;
+    let Some(series_entity_id) = series_entity_id else {
+        return tx.commit().await.map_err(orm_err);
+    };
     RemoteEpisodeCatalog::delete_many()
-        .filter(Column::SeriesId.eq(series_id))
+        .filter(Column::SeriesEntityId.eq(series_entity_id))
         .exec(&tx)
         .await
         .map_err(orm_err)?;
@@ -115,7 +116,7 @@ pub async fn replace_series_catalog(
         let models: Vec<ActiveModel> = chunk
             .iter()
             .map(|entry| ActiveModel {
-                series_id: Set(series_id),
+                series_entity_id: Set(series_entity_id),
                 provider: Set(provider.to_owned()),
                 season_number: Set(entry.season_number),
                 episode_number: Set(entry.episode_number),
@@ -124,6 +125,7 @@ pub async fn replace_series_catalog(
                 premiere_date: Set(entry.premiere_date.map(|dt| dt.fixed_offset())),
                 production_year: Set(entry.production_year),
                 updated_at: Set(now),
+                ..Default::default()
             })
             .collect();
         RemoteEpisodeCatalog::insert_many(models)
@@ -144,7 +146,15 @@ pub async fn get_for_series_ids(
         return Ok(Vec::new());
     }
     let rows = RemoteEpisodeCatalog::find()
-        .filter(col_eq_any(Column::SeriesId, series_ids.to_vec()))
+        .join(
+            JoinType::InnerJoin,
+            crate::entities::remote_episode_catalog::Relation::MediaEntities.def(),
+        )
+        .column_as(items::Column::PrimaryVersionId, "series_id")
+        .filter(col_eq_any(
+            items::Column::PrimaryVersionId,
+            series_ids.to_vec(),
+        ))
         .order_by_with_nulls(
             Column::PremiereDate,
             SortDirection::Ascending.sea_order(),
@@ -152,7 +162,7 @@ pub async fn get_for_series_ids(
         )
         .order_by_asc(Column::SeasonNumber)
         .order_by_asc(Column::EpisodeNumber)
-        .into_partial_model::<RemoteEpisodeCatalogPartial>()
+        .into_model::<RemoteEpisodeCatalogPartial>()
         .all(&orm_db(pool))
         .await
         .map_err(orm_err)?;
@@ -182,19 +192,18 @@ pub async fn virtual_episode_page(
     };
     let sql = format!(
         r#"WITH candidates AS (
-               SELECT remote.series_id, remote.season_number, remote.episode_number,
+               SELECT series.primary_version_id AS series_id, remote.season_number, remote.episode_number,
                       remote.premiere_date, series.id AS entity_id
                FROM remote_episode_catalog remote
-               JOIN media_versions version ON version.id = remote.series_id
-               JOIN media_entities series ON series.id = version.entity_id
+               JOIN media_entities series ON series.id = remote.series_entity_id
                WHERE series.type = 'Series' AND series.library_id = ANY($1)
-                 AND ($2::bigint IS NULL OR remote.series_id = $2)
+                 AND series.primary_version_id IS NOT NULL AND ($2::bigint IS NULL OR series.primary_version_id = $2)
                  AND ({visibility})
                  AND remote.premiere_date {comparison} NOW()
                  AND NOT EXISTS (
-                     SELECT 1 FROM media_entities episode
+                     SELECT 1 FROM catalog_entries episode
                      WHERE episode.type = 'Episode'
-                       AND episode.series_id = remote.series_id
+                       AND episode.series_entity_id = remote.series_entity_id AND episode.primary_version_id IS NOT NULL
                        AND episode.parent_index_number = remote.season_number
                        AND episode.index_number = remote.episode_number
                  )
@@ -209,8 +218,8 @@ pub async fn virtual_episode_page(
                   series.image_tags AS series_image_tags
            FROM (SELECT COUNT(*) AS total_count FROM candidates) totals
            LEFT JOIN page ON TRUE
-           LEFT JOIN remote_episode_catalog remote USING (series_id, season_number, episode_number)
-           LEFT JOIN media_entities series ON series.id = page.entity_id
+           LEFT JOIN remote_episode_catalog remote ON remote.series_entity_id = page.entity_id AND remote.season_number = page.season_number AND remote.episode_number = page.episode_number
+           LEFT JOIN catalog_entries series ON series.id = page.entity_id
            ORDER BY page.premiere_date, page.series_id, page.season_number, page.episode_number"#
     );
     // arch-guard: allow-raw-sql(single-snapshot CTE count-plus-page LEFT JOIN ON TRUE virtual episode query)
@@ -223,8 +232,8 @@ pub async fn virtual_episode_page(
             policy.parental_rating_limit.into(),
             tags.into(),
             policy.tag_blocking_mode_inclusive.into(),
-            limit.map(|n| n.max(0)).into(),
-            start_index.max(0).into(),
+            limit.map(|n| Ord::max(n, 0)).into(),
+            Ord::max(start_index, 0).into(),
         ],
     );
     let rows = fetch_all::<VirtualEpisodeQueryRow>(&orm_db(pool), stmt).await?;

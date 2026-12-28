@@ -14,6 +14,8 @@ ghcr.io/neverafraid1/linlang:latest
 
 ### 基础部署
 
+> 本模板使用 PostgreSQL 19 和独立的新卷。已有 PG18 部署请先阅读[PG19 建库边界](postgresql-19.md)，保留旧卷直到验收完成。
+
 新建部署目录，保存以下 `docker-compose.yml` 并修改数据库密码与媒体路径（完整模板见仓库根目录 [`docker-compose.yml`](../../docker-compose.yml) 与 [`.env.example`](../../.env.example)）：
 
 ```yaml
@@ -56,13 +58,13 @@ services:
 
   db:
     container_name: linlang-db
-    image: postgres:18-trixie
+    image: postgres:19-trixie
     environment:
       <<: [*common-env, *db-auth]
     volumes:
-      - linlang-postgres18-data:/var/lib/postgresql
+      - linlang-postgres19-data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -80,7 +82,7 @@ services:
 
 volumes:
   linlang-data:
-  linlang-postgres18-data:
+  linlang-postgres19-data:
 ```
 
 启动服务：
@@ -105,7 +107,7 @@ docker compose up -d
 ### 挂载目录与网盘挂载注意事项
 
 - **`/data`（持久化数据卷）**：存放服务器配置、刮削图片与缓存文件，请务必持久化，更新版本时**不要**使用 `docker compose down -v`。
-- **`linlang-postgres18-data`**：存放全部媒体库索引、元数据、用户与播放记录，同样需要持久保留。
+- **`linlang-postgres19-data`**：存放全部媒体库索引、元数据、用户与播放记录，同样需要持久保留。
 - **媒体目录**：默认建议只读挂载（`:ro`）；如需在客户端删除媒体或允许 Linlang 往媒体目录回写 NFO 文件，再改为读写挂载。
 - **CloudDrive2 / Rclone 等网盘挂载目录**：建议在卷挂载参数中添加 `:ro,rslave`（例如 `/path/to/CloudNAS:/CloudNAS:ro,rslave`），确保宿主机网盘重新挂载后容器内能立即感知，不必重启容器。
 - **`ulimits.nofile`**：如果宿主机对容器文件描述符上限较低导致启动报错，可将 `soft` 和 `hard` 调整为 `16384`。
@@ -161,7 +163,7 @@ Linlang 默认监听 UDP `7359` 端口，支持 Emby 客户端在同一局域网
 
 ## 5. 版本更新
 
-在部署目录执行以下命令即可平滑升级并保留全部数据：
+以下命令适用于 PostgreSQL 主版本和数据卷均保持不变的更新。旧表结构请使用[独立新库](postgresql-19.md)。
 
 ```bash
 docker compose pull

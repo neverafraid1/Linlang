@@ -24,7 +24,7 @@ use crate::{
         locks::lock_id_exists,
         pagination::saturating_count,
         user_data_key::{
-            ResolvedMediaRef, resolve_media_refs_locked_orm, resolve_version_data_keys_locked_orm,
+            ResolvedMediaRef, resolve_media_refs_locked_orm, resolve_version_content_ids_locked_orm,
         },
         visibility::{VisibilityPolicy, positional_policy_filter, seaorm_visibility_condition},
     },
@@ -106,18 +106,18 @@ async fn lock_playlist_orm(tx: &DatabaseTransaction, playlist_id: i64) -> DbResu
 async fn ordered_version_keys_orm(
     tx: &DatabaseTransaction,
     item_ids: &[i64],
-) -> DbResult<Vec<String>> {
-    let key_map = resolve_version_data_keys_locked_orm(tx, item_ids).await?;
+) -> DbResult<Vec<i64>> {
+    let key_map = resolve_version_content_ids_locked_orm(tx, item_ids).await?;
     Ok(item_ids
         .iter()
-        .filter_map(|id| key_map.get(id).cloned())
+        .filter_map(|id| key_map.get(id).copied())
         .collect())
 }
 
 async fn insert_playlist_entries_orm(
     tx: &DatabaseTransaction,
     playlist_id: i64,
-    keys: Vec<String>,
+    keys: Vec<i64>,
     first_entry_id: i64,
     first_sort_order: i32,
 ) -> DbResult<()> {
@@ -135,9 +135,9 @@ async fn insert_playlist_entries_orm(
     // arch-guard: allow-raw-sql(Parallel UNNEST arrays preserve duplicate playlist entries and fixed bind arity)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
-        r#"INSERT INTO playlist_items (playlist_id, entry_id, data_key, sort_order)
-           SELECT $1, u.entry_id, u.data_key, u.sort_order
-           FROM UNNEST($2::bigint[], $3::text[], $4::integer[]) AS u(entry_id, data_key, sort_order)"#,
+        r#"INSERT INTO playlist_items (playlist_id, entry_id, content_id, sort_order)
+           SELECT $1, u.entry_id, u.content_id, u.sort_order
+           FROM UNNEST($2::bigint[], $3::bigint[], $4::integer[]) AS u(entry_id, content_id, sort_order)"#,
         [
             playlist_id.into(),
             entry_ids.into(),
@@ -265,14 +265,14 @@ pub async fn upsert_imported_with_refs(
 
     let existed = existing_id.is_some();
     let mut deferred_count = 0usize;
-    let ordered_keys: Vec<String> = resolved_keys
+    let ordered_keys: Vec<i64> = resolved_keys
         .into_iter()
         .flatten()
         .map(|resolved| {
             if resolved.is_deferred {
                 deferred_count += 1;
             }
-            resolved.data_key
+            resolved.content_id
         })
         .collect();
 
@@ -333,7 +333,7 @@ impl FromQueryResult for PlaylistItemQueryRow {
         Ok(Self(PlaylistItemRow {
             playlist_id: row.try_get(prefix, "playlist_id")?,
             entry_id: row.try_get(prefix, "entry_id")?,
-            data_key: row.try_get(prefix, "data_key")?,
+            content_id: row.try_get(prefix, "content_id")?,
             item_id: row.try_get(prefix, "item_id")?,
             sort_order: row.try_get(prefix, "sort_order")?,
         }))
@@ -346,14 +346,14 @@ pub async fn get_items(pool: &PgPool, playlist_id: i64) -> DbResult<Vec<Playlist
         DbBackend::Postgres,
         r#"SELECT entry.playlist_id,
                   entry.entry_id,
-                  entry.data_key,
+                  entry.content_id,
                   resolved.primary_version_id AS item_id,
                   entry.sort_order
            FROM playlist_items entry
            LEFT JOIN LATERAL (
                SELECT entity.primary_version_id
                  FROM media_entities entity
-                WHERE entity.user_data_key = entry.data_key
+                WHERE entity.content_id = entry.content_id
                   AND entity.primary_version_id IS NOT NULL
                 ORDER BY entity.date_created ASC, entity.id ASC
                 LIMIT 1
@@ -394,7 +394,7 @@ pub async fn get_visible_items_page(
            JOIN LATERAL (
                SELECT entity.primary_version_id
                  FROM media_entities entity
-                WHERE entity.user_data_key = entry.data_key
+                WHERE entity.content_id = entry.content_id
                   AND entity.primary_version_id IS NOT NULL
                   AND entity.library_id = ANY($2)
                   AND {policy_filter}
@@ -433,8 +433,8 @@ fn visible_entry_select(
         .column((entity.clone(), EntCol::PrimaryVersionId))
         .from_as(MediaEntities, entity.clone())
         .and_where(
-            Expr::col((entity.clone(), EntCol::UserDataKey))
-                .equals((PlaylistItems, ItemCol::DataKey)),
+            Expr::col((entity.clone(), EntCol::ContentId))
+                .equals((PlaylistItems, ItemCol::ContentId)),
         )
         .and_where(Expr::col((entity.clone(), EntCol::PrimaryVersionId)).is_not_null())
         .and_where(alias_col_eq_any(
@@ -586,7 +586,7 @@ async fn remove_locked_entries(
 async fn append_locked_entries(
     tx: &DatabaseTransaction,
     playlist_id: i64,
-    resolved_keys: Vec<String>,
+    resolved_keys: Vec<i64>,
 ) -> DbResult<()> {
     let (max_entry_id, max_order) = PlaylistItems::find()
         .select_only()

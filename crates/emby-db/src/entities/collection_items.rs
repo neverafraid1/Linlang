@@ -7,8 +7,8 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub collection_id: i64,
-    #[sea_orm(primary_key, auto_increment = false, column_type = "Text")]
-    pub data_key: String,
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub content_id: i64,
     pub sort_order: i32,
     pub added_at: DateTimeWithTimeZone,
 }
@@ -23,11 +23,25 @@ pub enum Relation {
         on_delete = "Cascade"
     )]
     Collections,
+    #[sea_orm(
+        belongs_to = "super::content_identities::Entity",
+        from = "Column::ContentId",
+        to = "super::content_identities::Column::Id",
+        on_update = "NoAction",
+        on_delete = "Restrict"
+    )]
+    ContentIdentities,
 }
 
 impl Related<super::collections::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::Collections.def()
+    }
+}
+
+impl Related<super::content_identities::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::ContentIdentities.def()
     }
 }
 

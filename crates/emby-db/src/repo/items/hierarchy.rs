@@ -23,7 +23,7 @@ use crate::{
     },
 };
 use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DbBackend, FromQueryResult, Statement, Value,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, FromQueryResult, Statement, Value,
     sea_query::{Expr, Query},
 };
 
@@ -57,7 +57,7 @@ pub async fn get_tv_folder_child_paths(
         r#"SELECT target.id AS item_id,
                   (
                       SELECT version.path FROM media_versions version
-                      JOIN media_entities entity ON entity.id = version.entity_id
+                      JOIN catalog_entries entity ON entity.id = version.entity_id
                       WHERE entity.series_id = target.id AND entity.type = 'Episode'
                         AND version.path IS NOT NULL AND version.path <> ''
                       ORDER BY entity.parent_index_number NULLS LAST, entity.index_number NULLS LAST, entity.sort_name ASC
@@ -68,7 +68,7 @@ pub async fn get_tv_folder_child_paths(
            SELECT target.id AS item_id,
                   (
                       SELECT version.path FROM media_versions version
-                      JOIN media_entities entity ON entity.id = version.entity_id
+                      JOIN catalog_entries entity ON entity.id = version.entity_id
                       WHERE entity.type = 'Episode' AND (entity.season_id = target.id OR entity.parent_id = target.id)
                         AND version.path IS NOT NULL AND version.path <> ''
                       ORDER BY entity.index_number NULLS LAST, entity.sort_name ASC
@@ -104,9 +104,8 @@ pub async fn get_series_backdrop_tags(
         .from(MediaVersions)
         .inner_join(
             Images,
-            Expr::col((Images, ImageCol::OwnerId)).equals((MediaVersions, VerCol::EntityId)),
+            Expr::col((Images, ImageCol::EntityId)).equals((MediaVersions, VerCol::EntityId)),
         )
-        .and_where(Expr::col((Images, ImageCol::OwnerType)).eq(Expr::Constant("Entity".into())))
         .and_where(Expr::col((Images, ImageCol::ImageType)).is_in(["Backdrop", "backdrop"]))
         .and_where(col_eq_any(VerCol::Id, series_ids.to_vec()))
         .group_by_col((MediaVersions, VerCol::Id))
@@ -136,7 +135,7 @@ pub async fn get_series_child_people(
                         ORDER BY CASE WHEN entity.type = 'Season' THEN 0 ELSE 1 END,
                                  entity.parent_index_number NULLS LAST, entity.index_number NULLS LAST
                       ) AS row_number
-               FROM media_entities entity
+               FROM catalog_entries entity
                WHERE entity.series_id = ANY($1) AND entity.type IN ('Episode', 'Season')
                  AND jsonb_typeof(entity.people) = 'array' AND jsonb_array_length(entity.people) > 0
            )
@@ -167,14 +166,14 @@ pub async fn get_tv_folder_avg_runtimes(
         DbBackend::Postgres,
         r#"SELECT target.id AS item_id, AVG(version.run_time_ticks)::BIGINT AS run_time_ticks
            FROM unnest($1::bigint[]) AS target(id)
-           LEFT JOIN media_entities entity
+           LEFT JOIN catalog_entries entity
              ON entity.type = 'Episode' AND entity.series_id = target.id
            LEFT JOIN media_versions version ON version.entity_id = entity.id
            GROUP BY target.id
            UNION ALL
            SELECT target.id AS item_id, AVG(version.run_time_ticks)::BIGINT AS run_time_ticks
            FROM unnest($2::bigint[]) AS target(id)
-           LEFT JOIN media_entities entity
+           LEFT JOIN catalog_entries entity
              ON entity.type = 'Episode' AND entity.season_id = target.id
            LEFT JOIN media_versions version ON version.entity_id = entity.id
            GROUP BY target.id"#,
@@ -225,13 +224,13 @@ pub async fn get_tv_folder_counts(
                             AND NOT EXISTS (
                                 SELECT 1
                                 FROM user_item_data u
-                                WHERE u.data_key = entity.user_data_key
+                                WHERE u.content_id = entity.content_id
                                   AND u.user_id = $2
                                   AND u.played = TRUE
                             )
                       )::BIGINT AS unplayed_item_count
                FROM unnest($1::bigint[]) AS target(id)
-               LEFT JOIN media_entities entity
+               LEFT JOIN catalog_entries entity
                  ON entity.series_id = target.id
                 AND {policy_filter}
                GROUP BY target.id"#
@@ -263,13 +262,13 @@ pub async fn get_tv_folder_counts(
                           WHERE NOT EXISTS (
                               SELECT 1
                               FROM user_item_data u
-                              WHERE u.data_key = entity.user_data_key
+                              WHERE u.content_id = entity.content_id
                                 AND u.user_id = $2
                                 AND u.played = TRUE
                           )
                       )::BIGINT AS unplayed_item_count
                FROM unnest($1::bigint[]) AS target(id)
-               LEFT JOIN media_entities entity
+               LEFT JOIN catalog_entries entity
                  ON entity.type = 'Episode'
                 AND (entity.parent_id = target.id OR entity.season_id = target.id)
                 AND {policy_filter}
@@ -291,7 +290,7 @@ pub async fn get_tv_folder_counts(
     Ok(results)
 }
 
-/// Per-library counts of `(Movie, Series, root_parent_null)` entities for
+/// Per-library counts of movies, series and items without either parent for
 /// populating root library folder `ChildCount`, filtered by viewer policy.
 pub async fn get_library_root_entity_counts(
     pool: &PgPool,
@@ -305,8 +304,11 @@ pub async fn get_library_root_entity_counts(
         .column(EntCol::LibraryId)
         .expr(Expr::cust("COUNT(*) FILTER (WHERE type = 'Movie')"))
         .expr(Expr::cust("COUNT(*) FILTER (WHERE type = 'Series')"))
-        .expr(Expr::cust("COUNT(*) FILTER (WHERE parent_id IS NULL)"))
+        .expr(Expr::cust(
+            "COUNT(*) FILTER (WHERE browse_parent_id IS NULL AND tv_parent_id IS NULL)",
+        ))
         .from(MediaEntities)
+        .and_where(EntCol::PrimaryVersionId.is_not_null())
         .and_where(col_eq_any(EntCol::LibraryId, library_ids.to_vec()))
         .cond_where(seaorm_visibility_condition("media_entities", policy))
         .group_by_col(EntCol::LibraryId)
@@ -387,9 +389,9 @@ pub async fn get_next_up_for_series_projected(
             SELECT
                 COALESCE(media_items.parent_index_number, 0) AS watched_season,
                 COALESCE(media_items.index_number, 0) AS watched_episode
-            FROM media_entities media_items
+            FROM catalog_entries media_items
             JOIN user_item_data uid
-              ON uid.data_key = media_items.user_data_key
+              ON uid.content_id = media_items.content_id
              AND uid.user_id = $1
             WHERE media_items.type = 'Episode'
               AND media_items.series_id = $2
@@ -409,7 +411,7 @@ pub async fn get_next_up_for_series_projected(
     );
     let series_from_where = format!(
         r#"
-        FROM media_entities media_items
+        FROM catalog_entries media_items
         JOIN media_versions version ON version.id = media_items.primary_version_id
         CROSS JOIN latest_watched watched
         WHERE media_items.type = 'Episode'
@@ -552,17 +554,17 @@ pub async fn get_next_up_global_scoped_projected(
     let candidates_cte = format!(
         r#"
         WITH latest_watched AS (
-            SELECT DISTINCT ON (COALESCE(series_entity.user_data_key, 'series:' || m.series_id::text))
-                COALESCE(series_entity.user_data_key, 'series:' || m.series_id::text) AS series_key,
-                series_entity.user_data_key AS series_udk,
+            SELECT DISTINCT ON (series_entity.content_id)
+                series_entity.content_id AS series_key,
+                series_entity.content_id AS series_udk,
                 m.series_id AS watched_series_id,
                 COALESCE(m.parent_index_number, 0) AS watched_season,
                 COALESCE(m.index_number, 0) AS watched_episode,
                 uid.last_played_date
             FROM user_item_data uid
-            JOIN media_entities m ON m.user_data_key = uid.data_key
+            JOIN catalog_entries m ON m.content_id = uid.content_id
             LEFT JOIN media_versions series_version ON series_version.id = m.series_id
-            LEFT JOIN media_entities series_entity ON series_entity.id = series_version.entity_id
+            LEFT JOIN catalog_entries series_entity ON series_entity.id = series_version.entity_id
             WHERE uid.user_id = $1
               AND uid.played = TRUE
               AND uid.last_played_date IS NOT NULL
@@ -573,7 +575,7 @@ pub async fn get_next_up_global_scoped_projected(
               AND m.library_id = ANY($2)
               AND {watched_tag_filter}
               AND m.parent_index_number > 0
-            ORDER BY COALESCE(series_entity.user_data_key, 'series:' || m.series_id::text),
+            ORDER BY series_entity.content_id,
                      uid.last_played_date DESC,
                      COALESCE(m.parent_index_number, 0) ASC,
                      COALESCE(m.index_number, 0) ASC,
@@ -587,8 +589,8 @@ pub async fn get_next_up_global_scoped_projected(
                 latest_watched.watched_episode,
                 latest_watched.last_played_date
             FROM latest_watched
-            JOIN media_entities se
-              ON se.user_data_key = latest_watched.series_udk
+            JOIN catalog_entries se
+              ON se.content_id = latest_watched.series_udk
              AND se.type = 'Series'
             JOIN media_versions sv ON sv.entity_id = se.id
             WHERE latest_watched.series_udk IS NOT NULL
@@ -609,7 +611,7 @@ pub async fn get_next_up_global_scoped_projected(
                 m.sort_name,
                 matched_series.last_played_date
             FROM matched_series
-            JOIN media_entities m
+            JOIN catalog_entries m
               ON m.series_id = matched_series.series_id
              AND m.type = 'Episode'
             WHERE m.primary_version_id IS NOT NULL
@@ -649,7 +651,7 @@ pub async fn get_next_up_global_scoped_projected(
         SELECT paged_candidates.__total_count, {select_cols}
         FROM paged_candidates
         JOIN media_versions version ON version.id = paged_candidates.item_id
-        JOIN media_entities media_items ON media_items.id = version.entity_id
+        JOIN catalog_entries media_items ON media_items.id = version.entity_id
         ORDER BY paged_candidates.last_played_date DESC,
                  media_items.sort_name ASC,
                  version.id ASC

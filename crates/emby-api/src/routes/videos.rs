@@ -69,9 +69,6 @@ async fn merge_versions(
                 });
             }
         };
-    if let Some(primary) = emby_db::repo::items::get_by_id(&state.db, ids[0]).await? {
-        emby_db::repo::items::refresh_library_item_counts(&state.db, primary.library_id).await?;
-    }
     emby_app::image_store::remove_unreferenced_image_paths(&state, &removed_image_paths).await;
     state.media_cache.invalidate_media_read_cache().await;
 

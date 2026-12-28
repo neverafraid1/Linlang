@@ -48,7 +48,7 @@ pub(super) async fn evaluate_smart_collection_matched_ids(
     let pool = &state.db;
     let effective_source_ids = physical_library_ids(
         pool,
-        &config.source_library_ids,
+        (!config.source_library_ids.is_empty()).then_some(config.source_library_ids.as_slice()),
         None,
         Some(collection_type),
     )

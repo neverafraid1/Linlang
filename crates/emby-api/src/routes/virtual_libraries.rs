@@ -751,6 +751,8 @@ mod tests {
         );
 
         let vl_target = ExistingRuleTarget::VirtualLibrary(LibraryRow {
+            kind: "virtual".into(),
+            external_list_id: None,
             id: 10,
             name: "虚拟库".into(),
             r#type: "movies".into(),

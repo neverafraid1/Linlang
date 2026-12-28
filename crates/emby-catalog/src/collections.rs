@@ -345,7 +345,7 @@ pub async fn visible_chart_for_collection(
             viewer_user_id,
             is_admin,
             collection,
-            &ext_list.source_library_ids,
+            ext_list.source_library_ids.as_deref(),
             access,
         )
         .await?

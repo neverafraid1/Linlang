@@ -666,7 +666,7 @@ pub async fn query_library_asset_stats(pool: &PgPool) -> DbResult<LibraryAssetSt
         .column_as(playable, "playable")
         .column_as(resolution_label(), "resolution")
         .column_as(video_codec_label(), "codec")
-        .join(JoinType::LeftJoin, EntRel::MediaVersions3.def())
+        .join(JoinType::LeftJoin, EntRel::MediaVersions.def())
         .into_query()
         .build(PostgresQueryBuilder);
 
@@ -712,7 +712,11 @@ pub async fn query_library_asset_stats(pool: &PgPool) -> DbResult<LibraryAssetSt
         )
         .filter(VerCol::IsSynthetic.into_expr().not())
         .filter(VerCol::StrmTarget.is_null())
-        .filter(playable_media(VerCol::EntityType.into_expr()));
+        .join(
+            JoinType::InnerJoin,
+            crate::entities::media_versions::Relation::MediaEntities.def(),
+        )
+        .filter(playable_media(EntCol::Type.into_expr()));
     stats.local_storage_bytes = fetch_optional_value(&db, storage.as_query())
         .await?
         .unwrap_or_default();

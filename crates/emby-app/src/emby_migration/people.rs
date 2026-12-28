@@ -96,7 +96,7 @@ pub(super) async fn prepare_people(
                 complete,
             ));
         }
-        let rows = people_repo::upsert_stubs(&state.db, &stubs).await?;
+        let rows = people_repo::upsert_import_stubs(&state.db, &mut stubs).await?;
         let rows = rows
             .into_iter()
             .map(|row| (row.identity_key.clone(), row))
@@ -304,7 +304,7 @@ pub fn person_identity(
     provider_ids: &Value,
     source_server_id: &str,
     source_id: &str,
-    name: &str,
+    _name: &str,
 ) -> String {
     provider_id(provider_ids, "Tmdb")
         .map(|id| format!("tmdb-person-{id}"))
@@ -314,14 +314,12 @@ pub fn person_identity(
                 .map(|id| format!("tvdb-person-{id}"))
         })
         .unwrap_or_else(|| {
-            let source_key = if source_id.is_empty() {
-                name
-            } else {
-                source_id
-            };
+            if source_id.is_empty() {
+                return Uuid::new_v4().to_string();
+            }
             format!(
                 "emby-person-{}",
-                stable_identity(&format!("{source_server_id}:{source_key}"))
+                stable_identity(&format!("{source_server_id}:{source_id}"))
             )
         })
 }

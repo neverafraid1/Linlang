@@ -152,7 +152,7 @@ async fn publish_on(
         ordered_version_ids,
     } = rule;
     // Acquire Tier 2a -> Tier 2c shared locks BEFORE Tier 3b collection FOR UPDATE lock.
-    let data_keys = collections::resolve_ordered_unique_keys_orm(tx, ordered_version_ids).await?;
+    let content_ids = collections::resolve_ordered_unique_keys_orm(tx, ordered_version_ids).await?;
     let updating = matches!(target, CollectionDestination::Update(_));
     match target {
         CollectionDestination::Update(expected) => lock_current_rule(tx, &expected).await?,
@@ -173,7 +173,7 @@ async fn publish_on(
         Some(true),
     )
     .await?;
-    let matched_count = i32::try_from(data_keys.len()).unwrap_or(i32::MAX);
+    let matched_count = i32::try_from(content_ids.len()).unwrap_or(i32::MAX);
     if updating {
         SmartCollections::update_many()
             .filter(Col::CollectionId.eq(collection_id))
@@ -186,6 +186,7 @@ async fn publish_on(
             .await
             .map_err(orm_err)?;
     } else {
+        collections::set_management(tx, collection_id, "smart").await?;
         // Adoption is insert-only. Use the transaction timestamp for the initial sync.
         let insert = Query::insert()
             .into_table(SmartCollections)
@@ -207,7 +208,7 @@ async fn publish_on(
             .to_owned();
         tx.execute(&insert).await.map_err(orm_err)?;
     }
-    collections::replace_locked_collection_items_orm(tx, collection_id, &data_keys).await?;
+    collections::replace_locked_collection_items_orm(tx, collection_id, &content_ids).await?;
     Ok(matched_count)
 }
 
@@ -219,15 +220,17 @@ pub async fn upsert(
     matched_count: i32,
     last_synced_at: Option<DateTime<Utc>>,
 ) -> DbResult<()> {
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     upsert_on(
-        &orm_db(pool),
+        &tx,
         collection_id,
         collection_type,
         config,
         matched_count,
         last_synced_at,
     )
-    .await
+    .await?;
+    tx.commit().await.map_err(orm_err)
 }
 
 pub async fn upsert_tx(
@@ -249,14 +252,28 @@ pub async fn upsert_tx(
     .await
 }
 
-async fn upsert_on<C: ConnectionTrait>(
-    conn: &C,
+async fn upsert_on(
+    conn: &sea_orm::DatabaseTransaction,
     collection_id: i64,
     collection_type: &str,
     config: &Value,
     matched_count: i32,
     last_synced_at: Option<DateTime<Utc>>,
 ) -> DbResult<()> {
+    collections::lock_global_collection_orm(conn, collection_id).await?;
+    if SmartCollections::find_by_id(collection_id)
+        .one(conn)
+        .await
+        .map_err(orm_err)?
+        .is_none()
+    {
+        if collections::is_collection_managed_orm(conn, collection_id).await? {
+            return Err(crate::DbError::Conflict(
+                "Collection is already managed".into(),
+            ));
+        }
+        collections::set_management(conn, collection_id, "smart").await?;
+    }
     SmartCollections::insert(smart_collections::ActiveModel {
         collection_id: Set(collection_id),
         collection_type: Set(collection_type.to_owned()),

@@ -1,0 +1,158 @@
+-- 仅在 014_media_catalog.sql 刚刚创建的隔离空库中执行。任何断言失败均停止。
+BEGIN;
+SET LOCAL search_path = public, pg_catalog;
+DO $$
+BEGIN
+    IF current_database() !~ '_test$' OR EXISTS (SELECT FROM libraries)
+       OR (SELECT count(*) FROM pg_tables WHERE schemaname='public') <> 45
+       OR EXISTS (SELECT FROM pg_constraint WHERE connamespace='public'::regnamespace AND NOT convalidated)
+    THEN RAISE EXCEPTION 'Unexpected database or unvalidated schema'; END IF;
+END $$;
+
+CREATE FUNCTION pg_temp.require(ok boolean, label text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    IF ok IS DISTINCT FROM TRUE THEN RAISE EXCEPTION 'Failed: %',label; END IF;
+END $$;
+
+CREATE FUNCTION pg_temp.reject(stmt text, expected text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    BEGIN
+        EXECUTE stmt;
+        SET CONSTRAINTS ALL IMMEDIATE;
+    EXCEPTION WHEN OTHERS THEN
+        IF SQLSTATE = expected THEN RETURN; END IF;
+        RAISE;
+    END;
+    RAISE EXCEPTION 'Expected SQLSTATE % for %', expected, stmt;
+END $$;
+
+INSERT INTO libraries(id,name,type,kind) VALUES
+    (10,'A','movies','physical'),(11,'B','movies','physical'),(12,'榜单','movies','external');
+INSERT INTO content_identities(id,type) OVERRIDING SYSTEM VALUE VALUES
+    (1,'Movie'),(2,'Movie'),(3,'Series'),(4,'Season'),(5,'Episode'),(6,'Episode'),(7,'Movie');
+INSERT INTO content_keys VALUES ('movie:tmdb:100',1),('movie:imdb:tt100',1);
+INSERT INTO media_entities(id,library_id,content_id,name,type,tv_parent_id,tv_parent_type) VALUES
+    (1,10,1,'甲','Movie',NULL,NULL),(2,10,2,'乙','Movie',NULL,NULL),
+    (3,11,1,'甲·库B','Movie',NULL,NULL),(4,10,3,'剧','Series',NULL,NULL),
+    (5,10,4,'第一季','Season',4,'Series'),(6,10,5,'第一集','Episode',5,'Season'),
+    (7,10,6,'第二集','Episode',5,'Season');
+INSERT INTO media_presentations(id,entity_id,library_id,source_group)
+    SELECT id,id,library_id,'/same' FROM media_entities;
+INSERT INTO media_versions(id,presentation_id,entity_id,library_id,path) VALUES
+    (101,1,1,10,'/same/甲.1080p.mkv'),(102,1,1,10,'/same/甲.2160p.mkv'),
+    (103,2,2,10,'/same/乙.mkv'),(104,3,3,11,'/same/甲.1080p.mkv'),
+    (105,6,6,10,'/same/S01E01.a.mkv'),(106,6,6,10,'/same/S01E01.b.mkv'),
+    (107,7,7,10,'/same/S01E02.mkv');
+INSERT INTO media_versions(id,presentation_id,entity_id,library_id,is_synthetic)
+    VALUES (108,4,4,10,true),(109,5,5,10,true);
+INSERT INTO media_entity_provider_ids(entity_id,library_id,media_type,provider,external_id)
+    VALUES (1,10,'Movie','tmdb','100'), (3,11,'Movie','tmdb','100');
+INSERT INTO remote_episode_catalog(series_entity_id,provider,season_number,episode_number)
+    VALUES (4,'tmdb',1,1);
+INSERT INTO people(id,name) VALUES (110,'张三'),(111,'张三');
+INSERT INTO person_provider_ids VALUES(110,'tmdb','1'),(111,'tmdb','2');
+INSERT INTO person_credits(entity_id,ordinal,person_id,credited_name,person_type,role) VALUES
+    (1,0,110,'张三','Actor','甲'),(1,1,110,'张三','Actor','乙'),
+    (1,2,110,'张三','Director',''),(2,0,111,'张三','Actor','丙'),(3,0,110,'别名','Actor','甲');
+INSERT INTO users(id,name,password_hash) VALUES ('00000000-0000-0000-0000-000000000001','demo','fixture');
+INSERT INTO user_item_data(user_id,content_id,playback_position_ticks) SELECT id,1,12345 FROM users;
+INSERT INTO user_track_selections(user_id,version_id,track_type,selection) SELECT id,101,'audio','{}' FROM users;
+INSERT INTO user_series_track_selections(user_id,series_entity_id,track_type,selection)
+    SELECT id,4,'subtitle','{}' FROM users;
+INSERT INTO playlists(id,user_id,name) SELECT 112,id,'片单' FROM users;
+INSERT INTO playlist_items(playlist_id,entry_id,content_id,sort_order) VALUES (112,1,1,0),(112,2,1,1);
+INSERT INTO collections(id,name,management) VALUES (113,'手动','manual'),(114,'智能','smart'),(115,'外部','external');
+INSERT INTO collection_items(collection_id,content_id) VALUES (113,1);
+INSERT INTO smart_collections(collection_id) VALUES (114);
+INSERT INTO external_lists(id,name,provider,output_mode,target_collection_id,target_library_id)
+    VALUES (1,'一','tmdb_list','collection',115,NULL),(2,'二','tmdb_list','virtual_library',NULL,12);
+INSERT INTO external_list_sources VALUES(1,10);
+INSERT INTO external_list_pins VALUES(1,1,0);
+INSERT INTO images(entity_id,image_type,path,tag) VALUES (1,'Primary','/cover','t');
+INSERT INTO metadata_scrape_queue(version_id,name,observed_type) VALUES (101,'甲','Movie');
+SET CONSTRAINTS ALL IMMEDIATE;
+
+SELECT pg_temp.require((SELECT count(*)=2 FROM media_entities
+    WHERE library_id=10 AND type='Movie' AND primary_version_id IS NOT NULL),'movies');
+SELECT pg_temp.require((SELECT count(DISTINCT e.id)=2 AND count(*)=3 FROM media_entities e
+    JOIN media_versions v ON v.entity_id=e.id WHERE e.type='Episode' AND e.tv_parent_id=5),'episodes');
+SELECT pg_temp.require((SELECT count(*)=3 AND count(DISTINCT p.id)=2 AND count(DISTINCT lower(p.name))=1
+    FROM person_credits c JOIN people p ON p.id=c.person_id JOIN media_entities e ON e.id=c.entity_id
+    WHERE e.library_id=10 AND c.person_type='Actor'),'person vs name vs credit');
+SELECT pg_temp.require((SELECT count(DISTINCT e.id)=1 FROM person_credits c JOIN media_entities e ON e.id=c.entity_id
+    WHERE c.person_id=110 AND c.person_type='Actor' AND e.library_id=10 AND e.type='Movie'),'one movie');
+SELECT pg_temp.require((SELECT count(*)=2 AND bool_and(d.playback_position_ticks=12345)
+    FROM user_item_data d JOIN media_entities e USING(content_id) JOIN media_versions v ON v.entity_id=e.id
+    WHERE e.library_id=10),'visible library only');
+
+-- 除预期错误外，语法、字段、触发器等其他错误一律向外抛出。
+SELECT pg_temp.reject($q$UPDATE media_versions SET path='/same/乙.mkv' WHERE id=101$q$,'23505');
+SELECT pg_temp.reject('UPDATE media_versions SET library_id=11 WHERE id=103','23503');
+SELECT pg_temp.reject('UPDATE media_versions SET presentation_id=2 WHERE id=101','23503');
+SELECT pg_temp.reject('UPDATE media_entities SET primary_version_id=103 WHERE id=1','23503');
+SELECT pg_temp.reject('UPDATE media_entities SET primary_version_id=NULL WHERE id=1','23514');
+SELECT pg_temp.reject('UPDATE media_entities SET content_id=3 WHERE id=1','23503');
+SELECT pg_temp.reject($q$INSERT INTO media_entities(id,library_id,content_id,name,type)
+    VALUES(99,12,1,'虚拟库副本','Movie')$q$,'23503');
+SELECT pg_temp.reject('UPDATE media_entities SET tv_parent_id=1 WHERE id=6','23503');
+SELECT pg_temp.reject('UPDATE media_entities SET tv_parent_id=NULL WHERE id=6','23514');
+SELECT pg_temp.reject($q$UPDATE media_entities SET tv_parent_id=6,tv_parent_type='Episode' WHERE id=5$q$,'23514');
+SELECT pg_temp.reject($q$INSERT INTO media_entities(id,library_id,name,type,content_id,tv_parent_id,tv_parent_type)
+    VALUES (99,11,'跨库','Season',4,4,'Series')$q$,'23503');
+SELECT pg_temp.reject('UPDATE remote_episode_catalog SET series_entity_id=1','23503');
+SELECT pg_temp.reject($q$UPDATE media_entity_provider_ids SET media_type='Episode' WHERE entity_id=1$q$,'23503');
+SELECT pg_temp.reject($q$INSERT INTO media_entity_provider_ids VALUES(2,10,'Movie','tmdb','100')$q$,'23505');
+SELECT pg_temp.reject('UPDATE person_credits SET person_id=999 WHERE entity_id=2','23503');
+SELECT pg_temp.reject('DELETE FROM people WHERE id=110','23001');
+SELECT pg_temp.reject('UPDATE user_series_track_selections SET series_entity_id=1','23503');
+SELECT pg_temp.reject('UPDATE images SET library_id=10','23514');
+SELECT pg_temp.reject('UPDATE images SET entity_id=999','23503');
+SELECT pg_temp.reject('UPDATE external_lists SET target_library_id=10 WHERE id=2','23503');
+SELECT pg_temp.reject('UPDATE external_lists SET target_collection_id=114 WHERE id=1','23503');
+SELECT pg_temp.reject('UPDATE external_lists SET target_collection_id=115 WHERE id=2','23514');
+SELECT pg_temp.reject('INSERT INTO smart_collections(collection_id) VALUES(115)','23503');
+SELECT pg_temp.reject('INSERT INTO collection_items(collection_id,content_id) VALUES(113,1)','23505');
+SELECT pg_temp.reject('DELETE FROM content_identities WHERE id=1','23001');
+SELECT pg_temp.reject($q$INSERT INTO scheduled_tasks(id,name,state) VALUES('t','T','Running')$q$,'23514');
+SELECT pg_temp.reject($q$INSERT INTO content_keys VALUES ('movie:tmdb:100',2)$q$,'23505');
+SELECT pg_temp.reject('INSERT INTO external_list_sources VALUES (1,999)','23503');
+SELECT pg_temp.reject('INSERT INTO external_list_pins VALUES (1,2,0)','23505');
+SELECT pg_temp.reject($q$INSERT INTO person_provider_ids VALUES (111,'tmdb','1')$q$,'23505');
+SELECT pg_temp.reject($q$INSERT INTO scrobble_excluded_libraries SELECT id,'trakt',10 FROM users$q$,'23503');
+INSERT INTO user_scrobble_accounts(user_id,provider,access_token,refresh_token,token_expires_at)
+    SELECT id,'trakt','fixture','fixture',now() FROM users;
+INSERT INTO scrobble_excluded_libraries SELECT id,'trakt',10 FROM users;
+DELETE FROM user_scrobble_accounts WHERE provider='trakt';
+SELECT pg_temp.require(NOT EXISTS(SELECT FROM scrobble_excluded_libraries),'exclusions follow account');
+UPDATE media_versions SET media_streams='[{"Type":"Subtitle"}]',media_sources='[{"RunTimeTicks":4321}]'
+ WHERE id=102;
+SELECT pg_temp.require((SELECT has_subtitles AND media_source_run_time_ticks=4321
+    FROM media_versions WHERE id=102),'generated probe fields');
+
+-- 事务中移动版本和解除误识别。业务重扫是否尊重 manual 由调用方另外验证。
+SET CONSTRAINTS ALL DEFERRED;
+INSERT INTO media_presentations(id,entity_id,library_id,grouping_mode) VALUES(8,1,10,'manual');
+UPDATE media_versions SET presentation_id=8,path='/other/甲.mkv',run_time_ticks=3000 WHERE id=102;
+SET CONSTRAINTS ALL IMMEDIATE;
+SELECT pg_temp.require((SELECT primary_version_id=102 FROM media_entities WHERE id=1),'promote timed version');
+UPDATE media_entities SET content_id=7 WHERE id=3;
+SELECT pg_temp.require(NOT EXISTS(SELECT FROM user_item_data WHERE content_id=7),'no stolen progress');
+UPDATE media_entities SET content_id=1 WHERE id=3;
+DELETE FROM media_versions WHERE id=108;
+SELECT pg_temp.require((SELECT tv_parent_id=4 FROM media_entities WHERE id=5)
+    AND EXISTS(SELECT FROM remote_episode_catalog),'series independent of synthetic version');
+DELETE FROM media_versions WHERE id=102;
+SELECT pg_temp.require((SELECT primary_version_id=101 FROM media_entities WHERE id=1),'promote sibling');
+DELETE FROM media_versions WHERE id=101;
+SELECT pg_temp.require((SELECT primary_version_id IS NULL FROM media_entities WHERE id=1)
+    AND NOT EXISTS(SELECT FROM metadata_scrape_queue) AND NOT EXISTS(SELECT FROM user_track_selections)
+    AND EXISTS(SELECT FROM user_series_track_selections),'last version');
+DELETE FROM collections WHERE id=115;
+SELECT pg_temp.require((SELECT target_collection_id IS NULL FROM external_lists WHERE id=1),'unbind only');
+DELETE FROM media_entities WHERE id IN (1,3);
+SELECT pg_temp.require((SELECT array_agg(entry_id ORDER BY sort_order)=ARRAY[1,2]::bigint[] FROM playlist_items)
+    AND EXISTS(SELECT FROM collection_items WHERE content_id=1)
+    AND EXISTS(SELECT FROM user_item_data WHERE content_id=1 AND playback_position_ticks=12345)
+    AND NOT EXISTS(SELECT FROM images) AND NOT EXISTS(SELECT FROM external_list_pins),'retain shared state');
+ROLLBACK;
+SELECT 'schema checks passed';

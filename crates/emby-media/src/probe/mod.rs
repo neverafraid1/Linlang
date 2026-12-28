@@ -10,6 +10,10 @@ mod native;
 mod native_codec;
 mod parse;
 mod pipeline;
+#[cfg(feature = "native-probe")]
+mod worker;
+#[cfg(feature = "native-probe")]
+pub use worker::run_local_probe_worker;
 mod sidecar;
 
 use codec::*;
@@ -43,12 +47,9 @@ const MAX_MEDIAINFO_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
 /// (covers both local/FUSE/SMB mounts and remote URLs via `AVIOInterruptCB`).
 pub const MEDIA_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Returns `true` when `error` originated from our probe interrupt timeout.
+/// Only an expired worker deadline or FFmpeg interrupt is a probe timeout.
 pub fn is_probe_timeout_error(error: &MediaError) -> bool {
-    matches!(
-        error,
-        MediaError::MediaProbeError { reason, .. } if reason.contains("timed out")
-    )
+    matches!(error, MediaError::ProbeTimeout { .. })
 }
 
 /// Extracted media information from a probe operation.
@@ -135,6 +136,8 @@ pub enum ProbeIntent {
     /// Background library scan (respects remote STRM opt-in, global probe gate,
     /// and shared remote STRM interval pacer).
     Scan,
+    /// Local cloud mount. Run only the blocking read in a killable worker.
+    IsolatedScan,
     /// Interactive client playback (never delayed by background scan gates or
     /// remote STRM batch pacing).
     Playback,
@@ -144,6 +147,12 @@ pub enum ProbeIntent {
     /// Administrator forced refresh (bypasses sidecar cache and always re-probes
     /// live media, then updates persisted sidecar if configured).
     ForceRefresh,
+}
+
+impl ProbeIntent {
+    fn is_scan(self) -> bool {
+        matches!(self, Self::Scan | Self::IsolatedScan)
+    }
 }
 
 /// Strategy & resource parameters for [`resolve_media_probe`].

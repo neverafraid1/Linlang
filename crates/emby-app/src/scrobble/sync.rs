@@ -231,7 +231,7 @@ pub async fn import_user(
         next_activities,
         next_etags,
         saved_etags: saved_etags_for_cond,
-        watched_at_by_data_key: HashMap::new(),
+        watched_at_by_content_id: HashMap::new(),
         report: ImportSyncReport {
             skipped_unchanged: true,
             ..Default::default()
@@ -340,7 +340,7 @@ struct ImportRun<'a> {
     next_activities: Map<String, Value>,
     next_etags: Map<String, Value>,
     saved_etags: Option<Map<String, Value>>,
-    watched_at_by_data_key: HashMap<String, DateTime<Utc>>,
+    watched_at_by_content_id: HashMap<i64, DateTime<Utc>>,
     report: ImportSyncReport,
 }
 
@@ -467,8 +467,8 @@ impl ImportRun<'_> {
         .await?;
         for update in changes.watched {
             if let Some(ts) = update.watched_at {
-                self.watched_at_by_data_key
-                    .insert(update.expected_user_data_key, ts);
+                self.watched_at_by_content_id
+                    .insert(update.expected_content_id, ts);
             }
         }
         if !items.complete {
@@ -504,7 +504,7 @@ impl ImportRun<'_> {
         mut cancel_rx: Option<&mut watch::Receiver<bool>>,
         match_items: impl FnOnce(
             &[RemotePlaybackItem],
-            &HashMap<String, DateTime<Utc>>,
+            &HashMap<i64, DateTime<Utc>>,
         ) -> Vec<RemoteResumeUpdate>,
     ) -> Result<(), ScrobbleClientError> {
         let ctx = self.ctx;
@@ -523,7 +523,7 @@ impl ImportRun<'_> {
         }
         if let ConditionalFetch::Data { items, etags } = fetched {
             self.report.skipped_unchanged = false;
-            let updates = match_items(&items, &self.watched_at_by_data_key);
+            let updates = match_items(&items, &self.watched_at_by_content_id);
             self.report.progress_updated += emby_db::repo::scrobble::apply_remote_resume_batch(
                 &ctx.state.db,
                 ctx.user_id,
@@ -1129,7 +1129,7 @@ async fn apply_library_watched(
     changes: WatchedChanges,
     pending: &mut Vec<i64>,
     needs_progress: bool,
-    watched_at: &mut HashMap<String, DateTime<Utc>>,
+    watched_at: &mut HashMap<i64, DateTime<Utc>>,
 ) -> Result<usize, ScrobbleClientError> {
     let write = emby_db::repo::scrobble::apply_remote_watched_batch(
         db,
@@ -1145,7 +1145,7 @@ async fn apply_library_watched(
     let count = write.await?;
     for update in changes.watched {
         if let Some(ts) = update.watched_at {
-            watched_at.insert(update.expected_user_data_key, ts);
+            watched_at.insert(update.expected_content_id, ts);
         }
     }
     Ok(count)

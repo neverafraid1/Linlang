@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 
 use crate::error::{DbError, DbResult};
+use crate::projections::media_item::Catalog;
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, Condition, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, JoinType,
-    QueryFilter, QueryOrder, QuerySelect, QueryTrait, RelationTrait, Statement,
+    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Statement,
     sea_query::{Alias, Expr, Query, extension::postgres::PgExpr},
 };
 use sqlx::PgPool;
@@ -18,8 +19,8 @@ use super::{
 };
 use crate::{
     entities::{
-        media_entities::{Column as EntCol, Entity as MediaEntities, Relation as EntRel},
-        media_versions::{Column as VerCol, Entity as MediaVersions, Relation as VerRel},
+        media_entities::{Column as EntCol, Entity as MediaEntities},
+        media_versions::{Column as VerCol, Entity as MediaVersions},
         playback_activity::{ActiveModel, Column, Entity as PlaybackActivity},
         sessions::{Column as SessionCol, Entity as Sessions},
         users::{Column as UserCol, Entity as Users},
@@ -37,7 +38,6 @@ pub async fn get_playback_context(
     session_id: &str,
 ) -> DbResult<Option<PlaybackItemContext>> {
     use sea_orm::ExprTrait;
-    let sv = Alias::new("series_version");
     let se = Alias::new("series_entity");
     let series_name = Expr::cust_with_exprs(
         "COALESCE(NULLIF($1, ''), NULLIF($2, ''))",
@@ -50,25 +50,32 @@ pub async fn get_playback_context(
         .select_only()
         .column_as(VerCol::Id, "item_id")
         .column(VerCol::EntityId)
-        .column(EntCol::SeriesId)
+        .expr(Expr::col((MediaEntities, Catalog::SeriesId)))
         .column_as(series_name, "series_name")
         .column_as(EntCol::Type, "item_type")
         .column_as(EntCol::Name, "item_name")
-        .column_as(EntCol::ParentIndexNumber, "season_number")
+        .column_as(
+            Expr::col((MediaEntities, Catalog::ParentIndexNumber)),
+            "season_number",
+        )
         .column_as(EntCol::IndexNumber, "episode_number")
         .column_as(UserCol::Id.is_not_null(), "user_exists")
         .column_as(UserCol::Name, "user_name")
         .column_as(SessionCol::ClientName, "session_client_name")
         .column_as(SessionCol::DeviceName, "session_device_name")
-        .column_as(SessionCol::RemoteEndPoint, "session_remote_address")
-        .join(JoinType::InnerJoin, VerRel::MediaEntities2.def())
-        .join_as(JoinType::LeftJoin, EntRel::MediaVersions1.def(), sv.clone());
+        .column_as(SessionCol::RemoteEndPoint, "session_remote_address");
     QueryTrait::query(&mut select)
+        .join_as(
+            JoinType::InnerJoin,
+            Catalog::Table,
+            MediaEntities,
+            Expr::col((MediaEntities, EntCol::Id)).equals((MediaVersions, VerCol::EntityId)),
+        )
         .join_as(
             JoinType::LeftJoin,
             MediaEntities,
             se.clone(),
-            Expr::col((se, EntCol::Id)).equals((sv, VerCol::EntityId)),
+            Expr::col((se, EntCol::Id)).equals((MediaEntities, Catalog::SeriesEntityId)),
         )
         .join(
             JoinType::LeftJoin,

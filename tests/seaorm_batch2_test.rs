@@ -43,8 +43,6 @@ async fn media_item_projection_lite_vs_full_and_tx_backend_pid() {
     movie.tmdb_collection_id = Some("123".into());
     movie.tmdb_collection_name = Some("Collection".into());
     movie.provider_ids = json!({"Tmdb": crate::common::unique_tmdb_id().to_string()});
-    movie.image_tags = json!({"Primary": "poster"});
-    movie.backdrop_image_tags = json!(["backdrop"]);
     movie.extra_data = json!({"entity": true, "shared": "entity"});
     movie.media_sources = json!([{"RunTimeTicks": 222}]);
     movie.media_streams = json!([{"Type": "Video"}]);
@@ -57,6 +55,12 @@ async fn media_item_projection_lite_vs_full_and_tx_backend_pid() {
     movie.remote_trailers = json!([{"Url": "https://example.org/trailer"}]);
     movie.locked_fields = json!(["Name"]);
     let id = items::insert(&pool, &movie).await.unwrap();
+    crate::common::set_artwork(
+        &pool,
+        id,
+        &[("Primary", "poster"), ("Backdrop", "backdrop")],
+    )
+    .await;
     sqlx::query(
         "UPDATE media_versions SET extra_data = $2, date_modified = date_modified + INTERVAL '1 day'
          WHERE id = $1",
@@ -70,8 +74,8 @@ async fn media_item_projection_lite_vs_full_and_tx_backend_pid() {
     // Compare each batch projection with the independent single-item query.
     let reference = items::get_by_id(&pool, id).await.unwrap().unwrap();
     assert_eq!(reference.provider_ids, movie.provider_ids);
-    assert_eq!(reference.image_tags, movie.image_tags);
-    assert_eq!(reference.backdrop_image_tags, movie.backdrop_image_tags);
+    assert_eq!(reference.image_tags, json!({"Primary":"poster"}));
+    assert_eq!(reference.backdrop_image_tags, json!(["backdrop"]));
     assert_eq!(reference.media_source_run_time_ticks, Some(222));
     assert_eq!(
         reference.extra_data,
@@ -140,7 +144,7 @@ async fn media_item_projection_lite_vs_full_and_tx_backend_pid() {
         for (actual, populated) in [
             (&row.media_sources, &movie.media_sources),
             (&row.media_streams, &movie.media_streams),
-            (&row.people, &movie.people),
+            (&row.people, &reference.people),
             (&row.genres, &movie.genres),
             (&row.studios, &movie.studios),
             (&row.tags, &movie.tags),
@@ -212,8 +216,8 @@ async fn assert_movie_artwork(pool: &sqlx::PgPool, entity: i64, expected: &[&str
     ) = sqlx::query_as(
         "SELECT array_agg(i.image_index ORDER BY i.image_index),
                 array_agg(i.tag ORDER BY i.image_index), e.backdrop_image_tags, e.image_tags
-         FROM media_entities e JOIN images i ON i.owner_id = e.id AND i.owner_type = 'Entity'
-         WHERE e.id = $1 AND i.image_type = 'Backdrop' GROUP BY e.id",
+         FROM catalog_entries e JOIN images i ON i.entity_id = e.id
+         WHERE e.id = $1 AND i.image_type = 'Backdrop' GROUP BY e.id,e.backdrop_image_tags,e.image_tags",
     )
     .bind(entity)
     .fetch_one(pool)
@@ -281,7 +285,7 @@ async fn check_delete_locks(
     assert_eq!(available, (false, false));
     sqlx::query(
         "SELECT ui.id, i.id FROM user_images ui CROSS JOIN images i
-         WHERE ui.user_id = $1 AND i.owner_type = 'Collection' AND i.owner_id = $2
+         WHERE ui.user_id = $1 AND i.collection_id = $2
          FOR UPDATE NOWAIT",
     )
     .bind(uid)
@@ -303,19 +307,19 @@ async fn user_delete_serializes_content_key_merge_before_playstate_locks() {
     let collection = collections::insert(&pool, &name, Some(uid), false)
         .await
         .unwrap();
-    let old = format!("old-{uid}");
-    let new = format!("new-{uid}");
+    let old = crate::common::detached_content(&pool, "Movie").await;
+    let new = crate::common::detached_content(&pool, "Movie").await;
     // An existing target lets the upsert update it without an FK check on users.
-    sqlx::query("INSERT INTO user_item_data (user_id, data_key) VALUES ($1, $2), ($1, $3)")
+    sqlx::query("INSERT INTO user_item_data (user_id, content_id) VALUES ($1, $2), ($1, $3)")
         .bind(uid)
-        .bind(&old)
-        .bind(&new)
+        .bind(old)
+        .bind(new)
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO collection_items (collection_id, data_key) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO collection_items (collection_id, content_id) VALUES ($1, $2)")
         .bind(collection)
-        .bind(&old)
+        .bind(old)
         .execute(&pool)
         .await
         .unwrap();
@@ -350,7 +354,7 @@ async fn user_delete_serializes_content_key_merge_before_playstate_locks() {
             // Release the barrier before asserting so an inverted lock order
             // actually triggers PostgreSQL's deadlock detector.
             let rows = sqlx::query(
-                "SELECT data_key FROM user_item_data WHERE user_id = $1 FOR UPDATE SKIP LOCKED",
+                "SELECT content_id FROM user_item_data WHERE user_id = $1 FOR UPDATE SKIP LOCKED",
             )
             .bind(uid)
             .fetch_all(&mut *gate)
@@ -394,26 +398,26 @@ async fn content_key_merge_takes_key_share_on_each_affected_owner() {
     let collection_owner = owner("collection").await;
     let playlist_owner = owner("playlist").await;
     let unrelated = owner("unrelated").await;
-    let old = format!("old-{name}");
-    let new = format!("new-{name}");
-    sqlx::query("INSERT INTO user_item_data (user_id, data_key) VALUES ($1, $2), ($3, $4)")
+    let old = crate::common::detached_content(&pool, "Movie").await;
+    let new = crate::common::detached_content(&pool, "Movie").await;
+    sqlx::query("INSERT INTO user_item_data (user_id, content_id) VALUES ($1, $2), ($3, $4)")
         .bind(source)
-        .bind(&old)
+        .bind(old)
         .bind(target)
-        .bind(&new)
+        .bind(new)
         .execute(&pool)
         .await
         .unwrap();
     sqlx::query(
         "WITH c AS (INSERT INTO collections (name, user_id) VALUES ($1, $2) RETURNING id),
               p AS (INSERT INTO playlists (name, user_id) VALUES ($1, $3) RETURNING id),
-              ci AS (INSERT INTO collection_items (collection_id, data_key) SELECT id, $4 FROM c)
-         INSERT INTO playlist_items (playlist_id, entry_id, data_key) SELECT id, 1, $4 FROM p",
+              ci AS (INSERT INTO collection_items (collection_id, content_id) SELECT id, $4 FROM c)
+         INSERT INTO playlist_items (playlist_id, entry_id, content_id) SELECT id, 1, $4 FROM p",
     )
     .bind(&name)
     .bind(collection_owner)
     .bind(playlist_owner)
-    .bind(&old)
+    .bind(old)
     .execute(&pool)
     .await
     .unwrap();
@@ -421,10 +425,10 @@ async fn content_key_merge_takes_key_share_on_each_affected_owner() {
     // Hold the first playstate row so the merge is paused after locking all owners.
     let mut gate = pool.begin().await.unwrap();
     let pid = sqlx::query_scalar(
-        "SELECT pg_backend_pid() FROM user_item_data WHERE user_id = $1 AND data_key = $2 FOR UPDATE",
+        "SELECT pg_backend_pid() FROM user_item_data WHERE user_id = $1 AND content_id = $2 FOR UPDATE",
     )
     .bind(source)
-    .bind(&old)
+    .bind(old)
     .fetch_one(&mut *gate)
     .await
     .unwrap();
@@ -459,14 +463,10 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() {
     let pool = test_pool().await;
     let name = format!("artwork-{}", Uuid::new_v4());
     let library = insert_test_library(&pool, &name, "movies").await;
-    let entity: i64 = sqlx::query_scalar(
-        "INSERT INTO media_entities (name, type, library_id) VALUES ($1, 'Movie', $2) RETURNING id",
-    )
-    .bind(&name)
-    .bind(library)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let (_, entity, _) =
+        items::insert_with_status(&pool, &empty_media_insert(name.clone(), "Movie", library))
+            .await
+            .unwrap();
     let path = |tag: &str| format!("/tmp/{name}-{tag}.jpg");
     for (kind, index, tag) in [
         ("Backdrop", 0, "a"),
@@ -860,5 +860,8 @@ async fn playlists_duplicate_entries_visibility_and_repeated_id_reorder() {
             .collect::<Vec<_>>(),
         [(1, Some(v2)), (2, None), (3, Some(v2))]
     );
-    assert_eq!(replaced[1].data_key, key);
+    assert_eq!(
+        replaced[1].content_id,
+        crate::common::content_for_alias(&pool, &key).await
+    );
 }

@@ -1,5 +1,6 @@
 use super::*;
 use emby_app::external_lists::{ListAction, ListInput, execute};
+use emby_dto::admin::ExternalListSourceScopeDto;
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
@@ -59,9 +60,15 @@ fn row_to_dto(row: ExternalListRow, overview: Option<String>) -> ExternalListDto
         overview,
         show_missing_items: row.show_missing_items,
         collection_type: row.collection_type,
+        source_scope: if row.source_library_ids.is_none() {
+            ExternalListSourceScopeDto::AllVisible
+        } else {
+            ExternalListSourceScopeDto::Selected
+        },
         source_library_ids: row
             .source_library_ids
             .iter()
+            .flatten()
             .map(ToString::to_string)
             .collect(),
         pinned_item_ids: row
@@ -116,6 +123,7 @@ fn validate_external_list_fields(
     raw_source_list_id: &str,
     show_missing_items: bool,
     raw_collection_type: &str,
+    scope: ExternalListSourceScopeDto,
     raw_source_library_ids: &[String],
     raw_pinned_item_ids: &[String],
     raw_max_items: Option<i32>,
@@ -179,6 +187,15 @@ fn validate_external_list_fields(
         None,
     );
 
+    let source_library_ids = match scope {
+        ExternalListSourceScopeDto::AllVisible if source_library_ids.is_empty() => None,
+        ExternalListSourceScopeDto::AllVisible => {
+            return Err(ApiError::ValidationError(
+                "全部可见库范围不能同时指定来源库".into(),
+            ));
+        }
+        ExternalListSourceScopeDto::Selected => Some(source_library_ids),
+    };
     let pinned_item_ids = dedup_positive_ids(
         parse_positive_ids(raw_pinned_item_ids, "PinnedItemIds")
             .map_err(ApiError::ValidationError)?,
@@ -248,6 +265,7 @@ pub(super) async fn create_external_list(
         &body.source_list_id,
         body.show_missing_items,
         &body.collection_type,
+        body.source_scope,
         &body.source_library_ids,
         &body.pinned_item_ids,
         body.max_items,
@@ -291,6 +309,7 @@ pub(super) async fn update_external_list(
         &body.source_list_id,
         body.show_missing_items,
         &body.collection_type,
+        body.source_scope,
         &body.source_library_ids,
         &body.pinned_item_ids,
         body.max_items,

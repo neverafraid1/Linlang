@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::error::DbResult;
+use crate::projections::media_item::Catalog;
 use chrono::Utc;
 use sea_orm::{
     ColumnTrait, Condition, DbBackend, EntityTrait, ExprTrait, FromQueryResult, JoinType,
@@ -41,9 +42,9 @@ fn visible_candidates(library_ids: &[i64], policy: VisibilityPolicy<'_>) -> Sele
             (MediaEntities, EntCol::Id),
             (MediaEntities, EntCol::PrimaryVersionId),
         ])
-        .from(MediaEntities)
+        .from_as(Catalog::Table, MediaEntities)
         .and_where(
-            Expr::col((MediaEntities, EntCol::UserDataKey)).equals((UserItemData, Column::DataKey)),
+            Expr::col((MediaEntities, EntCol::ContentId)).equals((UserItemData, Column::ContentId)),
         )
         .and_where(EntCol::PrimaryVersionId.is_not_null())
         .and_where(col_in_scope(EntCol::LibraryId, library_ids.iter().copied()))
@@ -116,7 +117,7 @@ pub async fn get_recently_played_item_ids_for_user(
 
 /// Loads playback state for a page of media version IDs in one query.
 ///
-/// Every physical version of an entity shares its canonical `entity.user_data_key`,
+/// Every physical version of an entity shares its canonical `entity.content_id`,
 /// so multi-version items automatically present unified playback, watched, and
 /// favorite state without lateral sibling aggregation.
 pub async fn get_for_user_and_ids(
@@ -143,7 +144,7 @@ pub async fn get_for_user_and_ids(
         .join(
             JoinType::InnerJoin,
             MediaEntities,
-            Expr::col((MediaEntities, EntCol::UserDataKey)).equals((UserItemData, Column::DataKey)),
+            Expr::col((MediaEntities, EntCol::ContentId)).equals((UserItemData, Column::ContentId)),
         )
         .join(
             JoinType::InnerJoin,
@@ -163,7 +164,7 @@ pub async fn get_for_user_and_ids(
                 version_id,
                 UserItemDataRow {
                     user_id: data.user_id,
-                    data_key: data.data_key,
+                    content_id: data.content_id,
                     playback_position_ticks: data.playback_position_ticks,
                     play_count: data.play_count,
                     is_favorite: data.is_favorite,
@@ -187,7 +188,7 @@ const RESUME_DATA_FILTER_SQL: &str = "user_item_data.playback_position_ticks > 0
 /// Reads one page of resumable items after applying the user's library,
 /// parental-rating, and tag visibility policy in PostgreSQL.
 ///
-/// Selects at most ONE deterministic visible entity per `user_item_data.data_key`
+/// Selects at most ONE deterministic visible entity per `user_item_data.content_id`
 /// so a title existing in multiple visible libraries (e.g. 1080p + 4K libraries)
 /// never occupies duplicate Continue Watching slots.
 #[allow(clippy::too_many_arguments)]
@@ -247,13 +248,13 @@ pub async fn get_resume_item_page_projected(
         r#"WITH paged AS (
                SELECT resolved.entity_id, resolved.version_id,
                       ROW_NUMBER() OVER (
-                          ORDER BY user_item_data.last_played_date DESC, user_item_data.data_key ASC
+                          ORDER BY user_item_data.last_played_date DESC, user_item_data.content_id ASC
                       ) AS ord
                  FROM user_item_data
                  JOIN LATERAL (
                      SELECT candidate.id AS entity_id, candidate.primary_version_id AS version_id
-                       FROM media_entities candidate
-                      WHERE candidate.user_data_key = user_item_data.data_key
+                       FROM catalog_entries candidate
+                      WHERE candidate.content_id = user_item_data.content_id
                         AND candidate.primary_version_id IS NOT NULL
                         AND candidate.library_id = ANY($2)
                         AND ($3::bigint IS NULL OR candidate.library_id = $3 OR candidate.parent_id = $3
@@ -264,12 +265,12 @@ pub async fn get_resume_item_page_projected(
                       LIMIT 1
                  ) resolved ON TRUE
                 WHERE user_item_data.user_id = $1 AND {RESUME_DATA_FILTER_SQL}
-                ORDER BY user_item_data.last_played_date DESC, user_item_data.data_key ASC
+                ORDER BY user_item_data.last_played_date DESC, user_item_data.content_id ASC
                 OFFSET $8 LIMIT $9
            )
            SELECT {columns}
              FROM paged
-             JOIN media_entities media_items ON media_items.id = paged.entity_id
+             JOIN catalog_entries media_items ON media_items.id = paged.entity_id
              JOIN media_versions version ON version.id = paged.version_id
                                         AND version.entity_id = paged.entity_id
             ORDER BY paged.ord"#
@@ -322,9 +323,9 @@ pub async fn count_resume_items(
         candidates.cond_where(
             Condition::any()
                 .add(EntCol::LibraryId.eq(parent))
-                .add(EntCol::ParentId.eq(parent))
-                .add(EntCol::SeriesId.eq(parent))
-                .add(EntCol::SeasonId.eq(parent)),
+                .add(Expr::col((MediaEntities, Catalog::ParentId)).eq(parent))
+                .add(Expr::col((MediaEntities, Catalog::SeriesId)).eq(parent))
+                .add(Expr::col((MediaEntities, Catalog::SeasonId)).eq(parent)),
         );
     }
     if let Some(types) = include_item_types {

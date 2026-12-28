@@ -6,15 +6,18 @@ use sea_orm::DatabaseTransaction;
 
 pub async fn insert(pool: &PgPool, input: &NewExternalList<'_>) -> DbResult<ExternalListRow> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    if let Some(id) = input.target_library_id
-        && libraries::lock_library(&tx, id).await?.is_none()
-    {
-        return Err(DbError::NotFound(format!("Library {id} not found")));
+    if let Some(id) = input.target_library_id {
+        let library = libraries::lock_library(&tx, id)
+            .await?
+            .ok_or_else(|| DbError::NotFound(format!("Library {id} not found")))?;
+        validate_destination(&library, None)?;
     }
+    let scope =
+        ListScope::resolve(&tx, input.source_library_ids, input.pinned_item_ids, &[]).await?;
     if let Some(id) = input.target_collection_id {
         collections::lock_adoptable_global_collection_orm(&tx, id).await?;
     }
-    let created = insert_on(&tx, input).await?;
+    let created = insert_on(&tx, input, scope).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok(created)
 }
@@ -24,7 +27,6 @@ pub async fn insert(pool: &PgPool, input: &NewExternalList<'_>) -> DbResult<Exte
 pub async fn insert_with_library(
     pool: &PgPool,
     input: &NewExternalList<'_>,
-    options_for: impl FnOnce(i64) -> DbResult<JsonValue>,
 ) -> DbResult<(ExternalListRow, i64)> {
     if input.target_library_id.is_some()
         || input.target_collection_id.is_some()
@@ -35,17 +37,14 @@ pub async fn insert_with_library(
         ));
     }
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let list = insert_on(&tx, input).await?;
-    let options = options_for(list.id)?;
-    let id = libraries::insert_on(
-        &tx,
-        input.name,
-        input.collection_type,
-        &serde_json::json!([]),
-        &options,
-    )
-    .await?;
-    let row = bind_on(&tx, list.id, Some(id), None).await?;
+    let scope =
+        ListScope::resolve(&tx, input.source_library_ids, input.pinned_item_ids, &[]).await?;
+    let id = libraries::create_external(&tx, input.name, input.collection_type).await?;
+    let bound = NewExternalList {
+        target_library_id: Some(id),
+        ..input.clone()
+    };
+    let row = insert_on(&tx, &bound, scope).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok((row, id))
 }
@@ -64,7 +63,15 @@ async fn bind_on(
     update_on(tx, id, patch).await?.ok_or_else(missing_list)
 }
 
-type UpdateRule<'a> = dyn Fn(&mut JsonValue) -> DbResult<()> + Sync + 'a;
+fn validate_destination(row: &LibraryRow, list_id: Option<i64>) -> DbResult<()> {
+    if row.kind != "external" || row.external_list_id.is_some() && row.external_list_id != list_id {
+        return Err(DbError::Conflict(
+            "Expected an available external library".into(),
+        ));
+    }
+    Ok(())
+}
+
 enum Action<'a> {
     Bind {
         library: Option<i64>,
@@ -75,7 +82,6 @@ enum Action<'a> {
         input: &'a UpdateExternalList<'a>,
         overview: Option<&'a str>,
         update_overview: bool,
-        update_rule: &'a UpdateRule<'a>,
     },
     Sync {
         expected: &'a ExternalListRow,
@@ -182,7 +188,6 @@ pub async fn update_and_reset_if_source_changed(
     input: &UpdateExternalList<'_>,
     overview: Option<&str>,
     update_overview: bool,
-    update_rule: impl Fn(&mut JsonValue) -> DbResult<()> + Sync,
 ) -> DbResult<Option<ExternalListRow>> {
     apply(
         pool,
@@ -192,7 +197,6 @@ pub async fn update_and_reset_if_source_changed(
             input,
             overview,
             update_overview,
-            update_rule: &update_rule,
         },
     )
     .await?
@@ -220,10 +224,10 @@ async fn apply(pool: &PgPool, id: i64, action: Action<'_>) -> DbResult<Option<Ap
     };
     loop {
         let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-        let Some((_, candidate)) = ExternalLists::find_by_id(id)
+        let Some((candidate, collection_id)) = ExternalLists::find_by_id(id)
             .select_only()
-            .columns([Col::Id, Col::TargetLibraryId])
-            .into_tuple::<(i64, Option<i64>)>()
+            .columns([Col::TargetLibraryId, Col::TargetCollectionId])
+            .into_tuple::<(Option<i64>, Option<i64>)>()
             .one(&tx)
             .await
             .map_err(orm_err)?
@@ -237,8 +241,11 @@ async fn apply(pool: &PgPool, id: i64, action: Action<'_>) -> DbResult<Option<Ap
         let mut old_library = None;
         for library_id in ids {
             let row = libraries::lock_library(&tx, library_id).await?;
-            if Some(library_id) == new_id && row.is_none() {
-                return Err(DbError::NotFound(format!("Library {library_id} not found")));
+            if Some(library_id) == new_id {
+                let destination = row
+                    .as_ref()
+                    .ok_or_else(|| DbError::NotFound(format!("Library {library_id} not found")))?;
+                validate_destination(destination, Some(id))?;
             }
             if Some(library_id) == candidate {
                 old_library = row;
@@ -256,29 +263,52 @@ async fn apply(pool: &PgPool, id: i64, action: Action<'_>) -> DbResult<Option<Ap
                 .and_then(|counts| counts.versions.as_deref()),
             _ => None,
         };
+        let selection = if let Action::Update { input, .. } = &action {
+            Some(
+                ListScope::resolve(
+                    &tx,
+                    input.source_library_ids,
+                    input.pinned_item_ids,
+                    versions.unwrap_or_default(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         let keys = if let Some(ids) = versions {
             Some(collections::resolve_ordered_unique_keys_orm(&tx, ids).await?)
         } else {
             None
         };
-        let Some(current) = ExternalLists::find_by_id(id)
+        // All actions take owner locks before locking the external list.
+        // Recheck both target IDs after any wait before dispatching the action.
+        let destination = match &action {
+            Action::Bind { collection, .. } => *collection,
+            _ => None,
+        };
+        let owners = lock_collection_owners(&tx, collection_id, destination).await?;
+        let locked = ExternalLists::find_by_id(id)
+            .select_only()
+            .column(Col::Id)
             .lock_exclusive()
+            .into_tuple::<i64>()
             .one(&tx)
             .await
-            .map_err(orm_err)?
-            .map(list_row)
-        else {
+            .map_err(orm_err)?;
+        if locked.is_none() {
             tx.rollback().await.map_err(orm_err)?;
             return Ok(None);
-        };
-        if current.target_library_id != candidate {
+        }
+        let current = scope::load(&tx, id).await?.ok_or_else(missing_list)?;
+        if (current.target_library_id, current.target_collection_id) != (candidate, collection_id) {
             tx.rollback().await.map_err(orm_err)?;
             continue;
         }
         if candidate.is_some() && old_library.is_none() {
             return Err(DbError::InternalError("Missing bound library".into()));
         }
-        lock_target(&tx, &current, &action).await?;
+        validate_target(&owners, &current, &action)?;
         let count = if let Some(keys) = keys {
             let target = current
                 .target_collection_id
@@ -296,12 +326,24 @@ async fn apply(pool: &PgPool, id: i64, action: Action<'_>) -> DbResult<Option<Ap
             Action::Bind {
                 library,
                 collection,
-            } => Applied::Saved(Box::new(bind_on(&tx, id, library, collection).await?), None),
+            } => {
+                if let Some(target) = collection
+                    && Some(target) != collection_id
+                {
+                    collections::set_management(&tx, target, "external").await?;
+                }
+                let saved = bind_on(&tx, id, library, collection).await?;
+                if let Some(old) = collection_id
+                    && Some(old) != collection
+                {
+                    collections::set_management(&tx, old, "manual").await?;
+                }
+                Applied::Saved(Box::new(saved), None)
+            }
             Action::Update {
                 input,
                 overview,
                 update_overview,
-                update_rule,
                 ..
             } => Applied::Saved(
                 Box::new(
@@ -312,7 +354,9 @@ async fn apply(pool: &PgPool, id: i64, action: Action<'_>) -> DbResult<Option<Ap
                         input,
                         overview,
                         update_overview,
-                        update_rule,
+                        selection.ok_or_else(|| {
+                            DbError::InternalError("Missing list selection".into())
+                        })?,
                     )
                     .await?,
                 ),
@@ -337,22 +381,70 @@ async fn apply(pool: &PgPool, id: i64, action: Action<'_>) -> DbResult<Option<Ap
     }
 }
 
-async fn lock_target(
+// The two management FKs exclude simultaneous smart and external ownership.
+// Read owner and mode in the same statement that locks both ends of a rebind.
+#[derive(FromQueryResult)]
+struct CollectionOwner {
+    id: i64,
+    user_id: Option<uuid::Uuid>,
+    management: String,
+}
+
+async fn lock_collection_owners(
     tx: &DatabaseTransaction,
+    current: Option<i64>,
+    destination: Option<i64>,
+) -> DbResult<Vec<CollectionOwner>> {
+    use crate::entities::collections::{Column as C, Entity};
+    if current.is_none() && destination.is_none() {
+        return Ok(Vec::new());
+    }
+    Entity::find()
+        .select_only()
+        .columns([C::Id, C::UserId, C::Management])
+        .filter(C::Id.is_in(current.into_iter().chain(destination)))
+        .order_by_asc(C::Id)
+        .lock_exclusive()
+        .into_model::<CollectionOwner>()
+        .all(tx)
+        .await
+        .map_err(orm_err)
+}
+
+fn validate_target(
+    owners: &[CollectionOwner],
     current: &ExternalListRow,
     action: &Action<'_>,
 ) -> DbResult<()> {
     let invalid = || DbError::Conflict("Invalid external list target".into());
+    let check_collection = |id| {
+        let owner = owners
+            .iter()
+            .find(|row| row.id == id)
+            .ok_or_else(|| DbError::NotFound(format!("Collection {id} not found")))?;
+        if owner.user_id.is_some() {
+            return Err(DbError::ValidationError(
+                "仅支持接管全局共享合集，不支持接管个人私有合集".into(),
+            ));
+        }
+        if Some(id) == current.target_collection_id {
+            if owner.management != "external" {
+                return Err(invalid());
+            }
+        } else if owner.management != "manual" {
+            return Err(DbError::ValidationError(
+                "该合集已绑定智能编排规则或外部榜单".into(),
+            ));
+        }
+        Ok(())
+    };
     match action {
         Action::Bind {
             library,
             collection,
         } => {
             match (current.output_mode.as_str(), library, collection) {
-                ("collection", None, Some(id)) if Some(*id) != current.target_collection_id => {
-                    collections::lock_adoptable_global_collection_orm(tx, *id).await?;
-                }
-                ("collection", None, Some(id)) => lock_list_collection(tx, *id).await?,
+                ("collection", None, Some(id)) => check_collection(*id)?,
                 ("virtual_library", Some(_), None) | (_, None, None) => {}
                 _ => return Err(invalid()),
             }
@@ -380,7 +472,7 @@ async fn lock_target(
         current.target_library_id,
         current.target_collection_id,
     ) {
-        ("collection", None, Some(id)) => lock_list_collection(tx, id).await,
+        ("collection", None, Some(id)) => check_collection(id),
         ("virtual_library", Some(_), None) => Ok(()),
         (_, None, None) if matches!(action, Action::Delete { .. }) => Ok(()),
         _ => Err(invalid()),
@@ -394,7 +486,7 @@ async fn edit_on(
     input: &UpdateExternalList<'_>,
     overview: Option<&str>,
     update_overview: bool,
-    update_rule: &UpdateRule<'_>,
+    selection: ListScope,
 ) -> DbResult<ExternalListRow> {
     let id = existing.id;
     match (
@@ -403,8 +495,7 @@ async fn edit_on(
         existing.target_collection_id,
     ) {
         ("virtual_library", Some(library), None) if libraries::owns_target(&library, id)? => {
-            let mut options = library.options;
-            update_rule(&mut options)?;
+            let options = library.options;
             libraries::update_virtual_library_on(
                 tx,
                 library.id,
@@ -431,7 +522,7 @@ async fn edit_on(
     let source_changed = input.provider != existing.provider
         || input.source_url != existing.source_url
         || input.source_list_id != existing.source_list_id;
-    let row = update_and_reset_on(tx, id, input, source_changed)
+    let row = update_and_reset_on(tx, id, input, source_changed, selection)
         .await?
         .ok_or_else(missing_list)?;
     Ok(row)
@@ -459,12 +550,13 @@ async fn delete_on(
 
     let mut removed_collection_id = None;
     let mut removed_collection_images = Vec::new();
-    if delete_target
-        && let Some(col_id) = collection_id
-        && !collections::is_collection_managed_orm(tx, col_id).await?
-    {
-        removed_collection_images = collections::delete_locked_orm(tx, col_id).await?;
-        removed_collection_id = Some(col_id);
+    if let Some(col_id) = collection_id {
+        if delete_target {
+            removed_collection_images = collections::delete_locked_orm(tx, col_id).await?;
+            removed_collection_id = Some(col_id);
+        } else {
+            collections::set_management(tx, col_id, "manual").await?;
+        }
     }
 
     Ok(DeletedExternalList {
@@ -502,21 +594,6 @@ async fn sync_on(
 }
 
 /// A valid binding can only refer to a global collection with one rule owner.
-async fn lock_list_collection(tx: &DatabaseTransaction, id: i64) -> DbResult<()> {
-    collections::lock_global_collection_orm(tx, id).await?;
-    if crate::entities::smart_collections::Entity::find_by_id(id)
-        .one(tx)
-        .await
-        .map_err(orm_err)?
-        .is_some()
-    {
-        return Err(DbError::Conflict(
-            "Collection is managed by a smart rule".into(),
-        ));
-    }
-    Ok(())
-}
-
 async fn rename_on(
     tx: &DatabaseTransaction,
     id: i64,

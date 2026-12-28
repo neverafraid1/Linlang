@@ -46,13 +46,14 @@ services:
 
   db:
     container_name: linlang-db
-    image: postgres:18-trixie
+    # 新模型要求独立空库。已有部署先阅读 docs/guide/postgresql-19.md。
+    image: postgres:19-trixie
     environment:
       <<: [*common-env, *db-auth]
     volumes:
-      - linlang-postgres18-data:/var/lib/postgresql
+      - linlang-postgres19-data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -70,4 +71,4 @@ services:
 
 volumes:
   linlang-data:
-  linlang-postgres18-data:
+  linlang-postgres19-data:

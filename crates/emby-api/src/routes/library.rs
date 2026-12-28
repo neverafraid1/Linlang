@@ -727,6 +727,8 @@ mod tests {
 
     fn library(id: i64, paths: serde_json::Value) -> LibraryRow {
         LibraryRow {
+            kind: "physical".into(),
+            external_list_id: None,
             id,
             name: "test".into(),
             r#type: "movies".into(),

@@ -205,9 +205,7 @@ async fn seed_artwork(pool: &PgPool, root: &Path, id: i64) {
     }
 }
 
-async fn project_cast(pool: &PgPool, root: &Path, credits: &Value, ids: &[i64]) -> i64 {
-    let first = ids[0];
-    people::materialize_item_credits(pool, first).await.unwrap();
+async fn set_cast_portrait(pool: &PgPool, root: &Path, credits: &Value) -> i64 {
     let key = credits[0]["Id"].as_str().unwrap();
     let portrait = root.join(format!("{key}.png"));
     tokio::fs::write(&portrait, artwork("Primary"))
@@ -216,11 +214,6 @@ async fn project_cast(pool: &PgPool, root: &Path, credits: &Value, ids: &[i64]) 
     people::set_local_image(pool, key, portrait.to_str().unwrap(), "portrait")
         .await
         .unwrap();
-    for &id in ids {
-        people::cache_item_person_projection(pool, id)
-            .await
-            .unwrap();
-    }
     let actor = people::get_by_identity(pool, key).await.unwrap().unwrap();
     actor.id
 }
@@ -242,7 +235,7 @@ fn assert_cast(item: &Value, actor: i64, expected_type: &str) {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn test_client_compat_filmly_artwork_people_and_detail_fields() {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
@@ -259,9 +252,7 @@ async fn test_client_compat_filmly_artwork_people_and_detail_fields() {
     let series_id = show.id;
     let season = &show.seasons[0];
     let [pilot, next] = season.episodes;
-    let mut ids = show.credited_ids();
-    ids.push(movie_id);
-    let actor = project_cast(&pool, root.path(), &credits, &ids).await;
+    let actor = set_cast_portrait(&pool, root.path(), &credits).await;
     make_resumable(&pool, uid, movie_id).await;
     playstate::mark_played(&pool, uid, pilot, Utc::now())
         .await
@@ -376,7 +367,7 @@ async fn local_movie(pool: &PgPool, library: i64, root: &Path, name: &str) -> (i
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn test_client_compat_yamby_tasks_delete_and_season_routes() {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
@@ -509,7 +500,7 @@ async fn test_client_compat_yamby_tasks_delete_and_season_routes() {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn test_client_compat_vidhub_episodes_season_scope_and_playback_flow() {
     let app = TestApp::spawn_with_background_workers().await;
     let pool = test_pool().await;
@@ -522,8 +513,8 @@ async fn test_client_compat_vidhub_episodes_season_scope_and_playback_flow() {
     let a = seed_show(&pool, library, "Series A 黑袍纠察队", 2, &cast_a).await;
     let b = seed_show(&pool, library, "Series B", 1, &cast_b).await;
     let credits_a = a.credited_ids();
-    let actor = project_cast(&pool, root.path(), &cast_a, &credits_a).await;
-    project_cast(&pool, root.path(), &cast_b, &b.credited_ids()).await;
+    let actor = set_cast_portrait(&pool, root.path(), &cast_a).await;
+    set_cast_portrait(&pool, root.path(), &cast_b).await;
 
     let episodes = format!("/emby/Shows/{}/Episodes?UserId={uid}", a.id);
     // The same season number exists in both shows. SeasonId wins even when
@@ -604,7 +595,7 @@ async fn test_client_compat_vidhub_episodes_season_scope_and_playback_flow() {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn test_client_compat_hills_case_insensitivity_blank_params_and_filters() {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;

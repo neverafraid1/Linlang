@@ -13,12 +13,26 @@ pub(in crate::repo) async fn lock_library(
     tx: &DatabaseTransaction,
     id: i64,
 ) -> DbResult<Option<LibraryRow>> {
-    Libraries::find_by_id(id)
+    let Some(model) = Libraries::find_by_id(id)
         .lock_exclusive()
         .one(tx)
         .await
-        .map(|row| row.map(model_to_row))
-        .map_err(orm_err)
+        .map_err(orm_err)?
+    else {
+        return Ok(None);
+    };
+    let mut row = model_to_row(model);
+    if row.kind == "external" {
+        row.external_list_id = external_lists::Entity::find()
+            .select_only()
+            .column(external_lists::Column::Id)
+            .filter(external_lists::Column::TargetLibraryId.eq(id))
+            .into_tuple::<i64>()
+            .one(tx)
+            .await
+            .map_err(orm_err)?;
+    }
+    Ok(Some(row))
 }
 
 fn virtual_policy(library: &LibraryRow) -> DbResult<Option<VirtualLibraryConfig>> {
@@ -75,8 +89,18 @@ pub(super) async fn check_scope(
     {
         return Err(DbError::ValidationError("目标已不是虚拟媒体库".into()));
     }
+    use crate::entities::external_list_sources as sources;
+    if sources::Entity::find()
+        .filter(sources::Column::LibraryId.eq(row.id))
+        .one(tx)
+        .await
+        .map_err(orm_err)?
+        .is_some()
+    {
+        return Err(DbError::Conflict("请先将媒体库从外部榜单来源中移除".into()));
+    }
     let configured = config.as_ref().and_then(|cfg| cfg.external_list_id);
-    if (scope == LibraryDeleteScope::RuleConversion && configured.is_some())
+    if (scope == LibraryDeleteScope::RuleConversion && row.kind == "external")
         || is_managed(tx, row.id, configured).await?
     {
         return Err(DbError::ValidationError(MANAGED.into()));
@@ -138,23 +162,21 @@ async fn delete_rows(tx: &DatabaseTransaction, id: i64) -> DbResult<Vec<String>>
         .column(media_entities::Column::Id)
         .filter(media_entities::Column::LibraryId.eq(id))
         .order_by_asc(media_entities::Column::Id)
+        .lock_exclusive()
         .into_tuple::<i64>()
         .all(tx)
         .await
         .map_err(orm_err)?;
 
-    // Delete library first (cascading media_entities) before deleting polymorphic
-    // `images` rows so the global `media_entities -> images` lock order holds.
+    let mut removed_images = images::delete_owner_image_paths_on(tx, "Library", &[id]).await?;
+    removed_images.extend(images::entity_image_paths_on(tx, &entity_ids).await?);
     Libraries::delete_many()
         .filter(Column::Id.eq(id))
         .exec(tx)
         .await
         .map_err(orm_err)?;
 
-    let mut removed_images = images::delete_owner_image_paths_on(tx, "Library", &[id]).await?;
-    removed_images.extend(images::delete_entity_image_paths_on(tx, &entity_ids).await?);
-
-    Ok(removed_images)
+    images::unreferenced_paths_on(tx, &removed_images).await
 }
 
 #[cfg(test)]
@@ -164,17 +186,10 @@ mod tests {
     use serde_json::json;
 
     fn target() -> LibraryRow {
-        let mut options = json!({});
-        VirtualLibraryConfig::write_into_library_options(
-            &mut options,
-            &VirtualLibraryConfig {
-                mode: VirtualLibraryMode::ExternalList,
-                external_list_id: Some(7),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let options = json!({});
         LibraryRow {
+            kind: "external".into(),
+            external_list_id: Some(7),
             id: 42,
             name: "Top".into(),
             r#type: "movies".into(),
@@ -213,6 +228,8 @@ mod tests {
         assert!(
             !owns_target(
                 &LibraryRow {
+                    kind: "physical".into(),
+                    external_list_id: None,
                     options: json!({}),
                     ..target()
                 },

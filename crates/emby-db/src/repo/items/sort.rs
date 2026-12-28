@@ -18,15 +18,9 @@ impl SortSpec {
     /// Expands this spec into concrete SQL sort terms for `query_items`.
     pub(super) fn sql_terms(
         &self,
-        entity_fast_path: bool,
         has_user_data_join: bool,
         use_pinyin_sort: bool,
     ) -> Vec<SqlSortTerm> {
-        let series_version_id_expr = if entity_fast_path {
-            "media_items.primary_version_id"
-        } else {
-            "version.id"
-        };
         let sort_name_expr = if use_pinyin_sort {
             "COALESCE(NULLIF(media_items.pinyin_sort_name, ''), LOWER(COALESCE(NULLIF(BTRIM(media_items.sort_name), ''), media_items.name)))"
         } else {
@@ -54,16 +48,16 @@ impl SortSpec {
                     clause.direction,
                 )),
                 SortKey::DateLastContentAdded => {
-                    let expr = format!(
+                    let expr = String::from(
                         "CASE \
                             WHEN media_items.type = 'Series' THEN COALESCE(\
-                                (SELECT ep.date_created FROM media_entities ep \
-                                 WHERE ep.series_id = {series_version_id_expr} AND ep.type = 'Episode' \
+                                (SELECT ep.date_created FROM catalog_entries ep \
+                                 WHERE ep.series_entity_id = media_items.id AND ep.type = 'Episode' \
                                  ORDER BY ep.date_created DESC LIMIT 1), \
                                 media_items.date_created) \
                             WHEN media_items.type = 'Season' THEN COALESCE(\
-                                (SELECT ep.date_created FROM media_entities ep \
-                                 WHERE ep.season_id = {series_version_id_expr} AND ep.type = 'Episode' \
+                                (SELECT ep.date_created FROM catalog_entries ep \
+                                 WHERE ep.season_entity_id = media_items.id AND ep.type = 'Episode' \
                                  ORDER BY ep.date_created DESC LIMIT 1), \
                                 media_items.date_created) \
                             ELSE media_items.date_created \
@@ -132,14 +126,10 @@ impl SortSpec {
                 SortKey::SeriesSortName => {
                     let expr = if use_pinyin_sort {
                         "COALESCE((SELECT COALESCE(NULLIF(se.pinyin_sort_name, ''), LOWER(COALESCE(NULLIF(BTRIM(se.sort_name), ''), se.name))) \
-                                   FROM media_versions sv \
-                                   JOIN media_entities se ON se.id = sv.entity_id \
-                                   WHERE sv.id = media_items.series_id), \
+                                   FROM media_entities se WHERE se.id = media_items.series_entity_id), \
                                   COALESCE(NULLIF(media_items.pinyin_sort_name, ''), LOWER(COALESCE(NULLIF(BTRIM(media_items.sort_name), ''), media_items.name))))"
                     } else {
-                        "COALESCE((SELECT se.sort_name FROM media_versions sv \
-                                   JOIN media_entities se ON se.id = sv.entity_id \
-                                   WHERE sv.id = media_items.series_id), media_items.sort_name)"
+                        "COALESCE((SELECT se.sort_name FROM media_entities se WHERE se.id = media_items.series_entity_id), media_items.sort_name)"
                     };
                     terms.push(SqlSortTerm::computed(expr, clause.direction));
                 }
@@ -326,7 +316,7 @@ mod tests {
             ),
             ("Random", "Descending", "RANDOM() ASC"),
         ] {
-            let terms = SortSpec::parse(Some(key), Some(direction)).sql_terms(true, false, false);
+            let terms = SortSpec::parse(Some(key), Some(direction)).sql_terms(false, false);
             let mut select = Query::select();
             select.column(Alias::new("id"));
             terms[0].apply_order_to_select(&mut select, Expr::cust(terms[0].expr.clone()));
@@ -338,12 +328,19 @@ mod tests {
     }
 
     #[test]
+    fn official_rating_orders_by_the_same_numeric_scale_as_policy_checks() {
+        let spec = SortSpec::parse(Some("OfficialRating"), None);
+        let terms = spec.sql_terms(false, false);
+        assert!(terms[0].expr.contains(super::PARENTAL_RATING_VALUE_SQL));
+    }
+
+    #[test]
     fn projected_sort_orders_preserve_directions_and_stable_tiebreaker() {
         let spec = SortSpec::parse(
             Some("DateCreated,PremiereDate"),
             Some("Descending,Ascending"),
         );
-        let terms = spec.sql_terms(true, false, false);
+        let terms = spec.sql_terms(false, false);
         for table in [None, Some(Alias::new("page"))] {
             let prefix = if table.is_some() { "page." } else { "" };
             let mut select = Query::select();

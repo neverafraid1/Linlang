@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::common::{TestApp, empty_media_insert, insert_test_library, test_pool};
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn listing_after_missing_backdrop_returns_compacted_deletion_indices() {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
@@ -109,7 +109,7 @@ async fn primary_row(pool: &sqlx::PgPool, kind: &str, owner: i64) -> ImageRow {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn missing_library_primary_is_pruned_and_replaced_by_placeholder_on_first_get() {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
@@ -400,7 +400,7 @@ async fn assert_genre_and_person_hits(
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn poster_wall_hot_path_enforces_access_tag_caching_variant_304_and_lazy_backfill() {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
@@ -432,7 +432,6 @@ async fn poster_wall_hot_path_enforces_access_tag_caching_variant_304_and_lazy_b
     movie.genres = json!([genre]);
     movie.people = json!([{"Id": identity, "Name": actor, "Type": "Actor"}]);
     let (id, entity, _) = items::insert_with_status(&pool, &movie).await.unwrap();
-    people::materialize_item_credits(&pool, id).await.unwrap();
     upload_primary(&app, &token, id, POSTER).await;
     let row = primary_row(&pool, "Entity", entity).await;
     let tag = &row.tag;
@@ -503,7 +502,7 @@ async fn poster_wall_hot_path_enforces_access_tag_caching_variant_304_and_lazy_b
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn image_target_cache_hits_locally_enforces_acl_and_invalidates_on_mutations() {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;

@@ -1,12 +1,9 @@
 //! Repository for `libraries` table.
 
 mod deletion;
-mod metadata;
 
 pub use deletion::{LibraryDeleteScope, delete, delete_checked};
 pub(super) use deletion::{delete_checked_on, delete_unbound_target, lock_library};
-
-pub(super) use metadata::MetadataTargets;
 
 use crate::error::DbResult;
 use chrono::Utc;
@@ -21,7 +18,7 @@ use crate::{
     DbTransaction,
     entities::{
         collections,
-        libraries::{ActiveModel, Column, Entity as Libraries, Model, Relation},
+        libraries::{ActiveModel, Column, Entity as Libraries, Model},
         media_entities, media_versions,
     },
     models::LibraryRow,
@@ -32,8 +29,31 @@ use crate::{
 pub const SYSTEM_BOXSETS_OPTION_KEY: &str = "LinlangSystemBoxsets";
 const SYSTEM_BOXSETS_ADVISORY_LOCK_KEY: i64 = 781_920_451;
 
+#[derive(sea_orm::FromQueryResult)]
+struct LibrarySnapshot {
+    #[sea_orm(nested)]
+    model: Model,
+    external_list_id: Option<i64>,
+}
+
+fn library_query() -> sea_orm::Select<Libraries> {
+    Libraries::find().column_as(
+        Expr::cust("(SELECT id FROM external_lists WHERE target_library_id=libraries.id)"),
+        "external_list_id",
+    )
+}
+
+fn snapshot_row(snapshot: LibrarySnapshot) -> LibraryRow {
+    LibraryRow {
+        external_list_id: snapshot.external_list_id,
+        ..model_to_row(snapshot.model)
+    }
+}
+
 fn model_to_row(m: Model) -> LibraryRow {
     LibraryRow {
+        kind: m.kind,
+        external_list_id: None,
         id: m.id,
         name: m.name,
         r#type: m.r#type,
@@ -59,12 +79,13 @@ pub fn is_system_boxsets_library(lib: &LibraryRow) -> bool {
 }
 
 pub async fn get_all(pool: &PgPool) -> DbResult<Vec<LibraryRow>> {
-    let rows = Libraries::find()
+    let rows = library_query()
         .order_by_asc(Column::Name)
+        .into_model::<LibrarySnapshot>()
         .all(&orm_db(pool))
         .await
         .map_err(orm_err)?;
-    Ok(rows.into_iter().map(model_to_row).collect())
+    Ok(rows.into_iter().map(snapshot_row).collect())
 }
 
 pub async fn list_ids(pool: &PgPool) -> DbResult<Vec<i64>> {
@@ -163,11 +184,13 @@ pub async fn ensure_system_boxsets_library(pool: &PgPool) -> DbResult<(Option<Li
 }
 
 pub async fn get_by_id(pool: &PgPool, id: i64) -> DbResult<Option<LibraryRow>> {
-    let row = Libraries::find_by_id(id)
+    let row = library_query()
+        .filter(Column::Id.eq(id))
+        .into_model::<LibrarySnapshot>()
         .one(&orm_db(pool))
         .await
         .map_err(orm_err)?;
-    Ok(row.map(model_to_row))
+    Ok(row.map(snapshot_row))
 }
 
 pub async fn insert(
@@ -187,7 +210,23 @@ pub(super) async fn insert_on(
     paths: &JsonValue,
     options: &JsonValue,
 ) -> DbResult<i64> {
+    let rule =
+        emby_core::virtual_library::VirtualLibraryConfig::parse_from_library_options(options)
+            .map_err(|err| crate::DbError::ValidationError(err.to_string()))?;
+    let kind = match rule {
+        None => "physical",
+        Some(rule)
+            if rule.mode == emby_core::virtual_library::VirtualLibraryMode::ExternalList
+                || rule.external_list_id.is_some() =>
+        {
+            return Err(crate::DbError::ValidationError(
+                "Use external list management to create this library".into(),
+            ));
+        }
+        Some(_) => "virtual",
+    };
     let model = ActiveModel {
+        kind: Set(kind.to_owned()),
         name: Set(name.to_owned()),
         r#type: Set(library_type.to_owned()),
         paths: Set(paths.clone()),
@@ -196,6 +235,24 @@ pub(super) async fn insert_on(
     };
     let res = Libraries::insert(model).exec(conn).await.map_err(orm_err)?;
     Ok(res.last_insert_id)
+}
+
+pub(super) async fn create_external(
+    tx: &sea_orm::DatabaseTransaction,
+    name: &str,
+    collection_type: &str,
+) -> DbResult<i64> {
+    let model = ActiveModel {
+        name: Set(name.to_owned()),
+        r#type: Set(collection_type.to_owned()),
+        kind: Set("external".into()),
+        ..Default::default()
+    };
+    Ok(Libraries::insert(model)
+        .exec(tx)
+        .await
+        .map_err(orm_err)?
+        .last_insert_id)
 }
 
 pub async fn update(
@@ -307,15 +364,17 @@ where
     C: ConnectionTrait,
     F: FnOnce(&LibraryRow) -> Result<Option<(Option<JsonValue>, Option<JsonValue>)>, E>,
 {
-    let Some(model) = Libraries::find_by_id(id)
+    let Some(model) = library_query()
+        .filter(Column::Id.eq(id))
         .lock_exclusive()
+        .into_model::<LibrarySnapshot>()
         .one(conn)
         .await
         .map_err(orm_err)?
     else {
         return Ok(None);
     };
-    let row = model_to_row(model);
+    let row = snapshot_row(model);
     let Some((paths, options)) = mutate(&row)? else {
         return Ok(Some(false));
     };
@@ -380,7 +439,14 @@ pub async fn get_options_and_type_for_version(
     Libraries::find()
         .select_only()
         .columns([Column::Options, Column::Type])
-        .join(JoinType::InnerJoin, Relation::MediaVersions.def())
+        .join(
+            JoinType::InnerJoin,
+            media_entities::Relation::Libraries.def().rev(),
+        )
+        .join(
+            JoinType::InnerJoin,
+            media_versions::Relation::MediaEntities.def().rev(),
+        )
         .filter(media_versions::Column::Id.eq(version_id))
         .into_tuple::<(JsonValue, String)>()
         .one(&orm_db(pool))

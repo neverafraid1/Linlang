@@ -1,7 +1,4 @@
-use sea_orm::{
-    DatabaseConnection, DatabaseTransaction,
-    sea_query::{UpdateStatement, extension::postgres::PgExpr},
-};
+use sea_orm::{DatabaseConnection, DatabaseTransaction, sea_query::UpdateStatement};
 
 use super::super::versions::{
     CanonicalResolution, CanonicalResolveOptions, CanonicalVersion, LockedReset,
@@ -34,16 +31,6 @@ async fn sync_canonical_keys_in_tx_orm(
     sync_locked_entities_user_data_keys_orm(tx, &entities, &canonical.key_sync_extra, mode).await
 }
 
-fn provider_ids_value(ids: &JsonValue, replace: bool) -> Expr {
-    if replace {
-        Expr::val(ids.clone())
-    } else {
-        // A malformed stored value must never turn the JSONB merge into an array.
-        Expr::cust("CASE WHEN jsonb_typeof(provider_ids) = 'object' THEN provider_ids ELSE '{}'::jsonb END")
-            .concatenate(ids.clone())
-    }
-}
-
 /// Persist metadata and return the version that remains addressable after
 /// identity resolution. For normal files this is `id`; a duplicate synthetic
 /// Series/Season is collapsed into the canonical hierarchy version.
@@ -71,7 +58,7 @@ async fn update_metadata_with_status(
     row: &MediaItemUpdate,
     abort_if_source_locked: bool,
 ) -> DbResult<MigrationWrite> {
-    let provider_ids_obj = row.provider_ids.as_ref().filter(|v| v.is_object());
+    let provider_ids_obj = row.provider_ids.as_ref();
     let replace_provider_ids = row.replace_provider_ids && provider_ids_obj.is_some();
     let will_sync_key = provider_ids_obj.is_some()
         || row.index_number.is_some()
@@ -104,23 +91,10 @@ async fn update_metadata_with_status(
             }
         };
         let entity_id = canonical.entity_id;
-        let canonical_provider_ids = canonical.provider_ids.as_ref().filter(|v| v.is_object());
-        // When manual Identify redirects a source item onto an already-existing
-        // canonical entity, never overwrite/shrink that target entity's full
-        // provider_ids (and never mutate a locked target entity at all!).
-        let effective_replace_provider_ids =
-            replace_provider_ids && !canonical.redirected_to_existing_entity;
         let preserved_locked_target =
             canonical.redirected_to_existing_entity && canonical.target_is_locked;
         if !preserved_locked_target {
-            write_entity_metadata(
-                &transaction,
-                entity_id,
-                row,
-                canonical_provider_ids,
-                effective_replace_provider_ids,
-            )
-            .await?;
+            write_entity_metadata(&transaction, entity_id, row).await?;
         }
 
         if will_sync_key || canonical.key_sync_extra.has_pending_work() {
@@ -187,8 +161,6 @@ fn metadata_fields(row: &MediaItemUpdate) -> (UpdateStatement, Option<JsonValue>
         }
     }
     for (column, value) in [
-        (EntCol::BackdropImageTags, &row.backdrop_image_tags),
-        (EntCol::People, &row.people),
         (EntCol::Genres, &row.genres),
         (EntCol::Studios, &row.studios),
         (EntCol::Tags, &row.tags),
@@ -199,9 +171,6 @@ fn metadata_fields(row: &MediaItemUpdate) -> (UpdateStatement, Option<JsonValue>
         if let Some(array) = value.as_ref().filter(|v| v.is_array()) {
             update.value(column, array.clone());
         }
-    }
-    if let Some(tags) = row.image_tags.as_ref().filter(|v| v.is_object()) {
-        update.value(EntCol::ImageTags, tags.clone());
     }
     if row.clear_production_year {
         update.value(EntCol::ProductionYear, None::<i32>);
@@ -223,7 +192,7 @@ fn metadata_fields(row: &MediaItemUpdate) -> (UpdateStatement, Option<JsonValue>
         update.value(EntCol::IndexNumber, value);
     }
     if let Some(value) = row.parent_index_number {
-        update.value(EntCol::ParentIndexNumber, value);
+        update.value(EntCol::ObservedSeasonNumber, value);
     }
     if let Some(value) = is_locked {
         update.value(EntCol::IsLocked, value);
@@ -235,8 +204,6 @@ pub(super) async fn write_entity_metadata(
     tx: &DatabaseTransaction,
     entity_id: i64,
     row: &MediaItemUpdate,
-    provider_ids: Option<&JsonValue>,
-    replace: bool,
 ) -> DbResult<()> {
     let current = MediaEntities::find_by_id(entity_id)
         .select_only()
@@ -266,8 +233,8 @@ pub(super) async fn write_entity_metadata(
         row.sort_name.as_deref().or(sort_name.as_deref()),
         &extra_data,
     );
-    if let Some(ids) = provider_ids {
-        update.value(EntCol::ProviderIds, provider_ids_value(ids, replace));
+    if let Some(people) = &row.people {
+        crate::repo::people::replace_credits(tx, entity_id, people).await?;
     }
     update
         .value(EntCol::ExtraData, extra_data)
@@ -328,17 +295,9 @@ pub async fn apply_manual_identification(
         };
 
         let entity_id = canonical.entity_id;
-        let canonical_provider_ids = canonical.provider_ids.as_ref().filter(|v| v.is_object());
-        let effective_replace_provider_ids = !canonical.redirected_to_existing_entity;
-        if !(canonical.redirected_to_existing_entity && canonical.target_is_locked)
-            && let Some(pids) = canonical_provider_ids
-        {
+        if !(canonical.redirected_to_existing_entity && canonical.target_is_locked) {
             let update = Query::update()
                 .table(MediaEntities)
-                .value(
-                    EntCol::ProviderIds,
-                    provider_ids_value(pids, effective_replace_provider_ids),
-                )
                 .value(EntCol::DateModified, Expr::current_timestamp())
                 .and_where(EntCol::Id.eq(entity_id))
                 .take();

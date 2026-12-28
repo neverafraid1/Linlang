@@ -1,4 +1,4 @@
-//! PostgreSQL 18 integration tests for dynamic virtual smart libraries:
+//! PostgreSQL 19 integration tests for dynamic virtual smart libraries:
 //! admin CRUD/templates/preview/guards, rule & episode-penetration filtering,
 //! ACL isolation & per-user watched state, deterministic daily random caps,
 //! and personalized taste recommendations.
@@ -245,7 +245,7 @@ async fn virtual_library_admin_crud_templates_preview_and_guards() {
     assert!(
         list_body["Items"]
             .as_array()
-            .unwrap()
+            .unwrap_or_else(|| panic!("{list_body}"))
             .iter()
             .any(|item| item["Id"].as_str() == Some(vlib_id_str.as_str()))
     );
@@ -1567,7 +1567,7 @@ async fn smart_rule_collection_crud_sync_boxset_visibility_and_mode_switch() {
         .unwrap();
     let listed_sc = admin_list["Items"]
         .as_array()
-        .unwrap()
+        .unwrap_or_else(|| panic!("{admin_list}"))
         .iter()
         .find(|it| it["Id"].as_str() == Some(col_id_str.as_str()))
         .expect("smart collection should appear in /Linlang/VirtualLibraries");
@@ -1885,7 +1885,6 @@ async fn smart_rule_collection_crud_sync_boxset_visibility_and_mode_switch() {
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn ordinary_delete_waits_for_adoption_and_preserves_rule_and_images() {
     use emby_db::repo::collections::{self, DeleteCollectionOutcome};
-    use tokio::time::{Duration, sleep, timeout};
 
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
@@ -1896,8 +1895,8 @@ async fn ordinary_delete_waits_for_adoption_and_preserves_rule_and_images() {
         .unwrap();
     let path = format!("/tmp/{name}.jpg");
     sqlx::query(
-        "INSERT INTO images (owner_type, owner_id, image_type, path, tag)
-         VALUES ('Collection', $1, 'Primary', $2, 'original')",
+        "INSERT INTO images (collection_id, image_type, path, tag)
+         VALUES ($1, 'Primary', $2, 'original')",
     )
     .bind(id)
     .bind(&path)
@@ -1913,25 +1912,11 @@ async fn ordinary_delete_waits_for_adoption_and_preserves_rule_and_images() {
     let request = app.delete_auth(&format!("/Items/{id}"), &token);
     let delete = tokio::spawn(request.send());
     // Wait for the actual lock conflict before publishing the rule.
-    timeout(Duration::from_secs(5), async {
-        loop {
-            let blocked: bool = sqlx::query_scalar(
-                "SELECT EXISTS (
-                    SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))
-                )",
-            )
-            .bind(blocker)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            if blocked {
-                break;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("ordinary deletion must wait for adoption");
+    let mut observer = pool.acquire().await.unwrap();
+    crate::common::wait_for_blocked_query(&mut observer, blocker)
+        .await
+        .unwrap();
+    drop(observer);
     emby_db::repo::smart_collections::upsert_tx(&adoption, id, "mixed", &json!({}), 0, None)
         .await
         .unwrap();
@@ -1944,11 +1929,18 @@ async fn ordinary_delete_waits_for_adoption_and_preserves_rule_and_images() {
             .unwrap()
             .is_some()
     );
-    sqlx::query("DELETE FROM smart_collections WHERE collection_id = $1")
-        .bind(id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    let mut release = pool.begin().await.unwrap();
+    for sql in [
+        "DELETE FROM smart_collections WHERE collection_id = $1",
+        "UPDATE collections SET management='manual' WHERE id=$1",
+    ] {
+        sqlx::query(sql)
+            .bind(id)
+            .execute(&mut *release)
+            .await
+            .unwrap();
+    }
+    release.commit().await.unwrap();
     assert_eq!(
         collections::delete_if_unmanaged(&pool, id).await.unwrap(),
         DeleteCollectionOutcome::Deleted(vec![path])

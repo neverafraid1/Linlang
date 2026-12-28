@@ -130,7 +130,7 @@ where
     let mut handle = tokio::spawn(task_fut);
     let force_abort = async {
         let _ = cancel_rx.changed().await;
-        // A manual cancellation still needs to refresh counts and invalidate
+        // A manual cancellation still needs to invalidate shared read
         // caches. Only shutdown puts a deadline on that cooperative cleanup.
         if *cancel_rx.borrow() == Some(CancelReason::UserRequested) {
             let _ = shutdown_rx.wait_for(|&stopping| stopping).await;

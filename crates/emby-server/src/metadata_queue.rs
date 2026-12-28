@@ -763,7 +763,7 @@ pub(crate) async fn ensure_series_item(
         is_folder: true,
         is_synthetic: true,
         extra_data: parsed_identity,
-        ..MediaItemInsert::empty_json_defaults()
+        ..MediaItemInsert::default()
     };
     let id = emby_db::repo::items::insert(pool, &row).await?;
     Ok(HierarchyItem {
@@ -841,7 +841,7 @@ pub(crate) async fn ensure_season_item(
         is_folder: true,
         is_synthetic: true,
         extra_data: tv_display_names(series_name, &name),
-        ..MediaItemInsert::empty_json_defaults()
+        ..MediaItemInsert::default()
     };
     let id = emby_db::repo::items::insert(pool, &row).await?;
     Ok(HierarchyItem {

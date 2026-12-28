@@ -531,9 +531,15 @@ impl ScanIngestion {
             media_streams: serde_json::Value::Array(external_subtitle_streams),
             // strm 的真实路径/URL 存入强类型 strm_target 列，播放时读取
             strm_target,
-            source_group: movie_folder.map(|context| context.source_group),
+            source_group: match (movie_folder, item_type.as_str()) {
+                (Some(folder), "Movie") => Some(folder.source_group),
+                (None, "Movie" | "Episode") => {
+                    loose_release_group(&discovered.media_path, &file_stem)
+                }
+                _ => None,
+            },
             extra_data,
-            ..MediaItemInsert::empty_json_defaults()
+            ..MediaItemInsert::default()
         };
 
         let (id, entity_id, created_new_entity) = match replace_id {

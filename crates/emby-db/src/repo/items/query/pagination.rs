@@ -4,10 +4,11 @@ use super::{
     effective_item_query_limit, filters,
 };
 use crate::error::DbResult;
+use crate::projections::media_item::Catalog;
 use crate::{
     entities::{
-        collection_items::Entity as CollectionItems, media_entities::Entity as MediaEntities,
-        media_versions::Entity as MediaVersions, user_item_data::Entity as UserItemData,
+        collection_items::Entity as CollectionItems, media_versions::Entity as MediaVersions,
+        user_item_data::Entity as UserItemData,
     },
     models::MediaItemRow,
     orm::{fetch_values, orm_err},
@@ -36,7 +37,7 @@ const VERSION: &str = "_selected_version_id";
 const ENTITY: &str = "_selected_entity_id";
 const PAGE_JOINS: &str = "FROM page
     JOIN media_versions version ON version.id = page._selected_version_id
-    JOIN media_entities media_items ON media_items.id = version.entity_id";
+    JOIN catalog_entries media_items ON media_items.id = version.entity_id";
 
 /// Returns true when the query explicitly restricts results to a non-empty
 /// subset of entity-grouped types (Movie/Series/Season/Episode), has no
@@ -121,7 +122,7 @@ impl QueryPlan<'_> {
 
     fn source(&self) -> SelectStatement {
         let mut select = Query::select();
-        select.from_as(MediaEntities, "media_items");
+        select.from_as(Catalog::Table, "media_items");
         if self.entity {
             select.and_where(Expr::cust("media_items.primary_version_id IS NOT NULL"));
         } else {
@@ -137,7 +138,7 @@ impl QueryPlan<'_> {
                 JoinType::InnerJoin,
                 CollectionItems,
                 "member",
-                Expr::col(("member", "data_key")).equals(("media_items", "user_data_key")),
+                Expr::col(("member", "content_id")).equals(("media_items", "content_id")),
             );
         }
         select
@@ -153,8 +154,8 @@ impl QueryPlan<'_> {
                 Condition::all()
                     .add(Expr::col(("sort_user_data", "user_id")).eq(uid))
                     .add(
-                        Expr::col(("sort_user_data", "data_key"))
-                            .equals(("media_items", "user_data_key")),
+                        Expr::col(("sort_user_data", "content_id"))
+                            .equals(("media_items", "content_id")),
                     ),
             );
         }
@@ -253,7 +254,7 @@ impl QueryPlan<'_> {
                     )
                     .join_as(
                         JoinType::InnerJoin,
-                        MediaEntities,
+                        Catalog::Table,
                         "media_items",
                         Expr::col(("media_items", "id")).equals(("page", ENTITY)),
                     );
@@ -506,7 +507,7 @@ fn collapsed_statement(plan: &QueryPlan<'_>) -> Statement {
         }
     };
     let sql = format!("WITH page AS ({page}) {output} ORDER BY {}", order("page."));
-    // arch-guard: allow-raw-sql(PG18 DISTINCT ON representative ranking before bounded virtual pools and window totals)
+    // arch-guard: allow-raw-sql(PG19 DISTINCT ON representative ranking before bounded virtual pools and window totals)
     Statement::from_sql_and_values(DbBackend::Postgres, sql, values)
 }
 
@@ -542,7 +543,7 @@ fn build_date_played_desc_top_n_query(plan: &QueryPlan<'_>, uid: Uuid, limit: i6
     candidate_columns(&mut candidates, plan, true);
     candidates
         .and_where(
-            Expr::col(("media_items", "user_data_key")).equals(("sort_user_data", "data_key")),
+            Expr::col(("media_items", "content_id")).equals(("sort_user_data", "content_id")),
         )
         .cond_where(filters::build_item_where_condition(plan));
     if q.is_played == Some(true) && folders {
@@ -583,7 +584,7 @@ fn build_date_played_desc_top_n_query(plan: &QueryPlan<'_>, uid: Uuid, limit: i6
           WHERE sort_user_data.user_id = {user} AND sort_user_data.last_played_date IS NOT NULL{flags}
           ORDER BY {inner} OFFSET {offset} LIMIT {limit}
         ) SELECT {cols} {PAGE_JOINS} ORDER BY {outer}");
-    // arch-guard: allow-raw-sql(PG18 CROSS JOIN LATERAL top-N probe over descending playback dates and DISTINCT ON groups)
+    // arch-guard: allow-raw-sql(PG19 CROSS JOIN LATERAL top-N probe over descending playback dates and DISTINCT ON groups)
     Statement::from_sql_and_values(DbBackend::Postgres, sql, values)
 }
 
@@ -622,7 +623,7 @@ async fn try_query_date_played_desc_top_n(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{counts::compact_library_total_type, version_group_sql};
+    use super::super::version_group_sql;
     use super::*;
 
     #[test]
@@ -740,7 +741,7 @@ mod tests {
 
     #[test]
     fn version_group_negates_entity_ids_to_prevent_version_id_collision() {
-        assert_eq!(version_group_sql(true, true, false), "member.data_key");
+        assert_eq!(version_group_sql(true, true, false), "member.content_id");
 
         let collapsed = version_group_sql(false, true, false);
         assert!(collapsed.contains("THEN -media_items.id"));
@@ -775,28 +776,9 @@ mod tests {
     }
 
     #[test]
-    fn compact_library_total_and_non_null_date_created_sort_match_client_browse() {
-        let mut browse = ItemQuery {
-            library_id: Some(168_215),
-            collapse_media_versions: true,
-            item_types: Some(vec!["Movie".into()]),
-            is_folder: None,
-            ..Default::default()
-        };
-        assert_eq!(compact_library_total_type(&browse), Some("Movie"));
-
-        browse.is_folder = Some(false);
-        assert_eq!(compact_library_total_type(&browse), Some("Movie"));
-
-        browse.is_folder = Some(true);
-        assert_eq!(compact_library_total_type(&browse), None);
-
-        browse.is_folder = None;
-        browse.item_types = Some(vec!["Movie".into(), "Series".into()]);
-        assert_eq!(compact_library_total_type(&browse), None);
-
+    fn non_null_date_created_sort_matches_client_browse() {
         let date_created_desc = SortSpec::parse(Some("DateCreated"), Some("Descending"));
-        let terms = date_created_desc.sql_terms(true, false, false);
+        let terms = date_created_desc.sql_terms(false, false);
         assert_eq!(terms.len(), 1);
         let projected = projected_sort_order_parts(&terms, "page.", "_selected_entity_id", "DESC");
         assert_eq!(

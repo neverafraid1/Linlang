@@ -2,7 +2,7 @@
 //! `fs_event_tx` scanner pipeline without triggering accidental cloud full scans.
 
 use std::collections::{HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,6 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
 use crate::mount_guard::configured_library_root_paths;
-use crate::scanner_service::{SharedMountProtection, probe_with_backoff};
 use crate::workers::wait_for_shutdown;
 
 pub(crate) const DIRECTORY_DELETE_DIRECT_LIMIT: usize = 200;
@@ -23,13 +22,6 @@ const PREFETCH_SWEEP_INTERVAL: Duration = Duration::from_secs(300);
 const BRIDGE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_BRIDGE_RETRY_EVENTS: usize = 128;
 const MAX_BRIDGE_RETRY_ATTEMPTS: u8 = 3;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum FileDeleteAction {
-    DeleteMedia(PathBuf),
-    RefreshParent(PathBuf),
-    Ignore,
-}
 
 struct RetryChange {
     change: CloudFsChange,
@@ -42,50 +34,6 @@ pub(crate) fn should_ingest_created_file(path: &Path) -> bool {
         || emby_scanner::formats::is_nfo_file(path)
         || emby_scanner::formats::is_subtitle_file(path)
         || emby_scanner::formats::is_image_file(path)
-}
-
-/// Normalize a CD2 `Create` / `Rename` destination for a specific library's roots:
-/// - Plain directory `Create` is ignored (empty folder; child files emit their own events).
-/// - Directory `Rename` destination is scanned directly (moving a populated folder emits
-///   only one directory-level rename event).
-/// - File created directly inside a library root keeps its **file path** so the
-///   scanner runs a shallow (non-recursive) directory scan instead of walking the
-///   entire library recursively.
-/// - File created inside a nested subdirectory collapses onto its parent directory
-///   so bursts of files (mkv + nfo + srt + jpg) coalesce onto one debounce key.
-pub(crate) fn create_event_target_path_for_roots(
-    path: &Path,
-    is_directory: bool,
-    is_rename_destination: bool,
-    library_roots: &[PathBuf],
-) -> Option<PathBuf> {
-    if is_directory {
-        return is_rename_destination.then(|| path.to_path_buf());
-    }
-    if !should_ingest_created_file(path) {
-        return None;
-    }
-    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return Some(path.to_path_buf());
-    };
-    if library_roots.iter().any(|root| root == parent) {
-        return Some(path.to_path_buf());
-    }
-    Some(parent.to_path_buf())
-}
-
-pub(crate) fn plan_file_delete_action(path: &Path) -> FileDeleteAction {
-    if is_media_file(path) {
-        return FileDeleteAction::DeleteMedia(path.to_path_buf());
-    }
-    if (emby_scanner::formats::is_nfo_file(path)
-        || emby_scanner::formats::is_subtitle_file(path)
-        || emby_scanner::formats::is_image_file(path))
-        && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-    {
-        return FileDeleteAction::RefreshParent(parent.to_path_buf());
-    }
-    FileDeleteAction::Ignore
 }
 
 pub(crate) fn matching_libraries<'a>(
@@ -114,20 +62,13 @@ pub(crate) fn matching_library_ids(libraries: &[LibraryRow], server_path: &Path)
         .collect()
 }
 
-fn rename_source_event(library_id: i64, path: &Path, is_directory: bool) -> Option<FsEvent> {
-    let (path, kind) = if is_directory {
-        (path.to_path_buf(), FsEventKind::Deleted)
-    } else {
-        match plan_file_delete_action(path) {
-            FileDeleteAction::DeleteMedia(path) => (path, FsEventKind::Deleted),
-            FileDeleteAction::RefreshParent(parent) => (parent, FsEventKind::Modified),
-            FileDeleteAction::Ignore => return None,
-        }
-    };
-    Some(FsEvent {
+// Preserve the original event path through debounce. Only the scanner
+// knows whether parent-directory discovery authorizes reconciliation.
+fn delete_event(library_id: i64, path: &Path, is_directory: bool) -> Option<FsEvent> {
+    (is_directory || should_ingest_created_file(path)).then(|| FsEvent {
         library_id: Some(library_id),
-        path,
-        kind,
+        path: path.to_path_buf(),
+        kind: FsEventKind::Deleted,
     })
 }
 
@@ -137,12 +78,16 @@ fn create_event(
     is_directory: bool,
     is_rename_destination: bool,
 ) -> Option<FsEvent> {
-    let roots = configured_library_root_paths(&library.paths);
-    let path =
-        create_event_target_path_for_roots(path, is_directory, is_rename_destination, &roots)?;
-    Some(FsEvent {
+    // An empty directory creation is followed by individual file events.
+    // Moving a populated directory can emit only the directory event.
+    let scan = if is_directory {
+        is_rename_destination
+    } else {
+        should_ingest_created_file(path)
+    };
+    scan.then(|| FsEvent {
         library_id: Some(library.id),
-        path,
+        path: path.to_path_buf(),
         kind: FsEventKind::Created,
     })
 }
@@ -172,7 +117,7 @@ pub(crate) fn plan_rename_events(
             continue;
         }
         if split {
-            events.extend(rename_source_event(lib.id, old_path, false));
+            events.extend(delete_event(lib.id, old_path, false));
             events.extend(create_event(lib, new_path, false, true));
         } else if is_directory
             || should_ingest_created_file(old_path)
@@ -191,7 +136,7 @@ pub(crate) fn plan_rename_events(
     // Process departures before arrivals for moves across library boundaries.
     for lib in &old_libs {
         if !new_ids.contains(&lib.id) {
-            events.extend(rename_source_event(lib.id, old_path, is_directory));
+            events.extend(delete_event(lib.id, old_path, is_directory));
         }
     }
     for lib in &new_libs {
@@ -206,7 +151,6 @@ pub(crate) fn plan_rename_events(
 pub(crate) fn start_clouddrive_bridge(
     app_state: AppState,
     service: Arc<CloudDriveService>,
-    protection: SharedMountProtection,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     let (change_tx, mut change_rx) = mpsc::channel::<CloudFsChange>(512);
@@ -231,12 +175,12 @@ pub(crate) fn start_clouddrive_bridge(
                     service_for_sweep.sweep_stale_prefetch_sessions().await;
                 }
                 _ = retry_interval.tick(), if !retries.is_empty() => {
-                    drain_due_retries(&app_state, &mut retries, &protection).await;
+                    drain_due_retries(&app_state, &mut retries).await;
                 }
                 maybe_change = change_rx.recv() => {
                     match maybe_change {
                         Some(change) => {
-                            if let Err(error) = dispatch_cloud_change(&app_state, &change, &protection).await {
+                            if let Err(error) = dispatch_cloud_change(&app_state, &change).await {
                                 warn!(%error, "Failed dispatching CloudDrive2 change; queuing bounded retry");
                                 enqueue_retry(&mut retries, change, 1);
                             }
@@ -266,11 +210,7 @@ fn enqueue_retry(retries: &mut VecDeque<RetryChange>, change: CloudFsChange, att
     });
 }
 
-async fn drain_due_retries(
-    state: &AppState,
-    retries: &mut VecDeque<RetryChange>,
-    protection: &SharedMountProtection,
-) {
+async fn drain_due_retries(state: &AppState, retries: &mut VecDeque<RetryChange>) {
     let now = Instant::now();
     let mut deferred = VecDeque::new();
     while let Some(item) = retries.pop_front() {
@@ -278,7 +218,7 @@ async fn drain_due_retries(
             deferred.push_back(item);
             continue;
         }
-        if let Err(error) = dispatch_cloud_change(state, &item.change, protection).await {
+        if let Err(error) = dispatch_cloud_change(state, &item.change).await {
             warn!(
                 attempt = item.attempts,
                 %error,
@@ -293,7 +233,6 @@ async fn drain_due_retries(
 async fn dispatch_cloud_change(
     state: &AppState,
     change: &CloudFsChange,
-    protection: &SharedMountProtection,
 ) -> Result<(), emby_db::DbError> {
     let libraries: Vec<LibraryRow> = emby_db::repo::libraries::get_all(&state.db)
         .await?
@@ -316,14 +255,7 @@ async fn dispatch_cloud_change(
         }
         CloudFsChangeKind::Delete => {
             for raw_path in &change.server_paths {
-                handle_delete(
-                    state,
-                    &libraries,
-                    Path::new(raw_path),
-                    change.is_directory,
-                    protection,
-                )
-                .await;
+                handle_delete(state, &libraries, Path::new(raw_path), change.is_directory).await;
             }
         }
         CloudFsChangeKind::Rename => {
@@ -355,24 +287,13 @@ async fn dispatch_cloud_change(
                     {
                         continue;
                     }
-                    if matches!(event.kind, FsEventKind::Modified)
-                        && !cloud_path_exists(&libraries, &event.path, protection).await
-                    {
-                        continue;
-                    }
                     send_fs_event(state, event).await;
                 }
             }
             for raw_path in &change.server_paths {
                 if !paired_old.contains(raw_path.as_str()) {
-                    handle_delete(
-                        state,
-                        &libraries,
-                        Path::new(raw_path),
-                        change.is_directory,
-                        protection,
-                    )
-                    .await;
+                    handle_delete(state, &libraries, Path::new(raw_path), change.is_directory)
+                        .await;
                 }
             }
             for raw_path in &change.new_server_paths {
@@ -408,107 +329,18 @@ async fn handle_create(
     }
 }
 
-async fn cloud_path_exists(
-    libraries: &[LibraryRow],
-    path: &Path,
-    protection: &SharedMountProtection,
-) -> bool {
-    let Some(root) = libraries
-        .iter()
-        .filter(|library| !library.is_virtual())
-        .flat_map(|library| configured_library_root_paths(&library.paths))
-        .filter(|root| path.starts_with(root))
-        .max_by_key(|root| root.components().count())
-    else {
-        return false;
-    };
-    probe_with_backoff(
-        protection,
-        &root,
-        path,
-        crate::mount_guard::probe_path_exists(path),
-    )
-    .await
-    .unwrap_or(false)
-}
-
 async fn handle_delete(
     state: &AppState,
     libraries: &[LibraryRow],
     path: &Path,
     is_directory: bool,
-    protection: &SharedMountProtection,
 ) {
-    let matched = matching_libraries(libraries, path);
-    if matched.is_empty() {
-        return;
-    }
-
-    if is_directory {
-        // Forward a single directory `Deleted` event to the scanner service so
-        // CD2 and native watchers share ONE unified, delete-ratio-protected
-        // directory deletion pipeline.
-        for lib in matched {
-            send_fs_event(
-                state,
-                FsEvent {
-                    library_id: Some(lib.id),
-                    path: path.to_path_buf(),
-                    kind: FsEventKind::Deleted,
-                },
-            )
-            .await;
+    for lib in matching_libraries(libraries, path) {
+        if let Some(event) = delete_event(lib.id, path, is_directory)
+            && (is_directory || !state.indexing.was_recently_deleted_by_app(lib.id, path))
+        {
+            send_fs_event(state, event).await;
         }
-        return;
-    }
-
-    match plan_file_delete_action(path) {
-        FileDeleteAction::DeleteMedia(media_path) => {
-            for lib in matched {
-                if state
-                    .indexing
-                    .was_recently_deleted_by_app(lib.id, &media_path)
-                {
-                    debug!(
-                        library_id = %lib.id,
-                        path = %media_path.display(),
-                        "Silently ignoring CloudDrive2 delete echo for app-deleted file"
-                    );
-                    continue;
-                }
-                send_fs_event(
-                    state,
-                    FsEvent {
-                        library_id: Some(lib.id),
-                        path: media_path.clone(),
-                        kind: FsEventKind::Deleted,
-                    },
-                )
-                .await;
-            }
-        }
-        FileDeleteAction::RefreshParent(parent_dir) => {
-            if cloud_path_exists(libraries, &parent_dir, protection).await {
-                for lib in matched {
-                    let roots = configured_library_root_paths(&lib.paths);
-                    let target = if roots.iter().any(|root| root == &parent_dir) {
-                        path.to_path_buf()
-                    } else {
-                        parent_dir.clone()
-                    };
-                    send_fs_event(
-                        state,
-                        FsEvent {
-                            library_id: Some(lib.id),
-                            path: target,
-                            kind: FsEventKind::Modified,
-                        },
-                    )
-                    .await;
-                }
-            }
-        }
-        FileDeleteAction::Ignore => {}
     }
 }
 
@@ -522,11 +354,14 @@ async fn send_fs_event(state: &AppState, event: FsEvent) {
 mod tests {
     use chrono::Utc;
     use serde_json::json;
+    use std::path::PathBuf;
 
     use super::*;
 
     fn test_library(id: i64, paths: serde_json::Value, realtime: bool) -> LibraryRow {
         LibraryRow {
+            kind: "physical".into(),
+            external_list_id: None,
             id,
             name: "cloud".into(),
             r#type: "movies".into(),
@@ -565,75 +400,30 @@ mod tests {
         assert!(!should_ingest_created_file(Path::new("/m/a.mkv.tmp")));
         assert!(!should_ingest_created_file(Path::new("/m/.DS_Store")));
 
-        assert_eq!(
-            plan_file_delete_action(Path::new("/m/a.mkv")),
-            FileDeleteAction::DeleteMedia(PathBuf::from("/m/a.mkv"))
-        );
-        assert_eq!(
-            plan_file_delete_action(Path::new("/m/sub/a.nfo")),
-            FileDeleteAction::RefreshParent(PathBuf::from("/m/sub"))
-        );
-        assert_eq!(
-            plan_file_delete_action(Path::new("/m/sub/a.tmp")),
-            FileDeleteAction::Ignore
-        );
+        for path in [Path::new("/m/a.mkv"), Path::new("/m/sub/a.nfo")] {
+            let event = delete_event(1, path, false).unwrap();
+            assert_eq!(event.path, path);
+            assert!(matches!(event.kind, FsEventKind::Deleted));
+        }
+        assert!(delete_event(1, Path::new("/m/sub/a.tmp"), false).is_none());
     }
 
     #[test]
-    fn create_event_target_keeps_root_files_distinct_from_library_root_and_ignores_created_dirs() {
-        let roots = vec![PathBuf::from("/media/Movies"), PathBuf::from("/media/TV")];
-
-        // File in subdirectory collapses to its subdirectory.
-        assert_eq!(
-            create_event_target_path_for_roots(
-                Path::new("/media/TV/Show/Season 01/S01E01.mkv"),
-                false,
-                false,
-                &roots,
-            ),
-            Some(PathBuf::from("/media/TV/Show/Season 01"))
-        );
-        // File directly inside a library root MUST keep its file path (not collapse to `/media/Movies`)
-        // so incremental scan runs a shallow root scan instead of a full recursive library scan!
-        assert_eq!(
-            create_event_target_path_for_roots(
-                Path::new("/media/Movies/LooseMovie.mkv"),
-                false,
-                false,
-                &roots,
-            ),
-            Some(PathBuf::from("/media/Movies/LooseMovie.mkv"))
-        );
-        // Junk file ignored.
-        assert_eq!(
-            create_event_target_path_for_roots(
-                Path::new("/media/TV/Show/Season 01/S01E01.tmp"),
-                false,
-                false,
-                &roots,
-            ),
-            None
-        );
-        // Empty new directory Create is ignored.
-        assert_eq!(
-            create_event_target_path_for_roots(
-                Path::new("/media/Movies/Inception (2010)"),
-                true,
-                false,
-                &roots,
-            ),
-            None
-        );
-        // Directory Rename/Move into library scans the moved directory directly.
-        assert_eq!(
-            create_event_target_path_for_roots(
-                Path::new("/media/Movies/Inception (2010)"),
-                true,
-                true,
-                &roots,
-            ),
-            Some(PathBuf::from("/media/Movies/Inception (2010)"))
-        );
+    fn create_events_preserve_file_paths_and_only_scan_moved_directories() {
+        let library = test_library(1, json!(["/media/Movies", "/media/TV"]), false);
+        for path in [
+            Path::new("/media/TV/Show/Season 01/S01E01.mkv"),
+            Path::new("/media/Movies/LooseMovie.mkv"),
+        ] {
+            assert_eq!(
+                create_event(&library, path, false, false).unwrap().path,
+                path
+            );
+        }
+        assert!(create_event(&library, Path::new("/media/TV/a.tmp"), false, false).is_none());
+        let dir = Path::new("/media/Movies/Inception (2010)");
+        assert!(create_event(&library, dir, true, false).is_none());
+        assert_eq!(create_event(&library, dir, true, true).unwrap().path, dir);
     }
 
     #[test]
@@ -722,13 +512,13 @@ mod tests {
             panic!("unexpected rename events {events:?}");
         };
         assert_eq!(refresh.library_id, Some(30));
-        assert!(matches!(refresh.kind, FsEventKind::Modified));
-        assert_eq!(refresh.path, Path::new("/media/old"));
+        assert!(matches!(refresh.kind, FsEventKind::Deleted));
+        assert_eq!(refresh.path, old);
         assert_eq!(create.library_id, Some(30));
         assert!(matches!(create.kind, FsEventKind::Created));
-        assert_eq!(create.path, Path::new("/media/new"));
+        assert_eq!(create.path, new);
         assert_eq!(departed.library_id, Some(20));
-        assert!(matches!(departed.kind, FsEventKind::Modified));
+        assert!(matches!(departed.kind, FsEventKind::Deleted));
         assert_eq!(departed.path, refresh.path);
         assert_eq!(acquired.library_id, Some(10));
         assert!(matches!(acquired.kind, FsEventKind::Created));
@@ -758,7 +548,7 @@ mod tests {
             to_bak[0].kind
         );
 
-        // Media -> sidecar (.nfo): must emit Deleted for old media + Created for sidecar parent.
+        // Media -> sidecar (.nfo): must emit Deleted for old media + Created for sidecar.
         let to_nfo = plan_rename_events(
             &libs,
             Path::new("/media/Movies/Inception/Inception.mkv"),
@@ -770,7 +560,8 @@ mod tests {
                 && e.path == Path::new("/media/Movies/Inception/Inception.mkv")
         }));
         assert!(to_nfo.iter().any(|e| {
-            matches!(e.kind, FsEventKind::Created) && e.path == Path::new("/media/Movies/Inception")
+            matches!(e.kind, FsEventKind::Created)
+                && e.path == Path::new("/media/Movies/Inception/Inception.nfo")
         }));
     }
 }

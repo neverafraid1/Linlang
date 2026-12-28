@@ -13,7 +13,6 @@ use crate::{
         media_versions::{Column as VerCol, Entity as MediaVersions},
     },
     orm::{col_in_scope, fetch_optional, orm_err},
-    repo::images,
 };
 
 pub(super) async fn delete_empty_presentations(
@@ -42,7 +41,7 @@ pub(super) async fn delete_empty_presentations(
 pub(super) async fn delete_empty_entities(
     tx: &DatabaseTransaction,
     ids: Vec<i64>,
-) -> DbResult<Vec<(i64, String)>> {
+) -> DbResult<Vec<(i64, i64)>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -55,7 +54,7 @@ pub(super) async fn delete_empty_entities(
         .from_table(MediaEntities)
         .and_where(col_in_scope(EntCol::Id, ids))
         .and_where(Expr::not_exists(members))
-        .returning(Query::returning().columns([EntCol::Id, EntCol::UserDataKey]))
+        .returning(Query::returning().columns([EntCol::Id, EntCol::ContentId]))
         .take();
     tx.query_all(&delete)
         .await
@@ -69,10 +68,10 @@ pub(super) async fn delete_empty_entities(
 pub(super) async fn delete_entity_if_unused(
     tx: &DatabaseTransaction,
     entity_id: i64,
-) -> DbResult<Option<String>> {
+) -> DbResult<Option<i64>> {
     #[derive(FromQueryResult)]
     struct Removed {
-        user_data_key: String,
+        content_id: i64,
     }
 
     // arch-guard: allow-raw-sql(Conditional DELETE RETURNING yields the absorbed key only when the last version moved)
@@ -81,12 +80,11 @@ pub(super) async fn delete_entity_if_unused(
         "DELETE FROM media_entities AS e
           WHERE e.id = $1 AND NOT EXISTS (
               SELECT 1 FROM media_versions AS v WHERE v.entity_id = e.id
-          ) RETURNING e.user_data_key",
+          ) RETURNING e.content_id",
         [entity_id.into()],
     );
     let Some(removed) = fetch_optional::<Removed>(tx, stmt).await? else {
         return Ok(None);
     };
-    images::delete_entity_image_paths_on(tx, &[entity_id]).await?;
-    Ok(Some(removed.user_data_key))
+    Ok(Some(removed.content_id))
 }

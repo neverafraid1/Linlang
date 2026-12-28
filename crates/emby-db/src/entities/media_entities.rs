@@ -5,7 +5,7 @@ use sea_orm::entity::prelude::*;
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "media_entities")]
 pub struct Model {
-    #[sea_orm(primary_key, unique_key = "media_entities_id_library_unique")]
+    #[sea_orm(primary_key, unique_key = "media_entities_id_type_key")]
     pub id: i64,
     #[sea_orm(column_type = "Text", nullable, unique)]
     pub guid: Option<String>,
@@ -19,13 +19,10 @@ pub struct Model {
     pub original_title: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub sort_name: Option<String>,
-    #[sea_orm(column_type = "Text")]
+    #[sea_orm(column_type = "Text", unique_key = "media_entities_id_type_key")]
     pub r#type: String,
-    pub parent_id: Option<i64>,
-    pub series_id: Option<i64>,
-    pub season_id: Option<i64>,
     pub index_number: Option<i32>,
-    pub parent_index_number: Option<i32>,
+    pub observed_season_number: Option<i32>,
     pub production_year: Option<i32>,
     #[sea_orm(column_type = "Float", nullable)]
     pub community_rating: Option<f32>,
@@ -40,14 +37,6 @@ pub struct Model {
     pub overview: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub tagline: Option<String>,
-    #[sea_orm(column_type = "JsonBinary")]
-    pub provider_ids: Json,
-    #[sea_orm(column_type = "JsonBinary")]
-    pub image_tags: Json,
-    #[sea_orm(column_type = "JsonBinary")]
-    pub backdrop_image_tags: Json,
-    #[sea_orm(column_type = "JsonBinary")]
-    pub people: Json,
     #[sea_orm(column_type = "JsonBinary")]
     pub genres: Json,
     #[sea_orm(column_type = "JsonBinary")]
@@ -72,36 +61,63 @@ pub struct Model {
     pub tmdb_collection_id: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub tmdb_collection_name: Option<String>,
-    #[sea_orm(column_type = "Text")]
-    pub user_data_key: String,
     #[sea_orm(column_type = "Text", nullable)]
     pub scrape_status: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub scrape_error: Option<String>,
     pub scrape_attempted_at: Option<DateTimeWithTimeZone>,
     pub scrape_next_retry_at: Option<DateTimeWithTimeZone>,
+    pub content_id: i64,
+    pub tv_parent_id: Option<i64>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub tv_parent_type: Option<String>,
+    pub browse_parent_id: Option<i64>,
+    #[sea_orm(column_type = "Text")]
+    pub library_kind: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
     #[sea_orm(
+        belongs_to = "super::content_identities::Entity",
+        from = "(Column::ContentId, Column::Type)",
+        to = "(super::content_identities::Column::Id, super::content_identities::Column::Type)",
+        on_update = "NoAction",
+        on_delete = "Restrict"
+    )]
+    ContentIdentities,
+    #[sea_orm(has_many = "super::external_list_pins::Entity")]
+    ExternalListPins,
+    #[sea_orm(has_many = "super::images::Entity")]
+    Images,
+    #[sea_orm(
         belongs_to = "super::libraries::Entity",
-        from = "Column::LibraryId",
-        to = "super::libraries::Column::Id",
+        from = "(Column::LibraryId, Column::LibraryKind)",
+        to = "(super::libraries::Column::Id, super::libraries::Column::Kind)",
         on_update = "NoAction",
         on_delete = "Cascade"
     )]
     Libraries,
-    #[sea_orm(has_many = "super::media_presentations::Entity")]
-    MediaPresentations,
     #[sea_orm(
-        belongs_to = "super::media_versions::Entity",
-        from = "Column::ParentId",
-        to = "super::media_versions::Column::Id",
+        belongs_to = "Entity",
+        from = "(Column::BrowseParentId, Column::LibraryId)",
+        to = "(Column::Id, Column::LibraryId)",
         on_update = "NoAction",
         on_delete = "SetNull"
     )]
-    MediaVersions4,
+    SelfRef2,
+    #[sea_orm(
+        belongs_to = "Entity",
+        from = "(Column::TvParentId, Column::LibraryId, Column::TvParentType)",
+        to = "(Column::Id, Column::LibraryId, Column::Type)",
+        on_update = "NoAction",
+        on_delete = "NoAction"
+    )]
+    SelfRef1,
+    #[sea_orm(has_many = "super::media_entity_provider_ids::Entity")]
+    MediaEntityProviderIds,
+    #[sea_orm(has_many = "super::media_presentations::Entity")]
+    MediaPresentations,
     #[sea_orm(
         belongs_to = "super::media_versions::Entity",
         from = "(Column::Id, Column::PrimaryVersionId)",
@@ -109,30 +125,42 @@ pub enum Relation {
         on_update = "NoAction",
         on_delete = "NoAction"
     )]
-    MediaVersions3,
-    #[sea_orm(
-        belongs_to = "super::media_versions::Entity",
-        from = "Column::SeasonId",
-        to = "super::media_versions::Column::Id",
-        on_update = "NoAction",
-        on_delete = "SetNull"
-    )]
-    MediaVersions2,
-    #[sea_orm(
-        belongs_to = "super::media_versions::Entity",
-        from = "Column::SeriesId",
-        to = "super::media_versions::Column::Id",
-        on_update = "NoAction",
-        on_delete = "SetNull"
-    )]
-    MediaVersions1,
+    MediaVersions,
     #[sea_orm(has_many = "super::person_credits::Entity")]
     PersonCredits,
+    #[sea_orm(has_many = "super::remote_episode_catalog::Entity")]
+    RemoteEpisodeCatalog,
+    #[sea_orm(has_many = "super::user_series_track_selections::Entity")]
+    UserSeriesTrackSelections,
+}
+
+impl Related<super::content_identities::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::ContentIdentities.def()
+    }
+}
+
+impl Related<super::external_list_pins::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::ExternalListPins.def()
+    }
+}
+
+impl Related<super::images::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::Images.def()
+    }
 }
 
 impl Related<super::libraries::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::Libraries.def()
+    }
+}
+
+impl Related<super::media_entity_provider_ids::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::MediaEntityProviderIds.def()
     }
 }
 
@@ -142,9 +170,49 @@ impl Related<super::media_presentations::Entity> for Entity {
     }
 }
 
+impl Related<super::media_versions::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::MediaVersions.def()
+    }
+}
+
 impl Related<super::person_credits::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::PersonCredits.def()
+    }
+}
+
+impl Related<super::remote_episode_catalog::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::RemoteEpisodeCatalog.def()
+    }
+}
+
+impl Related<super::user_series_track_selections::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::UserSeriesTrackSelections.def()
+    }
+}
+
+impl Related<super::external_lists::Entity> for Entity {
+    fn to() -> RelationDef {
+        super::external_list_pins::Relation::ExternalLists.def()
+    }
+    fn via() -> Option<RelationDef> {
+        Some(
+            super::external_list_pins::Relation::MediaEntities
+                .def()
+                .rev(),
+        )
+    }
+}
+
+impl Related<super::people::Entity> for Entity {
+    fn to() -> RelationDef {
+        super::person_credits::Relation::People.def()
+    }
+    fn via() -> Option<RelationDef> {
+        Some(super::person_credits::Relation::MediaEntities.def().rev())
     }
 }
 

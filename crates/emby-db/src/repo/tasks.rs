@@ -1023,7 +1023,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires disposable PostgreSQL 18"]
+    #[ignore = "requires disposable PostgreSQL"]
     async fn task_definition_upsert_preserves_user_trigger_and_runtime_state() -> TestResult {
         let _guard = TASK_TESTS.read().await;
         let pool = crate::pool::migrated_test_pool(4).await?;
@@ -1078,7 +1078,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires disposable PostgreSQL 18"]
+    #[ignore = "requires disposable PostgreSQL"]
     async fn start_returning_run_tx_respects_commit_rollback_and_task_state() -> TestResult {
         let _guard = TASK_TESTS.read().await;
         let pool = crate::pool::migrated_test_pool(4).await?;
@@ -1116,7 +1116,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires disposable PostgreSQL 18"]
+    #[ignore = "requires disposable PostgreSQL"]
     async fn task_claim_transaction_rollback_leaves_due_rows_idle() -> TestResult {
         let _guard = TASK_TESTS.read().await;
         let pool = crate::pool::migrated_test_pool(4).await?;
@@ -1195,7 +1195,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires disposable PostgreSQL 18"]
+    #[ignore = "requires disposable PostgreSQL"]
     async fn task_finish_for_run_rejects_stale_run_identity_after_restart() -> TestResult {
         let _guard = TASK_TESTS.write().await;
         let pool = crate::pool::migrated_test_pool(4).await?;
@@ -1282,7 +1282,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires disposable PostgreSQL 18"]
+    #[ignore = "requires disposable PostgreSQL"]
     async fn finish_nowait_returns_lock_not_available_without_blocking() -> TestResult {
         async fn assert_lock_unavailable(
             attempt: impl Future<Output = DbResult<Option<TaskCompletion>>>,
@@ -1347,7 +1347,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires disposable PostgreSQL 18"]
+    #[ignore = "requires disposable PostgreSQL"]
     async fn task_finish_uses_latest_locked_trigger_and_clears_runtime_fields() -> TestResult {
         let _guard = TASK_TESTS.read().await;
         let pool = crate::pool::migrated_test_pool(4).await?;
@@ -1409,34 +1409,36 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires disposable PostgreSQL 18"]
+    #[ignore = "requires disposable PostgreSQL"]
     async fn request_cancel_rejects_active_rows_without_run_identity() -> TestResult {
         let _guard = TASK_TESTS.read().await;
         let pool = crate::pool::migrated_test_pool(4).await?;
         for state in ["Running", "Cancelling"] {
-            let (id, key) = insert_task(&pool, empty_schedule(), None).await?;
-            ScheduledTasks::update_many()
+            let (id, _) = insert_task(&pool, empty_schedule(), None).await?;
+            let rejected = ScheduledTasks::update_many()
                 .col_expr(Column::State, Expr::val(state))
                 .filter(Column::Id.eq(id))
                 .exec(&orm_db(&pool))
-                .await?;
-            let result = request_cancel_returning_run(&pool, id).await;
+                .await
+                .map_err(orm_err);
+            let Err(error) = rejected else {
+                return Err("stored active row without run identity".into());
+            };
+            assert_eq!(error.sqlstate_code().as_deref(), Some("23514"));
+            assert_eq!(
+                request_cancel_returning_run(&pool, id).await?,
+                CancelTaskRunResult::NotRunning
+            );
             let row = task_row(&pool, id).await?;
             delete_tasks(&pool, &[id]).await?;
-            assert!(matches!(
-                result,
-                Err(DbError::InternalError(message))
-                    if message.contains(id) && message.contains(key) && message.contains(state)
-                        && message.contains("NULL started_at")
-            ));
-            assert_eq!(row.state, state);
+            assert_eq!(row.state, "Idle");
             assert_eq!(row.started_at, None);
         }
         Ok(())
     }
 
     #[tokio::test]
-    #[ignore = "requires disposable PostgreSQL 18"]
+    #[ignore = "requires disposable PostgreSQL"]
     async fn request_cancel_returning_run_identifies_first_and_repeated_stops() -> TestResult {
         let _guard = TASK_TESTS.read().await;
         let pool = crate::pool::migrated_test_pool(4).await?;
@@ -1470,7 +1472,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires disposable PostgreSQL 18"]
+    #[ignore = "requires disposable PostgreSQL"]
     async fn forced_shutdown_settlement_preserves_error_over_late_cancelling_state() -> TestResult {
         let _guard = TASK_TESTS.read().await;
         let pool = crate::pool::migrated_test_pool(4).await?;
@@ -1501,7 +1503,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires disposable PostgreSQL 18"]
+    #[ignore = "requires disposable PostgreSQL"]
     async fn worker_unavailable_settlement_preserves_a_committed_user_stop() -> TestResult {
         let _guard = TASK_TESTS.read().await;
         let pool = crate::pool::migrated_test_pool(4).await?;
@@ -1541,7 +1543,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires disposable PostgreSQL 18"]
+    #[ignore = "requires disposable PostgreSQL"]
     async fn task_finish_observes_cancelling_before_worker_error() -> TestResult {
         let _guard = TASK_TESTS.read().await;
         let pool = crate::pool::migrated_test_pool(4).await?;
@@ -1582,7 +1584,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires disposable PostgreSQL 18"]
+    #[ignore = "requires disposable PostgreSQL"]
     async fn task_replace_matching_schedule_preserves_custom_and_running_next() -> TestResult {
         let _guard = TASK_TESTS.read().await;
         let pool = crate::pool::migrated_test_pool(4).await?;
@@ -1612,6 +1614,7 @@ mod tests {
 
         ScheduledTasks::update_many()
             .col_expr(Column::State, Expr::val("Running"))
+            .col_expr(Column::StartedAt, Expr::val(now))
             .filter(Column::Id.eq(id))
             .exec(tx.conn())
             .await?;
@@ -1626,7 +1629,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires disposable PostgreSQL 18"]
+    #[ignore = "requires disposable PostgreSQL"]
     async fn task_startup_recovery_and_initial_run_callbacks() -> TestResult {
         fn custom_next(triggers: &Value, end: DateTime<Utc>) -> Option<DateTime<Utc>> {
             test_next_run(triggers, end + Duration::minutes(17))

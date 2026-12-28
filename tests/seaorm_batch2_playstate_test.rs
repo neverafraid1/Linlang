@@ -1,4 +1,4 @@
-//! SeaORM Batch 2 Task 4 (`playstate`) PostgreSQL 18 integration regressions.
+//! SeaORM Batch 2 Task 4 (`playstate`) PostgreSQL 19 integration regressions.
 
 use crate::common::{
     empty_media_insert, insert_test_library, test_pool_with_size, unique_tmdb_id,
@@ -30,9 +30,9 @@ async fn mixed_playstate_batch_waits_for_user_delete_before_upsert() -> anyhow::
         item.path = Some(format!("/media/{name}-{suffix}.mkv"));
         versions.push(items::insert(&pool, &item).await?);
     }
-    // The first key in COLLATE "C" order must update a row. Only the second
+    // The first content ID in numeric order must update a row. Only the second
     // insert would otherwise trigger the FK check on the locked user.
-    let keys = items::user_data_keys_for_versions(&pool, &versions).await?;
+    let keys = items::content_ids_for_versions(&pool, &versions).await?;
     versions.sort_by(|a, b| keys[a].cmp(&keys[b]));
     assert_ne!(keys[&versions[0]], keys[&versions[1]]);
     playstate::mark_unplayed(&pool, user, versions[0]).await?;
@@ -50,8 +50,8 @@ async fn mixed_playstate_batch_waits_for_user_delete_before_upsert() -> anyhow::
             playstate::mark_played_many(&pool, user, &versions, Utc::now()),
             async {
                 let (_, query) = wait_for_blocked_query(&mut gate, deleter).await?;
-                let unlocked: Vec<String> = sqlx::query_scalar(
-                    "SELECT data_key FROM user_item_data WHERE user_id = $1 FOR UPDATE SKIP LOCKED",
+                let unlocked: Vec<i64> = sqlx::query_scalar(
+                    "SELECT content_id FROM user_item_data WHERE user_id = $1 FOR UPDATE SKIP LOCKED",
                 )
                 .bind(user)
                 .fetch_all(&mut *gate)
@@ -69,7 +69,7 @@ async fn mixed_playstate_batch_waits_for_user_delete_before_upsert() -> anyhow::
         query.contains("users") && query.contains("FOR KEY SHARE"),
         "{query}"
     );
-    assert_eq!(unlocked, [keys[&versions[0]].clone()]);
+    assert_eq!(unlocked, [keys[&versions[0]]]);
     assert!(users::get_by_id(&pool, user).await?.is_none());
     playstate::mark_unplayed_many(&pool, user, &versions).await?;
     assert!(
@@ -343,16 +343,26 @@ async fn playstate_heartbeat_guard_unplayed_import_protection_and_resume_index()
     item.path = Some(format!("/media/{name}.mkv"));
     item.media_streams = json!([{"Type": "Video"}]);
     item.media_sources = json!([{"RunTimeTicks": 900}]);
-    item.image_tags = json!({"Primary": "poster"});
-    item.backdrop_image_tags = json!(["backdrop"]);
     item.extra_data = json!({"entity": true});
     item.official_rating = Some("R".into());
     let movie = items::insert(&pool, &item).await.unwrap();
+    crate::common::set_artwork(
+        &pool,
+        movie,
+        &[("Primary", "poster"), ("Backdrop", "backdrop")],
+    )
+    .await;
     item.library_id = second;
     item.path = Some(format!("/media/{name}-copy.mkv"));
     item.official_rating = Some("PG".into());
     item.tags = json!(["Family"]);
     let copy = items::insert(&pool, &item).await.unwrap();
+    crate::common::set_artwork(
+        &pool,
+        copy,
+        &[("Primary", "poster"), ("Backdrop", "backdrop")],
+    )
+    .await;
     sqlx::query("UPDATE media_versions SET extra_data = $2 WHERE id = $1")
         .bind(movie)
         .bind(json!({"version": true}))
@@ -396,8 +406,8 @@ async fn playstate_heartbeat_guard_unplayed_import_protection_and_resume_index()
     assert_eq!(row.media_sources, json!([]));
     assert_eq!(row.media_source_run_time_ticks, Some(900));
     assert_eq!(row.provider_ids, item.provider_ids);
-    assert_eq!(row.image_tags, item.image_tags);
-    assert_eq!(row.backdrop_image_tags, item.backdrop_image_tags);
+    assert_eq!(row.image_tags, json!({"Primary":"poster"}));
+    assert_eq!(row.backdrop_image_tags, json!(["backdrop"]));
     assert_eq!(row.extra_data, json!({"entity": true, "version": true}));
     assert_eq!(
         playstate::count_resume_items(

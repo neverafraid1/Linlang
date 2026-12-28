@@ -504,7 +504,7 @@ fn capped_eligible_items_truncate_backing_collection_to_top_max_items_window() {
         target_collection_id: Some(99),
         show_missing_items: false,
         collection_type: "movies".to_owned(),
-        source_library_ids: vec![],
+        source_library_ids: None,
         pinned_item_ids: vec![],
         max_items: Some(2),
         auto_refresh_hours: 24,

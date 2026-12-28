@@ -14,7 +14,7 @@ use crate::orm::{orm_err, truncate_to_micros};
 #[derive(Debug, Clone)]
 pub struct RemoteWatchedUpdate {
     pub version_id: i64,
-    pub expected_user_data_key: String,
+    pub expected_content_id: i64,
     pub watched_at: Option<DateTime<Utc>>,
     pub plays: i32,
 }
@@ -22,7 +22,7 @@ pub struct RemoteWatchedUpdate {
 #[derive(Debug, Clone)]
 pub struct RemoteResumeUpdate {
     pub version_id: i64,
-    pub expected_user_data_key: String,
+    pub expected_content_id: i64,
     pub position_ticks: i64,
     pub paused_at: DateTime<Utc>,
 }
@@ -30,14 +30,14 @@ pub struct RemoteResumeUpdate {
 #[derive(Debug, Clone)]
 pub struct RemoteUnwatchedUpdate {
     pub version_id: i64,
-    pub expected_user_data_key: String,
+    pub expected_content_id: i64,
     pub observed_updated_at: Option<DateTime<Utc>>,
     pub observed_last_played_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Serialize)]
 struct WatchedBatchItem {
-    data_key: String,
+    content_id: i64,
     watched_at: Option<DateTime<Utc>>,
     plays: i32,
 }
@@ -47,12 +47,12 @@ pub(in crate::repo) async fn watched_tx(
     user_id: Uuid,
     updates: Vec<&RemoteWatchedUpdate>,
 ) -> DbResult<usize> {
-    // Collapse by ascending `data_key` (UTF-8 byte order == PostgreSQL COLLATE "C").
-    let mut by_key: BTreeMap<String, (Option<DateTime<Utc>>, i32)> = BTreeMap::new();
+    // Collapse by ascending `content_id`.
+    let mut by_key: BTreeMap<i64, (Option<DateTime<Utc>>, i32)> = BTreeMap::new();
     for update in updates {
         let plays = std::cmp::Ord::max(update.plays, 1);
         by_key
-            .entry(update.expected_user_data_key.clone())
+            .entry(update.expected_content_id)
             .and_modify(|(existing_at, existing_plays)| {
                 if update.watched_at > *existing_at {
                     *existing_at = update.watched_at;
@@ -67,8 +67,8 @@ pub(in crate::repo) async fn watched_tx(
 
     let items: Vec<WatchedBatchItem> = by_key
         .into_iter()
-        .map(|(data_key, (watched_at, plays))| WatchedBatchItem {
-            data_key,
+        .map(|(content_id, (watched_at, plays))| WatchedBatchItem {
+            content_id,
             watched_at: watched_at.map(truncate_to_micros),
             plays,
         })
@@ -78,19 +78,19 @@ pub(in crate::repo) async fn watched_tx(
 
     // A direct zero-count edit may retain a last_played_date. Both local
     // timestamps are lower bounds for a watch that could supersede a reset.
-    // arch-guard: allow-raw-sql(PG18 jsonb_to_recordset batch upsert with COLLATE "C" lock ordering and conditional GREATEST state merge on user_item_data)
+    // arch-guard: allow-raw-sql(PG19 jsonb_to_recordset batch upsert with content ID lock ordering and conditional GREATEST state merge on user_item_data)
     let result = tx
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             r#"INSERT INTO user_item_data AS u (
-                    user_id, data_key, playback_position_ticks, played, play_count,
+                    user_id, content_id, playback_position_ticks, played, play_count,
                     last_played_date, playback_position_updated_at, hide_from_resume
                )
-               SELECT $1, d.data_key, 0, TRUE, d.plays, d.watched_at, d.watched_at, FALSE
+               SELECT $1, d.content_id, 0, TRUE, d.plays, d.watched_at, d.watched_at, FALSE
                FROM jsonb_to_recordset($2::jsonb)
-                    AS d(data_key text, watched_at timestamptz, plays int4)
-               ORDER BY d.data_key COLLATE "C"
-               ON CONFLICT (user_id, data_key) DO UPDATE SET
+                    AS d(content_id bigint, watched_at timestamptz, plays int4)
+               ORDER BY d.content_id
+               ON CONFLICT (user_id, content_id) DO UPDATE SET
                    played = CASE
                        WHEN u.playback_position_ticks > 0
                         AND GREATEST(u.playback_position_updated_at, u.last_played_date)
@@ -135,8 +135,8 @@ pub(in crate::repo) async fn watched_tx(
 }
 
 #[derive(Serialize)]
-struct UnwatchedBatchItem<'a> {
-    data_key: &'a str,
+struct UnwatchedBatchItem {
+    content_id: i64,
     observed_updated_at: Option<DateTime<Utc>>,
     observed_last_played_at: Option<DateTime<Utc>>,
 }
@@ -150,15 +150,11 @@ pub(in crate::repo) async fn unwatched_tx(
         return Ok(0);
     }
 
-    updates.sort_by(|a, b| {
-        a.expected_user_data_key
-            .as_bytes()
-            .cmp(b.expected_user_data_key.as_bytes())
-    });
-    let items: Vec<UnwatchedBatchItem<'_>> = updates
+    updates.sort_by_key(|u| u.expected_content_id);
+    let items: Vec<UnwatchedBatchItem> = updates
         .into_iter()
         .map(|u| UnwatchedBatchItem {
-            data_key: u.expected_user_data_key.as_str(),
+            content_id: u.expected_content_id,
             observed_updated_at: u.observed_updated_at.map(truncate_to_micros),
             observed_last_played_at: u.observed_last_played_at.map(truncate_to_micros),
         })
@@ -168,24 +164,24 @@ pub(in crate::repo) async fn unwatched_tx(
 
     // Lock in canonical key order, then compare against the pre-fetch snapshot.
     // A local rewatch can advance either timestamp independently.
-    // arch-guard: allow-raw-sql(PG18 jsonb_to_recordset FOR UPDATE OF u lock-ordered CTE conditional unwatched reversal)
+    // arch-guard: allow-raw-sql(PG19 jsonb_to_recordset FOR UPDATE OF u lock-ordered CTE conditional unwatched reversal)
     let result = tx
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             r#"WITH locked AS (
-                   SELECT u.user_id, u.data_key, d.observed_updated_at, d.observed_last_played_at
+                   SELECT u.user_id, u.content_id, d.observed_updated_at, d.observed_last_played_at
                      FROM user_item_data u
                      JOIN jsonb_to_recordset($2::jsonb)
-                        AS d(data_key text, observed_updated_at timestamptz, observed_last_played_at timestamptz)
-                       ON d.data_key = u.data_key
+                        AS d(content_id bigint, observed_updated_at timestamptz, observed_last_played_at timestamptz)
+                       ON d.content_id = u.content_id
                     WHERE u.user_id = $1 AND u.played
-                    ORDER BY u.data_key COLLATE "C"
+                    ORDER BY u.content_id
                       FOR UPDATE OF u
                )
                UPDATE user_item_data u
                   SET played = FALSE
                  FROM locked
-                WHERE u.user_id = locked.user_id AND u.data_key = locked.data_key AND u.played
+                WHERE u.user_id = locked.user_id AND u.content_id = locked.content_id AND u.played
                   AND u.playback_position_updated_at IS NOT DISTINCT FROM locked.observed_updated_at
                   AND u.last_played_date IS NOT DISTINCT FROM locked.observed_last_played_at"#,
             [user_id.into(), payload.into()],
@@ -198,7 +194,7 @@ pub(in crate::repo) async fn unwatched_tx(
 
 #[derive(Serialize)]
 struct ResumeBatchItem {
-    data_key: String,
+    content_id: i64,
     position_ticks: i64,
     paused_at: DateTime<Utc>,
 }
@@ -208,13 +204,13 @@ pub(in crate::repo) async fn resume_tx(
     user_id: Uuid,
     updates: Vec<&RemoteResumeUpdate>,
 ) -> DbResult<usize> {
-    let mut by_key: BTreeMap<String, (i64, DateTime<Utc>)> = BTreeMap::new();
+    let mut by_key: BTreeMap<i64, (i64, DateTime<Utc>)> = BTreeMap::new();
     for update in updates {
         if update.position_ticks <= 0 {
             continue;
         }
         by_key
-            .entry(update.expected_user_data_key.clone())
+            .entry(update.expected_content_id)
             .and_modify(|(pos, paused_at)| {
                 if update.paused_at > *paused_at {
                     *pos = update.position_ticks;
@@ -229,28 +225,30 @@ pub(in crate::repo) async fn resume_tx(
 
     let items: Vec<ResumeBatchItem> = by_key
         .into_iter()
-        .map(|(data_key, (position_ticks, paused_at))| ResumeBatchItem {
-            data_key,
-            position_ticks,
-            paused_at: truncate_to_micros(paused_at),
-        })
+        .map(
+            |(content_id, (position_ticks, paused_at))| ResumeBatchItem {
+                content_id,
+                position_ticks,
+                paused_at: truncate_to_micros(paused_at),
+            },
+        )
         .collect();
     let payload = serde_json::to_value(&items)
         .map_err(|e| DbError::InternalError(format!("serialize remote resume batch: {e}")))?;
 
-    // arch-guard: allow-raw-sql(PG18 jsonb_to_recordset batch upsert with COLLATE "C" lock ordering and conditional resume merge on user_item_data)
+    // arch-guard: allow-raw-sql(PG19 jsonb_to_recordset batch upsert with content ID lock ordering and conditional resume merge on user_item_data)
     let result = tx
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             r#"INSERT INTO user_item_data (
-                    user_id, data_key, playback_position_ticks, played, play_count,
+                    user_id, content_id, playback_position_ticks, played, play_count,
                     last_played_date, playback_position_updated_at, hide_from_resume
                )
-               SELECT $1, d.data_key, d.position_ticks, FALSE, 0, d.paused_at, d.paused_at, FALSE
+               SELECT $1, d.content_id, d.position_ticks, FALSE, 0, d.paused_at, d.paused_at, FALSE
                FROM jsonb_to_recordset($2::jsonb)
-                    AS d(data_key text, position_ticks int8, paused_at timestamptz)
-               ORDER BY d.data_key COLLATE "C"
-               ON CONFLICT (user_id, data_key) DO UPDATE SET
+                    AS d(content_id bigint, position_ticks int8, paused_at timestamptz)
+               ORDER BY d.content_id
+               ON CONFLICT (user_id, content_id) DO UPDATE SET
                    playback_position_ticks = EXCLUDED.playback_position_ticks,
                    playback_position_updated_at = EXCLUDED.playback_position_updated_at,
                    last_played_date = CASE

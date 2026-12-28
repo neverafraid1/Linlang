@@ -76,7 +76,11 @@ impl FacetScope<'_> {
     fn entities(&self) -> SelectStatement {
         let mut select = Query::select();
         select
-            .from(MediaEntities)
+            .from_as(
+                crate::projections::media_item::Catalog::Table,
+                MediaEntities,
+            )
+            .and_where(EntCol::PrimaryVersionId.is_not_null())
             .and_where(col_eq_any(
                 EntCol::LibraryId,
                 self.visible_library_ids.to_vec(),
@@ -107,14 +111,14 @@ impl FacetScope<'_> {
         select
     }
 
-    // The PG18 LATERAL and CTE queries share the first nine bind positions.
+    // The PG19 LATERAL and CTE queries share the first nine bind positions.
     fn video_sql(&self, types: &[&str]) -> (String, Vec<Value>) {
         let alias = "media_items";
         let parent_scope = parent_scope_sql(alias, "$4", "$5");
         let (tags, policy_filter) =
             positional_policy_filter(alias, 6, self.policy_tags, self.policy_inclusive);
         let predicate = format!(
-            "{alias}.type = ANY($1) \
+            "{alias}.primary_version_id IS NOT NULL AND {alias}.type = ANY($1) \
              AND {alias}.library_id = ANY($2) \
              AND ($3::text[] IS NULL OR LOWER({alias}.type) = ANY($3)) \
              AND {parent_scope} \
@@ -144,7 +148,7 @@ fn json_facet_source(column: &'static str, scope: &str) -> String {
                       ELSE ''
                   END) AS taxonomy_name,
                   media_items.date_created, media_items.sort_name, media_items.name, source.ordinality
-             FROM media_entities media_items
+             FROM catalog_entries media_items
              CROSS JOIN LATERAL jsonb_array_elements(
                  CASE WHEN jsonb_typeof(media_items.{column}) = 'array'
                       THEN media_items.{column} ELSE '[]'::jsonb END
@@ -222,10 +226,10 @@ pub async fn list_values_scoped(
     let (scope, values) = facets.video_sql(video_item_types);
     let values_source = match kind {
         TaxonomyKind::People => format!(
-            r#"SELECT BTRIM(credit.name) AS taxonomy_name,
+            r#"SELECT BTRIM(credit.credited_name) AS taxonomy_name,
                       media_items.sort_name, media_items.name, credit.sort_order + 1 AS ordinality
                  FROM person_credits credit
-                 JOIN media_entities media_items ON media_items.id = credit.entity_id
+                 JOIN catalog_entries media_items ON media_items.id = credit.entity_id
                 WHERE {scope}"#
         ),
         TaxonomyKind::Genres => json_facet_source("genres", &scope),
@@ -279,15 +283,15 @@ pub async fn find_visible_value_scoped(
         TaxonomyKind::People => format!(
             r#"SELECT taxonomy_name, date_created
               FROM (
-                  (SELECT BTRIM(credit.name) AS taxonomy_name,
+                  (SELECT BTRIM(credit.credited_name) AS taxonomy_name,
                           media_items.date_created,
                           media_items.sort_name,
                           media_items.name,
                           credit.sort_order
                      FROM person_credits credit
-                     JOIN media_entities media_items ON media_items.id = credit.entity_id
+                     JOIN catalog_entries media_items ON media_items.id = credit.entity_id
                     WHERE {scope}
-                      AND LOWER(credit.name) = LOWER(BTRIM($10))
+                      AND LOWER(credit.credited_name) = LOWER(BTRIM($10))
                     ORDER BY media_items.date_created ASC, media_items.sort_name, media_items.name, credit.sort_order
                     LIMIT 1)
                   UNION ALL
@@ -297,10 +301,9 @@ pub async fn find_visible_value_scoped(
                           media_items.name,
                           credit.sort_order
                      FROM people matched_person
-                     JOIN person_credits credit ON credit.identity_key = matched_person.identity_key
-                     JOIN media_entities media_items ON media_items.id = credit.entity_id
+                     JOIN person_credits credit ON credit.person_id = matched_person.id
+                     JOIN catalog_entries media_items ON media_items.id = credit.entity_id
                     WHERE LOWER(matched_person.name) = LOWER(BTRIM($10))
-                      AND credit.library_id = ANY($2)
                       AND {scope}
                     ORDER BY media_items.date_created ASC, media_items.sort_name, media_items.name, credit.sort_order
                     LIMIT 1)
@@ -422,9 +425,6 @@ fn covers_all_video_item_types(video_item_types: &[&str]) -> bool {
 /// Returns true when the people taxonomy query has no entity-level filters
 /// (item type, parent scope, parental rating, tag policy, virtual-library
 /// entity scope, or search term) and covers all video entity types.
-/// Eligible queries can stream `people` via `people_ascii_sort_name_idx` and
-/// check library visibility against `person_credits` without joining
-/// `media_entities`.
 #[allow(clippy::too_many_arguments)]
 pub fn can_use_fast_person_taxonomy(
     video_item_types: &[&str],
@@ -454,74 +454,34 @@ enum PersonPageProjection {
 impl PersonPageProjection {
     fn statement(self, library_ids: &[i64], descending: bool, start: i64, limit: i64) -> Statement {
         let dir = if descending { "DESC" } else { "ASC" };
-        // Stream the ASCII sort index, but choose one visible representative
-        // *within* each locale-folded name via people_name_ci_idx. A global
-        // DISTINCT ON the ASCII key would merge Irmak and irmak in tr-TR.
-        // Prefer the spelling whose sort key matches the folded name. Only
-        // legacy padded names without an unpadded match need the second probe.
         let page = format!(
-            r#"SELECT BTRIM(p.name) AS taxonomy_name,
-                      LOWER(p.name) AS lower_name,
-                      translate(p.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C" AS sort_key,
-                      p.identity_key AS page_identity_key
-                 FROM people p
-                WHERE BTRIM(p.name) <> ''
-                  AND EXISTS (
-                      SELECT 1 FROM person_credits pc
-                       WHERE pc.identity_key = p.identity_key AND pc.library_id = ANY($1)
-                  )
-                  AND COALESCE((
-                      SELECT DISTINCT ON (LOWER(BTRIM(p2.name)) COLLATE "C")
-                             p2.identity_key = p.identity_key
-                        FROM people p2
-                       WHERE LOWER(p2.name) = LOWER(BTRIM(p.name))
-                         AND EXISTS (
-                             SELECT 1 FROM person_credits pc2
-                              WHERE pc2.identity_key = p2.identity_key AND pc2.library_id = ANY($1)
-                         )
-                       ORDER BY LOWER(BTRIM(p2.name)) COLLATE "C",
-                                (LOWER(p2.name) COLLATE "C" = translate(p2.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C") DESC,
-                                p2.identity_key {dir}
-                  ), NOT EXISTS (
-                      SELECT 1 FROM people padded
-                       WHERE padded.identity_key < p.identity_key
-                         AND BTRIM(padded.name) <> ''
-                         AND LOWER(BTRIM(padded.name)) COLLATE "C" = LOWER(BTRIM(p.name)) COLLATE "C"
-                         AND EXISTS (
-                             SELECT 1 FROM person_credits pc4
-                              WHERE pc4.identity_key = padded.identity_key AND pc4.library_id = ANY($1)
-                         )
-                  ))
-                ORDER BY sort_key {dir}, p.identity_key {dir}
+            r#"SELECT id, taxonomy_name, identity_key,
+                      translate(taxonomy_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C" AS sort_key
+                 FROM (
+                    SELECT DISTINCT ON (LOWER(BTRIM(p.name)) COLLATE "C")
+                           p.id, BTRIM(p.name) AS taxonomy_name, p.identity_key
+                      FROM people p
+                     WHERE {VISIBLE_CREDIT}
+                     ORDER BY LOWER(BTRIM(p.name)) COLLATE "C", p.identity_key
+                 ) names
+                ORDER BY sort_key {dir}, identity_key {dir}
                 OFFSET $2 LIMIT $3"#
         );
         let sql = match self {
             Self::Names => format!(
-                "SELECT taxonomy_name FROM ({page}) page ORDER BY sort_key {dir}, page_identity_key {dir}"
+                "SELECT taxonomy_name FROM ({page}) page ORDER BY sort_key {dir}, identity_key {dir}"
             ),
             Self::Rows => {
                 let person_cols = person_select_list_sql("person");
-                let inner_cols = person_select_list_sql("p3");
                 format!(
                     r#"WITH page AS MATERIALIZED ({page})
                        SELECT {person_cols}
-                         FROM page
-                         CROSS JOIN LATERAL (
-                             SELECT {inner_cols}
-                               FROM people p3
-                              WHERE LOWER(p3.name) = page.lower_name
-                                AND EXISTS (
-                                    SELECT 1 FROM person_credits pc3
-                                     WHERE pc3.identity_key = p3.identity_key AND pc3.library_id = ANY($1)
-                                )
-                              ORDER BY p3.identity_key ASC
-                              LIMIT 1
-                         ) AS person
-                        ORDER BY page.sort_key {dir}, page.page_identity_key {dir}"#
+                         FROM page JOIN person_profiles person ON person.id = page.id
+                        ORDER BY page.sort_key {dir}, page.identity_key {dir}"#
                 )
             }
         };
-        // arch-guard: allow-raw-sql(PG18 indexed DISTINCT ON per folded name and optional LATERAL hydration)
+        // arch-guard: allow-raw-sql(PostgreSQL DISTINCT ON one visible profile per folded name before paged hydration)
         Statement::from_sql_and_values(
             DbBackend::Postgres,
             sql,
@@ -565,13 +525,12 @@ pub async fn list_person_page_fast(
     fetch_values(pool, stmt).await
 }
 
-/// Fast count of distinct case-insensitive visible person names across
-/// `visible_library_ids`.
-///
-/// Reads the pre-aggregated `person_library_set_counts` (~300 rows = 2 pages)
-/// whenever `person_count_dirty` is empty (`0.08 ms` cold), and transparently
-/// short-circuits to the live `person_library_credits` + covering
-/// `people_identity_name_cover_idx` rollup while person mutations are dirty.
+const VISIBLE_CREDIT: &str = "EXISTS (
+    SELECT 1 FROM person_credits pc JOIN media_entities e ON e.id=pc.entity_id
+    WHERE pc.person_id=p.id AND e.primary_version_id IS NOT NULL AND e.library_id = ANY($1)
+)";
+
+/// Count folded names within exactly the same library scope as the page.
 pub async fn count_person_taxonomy_fast(
     pool: &PgPool,
     visible_library_ids: &[i64],
@@ -579,30 +538,13 @@ pub async fn count_person_taxonomy_fast(
     if visible_library_ids.is_empty() {
         return Ok(0);
     }
-    // arch-guard: allow-raw-sql(PG18 CASE short-circuits the live covering-index count on a clean library-set snapshot)
+    // arch-guard: allow-raw-sql(PostgreSQL DISTINCT count uses locale folding with bytewise COLLATE C equality)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
-        r#"SELECT CASE
-               WHEN NOT EXISTS (SELECT 1 FROM person_count_dirty LIMIT 1)
-               THEN (
-                   SELECT COALESCE(SUM(name_count), 0)::BIGINT
-                     FROM person_library_set_counts
-                    WHERE library_ids && $1
-               )
-               ELSE (
-                   SELECT COUNT(*)::BIGINT
-                     FROM (
-                         SELECT DISTINCT LOWER(BTRIM(p.name)) COLLATE "C"
-                           FROM (
-                               SELECT DISTINCT identity_key
-                                 FROM person_library_credits
-                                WHERE library_id = ANY($1)
-                           ) plc
-                           JOIN people p ON p.identity_key = plc.identity_key
-                          WHERE BTRIM(p.name) <> ''
-                     ) AS distinct_names
-               )
-           END"#,
+        format!(
+            r#"SELECT COUNT(DISTINCT LOWER(BTRIM(p.name)) COLLATE "C")
+                   FROM people p WHERE {VISIBLE_CREDIT}"#
+        ),
         [visible_library_ids.to_vec().into()],
     );
     orm_db(pool)
@@ -731,11 +673,11 @@ pub async fn list_person_page_scoped(
         }
         (
             format!(
-                "matched_people AS (SELECT person.identity_key FROM people person WHERE {}),",
+                "matched_people AS (SELECT person.id FROM people person WHERE {}),",
                 predicates.join(" OR ")
             ),
             "matched_people mp JOIN person_credits credit \
-             ON credit.identity_key = mp.identity_key AND credit.library_id = ANY($2)",
+             ON credit.person_id = mp.id",
         )
     } else {
         (String::new(), "person_credits credit")
@@ -744,12 +686,13 @@ pub async fn list_person_page_scoped(
     let limit_param = offset_param + 1;
     let sql = format!(
         r#"WITH {matched_people_cte} values_with_source AS (
-               SELECT BTRIM(credit.name) AS taxonomy_name,
+               SELECT BTRIM(profile.name) AS taxonomy_name,
                       media_items.sort_name, media_items.name, credit.sort_order + 1 AS ordinality
                  FROM {credit_source}
-                 JOIN media_entities media_items ON media_items.id = credit.entity_id
+                 JOIN people profile ON profile.id=credit.person_id
+                 JOIN catalog_entries media_items ON media_items.id = credit.entity_id
                 WHERE {scope}
-                  AND BTRIM(credit.name) <> ''
+                  AND BTRIM(profile.name) <> ''
            ), distinct_values AS MATERIALIZED (
                SELECT DISTINCT ON (LOWER(taxonomy_name)) taxonomy_name
                  FROM values_with_source
@@ -1049,7 +992,7 @@ pub async fn list_dictionary_values_scoped(
     };
     let (scope, values) = source.build(PostgresQueryBuilder);
     let sql = format!("WITH scoped AS ({scope}) {extraction}");
-    // arch-guard: allow-raw-sql(PG18 LATERAL array expansion and regexp_split_to_table keep dictionary extraction in SQL)
+    // arch-guard: allow-raw-sql(PG19 LATERAL array expansion and regexp_split_to_table keep dictionary extraction in SQL)
     let stmt = Statement::from_sql_and_values(DbBackend::Postgres, sql, values);
     fetch_values(pool, stmt).await
 }

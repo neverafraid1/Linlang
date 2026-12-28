@@ -425,13 +425,13 @@ impl TmdbProvider {
         search_language: &str,
         base_params: &[(&str, &str)],
         results: &mut Vec<MetadataSearchResult>,
-    ) {
+    ) -> ProviderResult<()> {
         let lang_lower = search_language.to_ascii_lowercase();
         if !lang_lower.starts_with("en") && query.name.bytes().any(|b| b.is_ascii_alphabetic()) {
             self.merge_localized_search_aliases(endpoint, base_params, "en-US", results)
-                .await;
+                .await?;
             if has_confident_search_hit(query, results) {
-                return;
+                return Ok(());
             }
         }
         if emby_core::chinese::contains_hanzi(&query.name) {
@@ -441,15 +441,16 @@ impl TmdbProvider {
                 "zh-TW"
             };
             self.merge_localized_search_aliases(endpoint, base_params, alt_zh, results)
-                .await;
+                .await?;
             if has_confident_search_hit(query, results) {
-                return;
+                return Ok(());
             }
         }
         if matches!(media_type, MediaType::Movie | MediaType::Series) {
             self.merge_alternative_title_aliases(query, media_type, results)
-                .await;
+                .await?;
         }
+        Ok(())
     }
 
     async fn merge_localized_search_aliases(
@@ -458,7 +459,7 @@ impl TmdbProvider {
         base_params: &[(&str, &str)],
         language: &str,
         results: &mut Vec<MetadataSearchResult>,
-    ) {
+    ) -> ProviderResult<()> {
         let params: Vec<(&str, &str)> = base_params
             .iter()
             .map(|&(key, val)| {
@@ -469,11 +470,13 @@ impl TmdbProvider {
                 }
             })
             .collect();
-        let Ok(resp) = self
+        let resp = match self
             .get::<TmdbResults<TmdbSearchItem>>(endpoint, &params)
             .await
-        else {
-            return;
+        {
+            Ok(resp) => resp,
+            Err(MetadataError::NotFound(_)) => return Ok(()),
+            Err(error) => return Err(error),
         };
         for item in resp.results {
             let id = item.id.to_string();
@@ -494,6 +497,7 @@ impl TmdbProvider {
                 results.push(into_search_result(item, self.name(), None));
             }
         }
+        Ok(())
     }
 
     async fn merge_alternative_title_aliases(
@@ -501,7 +505,7 @@ impl TmdbProvider {
         query: &MetadataSearchQuery,
         media_type: MediaType,
         results: &mut [MetadataSearchResult],
-    ) {
+    ) -> ProviderResult<()> {
         #[derive(Deserialize)]
         struct AlternativeTitle {
             title: String,
@@ -517,15 +521,17 @@ impl TmdbProvider {
         let prefix = match media_type {
             MediaType::Movie => "movie",
             MediaType::Series => "tv",
-            _ => return,
+            _ => return Ok(()),
         };
         for index in alternative_title_candidate_indices(query, results) {
             let Ok(id) = validate_numeric_external_id(&results[index].external_id, "TMDB") else {
                 continue;
             };
             let path = format!("/{prefix}/{id}/alternative_titles");
-            let Ok(resp) = self.get::<AlternativeTitlesResponse>(&path, &[]).await else {
-                continue;
+            let resp = match self.get::<AlternativeTitlesResponse>(&path, &[]).await {
+                Ok(resp) => resp,
+                Err(MetadataError::NotFound(_)) => continue,
+                Err(error) => return Err(error),
             };
             results[index].alternate_names.extend(
                 resp.titles
@@ -538,6 +544,7 @@ impl TmdbProvider {
                 break;
             }
         }
+        Ok(())
     }
 
     async fn backfill_fallback_text(
@@ -969,8 +976,8 @@ impl MetadataProvider for TmdbProvider {
                         provider_ids: meta.provider_ids,
                     }]);
                 }
-                Err(error) if query.name.trim().is_empty() => return Err(error),
-                Err(_) => {}
+                Err(MetadataError::NotFound(_)) if !query.name.trim().is_empty() => {}
+                Err(error) => return Err(error),
             }
         }
         if let Some(imdb_id) = query
@@ -1014,8 +1021,8 @@ impl MetadataProvider for TmdbProvider {
                             .collect());
                     }
                 }
-                Err(error) if query.name.trim().is_empty() => return Err(error),
-                Err(_) => {}
+                Err(MetadataError::NotFound(_)) if !query.name.trim().is_empty() => {}
+                Err(error) => return Err(error),
             }
         }
         if query.name.trim().is_empty() {
@@ -1062,7 +1069,7 @@ impl MetadataProvider for TmdbProvider {
                 &params,
                 &mut results,
             )
-            .await;
+            .await?;
         }
         crate::provider::sort_search_results(query, &mut results);
         Ok(results)

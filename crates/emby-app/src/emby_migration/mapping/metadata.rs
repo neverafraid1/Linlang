@@ -105,7 +105,7 @@ pub(super) fn build_migrated_metadata(
         remote_trailers: array(fields.remote_trailers),
         locked_fields: array(fields.locked_fields),
         extra_data: Value::Object(build_item_extra_data(source_item, source_server_id)),
-        ..items::MediaItemInsert::empty_json_defaults()
+        ..items::MediaItemInsert::default()
     }
 }
 

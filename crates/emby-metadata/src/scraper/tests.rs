@@ -611,7 +611,7 @@ mod provider_tests {
     }
 
     #[test]
-    fn fallback_person_identity_is_stable_and_case_insensitive() {
+    fn unidentified_people_do_not_share_identity_by_name() {
         let first = PersonInfo {
             name: " Matt Damon ".into(),
             ..Default::default()
@@ -620,7 +620,8 @@ mod provider_tests {
             name: "matt damon".into(),
             ..Default::default()
         };
-        assert_eq!(person_id(&first), person_id(&second));
+        assert_ne!(person_id(&first), person_id(&second));
+        assert_ne!(person_id(&first), person_id(&first));
     }
 
     #[test]
@@ -1167,40 +1168,86 @@ mod decoupling_unit_tests {
         Ok(())
     }
 
+    #[test]
+    fn provider_failure_preserves_retry_cause_and_interrupts_on_cancel() -> anyhow::Result<()> {
+        let mut failure = None;
+        for error in [
+            MetadataError::BadGateway("bad payload".into()),
+            MetadataError::GatewayTimeout("timeout".into()),
+            MetadataError::ValidationError("bad ID".into()),
+        ] {
+            remember_provider_failure(&mut failure, "test", "search", error)?;
+        }
+        let cause = failure
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing failure"))?;
+        assert!(retryable_scrape_error(cause));
+        assert!(cause.to_string().contains("timeout"));
+        let result = remember_provider_failure(
+            &mut failure,
+            "test",
+            "get_metadata",
+            MetadataError::Cancelled("stopped".into()),
+        );
+        assert!(
+            matches!(result, Err(err) if err.downcast_ref::<MetadataError>().is_some_and(MetadataError::is_cancelled))
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn path_tag_binds_even_when_title_would_fail_scoring() -> anyhow::Result<()> {
         let pool = closed_pool().await?;
         let row = sample_row("Movie");
-        let options = ScrapeOptions {
-            read_local_metadata: true,
-            ..Default::default()
-        };
-        let identity = IdentityResolution::new(
-            &json!({}),
-            None,
-            Some(Path::new("/films/Other [tmdbid=123].mkv")),
-            "Movie",
-            &options,
-        );
+        let options = ScrapeOptions::from_library_options(&json!({}), "Movie");
+        assert!(options.read_local_metadata);
         let session = artwork_session(&pool, &row, &options, Path::new("."));
         let source = ScrapeSource {
             name: "TheMovieDb",
             priority: 1,
             provider: &FixtureProvider("TheMovieDb"),
         };
-        let mut error = None;
-        let result = session
-            .provider_lookup(
-                &SeriesLookup::new(&pool, 1),
-                &source,
-                &identity,
-                "Other",
+        let folder = "/films/Dressing Up () {tmdb-947819}/Dressing Up () - 720p.mp4";
+        for (path, expected) in [("/films/Other [tmdbid=123].mkv", "123"), (folder, "947819")] {
+            let identity =
+                IdentityResolution::new(&json!({}), None, Some(Path::new(path)), "Movie", &options);
+            let mut error = None;
+            let result = session
+                .provider_lookup(
+                    &SeriesLookup::new(&pool, 1),
+                    &source,
+                    &identity,
+                    "Other",
+                    None,
+                    &mut error,
+                )
+                .await?;
+            assert!(matches!(result, Some(ProviderLookup::ById(id)) if id == expected));
+            assert!(error.is_none());
+        }
+        for manual in [
+            ScrapeOptions {
+                force_title_search: true,
+                ..options.clone()
+            },
+            ScrapeOptions {
+                replace_metadata: true,
+                ..options.clone()
+            },
+            ScrapeOptions::from_library_options(
+                &json!({"DisabledLocalMetadataReaders":["Nfo"]}),
+                "Movie",
+            ),
+        ] {
+            let identity = IdentityResolution::new(
+                &json!({}),
                 None,
-                &mut error,
-            )
-            .await?;
-        assert!(matches!(result, Some(ProviderLookup::ById(id)) if id == "123"));
-        assert!(error.is_none());
+                Some(Path::new(folder)),
+                "Movie",
+                &manual,
+            );
+            assert!(!identity.is_anchored());
+        }
         Ok(())
     }
 

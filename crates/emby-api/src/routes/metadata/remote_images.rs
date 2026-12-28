@@ -580,7 +580,7 @@ pub(super) async fn collection_for_metadata_access(
                 auth.user_id,
                 auth.is_admin,
                 &collection,
-                &ext_list.source_library_ids,
+                ext_list.source_library_ids.as_deref(),
                 &access,
             )
             .await?

@@ -271,7 +271,7 @@ mod tests {
     fn mixed_sort_uses_typed_playback_keys_even_when_wire_fields_are_missing() {
         let user = emby_db::models::UserItemDataRow {
             user_id: uuid::Uuid::nil(),
-            data_key: "movie".into(),
+            content_id: 1,
             playback_position_ticks: 0,
             play_count: 3,
             is_favorite: false,

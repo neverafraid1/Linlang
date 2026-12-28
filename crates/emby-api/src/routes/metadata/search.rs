@@ -497,7 +497,6 @@ pub(super) async fn apply_search_result(
     }
     // Applying a search result can merge/split entities or update provider IDs
     // before the background scrape fills the remaining metadata.
-    let _ = emby_db::repo::items::refresh_library_item_counts(&state.db, row.library_id).await;
     state.media_cache.invalidate_media_read_cache().await;
     if matches!(row.r#type.as_str(), "Movie" | "Episode") {
         state

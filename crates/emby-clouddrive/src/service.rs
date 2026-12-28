@@ -193,6 +193,16 @@ impl CloudDriveService {
         }
     }
 
+    /// No mount discovery RPC on the scan path. The monitor may still be
+    /// starting or reconnecting when the first local files arrive.
+    pub async fn isolate_probe(&self, path: &str) -> bool {
+        let snapshot = self.snapshot();
+        match &snapshot.client {
+            Ok(client) => client.isolate_probe(path).await,
+            Err(_) => snapshot.config.is_configured(),
+        }
+    }
+
     pub async fn is_managed_media_path(&self, path: &str) -> bool {
         let snap = self.snapshot();
         match &snap.client {
@@ -232,6 +242,17 @@ impl CloudDriveService {
             Ok(client) => client.resolve_path(server_path).await,
             Err(error) => ResolveResultDto::failed(error),
         }
+    }
+
+    /// Refresh only when a cached mount explicitly maps the local directory.
+    pub async fn refresh_mounted_folder(&self, path: &str) -> Option<NotifyFolderResultDto> {
+        let snapshot = self.snapshot();
+        snapshot
+            .client
+            .as_ref()
+            .ok()?
+            .refresh_mounted_folder(path)
+            .await
     }
 
     pub async fn notify_folder_changed(&self, path: &str) -> NotifyFolderResultDto {

@@ -626,6 +626,8 @@ mod tests {
     fn find_existing_library_for_import_prefers_exact_import_marker_before_unmarked_paths() {
         let now = chrono::Utc::now();
         let unmarked_first = emby_db::models::LibraryRow {
+            kind: "physical".into(),
+            external_list_id: None,
             id: 10,
             name: "A Unmarked Movies".into(),
             r#type: "movies".into(),
@@ -635,6 +637,8 @@ mod tests {
             last_scan_at: None,
         };
         let marked_second = emby_db::models::LibraryRow {
+            kind: "physical".into(),
+            external_list_id: None,
             id: 20,
             name: "Z Imported Movies".into(),
             r#type: "movies".into(),

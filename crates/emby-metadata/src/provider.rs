@@ -49,13 +49,10 @@ pub(crate) fn shared_http_client(
     proxy_url: Option<&str>,
     timeout: Duration,
 ) -> Result<Client, reqwest::Error> {
-    static CLIENTS: OnceLock<RwLock<HashMap<(String, u64), Client>>> = OnceLock::new();
+    static CLIENTS: OnceLock<RwLock<HashMap<(String, Duration), Client>>> = OnceLock::new();
 
     let proxy = proxy_url.map(str::trim).filter(|value| !value.is_empty());
-    let key = (
-        proxy.unwrap_or_default().to_string(),
-        timeout.as_secs().max(1),
-    );
+    let key = (proxy.unwrap_or_default().to_string(), timeout);
     let clients = CLIENTS.get_or_init(|| RwLock::new(HashMap::new()));
     {
         let read_guard = clients
@@ -66,7 +63,11 @@ pub(crate) fn shared_http_client(
         }
     }
 
-    let mut builder = Client::builder().timeout(timeout);
+    let mut builder = Client::builder()
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(10))
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(20));
     if let Some(proxy) = proxy {
         builder = builder.proxy(reqwest::Proxy::all(proxy)?);
     }
@@ -101,11 +102,34 @@ pub(crate) fn classify_upstream_http_status(
         ));
     }
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return MetadataError::ServiceUnavailable(format!(
+        return MetadataError::RateLimited(format!(
             "{provider_name} 请求触发限流（HTTP 429），请稍后重试"
         ));
     }
-    MetadataError::BadGateway(format!("{provider_name} 返回异常状态（HTTP {status}）"))
+    let message = format!("{provider_name} 返回异常状态（HTTP {status}）");
+    match status {
+        StatusCode::REQUEST_TIMEOUT
+        | StatusCode::INTERNAL_SERVER_ERROR
+        | StatusCode::BAD_GATEWAY
+        | StatusCode::SERVICE_UNAVAILABLE
+        | StatusCode::GATEWAY_TIMEOUT => MetadataError::TransientGateway(message),
+        _ => MetadataError::BadGateway(message),
+    }
+}
+
+// A connect error may indicate a certificate or configuration failure.
+// Inspect the transport cause instead of retrying all connect failures.
+fn transient_transport(error: &reqwest::Error) -> bool {
+    let mut cause = std::error::Error::source(error);
+    while let Some(source) = cause {
+        if let Some(io) = source.downcast_ref::<std::io::Error>()
+            && crate::error::is_transient_io(io.kind())
+        {
+            return true;
+        }
+        cause = source.source();
+    }
+    false
 }
 
 /// Map an upstream metadata provider transport error without exposing URL query
@@ -115,6 +139,7 @@ pub(crate) fn classify_upstream_request_error(
     error: reqwest::Error,
 ) -> MetadataError {
     let is_timeout = error.is_timeout();
+    let transient = transient_transport(&error);
     tracing::warn!(
         provider = provider_name,
         error = %error.without_url(),
@@ -123,7 +148,12 @@ pub(crate) fn classify_upstream_request_error(
     if is_timeout {
         MetadataError::GatewayTimeout(format!("请求 {provider_name} 超时，请检查网络或代理设置"))
     } else {
-        MetadataError::BadGateway(format!("无法连接 {provider_name}，请检查网络或代理设置"))
+        let message = format!("无法连接 {provider_name}，请检查网络或代理设置");
+        if transient {
+            MetadataError::TransientGateway(message)
+        } else {
+            MetadataError::BadGateway(message)
+        }
     }
 }
 
@@ -131,6 +161,9 @@ pub(crate) fn classify_upstream_parse_error(
     provider_name: &str,
     error: reqwest::Error,
 ) -> MetadataError {
+    if error.is_timeout() || transient_transport(&error) {
+        return classify_upstream_request_error(provider_name, error);
+    }
     tracing::warn!(
         provider = provider_name,
         error = %error.without_url(),
@@ -193,7 +226,7 @@ impl ProviderHttp {
     }
 
     fn cancelled(&self) -> MetadataError {
-        MetadataError::ServiceUnavailable(format!("{} 请求已取消", self.name))
+        MetadataError::Cancelled(format!("{} 请求已取消", self.name))
     }
 
     pub(crate) async fn cancellable<T>(&self, work: impl Future<Output = T>) -> ProviderResult<T> {
@@ -773,6 +806,29 @@ mod tests {
     }
 
     #[test]
+    fn only_explicitly_transient_failures_are_retryable() {
+        for code in 400..=599 {
+            let status = StatusCode::from_u16(code).unwrap();
+            assert_eq!(
+                classify_upstream_http_status("TMDB", status).is_retryable(),
+                matches!(code, 408 | 429 | 500 | 502 | 503 | 504),
+                "{code}"
+            );
+        }
+        assert!(MetadataError::GatewayTimeout("timeout".into()).is_retryable());
+        assert!(!MetadataError::BadGateway("bad payload".into()).is_retryable());
+        assert!(!MetadataError::ServiceUnavailable("disabled".into()).is_retryable());
+        assert!(
+            MetadataError::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+                .is_retryable()
+        );
+        assert!(
+            !MetadataError::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                .is_retryable()
+        );
+    }
+
+    #[test]
     fn upstream_http_status_classification_avoids_500_and_401_logout() {
         let unauth = classify_upstream_http_status("TMDB", StatusCode::UNAUTHORIZED);
         assert!(matches!(unauth, MetadataError::ValidationError(_)));
@@ -782,10 +838,10 @@ mod tests {
         assert!(matches!(forbidden, MetadataError::ValidationError(_)));
 
         let rate_limited = classify_upstream_http_status("TMDB", StatusCode::TOO_MANY_REQUESTS);
-        assert!(matches!(rate_limited, MetadataError::ServiceUnavailable(_)));
+        assert!(matches!(rate_limited, MetadataError::RateLimited(_)));
 
         let bad_gw = classify_upstream_http_status("FanArt", StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(matches!(bad_gw, MetadataError::BadGateway(_)));
+        assert!(matches!(bad_gw, MetadataError::TransientGateway(_)));
 
         let not_found = classify_upstream_http_status("TMDB", StatusCode::NOT_FOUND);
         assert!(matches!(not_found, MetadataError::BadGateway(_)));

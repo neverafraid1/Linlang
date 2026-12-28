@@ -1,6 +1,5 @@
 //! Library and external-list mutations. Only committed deletions are
 //! returned to the application for cache, watcher and artwork cleanup.
-use emby_core::virtual_library::{VirtualLibraryConfig, VirtualLibraryMode};
 use emby_db::{
     DbError, DbResult, PgPool,
     models::ExternalListRow,
@@ -9,7 +8,6 @@ use emby_db::{
         libraries, smart_collections,
     },
 };
-use serde_json::Value;
 
 pub use emby_db::repo::smart_collections::{CollectionDestination, CollectionRule};
 
@@ -56,18 +54,7 @@ impl<'a> LibraryAdminService<'a> {
         &self,
         input: &NewExternalList<'_>,
     ) -> DbResult<(ExternalListRow, i64)> {
-        external_lists::insert_with_library(self.pool, input, |list_id| {
-            let mut options = serde_json::json!({});
-            set_backing_rule(
-                &mut options,
-                list_id,
-                input.source_library_ids,
-                input.pinned_item_ids,
-                input.max_items,
-            )?;
-            Ok(options)
-        })
-        .await
+        external_lists::insert_with_library(self.pool, input).await
     }
 
     pub async fn remove_external_list(
@@ -77,25 +64,6 @@ impl<'a> LibraryAdminService<'a> {
     ) -> DbResult<Option<external_lists::DeletedExternalList>> {
         external_lists::delete_with_targets(self.pool, id, delete_target).await
     }
-}
-
-pub fn set_backing_rule(
-    options: &mut Value,
-    list_id: i64,
-    sources: &[i64],
-    pins: &[i64],
-    max_items: Option<i32>,
-) -> DbResult<()> {
-    let rule = VirtualLibraryConfig {
-        mode: VirtualLibraryMode::ExternalList,
-        external_list_id: Some(list_id),
-        source_library_ids: sources.to_vec(),
-        pinned_item_ids: pins.to_vec(),
-        max_items: max_items.map(i64::from),
-        ..Default::default()
-    };
-    VirtualLibraryConfig::write_into_library_options(options, &rule)
-        .map_err(|e| DbError::ValidationError(e.to_string()))
 }
 
 pub async fn validate_source_libraries(pool: &PgPool, source_ids: &[i64]) -> DbResult<()> {

@@ -35,28 +35,14 @@ async fn series_and_season_name_propagation_normalizes_non_object_extra_data_and
     season.index_number = Some(1);
     let season_id = items::insert(&pool, &season).await?;
 
-    // The migrated column is NOT NULL. Shadow only this connection's fixture
-    // to exercise legacy SQL NULL without relaxing the shared constraint.
+    // The season owns the season number. Stale parsing hints must not override it.
     sqlx::query(
-        "CREATE TEMP TABLE media_entities AS
-         SELECT id, library_id, type, name, original_title, sort_name, provider_ids,
-                parent_id, season_id, series_id, parent_index_number, index_number,
-                extra_data, search_text, pinyin_sort_name, date_modified
-         FROM public.media_entities WHERE library_id = $1",
-    )
-    .bind(library)
-    .execute(&pool)
-    .await?;
-    sqlx::query(
-        "UPDATE media_entities SET parent_id = $1, season_id = $1,
-            extra_data = CASE WHEN index_number = 2 THEN NULL ELSE '[]'::jsonb END,
+        "UPDATE media_entities SET tv_parent_id = (SELECT entity_id FROM media_versions WHERE id=$1),
+            tv_parent_type='Season', observed_season_number=7,
+            extra_data = CASE WHEN index_number = 2 THEN 'null'::jsonb ELSE '[]'::jsonb END,
             search_text = 'stale', pinyin_sort_name = 'stale'
          WHERE type = 'Episode' AND library_id = $2",
-    )
-    .bind(season_id)
-    .bind(library)
-    .execute(&pool)
-    .await?;
+    ).bind(season_id).bind(library).execute(&pool).await?;
 
     let hierarchy: DbResult<_> = items::series_hierarchy(&pool, episodes[0]).await;
     let hierarchy = hierarchy?.expect("episode has a series");
@@ -105,7 +91,7 @@ async fn series_and_season_name_propagation_normalizes_non_object_extra_data_and
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
-async fn library_item_counts_fast_vs_filtered_and_user_taste_profile_episode_rollup() -> Result<()>
+async fn live_counts_unrestricted_vs_filtered_and_user_taste_profile_episode_rollup() -> Result<()>
 {
     let pool = test_pool_with_size(1).await;
     let user = users::insert(
@@ -176,19 +162,7 @@ async fn library_item_counts_fast_vs_filtered_and_user_taste_profile_episode_rol
         ("Series".into(), 1),
     ];
     assert_eq!(counts(None, None, None).await?, all);
-    items::refresh_library_item_counts(&pool, tv).await?;
-    // An incomplete rollup must still include the unrefreshed movie library.
-    assert_eq!(counts(None, None, None).await?, all);
-    items::refresh_library_item_counts(&pool, movies).await?;
-    assert_eq!(counts(None, None, None).await?, all);
-
-    // Make the fast path observable. Policy and favorite filters must still
-    // count live rows, including the episodes' inherited TV-MA rating.
-    sqlx::query("UPDATE library_item_counts SET item_count = 7 WHERE library_id = $1")
-        .bind(movies)
-        .execute(&pool)
-        .await?;
-    assert_eq!(counts(None, None, None).await?[1], ("Movie".into(), 7));
+    // Visibility filters include inherited TV-MA ratings.
     assert_eq!(
         counts(Some(true), None, None).await?,
         [("Episode".into(), 1)]
@@ -210,7 +184,6 @@ async fn library_item_counts_fast_vs_filtered_and_user_taste_profile_episode_rol
         counts(None, None, Some(false)).await?,
         [("Episode".into(), 2), ("Movie".into(), 1)]
     );
-    items::refresh_library_item_counts(&pool, movies).await?;
 
     let profile = items::load_user_taste_profile(&pool, user, 30, &libraries).await?;
     assert_eq!(profile.seed_count, 2);
@@ -234,13 +207,10 @@ async fn library_item_counts_fast_vs_filtered_and_user_taste_profile_episode_rol
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
-async fn name_propagation_locks_parent_and_child_libraries_before_concurrent_delete() -> Result<()>
-{
+#[ignore = "requires PostgreSQL"]
+async fn name_propagation_rejects_cross_library_parents_and_serializes_with_delete() -> Result<()> {
     let pool = test_pool_with_size(3).await;
     for season in [false, true] {
-        // A child can reference a version in a different library. Create its
-        // library first so the parent is not the first lock in ID order.
         let child = insert_test_library(&pool, "Child", "tvshows").await;
         let parent = insert_test_library(&pool, "Parent", "tvshows").await;
         let (series_id, _) =
@@ -253,39 +223,25 @@ async fn name_propagation_locks_parent_and_child_libraries_before_concurrent_del
         folder.series_id = Some(series_id);
         folder.index_number = Some(1);
         let season_id = items::insert(&pool, &folder).await?;
-        sqlx::query(
-            "INSERT INTO media_entities (library_id, type, name, series_id, season_id)
-             VALUES ($1, 'Episode', 'Child', $2, $3)",
-        )
-        .bind(child)
-        .bind(series_id)
-        .bind(season_id)
-        .execute(&pool)
-        .await?;
+        let mut episode = empty_media_insert("Child".into(), "Episode", child);
+        episode.series_id = Some(series_id);
+        episode.season_id = Some(season_id);
+        assert!(matches!(
+            items::insert(&pool, &episode).await,
+            Err(emby_db::DbError::ValidationError(_))
+        ));
+        episode.library_id = parent;
+        let episode_id = items::insert(&pool, &episode).await?;
         let version = if season { season_id } else { series_id };
-        crate::common::assert_metadata_serializes_with_delete(
-            &pool,
-            version,
-            &[parent, child],
-            async {
-                if season {
-                    items::propagate_season_name(&pool, season_id, "New season").await
-                } else {
-                    items::propagate_series_name(&pool, series_id, "New series").await
-                }
-            },
-        )
+        crate::common::assert_metadata_serializes_with_delete(&pool, version, &[parent], async {
+            if season {
+                items::propagate_season_name(&pool, season_id, "New season").await
+            } else {
+                items::propagate_series_name(&pool, series_id, "New series").await
+            }
+        })
         .await?;
-        let extra: Value =
-            sqlx::query_scalar("SELECT extra_data FROM media_entities WHERE library_id = $1")
-                .bind(child)
-                .fetch_one(&pool)
-                .await?;
-        if season {
-            assert_eq!(extra["SeasonName"], "New season");
-        } else {
-            assert_eq!(extra["SeriesName"], "New series");
-        }
+        assert!(items::get_by_id(&pool, episode_id).await?.is_none());
         items::propagate_series_name(&pool, series_id, "Deleted").await?;
         items::propagate_season_name(&pool, season_id, "Deleted").await?;
         emby_db::repo::libraries::delete(&pool, child).await?;
@@ -294,33 +250,36 @@ async fn name_propagation_locks_parent_and_child_libraries_before_concurrent_del
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn series_propagation_retries_when_a_child_moves_while_waiting() -> Result<()> {
     let pool = test_pool_with_size(2).await;
     let parent = insert_test_library(&pool, "Before", "tvshows").await;
-    let destination = insert_test_library(&pool, "After", "tvshows").await;
-    let (series, _) =
-        insert_test_series_and_episodes(&pool, parent, "Series", unique_tmdb_id(), 0, &[]).await;
-    let child: i64 = sqlx::query_scalar(
-        "INSERT INTO media_entities (library_id, type, name, series_id)
-         VALUES ($1, 'Episode', 'Moving', $2) RETURNING id",
+    let (series, episodes) = insert_test_series_and_episodes(
+        &pool,
+        parent,
+        "Series",
+        unique_tmdb_id(),
+        0,
+        &[(1, 1, "Child")],
     )
-    .bind(parent)
-    .bind(series)
-    .fetch_one(&pool)
-    .await?;
+    .await;
+    let (other, _) =
+        insert_test_series_and_episodes(&pool, parent, "Other", unique_tmdb_id(), 0, &[]).await;
+    let child = items::entity_id_for_version(&pool, episodes[0])
+        .await?
+        .unwrap();
     let mut barrier = pool.begin().await?;
     let pid =
-        sqlx::query_scalar("SELECT pg_backend_pid() FROM media_versions WHERE id = $1 FOR UPDATE")
-            .bind(series)
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM media_entities WHERE id = $1 FOR UPDATE")
+            .bind(child)
             .fetch_one(&mut *barrier)
             .await?;
     let (written, moved) = tokio::join!(
         items::propagate_series_name(&pool, series, "Renamed"),
         async {
             crate::common::wait_for_blocked_query(&mut barrier, pid).await?;
-            sqlx::query("UPDATE media_entities SET library_id = $1 WHERE id = $2")
-                .bind(destination)
+            sqlx::query("UPDATE media_entities SET tv_parent_id = (SELECT entity_id FROM media_versions WHERE id=$1) WHERE id = $2")
+                .bind(other)
                 .bind(child)
                 .execute(&mut *barrier)
                 .await?;
@@ -330,15 +289,12 @@ async fn series_propagation_retries_when_a_child_moves_while_waiting() -> Result
     );
     moved?;
     written?;
-    let name: String = sqlx::query_scalar(
-        "SELECT extra_data->>'SeriesName' FROM media_entities WHERE id = $1 AND library_id = $2",
-    )
-    .bind(child)
-    .bind(destination)
-    .fetch_one(&pool)
-    .await?;
-    assert_eq!(name, "Renamed");
+    let child = items::get_by_id(&pool, episodes[0]).await?.unwrap();
+    assert_eq!(child.series_id, Some(other));
+    assert!(child.extra_data.get("SeriesName").is_none());
+    items::propagate_series_name(&pool, other, "New parent").await?;
+    let child = items::get_by_id(&pool, episodes[0]).await?.unwrap();
+    assert_eq!(child.extra_data["SeriesName"], "New parent");
     emby_db::repo::libraries::delete(&pool, parent).await?;
-    emby_db::repo::libraries::delete(&pool, destination).await?;
     Ok(())
 }

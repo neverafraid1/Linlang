@@ -3681,7 +3681,7 @@
       "wave": "W5"
     },
     "linlang-server / main / main / AppState / media_cache": {
-      "count": 2,
+      "count": 3,
       "wave": "W5"
     },
     "linlang-server / main / spawn_session_maintenance_worker / AppState / session_cache": {
@@ -3696,14 +3696,6 @@
       "count": 1,
       "wave": "W4"
     },
-    "linlang-server / metadata_resume / flush_dirty_resume_libraries / AppState / db": {
-      "count": 1,
-      "wave": "W4"
-    },
-    "linlang-server / metadata_resume / flush_dirty_resume_libraries / AppState / media_cache": {
-      "count": 1,
-      "wave": "W4"
-    },
     "linlang-server / metadata_resume / load_or_build_resume_context / AppState / db": {
       "count": 1,
       "wave": "W4"
@@ -3713,6 +3705,10 @@
       "wave": "W4"
     },
     "linlang-server / metadata_resume / metadata_scrape_resume_worker / AppState / jobs": {
+      "count": 1,
+      "wave": "W4"
+    },
+    "linlang-server / metadata_resume / publish_resume_changes / AppState / media_cache": {
       "count": 1,
       "wave": "W4"
     },
@@ -3757,7 +3753,7 @@
       "wave": "W5"
     },
     "linlang-server / scanner_service / finish_catalog / AppState / db": {
-      "count": 2,
+      "count": 1,
       "wave": "W5"
     },
     "linlang-server / scanner_service / finish_catalog / AppState / indexing": {
@@ -3957,10 +3953,10 @@
       "wave": "W5"
     },
     "linlang-server / scanner_service::post_scan / process_work / AppState / db": {
-      "count": 2,
+      "count": 1,
       "wave": "W5"
     },
-    "linlang-server / scanner_service::post_scan / publish_phase1_metadata / AppState / db": {
+    "linlang-server / scanner_service::post_scan / process_work / AppState / media_cache": {
       "count": 1,
       "wave": "W5"
     },
@@ -3981,6 +3977,18 @@
       "wave": "W5"
     },
     "linlang-server / scanner_service::post_scan / sync_collections / AppState / db": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "linlang-server / scanner_service::recovery / rescan_missing / AppState / db": {
+      "count": 1,
+      "wave": "W5"
+    },
+    "linlang-server / scanner_service::recovery / rescan_missing / AppState / indexing": {
+      "count": 2,
+      "wave": "W5"
+    },
+    "linlang-server / scanner_service::recovery / rescan_missing / AppState / runtime_config": {
       "count": 1,
       "wave": "W5"
     },
@@ -4033,7 +4041,7 @@
       "wave": "W5"
     },
     "linlang-server / workers / flush_deleted_media_events / AppState / db": {
-      "count": 2,
+      "count": 1,
       "wave": "W5"
     },
     "linlang-server / workers / flush_deleted_media_events / AppState / indexing": {

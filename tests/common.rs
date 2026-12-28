@@ -598,6 +598,7 @@ pub fn empty_media_insert(
 ) -> emby_db::repo::items::MediaItemInsert {
     emby_db::repo::items::MediaItemInsert {
         sort_name: Some(name.to_lowercase()),
+        path: Some(format!("/media/{}.mkv", uuid::Uuid::new_v4())),
         name,
         item_type: item_type.into(),
         library_id,
@@ -605,8 +606,6 @@ pub fn empty_media_insert(
         media_sources: serde_json::json!([]),
         media_streams: serde_json::json!([]),
         provider_ids: serde_json::json!({}),
-        image_tags: serde_json::json!({}),
-        backdrop_image_tags: serde_json::json!([]),
         people: serde_json::json!([]),
         genres: serde_json::json!([]),
         studios: serde_json::json!([]),
@@ -617,6 +616,22 @@ pub fn empty_media_insert(
         locked_fields: serde_json::json!([]),
         extra_data: serde_json::json!({}),
         ..Default::default()
+    }
+}
+
+/// Seed real image slots. Tags in item projections always come from these rows.
+pub async fn set_artwork(pool: &sqlx::PgPool, version: i64, slots: &[(&str, &str)]) {
+    let entity = emby_db::repo::items::entity_id_for_version(pool, version)
+        .await
+        .unwrap()
+        .unwrap();
+    for &(kind, tag) in slots {
+        let path = format!("/media/art/{entity}/{tag}.jpg");
+        emby_db::repo::images::upsert_owner_image(
+            pool, "Entity", entity, kind, 0, &path, tag, None, None, None, "jpeg",
+        )
+        .await
+        .unwrap();
     }
 }
 
@@ -644,101 +659,79 @@ pub async fn insert_test_series_and_episodes(
     episode_runtime_ticks: i64,
     episodes: &[(i32, i32, &str)],
 ) -> (i64, Vec<i64>) {
-    let series_ent: i64 = sqlx::query_scalar(
-        r#"INSERT INTO media_entities
-             (library_id, name, type, production_year, provider_ids, is_folder, user_data_key)
-           VALUES ($1, $2, 'Series', 2020, $3, TRUE, $4)
-           RETURNING id"#,
-    )
-    .bind(library_id)
-    .bind(show_name)
-    .bind(serde_json::json!({ "Tmdb": tmdb.to_string() }))
-    .bind(format!("series:tmdb:{tmdb}"))
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    let series_pres: i64 = sqlx::query_scalar(
-        r#"INSERT INTO media_presentations (entity_id, library_id)
-           VALUES ($1, $2)
-           RETURNING id"#,
-    )
-    .bind(series_ent)
-    .bind(library_id)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    let series_ver: i64 = sqlx::query_scalar(
-        r#"INSERT INTO media_versions (entity_id, presentation_id, library_id, path, entity_type)
-           VALUES ($1, $2, $3, $4, 'Series')
-           RETURNING id"#,
-    )
-    .bind(series_ent)
-    .bind(series_pres)
-    .bind(library_id)
-    .bind(format!("/media/{show_name}-series-{series_ent}"))
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    sqlx::query("UPDATE media_entities SET primary_version_id = $2 WHERE id = $1")
-        .bind(series_ent)
-        .bind(series_ver)
-        .execute(pool)
-        .await
-        .unwrap();
+    use emby_db::repo::items;
+    let mut series = empty_media_insert(show_name.into(), "Series", library_id);
+    series.is_folder = true;
+    series.is_synthetic = true;
+    series.production_year = Some(2020);
+    series.provider_ids = serde_json::json!({ "Tmdb": tmdb.to_string() });
+    series.path = Some(format!("/media/{show_name}-series-{tmdb}"));
+    let series_id = items::insert(pool, &series).await.unwrap();
 
     let mut out = Vec::new();
     for &(season, number, ep_name) in episodes {
-        let ep_ent: i64 = sqlx::query_scalar(
-            r#"INSERT INTO media_entities
-                 (library_id, name, type, parent_id, series_id, parent_index_number, index_number, provider_ids, user_data_key)
-               VALUES ($1, $2, 'Episode', $3, $3, $4, $5, '{}'::jsonb, $6)
-               RETURNING id"#,
-        )
-        .bind(library_id)
-        .bind(ep_name)
-        .bind(series_ver)
-        .bind(season)
-        .bind(number)
-        .bind(format!("episode:series:tmdb:{tmdb}:s{season}:e{number}"))
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        let ep_pres: i64 = sqlx::query_scalar(
-            r#"INSERT INTO media_presentations (entity_id, library_id)
-               VALUES ($1, $2)
-               RETURNING id"#,
-        )
-        .bind(ep_ent)
-        .bind(library_id)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        let ep_ver: i64 = sqlx::query_scalar(
-            r#"INSERT INTO media_versions
-                 (entity_id, presentation_id, library_id, path, run_time_ticks,
-                  width, height, video_codec, size, entity_type)
-               VALUES ($1, $2, $3, $4, $5, 1920, 1080, 'h264', 500000000, 'Episode')
-               RETURNING id"#,
-        )
-        .bind(ep_ent)
-        .bind(ep_pres)
-        .bind(library_id)
-        .bind(format!(
-            "/media/{show_name}-s{season}e{number}-ep-{ep_ent}.mkv"
-        ))
-        .bind(episode_runtime_ticks)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        sqlx::query("UPDATE media_entities SET primary_version_id = $2 WHERE id = $1")
-            .bind(ep_ent)
-            .bind(ep_ver)
-            .execute(pool)
-            .await
-            .unwrap();
-        out.push(ep_ver);
+        let mut episode = empty_media_insert(ep_name.into(), "Episode", library_id);
+        episode.parent_id = Some(series_id);
+        episode.series_id = Some(series_id);
+        episode.parent_index_number = Some(season);
+        episode.index_number = Some(number);
+        episode.path = Some(format!(
+            "/media/{show_name}-s{season}e{number}-ep-{series_id}.mkv"
+        ));
+        episode.run_time_ticks = Some(episode_runtime_ticks);
+        episode.width = Some(1920);
+        episode.height = Some(1080);
+        episode.video_codec = Some("h264".into());
+        episode.size = Some(500000000);
+        out.push(items::insert(pool, &episode).await.unwrap());
     }
-    (series_ver, out)
+    (series_id, out)
+}
+
+/// Look up the durable identity independently of the selected file.
+pub async fn content_for_version(pool: &sqlx::PgPool, version: i64) -> i64 {
+    sqlx::query_scalar("SELECT e.content_id FROM media_entities e JOIN media_versions v ON v.entity_id = e.id WHERE v.id = $1")
+        .bind(version).fetch_one(pool).await.unwrap()
+}
+
+pub async fn content_for_alias(pool: &sqlx::PgPool, alias: &str) -> i64 {
+    sqlx::query_scalar("SELECT content_id FROM content_keys WHERE data_key = $1")
+        .bind(alias)
+        .fetch_one(pool)
+        .await
+        .unwrap_or_else(|err| panic!("missing alias {alias}: {err}"))
+}
+
+/// A provider alias received before a matching local item exists.
+pub async fn seed_deferred_content(pool: &sqlx::PgPool, media_type: &str, alias: &str) -> i64 {
+    sqlx::query_scalar(
+        "WITH c AS (
+        INSERT INTO content_identities (type) VALUES ($1) RETURNING id
+    ) INSERT INTO content_keys (data_key,content_id) SELECT $2,id FROM c RETURNING content_id",
+    )
+    .bind(media_type)
+    .bind(alias)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+pub async fn assert_no_alias(pool: &sqlx::PgPool, id: i64) {
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM content_keys WHERE content_id=$1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+/// A detached identity with no available copies, for orphan state and lock tests.
+pub async fn detached_content(pool: &sqlx::PgPool, media_type: &str) -> i64 {
+    sqlx::query_scalar("INSERT INTO content_identities (type) VALUES ($1) RETURNING id")
+        .bind(media_type)
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 /// Build a minimal `X-Emby-Authorization` header value for the given token.
@@ -886,8 +879,8 @@ pub async fn wait_for_blocked_query(
     anyhow::bail!("no session blocked by backend {blocker}")
 }
 
-/// Hold the version as a barrier between two repository sessions. The writer
-/// must protect every target library before it can reach the version. Deletion
+/// Hold the item as a barrier between two repository sessions. The writer
+/// must protect every target library before it can reach the item. Deletion
 /// must then wait on the library itself, before entering the cascade.
 pub async fn assert_metadata_serializes_with_delete(
     pool: &sqlx::PgPool,
@@ -899,14 +892,14 @@ pub async fn assert_metadata_serializes_with_delete(
 
     let mut barrier = pool.begin().await?;
     let pid =
-        sqlx::query_scalar("SELECT pg_backend_pid() FROM media_versions WHERE id = $1 FOR UPDATE")
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM media_entities WHERE id = (SELECT entity_id FROM media_versions WHERE id = $1) FOR UPDATE")
             .bind(version)
             .fetch_one(&mut *barrier)
             .await?;
     let (written, deleted) = tokio::join!(write, async {
         let (writer, query) = wait_for_blocked_query(&mut barrier, pid).await?;
         assert!(
-            query.contains("media_versions") && query.contains("FOR SHARE"),
+            query.contains("media_entities") && query.contains("FOR "),
             "{query}"
         );
         // KEY SHARE must remain compatible with ordinary library edits.

@@ -11,7 +11,7 @@ use sqlx::PgPool;
 use crate::{
     entities::{
         media_entities::{Column as EntCol, Entity as MediaEntities},
-        media_versions::{Column as VerCol, Entity as MediaVersions, Relation as VerRel},
+        media_versions::Relation as VerRel,
     },
     orm::{orm_db, orm_err},
 };
@@ -49,7 +49,6 @@ fn target_ids_subquery(
     }
 
     let child = Alias::new("child");
-    let sv = Alias::new("sv");
     let child_cond = if key.item_type == "Season" {
         match key.season {
             Some(s) => Condition::all().add(Expr::col((child.clone(), EntCol::IndexNumber)).eq(s)),
@@ -58,7 +57,13 @@ fn target_ids_subquery(
     } else if key.item_type == "Episode" {
         match (key.season, key.episode) {
             (Some(s), Some(ep)) => Condition::all()
-                .add(Expr::col((child.clone(), EntCol::ParentIndexNumber)).eq(s))
+                .add(
+                    Expr::col((
+                        child.clone(),
+                        crate::projections::media_item::Catalog::ParentIndexNumber,
+                    ))
+                    .eq(s),
+                )
                 .add(Expr::col((child.clone(), EntCol::IndexNumber)).eq(ep)),
             _ => Condition::all().add(Expr::val(false)),
         }
@@ -68,14 +73,17 @@ fn target_ids_subquery(
 
     Query::select()
         .column((child.clone(), EntCol::Id))
-        .from_as(MediaEntities, child.clone())
-        .join_as(
-            JoinType::InnerJoin,
-            MediaVersions,
-            sv.clone(),
-            Expr::col((sv.clone(), VerCol::Id)).equals((child.clone(), EntCol::SeriesId)),
+        .from_as(
+            crate::projections::media_item::Catalog::Table,
+            child.clone(),
         )
-        .and_where(Expr::col((sv, VerCol::EntityId)).in_subquery(root_ids_subquery))
+        .and_where(
+            Expr::col((
+                child.clone(),
+                crate::projections::media_item::Catalog::SeriesEntityId,
+            ))
+            .in_subquery(root_ids_subquery),
+        )
         .and_where(Expr::col((child.clone(), EntCol::LibraryId)).eq(key.library_id))
         .and_where(Expr::col((child, EntCol::Type)).eq(key.item_type))
         .cond_where(child_cond)
@@ -166,7 +174,7 @@ pub async fn find_assets(pool: &PgPool, key: &AssetLookup<'_>) -> DbResult<Vec<(
     if let Some(indexed) = find_indexed_assets(&db, key, root_type).await? {
         return Ok(indexed);
     }
-    if !key.tagged && key.folder.is_empty() {
+    if key.tagged || key.folder.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -174,50 +182,18 @@ pub async fn find_assets(pool: &PgPool, key: &AssetLookup<'_>) -> DbResult<Vec<(
         .select_only()
         .column(EntCol::Id)
         .distinct()
-        .join(JoinType::InnerJoin, VerRel::MediaEntities2.def().rev())
+        .join(JoinType::InnerJoin, VerRel::MediaEntities.def().rev())
         .filter(EntCol::LibraryId.eq(key.library_id))
         .filter(EntCol::Type.eq(root_type));
 
-    if key.tagged {
-        fallback = fallback.filter(Expr::cust(
-            "NOT EXISTS (SELECT 1 FROM media_entity_provider_ids p WHERE p.entity_id = media_entities.id)",
-        ));
+    for (provider, value) in [("tmdb", key.tmdb), ("tvdb", key.tvdb)] {
+        if let Some(value) = value {
+            fallback = fallback.filter(Expr::cust_with_values(
+                "NOT EXISTS (SELECT 1 FROM media_entity_provider_ids p WHERE p.entity_id=media_entities.id AND p.provider=$1 AND p.external_id<>$2)",
+                [provider,value]));
+        }
     }
-
-    match (key.tmdb, key.tagged) {
-        (Some(tmdb), true) => {
-            fallback = fallback.filter(Expr::cust_with_values(
-                "media_entities.provider_ids->>'Tmdb' = $1",
-                [tmdb.to_owned()],
-            ));
-        }
-        (Some(tmdb), false) => {
-            fallback = fallback.filter(Expr::cust_with_values(
-                "(media_entities.provider_ids->>'Tmdb' = $1 OR media_entities.provider_ids->>'Tmdb' IS NULL)",
-                [tmdb.to_owned()],
-            ));
-        }
-        (None, _) => {}
-    }
-
-    match (key.tvdb, key.tagged) {
-        (Some(tvdb), true) => {
-            fallback = fallback.filter(Expr::cust_with_values(
-                "media_entities.provider_ids->>'Tvdb' = $1",
-                [tvdb.to_owned()],
-            ));
-        }
-        (Some(tvdb), false) => {
-            fallback = fallback.filter(Expr::cust_with_values(
-                "(media_entities.provider_ids->>'Tvdb' = $1 OR media_entities.provider_ids->>'Tvdb' IS NULL)",
-                [tvdb.to_owned()],
-            ));
-        }
-        (None, _) => {}
-    }
-
-    if !key.tagged {
-        fallback = fallback.filter(Expr::cust_with_values(
+    fallback = fallback.filter(Expr::cust_with_values(
             "(lower(media_entities.name) IN (lower($1), lower($2)) \
               OR lower(media_entities.name || ' (' || media_entities.production_year || ')') = lower($3) \
               OR lower(regexp_replace( \
@@ -233,7 +209,6 @@ pub async fn find_assets(pool: &PgPool, key: &AssetLookup<'_>) -> DbResult<Vec<(
                 key.title.to_owned(),
             ],
         ));
-    }
 
     let targets = target_ids_subquery(fallback.into_query(), root_type, key);
     let candidates = MediaEntities::find()

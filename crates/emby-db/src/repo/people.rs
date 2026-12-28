@@ -1,17 +1,24 @@
 //! Canonical person metadata shared by cast credits in all libraries.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
+
+mod credits;
+use crate::projections::media_item::Catalog;
+pub(crate) use credits::replace_credits;
+pub use credits::{
+    tmdb_keys_for_version, upsert_import_stubs, upsert_person_stubs_keys, upsert_stubs,
+};
 
 use crate::error::DbResult;
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveValue::Set,
-    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend,
-    DbErr, EntityTrait, ExprTrait, FromQueryResult, JoinType, Order, QueryFilter, QuerySelect,
-    SelectExt, Statement, TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait,
+    ExprTrait, FromQueryResult, JoinType, Order, QueryFilter, QuerySelect, SelectExt, Statement,
+    TransactionTrait,
     sea_query::{
         Alias, Asterisk, Expr, Func, OnConflict, Query, SelectStatement,
-        extension::postgres::{PgBinOper, PgExpr, PgFunc},
+        extension::postgres::PgFunc,
     },
 };
 use serde_json::Value;
@@ -23,10 +30,8 @@ use crate::{
         media_entities::{Column as EntityCol, Entity as MediaEntities},
         people::{Column as Col, Entity as People},
         person_credits::{Column as CreditCol, Entity as Credits},
-        person_library_credits::{Column as LibraryCreditCol, Entity as LibraryCredits},
         user_person_data::{self, Column as UserCol, Entity as UserData},
     },
-    entities_ext::{PersonCountDirtyIden as Dirty, PersonLibrarySetCountsIden as Counts},
     orm::{
         alias_col_eq_any, col_eq_any, fetch_all, fetch_optional_row, fetch_optional_value,
         fetch_rows, orm_db, orm_err,
@@ -34,7 +39,7 @@ use crate::{
     projections::person::{apply_person_projection, person_select_list_sql},
     repo::{
         PagedResult, SortKey, SortSpec, VisibilityPolicy, can_use_bigram_index,
-        escape_like_substring, items::ItemQuery, libraries::MetadataTargets, normalize_policy_tags,
+        escape_like_substring, items::ItemQuery, normalize_policy_tags,
         pagination::derived_total_from_page, positional_policy_filter, seaorm_visibility_condition,
         search_index::person_search_text, search_patterns,
     },
@@ -98,6 +103,7 @@ fn favorite_condition(user_id: Uuid) -> Condition {
 fn entity_scope(filter: &PeopleFavoriteFilter<'_>) -> Condition {
     let entity = Alias::new("entity");
     let col = |column| Expr::col((entity.clone(), column));
+    let relation = |column| Expr::col((entity.clone(), column));
     let mut scope = Condition::all();
     if let Some(ids) = filter.entity_ids {
         scope = scope.add(alias_col_eq_any(
@@ -114,15 +120,15 @@ fn entity_scope(filter: &PeopleFavoriteFilter<'_>) -> Condition {
         scope = scope.add(Func::lower(col(EntityCol::Type)).eq(PgFunc::any(lowered)));
     }
     if let Some(id) = filter.parent_id {
-        let mut parent = Condition::any().add(col(EntityCol::ParentId).eq(id));
+        let mut parent = Condition::any().add(relation(Catalog::ParentId).eq(id));
         if filter.recursive {
             parent = parent
                 .add(col(EntityCol::LibraryId).eq(id))
-                .add(col(EntityCol::SeriesId).eq(id))
-                .add(col(EntityCol::SeasonId).eq(id));
+                .add(relation(Catalog::SeriesId).eq(id))
+                .add(relation(Catalog::SeasonId).eq(id));
         } else {
             parent = parent.add(
-                col(EntityCol::ParentId)
+                relation(Catalog::ParentId)
                     .is_null()
                     .and(col(EntityCol::LibraryId).eq(id)),
             );
@@ -137,30 +143,25 @@ fn visible_credit(
     policy: VisibilityPolicy<'_>,
     favorite: Option<&PeopleFavoriteFilter<'_>>,
 ) -> Expr {
+    let entity = Alias::new("entity");
     let mut credit = Query::select();
     credit
         .expr(Expr::Constant(1.into()))
         .from(Credits)
-        .and_where(Expr::col((Credits, CreditCol::IdentityKey)).eq(person_col(Col::IdentityKey)));
+        .join_as(
+            JoinType::InnerJoin,
+            Catalog::Table,
+            entity.clone(),
+            Expr::col((entity.clone(), EntityCol::Id)).equals((Credits, CreditCol::EntityId)),
+        )
+        .and_where(Expr::col((Credits, CreditCol::PersonId)).eq(person_col(Col::Id)))
+        .and_where(Expr::col((entity.clone(), EntityCol::PrimaryVersionId)).is_not_null())
+        .cond_where(seaorm_visibility_condition("entity", policy));
     if let Some(ids) = library_ids {
-        credit.and_where(col_eq_any(CreditCol::LibraryId, ids.to_vec()));
+        credit.and_where(alias_col_eq_any(entity, EntityCol::LibraryId, ids.to_vec()));
     }
-
-    // The credit foreign key guarantees existence. Only join the entity if
-    // we have predicates on it, keeping unrestricted probes index-only.
-    let visibility = seaorm_visibility_condition("entity", policy);
-    let scope = favorite.map(entity_scope).unwrap_or_else(Condition::all);
-    if !visibility.is_empty() || !scope.is_empty() {
-        let entity = Alias::new("entity");
-        credit
-            .join_as(
-                JoinType::InnerJoin,
-                MediaEntities,
-                entity.clone(),
-                Expr::col((entity, EntityCol::Id)).equals((Credits, CreditCol::EntityId)),
-            )
-            .cond_where(visibility)
-            .cond_where(scope);
+    if let Some(filter) = favorite {
+        credit.cond_where(entity_scope(filter));
     }
     Expr::exists(credit)
 }
@@ -209,7 +210,7 @@ fn scoped_people(
 ) -> SelectStatement {
     let mut select = Query::select();
     select
-        .from_as(People, Alias::new("person"))
+        .from_as("person_profiles", Alias::new("person"))
         .and_where(visible_credit(library_ids, policy, favorite));
     if let Some(fav) = favorite {
         let exists = person_favorite(fav.user_id);
@@ -248,62 +249,17 @@ fn order_people(select: &mut SelectStatement, by_date: bool, descending: bool, m
         .order_by_expr(person_col(Col::IdentityKey), tie);
 }
 
-// Keep the dirty check and both counts in one MVCC snapshot. PostgreSQL
-// executes only the selected CASE branch, including under a generic plan.
+// Count distinct profiles with a visible representative across the selected libraries.
 fn identity_count(library_ids: &[i64]) -> SelectStatement {
-    let dirty = Query::select()
-        .expr(Expr::Constant(1.into()))
-        .from(Dirty::Table)
-        .take();
-    let rollup = Query::select()
-        .expr(
-            Func::coalesce([
-                Expr::col(Counts::IdentityCount).sum(),
-                Expr::Constant(0.into()),
-            ])
-            .cast_as("bigint"),
-        )
-        .from(Counts::Table)
-        .and_where(Expr::col(Counts::LibraryIds).binary(PgBinOper::Overlap, library_ids.to_vec()))
-        .take();
-    let identities = Query::select()
-        .distinct()
-        .column(LibraryCreditCol::IdentityKey)
-        .from(LibraryCredits)
-        .and_where(col_eq_any(
-            LibraryCreditCol::LibraryId,
-            library_ids.to_vec(),
-        ))
-        .take();
-    let plc = Alias::new("plc");
-    let identity = (plc.clone(), LibraryCreditCol::IdentityKey);
-    // The covering index omits blank names, but identity_count includes
-    // them. Probe the unique key only on a miss to distinguish a blank
-    // canonical row from a credit awaiting materialization.
-    let canonical = Query::select()
-        .expr(Expr::Constant(1.into()))
-        .from(People)
-        .and_where(Expr::col((People, Col::IdentityKey)).equals(identity.clone()))
-        .take();
-    let live = Query::select()
-        .expr(Expr::col(Asterisk).count())
-        .from_subquery(identities, plc)
-        .join_as(
-            JoinType::LeftJoin,
-            People,
-            Alias::new("person"),
-            person_col(Col::IdentityKey)
-                .equals(identity)
-                .and(Expr::cust("BTRIM(person.name) <> ''")),
-        )
-        .and_where(
-            person_col(Col::IdentityKey)
-                .is_not_null()
-                .or(Expr::exists(canonical)),
-        )
-        .take();
     Query::select()
-        .expr(Expr::case(Expr::exists(dirty).not(), rollup).finally(live))
+        .expr(Expr::col((Credits, CreditCol::PersonId)).count_distinct())
+        .from(Credits)
+        .inner_join(
+            MediaEntities,
+            Expr::col((MediaEntities, EntityCol::Id)).equals((Credits, CreditCol::EntityId)),
+        )
+        .and_where(col_eq_any(EntityCol::LibraryId, library_ids.to_vec()))
+        .and_where(EntityCol::PrimaryVersionId.is_not_null())
         .take()
 }
 
@@ -338,7 +294,9 @@ pub(super) async fn fetch_person_rows_from_statement(
 
 async fn person_by(pool: &PgPool, predicate: Expr) -> DbResult<Option<PersonRow>> {
     let mut select = Query::select();
-    select.from_as(People, "person").and_where(predicate);
+    select
+        .from_as("person_profiles", "person")
+        .and_where(predicate);
     apply_person_projection(&mut select, Alias::new("person"));
     Ok(fetch_optional_row::<PersonQueryRow>(&orm_db(pool), &select)
         .await?
@@ -461,108 +419,6 @@ pub async fn favorite_ids(
     Ok(ids.into_iter().collect())
 }
 
-/// Upsert credit stubs and load the canonical profiles for import callers.
-pub async fn upsert_stubs(pool: &PgPool, stubs: &[PersonStub]) -> DbResult<Vec<PersonRow>> {
-    let keys = upsert_person_stubs_keys(pool, stubs).await?;
-    if keys.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut select = Query::select();
-    select.from_as(People, "person").and_where(alias_col_eq_any(
-        Alias::new("person"),
-        Col::IdentityKey,
-        keys,
-    ));
-    person_rows(&orm_db(pool), select).await
-}
-
-/// Return the deduplicated keys after all batches succeed. A no-op conflict
-/// also confirms the key exists, even though RETURNING would omit that row.
-/// Sorting keeps concurrent scrapes in the same lock order and prevents a
-/// batch from updating a duplicate key twice (SQLSTATE 21000).
-pub async fn upsert_person_stubs_keys(
-    pool: &PgPool,
-    stubs: &[PersonStub],
-) -> DbResult<Vec<String>> {
-    if stubs.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut deduped = BTreeMap::<&str, PersonStub>::new();
-    for stub in stubs {
-        deduped
-            .entry(stub.identity_key.as_str())
-            .and_modify(|existing| {
-                if existing.name.trim().is_empty() && !stub.name.trim().is_empty() {
-                    existing.name = stub.name.clone();
-                }
-                if existing.image_url.is_none() && stub.image_url.is_some() {
-                    existing.image_url = stub.image_url.clone();
-                }
-                if let Some(incoming_obj) = stub.provider_ids.as_object() {
-                    if !existing.provider_ids.is_object() {
-                        existing.provider_ids = Value::Object(serde_json::Map::new());
-                    }
-                    if let Some(existing_obj) = existing.provider_ids.as_object_mut() {
-                        for (k, v) in incoming_obj {
-                            existing_obj.insert(k.clone(), v.clone());
-                        }
-                    }
-                }
-            })
-            .or_insert_with(|| stub.clone());
-    }
-    let ordered: Vec<PersonStub> = deduped.into_values().collect();
-
-    let db = orm_db(pool);
-    for chunk in ordered.chunks(1_000) {
-        // One JSONB value per stub preserves nullable URLs, including the
-        // distinction between an absent URL and an empty string.
-        let rows = chunk
-            .iter()
-            .map(|stub| {
-                let name = stub.name.trim();
-                serde_json::json!({
-                    "identity_key": stub.identity_key,
-                    "name": name,
-                    "provider_ids": stub.provider_ids,
-                    "image_url": stub.image_url,
-                    "search_text": person_search_text(name),
-                })
-            })
-            .collect::<Vec<_>>();
-        // arch-guard: allow-raw-sql(PG18 ordered UNNEST batch with conditional JSONB conflict merge)
-        let stmt = Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            r#"INSERT INTO people (identity_key, name, provider_ids, image_url, search_text)
-               SELECT stub->>'identity_key', stub->>'name', stub->'provider_ids',
-                      stub->>'image_url', stub->>'search_text'
-                 FROM UNNEST($1::jsonb[]) WITH ORDINALITY AS batch(stub, ord)
-                ORDER BY ord
-                ON CONFLICT (identity_key) DO UPDATE SET
-                    name = CASE
-                        WHEN BTRIM(people.name) = '' THEN EXCLUDED.name
-                        ELSE people.name
-                    END,
-                    search_text = CASE
-                        WHEN BTRIM(people.name) = '' OR people.search_text = '' THEN EXCLUDED.search_text
-                        ELSE people.search_text
-                    END,
-                    provider_ids = people.provider_ids || EXCLUDED.provider_ids,
-                    image_url = COALESCE(people.image_url, EXCLUDED.image_url),
-                    date_modified = NOW()
-                WHERE (BTRIM(people.name) = '' AND BTRIM(EXCLUDED.name) <> '')
-                   OR people.search_text = ''
-                   OR people.provider_ids IS DISTINCT FROM people.provider_ids || EXCLUDED.provider_ids
-                   OR (people.image_url IS NULL AND EXCLUDED.image_url IS NOT NULL)"#,
-            [rows.into()],
-        );
-        db.execute_raw(stmt).await.map_err(orm_err)?;
-    }
-
-    Ok(ordered.into_iter().map(|stub| stub.identity_key).collect())
-}
-
 pub async fn get_by_identity(pool: &PgPool, identity_key: &str) -> DbResult<Option<PersonRow>> {
     person_by(pool, person_col(Col::IdentityKey).eq(identity_key)).await
 }
@@ -625,8 +481,8 @@ fn dedup_lower_person_names(names: &[String]) -> Vec<String> {
 
 /// Fetch one visible stored person for each requested display name. The
 /// identity-key tie break matches [`get_by_name_in_libraries`] while driving
-/// `people_name_ci_idx` + `person_credits_identity_library_idx` via
-/// `UNNEST` + `CROSS JOIN LATERAL` so PostgreSQL 18 probes one B-tree entry per
+/// `people_name_ci_idx` + `credits_by_person` via
+/// `UNNEST` + `CROSS JOIN LATERAL` so PostgreSQL 19 probes one B-tree entry per
 /// name instead of overestimating `LOWER(name) = ANY($1)` into a parallel full
 /// scan of `person_credits` and `media_entities`.
 pub async fn get_by_names_in_libraries(
@@ -646,7 +502,7 @@ pub async fn get_by_names_in_libraries(
     let person_cols = person_select_list_sql("person");
     let inner_cols = person_select_list_sql("p");
     let mut params = vec![lower_names.into(), library_ids.to_vec().into()];
-    let (join, filter) = if has_entity_policy(policy) {
+    let filter = if has_entity_policy(policy) {
         let (tags, predicate) = positional_policy_filter(
             "entity",
             3,
@@ -658,26 +514,23 @@ pub async fn get_by_names_in_libraries(
             tags.into(),
             policy.tag_blocking_mode_inclusive.into(),
         ]);
-        (
-            "JOIN media_entities AS entity ON entity.id = credit.entity_id",
-            format!("AND {predicate}"),
-        )
+        format!("AND {predicate}")
     } else {
-        ("", String::new())
+        String::new()
     };
     let sql = format!(
         r#"SELECT {person_cols}
              FROM UNNEST($1::text[]) WITH ORDINALITY AS req(lower_name, ord)
              CROSS JOIN LATERAL (
                  SELECT {inner_cols}
-                   FROM people AS p
+                   FROM person_profiles AS p
                   WHERE LOWER(p.name) = req.lower_name
                     AND EXISTS (
                         SELECT 1
                           FROM person_credits AS credit
-                          {join}
-                         WHERE credit.identity_key = p.identity_key
-                           AND credit.library_id = ANY($2)
+                          JOIN media_entities AS entity ON entity.id=credit.entity_id
+                         WHERE credit.person_id = p.id AND entity.primary_version_id IS NOT NULL
+                           AND entity.library_id = ANY($2)
                            {filter}
                     )
                   ORDER BY p.identity_key ASC
@@ -685,7 +538,7 @@ pub async fn get_by_names_in_libraries(
              ) AS person
             ORDER BY req.ord"#
     );
-    // arch-guard: allow-raw-sql(PG18 UNNEST WITH ORDINALITY and LATERAL top-one indexed name probes)
+    // arch-guard: allow-raw-sql(PG19 UNNEST WITH ORDINALITY and LATERAL top-one indexed name probes)
     let stmt = Statement::from_sql_and_values(DbBackend::Postgres, sql, params);
     fetch_person_rows_from_statement(&orm_db(pool), stmt).await
 }
@@ -740,9 +593,9 @@ pub async fn filtered_people_page(
         .map(|col| ("person", col)),
     );
     if query.any_provider_id_equals.is_some() || !query.provider_id_presence.is_empty() {
-        select.column(("person", Col::ProviderIds));
+        select.column(("person", "provider_ids"));
     } else {
-        select.expr_as(Expr::cust("NULL::jsonb"), Col::ProviderIds);
+        select.expr_as(Expr::cust("NULL::jsonb"), "provider_ids");
     }
     let overview = if query.has_overview.is_some() {
         // Match Rust str::trim even when the database locale classifies
@@ -904,236 +757,6 @@ pub async fn identity_keys_by_ids(pool: &PgPool, ids: &[i64]) -> DbResult<HashMa
     Ok(rows.into_iter().collect())
 }
 
-const PERSON_CREDIT_PROJECTION_AGG_SQL: &str = r#"COALESCE(
-    jsonb_agg(
-        CASE
-            WHEN person.id IS NULL THEN
-                credit.value - 'PublicId' - 'PrimaryImageTag'
-            ELSE
-                CASE
-                    WHEN person.primary_image_tag IS NULL THEN
-                        jsonb_set(
-                            credit.value - 'PrimaryImageTag',
-                            '{PublicId}',
-                            to_jsonb(person.id::text),
-                            true
-                        )
-                    ELSE
-                        jsonb_set(
-                            jsonb_set(
-                                credit.value,
-                                '{PublicId}',
-                                to_jsonb(person.id::text),
-                                true
-                            ),
-                            '{PrimaryImageTag}',
-                            to_jsonb(person.primary_image_tag),
-                            true
-                        )
-                END
-        END
-        ORDER BY credit.ordinality
-    ),
-    '[]'::jsonb
-)"#;
-
-/// Rebuilds the denormalized client projection for one media entity. `Id`
-/// remains the canonical identity key used by `person_credits`; `PublicId`
-/// and `PrimaryImageTag` are read caches that can be regenerated from
-/// `people`.
-pub async fn cache_item_person_projection(pool: &PgPool, item_id: i64) -> DbResult<()> {
-    let (tx, entities) = MetadataTargets::Credits.lock(pool, item_id).await?;
-    if let Some(&entity_id) = entities.first() {
-        cache_projection(&tx, entity_id).await?;
-    }
-    tx.commit().await.map_err(orm_err)
-}
-
-// MetadataTargets::Credits holds FOR NO KEY UPDATE until commit, so the
-// projection cannot race an edit of the underlying cast.
-async fn cache_projection(tx: &DatabaseTransaction, entity_id: i64) -> DbResult<()> {
-    let sql = format!(
-        r#"WITH target AS MATERIALIZED (
-               SELECT entity.id,
-                      (
-                          SELECT {PERSON_CREDIT_PROJECTION_AGG_SQL}
-                          FROM jsonb_array_elements(
-                              CASE
-                                  WHEN jsonb_typeof(entity.people) = 'array' THEN entity.people
-                                  ELSE '[]'::jsonb
-                              END
-                          ) WITH ORDINALITY AS credit(value, ordinality)
-                          LEFT JOIN people AS person
-                            ON person.identity_key = BTRIM(credit.value->>'Id')
-                      ) AS new_people
-               FROM media_entities AS entity
-               WHERE entity.id = $1
-           )
-           UPDATE media_entities AS entity
-           SET people = target.new_people
-           FROM target
-           WHERE entity.id = target.id
-             AND entity.people IS DISTINCT FROM target.new_people"#
-    );
-    // arch-guard: allow-raw-sql(PG18 MATERIALIZED computes the ordered JSONB projection once)
-    let stmt = Statement::from_sql_and_values(DbBackend::Postgres, sql, [entity_id.into()]);
-    tx.execute_raw(stmt).await.map_err(orm_err)?;
-    Ok(())
-}
-
-/// Materializes any missing canonical person rows for one item's credits and
-/// refreshes its projection cache. This is used by the administrator metadata
-/// editor, whose People payload may introduce identities outside a scrape.
-pub async fn materialize_item_credits(pool: &PgPool, item_id: i64) -> DbResult<()> {
-    let (tx, entities) = MetadataTargets::Credits.lock(pool, item_id).await?;
-    if let Some(&entity_id) = entities.first() {
-        insert_missing_credits(&tx, entity_id).await?;
-        cache_projection(&tx, entity_id).await?;
-    }
-    tx.commit().await.map_err(orm_err)
-}
-
-async fn insert_missing_credits(tx: &DatabaseTransaction, entity_id: i64) -> DbResult<()> {
-    // arch-guard: allow-raw-sql(PG18 DISTINCT ON expands JSONB credits for the locked entity)
-    let stmt = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        r#"INSERT INTO people (identity_key, name, provider_ids, image_url)
-           SELECT DISTINCT ON (BTRIM(credit.value->>'Id'))
-                  BTRIM(credit.value->>'Id'),
-                  BTRIM(credit.value->>'Name'),
-                  CASE
-                      WHEN jsonb_typeof(credit.value->'ProviderIds') = 'object'
-                      THEN credit.value->'ProviderIds'
-                      ELSE '{}'::jsonb
-                  END,
-                  NULLIF(BTRIM(credit.value->>'ImageUrl'), '')
-           FROM media_entities AS entity
-           CROSS JOIN LATERAL jsonb_array_elements(
-               CASE WHEN jsonb_typeof(entity.people) = 'array'
-                    THEN entity.people ELSE '[]'::jsonb END
-           ) AS credit(value)
-           WHERE entity.id = $1
-             AND NULLIF(BTRIM(credit.value->>'Id'), '') IS NOT NULL
-             AND NULLIF(BTRIM(credit.value->>'Name'), '') IS NOT NULL
-           ORDER BY BTRIM(credit.value->>'Id')
-           ON CONFLICT (identity_key) DO NOTHING
-           RETURNING id, name"#,
-        [entity_id.into()],
-    );
-    let inserted = tx.query_all_raw(stmt).await.map_err(orm_err)?;
-    if !inserted.is_empty() {
-        let mut ids = Vec::with_capacity(inserted.len());
-        let mut texts = Vec::with_capacity(inserted.len());
-        for row in inserted {
-            let (id, name): (i64, String) = row.try_get_many_by_index().map_err(orm_err)?;
-            ids.push(id);
-            texts.push(person_search_text(&name));
-        }
-        // arch-guard: allow-raw-sql(PG18 UPDATE FROM UNNEST for all newly inserted person search keys)
-        let stmt = Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            r#"UPDATE people AS target
-               SET search_text = updates.search_text
-               FROM UNNEST($1::bigint[], $2::text[]) AS updates(id, search_text)
-               WHERE target.id = updates.id"#,
-            [ids.into(), texts.into()],
-        );
-        tx.execute_raw(stmt).await.map_err(orm_err)?;
-    }
-    Ok(())
-}
-
-/// Creates canonical person stubs for credits written before person metadata
-/// was materialized and repairs any entity credit arrays missing `PublicId`.
-/// The completion marker keeps normal server starts from repeatedly scanning a
-/// catalogue that may contain hundreds of thousands of titles.
-pub async fn backfill_people_from_entity_credits(pool: &PgPool) -> DbResult<u64> {
-    const COMPLETION_SETTING: &str = "people_credit_backfill_v3";
-
-    if super::settings::get(pool, COMPLETION_SETTING)
-        .await?
-        .as_deref()
-        == Some("complete")
-    {
-        return Ok(0);
-    }
-    #[derive(FromQueryResult)]
-    struct MissingPerson {
-        identity_key: String,
-        name: String,
-    }
-
-    let db = orm_db(pool);
-    // arch-guard: allow-raw-sql(PG18 DISTINCT ON selects the first canonical credit per missing identity)
-    let stmt = Statement::from_string(
-        DbBackend::Postgres,
-        r#"SELECT DISTINCT ON (credit.identity_key)
-                  credit.identity_key,
-                  BTRIM(credit.name) AS name
-           FROM person_credits AS credit
-           LEFT JOIN people AS existing ON existing.identity_key = credit.identity_key
-           WHERE existing.identity_key IS NULL
-             AND NULLIF(BTRIM(credit.identity_key), '') IS NOT NULL
-             AND NULLIF(BTRIM(credit.name), '') IS NOT NULL
-           ORDER BY credit.identity_key, credit.library_id, credit.entity_id"#,
-    );
-    let missing = fetch_all::<MissingPerson>(&db, stmt).await?;
-    let mut inserted = 0;
-    for chunk in missing.chunks(1_000) {
-        let models = chunk
-            .iter()
-            .map(|person| crate::entities::people::ActiveModel {
-                identity_key: Set(person.identity_key.clone()),
-                name: Set(person.name.clone()),
-                search_text: Set(person_search_text(&person.name)),
-                ..Default::default()
-            });
-        inserted += People::insert_many(models)
-            .on_conflict(OnConflict::column(Col::IdentityKey).do_nothing().to_owned())
-            .exec_without_returning(&db)
-            .await
-            .map_err(orm_err)?;
-    }
-
-    let tx = db.begin().await.map_err(orm_err)?;
-    repair_projections(&tx).await?;
-    super::settings::set_on(&tx, COMPLETION_SETTING, "complete").await?;
-    tx.commit().await.map_err(orm_err)?;
-    Ok(inserted)
-}
-
-async fn repair_projections(tx: &DatabaseTransaction) -> DbResult<()> {
-    let sql = format!(
-        r#"WITH targets AS (
-               SELECT entity.id, entity.people FROM media_entities AS entity
-               WHERE jsonb_typeof(entity.people) = 'array'
-                 AND EXISTS (
-                     SELECT 1
-                     FROM jsonb_array_elements(
-                         CASE WHEN jsonb_typeof(entity.people) = 'array'
-                              THEN entity.people ELSE '[]'::jsonb END
-                     ) AS credit(value)
-                     JOIN people AS person ON person.identity_key = BTRIM(credit.value->>'Id')
-                     WHERE NULLIF(BTRIM(credit.value->>'PublicId'), '') IS NULL
-                 )
-               ORDER BY entity.id
-               FOR NO KEY UPDATE
-           )
-           UPDATE media_entities AS entity
-           SET people = (
-               SELECT {PERSON_CREDIT_PROJECTION_AGG_SQL}
-               FROM jsonb_array_elements(targets.people) WITH ORDINALITY AS credit(value, ordinality)
-               LEFT JOIN people AS person ON person.identity_key = BTRIM(credit.value->>'Id')
-           )
-           FROM targets
-           WHERE entity.id = targets.id"#
-    );
-    // arch-guard: allow-raw-sql(PG18 ordered row locks and WITH ORDINALITY repair of legacy JSONB arrays)
-    let stmt = Statement::from_string(DbBackend::Postgres, sql);
-    tx.execute_raw(stmt).await.map_err(orm_err)?;
-    Ok(())
-}
-
 query_result! {
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
     pub struct PortraitSnapshot {
@@ -1158,7 +781,7 @@ pub async fn claim_metadata_refreshes(
     if identity_keys.is_empty() {
         return Ok(Vec::new());
     }
-    // arch-guard: allow-raw-sql(PG18 FOR UPDATE SKIP LOCKED batch claim with atomic snapshot RETURNING)
+    // arch-guard: allow-raw-sql(PG19 FOR UPDATE SKIP LOCKED batch claim with atomic snapshot RETURNING)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
         r#"WITH eligible AS (
@@ -1245,10 +868,6 @@ pub async fn complete_claimed_metadata_refresh(
         .col_expr(Col::Name, Expr::val(trimmed_name))
         .col_expr(Col::SearchText, Expr::val(person_search_text(trimmed_name)))
         .col_expr(Col::Overview, Expr::val(refresh.overview))
-        .col_expr(
-            Col::ProviderIds,
-            Expr::col(Col::ProviderIds).concatenate(refresh.provider_ids.clone()),
-        )
         .col_expr(Col::ExternalUrls, Expr::val(refresh.external_urls.clone()))
         .col_expr(Col::MetadataRefreshedAt, Expr::current_timestamp())
         .col_expr(Col::DateModified, Expr::current_timestamp());
@@ -1287,8 +906,11 @@ pub async fn complete_claimed_metadata_refresh(
             );
         }
     }
-    update.exec(&orm_db(pool)).await.map_err(orm_err)?;
-    Ok(())
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    if update.exec(&tx).await.map_err(orm_err)?.rows_affected > 0 {
+        credits::add_provider_ids(&tx, &observed.identity_key, refresh.provider_ids).await?;
+    }
+    tx.commit().await.map_err(orm_err)
 }
 
 /// Clear a stale local image reference only if it still points at the path
@@ -1346,7 +968,7 @@ pub async fn set_local_image_if_unchanged(
     update_local_image(&orm_db(pool), filter, Some((image_path, primary_image_tag))).await
 }
 
-// PostgreSQL 18 exposes the old row in RETURNING. The UPDATE rechecks the
+// PostgreSQL 19 exposes the old row in RETURNING. The UPDATE rechecks the
 // snapshot predicate after waiting for any concurrent portrait writer.
 async fn update_local_image(
     db: &DatabaseConnection,
@@ -1477,13 +1099,19 @@ mod scope_tests {
         select.expr(Expr::Constant(1.into()));
         super::order_people(&mut select, false, true, true);
         let sql = DbBackend::Postgres.build(&select).sql;
-        assert!(!sql.contains("media_entities"), "{sql}");
+        assert!(
+            sql.contains("primary_version_id") && sql.contains("person_id"),
+            "{sql}"
+        );
         assert!(
             sql.contains(r#"COLLATE "C" DESC, "person"."identity_key" DESC"#),
             "{sql}"
         );
         let count = DbBackend::Postgres.build(&super::identity_count(&[1])).sql;
-        assert!(count.contains("BTRIM(person.name) <> ''"), "{count}");
+        assert!(
+            count.contains("COUNT(DISTINCT") && count.contains("primary_version_id"),
+            "{count}"
+        );
     }
 
     #[test]

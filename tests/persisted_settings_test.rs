@@ -15,7 +15,7 @@ const CLOUD: &str = "/Linlang/CloudDrive/Config";
 const PLAYBACK: &str = "/Linlang/PlaybackStats/Settings";
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL 18 test database"]
+#[ignore = "requires a disposable PostgreSQL test database"]
 async fn admin_settings_reject_corrupt_rows_and_merge_only_persisted_values() -> Result<()> {
     let base = test_database_url();
     let mut admin = PgConnection::connect(&base).await?;

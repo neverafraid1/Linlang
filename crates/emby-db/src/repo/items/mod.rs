@@ -12,6 +12,7 @@ mod series_metadata;
 mod sort;
 mod taste;
 mod version_locks;
+pub(super) use version_locks::{lock_item_for_edit, lock_version_owners};
 mod versions;
 mod write;
 
@@ -21,7 +22,7 @@ mod tests;
 pub use crate::repo::pagination::{
     PagedResult, SortClause, SortDirection, SortKey, SortSpec, derived_total_from_page,
 };
-pub use counts::{count_by_type_for_user_in_libraries, refresh_library_item_counts};
+pub use counts::count_by_type_for_user_in_libraries;
 pub use episodes::{can_use_episode_browse_fast_path, query_episodes_lite};
 pub use hierarchy::{
     TvFolderCountRow, get_library_root_entity_counts, get_next_up_for_series,
@@ -32,23 +33,23 @@ pub use hierarchy::{
 pub use lookup::{
     CatchUpEpisodeRow, CoverCandidate, MarkerEpisodeRow, MarkerSeriesRow, MigrationMediaCandidate,
     MigrationSeasonTarget, PlaybackHistoryItemMeta, PlaylistTarget, ScannerMediaItemRow,
-    TvChildMigrationCandidate, count_library_paths_under_prefix, count_library_physical_versions,
-    cover_candidates, entity_candidates_by_providers, entity_id_for_version,
-    entity_ids_for_versions, existing_version_ids, find_canonical_entity_row_by_provider,
-    find_scraped_episode_by_hierarchy, find_synthetic_season_by_number,
-    find_synthetic_series_by_name_and_year, find_synthetic_series_by_path,
-    find_synthetic_series_by_provider_ids, get_ancestors, get_by_entity_ids,
-    get_by_entity_media_source_id, get_by_id, get_by_id_projected, get_by_ids,
+    TvChildMigrationCandidate, content_ids_for_versions, count_library_paths_under_prefix,
+    count_library_physical_versions, cover_candidates, entity_candidates_by_providers,
+    entity_id_for_version, entity_ids_for_versions, existing_version_ids,
+    find_canonical_entity_row_by_provider, find_scraped_episode_by_hierarchy,
+    find_synthetic_season_by_number, find_synthetic_series_by_name_and_year,
+    find_synthetic_series_by_path, find_synthetic_series_by_provider_ids, get_ancestors,
+    get_by_entity_ids, get_by_entity_media_source_id, get_by_id, get_by_id_projected, get_by_ids,
     get_by_ids_projected, get_by_path, get_by_path_in_library, get_by_presentation_ids,
     get_episode_ids_by_seasons, get_episode_ids_by_series, get_item_tree_ids, get_item_tree_paths,
     get_provider_ids_for_version, get_recursive_refresh_version_ids, get_scanner_items_by_paths,
     get_similar_items, get_similar_items_projected, is_version_locked, list_episode_intros,
     list_library_paths_under_prefix, list_library_physical_paths_after,
     list_library_video_items_after, list_marker_episodes, list_marker_series,
-    list_recent_episodes_for_catch_up_page, locked_hierarchy_targets,
-    playback_history_item_meta_by_versions, playlist_targets, removal_candidates,
-    tv_child_candidates_by_series_providers, user_data_keys_for_versions,
-    version_candidates_by_emby_import, version_candidates_by_paths,
+    list_recent_episodes_for_catch_up_page, list_scoped_physical_paths_after,
+    locked_hierarchy_targets, playback_history_item_meta_by_versions, playlist_targets,
+    removal_candidates, tv_child_candidates_by_series_providers, version_candidates_by_emby_import,
+    version_candidates_by_paths,
 };
 pub use query::{
     ItemQuery, VirtualLibraryQuery, canonical_item_type, query_items, query_matching_targets,

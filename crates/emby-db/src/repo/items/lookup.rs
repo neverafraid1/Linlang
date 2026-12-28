@@ -1,6 +1,7 @@
 //! Direct item lookups, ancestor traversal, version-group reads, and scanner lookups.
 
 use crate::error::DbResult;
+use crate::projections::media_item::Catalog;
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend, ExprTrait,
     FromQueryResult, JoinType, Order, Statement,
@@ -34,7 +35,9 @@ use crate::{
 fn versions() -> SelectStatement {
     Query::select()
         .from(MediaVersions)
-        .inner_join(
+        .join_as(
+            JoinType::InnerJoin,
+            Catalog::Table,
             MediaEntities,
             Expr::col((MediaEntities, EntCol::Id)).equals((MediaVersions, VerCol::EntityId)),
         )
@@ -43,7 +46,7 @@ fn versions() -> SelectStatement {
 
 fn primary_versions() -> SelectStatement {
     Query::select()
-        .from(MediaEntities)
+        .from_as(Catalog::Table, MediaEntities)
         .inner_join(
             MediaVersions,
             Expr::col((MediaVersions, VerCol::Id))
@@ -116,15 +119,10 @@ pub async fn cover_candidates(pool: &PgPool, ids: &[i64]) -> DbResult<Vec<CoverC
     let mut query = versions();
     query
         .columns([VerCol::Id, VerCol::EntityId].map(|c| (MediaVersions, c)))
-        .columns(
-            [
-                EntCol::CommunityRating,
-                EntCol::DateCreated,
-                EntCol::ImageTags,
-                EntCol::BackdropImageTags,
-            ]
-            .map(|c| (MediaEntities, c)),
-        )
+        .column((MediaEntities, EntCol::CommunityRating))
+        .column((MediaEntities, EntCol::DateCreated))
+        .column((MediaEntities, Catalog::ImageTags))
+        .column((MediaEntities, Catalog::BackdropImageTags))
         .and_where(col_eq_any(VerCol::Id, ids.to_vec()));
     Ok(fetch_rows::<CoverCandidateQueryRow>(&orm_db(pool), &query)
         .await?
@@ -165,21 +163,21 @@ pub async fn get_ancestors(pool: &PgPool, id: i64) -> DbResult<Vec<MediaItemRow>
             r#"WITH RECURSIVE ancestors(id, parent_id, depth, visited) AS (
             SELECT version.id, child.parent_id, 0, ARRAY[version.id]
               FROM media_versions version
-              JOIN media_entities child ON child.id = version.entity_id
+              JOIN catalog_entries child ON child.id = version.entity_id
              WHERE version.id = $1
             UNION ALL
             SELECT parent_version.id, parent.parent_id, ancestors.depth + 1,
                    ancestors.visited || parent_version.id
               FROM ancestors
               JOIN media_versions parent_version ON parent_version.id = ancestors.parent_id
-              JOIN media_entities parent ON parent.id = parent_version.entity_id
+              JOIN catalog_entries parent ON parent.id = parent_version.entity_id
              WHERE ancestors.depth < 100
                AND NOT (parent_version.id = ANY(ancestors.visited))
         )
         SELECT {cols}
           FROM ancestors
           JOIN media_versions version ON version.id = ancestors.id
-          JOIN media_entities media_items ON media_items.id = version.entity_id
+          JOIN catalog_entries media_items ON media_items.id = version.entity_id
          WHERE ancestors.depth > 0
          ORDER BY ancestors.depth"#
         ),
@@ -258,15 +256,24 @@ pub async fn get_by_entity_media_source_id(
     fetch_item(&orm_db(pool), &mut query, false).await
 }
 
+/// A path identifies a version only within a library. An unscoped watcher
+/// event must never pick an arbitrary owner of a shared mount.
 pub async fn get_by_path(pool: &PgPool, path: &str) -> DbResult<Option<MediaItemRow>> {
-    fetch_item(
+    let mut hits = fetch_items(
         &orm_db(pool),
         versions()
             .and_where(VerCol::Path.is_not_null())
-            .and_where(VerCol::Path.eq(path)),
+            .and_where(VerCol::Path.eq(path))
+            .limit(2),
         false,
     )
-    .await
+    .await?;
+    if hits.len() > 1 {
+        return Err(crate::DbError::Conflict(
+            "Path belongs to multiple libraries".into(),
+        ));
+    }
+    Ok(hits.pop())
 }
 
 query_result! {
@@ -276,7 +283,7 @@ query_result! {
         pub entity_id: i64,
         pub library_id: i64,
         pub media_type: String,
-        pub user_data_key: String,
+        pub content_id: i64,
         pub provider_ids: serde_json::Value,
     }
     #[derive(FromQueryResult)]
@@ -330,7 +337,7 @@ impl MigrationSeasonTarget {
             .column((MediaEntities, EntCol::IndexNumber))
             .and_where(EntCol::LibraryId.eq(library_id))
             .and_where(Expr::col((MediaEntities, EntCol::Type)).eq(Expr::Constant("Season".into())))
-            .and_where(EntCol::SeriesId.eq(series_id))
+            .and_where(Expr::col((MediaEntities, Catalog::SeriesId)).eq(series_id))
             .and_where(
                 Expr::col((MediaVersions, VerCol::IsSynthetic)).eq(Expr::Constant(true.into())),
             );
@@ -378,7 +385,7 @@ query_result! {
         pub media_type: String,
         pub parent_index_number: Option<i32>,
         pub index_number: Option<i32>,
-        pub user_data_key: String,
+        pub content_id: i64,
         pub series_provider_ids: serde_json::Value,
         pub provider_ids: serde_json::Value,
     }
@@ -412,7 +419,8 @@ async fn keyed_candidates(
     query
         .expr_as(Expr::col((MediaEntities, EntCol::Id)), "entity_id")
         .expr_as(Expr::col((MediaEntities, EntCol::Type)), "media_type")
-        .columns([EntCol::UserDataKey, EntCol::ProviderIds].map(|c| (MediaEntities, c)));
+        .column((MediaEntities, EntCol::ContentId))
+        .column((MediaEntities, Catalog::ProviderIds));
     let rows = fetch_rows::<KeyedCandidateQueryRow>(db, query).await?;
     let mut map: HashMap<String, Vec<MigrationMediaCandidate>> = HashMap::new();
     for row in rows {
@@ -441,7 +449,7 @@ pub async fn version_candidates_by_emby_import(
             .expr_as(source.clone(), "lookup_key")
             .expr_as(Expr::col(EntCol::PrimaryVersionId), "version_id")
             .column(EntCol::LibraryId)
-            .from(MediaEntities)
+            .from_as(Catalog::Table, MediaEntities)
             .and_where(EntCol::PrimaryVersionId.is_not_null())
             .and_where(server.clone().is_not_null())
             .and_where(server.eq(source_server_id))
@@ -504,14 +512,14 @@ pub async fn entity_candidates_by_providers(
                   e.primary_version_id AS version_id,
                   e.id AS entity_id,
                   e.library_id,
-                  e.user_data_key,
+                  e.content_id,
                   e.provider_ids
              FROM UNNEST($1::text[], $2::text[], $3::text[]) AS q(media_type, provider, external_id)
              JOIN media_entity_provider_ids p
                ON p.media_type = q.media_type
               AND LOWER(p.provider) = LOWER(q.provider)
               AND LOWER(p.external_id) = LOWER(q.external_id)
-             JOIN media_entities e ON e.id = p.entity_id
+             JOIN catalog_entries e ON e.id = p.entity_id
             WHERE e.primary_version_id IS NOT NULL
             ORDER BY e.date_created ASC, e.id ASC"#,
         [media_types.into(), providers.into(), ext_ids.into()],
@@ -561,7 +569,7 @@ pub async fn tv_child_candidates_by_series_providers(
                   child.type AS media_type,
                   child.parent_index_number,
                   child.index_number,
-                  child.user_data_key,
+                  child.content_id,
                   se.provider_ids AS series_provider_ids,
                   child.provider_ids AS provider_ids
              FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
@@ -570,10 +578,9 @@ pub async fn tv_child_candidates_by_series_providers(
                ON sp.media_type = 'Series'
               AND LOWER(sp.provider) = LOWER(q.provider)
               AND LOWER(sp.external_id) = LOWER(q.external_id)
-             JOIN media_entities se ON se.id = sp.entity_id
-             JOIN media_versions sv ON sv.entity_id = se.id
-             JOIN media_entities child
-               ON child.series_id = sv.id
+             JOIN catalog_entries se ON se.id = sp.entity_id
+             JOIN catalog_entries child
+               ON child.series_entity_id = se.id
               AND child.type = q.media_type
               AND child.index_number IS NOT DISTINCT FROM NULLIF(q.index_number, '')::integer
               AND (
@@ -611,19 +618,13 @@ pub async fn playback_history_item_meta_by_versions(
     query
         .expr_as(Expr::col((MediaVersions, VerCol::Id)), "item_id")
         .column((MediaVersions, VerCol::EntityId))
-        .column((MediaEntities, EntCol::SeriesId))
+        .column((MediaEntities, Catalog::SeriesId))
         .expr_as(Expr::col(("series", EntCol::Name)), "series_name")
-        .join_as(
-            JoinType::LeftJoin,
-            MediaVersions,
-            "sv",
-            Expr::col(("sv", VerCol::Id)).equals((MediaEntities, EntCol::SeriesId)),
-        )
         .join_as(
             JoinType::LeftJoin,
             MediaEntities,
             "series",
-            Expr::col(("series", EntCol::Id)).equals(("sv", VerCol::EntityId)),
+            Expr::col(("series", EntCol::Id)).equals((MediaEntities, Catalog::SeriesEntityId)),
         )
         .and_where(col_eq_any(VerCol::Id, version_ids.to_vec()));
     Ok(
@@ -672,7 +673,7 @@ pub async fn locked_hierarchy_targets(pool: &PgPool, ids: &[i64]) -> DbResult<Ha
 async fn version_value<T: sea_orm::TryGetable>(
     db: &DatabaseConnection,
     id: i64,
-    column: EntCol,
+    column: impl sea_orm::sea_query::IntoIden,
 ) -> DbResult<Option<T>> {
     let mut query = versions();
     query
@@ -739,22 +740,17 @@ pub async fn get_scanner_items_by_paths(
             ]
             .map(|c| (MediaVersions, c)),
         )
-        .columns(
-            [
-                EntCol::Name,
-                EntCol::Type,
-                EntCol::ParentId,
-                EntCol::SeriesId,
-                EntCol::SeasonId,
-                EntCol::IndexNumber,
-                EntCol::ParentIndexNumber,
-                EntCol::ProductionYear,
-                EntCol::ProviderIds,
-                EntCol::ImageTags,
-                EntCol::BackdropImageTags,
-            ]
-            .map(|c| (MediaEntities, c)),
-        )
+        .column((MediaEntities, EntCol::Name))
+        .column((MediaEntities, EntCol::Type))
+        .column((MediaEntities, Catalog::ParentId))
+        .column((MediaEntities, Catalog::SeriesId))
+        .column((MediaEntities, Catalog::SeasonId))
+        .column((MediaEntities, EntCol::IndexNumber))
+        .column((MediaEntities, Catalog::ParentIndexNumber))
+        .column((MediaEntities, EntCol::ProductionYear))
+        .column((MediaEntities, Catalog::ProviderIds))
+        .column((MediaEntities, Catalog::ImageTags))
+        .column((MediaEntities, Catalog::BackdropImageTags))
         .expr_as(
             extra(Expr::col((MediaEntities, EntCol::ExtraData)))
                 .concatenate(extra(Expr::col((MediaVersions, VerCol::ExtraData)))),
@@ -783,18 +779,18 @@ pub async fn entity_id_for_version(pool: &PgPool, version_id: i64) -> DbResult<O
     fetch_optional_value(&orm_db(pool), &query).await
 }
 
-/// Resolve the canonical `user_data_key` for each requested version ID.
-pub async fn user_data_keys_for_versions(
+/// Resolve the canonical `content_id` for each requested version ID.
+pub async fn content_ids_for_versions(
     pool: &PgPool,
     version_ids: &[i64],
-) -> DbResult<HashMap<i64, String>> {
+) -> DbResult<HashMap<i64, i64>> {
     if version_ids.is_empty() {
         return Ok(HashMap::new());
     }
     let mut query = versions();
     query
         .column((MediaVersions, VerCol::Id))
-        .column((MediaEntities, EntCol::UserDataKey))
+        .column((MediaEntities, EntCol::ContentId))
         .and_where(col_eq_any(VerCol::Id, version_ids.to_vec()));
     Ok(fetch_values(&orm_db(pool), &query)
         .await?
@@ -821,7 +817,7 @@ pub async fn get_provider_ids_for_version(
     pool: &PgPool,
     version_id: i64,
 ) -> DbResult<Option<JsonValue>> {
-    version_value(&orm_db(pool), version_id, EntCol::ProviderIds).await
+    version_value(&orm_db(pool), version_id, Catalog::ProviderIds).await
 }
 
 /// Return one representative version and its type per entity, parents first.
@@ -841,7 +837,7 @@ pub async fn get_recursive_refresh_version_ids(
                       version.id, entity.type, entity.parent_index_number,
                       entity.index_number, entity.sort_name, entity.name
                  FROM media_versions version
-                 JOIN media_entities entity ON entity.id = version.entity_id
+                 JOIN catalog_entries entity ON entity.id = version.entity_id
                 WHERE version.id = $1 OR entity.parent_id = $1 OR {relation} = $1
                 ORDER BY version.entity_id, (version.id = $1) DESC, version.id
            )
@@ -868,18 +864,20 @@ pub async fn list_episode_intros(pool: &PgPool) -> DbResult<Vec<(i64, String, i6
     let start: Expr =
         Func::coalesce([Expr::col(VerCol::IntroStartTicks), Expr::Constant(0.into())]).into();
     let query = Query::select()
-        .column(VerCol::Id)
+        .column((MediaVersions, VerCol::Id))
         .expr(path.clone())
         .expr(start.clone())
         .column(VerCol::IntroEndTicks)
         .from(MediaVersions)
-        .and_where(
-            Expr::col((MediaVersions, VerCol::EntityType)).eq(Expr::Constant("Episode".into())),
+        .inner_join(
+            MediaEntities,
+            Expr::col((MediaEntities, EntCol::Id)).equals((MediaVersions, VerCol::EntityId)),
         )
+        .and_where(Expr::col((MediaEntities, EntCol::Type)).eq(Expr::Constant("Episode".into())))
         .and_where(VerCol::IntroEndTicks.is_not_null())
         .and_where(Expr::col((MediaVersions, VerCol::IntroEndTicks)).gt(start))
         .order_by_expr(path, Order::Asc)
-        .order_by(VerCol::Id, Order::Asc)
+        .order_by((MediaVersions, VerCol::Id), Order::Asc)
         .to_owned();
     fetch_values(&orm_db(pool), &query).await
 }
@@ -891,9 +889,9 @@ pub(super) fn item_tree(item_id: i64) -> SelectStatement {
     query.cond_where(
         Condition::any()
             .add(VerCol::Id.eq(item_id))
-            .add(EntCol::ParentId.eq(item_id))
-            .add(EntCol::SeriesId.eq(item_id))
-            .add(EntCol::SeasonId.eq(item_id)),
+            .add(Expr::col((MediaEntities, Catalog::ParentId)).eq(item_id))
+            .add(Expr::col((MediaEntities, Catalog::SeriesId)).eq(item_id))
+            .add(Expr::col((MediaEntities, Catalog::SeasonId)).eq(item_id)),
     );
     query
 }
@@ -935,7 +933,7 @@ pub async fn get_item_tree_ids(pool: &PgPool, item_id: i64) -> DbResult<Vec<i64>
 }
 
 /// Ordered primary episode version IDs grouped by `series_id` (one entry per
-/// logical Episode `user_data_key` so multi-version episodes — even before
+/// logical Episode `content_id` so multi-version episodes — even before
 /// remote scraping merges separate entities — do not duplicate when expanding a
 /// Series into a playlist or played batch).
 pub async fn get_episode_ids_by_series(
@@ -946,7 +944,7 @@ pub async fn get_episode_ids_by_series(
 }
 
 /// Ordered primary episode version IDs grouped by `season_id` (one entry per
-/// logical Episode `user_data_key`).
+/// logical Episode `content_id`).
 pub async fn get_episode_ids_by_seasons(
     pool: &PgPool,
     season_ids: &[i64],
@@ -991,7 +989,7 @@ fn episode_groups_sql(parent: EpisodeParent, predicate: &'static str) -> String 
     };
     format!(
         r#"WITH logical_episodes AS (
-               SELECT DISTINCT ON (entity.{column}, entity.user_data_key)
+               SELECT DISTINCT ON (entity.{column}, entity.content_id)
                       entity.{column},
                       entity.primary_version_id,
                       {season_projection}
@@ -999,11 +997,11 @@ fn episode_groups_sql(parent: EpisodeParent, predicate: &'static str) -> String 
                       entity.sort_name,
                       entity.name,
                       entity.id
-                 FROM media_entities entity
+                 FROM catalog_entries entity
                 WHERE entity.type = 'Episode'
                   AND entity.{column} {predicate}
                   AND entity.primary_version_id IS NOT NULL
-                ORDER BY entity.{column}, entity.user_data_key, entity.date_created ASC, entity.id ASC
+                ORDER BY entity.{column}, entity.content_id, entity.date_created ASC, entity.id ASC
            )
            SELECT {column} AS parent_id, ARRAY_AGG(primary_version_id ORDER BY
                     {season_order}
@@ -1046,7 +1044,7 @@ pub async fn playlist_targets(
         format!(
             r#"WITH targets AS (
                SELECT version.id, media_items.type, media_items.library_id
-               FROM media_versions version JOIN media_entities media_items ON media_items.id = version.entity_id
+               FROM media_versions version JOIN catalog_entries media_items ON media_items.id = version.entity_id
                WHERE version.id = ANY($1)
            ), children AS (({series}) UNION ALL ({seasons}))
            SELECT t.id, t.library_id,
@@ -1121,7 +1119,7 @@ pub async fn get_similar_items_projected(
                       media_items.primary_version_id,
                       media_items.community_rating,
                       media_items.date_created
-                 FROM media_entities media_items
+                 FROM catalog_entries media_items
                 WHERE media_items.primary_version_id IS NOT NULL
                   AND media_items.id <> (SELECT entity_id FROM media_versions WHERE id = $1)
                   AND media_items.type = $2
@@ -1131,7 +1129,7 @@ pub async fn get_similar_items_projected(
                   AND media_items.genres ?| (
                       SELECT array_agg(genre)
                         FROM media_versions selected
-                        JOIN media_entities entity ON entity.id = selected.entity_id
+                        JOIN catalog_entries entity ON entity.id = selected.entity_id
                         CROSS JOIN LATERAL jsonb_array_elements_text(
                             CASE WHEN jsonb_typeof(entity.genres) = 'array' THEN entity.genres
                                  ELSE '[]'::jsonb END
@@ -1147,7 +1145,7 @@ pub async fn get_similar_items_projected(
            SELECT {select_cols}
              FROM ranked_entities
              JOIN media_versions version ON version.id = ranked_entities.primary_version_id
-             JOIN media_entities media_items ON media_items.id = ranked_entities.id
+             JOIN catalog_entries media_items ON media_items.id = ranked_entities.id
             ORDER BY ranked_entities.community_rating DESC NULLS LAST,
                      ranked_entities.date_created DESC,
                      ranked_entities.id ASC"#,
@@ -1249,10 +1247,29 @@ pub async fn list_library_physical_paths_after(
     after_id: Option<i64>,
     limit: i64,
 ) -> DbResult<Vec<(i64, String)>> {
+    list_scoped_physical_paths_after(pool, library_id, &[], after_id, limit).await
+}
+
+/// Read IDs and observed paths together. A nonempty set of directory prefixes
+/// limits the keyset walk without matching siblings or treating %/_ as globs.
+pub async fn list_scoped_physical_paths_after(
+    pool: &PgPool,
+    library_id: i64,
+    prefixes: &[&str],
+    after_id: Option<i64>,
+    limit: i64,
+) -> DbResult<Vec<(i64, String)>> {
     let mut query = physical_versions();
     query
         .columns([VerCol::Id, VerCol::Path])
         .and_where(VerCol::LibraryId.eq(library_id));
+    if !prefixes.is_empty() {
+        let mut scope = Condition::any();
+        for prefix in prefixes {
+            scope = scope.add(path_under_prefix(prefix));
+        }
+        query.cond_where(scope);
+    }
     if let Some(id) = after_id {
         query.and_where(VerCol::Id.gt(id));
     }
@@ -1309,8 +1326,8 @@ pub async fn find_scraped_episode_by_hierarchy(
             .and_where(
                 Expr::col((MediaEntities, EntCol::Type)).eq(Expr::Constant("Episode".into())),
             )
-            .and_where(EntCol::SeriesId.eq(series_id))
-            .and_where(EntCol::ParentIndexNumber.eq(season_number))
+            .and_where(Expr::col((MediaEntities, Catalog::SeriesId)).eq(series_id))
+            .and_where(Expr::col((MediaEntities, Catalog::ParentIndexNumber)).eq(season_number))
             .and_where(EntCol::IndexNumber.eq(episode_number))
             .and_where(Expr::cust("media_entities.provider_ids <> '{}'::jsonb"))
             .order_by((MediaEntities, EntCol::DateCreated), Order::Asc)
@@ -1491,7 +1508,7 @@ pub async fn find_synthetic_season_by_number(
     fetch_item(
         &orm_db(pool),
         synthetic_folders(library_id, "Season")
-            .and_where(EntCol::SeriesId.eq(series_id))
+            .and_where(Expr::col((MediaEntities, Catalog::SeriesId)).eq(series_id))
             .and_where(number),
         false,
     )
@@ -1535,7 +1552,8 @@ pub async fn list_marker_series(
     let mut query = versions();
     query
         .column((MediaVersions, VerCol::Id))
-        .columns([EntCol::Name, EntCol::ProviderIds].map(|c| (MediaEntities, c)))
+        .column((MediaEntities, EntCol::Name))
+        .column((MediaEntities, Catalog::ProviderIds))
         .and_where(col_eq_any(EntCol::LibraryId, library_ids.to_vec()))
         .and_where(Expr::col((MediaEntities, EntCol::Type)).eq(Expr::Constant("Series".into())))
         .and_where(Expr::col((MediaVersions, VerCol::IsSynthetic)).eq(Expr::Constant(true.into())))
@@ -1566,10 +1584,11 @@ pub async fn list_marker_episodes(
             ]
             .map(|c| (MediaVersions, c)),
         )
-        .columns([EntCol::ParentIndexNumber, EntCol::IndexNumber].map(|c| (MediaEntities, c)))
+        .column((MediaEntities, Catalog::ParentIndexNumber))
+        .column((MediaEntities, EntCol::IndexNumber))
         .and_where(Expr::col((MediaEntities, EntCol::Type)).eq(Expr::Constant("Episode".into())))
-        .and_where(EntCol::SeriesId.eq(series_id))
-        .order_by((MediaEntities, EntCol::ParentIndexNumber), Order::Asc)
+        .and_where(Expr::col((MediaEntities, Catalog::SeriesId)).eq(series_id))
+        .order_by((MediaEntities, Catalog::ParentIndexNumber), Order::Asc)
         .order_by((MediaEntities, EntCol::IndexNumber), Order::Asc)
         .order_by((MediaVersions, VerCol::Id), Order::Asc);
     Ok(fetch_rows::<MarkerEpisodeQueryRow>(&orm_db(pool), &query)
@@ -1613,17 +1632,12 @@ pub async fn list_recent_episodes_for_catch_up_page(
     let mut query = primary_versions();
     query
         .columns([VerCol::Id, VerCol::Path].map(|c| (MediaVersions, c)))
-        .columns(
-            [
-                EntCol::Name,
-                EntCol::Overview,
-                EntCol::ImageTags,
-                EntCol::ProductionYear,
-                EntCol::IndexNumber,
-                EntCol::DateCreated,
-            ]
-            .map(|c| (MediaEntities, c)),
-        )
+        .column((MediaEntities, EntCol::Name))
+        .column((MediaEntities, EntCol::Overview))
+        .column((MediaEntities, Catalog::ImageTags))
+        .column((MediaEntities, EntCol::ProductionYear))
+        .column((MediaEntities, EntCol::IndexNumber))
+        .column((MediaEntities, EntCol::DateCreated))
         .and_where(EntCol::LibraryId.eq(library_id))
         .and_where(Expr::col((MediaEntities, EntCol::Type)).eq(Expr::Constant("Episode".into())))
         .and_where(Expr::col((MediaEntities, EntCol::IsLocked)).eq(Expr::Constant(false.into())))
@@ -1667,14 +1681,18 @@ pub async fn list_recent_episodes_for_catch_up_page(
         .collect())
 }
 
+fn path_under_prefix(dir_prefix: &str) -> Expr {
+    Expr::cust_with_values(
+        r"media_versions.path LIKE $1 ESCAPE '\'",
+        [directory_like_pattern(dir_prefix)],
+    )
+}
+
 fn paths_under_prefix(library_id: i64, dir_prefix: &str) -> SelectStatement {
     let mut query = physical_versions();
     query
         .and_where(VerCol::LibraryId.eq(library_id))
-        .and_where(Expr::cust_with_values(
-            r"media_versions.path LIKE $1 ESCAPE '\'",
-            [directory_like_pattern(dir_prefix)],
-        ));
+        .and_where(path_under_prefix(dir_prefix));
     query
 }
 

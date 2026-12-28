@@ -187,7 +187,7 @@ COPY --from=builder /out/linlang-server /linlang-server
 FROM scratch AS web-assets
 COPY --from=web-builder /app/web /web
 
-FROM pgvector/pgvector:pg18-trixie AS postgres-tools
+FROM postgres:19-trixie AS postgres-tools
 
 # ============================================================
 # Stage 3: Bundled SIL OFL 1.1 cover generator fonts
@@ -284,10 +284,12 @@ COPY --chown=linlang:linlang migrations /app/migrations
 # command paths. Headers, examples, and pkg-config files stay in the builder.
 COPY --from=ffmpeg-runtime /opt/ffmpeg/bin /opt/ffmpeg/bin
 COPY --from=ffmpeg-runtime /opt/ffmpeg/lib /opt/ffmpeg/lib
-COPY --from=postgres-tools /usr/lib/postgresql/18/bin/pg_dump /usr/local/bin/pg_dump
-COPY --from=postgres-tools /usr/lib/postgresql/18/bin/pg_restore /usr/local/bin/pg_restore
+COPY --from=postgres-tools /usr/lib/postgresql/19/bin/pg_dump /usr/local/bin/pg_dump
+COPY --from=postgres-tools /usr/lib/postgresql/19/bin/pg_restore /usr/local/bin/pg_restore
 RUN printf '%s\n' '/opt/ffmpeg/lib' > /etc/ld.so.conf.d/linlang-ffmpeg.conf \
     && ldconfig \
+    && pg_dump --version | grep -q 'PostgreSQL) 19\.' \
+    && pg_restore --version | grep -q 'PostgreSQL) 19\.' \
     && printf '%s\n' \
     '#!/bin/sh' \
     'exec env LD_LIBRARY_PATH=/opt/ffmpeg/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}} /opt/ffmpeg/bin/ffmpeg "$@"' \

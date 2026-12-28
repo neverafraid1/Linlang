@@ -983,6 +983,8 @@ mod tests {
     #[test]
     fn include_hidden_returns_all_authorized_libraries_in_complete_display_order() {
         let make_lib = |id: i64, name: &str| LibraryRow {
+            kind: "physical".into(),
+            external_list_id: None,
             id,
             name: name.into(),
             r#type: "movies".into(),
@@ -1015,6 +1017,8 @@ mod tests {
     #[test]
     fn newly_created_system_boxsets_library_shows_by_default_until_explicitly_hidden() {
         let movies = LibraryRow {
+            kind: "physical".into(),
+            external_list_id: None,
             id: 10,
             name: "电影".into(),
             r#type: "movies".into(),
@@ -1024,6 +1028,8 @@ mod tests {
             last_scan_at: None,
         };
         let boxsets = LibraryRow {
+            kind: "physical".into(),
+            external_list_id: None,
             id: 99,
             name: "合集".into(),
             r#type: "boxsets".into(),

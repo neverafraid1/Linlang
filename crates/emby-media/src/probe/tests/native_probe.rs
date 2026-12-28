@@ -696,3 +696,11 @@ fn probe_sync_extracts_hevc_hdr10_and_flac_metadata_from_real_mkv() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn missing_local_input_preserves_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("vanished.mkv");
+    let path = missing.to_str().unwrap();
+    assert!(matches!(probe_sync(path, false), Err(MediaError::NotFound(p)) if p == path));
+}

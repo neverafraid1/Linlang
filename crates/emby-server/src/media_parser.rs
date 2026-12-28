@@ -33,7 +33,10 @@ pub(crate) fn parse_media_name(stem: &str) -> (String, Option<i32>) {
     {
         return (name.as_str().trim().to_string(), Some(year));
     }
-    (trimmed.to_string(), None)
+    (
+        emby_scanner::provider_ids::movie_title_without_empty_year(trimmed).to_owned(),
+        None,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +46,25 @@ pub(crate) struct MovieFolderContext {
     pub(crate) source_group: String,
 }
 
-/// A year-named movie directory is only a candidate package boundary. It
+/// Loose files share a candidate only within one directory and one release.
+/// Keep year, provider tags and episode coordinates in the key. A directory
+/// prefix lets the existing directory-rename operation move these keys too.
+pub(crate) fn loose_release_group(path: &Path, stem: &str) -> Option<String> {
+    use emby_core::media_name::{clean_release_title, is_movie_segment};
+    if is_movie_segment(stem) {
+        return None;
+    }
+    let title = clean_release_title(stem).to_ascii_lowercase();
+    if title.is_empty() || title.contains(['/', '\\']) {
+        return None;
+    }
+    Some(format!(
+        "{}/file:{title}",
+        path.parent()?.to_str()?.trim_end_matches('/')
+    ))
+}
+
+/// A year-named or explicitly tagged movie directory is only a candidate package boundary. It
 /// groups files whose release title matches the directory, but never lets a
 /// misplaced second film inherit the directory movie's presentation.
 pub(crate) fn movie_folder_context(
@@ -72,25 +93,29 @@ pub(crate) fn movie_folder_context(
     }
     let folder_name = folder.file_name()?.to_str()?;
     let (name, year) = parse_media_name(folder_name);
-    let year = year?;
-    let folder_signature = movie_release_signature(folder_name);
-    let file_signature = movie_release_signature(file_stem);
-    if folder_signature.0.is_empty() {
+    use emby_scanner::provider_ids::{extract_provider_ids_from_text, matches_movie_folder};
+    let folder_tags = extract_provider_ids_from_text(folder_name);
+    if year.is_none() && folder_tags.is_empty() {
         return None;
     }
-    if !bdmv_package
-        && (folder_signature.0 != file_signature.0
-            || file_signature.1.is_some_and(|file_year| file_year != year))
+    if !bdmv_package && !matches_movie_folder(folder_name, file_stem) {
+        return None;
+    }
+    // File-only identity tags cannot be discarded into a folder-wide group.
+    if extract_provider_ids_from_text(file_stem)
+        .iter()
+        .any(|(key, value)| folder_tags.get(key) != Some(value))
     {
         return None;
     }
     (!name.trim().is_empty()).then(|| MovieFolderContext {
         name,
-        year: Some(year),
+        year,
         source_group: folder.to_string_lossy().to_string(),
     })
 }
 
+#[cfg(test)]
 /// Shared single-source-of-truth release signature used by both
 /// `movie_folder_context` and `emby_scanner::provider_ids::extract_provider_ids_from_path`.
 pub(crate) fn movie_release_signature(raw: &str) -> (String, Option<i32>) {
@@ -668,5 +693,17 @@ mod tests {
         }
         assert_eq!(parse_season_directory("S01E02"), None);
         assert_eq!(parse_season_directory("Season 12345"), None);
+    }
+
+    #[test]
+    fn tagged_folder_accepts_missing_year_without_inventing_one() {
+        let folder = Path::new("/movies/Dressing Up () {tmdb-947819}");
+        let stem = "Dressing Up () - 720p.H.264.AAC";
+        let path = folder.join(format!("{stem}.mp4"));
+        let context = movie_folder_context(&path, &[], stem).unwrap();
+        assert_eq!((context.name, context.year), ("Dressing Up".into(), None));
+        assert!(movie_folder_context(&path, &[], "Other () - 720p").is_none());
+        assert!(movie_folder_context(&path, &[], "Dressing Up () - 720p {tmdb-42}").is_none());
+        assert!(movie_folder_context(&path, &[folder.to_path_buf()], stem).is_none());
     }
 }

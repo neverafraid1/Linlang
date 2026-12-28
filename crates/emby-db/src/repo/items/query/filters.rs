@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use uuid::Uuid;
 
 use super::{ItemQuery, QueryPlan, VirtualLibraryQuery};
+use crate::projections::media_item::Catalog;
 use crate::{
     entities::{
         media_entities::{Column as EntityCol, Entity as MediaEntities},
@@ -18,6 +19,7 @@ use crate::{
         user_item_data::Entity as UserItemData,
     },
     orm::{alias_col_eq_any, col_in_scope},
+    projections::media_item::VersionComputed,
     repo::{
         SearchPattern, can_use_bigram_index, can_use_catalog_search_index,
         items::inherited_official_rating_sql,
@@ -36,10 +38,10 @@ const EFFECTIVE_RUNTIME_TICKS_SQL: &str = r#"COALESCE(
     CASE
         WHEN media_items.type = 'Series' THEN (
             SELECT AVG(epv.run_time_ticks)::BIGINT
-            FROM media_entities ep
+            FROM catalog_entries ep
             JOIN media_versions epv ON epv.entity_id = ep.id
             WHERE ep.type = 'Episode'
-              AND ep.series_id = version.id
+              AND ep.series_entity_id = media_items.id
               AND epv.run_time_ticks IS NOT NULL
               AND epv.run_time_ticks > 0
         )
@@ -98,9 +100,6 @@ pub(in crate::repo::items) fn hdr_stream_predicate_sql(
 struct ParsedExternalIds {
     pub providers: Vec<String>,
     pub ext_ids: Vec<String>,
-    pub imdb_ids: Vec<String>,
-    pub tmdb_ids: Vec<String>,
-    pub tvdb_ids: Vec<String>,
 }
 
 impl ParsedExternalIds {
@@ -146,13 +145,7 @@ fn parse_virtual_external_ids(values: &[String]) -> ParsedExternalIds {
                 continue;
             }
             out.providers.push(provider.to_owned());
-            out.ext_ids.push(id.clone());
-            match provider {
-                "imdb" => out.imdb_ids.push(id),
-                "tmdb" => out.tmdb_ids.push(id),
-                "tvdb" => out.tvdb_ids.push(id),
-                _ => {}
-            }
+            out.ext_ids.push(id);
         }
     }
     out
@@ -324,7 +317,7 @@ pub(in crate::repo::items) fn visibility(q: &ItemQuery) -> VisibilityPolicy<'_> 
     }
 }
 
-fn item(column: EntityCol) -> Expr {
+fn item(column: impl sea_orm::sea_query::IntoIden) -> Expr {
     Expr::col(("media_items", column))
 }
 
@@ -336,7 +329,7 @@ pub(in crate::repo::items) fn library_scope(alias: &'static str, q: &ItemQuery) 
         (None, None) => return Condition::all(),
     };
     // col_in_scope qualifies the LHS with the base table. These scopes all
-    // use aliases, including person_credits and the external-ID fallback.
+    // use aliases for every catalog source.
     let mut predicate = col_in_scope(EntityCol::LibraryId, ids.iter().copied());
     if let Expr::Binary(lhs, _, _) = &mut predicate {
         **lhs = Expr::col((alias, EntityCol::LibraryId));
@@ -345,16 +338,26 @@ pub(in crate::repo::items) fn library_scope(alias: &'static str, q: &ItemQuery) 
 }
 
 pub(in crate::repo::items) fn hierarchy_scope(q: &ItemQuery) -> Condition {
+    // Direct children can use the indexed TV parent without expanding the
+    // series / season joins for every row in the library.
+    let children = |id: i64, kind: &str| {
+        item(EntityCol::TvParentId).eq(Expr::cust_with_values(
+            "(SELECT v.entity_id FROM media_versions v JOIN media_entities p ON p.id=v.entity_id AND p.primary_version_id=v.id WHERE v.id=$1 AND p.type=$2)",
+            [sea_orm::Value::from(id), sea_orm::Value::from(kind)],
+        ))
+    };
     Condition::all()
-        .add_option(q.season_id.map(|id| {
-            item(EntityCol::SeasonId)
-                .eq(id)
-                .or(item(EntityCol::ParentId).eq(id))
+        .add_option(q.season_id.map(|id| children(id, "Season")))
+        .add_option(q.series_id.map(|id| {
+            if q.item_type.as_deref() == Some("Season") {
+                children(id, "Series")
+            } else {
+                item(Catalog::SeriesId).eq(id)
+            }
         }))
-        .add_option(q.series_id.map(|id| item(EntityCol::SeriesId).eq(id)))
         .add_option(
             q.parent_index_number
-                .map(|n| item(EntityCol::ParentIndexNumber).eq(n)),
+                .map(|n| item(Catalog::ParentIndexNumber).eq(n)),
         )
 }
 
@@ -365,7 +368,7 @@ fn scope_condition(plan: &QueryPlan<'_>) -> Condition {
             q.collection_id
                 .map(|id| Expr::col(("member", "collection_id")).eq(id)),
         )
-        .add_option(q.parent_id.map(|id| item(EntityCol::ParentId).eq(id)))
+        .add_option(q.parent_id.map(|id| item(Catalog::ParentId).eq(id)))
         .add(hierarchy_scope(q));
     if let Some(ids) = q.ids.as_ref().filter(|v| !v.is_empty()) {
         cond = cond.add(Expr::col(("version", "id")).eq(PgFunc::any(ids.clone())));
@@ -702,8 +705,10 @@ fn stream_condition(q: &ItemQuery) -> Condition {
         }
     }
     match q.has_subtitles {
-        Some(true) => cond.add(Expr::cust("version.has_subtitles = TRUE")),
-        Some(false) => cond.add(Expr::cust("version.has_subtitles = FALSE")),
+        Some(has_subtitles) => cond.add(
+            Expr::col((Alias::new("version"), VersionComputed::HasSubtitles))
+                .eq(Expr::Constant(has_subtitles.into())),
+        ),
         None => cond,
     }
 }
@@ -719,48 +724,53 @@ fn people_condition(
     if ids.is_empty() && names.is_empty() {
         return None;
     }
-    let matches =
-        Condition::any()
-            .add_option(
-                (!ids.is_empty())
-                    .then(|| Expr::col(("person", "identity_key")).eq(PgFunc::any(ids.to_vec()))),
-            )
-            .add_option((!names.is_empty()).then(|| {
-                Func::lower(Expr::col(("person", "name"))).eq(PgFunc::any(names.to_vec()))
-            }));
-    let filter = Condition::all()
-        .add(matches)
-        .add(library_scope("person", q))
-        .add_option(
-            (!types.is_empty())
-                .then(|| Expr::col(("person", "person_type")).eq(PgFunc::any(types.to_vec()))),
+    let mut public_ids = Vec::new();
+    let mut keys = Vec::new();
+    for id in ids {
+        match id.parse::<i64>() {
+            Ok(id) => public_ids.push(id),
+            Err(_) => keys.push(id.clone()),
+        }
+    }
+    let mut matches = Condition::any();
+    if !public_ids.is_empty() {
+        matches = matches.add(Expr::col(("person", "person_id")).eq(PgFunc::any(public_ids)));
+    }
+    if !keys.is_empty() {
+        let by_key = Query::select()
+            .column("id")
+            .from(crate::entities::people::Entity)
+            .and_where(Expr::col("identity_key").eq(PgFunc::any(keys)))
+            .take();
+        matches = matches.add(Expr::col(("person", "person_id")).in_subquery(by_key));
+    }
+    if !names.is_empty() {
+        matches = matches.add(
+            Func::lower(Expr::col(("person", "credited_name"))).eq(PgFunc::any(names.to_vec())),
         );
+    }
     let mut credits = Query::select();
-    credits
-        .column(("person", "entity_id"))
-        .from_as(PersonCredits, "person")
-        .cond_where(filter.clone());
+    credits.from_as(PersonCredits, "person").cond_where(matches);
+    if !types.is_empty() {
+        credits.and_where(Expr::col(("person", "person_type")).eq(PgFunc::any(types.to_vec())));
+    }
     if item_query_can_include_series(q) {
-        let children = Query::select()
-            .column(("series_version", "entity_id"))
-            .from_as(PersonCredits, "person")
+        let mut children = credits.clone();
+        children
+            .column(("child", "series_entity_id"))
             .join_as(
                 JoinType::InnerJoin,
-                MediaEntities,
+                crate::projections::media_item::Catalog::Table,
                 "child",
                 Expr::col(("child", "id")).equals(("person", "entity_id")),
             )
-            .join_as(
-                JoinType::InnerJoin,
-                MediaVersions,
-                "series_version",
-                Expr::col(("series_version", "id")).equals(("child", "series_id")),
-            )
-            .and_where(Expr::col(("child", "series_id")).is_not_null())
-            .cond_where(filter)
-            .take();
-        credits.union(UnionType::Distinct, children);
+            .and_where(Expr::col(("child", "series_entity_id")).is_not_null())
+            .and_where(Expr::col(("child", "primary_version_id")).is_not_null())
+            .cond_where(library_scope("child", q))
+            .cond_where(seaorm_visibility_condition("child", visibility(q)));
+        credits.union(UnionType::All, children);
     }
+    credits.column(("person", "entity_id"));
     Some(item(EntityCol::Id).in_subquery(credits))
 }
 
@@ -807,7 +817,7 @@ fn user_exists(alias: &'static str, uid: Uuid, predicate: &'static str) -> Expr 
             .expr(Expr::cust("1"))
             .from_as(UserItemData, "user_data")
             .and_where(Expr::col(("user_data", "user_id")).eq(uid))
-            .and_where(Expr::col(("user_data", "data_key")).equals((alias, "user_data_key")))
+            .and_where(Expr::col(("user_data", "content_id")).equals((alias, "content_id")))
             .and_where(Expr::cust(predicate))
             .take(),
     )
@@ -830,7 +840,7 @@ fn folder_played(plan: &QueryPlan<'_>, uid: Uuid, season: bool) -> Expr {
     let mut visible = Query::select();
     visible
         .expr(Expr::cust("1"))
-        .from_as(MediaEntities, "ep")
+        .from_as(Catalog::Table, "ep")
         .and_where(Expr::cust("ep.type = 'Episode'"))
         .and_where(scope)
         .cond_where(seaorm_visibility_condition("ep", visibility(plan.q)));
@@ -904,7 +914,7 @@ pub(super) fn build_item_where_condition(plan: &QueryPlan<'_>) -> Condition {
         .add(seaorm_visibility_condition("media_items", visibility(q)))
 }
 
-fn external_ids(q: &ItemQuery, parsed: ParsedExternalIds) -> Option<Expr> {
+fn external_ids(parsed: ParsedExternalIds) -> Option<Expr> {
     if parsed.is_empty() {
         return None;
     }
@@ -927,57 +937,15 @@ fn external_ids(q: &ItemQuery, parsed: ParsedExternalIds) -> Option<Expr> {
             JoinType::InnerJoin,
             ProviderIds,
             "p",
-            Expr::cust("LOWER(p.provider) = req.provider AND LOWER(p.external_id) = req.ext_id"),
+            Expr::cust("p.provider = req.provider AND p.external_id = req.ext_id"),
         );
-    let indexed = Query::select()
-        .expr(Expr::cust("1"))
-        .from_as(ProviderIds, "p2")
-        .and_where(Expr::col(("p2", "entity_id")).equals(("fb", "id")))
-        .take();
-    let mut missing = Query::select();
-    missing.column(("fb", "id")).from_as(MediaEntities, "fb");
-    if item_query_is_catalog_only(q) {
-        missing.and_where(Expr::cust(
-            "fb.type IN ('Movie', 'Series') AND fb.primary_version_id IS NOT NULL",
-        ));
-    }
-    missing
-        .cond_where(library_scope("fb", q))
-        .and_where(Expr::exists(indexed).not());
-    let mut json = Condition::any();
-    for (key, ids) in [
-        ("Imdb", parsed.imdb_ids),
-        ("Tmdb", parsed.tmdb_ids),
-        ("Tvdb", parsed.tvdb_ids),
-    ] {
-        if !ids.is_empty() {
-            let column = format!(
-                "LOWER(BTRIM(COALESCE(fb_row.provider_ids->>'{key}', fb_row.provider_ids->>'{}', fb_row.provider_ids->>'{}', '')))",
-                key.to_lowercase(),
-                key.to_uppercase()
-            );
-            json = json.add(Expr::cust(column).eq(PgFunc::any(ids)));
-        }
-    }
-    let fallback = Query::select()
-        .column(("fb_row", "id"))
-        .from_subquery(missing, "unindexed")
-        .join_as(
-            JoinType::InnerJoin,
-            MediaEntities,
-            "fb_row",
-            Expr::col(("fb_row", "id")).equals(("unindexed", "id")),
-        )
-        .cond_where(json)
-        .take();
-    matched.union(UnionType::Distinct, fallback);
     Some(item(EntityCol::Id).in_subquery(matched))
 }
 
 fn direct_or_series(direct: Expr, episode: Expr) -> Condition {
     let child = Query::select()
         .expr(Expr::cust("1"))
-        .from_as(MediaEntities, "ep")
+        .from_as(Catalog::Table, "ep")
         .join_as(
             JoinType::InnerJoin,
             MediaVersions,
@@ -985,7 +953,9 @@ fn direct_or_series(direct: Expr, episode: Expr) -> Condition {
             Expr::col(("epv", "entity_id")).equals(("ep", "id")),
         )
         .and_where(Expr::cust("ep.type = 'Episode'"))
-        .and_where(Expr::col(("ep", "series_id")).equals(("version", "id")))
+        .and_where(
+            Expr::col(("ep", Catalog::SeriesEntityId)).equals(("media_items", EntityCol::Id)),
+        )
         .and_where(episode)
         .take();
     Condition::any().add(direct).add(
@@ -1061,10 +1031,7 @@ pub(super) fn build_virtual_rule_condition(
             false,
         ))
         .add_option(people_condition(q, &[], &names, &[]))
-        .add_option(external_ids(
-            q,
-            parse_virtual_external_ids(&vr.external_ids),
-        ))
+        .add_option(external_ids(parse_virtual_external_ids(&vr.external_ids)))
         .add(tag_condition(
             normalize_lower_values(vr.required_tags_all.as_deref()),
             normalize_lower_values(vr.exclude_tags.as_deref()),
@@ -1132,7 +1099,7 @@ mod tests {
 
             let select = Query::select()
                 .expr(Expr::cust("1"))
-                .from_as(MediaEntities, "media_items")
+                .from_as(Catalog::Table, "media_items")
                 .cond_where(build_search_condition(&patterns, true, catalog_only))
                 .take();
             DbBackend::Postgres.build(&select).sql
@@ -1185,9 +1152,6 @@ mod tests {
             "tt0029583".into(),
             "441705".into(),
         ]);
-        assert_eq!(parsed.imdb_ids, vec!["tt0029583"]);
-        assert_eq!(parsed.tmdb_ids, vec!["441705"]);
-        assert_eq!(parsed.tvdb_ids, vec!["199360"]);
         assert_eq!(parsed.providers, vec!["imdb", "tmdb", "tvdb"]);
         assert_eq!(parsed.ext_ids, vec!["tt0029583", "441705", "199360"]);
 
@@ -1205,16 +1169,12 @@ mod tests {
         let plan = QueryPlan::new(&q, Projection::Rows);
         let select = Query::select()
             .expr(Expr::cust("1"))
-            .from_as(MediaEntities, "media_items")
+            .from_as(Catalog::Table, "media_items")
             .cond_where(build_virtual_rule_condition(&plan, &vr))
             .take();
         let sql = DbBackend::Postgres.build(&select).sql.replace('"', "");
-        assert!(sql.contains("JOIN media_entity_provider_ids AS p ON LOWER(p.provider) = req.provider AND LOWER(p.external_id) = req.ext_id"));
-        assert!(
-            sql.contains("fb.type IN ('Movie', 'Series') AND fb.primary_version_id IS NOT NULL")
-        );
-        assert!(sql.contains("fb_row.provider_ids->>'Imdb'"));
-        assert!(sql.contains("fb_row.provider_ids->>'Tmdb'"));
-        assert!(!sql.contains("fb_row.provider_ids->>'Tvdb'"));
+        assert!(sql.contains("JOIN media_entity_provider_ids AS p ON p.provider = req.provider AND p.external_id = req.ext_id"));
+        assert!(sql.contains("unnest("));
+        assert!(!sql.contains("provider_ids->"));
     }
 }

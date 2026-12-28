@@ -151,7 +151,7 @@ pub(super) async fn require_image_owner_access_for_kind(
                         user_id,
                         is_admin,
                         &collection,
-                        &ext_list.source_library_ids,
+                        ext_list.source_library_ids.as_deref(),
                         &access,
                     )
                     .await?

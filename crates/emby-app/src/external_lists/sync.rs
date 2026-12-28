@@ -145,7 +145,7 @@ async fn sync_external_list_inner(
     }
 
     let effective_library_ids =
-        physical_library_ids(pool, &list.source_library_ids, None, None).await?;
+        physical_library_ids(pool, list.source_library_ids.as_deref(), None, None).await?;
 
     if matches!(list.provider.as_str(), "mdblist" | "trakt_list") {
         let existing_items = external_lists::list_items(pool, list.id).await?;
@@ -222,7 +222,7 @@ pub(super) async fn local_matches(
 ) -> AppResult<external_lists::LocalMatches> {
     let pool = &state.db;
     let effective_library_ids =
-        physical_library_ids(pool, &list.source_library_ids, None, None).await?;
+        physical_library_ids(pool, list.source_library_ids.as_deref(), None, None).await?;
     let eligible_items: Vec<_> = external_lists::list_item_stubs(pool, list.id)
         .await?
         .into_iter()

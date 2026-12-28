@@ -1,8 +1,6 @@
 //! A single owner for admin requests, first sync and scheduled runs.
 use super::*;
-use emby_catalog::library_admin::{
-    DeletedLibrary, LibraryAdminService, set_backing_rule, validate_source_libraries,
-};
+use emby_catalog::library_admin::{DeletedLibrary, LibraryAdminService, validate_source_libraries};
 use emby_core::state::MediaResourceKind;
 use emby_db::repo::external_lists::{NewExternalList, UpdateExternalList};
 
@@ -13,7 +11,7 @@ pub struct ListInput {
     pub source_list_id: String,
     pub show_missing_items: bool,
     pub collection_type: String,
-    pub source_library_ids: Vec<i64>,
+    pub source_library_ids: Option<Vec<i64>>,
     pub pinned_item_ids: Vec<i64>,
     pub max_items: Option<i32>,
     pub auto_refresh_hours: i32,
@@ -72,8 +70,10 @@ impl From<ExternalListRow> for ListOutcome {
 /// A deleted list returns its last snapshot. Only explicit cancellation returns None.
 pub async fn execute(state: &AppState, action: ListAction<'_>) -> AppResult<Option<ListOutcome>> {
     use ListAction::*;
-    if let Create { input, .. } | Update { input, .. } = &action {
-        validate_source_libraries(&state.db, &input.source_library_ids).await?;
+    if let Create { input, .. } | Update { input, .. } = &action
+        && let Some(ids) = input.source_library_ids.as_deref()
+    {
+        validate_source_libraries(&state.db, ids).await?;
     }
     let id = match &action {
         Create {
@@ -152,7 +152,7 @@ async fn create(
         target_collection_id: None,
         show_missing_items: input.show_missing_items,
         collection_type: &input.collection_type,
-        source_library_ids: &input.source_library_ids,
+        source_library_ids: input.source_library_ids.as_deref(),
         pinned_item_ids: &input.pinned_item_ids,
         max_items: input.max_items,
         auto_refresh_hours: input.auto_refresh_hours,
@@ -221,7 +221,7 @@ async fn update(
             output_mode: &existing.output_mode,
             show_missing_items: input.show_missing_items,
             collection_type: &input.collection_type,
-            source_library_ids: &input.source_library_ids,
+            source_library_ids: input.source_library_ids.as_deref(),
             pinned_item_ids: &input.pinned_item_ids,
             max_items: input.max_items,
             auto_refresh_hours: input.auto_refresh_hours,
@@ -229,15 +229,6 @@ async fn update(
         },
         overview,
         update_overview,
-        |options| {
-            set_backing_rule(
-                options,
-                list_id,
-                &input.source_library_ids,
-                &input.pinned_item_ids,
-                input.max_items,
-            )
-        },
     )
     .await?
     .ok_or_else(|| missing(list_id))?;

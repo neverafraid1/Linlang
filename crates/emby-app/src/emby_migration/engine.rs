@@ -47,16 +47,6 @@ async fn finish_cancelled(reporter: &mut ProgressReporter<'_>, reason: CancelRea
         }
     }
     reporter.pending_hierarchy.cleanup(&state.db).await;
-    for library_id in reporter.dirty_libraries.drain() {
-        if let Err(error) = items::refresh_library_item_counts(&state.db, library_id).await {
-            tracing::warn!(
-                %job_id,
-                library_id,
-                %error,
-                "Cannot refresh counts after Emby import cancellation"
-            );
-        }
-    }
     state.invalidate_all_visible_library_ids().await;
     state.media_cache.invalidate_media_read_cache().await;
 }

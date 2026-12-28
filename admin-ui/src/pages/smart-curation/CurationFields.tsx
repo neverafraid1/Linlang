@@ -53,19 +53,28 @@ export function CollectionTypeChoice({ value, disabled, onChange }: ChoiceProps<
 interface SourceLibraryProps extends ChoiceProps<string[]> {
   libraries: Library[]
   allLabel: string
+  allSelected?: boolean
+  onSelectAll?: () => void
 }
 
-export function SourceLibraryPicker({ libraries, value, disabled, onChange, allLabel }: SourceLibraryProps) {
+export function SourceLibraryPicker({ libraries, value, disabled, onChange, allLabel, allSelected, onSelectAll }: SourceLibraryProps) {
   if (!libraries.length) return <div className="text-xs text-ink-faint">暂无物理媒体库</div>
 
   function choice(id: string | null, label: string) {
-    const selected = id === null ? value.length === 0 : value.includes(id)
+    const selected = id === null ? (allSelected ?? value.length === 0) : value.includes(id)
     return (
       <button
         key={id}
         type="button"
         disabled={disabled}
-        onClick={() => onChange(id === null ? [] : selected ? value.filter(key => key !== id) : [...value, id])}
+        onClick={() => {
+          if (id === null) {
+            if (onSelectAll) onSelectAll()
+            else onChange([])
+            return
+          }
+          onChange(selected ? value.filter(key => key !== id) : [...value, id])
+        }}
         className={cn(
           'inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors',
           selected

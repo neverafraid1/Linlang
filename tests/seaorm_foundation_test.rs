@@ -40,7 +40,7 @@ async fn drop_isolated_test_pool(
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
-async fn seaorm_entities_cover_all_42_public_tables() {
+async fn seaorm_entities_cover_all_public_tables() {
     let _app = crate::common::TestApp::spawn().await;
     let pool = crate::common::test_pool().await;
     let live_tables: Vec<String> = sqlx::query_scalar(
@@ -54,7 +54,7 @@ async fn seaorm_entities_cover_all_42_public_tables() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(live_tables.len(), 42);
+    assert_eq!(live_tables.len(), 45);
     assert_eq!(live_tables, emby_db::covered_seaorm_table_names());
 }
 
@@ -145,11 +145,22 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
     .await
     .unwrap();
 
+    let track_library =
+        crate::common::insert_test_library(&pool, &format!("tracks-{suffix}"), "tvshows").await;
+    let (show, episodes) = crate::common::insert_test_series_and_episodes(
+        &pool,
+        track_library,
+        "Track Show",
+        crate::common::unique_tmdb_id(),
+        5000,
+        &[(1, 1, "Pilot")],
+    )
+    .await;
     track_selections::upsert_for_item_and_series(
         &pool,
         uid,
-        5001,
-        Some(9001),
+        episodes[0],
+        Some(show),
         "subtitle",
         &json!({"lang": "chi"}),
     )
@@ -158,14 +169,14 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
     track_selections::upsert_for_item_and_series(
         &pool,
         uid,
-        5001,
+        episodes[0],
         None,
         "subtitle",
         &json!({"lang": "eng"}),
     )
     .await
     .unwrap();
-    let tracks = track_selections::get_for_playback(&pool, uid, 5001, Some(9001))
+    let tracks = track_selections::get_for_playback(&pool, uid, episodes[0], Some(show))
         .await
         .unwrap();
     assert_eq!(tracks.len(), 2);
@@ -178,6 +189,9 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
         2
     );
 
+    emby_db::repo::libraries::delete(&pool, track_library)
+        .await
+        .unwrap();
     let notif_id = Uuid::new_v4();
     let saved = notifications::upsert(
         &pool,
@@ -529,7 +543,7 @@ async fn db_transaction_rolls_back_settings_and_tasks_when_library_patch_fails()
         &format!("VirtualRollback_{suffix}"),
         "movies",
         &json!([]),
-        &json!({ "LinlangVirtualLibrary": { "rule": {} } }),
+        &json!({ "LinlangVirtualLibrary": { "Mode": "rules" } }),
     )
     .await
     .unwrap();
@@ -594,7 +608,7 @@ async fn db_transaction_rolls_back_settings_and_tasks_when_library_patch_fails()
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn system_boxsets_requires_a_json_boolean() -> anyhow::Result<()> {
     use emby_db::repo::libraries;
 
@@ -625,7 +639,7 @@ async fn system_boxsets_requires_a_json_boolean() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn synthetic_series_preserves_secondary_folder_scrape_assets() -> anyhow::Result<()> {
     use crate::common::{empty_media_insert, insert_test_library, test_pool};
     use emby_db::models::ScrapeQueueItem;
@@ -656,7 +670,7 @@ async fn synthetic_series_preserves_secondary_folder_scrape_assets() -> anyhow::
             scrape_tracking::enqueue_scrape_queue_items(&pool, std::slice::from_ref(&item)).await?;
         assert_eq!(count, 1);
         let stored: (String, String, serde_json::Value) = sqlx::query_as(
-            "SELECT media_path, nfo_path, image_paths FROM metadata_scrape_queue WHERE item_id = $1",
+            "SELECT media_path, nfo_path, image_paths FROM metadata_scrape_queue WHERE version_id = $1",
         )
         .bind(item_id)
         .fetch_one(&pool)
@@ -668,7 +682,7 @@ async fn synthetic_series_preserves_secondary_folder_scrape_assets() -> anyhow::
     let deadline = Utc::now() + Duration::hours(1);
     scrape_tracking::defer_scrape_queue_item(&pool, item_id, 2, deadline, "retry").await?;
     let attempt: i32 = sqlx::query_scalar(
-        "SELECT attempts FROM metadata_scrape_queue WHERE item_id = $1 AND last_error = 'retry'",
+        "SELECT attempts FROM metadata_scrape_queue WHERE version_id = $1 AND last_error = 'retry'",
     )
     .bind(item_id)
     .fetch_one(&pool)
@@ -676,7 +690,7 @@ async fn synthetic_series_preserves_secondary_folder_scrape_assets() -> anyhow::
     assert_eq!(attempt, 1);
     scrape_tracking::defer_scrape_queue_item(&pool, item_id, 2, deadline, "stop").await?;
     let remaining: Option<i32> =
-        sqlx::query_scalar("SELECT attempts FROM metadata_scrape_queue WHERE item_id = $1")
+        sqlx::query_scalar("SELECT attempts FROM metadata_scrape_queue WHERE version_id = $1")
             .bind(item_id)
             .fetch_optional(&pool)
             .await?;
@@ -686,7 +700,7 @@ async fn synthetic_series_preserves_secondary_folder_scrape_assets() -> anyhow::
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn synthetic_series_enqueue_after_rename_preserves_only_rewritten_assets()
 -> anyhow::Result<()> {
     use crate::common::{empty_media_insert, insert_test_library, test_pool};
@@ -715,7 +729,7 @@ async fn synthetic_series_enqueue_after_rename_preserves_only_rewritten_assets()
     let enqueue = || scrape_tracking::enqueue_scrape_queue_items(&pool, &snapshot);
     let queued_paths = || {
         sqlx::query_as::<_, (String, Option<String>, serde_json::Value)>(
-            "SELECT media_path, nfo_path, image_paths FROM metadata_scrape_queue WHERE item_id = $1",
+            "SELECT media_path, nfo_path, image_paths FROM metadata_scrape_queue WHERE version_id = $1",
         )
         .bind(item_id)
         .fetch_one(&pool)
@@ -825,7 +839,7 @@ async fn synthetic_series_enqueue_after_rename_preserves_only_rewritten_assets()
         let pool = pool.clone();
         async move {
             sqlx::query_as::<_, (String, Option<String>, serde_json::Value)>(
-                "SELECT media_path, nfo_path, image_paths FROM metadata_scrape_queue WHERE item_id = $1",
+                "SELECT media_path, nfo_path, image_paths FROM metadata_scrape_queue WHERE version_id = $1",
             )
             .bind(id)
             .fetch_one(&pool)
@@ -854,7 +868,7 @@ async fn synthetic_series_enqueue_after_rename_preserves_only_rewritten_assets()
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn retry_failed_scrapes_waits_for_rename_before_reading_path() -> anyhow::Result<()> {
     use crate::common::{empty_media_insert, insert_test_library, wait_for_blocked_query};
     use emby_db::repo::{items, scrape_tracking};
@@ -898,11 +912,13 @@ async fn retry_failed_scrapes_waits_for_rename_before_reading_path() -> anyhow::
                 unpinned, None,
                 "retry must pin the library before the version"
             );
-            // The retry must still be waiting at the version, before the entity.
-            sqlx::query("SELECT id FROM media_entities WHERE id = $1 FOR UPDATE NOWAIT")
-                .bind(entity)
-                .fetch_one(&mut *rename)
-                .await?;
+            let free: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM media_entities WHERE id = $1 FOR UPDATE SKIP LOCKED",
+            )
+            .bind(entity)
+            .fetch_optional(&mut *rename)
+            .await?;
+            assert_eq!(free, None, "retry must pin the entity before the version");
             rename.commit().await?;
             Ok::<_, anyhow::Error>(())
         },
@@ -910,12 +926,40 @@ async fn retry_failed_scrapes_waits_for_rename_before_reading_path() -> anyhow::
     released?;
     assert_eq!(retried?, 1);
     let path: String =
-        sqlx::query_scalar("SELECT media_path FROM metadata_scrape_queue WHERE item_id = $1")
+        sqlx::query_scalar("SELECT media_path FROM metadata_scrape_queue WHERE version_id = $1")
             .bind(id)
             .fetch_one(&pool)
             .await?;
     assert_eq!(path, "/new/movie.mkv");
     assert!(scrape_tracking::scrape_queue_item_due(&pool, id).await?);
+
+    // Move the version while completion is waiting for its observed owner.
+    // The old entity survives, so a stale joined snapshot would update it.
+    let other = empty_media_insert("Target".into(), "Movie", library);
+    let target = items::insert(&pool, &other).await?;
+    let target_entity = items::entity_id_for_version(&pool, target).await?.unwrap();
+    let mut movement = pool.begin().await?;
+    let blocker =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM media_entities WHERE id=$1 FOR UPDATE")
+            .bind(entity)
+            .fetch_one(&mut *movement)
+            .await?;
+    let (done, moved) = tokio::join!(
+        scrape_tracking::finish_scrape_attempt(&pool, id, scrape_tracking::ScrapeResult::NoMatch),
+        async {
+            let (_, sql) = wait_for_blocked_query(&mut movement, blocker).await?;
+            assert!(sql.contains("media_entities"), "{sql}");
+            sqlx::query("UPDATE media_versions v SET entity_id=t.entity_id, presentation_id=t.presentation_id FROM media_versions t WHERE v.id=$1 AND t.id=$2")
+                .bind(id).bind(target).execute(&mut *movement).await?;
+            movement.commit().await?;
+            anyhow::Ok(())
+        }
+    );
+    moved?;
+    done?;
+    let states = scrape_tracking::get_entity_scrape_states(&pool, &[entity, target_entity]).await?;
+    assert_ne!(states[&entity].status.as_deref(), Some("no_match"));
+    assert_eq!(states[&target_entity].status.as_deref(), Some("no_match"));
     drop_isolated_test_pool(pool, admin, &database).await;
     Ok(())
 }
@@ -1091,11 +1135,10 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
         bad_movie.path = Some("/tmp/corrupt_q/bad.mkv".into());
         let bad_vid = items::insert(&iso_pool, &bad_movie).await.unwrap();
         sqlx::query(
-            "INSERT INTO metadata_scrape_queue (item_id, library_id, item_type, name, image_paths)
-             VALUES ($1, $2, 'Movie', 'CorruptQueueMovie', '[\"/tmp/ok.jpg\", 123]'::jsonb)",
+            "INSERT INTO metadata_scrape_queue (version_id, observed_type, name, image_paths)
+             VALUES ($1, 'Movie', 'CorruptQueueMovie', '[\"/tmp/ok.jpg\", 123]'::jsonb)",
         )
         .bind(bad_vid)
-        .bind(bad_lib)
         .execute(&iso_pool)
         .await
         .unwrap();
@@ -1207,7 +1250,7 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
     scrape_tracking::finish_scrape_attempt(
         &pool,
         item_id,
-        ScrapeResult::Failed("https://u:secret@example.org/?api_key=12345 failed"),
+        ScrapeResult::RetryableFailure("https://u:secret@example.org/?api_key=12345 failed"),
     )
     .await
     .unwrap();
@@ -1377,7 +1420,7 @@ async fn scrobble_concurrent_overlapping_batches_do_not_deadlock() {
     .await
     .unwrap();
 
-    let mut movies: Vec<(i64, String)> = Vec::with_capacity(6);
+    let mut movies: Vec<(i64, i64)> = Vec::with_capacity(6);
     for idx in 0..6 {
         let mut ins =
             crate::common::empty_media_insert(format!("ScrobFilm_{idx}_{suffix}"), "Movie", lib_id);
@@ -1386,7 +1429,7 @@ async fn scrobble_concurrent_overlapping_batches_do_not_deadlock() {
         ins.run_time_ticks = Some(72_000_000_000);
         ins.provider_ids = json!({"Tmdb": format!("88{idx}_{suffix}")});
         let vid = items::insert(&pool, &ins).await.unwrap();
-        movies.push((vid, String::new()));
+        movies.push((vid, 0));
     }
 
     let targets =
@@ -1399,8 +1442,7 @@ async fn scrobble_concurrent_overlapping_batches_do_not_deadlock() {
             .iter()
             .find(|t| t.version_id == *vid)
             .unwrap()
-            .data_key
-            .clone();
+            .content_id;
     }
 
     // Initial connect + conflict re-upsert bumps binding_version and rejects stale writes.
@@ -1478,7 +1520,7 @@ async fn scrobble_concurrent_overlapping_batches_do_not_deadlock() {
     for (nanos, expected) in [(0, 1), (999, 0)] {
         let pause = RemoteResumeUpdate {
             version_id: movies[0].0,
-            expected_user_data_key: movies[0].1.clone(),
+            expected_content_id: movies[0].1,
             position_ticks: 1_000_000,
             paused_at: base_time - Duration::minutes(1) + Duration::nanoseconds(nanos),
         };
@@ -1498,7 +1540,7 @@ async fn scrobble_concurrent_overlapping_batches_do_not_deadlock() {
             .iter()
             .map(|(vid, udk)| RemoteWatchedUpdate {
                 version_id: *vid,
-                expected_user_data_key: udk.clone(),
+                expected_content_id: *udk,
                 watched_at: Some(ts_watch),
                 plays: (round as i32) + 1,
             })
@@ -1508,7 +1550,7 @@ async fn scrobble_concurrent_overlapping_batches_do_not_deadlock() {
             .rev()
             .map(|(vid, udk)| RemoteResumeUpdate {
                 version_id: *vid,
-                expected_user_data_key: udk.clone(),
+                expected_content_id: *udk,
                 position_ticks: 12_000_000_000 + round * 1_000_000,
                 paused_at: ts_resume,
             })
@@ -1553,7 +1595,7 @@ async fn scrobble_concurrent_overlapping_batches_do_not_deadlock() {
         bv,
         &[RemoteUnwatchedUpdate {
             version_id: first_synced.version_id,
-            expected_user_data_key: first_synced.data_key.clone(),
+            expected_content_id: first_synced.content_id,
             observed_updated_at: first_synced.playback_position_updated_at,
             observed_last_played_at: first_synced.last_played_date,
         }],
@@ -1600,7 +1642,7 @@ async fn seaorm_sqlstate_visibility_policy_and_udk_locked_orm_contracts() {
         activity, api_keys, items, libraries, scrobble,
         user_data_key::{
             ResolvedMediaRef, resolve_media_refs_locked_in_tx,
-            resolve_single_version_data_key_locked_in_tx,
+            resolve_single_version_content_id_locked_in_tx,
         },
         users,
     };
@@ -1609,7 +1651,7 @@ async fn seaorm_sqlstate_visibility_policy_and_udk_locked_orm_contracts() {
     let pool = crate::common::test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
 
-    // 1. Live PG18 SQLSTATE 23505 (unique_violation) and 23503 (foreign_key_violation)
+    // 1. Live PG19 SQLSTATE 23505 (unique_violation) and 23503 (foreign_key_violation)
     //    must survive translation through the repository error boundary.
     let dup_key = format!("sqlstate_dup_{suffix}");
     api_keys::insert(&pool, &dup_key, "App", "1.0", "d1", 1, "Dev", "127.0.0.1")
@@ -1748,18 +1790,18 @@ async fn seaorm_sqlstate_visibility_policy_and_udk_locked_orm_contracts() {
         vec![r_vid]
     );
 
-    // 3. `resolve_single_version_data_key_locked_in_tx` & `resolve_media_refs_locked_in_tx`
+    // 3. `resolve_single_version_content_id_locked_in_tx` & `resolve_media_refs_locked_in_tx`
     //    Use separate transactions so Tier 1d advisory locks inside `resolve_media_refs_locked_in_tx`
     //    always precede Tier 2a/2c version/entity locks per the global lock hierarchy.
     let tx_pg = emby_db::begin_tx(&pool).await.unwrap();
-    let pg_udk = resolve_single_version_data_key_locked_in_tx(&tx_pg, pg_vid)
+    let pg_udk = resolve_single_version_content_id_locked_in_tx(&tx_pg, pg_vid)
         .await
         .unwrap()
         .unwrap();
     tx_pg.commit().await.unwrap();
 
     let tx_ep = emby_db::begin_tx(&pool).await.unwrap();
-    let ep_udk = resolve_single_version_data_key_locked_in_tx(&tx_ep, ep_vid)
+    let ep_udk = resolve_single_version_content_id_locked_in_tx(&tx_ep, ep_vid)
         .await
         .unwrap()
         .unwrap();
@@ -1777,7 +1819,7 @@ async fn seaorm_sqlstate_visibility_policy_and_udk_locked_orm_contracts() {
             index_number: None,
         },
         ResolvedMediaRef::DeferredProviderKey {
-            canonical_key: ep_udk.clone(),
+            canonical_key: format!("episode:tmdb:{}:s1:e2", tmdb_series.to_lowercase()),
             media_type: "Episode".into(),
             lookup_providers: vec![("tmdb".into(), tmdb_series.to_lowercase())],
             item_providers: vec![],
@@ -1799,16 +1841,16 @@ async fn seaorm_sqlstate_visibility_policy_and_udk_locked_orm_contracts() {
         .unwrap();
     assert_eq!(resolved.len(), 4);
     assert!(!resolved[0].as_ref().unwrap().is_deferred);
-    assert_eq!(resolved[1].as_ref().unwrap().data_key, pg_udk);
+    assert_eq!(resolved[1].as_ref().unwrap().content_id, pg_udk);
     assert!(!resolved[1].as_ref().unwrap().is_deferred);
-    assert_eq!(resolved[2].as_ref().unwrap().data_key, ep_udk);
+    assert_eq!(resolved[2].as_ref().unwrap().content_id, ep_udk);
     assert!(!resolved[2].as_ref().unwrap().is_deferred);
+    tx_batch.commit().await.unwrap();
     assert_eq!(
-        resolved[3].as_ref().unwrap().data_key,
-        deferred_unlanded_key
+        resolved[3].as_ref().unwrap().content_id,
+        crate::common::content_for_alias(&pool, &deferred_unlanded_key).await
     );
     assert!(resolved[3].as_ref().unwrap().is_deferred);
-    tx_batch.commit().await.unwrap();
 
     let _ = libraries::delete(&pool, lib_id).await;
     let _ = users::delete(&pool, uid).await;
@@ -1867,7 +1909,10 @@ async fn udk_seaorm_migration_targets_content_key_merge_and_reidentify_vs_enrich
     ];
     for (id, key) in &expected {
         assert_eq!(targets[id].version_id, *id);
-        assert_eq!(&targets[id].user_data_key, key);
+        assert_eq!(
+            targets[id].content_id,
+            crate::common::content_for_alias(&pool, key).await
+        );
     }
     // Locked validation also checks the captured parent key and provider IDs.
     let child_ref = |id, kind: &str, parent, index| {
@@ -1888,16 +1933,16 @@ async fn udk_seaorm_migration_targets_content_key_merge_and_reidentify_vs_enrich
     let resolved = resolve_media_refs_locked_in_tx(&tx, &refs).await?;
     tx.commit().await?;
     assert_eq!(
-        resolved[0].as_ref().unwrap().data_key,
-        targets[&season_id].user_data_key
+        resolved[0].as_ref().unwrap().content_id,
+        targets[&season_id].content_id
     );
     assert_eq!(
-        resolved[1].as_ref().unwrap().data_key,
-        targets[&ep].user_data_key
+        resolved[1].as_ref().unwrap().content_id,
+        targets[&ep].content_id
     );
 
-    let film_key = &targets[&film].user_data_key;
-    check_udk_merge(&pool, user, film_key, ep, &targets[&ep].user_data_key).await?;
+    let film_key = targets[&film].content_id;
+    check_udk_merge(&pool, user, film_key, ep, targets[&ep].content_id).await?;
 
     // Enrich an IMDb-only identity, then replace it with an unrelated work.
     let update = async |tmdb: &str, replace_provider_ids| {
@@ -1914,18 +1959,21 @@ async fn udk_seaorm_migration_targets_content_key_merge_and_reidentify_vs_enrich
     };
     update(&name, false).await?;
     let enriched = playstate::get(&pool, user, film).await?.unwrap();
-    assert_eq!(enriched.data_key, format!("movie:tmdb:{name}"));
+    assert_eq!(
+        enriched.content_id,
+        crate::common::content_for_alias(&pool, &format!("movie:tmdb:{name}")).await
+    );
     assert!(enriched.is_favorite);
     assert_eq!(enriched.play_count, 7);
     update(&format!("other-{name}"), true).await?;
     assert!(playstate::get(&pool, user, film).await?.is_none());
-    let preserved: Vec<String> = sqlx::query_scalar(
-        "SELECT data_key FROM user_item_data WHERE user_id = $1 AND is_favorite",
+    let preserved: Vec<i64> = sqlx::query_scalar(
+        "SELECT content_id FROM user_item_data WHERE user_id = $1 AND is_favorite",
     )
     .bind(user)
     .fetch_all(&pool)
     .await?;
-    assert_eq!(preserved, [enriched.data_key]);
+    assert_eq!(preserved, [enriched.content_id]);
 
     // A manually absorbed, provisional secondary contributes its own state.
     let mut copy = empty_media_insert("Other copy".into(), "Movie", library);
@@ -1937,7 +1985,10 @@ async fn udk_seaorm_migration_targets_content_key_merge_and_reidentify_vs_enrich
         items::MergeVersionsResult::Merged(_)
     ));
     let absorbed = playstate::get(&pool, user, film).await?.unwrap();
-    assert_eq!(absorbed.data_key, format!("movie:tmdb:other-{name}"));
+    assert_eq!(
+        absorbed.content_id,
+        crate::common::content_for_alias(&pool, &format!("movie:tmdb:other-{name}")).await
+    );
     assert!(absorbed.played && !absorbed.is_favorite);
 
     libraries::delete(&pool, library).await?;
@@ -1948,52 +1999,53 @@ async fn udk_seaorm_migration_targets_content_key_merge_and_reidentify_vs_enrich
 async fn check_udk_merge(
     pool: &sqlx::PgPool,
     user: Uuid,
-    film_key: &str,
+    film_key: i64,
     episode: i64,
-    episode_key: &str,
+    episode_key: i64,
 ) -> anyhow::Result<()> {
     use emby_db::repo::{collections, playlists, playstate, user_data_key::merge_content_keys};
 
-    let first = format!("first-{user}");
-    let second = format!("second-{user}");
-    let reset = format!("reset-{user}");
+    let first = crate::common::detached_content(pool, "Movie").await;
+    let second = crate::common::detached_content(pool, "Movie").await;
+    let reset = crate::common::detached_content(pool, "Episode").await;
+    let title = format!("first-{user}");
     let recent = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
     sqlx::query(
         "INSERT INTO user_item_data
-            (user_id, data_key, play_count, is_favorite, played, last_played_date)
+            (user_id, content_id, play_count, is_favorite, played, last_played_date)
          VALUES ($1, $2, 7, true, true, $6::timestamptz - interval '2 days'),
                 ($1, $3, 2, false, true, $6),
                 ($1, $4, 3, false, true, $6 - interval '1 day'),
                 ($1, $5, 9, false, true, $6)",
     )
     .bind(user)
-    .bind(&first)
-    .bind(&second)
+    .bind(first)
+    .bind(second)
     .bind(film_key)
-    .bind(&reset)
+    .bind(reset)
     .bind(recent)
     .execute(pool)
     .await?;
     playstate::mark_unplayed(pool, user, episode).await?;
-    let collection = collections::insert(pool, &first, Some(user), false).await?;
+    let collection = collections::insert(pool, &title, Some(user), false).await?;
     sqlx::query(
-        "INSERT INTO collection_items (collection_id, data_key, sort_order)
+        "INSERT INTO collection_items (collection_id, content_id, sort_order)
          VALUES ($1, $2, 5), ($1, $3, 1), ($1, $4, 3)",
     )
     .bind(collection)
-    .bind(&first)
-    .bind(&second)
+    .bind(first)
+    .bind(second)
     .bind(film_key)
     .execute(pool)
     .await?;
-    let playlist = playlists::insert(pool, &first, user, None).await?;
+    let playlist = playlists::insert(pool, &title, user, None).await?;
     sqlx::query(
-        "INSERT INTO playlist_items (playlist_id, entry_id, data_key)
+        "INSERT INTO playlist_items (playlist_id, entry_id, content_id)
          VALUES ($1, 20, $2), ($1, 10, $3), ($1, 30, $2)",
     )
     .bind(playlist)
-    .bind(&first)
-    .bind(&second)
+    .bind(first)
+    .bind(second)
     .execute(pool)
     .await?;
 
@@ -2004,13 +2056,8 @@ async fn check_udk_merge(
             .bind(playlist)
             .fetch_one(&mut *gate)
             .await?;
-    let old = [first, second, reset, film_key.to_owned()];
-    let new = [
-        film_key.to_owned(),
-        film_key.to_owned(),
-        episode_key.to_owned(),
-        episode_key.to_owned(),
-    ];
+    let old = [first, second, reset];
+    let new = [film_key, film_key, episode_key];
     let (merged, checked) = tokio::join!(merge_content_keys(pool, &old, &new), async {
         let (_, query) = crate::common::wait_for_blocked_query(&mut gate, blocker).await?;
         assert!(
@@ -2033,10 +2080,15 @@ async fn check_udk_merge(
     merged?;
     checked?;
 
-    // The live film key must never itself be folded into the episode.
-    type WatchState = (String, i32, bool, bool, Option<chrono::DateTime<Utc>>);
+    // A live key cannot be absorbed. An overlapping chain is ambiguous.
+    merge_content_keys(pool, &[film_key], &[episode_key]).await?;
+    assert!(matches!(
+        merge_content_keys(pool, &[first, film_key], &[film_key, episode_key]).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    type WatchState = (i64, i32, bool, bool, Option<chrono::DateTime<Utc>>);
     let state: Vec<WatchState> = sqlx::query_as(
-        "SELECT data_key, play_count, is_favorite, played, last_played_date
+        "SELECT content_id, play_count, is_favorite, played, last_played_date
          FROM user_item_data WHERE user_id = $1 ORDER BY play_count",
     )
     .bind(user)
@@ -2045,23 +2097,23 @@ async fn check_udk_merge(
     assert_eq!(
         state,
         [
-            (episode_key.to_owned(), 0, false, false, None),
-            (film_key.to_owned(), 7, true, true, Some(recent)),
+            (episode_key, 0, false, false, None),
+            (film_key, 7, true, true, Some(recent)),
         ]
     );
-    let items: Vec<(String, i32)> = sqlx::query_as(
-        "SELECT data_key, sort_order FROM collection_items WHERE collection_id = $1",
+    let items: Vec<(i64, i32)> = sqlx::query_as(
+        "SELECT content_id, sort_order FROM collection_items WHERE collection_id = $1",
     )
     .bind(collection)
     .fetch_all(pool)
     .await?;
-    assert_eq!(items, [(film_key.to_owned(), 1)]);
-    let entries: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT entry_id, data_key FROM playlist_items WHERE playlist_id = $1 ORDER BY entry_id",
+    assert_eq!(items, [(film_key, 1)]);
+    let entries: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT entry_id, content_id FROM playlist_items WHERE playlist_id = $1 ORDER BY entry_id",
     )
     .bind(playlist)
     .fetch_all(pool)
     .await?;
-    assert_eq!(entries, [10, 20, 30].map(|id| (id, film_key.to_owned())));
+    assert_eq!(entries, [10, 20, 30].map(|id| (id, film_key)));
     Ok(())
 }

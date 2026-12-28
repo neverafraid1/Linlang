@@ -3,6 +3,7 @@
 mod hierarchy;
 mod ingestion;
 mod post_scan;
+mod recovery;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -588,7 +589,13 @@ async fn process_scan_request(
                 run_library_scan_with_sidecars(
                     state,
                     request.library_id,
-                    request.incremental_paths.as_ref(),
+                    request
+                        .incremental_paths
+                        .as_ref()
+                        .map(|paths| IncrementalScan {
+                            paths,
+                            collapsed: request.collapsed,
+                        }),
                     Some(&request.changed_sidecars),
                     request.skip_enrichment,
                     include_active_imports,
@@ -644,6 +651,7 @@ where
 pub(crate) struct PendingScan {
     pub(crate) refresh: Option<ScheduledRefresh>,
     has_non_scheduled_work: bool,
+    collapsed: bool,
     pub(crate) incremental_paths: Vec<PathBuf>,
     pub(crate) changed_sidecars: std::collections::HashSet<PathBuf>,
     pub(crate) full_scan: bool,
@@ -730,6 +738,7 @@ pub(crate) struct ScanRequest {
     pub(crate) library_id: Option<i64>,
     pub(crate) refresh: Option<ScheduledRefresh>,
     has_non_scheduled_work: bool,
+    collapsed: bool,
     pub(crate) incremental_paths: Option<std::collections::HashSet<PathBuf>>,
     pub(crate) changed_sidecars: std::collections::HashSet<PathBuf>,
     pub(crate) skip_enrichment: bool,
@@ -927,6 +936,9 @@ fn enqueue_library_incremental_path(
     // Collapse file paths to parent directories and deduplicate exact PathBufs
     // (preserving order) WITHOUT ancestor elimination before library roots are
     // known, so a root-level file cannot wipe out nested subdirectory targets.
+    // Coalescing a burst of file updates never grants deletion authority
+    // over its containing directory.
+    request.collapsed = true;
     let collapsed_dirs = collapse_exact_incremental_dirs(&mut request.incremental_paths);
     if collapsed_dirs.len() <= MAX_INCREMENTAL_SCAN_PATHS {
         request.incremental_paths = collapsed_dirs;
@@ -947,6 +959,7 @@ fn enqueue_library_incremental_path(
     let extra_batches: Vec<PendingScan> = chunks
         .map(|extra_chunk| PendingScan {
             has_non_scheduled_work: true,
+            collapsed: true,
             incremental_paths: extra_chunk.to_vec(),
             changed_sidecars: partition_sidecars_for_chunk(
                 &all_sidecars,
@@ -1082,6 +1095,7 @@ pub(crate) async fn take_next_runnable_scan_request(
         refresh: request.refresh,
         has_non_scheduled_work: request.has_non_scheduled_work,
         incremental_paths,
+        collapsed: request.collapsed,
         changed_sidecars: request.changed_sidecars,
         skip_enrichment: request.skip_enrichment,
         completions: request.completions,
@@ -1536,7 +1550,8 @@ pub(crate) async fn handle_deleted_fs_event(
             );
             return;
         }
-        DeletedMediaRemovalOutcome::BlockedByMountProtection => return,
+        DeletedMediaRemovalOutcome::AmbiguousPath
+        | DeletedMediaRemovalOutcome::BlockedByMountProtection => return,
         DeletedMediaRemovalOutcome::DirectoryContainer { library_id } => library_id,
         DeletedMediaRemovalOutcome::NotIndexed => {
             let Some(lib_id) = library_id else {
@@ -1687,8 +1702,12 @@ impl<'a> RealtimeDeleteProtection<'a> {
             );
             return None;
         };
-        let allow_mass_delete =
-            library_option_bool(&library.options, "LinlangAllowMassDelete", false);
+        let LibraryDeletePolicy {
+            allow_mass_delete,
+            sentinel,
+        } = LibraryDeletePolicy::parse(&library.options, &library.paths)
+            .inspect_err(|error| warn!(%error, library_id=library.id, "Blocking realtime deletion"))
+            .ok()?;
         let blocked = with_mount_protection(mount_protection, |guard| {
             let now = Instant::now();
             if guard.probe_backoff.is_backed_off(root, now) {
@@ -1709,7 +1728,6 @@ impl<'a> RealtimeDeleteProtection<'a> {
             return None;
         }
 
-        let sentinel = library_mount_sentinel_file(&library.options);
         if let Err(reason) = check_scan_mounts(&roots, sentinel.as_deref(), mount_protection).await
         {
             warn!(
@@ -1981,7 +1999,8 @@ async fn delete_directory_descendants(
                     emit_deleted_media_event(state, deleted_media_tx, removed).await;
                 }
                 DeletedMediaRemovalOutcome::Failed(error) => anyhow::bail!(error),
-                DeletedMediaRemovalOutcome::BlockedByMountProtection => return Ok(()),
+                DeletedMediaRemovalOutcome::AmbiguousPath
+                | DeletedMediaRemovalOutcome::BlockedByMountProtection => return Ok(()),
                 DeletedMediaRemovalOutcome::NotIndexed
                 | DeletedMediaRemovalOutcome::DirectoryContainer { .. } => {}
             }
@@ -2004,6 +2023,7 @@ pub(crate) enum DeletedMediaRemovalOutcome {
     Removed(DeletedMediaEvent),
     DirectoryContainer { library_id: i64 },
     NotIndexed,
+    AmbiguousPath,
     BlockedByMountProtection,
     Failed(String),
 }
@@ -2025,7 +2045,11 @@ async fn lookup_deleted_media_row(
     };
     row.map_err(|error| {
         warn!("Failed to look up deleted media item {path_str}: {error}");
-        DeletedMediaRemovalOutcome::Failed(error.to_string())
+        if matches!(error, emby_db::DbError::Conflict(_)) {
+            DeletedMediaRemovalOutcome::AmbiguousPath
+        } else {
+            DeletedMediaRemovalOutcome::Failed(error.to_string())
+        }
     })
 }
 
@@ -2588,6 +2612,19 @@ fn collapse_incremental_target_dir(path: &Path) -> PathBuf {
     }
 }
 
+async fn check_probe_mount(
+    roots: &[PathBuf],
+    path: &Path,
+    sentinel: Option<&str>,
+    protection: &SharedMountProtection,
+) {
+    if let Some(root) = containing_library_root(roots, path)
+        && let Err(reason) = check_scan_mounts(&[root.to_path_buf()], sentinel, protection).await
+    {
+        warn!(reason, "Probe timeout also failed the mount health check");
+    }
+}
+
 async fn check_scan_mounts(
     roots: &[PathBuf],
     sentinel: Option<&str>,
@@ -2635,8 +2672,16 @@ pub(crate) fn discovery_options(options: &serde_json::Value) -> ScanOptions {
     }
 }
 
+#[derive(Clone, Copy)]
+struct IncrementalScan<'a> {
+    paths: &'a HashSet<PathBuf>,
+    collapsed: bool,
+}
+
 /// Settings shared by discovery, reconciliation and background enrichment for one library.
 struct LibraryScan {
+    delete_policy: LibraryDeletePolicy,
+    reconcile_dirs: Vec<PathBuf>,
     protection: SharedMountProtection,
     delete_settings_ready: bool,
     scan_start_generation: u64,
@@ -2694,7 +2739,10 @@ pub(crate) async fn run_library_scan(
     run_library_scan_with_sidecars(
         state,
         library_id,
-        incremental_paths,
+        incremental_paths.map(|paths| IncrementalScan {
+            paths,
+            collapsed: false,
+        }),
         None,
         skip_enrichment,
         include_active_imports,
@@ -2705,10 +2753,10 @@ pub(crate) async fn run_library_scan(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_library_scan_with_sidecars(
+async fn run_library_scan_with_sidecars(
     state: &emby_app::runtime::AppState,
     library_id: Option<i64>,
-    incremental_paths: Option<&std::collections::HashSet<PathBuf>>,
+    incremental: Option<IncrementalScan<'_>>,
     extra_changed_sidecars: Option<&std::collections::HashSet<PathBuf>>,
     skip_enrichment: bool,
     include_active_imports: bool,
@@ -2722,8 +2770,8 @@ pub(crate) async fn run_library_scan_with_sidecars(
     // Collect changed `.nfo` and local artwork paths from both direct incremental
     // event paths and any sidecars preserved prior to directory-burst collapse.
     let mut changed_sidecars = extra_changed_sidecars.cloned().unwrap_or_default();
-    if let Some(paths) = incremental_paths {
-        for path in paths {
+    if let Some(input) = incremental {
+        for path in input.paths {
             if emby_scanner::formats::is_nfo_file(path)
                 || emby_scanner::formats::is_image_file(path)
             {
@@ -2759,10 +2807,11 @@ pub(crate) async fn run_library_scan_with_sidecars(
             );
             break;
         }
-        scan_single_library(
+        let library_id = lib.id;
+        let missing = scan_single_library(
             state,
             lib,
-            incremental_paths,
+            incremental,
             &changed_sidecars,
             skip_enrichment,
             &cancel_rx,
@@ -2770,6 +2819,9 @@ pub(crate) async fn run_library_scan_with_sidecars(
             &rt,
         )
         .await?;
+        if !missing.is_empty() && !scan_is_cancelled(&cancel_rx) {
+            recovery::rescan_missing(state, library_id, missing, &protection, &cancel_rx).await?;
+        }
     }
     Ok(())
 }
@@ -2830,28 +2882,29 @@ async fn resolve_library_scan_targets_and_sidecars(
 async fn scan_single_library(
     state: &AppState,
     lib: LibraryRow,
-    incremental_paths: Option<&std::collections::HashSet<PathBuf>>,
+    incremental: Option<IncrementalScan<'_>>,
     changed_sidecars: &HashSet<PathBuf>,
     skip_enrichment: bool,
     cancel_rx: &Option<watch::Receiver<bool>>,
     protection: &SharedMountProtection,
     rt: &RuntimeConfig,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<HashSet<PathBuf>> {
     if lib.is_virtual() {
         debug!(library = %lib.name, library_id = lib.id, "Skipping virtual library during scan");
-        return Ok(());
+        return Ok(HashSet::new());
     }
     let library_scan_lock = state.indexing.library_scan_lock(lib.id);
     let library_scan_guard = library_scan_lock.lock().await;
 
-    let is_incremental_scan = incremental_paths.is_some();
+    let is_incremental_scan = incremental.is_some();
+    let incremental_paths = incremental.map(|input| input.paths);
     // Keep the entire configuration through reconciliation. Only recursive
     // discovery targets are minimized to avoid walking a nested mount twice.
     let library_paths = configured_library_root_paths(&lib.paths);
 
     if library_paths.is_empty() {
         warn!("Library {} has no paths configured", lib.name);
-        return Ok(());
+        return Ok(HashSet::new());
     }
 
     let effective_options = effective_library_options(&lib.options, &lib.r#type);
@@ -2866,10 +2919,10 @@ async fn scan_single_library(
     )
     .await
     else {
-        return Ok(());
+        return Ok(HashSet::new());
     };
 
-    let scan = LibraryScan::new(
+    let mut scan = LibraryScan::new(
         state,
         lib,
         library_paths,
@@ -2882,8 +2935,12 @@ async fn scan_single_library(
         protection,
     )
     .await?;
+    if let Some(input) = incremental.filter(|input| !input.collapsed) {
+        scan.reconcile_dirs =
+            recovery::eligible_dirs(&scan.library_paths, input.paths, &scan_targets);
+    }
     if !is_incremental_scan && !scan.mounts_healthy().await {
-        return Ok(());
+        return Ok(HashSet::new());
     }
     scan.run(scan_targets, library_scan_guard).await
 }
@@ -2926,6 +2983,7 @@ impl LibraryScan {
             emby_metadata::scraper::ScrapeOptions::from_library_options(opts, "Series")
                 .read_local_metadata;
         Ok(Self {
+            delete_policy: LibraryDeletePolicy::parse(&lib.options, &lib.paths)?,
             protection: Arc::clone(protection),
             delete_settings_ready: ensure_delete_settings(state).await,
             scan_start_generation,
@@ -2936,6 +2994,7 @@ impl LibraryScan {
             opts: effective_options,
             cancel_rx: Some(cancel_rx),
             is_incremental_scan,
+            reconcile_dirs: Vec::new(),
             changed_sidecars,
             skip_enrichment,
             refresh_metadata,
@@ -3020,6 +3079,12 @@ impl LibraryScan {
                     record_mount_failure(&protection, root);
                     timed_out_roots.insert(root.to_path_buf());
                 }
+                if batch.incomplete {
+                    errors.push(format!(
+                        "Incomplete directory discovery under {}",
+                        target.path().display()
+                    ));
+                }
                 errors.append(&mut batch.errors);
             }
             Ok::<_, emby_scanner::ScannerError>(errors)
@@ -3060,7 +3125,7 @@ impl LibraryScan {
         self,
         scan_targets: Vec<ScanTarget>,
         mutation: tokio::sync::MutexGuard<'_, ()>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<HashSet<PathBuf>> {
         let lib = &self.lib;
         let ScanIngestion {
             mut changes,
@@ -3098,10 +3163,14 @@ impl LibraryScan {
         // Long-running provider and preview work does not use the discovery snapshot.
         drop(mutation);
         if !scan_is_cancelled(&self.cancel_rx) {
-            self.enrich(changes, has_metadata_work.then_some(metadata_work))
+            let missing = self
+                .enrich(changes, has_metadata_work.then_some(metadata_work))
                 .await?;
+            if !scan_had_errors {
+                return Ok(missing);
+            }
         }
-        Ok(())
+        Ok(HashSet::new())
     }
 
     async fn finish_catalog(
@@ -3117,7 +3186,7 @@ impl LibraryScan {
             true
         } else if !self.delete_settings_ready {
             true
-        } else if self.is_incremental_scan {
+        } else if self.is_incremental_scan && self.reconcile_dirs.is_empty() {
             false
         } else {
             // A retry or an administrative update may have changed the limits
@@ -3149,7 +3218,6 @@ impl LibraryScan {
         }
 
         emby_db::repo::libraries::touch_scan(&state.db, lib.id).await?;
-        emby_db::repo::items::refresh_library_item_counts(&state.db, lib.id).await?;
         state.media_cache.invalidate_media_read_cache().await;
         if !self.is_incremental_scan
             && !reconciliation_blocked
@@ -3167,7 +3235,7 @@ impl LibraryScan {
     }
 
     async fn mounts_healthy(&self) -> bool {
-        let sentinel = library_mount_sentinel_file(&self.opts);
+        let sentinel = &self.delete_policy.sentinel;
         if let Err(reason) =
             check_scan_mounts(&self.library_paths, sentinel.as_deref(), &self.protection).await
         {
@@ -3187,6 +3255,9 @@ impl LibraryScan {
         let Some(pending) = self.pending_deletions(scanned_paths, rt).await? else {
             return Ok(false);
         };
+        if self.is_incremental_scan && pending.candidates.is_empty() {
+            return Ok(true);
+        }
         if !self.mounts_healthy().await || scan_is_cancelled(&self.cancel_rx) {
             return Ok(false);
         }
@@ -3195,7 +3266,7 @@ impl LibraryScan {
         }
 
         let existing = count_library_physical_versions(&self.state.db, self.lib.id).await?;
-        let allow_mass_delete = library_option_bool(&self.opts, "LinlangAllowMassDelete", false);
+        let allow_mass_delete = self.delete_policy.allow_mass_delete;
         let mut budget = match DeleteBudgetGuard::reserve(
             &self.protection,
             self.lib.id,
@@ -3207,7 +3278,7 @@ impl LibraryScan {
         ) {
             Ok(budget) => budget,
             Err(reason) => {
-                warn!(library = %self.lib.name, reason, "Blocking full scan deletion");
+                warn!(library = %self.lib.name, reason, "Blocking scan deletion");
                 return Ok(false);
             }
         };
@@ -3225,14 +3296,30 @@ impl LibraryScan {
         const PAGE_SIZE: i64 = 5_000;
         let lib = &self.lib;
         let pool = &self.state.db;
+        let prefixes: Vec<_> = self
+            .reconcile_dirs
+            .iter()
+            .filter_map(|dir| dir.to_str())
+            .collect();
+        if self.is_incremental_scan
+            && (prefixes.is_empty() || prefixes.len() != self.reconcile_dirs.len())
+        {
+            return Ok(None);
+        }
         let existing = count_library_physical_versions(pool, lib.id).await?;
-        let allow_mass_delete = library_option_bool(&self.opts, "LinlangAllowMassDelete", false);
+        let allow_mass_delete = self.delete_policy.allow_mass_delete;
         let blocked = |missing: usize| {
+            // An empty subdirectory says nothing about the rest of its mount.
+            let discovered = if self.is_incremental_scan {
+                existing.saturating_sub(missing)
+            } else {
+                scanned_paths.len()
+            };
             let result = with_mount_protection(&self.protection, |guard| {
                 guard.delete_breaker.evaluate_full_scan_reconcile(
                     lib.id,
                     existing,
-                    scanned_paths.len(),
+                    discovered,
                     missing,
                     rt.scan_delete_protect_min_items,
                     rt.scan_delete_protect_max_ratio_percent,
@@ -3245,7 +3332,7 @@ impl LibraryScan {
                     library = %lib.name,
                     library_id = lib.id,
                     existing,
-                    discovered = scanned_paths.len(),
+                    discovered,
                     missing,
                     reason,
                     "Mass-deletion protection tripped, aborting reconciliation with zero deletions"
@@ -3254,21 +3341,32 @@ impl LibraryScan {
             }
             false
         };
-        if scanned_paths.is_empty() && self.pending_renames().is_empty() && blocked(existing) {
+        if !self.is_incremental_scan
+            && scanned_paths.is_empty()
+            && self.pending_renames().is_empty()
+            && blocked(existing)
+        {
             return Ok(None);
         }
         let mut roots = RootInventory::from_discovery(&self.library_paths, scanned_paths);
+        let options = discovery_options(&self.opts);
         let mut candidates = Vec::new();
         let mut cursor = None;
         loop {
             let page =
-                items::list_library_physical_paths_after(pool, lib.id, cursor, PAGE_SIZE).await?;
+                items::list_scoped_physical_paths_after(pool, lib.id, &prefixes, cursor, PAGE_SIZE)
+                    .await?;
             cursor = page.last().map(|(id, _)| *id);
             let page_len = page.len();
             let moves = self.pending_renames();
             for (id, path) in page {
                 let missing = scanned_paths.binary_search(&path).is_err()
-                    && !moves.iter().any(|paths| paths.covers(Path::new(&path)));
+                    && !moves.iter().any(|paths| paths.covers(Path::new(&path)))
+                    && (!self.is_incremental_scan
+                        || options.covers_media_path(
+                            scan_root_for_path(&self.library_paths, Path::new(&path)),
+                            Path::new(&path),
+                        ));
                 RootInventory::observe_indexed(&mut roots, Path::new(&path), missing);
                 if !missing {
                     continue;
@@ -3285,6 +3383,31 @@ impl LibraryScan {
             }
             if (page_len as i64) < PAGE_SIZE {
                 break;
+            }
+        }
+        if self.is_incremental_scan {
+            roots.retain(|root| root.missing > 0);
+            for root in &mut roots {
+                let Some(prefix) = root.root.to_str() else {
+                    return Ok(None);
+                };
+                if root.discovered == 0
+                    && !allow_mass_delete
+                    && !probe_with_backoff(
+                        &self.protection,
+                        &root.root,
+                        &root.root,
+                        root_contains_media(&root.root, &options),
+                    )
+                    .await
+                    .is_ok_and(|found| found)
+                {
+                    warn!(library = %lib.name, prefix, "Cannot confirm media on mount after empty directory scan");
+                    return Ok(None);
+                }
+                root.existing =
+                    items::count_library_paths_under_prefix(pool, lib.id, prefix).await?;
+                root.discovered = root.existing.saturating_sub(root.missing);
             }
         }
         Ok(Some(ReconciliationPlan { candidates, roots }))
@@ -3766,7 +3889,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn settings_retry_recovers_strict_limits_before_enabling_deletions() -> anyhow::Result<()>
     {
         let (_temp, mut state) = mount_test_state().await?;
@@ -3865,7 +3988,22 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn file_timeout_only_backs_off_a_failed_mount() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().to_owned();
+        let file = root.join("bad.mkv");
+        let sibling = root.join("healthy.mkv");
+        let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+        let roots = std::slice::from_ref(&root);
+        check_probe_mount(roots, &file, None, &protection).await;
+        assert!(!path_backed_off(&protection, &sibling));
+        check_probe_mount(roots, &file, Some("offline"), &protection).await;
+        assert!(path_backed_off(&protection, &sibling));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn full_scan_reconcile_aborts_when_mount_backoff_recorded_even_with_mass_delete()
     -> anyhow::Result<()> {
         let (temp, state) = mount_test_state().await?;
@@ -3913,6 +4051,61 @@ mod tests {
         libraries::delete(&state.db, library_id).await?;
         assert_eq!(remaining, 60);
         assert_eq!(ingestion.changes.removed_count, 0);
+        assert_scoped_reconciliation(&state, &temp.path().join("Scoped")).await
+    }
+
+    async fn assert_scoped_reconciliation(state: &AppState, root: &Path) -> anyhow::Result<()> {
+        let target = root.join("Action%_1");
+        let sibling = root.join("ActionAA1");
+        let paths = [
+            target.join("Moved (2024).mkv"),
+            target.join("Kept (2023).mkv"),
+            target.join("Renaming (2022).mkv"),
+            sibling.join("Other (2021).mkv"),
+            root.join("Root (2020).mkv"),
+        ];
+        let options = serde_json::json!({"LinlangRefreshMetadataDuringLibraryScan": false});
+        let id = seed_mount_test_library_and_movies(&state.db, root, &options, &paths).await?;
+        let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+        let _rename = PendingRename::register(&protection, id, &paths[2], &target.join("Next.mkv"));
+        for index in [0, 2, 3, 4] {
+            tokio::fs::remove_file(&paths[index]).await?;
+        }
+        for event in [root, paths[1].as_path()] {
+            let batch = HashSet::from([event.to_owned()]);
+            run_library_scan(
+                state,
+                Some(id),
+                Some(&batch),
+                true,
+                false,
+                None,
+                Some(&protection),
+            )
+            .await?;
+            assert_eq!(
+                count_library_physical_versions(&state.db, id).await?,
+                paths.len()
+            );
+        }
+        let new = target.join("Final (2024).mkv");
+        tokio::fs::write(&new, b"fake-video").await?;
+        let batch = HashSet::from([target]);
+        run_library_scan(
+            state,
+            Some(id),
+            Some(&batch),
+            true,
+            false,
+            None,
+            Some(&protection),
+        )
+        .await?;
+        for path in paths.iter().chain([&new]) {
+            let row = items::get_by_path_in_library(&state.db, id, &path.to_string_lossy()).await?;
+            assert_eq!(row.is_some(), path != &paths[0], "{}", path.display());
+        }
+        libraries::delete(&state.db, id).await?;
         Ok(())
     }
 
@@ -3986,6 +4179,7 @@ mod tests {
         let mut observed_sidecars = HashSet::new();
         let mut chunk_count = 0usize;
         while let Some(req) = take_scan_request(&pending).await {
+            assert!(req.collapsed);
             let chunk_dirs = req.incremental_paths.expect("must stay incremental");
             assert!(chunk_dirs.len() <= MAX_INCREMENTAL_SCAN_PATHS);
             assert_eq!(

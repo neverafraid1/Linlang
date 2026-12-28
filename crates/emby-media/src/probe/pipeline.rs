@@ -30,7 +30,7 @@ pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> MediaResult<Opti
     if !req.allow_live_probe {
         return Ok(None);
     }
-    if req.intent == ProbeIntent::Scan && req.source.is_remote() && !req.allow_remote_strm_probe {
+    if req.intent.is_scan() && req.source.is_remote() && !req.allow_remote_strm_probe {
         return Ok(None);
     }
 
@@ -78,7 +78,7 @@ async fn resolve_live_probe(
     // and AFTER remote STRM pacing so rate-limit sleeping never occupies a CPU
     // slot. Foreground PlaybackInfo probes always bypass this budget.
     let cpu_permit = match req.background_cpu_budget {
-        Some(budget) if req.intent == ProbeIntent::Scan => Some(
+        Some(budget) if req.intent.is_scan() => Some(
             Arc::clone(budget)
                 .acquire_owned()
                 .await
@@ -98,19 +98,25 @@ async fn resolve_live_probe(
     // once probing completes so follow-up HEAD / sidecar disk I/O does not hold
     // FFmpeg or CPU slots.
     let is_remote = req.source.is_remote();
-    let input = resolved_target.clone();
-    let (result, (_gate_permit, probe_permit, cpu_permit)) =
-        tokio::task::spawn_blocking(move || {
-            (
-                probe_sync(&input, is_remote),
-                (gate_permit, probe_permit, cpu_permit),
-            )
-        })
-        .await
-        .map_err(|e| MediaError::InternalError(format!("Probe task panicked: {e}")))?;
-    drop(probe_permit);
-    drop(cpu_permit);
-    let mut result = result?;
+    let mut result = if req.intent == ProbeIntent::IsolatedScan && !is_remote {
+        let result = worker::probe_local(&resolved_target).await;
+        drop((probe_permit, cpu_permit, gate_permit));
+        result?
+    } else {
+        let input = resolved_target.clone();
+        let (result, (_gate_permit, probe_permit, cpu_permit)) =
+            tokio::task::spawn_blocking(move || {
+                (
+                    probe_sync(&input, is_remote),
+                    (gate_permit, probe_permit, cpu_permit),
+                )
+            })
+            .await
+            .map_err(|e| MediaError::InternalError(format!("Probe task panicked: {e}")))?;
+        drop(probe_permit);
+        drop(cpu_permit);
+        result?
+    };
     complete_probe_metadata(&mut result, &resolved_target, is_remote).await;
 
     // 3. Persist sanitized `-mediainfo.json` sidecar if enabled.

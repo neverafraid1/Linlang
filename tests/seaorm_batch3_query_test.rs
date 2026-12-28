@@ -70,7 +70,7 @@ async fn query_items_multi_version_user_state_collapse_virtual_pool_and_targets_
     items::merge_versions_into_primary(&pool, a, &[b]).await?;
     let entities = items::entity_ids_for_versions(&pool, &[a, b]).await?;
     assert_eq!(entities[&a], entities[&b]);
-    let keys = items::user_data_keys_for_versions(&pool, &[a, b]).await?;
+    let keys = items::content_ids_for_versions(&pool, &[a, b]).await?;
     assert_eq!(keys[&a], keys[&b]);
     let mut other = empty_media_insert("Fresh".into(), "Movie", library);
     other.path = Some(format!("/media/{library}/fresh.mkv"));
@@ -250,8 +250,6 @@ async fn query_episodes_lite_fast_path_and_cjk_vs_ascii_search_window_count() ->
         ep.index_number = Some(i);
         ep.overview = Some(format!("Part {i}"));
         ep.provider_ids = json!({"Tmdb": unique_tmdb_id().to_string()});
-        ep.image_tags = json!({"Primary": "cover"});
-        ep.backdrop_image_tags = json!(["wide"]);
         ep.run_time_ticks = Some(42_000_000);
         ep.media_sources = json!([{"RunTimeTicks": 43_000_000}]);
         ep.media_streams = json!([{"Type": "Video"}]);
@@ -268,7 +266,14 @@ async fn query_episodes_lite_fast_path_and_cjk_vs_ascii_search_window_count() ->
         ep.external_urls = json!([{"Name":"Info"}]);
         ep.remote_trailers = json!([{"Name":"Preview"}]);
         ep.locked_fields = json!(["Name"]);
-        ids.push(items::insert(&pool, &ep).await?);
+        let version = items::insert(&pool, &ep).await?;
+        crate::common::set_artwork(
+            &pool,
+            version,
+            &[("Primary", "cover"), ("Backdrop", "wide")],
+        )
+        .await;
+        ids.push(version);
     }
     let q = ItemQuery {
         library_ids: Some(vec![library]),

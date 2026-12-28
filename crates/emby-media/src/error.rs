@@ -21,6 +21,9 @@ pub enum MediaError {
     #[error("媒体探测错误: {path} - {reason}")]
     MediaProbeError { path: String, reason: String },
 
+    #[error("Media probe timed out for {path}: {reason}")]
+    ProbeTimeout { path: String, reason: String },
+
     #[error("Native media probing is unavailable in this build")]
     NativeProbeUnavailable,
 

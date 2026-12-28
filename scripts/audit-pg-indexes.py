@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Evidence-driven PostgreSQL 18 index audit and transactional --simulate-drop tool.
+"""Evidence-driven PostgreSQL 19 index audit and transactional --simulate-drop tool.
 
 Verifies every corpus query anchor against the live repository source files so
 the audit corpus cannot drift silently from `emby-db`, maps every index on the
@@ -398,10 +398,10 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="parent_children_sorted",
         source_file="crates/emby-db/src/repo/items/query/filters.rs",
-        sql_anchor="item(EntityCol::ParentId).eq(id)",
+        sql_anchor="item(Catalog::ParentId).eq(id)",
         sql="""
             SELECT version.id, media_items.name
-            FROM media_entities media_items
+            FROM catalog_entries media_items
             JOIN media_versions version ON version.id = media_items.primary_version_id
             WHERE media_items.parent_id = {series_ver}
             ORDER BY media_items.sort_name ASC, media_items.id ASC
@@ -410,10 +410,10 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="series_seasons_lookup",
         source_file="crates/emby-db/src/repo/items/query/filters.rs",
-        sql_anchor="item(EntityCol::SeriesId).eq(id)",
+        sql_anchor="item(Catalog::SeriesId).eq(id)",
         sql="""
             SELECT version.id, media_items.name
-            FROM media_entities media_items
+            FROM catalog_entries media_items
             JOIN media_versions version ON version.id = media_items.primary_version_id
             WHERE media_items.series_id = {series_ver}
               AND media_items.type = 'Season'
@@ -423,10 +423,10 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="series_episodes_ordered",
         source_file="crates/emby-db/src/repo/items/hierarchy.rs",
-        sql_anchor="FROM media_entities media_items",
+        sql_anchor="FROM catalog_entries media_items",
         sql="""
             SELECT version.id, media_items.name
-            FROM media_entities media_items
+            FROM catalog_entries media_items
             JOIN media_versions version ON version.id = media_items.primary_version_id
             WHERE media_items.series_id = {series_ver}
               AND media_items.type = 'Episode'
@@ -436,10 +436,10 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="season_episodes_created",
         source_file="crates/emby-db/src/repo/items/lookup.rs",
-        sql_anchor="FROM media_entities entity",
+        sql_anchor="FROM catalog_entries entity",
         sql="""
             SELECT entity.id
-            FROM media_entities entity
+            FROM catalog_entries entity
             WHERE entity.season_id = {season_ver}
               AND entity.type = 'Episode'
             ORDER BY entity.date_created DESC
@@ -465,7 +465,7 @@ CORPUS: list[CorpusEntry] = [
         sql_anchor="media_items.parent_index_number",
         sql="""
             SELECT version.id, media_items.name
-            FROM media_entities media_items
+            FROM catalog_entries media_items
             JOIN media_versions version ON version.id = media_items.primary_version_id
             WHERE media_items.library_id = {tv_lib}
               AND media_items.type = 'Episode'
@@ -512,7 +512,7 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="has_subtitles_true",
         source_file="crates/emby-db/src/repo/items/query/filters.rs",
-        sql_anchor="version.has_subtitles = TRUE",
+        sql_anchor="VersionComputed::HasSubtitles",
         sql="""
             SELECT version.id, media_items.name
             FROM media_versions version
@@ -527,7 +527,7 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="has_subtitles_false",
         source_file="crates/emby-db/src/repo/items/query/filters.rs",
-        sql_anchor="version.has_subtitles = FALSE",
+        sql_anchor="VersionComputed::HasSubtitles",
         sql="""
             SELECT version.id, media_items.name
             FROM media_versions version
@@ -586,7 +586,7 @@ CORPUS: list[CorpusEntry] = [
             WITH played_series AS (
                 SELECT DISTINCT m.series_id, MAX(ud.last_played_date) AS last_played
                 FROM user_item_data ud
-                JOIN media_entities m ON m.user_data_key = ud.data_key
+                JOIN catalog_entries m ON m.content_id = ud.content_id
                 WHERE ud.user_id = '{user_id}'::uuid
                   AND ud.played = TRUE
                   AND m.type = 'Episode'
@@ -596,8 +596,8 @@ CORPUS: list[CorpusEntry] = [
             )
             SELECT DISTINCT ON (m.series_id) m.primary_version_id, m.name, ps.last_played
             FROM played_series ps
-            JOIN media_entities m ON m.series_id = ps.series_id
-            LEFT JOIN user_item_data ud ON ud.user_id = '{user_id}'::uuid AND ud.data_key = m.user_data_key
+            JOIN catalog_entries m ON m.series_id = ps.series_id
+            LEFT JOIN user_item_data ud ON ud.user_id = '{user_id}'::uuid AND ud.content_id = m.content_id
             WHERE m.type = 'Episode'
               AND m.primary_version_id IS NOT NULL
               AND COALESCE(ud.played, FALSE) = FALSE
@@ -611,8 +611,8 @@ CORPUS: list[CorpusEntry] = [
         sql_anchor="pub async fn get_next_up_for_series(",
         sql="""
             SELECT m.primary_version_id, m.name
-            FROM media_entities m
-            LEFT JOIN user_item_data ud ON ud.user_id = '{user_id}'::uuid AND ud.data_key = m.user_data_key
+            FROM catalog_entries m
+            LEFT JOIN user_item_data ud ON ud.user_id = '{user_id}'::uuid AND ud.content_id = m.content_id
             WHERE m.series_id = {series_ver}
               AND m.type = 'Episode'
               AND m.primary_version_id IS NOT NULL
@@ -628,14 +628,14 @@ CORPUS: list[CorpusEntry] = [
         sql="""
             SELECT version.id, media_items.name, ud.last_played_date
             FROM user_item_data ud
-            JOIN media_entities media_items ON media_items.user_data_key = ud.data_key
+            JOIN media_entities media_items ON media_items.content_id = ud.content_id
             JOIN media_versions version ON version.id = media_items.primary_version_id
             WHERE ud.user_id = '{user_id}'::uuid
               AND ud.playback_position_ticks > 0
               AND ud.played = FALSE
               AND ud.hide_from_resume = FALSE
               AND ud.last_played_date IS NOT NULL
-            ORDER BY ud.last_played_date DESC, ud.data_key
+            ORDER BY ud.last_played_date DESC, ud.content_id
             LIMIT 20
         """,
     ),
@@ -645,18 +645,18 @@ CORPUS: list[CorpusEntry] = [
         sql_anchor="linlang_search_bigrams(person.search_text)",
         sql="""
             WITH matched_people AS (
-                SELECT person.identity_key
+                SELECT person.id,person.name
                 FROM people person
                 WHERE person.search_text <> ''
                   AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams('周星驰')
                   AND person.search_text LIKE '%周星驰%' ESCAPE '\\'
             )
-            SELECT BTRIM(credit.name)
+            SELECT BTRIM(mp.name)
             FROM matched_people mp
             JOIN person_credits credit
-              ON credit.identity_key = mp.identity_key
-             AND credit.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
-            JOIN media_entities media_items ON media_items.id = credit.entity_id
+              ON credit.person_id=mp.id
+            JOIN media_entities media_items ON media_items.id=credit.entity_id
+             AND media_items.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
             WHERE media_items.type = ANY(ARRAY['Movie', 'Series']::text[])
             LIMIT 30
         """,
@@ -722,7 +722,7 @@ CORPUS: list[CorpusEntry] = [
             SELECT version.id, version.entity_id
             FROM media_versions version
             WHERE version.path = '{movie_path}'
-            LIMIT 1
+            LIMIT 2
         """,
     ),
     CorpusEntry(
@@ -753,7 +753,7 @@ CORPUS: list[CorpusEntry] = [
         sql="""
             SELECT version.entity_id, version.id
             FROM media_versions version
-            WHERE version.entity_type = 'Episode'
+            JOIN media_entities e ON e.id=version.entity_id WHERE e.type = 'Episode'
               AND version.intro_end_ticks IS NOT NULL
         """,
     ),
@@ -797,70 +797,72 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="person_credits_by_identity_and_library",
         source_file="crates/emby-db/src/repo/people.rs",
-        sql_anchor="WHERE credit.identity_key = p.identity_key",
+        sql_anchor="WHERE credit.person_id = p.id",
         sql="""
             SELECT credit.entity_id
             FROM person_credits AS credit
-            WHERE credit.identity_key = '{person_key}'
-              AND credit.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
+            JOIN media_entities e ON e.id=credit.entity_id
+            WHERE credit.person_id=(SELECT id FROM people WHERE identity_key='{person_key}')
+              AND e.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
             LIMIT 50
         """,
     ),
     CorpusEntry(
         name="person_credits_by_single_library_and_identity",
         source_file="crates/emby-db/src/repo/items/query/filters.rs",
-        sql_anchor='Expr::col(("person", "identity_key")).eq(PgFunc::any(ids.to_vec()))',
+        sql_anchor='Expr::col(("person", "person_id")).in_subquery(by_key)',
         sql="""
             SELECT person.entity_id
             FROM person_credits AS person
-            WHERE person.identity_key = ANY(ARRAY['{person_key}']::text[])
-              AND person.library_id = {movie_lib}
+            JOIN media_entities e ON e.id=person.entity_id
+            WHERE person.person_id IN (SELECT id FROM people WHERE identity_key=ANY(ARRAY['{person_key}']::text[]))
+              AND e.library_id = {movie_lib}
         """,
     ),
     CorpusEntry(
         name="person_credits_by_name_and_library",
         source_file="crates/emby-db/src/repo/items/query/filters.rs",
-        sql_anchor='Func::lower(Expr::col(("person", "name"))).eq(PgFunc::any(names.to_vec()))',
+        sql_anchor='Func::lower(Expr::col(("person", "credited_name"))).eq(PgFunc::any(names.to_vec()))',
         sql="""
             SELECT person.entity_id
-            FROM person_credits AS person
-            WHERE LOWER(person.name) = ANY(ARRAY[LOWER('{person_name}')]::text[])
-              AND person.library_id = {movie_lib}
+            FROM person_credits AS person JOIN media_entities e ON e.id=person.entity_id
+            WHERE LOWER(person.credited_name) = ANY(ARRAY[LOWER('{person_name}')]::text[])
+              AND e.library_id = {movie_lib}
         """,
     ),
     CorpusEntry(
         name="person_credits_by_name_global",
         source_file="crates/emby-db/src/repo/items/query/filters.rs",
-        sql_anchor='Func::lower(Expr::col(("person", "name"))).eq(PgFunc::any(names.to_vec()))',
+        sql_anchor='Func::lower(Expr::col(("person", "credited_name"))).eq(PgFunc::any(names.to_vec()))',
         sql="""
             SELECT person.entity_id
             FROM person_credits AS person
-            WHERE LOWER(person.name) = ANY(ARRAY[LOWER('{person_name}')]::text[])
+            WHERE LOWER(person.credited_name) = ANY(ARRAY[LOWER('{person_name}')]::text[])
         """,
     ),
     CorpusEntry(
-        name="fk_delete_check_parent_id",
-        source_file="migrations/001_initial_schema.sql",
-        sql_anchor="media_entities_parent_version_fkey",
-        sql="SELECT 1 FROM public.media_entities WHERE parent_id = {series_ver}",
+        name="fk_delete_check_browse_parent",
+        source_file="migrations/pg19/014_media_catalog.sql",
+        sql_anchor="media_entities_browse_parent_id_library_id_fkey",
+        sql="SELECT 1 FROM media_entities WHERE browse_parent_id=(SELECT entity_id FROM media_versions WHERE id={series_ver})",
     ),
     CorpusEntry(
-        name="fk_delete_check_season_id",
-        source_file="migrations/001_initial_schema.sql",
-        sql_anchor="media_entities_season_version_fkey",
-        sql="SELECT 1 FROM public.media_entities WHERE season_id = {season_ver}",
+        name="fk_delete_check_tv_parent",
+        source_file="migrations/pg19/014_media_catalog.sql",
+        sql_anchor="media_entities_tv_parent_id_library_id_tv_parent_type_fkey",
+        sql="SELECT 1 FROM media_entities WHERE tv_parent_id=(SELECT entity_id FROM media_versions WHERE id={season_ver})",
     ),
     CorpusEntry(
-        name="fk_delete_check_series_id",
-        source_file="migrations/001_initial_schema.sql",
-        sql_anchor="media_entities_series_version_fkey",
-        sql="SELECT 1 FROM public.media_entities WHERE series_id = {series_ver}",
+        name="fk_delete_check_credit_entity",
+        source_file="migrations/pg19/014_media_catalog.sql",
+        sql_anchor="person_credits_entity_id_fkey",
+        sql="SELECT 1 FROM person_credits WHERE entity_id=(SELECT entity_id FROM media_versions WHERE id={movie_ver})",
     ),
     CorpusEntry(
-        name="fk_delete_check_person_credits_library_id",
-        source_file="migrations/001_initial_schema.sql",
-        sql_anchor="person_credits_library_id_fkey",
-        sql="SELECT 1 FROM public.person_credits WHERE library_id = {movie_lib}",
+        name="fk_delete_check_credit_person",
+        source_file="migrations/pg19/014_media_catalog.sql",
+        sql_anchor="person_credits_person_id_fkey",
+        sql="SELECT 1 FROM person_credits WHERE person_id=(SELECT id FROM people WHERE identity_key='{person_key}')",
     ),
 ]
 
@@ -910,7 +912,7 @@ def resolve_samples(database_url: str, docker_container: str | None) -> dict[str
         'movie_ver', (SELECT primary_version_id FROM media_entities WHERE type = 'Movie' AND primary_version_id IS NOT NULL ORDER BY id LIMIT 1),
         'series_ver', (SELECT primary_version_id FROM media_entities WHERE type = 'Series' AND primary_version_id IS NOT NULL ORDER BY id LIMIT 1),
         'season_ver', (SELECT primary_version_id FROM media_entities WHERE type = 'Season' AND primary_version_id IS NOT NULL ORDER BY id LIMIT 1),
-        'movie_path', (SELECT path FROM media_versions WHERE path IS NOT NULL AND entity_type = 'Movie' ORDER BY id LIMIT 1),
+        'movie_path', (SELECT v.path FROM media_versions v JOIN media_entities e ON e.id=v.entity_id WHERE v.path IS NOT NULL AND e.type = 'Movie' ORDER BY v.id LIMIT 1),
         'user_id', (SELECT id::text FROM users ORDER BY name LIMIT 1),
         'person_key', 'tmdb:10',
         'person_name', (SELECT name FROM people WHERE identity_key = 'tmdb:10' LIMIT 1),
@@ -969,8 +971,8 @@ def run_explain_batch(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="PG18 index audit & transactional simulate-drop")
-    parser.add_argument("--database-url", default="", help="PG18 URL (or PERF_DATABASE_URL)")
+    parser = argparse.ArgumentParser(description="PG19 index audit & transactional simulate-drop")
+    parser.add_argument("--database-url", default="", help="PG19 URL (or PERF_DATABASE_URL)")
     parser.add_argument("--docker-container", default=None, help="Optional Docker container running psql")
     parser.add_argument(
         "--simulate-drop",
@@ -1029,7 +1031,8 @@ def main(argv: list[str] | None = None) -> int:
             if idx_name in hits:
                 hits[idx_name].append(q_name)
 
-    print(f"### PG18 Index Coverage ({len(CORPUS)} anchored corpus queries)")
+    version = run_psql(url, "SHOW server_version;", args.docker_container).strip()
+    print(f"### PostgreSQL {version} Index Coverage ({len(CORPUS)} anchored corpus queries)")
     print("| Table | Index | Method | Size (MiB) | Hits | Queries |")
     print("|---|---|---|---:|---:|---|")
     zero_hit: list[IndexMeta] = []

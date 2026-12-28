@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic 100k-scale PostgreSQL 18 fixture seeder and A/B benchmark harness.
+"""Deterministic 100k-scale PostgreSQL 19 fixture seeder and A/B benchmark harness.
 
 Safety:
 - Requires an explicit PostgreSQL URL (CLI --database-url or PERF_DATABASE_URL).
@@ -27,7 +27,7 @@ PROTECTED_DB_NAMES = frozenset(
 BENCH_DB_NAME_RE = re.compile(r"^(?:linlang_)?perf_bench(?:_[a-z0-9_]+)?$")
 TARGET_TABLES = ("media_entities", "media_versions", "people", "person_credits")
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-SCHEMA_PATH = REPO_ROOT / "migrations" / "001_initial_schema.sql"
+SCHEMA_PATH = REPO_ROOT / "migrations" / "pg19" / "014_media_catalog.sql"
 
 
 def validate_database_url(database_url: str) -> str:
@@ -110,6 +110,20 @@ def extract_plan_summary(plan_node: dict[str, Any]) -> dict[str, Any]:
     return {"indexes": indexes, "seq_scans": seq_scans}
 
 
+# Allocate fixtures through the same identity and alias constraints as real rows.
+CONTENT_FIXTURE = """
+CREATE FUNCTION pg_temp.bench_content(kind text, alias_key text) RETURNS bigint
+LANGUAGE plpgsql AS $$
+DECLARE cid bigint;
+BEGIN
+    INSERT INTO content_identities(type) VALUES (kind) RETURNING id INTO cid;
+    INSERT INTO content_keys(content_id,data_key) VALUES (cid,alias_key);
+    RETURN cid;
+END;
+$$;
+"""
+
+
 def render_seed_sql(
     movies: int = 10000,
     series: int = 1000,
@@ -121,7 +135,7 @@ def render_seed_sql(
     multi_version_movies = max(1, movies // 20)
     return f"""
 BEGIN;
-
+{CONTENT_FIXTURE}
 WITH movie_lib AS (
     INSERT INTO libraries (name, type, paths, options)
     VALUES ('Bench Movies', 'movies', '["/bench-media/movies"]'::jsonb, '{{}}'::jsonb)
@@ -184,9 +198,9 @@ ins_movie_entities AS (
         id, name, original_title, sort_name, type, production_year,
         community_rating, official_rating, date_created, date_modified,
         premiere_date, is_folder, library_id, overview,
-        provider_ids, image_tags, backdrop_image_tags, people, genres, studios, tags,
+        genres, studios, tags,
         external_urls, remote_trailers, locked_fields, extra_data,
-        search_text, pinyin_sort_name, user_data_key
+        search_text, pinyin_sort_name, content_id
     )
     SELECT
         entity_id,
@@ -203,8 +217,7 @@ ins_movie_entities AS (
         FALSE,
         library_id,
         'Synthetic 100k benchmark movie overview ' || i,
-        jsonb_build_object('Tmdb', (100000 + i)::text),
-        '{{}}'::jsonb, '[]'::jsonb, '[]'::jsonb,
+
         CASE (i % 4)
             WHEN 0 THEN '["Sci-Fi","Drama"]'::jsonb
             WHEN 1 THEN '["Action","Thriller"]'::jsonb
@@ -221,12 +234,12 @@ ins_movie_entities AS (
         jsonb_build_object('LinlangEmbyImport', jsonb_build_object('ServerId', 'bench-emby-server', 'ItemId', 'movie-' || i)),
         search_tokens,
         pinyin_sort,
-        'movie:tmdb:' || (100000 + i)::text
+        pg_temp.bench_content('Movie', 'movie:tmdb:' || (100000 + i)::text)
     FROM movie_seed
 ),
 ins_movie_providers AS (
     INSERT INTO media_entity_provider_ids (entity_id, library_id, media_type, provider, external_id)
-    SELECT entity_id, library_id, 'Movie', 'Tmdb', (100000 + i)::text
+    SELECT entity_id, library_id, 'Movie', 'tmdb', (100000 + i)::text
     FROM movie_seed
 ),
 ins_movie_presentations AS (
@@ -238,7 +251,7 @@ ins_movie_versions AS (
         id, entity_id, presentation_id, library_id, path, is_synthetic,
         date_created, date_modified, run_time_ticks, video_codec, audio_codec,
         width, height, average_frame_rate, container, size,
-        media_sources, media_streams, chapters, extra_data, entity_type
+        media_sources, media_streams, chapters, extra_data
     )
     SELECT
         version_id, entity_id, presentation_id, library_id,
@@ -254,7 +267,7 @@ ins_movie_versions AS (
         ELSE
             '[{{"Index":0,"Type":"Video","Codec":"hevc","Width":1920,"Height":1080}},{{"Index":1,"Type":"Audio","Codec":"aac","Channels":2}}]'::jsonb
         END,
-        '[]'::jsonb, '{{}}'::jsonb, 'Movie'
+        '[]'::jsonb, '{{}}'::jsonb
     FROM movie_seed
 ),
 mv_second_pres AS (
@@ -275,7 +288,7 @@ ins_mv_second_versions AS (
         id, entity_id, presentation_id, library_id, path, is_synthetic,
         date_created, date_modified, run_time_ticks, video_codec, audio_codec,
         width, height, average_frame_rate, container, size,
-        media_sources, media_streams, chapters, extra_data, source_group, entity_type
+        media_sources, media_streams, chapters, extra_data
     )
     SELECT
         nextval('public.emby_public_media_id_seq'),
@@ -287,7 +300,7 @@ ins_mv_second_versions AS (
         'h264', 'aac', 1920, 1080, 23.976::real, 'mkv', 4000000000::bigint,
         '[]'::jsonb,
         '[{{"Index":0,"Type":"Video","Codec":"h264"}},{{"Index":1,"Type":"Audio","Codec":"aac"}}]'::jsonb,
-        '[]'::jsonb, '{{}}'::jsonb, '1080p', 'Movie'
+        '[]'::jsonb, '{{}}'::jsonb
     FROM mv_second_pres p
 ),
 series_seed AS (
@@ -326,29 +339,28 @@ ins_series_entities AS (
         id, name, original_title, sort_name, type, production_year,
         community_rating, official_rating, date_created, date_modified,
         premiere_date, is_folder, library_id, overview,
-        provider_ids, image_tags, backdrop_image_tags, people, genres, studios, tags,
+        genres, studios, tags,
         external_urls, remote_trailers, locked_fields, extra_data,
-        search_text, pinyin_sort_name, user_data_key
+        search_text, pinyin_sort_name, content_id
     )
     SELECT
         entity_id, title, 'Original Series ' || i, lower(title), 'Series', prod_year,
         (6.0 + (i % 38) * 0.1)::real, 'TV-14', created_at, created_at,
         make_timestamptz(prod_year, 1 + (i % 12), 1, 0, 0, 0, 'UTC'),
         TRUE, library_id, 'Series overview ' || i,
-        jsonb_build_object('Tmdb', (200000 + i)::text),
-        '{{}}'::jsonb, '[]'::jsonb, '[]'::jsonb, '["Drama","Mystery"]'::jsonb,
+        '["Drama","Mystery"]'::jsonb,
         '[{{"Name":"HBO"}}]'::jsonb,
         CASE WHEN i % 4 = 0 THEN '["anime"]'::jsonb ELSE '[]'::jsonb END,
         '[]'::jsonb, '[]'::jsonb, '[]'::jsonb,
         jsonb_build_object('LinlangEmbyImport', jsonb_build_object('ServerId', 'bench-emby-server', 'ItemId', 'series-' || i)),
         search_tokens,
         lower(title),
-        'series:tmdb:' || (200000 + i)::text
+        pg_temp.bench_content('Series', 'series:tmdb:' || (200000 + i)::text)
     FROM series_seed
 ),
 ins_series_providers AS (
     INSERT INTO media_entity_provider_ids (entity_id, library_id, media_type, provider, external_id)
-    SELECT entity_id, library_id, 'Series', 'Tmdb', (200000 + i)::text
+    SELECT entity_id, library_id, 'Series', 'tmdb', (200000 + i)::text
     FROM series_seed
 ),
 ins_series_presentations AS (
@@ -358,10 +370,10 @@ ins_series_presentations AS (
 ins_series_versions AS (
     INSERT INTO media_versions (
         id, entity_id, presentation_id, library_id, is_synthetic,
-        date_created, date_modified, media_sources, media_streams, chapters, extra_data, entity_type
+        date_created, date_modified, media_sources, media_streams, chapters, extra_data
     )
     SELECT version_id, entity_id, presentation_id, library_id, TRUE,
-           created_at, created_at, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{{}}'::jsonb, 'Series'
+           created_at, created_at, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{{}}'::jsonb
     FROM series_seed
 ),
 season_seed AS (
@@ -371,7 +383,7 @@ season_seed AS (
         nextval('public.emby_public_media_id_seq') AS version_id,
         ss.library_id,
         ss.i AS series_idx,
-        ss.version_id AS series_version_id,
+        ss.entity_id AS series_entity_id,
         ss.title AS series_title,
         ss.created_at,
         sn AS season_num
@@ -380,27 +392,26 @@ season_seed AS (
 ),
 ins_season_entities AS (
     INSERT INTO media_entities (
-        id, name, sort_name, type, parent_id, series_id, index_number,
+        id, name, sort_name, type, tv_parent_id, tv_parent_type, index_number,
         date_created, date_modified, is_folder, library_id,
-        provider_ids, image_tags, backdrop_image_tags, people, genres, studios, tags,
+        genres, studios, tags,
         external_urls, remote_trailers, locked_fields, extra_data,
-        search_text, pinyin_sort_name, user_data_key
+        search_text, pinyin_sort_name, content_id
     )
     SELECT
         entity_id,
         'Season ' || season_num,
         lpad(season_num::text, 4, '0'),
         'Season',
-        series_version_id,
-        series_version_id,
+        series_entity_id, 'Series',
         season_num,
         created_at, created_at, TRUE, library_id,
-        '{{}}'::jsonb, '{{}}'::jsonb, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+        '[]'::jsonb, '[]'::jsonb, '[]'::jsonb,
         '[]'::jsonb, '[]'::jsonb, '[]'::jsonb,
         jsonb_build_object('SeriesName', series_title, 'SeasonName', 'Season ' || season_num),
         lower('season ' || season_num || E'\\n' || series_title),
         lpad(season_num::text, 4, '0'),
-        'season:series:tmdb:' || (200000 + series_idx)::text || ':s' || season_num
+        pg_temp.bench_content('Season', 'season:tmdb:' || (200000 + series_idx)::text || ':s' || season_num)
     FROM season_seed
 ),
 ins_season_presentations AS (
@@ -410,10 +421,10 @@ ins_season_presentations AS (
 ins_season_versions AS (
     INSERT INTO media_versions (
         id, entity_id, presentation_id, library_id, is_synthetic,
-        date_created, date_modified, media_sources, media_streams, chapters, extra_data, entity_type
+        date_created, date_modified, media_sources, media_streams, chapters, extra_data
     )
     SELECT version_id, entity_id, presentation_id, library_id, TRUE,
-           created_at, created_at, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{{}}'::jsonb, 'Season'
+           created_at, created_at, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{{}}'::jsonb
     FROM season_seed
 ),
 ep_seed AS (
@@ -423,8 +434,7 @@ ep_seed AS (
         nextval('public.emby_public_media_id_seq') AS version_id,
         se.library_id,
         se.series_idx,
-        se.series_version_id,
-        se.version_id AS season_version_id,
+        se.entity_id AS season_entity_id,
         se.series_title,
         se.season_num,
         ep AS ep_num,
@@ -434,27 +444,25 @@ ep_seed AS (
 ),
 ins_ep_entities AS (
     INSERT INTO media_entities (
-        id, name, sort_name, type, parent_id, series_id, season_id,
-        index_number, parent_index_number, date_created, date_modified,
+        id, name, sort_name, type, tv_parent_id, tv_parent_type,
+        index_number, observed_season_number, date_created, date_modified,
         is_folder, library_id, overview,
-        provider_ids, image_tags, backdrop_image_tags, people, genres, studios, tags,
+        genres, studios, tags,
         external_urls, remote_trailers, locked_fields, extra_data,
-        search_text, pinyin_sort_name, user_data_key
+        search_text, pinyin_sort_name, content_id
     )
     SELECT
         entity_id,
         'Episode ' || ep_num,
         lpad(season_num::text, 3, '0') || '-' || lpad(ep_num::text, 4, '0'),
         'Episode',
-        season_version_id,
-        series_version_id,
-        season_version_id,
+        season_entity_id, 'Season',
         ep_num,
         season_num,
         created_at, created_at,
         FALSE, library_id,
         'Episode overview S' || season_num || 'E' || ep_num,
-        '{{}}'::jsonb, '{{}}'::jsonb, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+        '[]'::jsonb, '[]'::jsonb, '[]'::jsonb,
         '[]'::jsonb, '[]'::jsonb, '[]'::jsonb,
         jsonb_build_object(
             'SeriesName', series_title,
@@ -463,7 +471,7 @@ ins_ep_entities AS (
         ),
         lower('episode ' || ep_num || E'\\n' || series_title || E'\\nseason ' || season_num),
         lpad(season_num::text, 3, '0') || '-' || lpad(ep_num::text, 4, '0'),
-        'episode:series:tmdb:' || (200000 + series_idx)::text || ':s' || season_num || ':e' || ep_num
+        pg_temp.bench_content('Episode', 'episode:tmdb:' || (200000 + series_idx)::text || ':s' || season_num || ':e' || ep_num)
     FROM ep_seed
 ),
 ins_ep_presentations AS (
@@ -475,7 +483,7 @@ ins_ep_versions AS (
         id, entity_id, presentation_id, library_id, path, is_synthetic,
         date_created, date_modified, run_time_ticks, video_codec, audio_codec,
         width, height, average_frame_rate, container, size,
-        media_sources, media_streams, chapters, extra_data, entity_type
+        media_sources, media_streams, chapters, extra_data
     )
     SELECT
         version_id, entity_id, presentation_id, library_id,
@@ -490,13 +498,13 @@ ins_ep_versions AS (
         ELSE
             '[{{"Index":0,"Type":"Video","Codec":"hevc","Width":1920,"Height":1080}},{{"Index":1,"Type":"Audio","Codec":"aac","Channels":2}}]'::jsonb
         END,
-        '[]'::jsonb, '{{}}'::jsonb, 'Episode'
+        '[]'::jsonb, '{{}}'::jsonb
     FROM ep_seed
 )
 SELECT 1;
 
 -- Seed {people} canonical people
-INSERT INTO people (identity_key, name, provider_ids, search_text)
+INSERT INTO people (identity_key, name, search_text)
 SELECT
     'tmdb:' || i::text,
     CASE (i % 6)
@@ -507,7 +515,6 @@ SELECT
         WHEN 4 THEN '宮崎駿 ' || i
         ELSE 'Actor Name ' || i
     END,
-    jsonb_build_object('Tmdb', i::text),
     CASE (i % 6)
         WHEN 0 THEN '周星驰 ' || i || E'\\nzhouxingchi\\nzxc'
         WHEN 1 THEN '周星馳 ' || i || E'\\n周星驰 ' || i || E'\\nzhouxingchi\\nzxc'
@@ -518,47 +525,18 @@ SELECT
     END
 FROM generate_series(1, {people}) AS s(i);
 
--- Seed ~300,000 person_credits (Movies get 10 credits each, Series get 10, Episodes get 2)
-WITH movie_entities AS (
-    SELECT id, library_id, row_number() OVER (ORDER BY id) AS rn
-    FROM media_entities
-    WHERE type IN ('Movie', 'Series')
-),
-ep_entities AS (
-    SELECT id, library_id, row_number() OVER (ORDER BY id) AS rn
-    FROM media_entities
-    WHERE type = 'Episode'
+INSERT INTO person_provider_ids(person_id,provider,external_id)
+SELECT id,'tmdb',split_part(identity_key,':',2) FROM people WHERE identity_key LIKE 'tmdb:%';
+
+WITH ranked AS (
+    SELECT id, type, row_number() OVER (PARTITION BY type ORDER BY id) AS rn
+    FROM media_entities WHERE type IN ('Movie','Series','Episode')
 )
-INSERT INTO person_credits (entity_id, library_id, identity_key, name, role, person_type, sort_order)
-SELECT
-    m.id,
-    m.library_id,
-    'tmdb:' || (1 + ((m.rn * 7 + slot * 13) % {people}))::text,
-    CASE ((1 + ((m.rn * 7 + slot * 13) % {people})) % 6)
-        WHEN 0 THEN '周星驰 ' || (1 + ((m.rn * 7 + slot * 13) % {people}))
-        WHEN 1 THEN '周星馳 ' || (1 + ((m.rn * 7 + slot * 13) % {people}))
-        WHEN 2 THEN '梁朝伟 ' || (1 + ((m.rn * 7 + slot * 13) % {people}))
-        WHEN 3 THEN 'Christopher Nolan ' || (1 + ((m.rn * 7 + slot * 13) % {people}))
-        WHEN 4 THEN '宮崎駿 ' || (1 + ((m.rn * 7 + slot * 13) % {people}))
-        ELSE 'Actor Name ' || (1 + ((m.rn * 7 + slot * 13) % {people}))
-    END,
-    'Role ' || slot,
-    CASE WHEN slot = 0 THEN 'Director' ELSE 'Actor' END,
-    slot
-FROM movie_entities m
-CROSS JOIN generate_series(0, 9) AS gs(slot)
-UNION ALL
-SELECT
-    e.id,
-    e.library_id,
-    'tmdb:' || (1 + ((e.rn * 3 + slot * 17) % {people}))::text,
-    'Actor Name ' || (1 + ((e.rn * 3 + slot * 17) % {people})),
-    'Cast ' || slot,
-    'Actor',
-    slot
-FROM ep_entities e
-CROSS JOIN generate_series(0, 1) AS gs(slot)
-ON CONFLICT DO NOTHING;
+INSERT INTO person_credits (entity_id,ordinal,person_id,credited_name,role,person_type,sort_order)
+SELECT m.id,slot,p.id,p.name,'Role '||slot,
+       CASE WHEN slot=0 AND m.type<>'Episode' THEN 'Director' ELSE 'Actor' END,slot
+FROM ranked m CROSS JOIN LATERAL generate_series(0,CASE WHEN m.type='Episode' THEN 1 ELSE 9 END) gs(slot)
+JOIN people p ON p.identity_key='tmdb:'||(1+((m.rn*7+slot*13)%{people}))::text;
 
 -- Seed {users} users and ~5,000 user_item_data rows
 INSERT INTO users (name, password_hash, policy, configuration)
@@ -573,24 +551,24 @@ WITH ranked_users AS (
     SELECT id, row_number() OVER (ORDER BY name) AS urn FROM users
 ),
 sample_movies AS (
-    SELECT user_data_key, row_number() OVER (ORDER BY date_created DESC) AS rn
+    SELECT content_id, row_number() OVER (ORDER BY date_created DESC) AS rn
     FROM media_entities
     WHERE type = 'Movie' AND primary_version_id IS NOT NULL
     LIMIT 60
 ),
 sample_eps AS (
-    SELECT DISTINCT ON (series_id) user_data_key, row_number() OVER (ORDER BY series_id) AS rn
-    FROM media_entities
+    SELECT DISTINCT ON (series_id) content_id, row_number() OVER (ORDER BY series_id) AS rn
+    FROM catalog_entries
     WHERE type = 'Episode' AND parent_index_number = 1 AND index_number = 1 AND primary_version_id IS NOT NULL
     LIMIT 40
 )
 INSERT INTO user_item_data (
-    user_id, data_key, playback_position_ticks, play_count,
+    user_id, content_id, playback_position_ticks, play_count,
     is_favorite, played, last_played_date, playback_position_updated_at
 )
 SELECT
     u.id,
-    m.user_data_key,
+    m.content_id,
     CASE WHEN m.rn <= 25 THEN 18000000000::bigint ELSE 0 END,
     1,
     (m.rn % 3 = 0),
@@ -602,7 +580,7 @@ CROSS JOIN sample_movies m
 UNION ALL
 SELECT
     u.id,
-    e.user_data_key,
+    e.content_id,
     0,
     1,
     FALSE,
@@ -611,10 +589,7 @@ SELECT
     TIMESTAMPTZ '2026-01-01 00:00:00+00'
 FROM ranked_users u
 CROSS JOIN sample_eps e
-ON CONFLICT (user_id, data_key) DO NOTHING;
-
--- Refresh per-library count read model
-SELECT refresh_library_item_counts(id) FROM libraries;
+ON CONFLICT (user_id, content_id) DO NOTHING;
 
 COMMIT;
 ANALYZE;
@@ -664,7 +639,7 @@ def build_bench_queries(
                     AND search_entity.search_text LIKE '%三体%' ESCAPE '\\'
                   UNION
                   SELECT search_version.entity_id FROM media_versions search_version
-                  WHERE search_version.path IS NOT NULL AND search_version.entity_type IS DISTINCT FROM 'Episode'
+                  WHERE search_version.path IS NOT NULL AND EXISTS (SELECT FROM media_entities e WHERE e.id=search_version.entity_id AND e.type<>'Episode')
                     AND linlang_search_bigrams(search_version.path) @> linlang_search_bigrams('三体')
                     AND LOWER(search_version.path) LIKE '%三体%' ESCAPE '\\'
               )
@@ -683,7 +658,7 @@ def build_bench_queries(
                     AND LOWER({entity_search_expr}) LIKE '%龍珠改%' ESCAPE '\\'
                   UNION
                   SELECT search_version.entity_id FROM media_versions search_version
-                  WHERE search_version.path IS NOT NULL AND search_version.entity_type IS DISTINCT FROM 'Episode'
+                  WHERE search_version.path IS NOT NULL AND EXISTS (SELECT FROM media_entities e WHERE e.id=search_version.entity_id AND e.type<>'Episode')
                     AND linlang_search_bigrams(search_version.path) @> linlang_search_bigrams('龍珠改')
                     AND LOWER(search_version.path) LIKE '%龍珠改%' ESCAPE '\\'
               )
@@ -708,7 +683,7 @@ def build_bench_queries(
                     AND search_entity.search_text LIKE '%lzg%' ESCAPE '\\'
                   UNION
                   SELECT search_version.entity_id FROM media_versions search_version
-                  WHERE search_version.path IS NOT NULL AND search_version.entity_type IS DISTINCT FROM 'Episode'
+                  WHERE search_version.path IS NOT NULL AND EXISTS (SELECT FROM media_entities e WHERE e.id=search_version.entity_id AND e.type<>'Episode')
                     AND linlang_search_bigrams(search_version.path) @> linlang_search_bigrams('lzg')
                     AND LOWER(search_version.path) LIKE '%lzg%' ESCAPE '\\'
               )
@@ -743,8 +718,8 @@ def build_bench_queries(
             WHERE EXISTS (
                 SELECT 1 FROM person_credits credit
                 JOIN media_entities entity ON entity.id = credit.entity_id
-                WHERE credit.identity_key = person.identity_key
-                  AND credit.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
+                WHERE credit.person_id = person.id
+                  AND entity.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
             )
               AND (
                   (linlang_search_bigrams(person.name) @> linlang_search_bigrams('周星驰') AND person.name ILIKE '%周星驰%' ESCAPE '\\')
@@ -844,8 +819,8 @@ def build_bench_queries(
             WHERE EXISTS (
                 SELECT 1 FROM person_credits credit
                 JOIN media_entities entity ON entity.id = credit.entity_id
-                WHERE credit.identity_key = person.identity_key
-                  AND credit.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
+                WHERE credit.person_id = person.id
+                  AND entity.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
             )
               AND person.search_text <> ''
               AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams('周星驰')
@@ -918,7 +893,7 @@ def build_bench_queries(
     return [
         (
             "views_counts",
-            f"SELECT library_id, item_type, item_count FROM library_item_counts WHERE library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])",
+            f"SELECT library_id,type AS item_type,count(*) AS item_count FROM media_entities WHERE primary_version_id IS NOT NULL AND library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[]) GROUP BY library_id,type",
         ),
         (
             "latest_movies",
@@ -938,14 +913,14 @@ def build_bench_queries(
             f"""
                 SELECT version.id, media_items.name, ud.last_played_date
                 FROM user_item_data ud
-                JOIN media_entities media_items ON media_items.user_data_key = ud.data_key
+                JOIN media_entities media_items ON media_items.content_id = ud.content_id
                 JOIN media_versions version ON version.id = media_items.primary_version_id
                 WHERE ud.user_id = '{user_id}'::uuid
                   AND ud.playback_position_ticks > 0
                   AND ud.played = FALSE
                   AND ud.hide_from_resume = FALSE
                   AND ud.last_played_date IS NOT NULL
-                ORDER BY ud.last_played_date DESC, ud.data_key
+                ORDER BY ud.last_played_date DESC, ud.content_id
                 LIMIT 20
             """,
         ),
@@ -955,7 +930,7 @@ def build_bench_queries(
                 WITH played_series AS (
                     SELECT DISTINCT m.series_id, MAX(ud.last_played_date) AS last_played
                     FROM user_item_data ud
-                    JOIN media_entities m ON m.user_data_key = ud.data_key
+                    JOIN catalog_entries m ON m.content_id = ud.content_id
                     WHERE ud.user_id = '{user_id}'::uuid
                       AND ud.played = TRUE
                       AND m.type = 'Episode'
@@ -965,8 +940,8 @@ def build_bench_queries(
                 )
                 SELECT DISTINCT ON (m.series_id) m.primary_version_id, m.name, ps.last_played
                 FROM played_series ps
-                JOIN media_entities m ON m.series_id = ps.series_id
-                LEFT JOIN user_item_data ud ON ud.user_id = '{user_id}'::uuid AND ud.data_key = m.user_data_key
+                JOIN catalog_entries m ON m.series_id = ps.series_id
+                LEFT JOIN user_item_data ud ON ud.user_id = '{user_id}'::uuid AND ud.content_id = m.content_id
                 WHERE m.type = 'Episode'
                   AND m.primary_version_id IS NOT NULL
                   AND COALESCE(ud.played, FALSE) = FALSE
@@ -978,8 +953,8 @@ def build_bench_queries(
             "next_up_series",
             f"""
                 SELECT m.primary_version_id, m.name
-                FROM media_entities m
-                LEFT JOIN user_item_data ud ON ud.user_id = '{user_id}'::uuid AND ud.data_key = m.user_data_key
+                FROM catalog_entries m
+                LEFT JOIN user_item_data ud ON ud.user_id = '{user_id}'::uuid AND ud.content_id = m.content_id
                 WHERE m.series_id = {series_ver}
                   AND m.type = 'Episode'
                   AND m.primary_version_id IS NOT NULL
@@ -992,7 +967,7 @@ def build_bench_queries(
             "series_seasons",
             f"""
                 SELECT version.id, media_items.name
-                FROM media_entities media_items
+                FROM catalog_entries media_items
                 JOIN media_versions version ON version.id = media_items.primary_version_id
                 WHERE media_items.series_id = {series_ver}
                   AND media_items.type = 'Season'
@@ -1003,7 +978,7 @@ def build_bench_queries(
             "season_episodes",
             f"""
                 SELECT version.id, media_items.name
-                FROM media_entities media_items
+                FROM catalog_entries media_items
                 JOIN media_versions version ON version.id = media_items.primary_version_id
                 WHERE media_items.season_id = {season_ver}
                   AND media_items.type = 'Episode'
@@ -1063,8 +1038,9 @@ def build_bench_queries(
                 WHERE media_items.id IN (
                     SELECT person.entity_id
                     FROM person_credits AS person
-                    WHERE person.identity_key = '{person_key}'
-                      AND person.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
+                    JOIN media_entities e ON e.id=person.entity_id
+                    WHERE person.person_id=(SELECT id FROM people WHERE identity_key='{person_key}')
+                      AND e.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
                 )
                 ORDER BY media_items.date_created DESC, media_items.id DESC
                 LIMIT 50
@@ -1119,6 +1095,7 @@ def measure_write_and_vacuum(
 
     write_sql = f"""
     BEGIN;
+    {CONTENT_FIXTURE}
     WITH bench_lib AS (
         INSERT INTO libraries (name, type, paths, options)
         VALUES ('Perf Write Bench', 'tvshows', '["/bench-write"]'::jsonb, '{{}}'::jsonb)
@@ -1136,13 +1113,13 @@ def measure_write_and_vacuum(
     ins_m_e AS (
         INSERT INTO media_entities (
             id, name, sort_name, type, library_id, is_folder,
-            genres, studios, tags, extra_data, search_text, pinyin_sort_name, user_data_key
+            genres, studios, tags, extra_data, search_text, pinyin_sort_name, content_id
         )
         SELECT
             entity_id, 'Write Bench Movie ' || i, 'write bench movie ' || i, 'Movie', library_id, FALSE,
             '["Action","Sci-Fi"]'::jsonb, '[{{"Name":"BenchStudio"}}]'::jsonb, '["bench"]'::jsonb,
             jsonb_build_object('LinlangEmbyImport', jsonb_build_object('ServerId', 'bench-w', 'ItemId', 'wm-' || i)),
-            'write bench movie ' || i, 'write bench movie ' || i, 'write-bench:m:' || i
+            'write bench movie ' || i, 'write bench movie ' || i, pg_temp.bench_content('Movie', 'write-bench:m:' || i)
         FROM m_seed
     ),
     ins_m_p AS (
@@ -1152,14 +1129,13 @@ def measure_write_and_vacuum(
     ins_m_v AS (
         INSERT INTO media_versions (
             id, entity_id, presentation_id, library_id, path, is_synthetic,
-            run_time_ticks, video_codec, audio_codec, container, media_streams, entity_type
+            run_time_ticks, video_codec, audio_codec, container, media_streams
         )
         SELECT
             version_id, entity_id, presentation_id, library_id,
             '/bench-write/movies/movie-' || i || '.mkv', FALSE,
             72000000000::bigint, 'hevc', 'aac', 'mkv',
-            '[{{"Index":0,"Type":"Video","Codec":"hevc"}},{{"Index":1,"Type":"Subtitle","Codec":"srt"}}]'::jsonb,
-            'Movie'
+            '[{{"Index":0,"Type":"Video","Codec":"hevc"}},{{"Index":1,"Type":"Subtitle","Codec":"srt"}}]'::jsonb
         FROM m_seed
     ),
     s_seed AS (
@@ -1172,9 +1148,9 @@ def measure_write_and_vacuum(
         FROM generate_series(1, {bench_series}) AS s(i)
     ),
     ins_s_e AS (
-        INSERT INTO media_entities (id, name, sort_name, type, library_id, is_folder, search_text, pinyin_sort_name, user_data_key)
+        INSERT INTO media_entities (id, name, sort_name, type, library_id, is_folder, search_text, pinyin_sort_name, content_id)
         SELECT entity_id, 'Write Bench Series ' || i, 'write bench series ' || i, 'Series', library_id, TRUE,
-               'write bench series ' || i, 'write bench series ' || i, 'write-bench:s:' || i
+               'write bench series ' || i, 'write bench series ' || i, pg_temp.bench_content('Series', 'write-bench:s:' || i)
         FROM s_seed
     ),
     ins_s_p AS (
@@ -1182,8 +1158,8 @@ def measure_write_and_vacuum(
         SELECT presentation_id, entity_id, library_id FROM s_seed
     ),
     ins_s_v AS (
-        INSERT INTO media_versions (id, entity_id, presentation_id, library_id, is_synthetic, entity_type)
-        SELECT version_id, entity_id, presentation_id, library_id, TRUE, 'Series' FROM s_seed
+        INSERT INTO media_versions (id, entity_id, presentation_id, library_id, is_synthetic)
+        SELECT version_id, entity_id, presentation_id, library_id, TRUE FROM s_seed
     ),
     ep_seed AS (
         SELECT
@@ -1191,7 +1167,7 @@ def measure_write_and_vacuum(
             nextval(pg_get_serial_sequence('public.media_presentations', 'id')) AS presentation_id,
             nextval('public.emby_public_media_id_seq') AS version_id,
             ss.library_id,
-            ss.version_id AS series_version_id,
+            ss.entity_id AS series_entity_id,
             ss.i AS s_idx,
             ep
         FROM s_seed ss
@@ -1199,16 +1175,16 @@ def measure_write_and_vacuum(
     ),
     ins_ep_e AS (
         INSERT INTO media_entities (
-            id, name, sort_name, type, parent_id, series_id, index_number, parent_index_number,
-            library_id, is_folder, extra_data, search_text, pinyin_sort_name, user_data_key
+            id, name, sort_name, type, tv_parent_id, tv_parent_type, index_number, observed_season_number,
+            library_id, is_folder, extra_data, search_text, pinyin_sort_name, content_id
         )
         SELECT
             entity_id, 'Write Bench Ep ' || ep, lpad(ep::text, 4, '0'), 'Episode',
-            series_version_id, series_version_id, ep, 1, library_id, FALSE,
+            series_entity_id, 'Series', ep, 1, library_id, FALSE,
             jsonb_build_object('SeriesName', 'Write Bench Series ' || s_idx),
             'write bench ep ' || ep || E'\\nwrite bench series ' || s_idx,
             lpad(ep::text, 4, '0'),
-            'write-bench:e:' || s_idx || ':' || ep
+            pg_temp.bench_content('Episode', 'write-bench:e:' || s_idx || ':' || ep)
         FROM ep_seed
     ),
     ins_ep_p AS (
@@ -1218,14 +1194,13 @@ def measure_write_and_vacuum(
     ins_ep_v AS (
         INSERT INTO media_versions (
             id, entity_id, presentation_id, library_id, path, is_synthetic,
-            run_time_ticks, video_codec, audio_codec, container, media_streams, entity_type
+            run_time_ticks, video_codec, audio_codec, container, media_streams
         )
         SELECT
             version_id, entity_id, presentation_id, library_id,
             '/bench-write/tv/series-' || s_idx || '/S01E' || lpad(ep::text, 2, '0') || ' [WriteBench][HEVC].mkv',
             FALSE, 27000000000::bigint, 'hevc', 'aac', 'mkv',
-            '[{{"Index":0,"Type":"Video","Codec":"hevc"}},{{"Index":1,"Type":"Audio","Codec":"aac"}}]'::jsonb,
-            'Episode'
+            '[{{"Index":0,"Type":"Video","Codec":"hevc"}},{{"Index":1,"Type":"Audio","Codec":"aac"}}]'::jsonb
         FROM ep_seed
     )
     SELECT 1;
@@ -1247,7 +1222,7 @@ def measure_write_and_vacuum(
     # Clean up temporary write-bench library so seeded DB remains clean
     run_psql(
         database_url,
-        "DELETE FROM libraries WHERE name = 'Perf Write Bench'; VACUUM ANALYZE public.media_entities; VACUUM ANALYZE public.media_versions;",
+        "BEGIN; DELETE FROM libraries WHERE name = 'Perf Write Bench'; WITH k AS (DELETE FROM content_keys WHERE data_key LIKE 'write-bench:%' RETURNING content_id) DELETE FROM content_identities c USING k WHERE c.id=k.content_id; COMMIT; VACUUM ANALYZE public.media_entities; VACUUM ANALYZE public.media_versions;",
         docker_container,
     )
 
@@ -1388,8 +1363,8 @@ def cmd_seed(args: argparse.Namespace) -> int:
     reset_guard_sql = """
     DO $$
     BEGIN
-        IF current_setting('server_version_num')::int < 180000 THEN
-            RAISE EXCEPTION 'Expected PostgreSQL 18+, got %', current_setting('server_version');
+        IF current_setting('server_version_num')::int < 190000 THEN
+            RAISE EXCEPTION 'Expected PostgreSQL 19+, got %', current_setting('server_version');
         END IF;
         IF current_database() !~ '^(?:linlang_)?perf_bench(?:_[a-z0-9_]+)?$' THEN
             RAISE EXCEPTION 'Refusing destructive reset on non-benchmark database: %', current_database();
@@ -1398,8 +1373,7 @@ def cmd_seed(args: argparse.Namespace) -> int:
     DROP SCHEMA IF EXISTS public CASCADE;
     CREATE SCHEMA public;
     """
-    run_psql(url, reset_guard_sql, args.docker_container)
-    run_psql(url, schema_sql, args.docker_container)
+    run_psql(url, f"BEGIN;\n{reset_guard_sql}\n{schema_sql}\nCOMMIT;", args.docker_container)
     seed_sql = render_seed_sql(
         movies=args.movies,
         series=args.series,
@@ -1424,7 +1398,7 @@ def cmd_seed(args: argparse.Namespace) -> int:
         """,
         args.docker_container,
     )
-    print(f"Seeded isolated PG18 database in {elapsed:.2f}s: {json.dumps(counts)}")
+    print(f"Seeded isolated PG19 database in {elapsed:.2f}s: {json.dumps(counts)}")
     return 0
 
 
@@ -1457,13 +1431,13 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="100k PG18 fixture seeder & benchmark harness")
+    parser = argparse.ArgumentParser(description="100k PG19 fixture seeder & benchmark harness")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_seed = sub.add_parser("seed", help="Reset public schema and seed 100k synthetic catalog")
-    p_seed.add_argument("--database-url", default="", help="Isolated PG18 URL (or PERF_DATABASE_URL)")
+    p_seed.add_argument("--database-url", default="", help="Isolated PG19 URL (or PERF_DATABASE_URL)")
     p_seed.add_argument("--docker-container", default=None, help="Optional Docker container running psql")
-    p_seed.add_argument("--schema-file", default="", help="Optional schema SQL path (defaults to migrations/001_initial_schema.sql)")
+    p_seed.add_argument("--schema-file", default="", help="Optional schema SQL path (defaults to migrations/pg19/014_media_catalog.sql)")
     p_seed.add_argument("--movies", type=int, default=10000)
     p_seed.add_argument("--series", type=int, default=1000)
     p_seed.add_argument("--seasons-per-series", type=int, default=4)
@@ -1472,7 +1446,7 @@ def main(argv: list[str] | None = None) -> int:
     p_seed.add_argument("--users", type=int, default=50)
 
     p_bench = sub.add_parser("bench", help="Measure index footprint, bulk write/VACUUM, and query latencies")
-    p_bench.add_argument("--database-url", default="", help="Isolated PG18 URL (or PERF_DATABASE_URL)")
+    p_bench.add_argument("--database-url", default="", help="Isolated PG19 URL (or PERF_DATABASE_URL)")
     p_bench.add_argument("--docker-container", default=None, help="Optional Docker container running psql")
     p_bench.add_argument("--warmup", type=int, default=3)
     p_bench.add_argument("--runs", type=int, default=15)

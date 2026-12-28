@@ -1,34 +1,20 @@
-//! Item type counts and compact per-library count maintenance.
-
-use crate::error::DbResult;
-use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DbBackend, ExprTrait, Statement,
-    sea_query::{Alias, Expr, Func, Query, SelectStatement},
-};
-use sqlx::PgPool;
-use uuid::Uuid;
-
+//! Count movies and episodes once per visible item. Other types count versions.
 use crate::{
     entities::{
-        libraries::{Column as LibCol, Entity as Libraries},
-        library_item_counts::{Column as CountCol, Entity as LibraryItemCounts},
         media_entities::{Column as EntCol, Entity as MediaEntities},
         media_versions::{Column as VerCol, Entity as MediaVersions},
         user_item_data::{Column as UserCol, Entity as UserItemData},
     },
-    orm::{alias_col_eq_any, col_in_scope, fetch_values, orm_db, orm_err},
-    repo::visibility::{VisibilityPolicy, normalize_policy_tags, seaorm_visibility_condition},
+    error::DbResult,
+    orm::{alias_col_eq_any, fetch_values, orm_db},
+    repo::visibility::{VisibilityPolicy, seaorm_visibility_condition},
 };
-
-fn library_scope(
-    column: impl ColumnTrait,
-    library_id: Option<i64>,
-    library_ids: Option<&[i64]>,
-) -> Condition {
-    Condition::all()
-        .add_option(library_id.map(|id| column.eq(id)))
-        .add_option(library_ids.map(|ids| col_in_scope(column, ids.iter().copied())))
-}
+use sea_orm::{
+    ExprTrait,
+    sea_query::{Alias, Asterisk, Expr, Func, Query, SelectStatement, UnionType},
+};
+use sqlx::PgPool;
+use uuid::Uuid;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn count_by_type_for_user_in_libraries(
@@ -50,16 +36,6 @@ pub async fn count_by_type_for_user_in_libraries(
 
     let favorite = user_id.zip(is_favorite);
     let db = orm_db(pool);
-    if favorite.is_none()
-        && parental_rating_limit.is_none()
-        && normalize_policy_tags(policy_tags).is_none()
-    {
-        let query = compact_library_counts(library_id, library_ids);
-        let rows = fetch_values(&db, &query).await?;
-        if !rows.is_empty() {
-            return Ok(rows);
-        }
-    }
     let query = live_counts(
         library_id,
         library_ids,
@@ -79,26 +55,19 @@ fn live_counts(
     favorite: Option<(Uuid, bool)>,
     policy: VisibilityPolicy<'_>,
 ) -> SelectStatement {
-    // Match refresh_library_item_counts: movies and episodes collapse versions.
     let item_type = Expr::col(("mi", EntCol::Type));
-    let counted_id = Expr::case(
-        item_type.clone().is_in(["Movie", "Episode"]),
-        Expr::col(("mi", EntCol::Id)),
-    )
-    .finally(Expr::col((MediaVersions, VerCol::Id)));
     let mut query = Query::select();
     query
         .column(("mi", EntCol::Type))
-        .expr(Func::count_distinct(counted_id))
+        .expr(Func::count(Expr::col(Asterisk)))
         .from_as(MediaEntities, "mi")
-        .inner_join(
-            MediaVersions,
-            Expr::col((MediaVersions, VerCol::EntityId)).equals(("mi", EntCol::Id)),
-        )
+        .and_where(Expr::col(("mi", EntCol::PrimaryVersionId)).is_not_null())
         .and_where(
             Expr::col(("mi", EntCol::IsFolder))
                 .eq(false)
-                .or(item_type.is_in(["Series", "BoxSet", "MusicAlbum", "MusicArtist"])),
+                .or(item_type
+                    .clone()
+                    .is_in(["Series", "BoxSet", "MusicAlbum", "MusicArtist"])),
         )
         .cond_where(seaorm_visibility_condition("mi", policy))
         .group_by_col(("mi", EntCol::Type));
@@ -114,64 +83,25 @@ fn live_counts(
     }
     if let Some((user_id, expected)) = favorite {
         let favorites = Query::select()
-            .column(("uid", UserCol::DataKey))
+            .column(("uid", UserCol::ContentId))
             .from_as(UserItemData, "uid")
             .and_where(Expr::col(("uid", UserCol::UserId)).eq(user_id))
-            .and_where(Expr::col(("uid", UserCol::DataKey)).equals(("mi", EntCol::UserDataKey)))
+            .and_where(Expr::col(("uid", UserCol::ContentId)).equals(("mi", EntCol::ContentId)))
             .and_where(Expr::cust("uid.is_favorite = TRUE"))
             .to_owned();
         let exists = Expr::exists(favorites);
         query.and_where(if expected { exists } else { exists.not() });
     }
-    query
-}
-
-/// Check completeness and sum in one snapshot. Missing rollups suppress
-/// every group so callers fall back to live counts for the entire scope.
-pub(super) fn compact_library_counts(
-    library_id: Option<i64>,
-    library_ids: Option<&[i64]>,
-) -> SelectStatement {
-    let counts = Query::select()
-        .column(CountCol::LibraryId)
-        .from(LibraryItemCounts)
-        .and_where(
-            Expr::col((LibraryItemCounts, CountCol::LibraryId)).equals((Libraries, LibCol::Id)),
+    let grouped = item_type.is_in(["Movie", "Episode"]);
+    let mut other = query.clone();
+    other
+        .inner_join(
+            MediaVersions,
+            Expr::col((MediaVersions, VerCol::EntityId)).equals(("mi", EntCol::Id)),
         )
-        .to_owned();
-    let media = Query::select()
-        .column(EntCol::LibraryId)
-        .from(MediaEntities)
-        .and_where(Expr::col((MediaEntities, EntCol::LibraryId)).equals((Libraries, LibCol::Id)))
-        .to_owned();
-    let missing = Query::select()
-        .column(LibCol::Id)
-        .from(Libraries)
-        .cond_where(library_scope(LibCol::Id, library_id, library_ids))
-        .and_where(Expr::exists(counts).not())
-        .and_where(Expr::exists(media))
-        .to_owned();
-    Query::select()
-        .column(CountCol::ItemType)
-        .expr(CountCol::ItemCount.sum().cast_as("bigint"))
-        .from(LibraryItemCounts)
-        .cond_where(library_scope(CountCol::LibraryId, library_id, library_ids))
-        .and_where(Expr::exists(missing).not())
-        .group_by_col(CountCol::ItemType)
-        .to_owned()
-}
-
-/// Refreshes the compact per-library counts after scanner maintenance. This is
-/// deliberately a background operation so `/Items/Counts` stays constant-time.
-pub async fn refresh_library_item_counts(pool: &PgPool, library_id: i64) -> DbResult<()> {
-    // arch-guard: allow-raw-sql(PG18 stored procedure refresh_library_item_counts)
-    let stmt = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        "SELECT refresh_library_item_counts($1)",
-        [library_id.into()],
-    );
-    orm_db(pool).execute_raw(stmt).await.map_err(orm_err)?;
-    Ok(())
+        .and_where(grouped.clone().not());
+    query.and_where(grouped).union(UnionType::All, other);
+    query
 }
 
 #[cfg(test)]
@@ -187,7 +117,11 @@ mod tests {
             ..Default::default()
         };
         let query = live_counts(None, Some(&[1]), Some((Uuid::nil(), true)), policy);
-        let sql = DbBackend::Postgres.build(&query).sql;
+        let sql = sea_orm::DbBackend::Postgres.build(&query).sql;
+        let movie_count = sql.split_once("UNION ALL").unwrap().0;
+        assert!(!movie_count.contains("media_versions"));
+        assert!(movie_count.contains("primary_version_id"));
+        assert!(movie_count.contains("content_id"));
         assert!(sql.contains("jsonb_typeof(mi.tags) = 'array' AND mi.tags <> '[]'::jsonb"));
         assert!(sql.contains("uid.is_favorite = TRUE"));
     }

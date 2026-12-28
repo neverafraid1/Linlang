@@ -1,4 +1,4 @@
-//! PostgreSQL 18 integration tests for global/per-user fine-grained playback
+//! PostgreSQL 19 integration tests for global/per-user fine-grained playback
 //! audio & subtitle language preferences and cross-episode semantic track memory.
 
 use std::sync::OnceLock;

@@ -16,6 +16,15 @@ pub enum ExternalListProviderDto {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
+pub enum ExternalListSourceScopeDto {
+    AllVisible,
+    #[default]
+    Selected,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
 pub enum ExternalListOutputModeDto {
     #[default]
     VirtualLibrary,
@@ -39,6 +48,7 @@ pub struct ExternalListDto {
     pub overview: Option<String>,
     pub show_missing_items: bool,
     pub collection_type: String,
+    pub source_scope: ExternalListSourceScopeDto,
     pub source_library_ids: Vec<String>,
     pub pinned_item_ids: Vec<String>,
     pub max_items: Option<i32>,
@@ -76,6 +86,7 @@ pub struct CreateExternalListRequest {
     pub adopt_collection_id: Option<String>,
     pub show_missing_items: bool,
     pub collection_type: String,
+    pub source_scope: ExternalListSourceScopeDto,
     #[serde(default, deserialize_with = "super::deserialize_media_id_vec")]
     pub source_library_ids: Vec<String>,
     #[serde(default, deserialize_with = "super::deserialize_media_id_vec")]
@@ -98,6 +109,7 @@ impl Default for CreateExternalListRequest {
             adopt_collection_id: None,
             show_missing_items: false,
             collection_type: "mixed".into(),
+            source_scope: ExternalListSourceScopeDto::Selected,
             source_library_ids: Vec::new(),
             pinned_item_ids: Vec::new(),
             max_items: None,
@@ -121,6 +133,7 @@ pub struct UpdateExternalListRequest {
     pub overview: Option<String>,
     pub show_missing_items: bool,
     pub collection_type: String,
+    pub source_scope: ExternalListSourceScopeDto,
     #[serde(default, deserialize_with = "super::deserialize_media_id_vec")]
     pub source_library_ids: Vec<String>,
     #[serde(default, deserialize_with = "super::deserialize_media_id_vec")]
@@ -140,6 +153,7 @@ impl Default for UpdateExternalListRequest {
             overview: None,
             show_missing_items: false,
             collection_type: "mixed".into(),
+            source_scope: ExternalListSourceScopeDto::Selected,
             source_library_ids: Vec::new(),
             pinned_item_ids: Vec::new(),
             max_items: None,
@@ -243,6 +257,7 @@ mod tests {
             "TargetCollectionId": null,
             "ShowMissingItems": true,
             "CollectionType": "movies",
+            "SourceScope": "selected",
             "SourceLibraryIds": ["10"],
             "PinnedItemIds": ["100"],
             "MaxItems": 250,

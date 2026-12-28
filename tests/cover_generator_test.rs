@@ -1,4 +1,4 @@
-//! PostgreSQL 18 integration tests for the Library & Collection Cover Generator:
+//! PostgreSQL 19 integration tests for the Library & Collection Cover Generator:
 //! config listing, live preview & apply across physical libraries, virtual
 //! libraries, and BoxSet collections, batch generation with manual-cover
 //! protection & exclusion enforcement, admin-only access control, and custom
@@ -52,7 +52,7 @@ fn find_host_ttf_font() -> Option<PathBuf> {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn cover_generator_config_preview_and_generate_for_physical_virtual_and_collection() {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
@@ -334,7 +334,7 @@ async fn cover_generator_config_preview_and_generate_for_physical_virtual_and_co
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn cover_generator_batch_respects_manual_covers_and_exclusions() {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
@@ -537,7 +537,7 @@ async fn cover_generator_batch_respects_manual_covers_and_exclusions() {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn cover_generator_requires_admin_and_rejects_bad_font_uploads() {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;

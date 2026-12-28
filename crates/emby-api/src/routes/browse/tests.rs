@@ -235,6 +235,8 @@ fn show_browse_sort_options_keep_emby_episode_defaults() {
 #[test]
 fn library_folder_ancestors_match_emby_movie_and_series_paths() {
     let mut library = emby_db::models::LibraryRow {
+        kind: "physical".into(),
+        external_list_id: None,
         id: 10,
         name: "动画电影".into(),
         r#type: "movies".into(),

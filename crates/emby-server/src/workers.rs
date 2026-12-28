@@ -339,7 +339,7 @@ pub(crate) async fn run_lock_free_pg_maintenance(pool: &emby_db::PgPool, activit
     let ops = [
         LockFreeMaintenanceOp::AnalyzeMediaEntities,
         LockFreeMaintenanceOp::AnalyzeMediaVersions,
-        LockFreeMaintenanceOp::AnalyzePersonLibraryCredits,
+        LockFreeMaintenanceOp::AnalyzePersonCredits,
         LockFreeMaintenanceOp::AnalyzeImages,
         LockFreeMaintenanceOp::AnalyzeUserItemData,
         if activity_deleted > 0 {
@@ -1046,10 +1046,8 @@ pub(crate) fn record_deleted_media_event(
     }
 }
 
-/// Coalesces watcher-driven removals before refreshing the compact count table,
-/// invalidating shared read caches, and notifying clients. A directory delete
-/// can emit hundreds of thousands of file events; doing those operations once
-/// per file would turn an otherwise bounded delete worker into a DB/Redis storm.
+/// Coalesce watcher removals so a directory deletion invalidates shared
+/// read caches and notifies clients once per batch.
 pub(crate) fn start_deleted_media_refresher(
     mut rx: mpsc::Receiver<DeletedMediaEvent>,
     state: AppState,
@@ -1089,10 +1087,6 @@ pub(crate) fn start_deleted_media_refresher(
     })
 }
 
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: split library reconciliation and notifications"
-)]
 pub(crate) async fn flush_deleted_media_events(
     state: &AppState,
     pending: &mut std::collections::HashMap<i64, PendingLibraryRemovals>,
@@ -1148,17 +1142,10 @@ pub(crate) async fn flush_deleted_media_events(
                 }
             }
         }
-        if let Err(error) =
-            emby_db::repo::items::refresh_library_item_counts(&state.db, library_id).await
-        {
-            warn!(%library_id, %error, "Cannot refresh library counts after media deletion; retrying");
-            pending.insert(library_id, batch);
-        } else {
-            let folder_ids = library
-                .map(|lib| vec![lib.id.to_string()])
-                .unwrap_or_default();
-            completed.push((library_id, batch, folder_ids));
-        }
+        let folder_ids = library
+            .map(|lib| vec![lib.id.to_string()])
+            .unwrap_or_default();
+        completed.push((library_id, batch, folder_ids));
     }
     if completed.is_empty() {
         return;

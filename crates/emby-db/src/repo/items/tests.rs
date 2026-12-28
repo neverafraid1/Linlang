@@ -1,6 +1,6 @@
 use super::query::{
-    ItemQuery, MAX_ITEM_QUERY_LIMIT, compact_library_total_type, effective_item_query_limit,
-    escaped_substring_pattern, item_query_can_include_series,
+    ItemQuery, MAX_ITEM_QUERY_LIMIT, effective_item_query_limit, escaped_substring_pattern,
+    item_query_can_include_series,
 };
 use super::write::normalized_community_rating;
 use super::{
@@ -54,11 +54,10 @@ fn positional_policy_keeps_slots_and_inclusive_index_guards() {
 
 #[test]
 fn insert_json_defaults_keep_lists_maps_and_extra_data_distinct() {
-    let item = super::MediaItemInsert::empty_json_defaults();
+    let item = super::MediaItemInsert::default();
     for list in [
         item.media_sources,
         item.media_streams,
-        item.backdrop_image_tags,
         item.people,
         item.genres,
         item.studios,
@@ -71,7 +70,6 @@ fn insert_json_defaults_keep_lists_maps_and_extra_data_distinct() {
         assert_eq!(list, serde_json::json!([]));
     }
     assert_eq!(item.provider_ids, serde_json::json!({}));
-    assert_eq!(item.image_tags, serde_json::json!({}));
     assert!(item.extra_data.is_null());
 }
 
@@ -95,7 +93,7 @@ fn item_query_omits_limit_when_the_client_did_not_page() {
 }
 
 #[test]
-fn compact_library_total_is_only_used_for_unfiltered_grouped_browses() {
+fn entity_count_avoids_versions_unless_required_by_filters() {
     let mut query = ItemQuery {
         library_id: Some(10),
         item_type: Some("Movie".into()),
@@ -103,42 +101,23 @@ fn compact_library_total_is_only_used_for_unfiltered_grouped_browses() {
         collapse_media_versions: true,
         ..Default::default()
     };
-    assert_eq!(compact_library_total_type(&query), Some("Movie"));
-
-    // UserId alone only controls DTO user data. It does not alter the
-    // media result set unless one of the state filters below is present.
+    let by_entity = |q: &ItemQuery| super::query::can_use_entity_primary_version_fast_path(q, true);
+    assert!(by_entity(&query));
     query.user_id = Some(Uuid::new_v4());
-    assert_eq!(compact_library_total_type(&query), Some("Movie"));
-
+    assert!(by_entity(&query));
     query.collection_id = Some(20);
-    assert_eq!(compact_library_total_type(&query), None);
-    assert!(!super::query::can_use_entity_primary_version_fast_path(
-        &query, true
-    ));
+    assert!(!by_entity(&query));
     query.collection_id = None;
-
     query.name_contains = Some("iron man".into());
-    assert_eq!(compact_library_total_type(&query), None);
-
-    query.name_contains = None;
-    query.name_less_than = Some("A".into());
-    assert_eq!(compact_library_total_type(&query), None);
-
-    query.name_less_than = None;
-    query.max_premiere_date = Some(chrono::Utc::now());
-    assert_eq!(compact_library_total_type(&query), None);
-
-    query.max_premiere_date = None;
+    assert!(by_entity(&query));
     query.audio_codecs = Some(vec!["aac".into()]);
-    assert_eq!(compact_library_total_type(&query), None);
-
+    assert!(!by_entity(&query));
     query.audio_codecs = None;
     query.subtitle_codecs = Some(vec!["subrip".into()]);
-    assert_eq!(compact_library_total_type(&query), None);
-
+    assert!(!by_entity(&query));
     query.subtitle_codecs = None;
     query.item_type = Some("Video".into());
-    assert_eq!(compact_library_total_type(&query), None);
+    assert!(!by_entity(&query));
 }
 
 #[test]
@@ -281,11 +260,11 @@ fn child_items_inherit_their_series_rating_for_parental_checks() {
         Some(1)
     ));
     let sql = inherited_parental_rating_value_sql("episode");
-    assert!(sql.contains("episode.series_id"));
+    assert!(sql.contains("episode.tv_parent_id"));
     assert!(sql.contains("series_entity.type = 'Series'"));
 
     let official_rating_sql = inherited_official_rating_sql("episode");
-    assert!(official_rating_sql.contains("episode.series_id"));
+    assert!(official_rating_sql.contains("episode.tv_parent_id"));
     assert!(official_rating_sql.contains("NULLIF(BTRIM(episode.official_rating), '')"));
     assert!(official_rating_sql.contains("series_entity.type = 'Series'"));
 }
@@ -326,10 +305,10 @@ fn probe_preserves_external_subtitles_and_syncs_source_streams() {
 }
 
 #[test]
-fn virtual_rule_disables_fast_path_and_compact_library_total() {
+fn virtual_rule_disables_entity_fast_path() {
     use super::query::{
-        VirtualLibraryQuery, can_use_entity_primary_version_fast_path, compact_library_total_type,
-        hdr_stream_predicate_sql, virtual_pool_order_sql, virtual_rule_has_predicates,
+        VirtualLibraryQuery, can_use_entity_primary_version_fast_path, hdr_stream_predicate_sql,
+        virtual_pool_order_sql, virtual_rule_has_predicates,
     };
     use super::sort::{SortDirection, SqlSortTerm};
 
@@ -340,11 +319,9 @@ fn virtual_rule_disables_fast_path_and_compact_library_total() {
         collapse_media_versions: true,
         ..Default::default()
     };
-    assert_eq!(compact_library_total_type(&query), Some("Movie"));
     assert!(can_use_entity_primary_version_fast_path(&query, true));
 
     query.virtual_rule = Some(VirtualLibraryQuery::default());
-    assert_eq!(compact_library_total_type(&query), None);
     assert!(!can_use_entity_primary_version_fast_path(&query, true));
 
     let hdr = hdr_stream_predicate_sql("version.media_streams", "hdr").unwrap();

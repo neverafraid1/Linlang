@@ -2,10 +2,9 @@ use sea_orm::{DatabaseTransaction, DerivePartialModel};
 
 use super::*;
 use crate::repo::items::version_locks::{
-    clear_entity_provider_identity_tx, create_provisional_entity, lock_entities_ordered,
-    lock_presentations_ordered, lock_version_scope_advisory, lock_versions_ordered_mixed,
+    clear_entity_provider_identity_tx, create_provisional_entity, lock_version_families,
     move_presentation_to_entity, pin_library_key_share, required_entity_id_for_version_tx,
-    split_version_into_singleton_presentation,
+    split_version_into_singleton_presentation, version_scope,
 };
 use crate::repo::user_data_key::sync_locked_entities_user_data_keys_orm;
 
@@ -27,33 +26,14 @@ pub enum EpisodeStructureUpdate {
 #[sea_orm(entity = "MediaEntities")]
 struct EpisodeQueryRow {
     r#type: String,
-    parent_id: Option<i64>,
-    series_id: Option<i64>,
-    season_id: Option<i64>,
+    browse_parent_id: Option<i64>,
+    tv_parent_id: Option<i64>,
     index_number: Option<i32>,
-    parent_index_number: Option<i32>,
+    observed_season_number: Option<i32>,
     name: String,
     original_title: Option<String>,
     sort_name: Option<String>,
     extra_data: JsonValue,
-}
-
-async fn sibling_ids(
-    tx: &DatabaseTransaction,
-    entity_id: i64,
-    presentation_id: i64,
-) -> DbResult<Vec<i64>> {
-    let same_entity = VerCol::EntityId.eq(entity_id);
-    let same_presentation = VerCol::PresentationId.eq(presentation_id);
-    MediaVersions::find()
-        .select_only()
-        .column(VerCol::Id)
-        .filter(same_entity.or(same_presentation))
-        .order_by_asc(VerCol::Id)
-        .into_tuple::<i64>()
-        .all(tx)
-        .await
-        .map_err(orm_err)
 }
 
 /// Detach only the edited file. If it already has a singleton presentation,
@@ -79,10 +59,8 @@ async fn detach_episode(
     }
 }
 
-/// Surgically update an Episode entity's TV hierarchy pointers and managed
-/// hierarchy `extra_data` keys (`SeriesName`, `SeasonName`) while strictly
-/// obeying the global bottom-up lock hierarchy (including parent/series/season
-/// FK `media_versions` locks before presentations and entities).
+/// Resolve the complete hierarchy under the same locks used by metadata
+/// correction and version moves. An identity change affects one file.
 #[allow(clippy::too_many_arguments)]
 pub async fn update_tv_episode_structure(
     pool: &PgPool,
@@ -117,40 +95,42 @@ pub async fn update_tv_episode_structure(
             return Ok(EpisodeStructureUpdate::Unchanged);
         }
 
-        // Take advisory locks first. Both the provisional copy and the final
-        // update can check parent FKs, so lock old and new parents FOR SHARE
-        // in the same ascending pass as the siblings locked FOR UPDATE.
-        let (presentation_id, library_id, _, _) = lock_version_scope_advisory(&tx, id).await?;
-        pin_library_key_share(&tx, library_id).await?;
-        let entity_id = required_entity_id_for_version_tx(&tx, id).await?;
-        let candidates = sibling_ids(&tx, entity_id, presentation_id).await?;
-        let old_parents = MediaEntities::find_by_id(entity_id)
-            .select_only()
-            .columns([EntCol::ParentId, EntCol::SeriesId, EntCol::SeasonId])
-            .into_tuple::<(Option<i64>, Option<i64>, Option<i64>)>()
-            .one(&tx)
-            .await
-            .map_err(orm_err)?;
-        let mut parents = vec![parent_id, series_id, season_id];
-        if let Some((parent, series, season)) = old_parents {
-            parents.extend([parent, series, season].into_iter().flatten());
+        let (presentation_id, library_id, _, _) = version_scope(&tx, id).await?;
+        let series = series_providers(&tx, Some(series_id)).await?;
+        if let Some(ids) = series.as_ref() {
+            lock_udk_scopes_advisory_orm(
+                &tx,
+                &user_data_key::cross_library_scopes_for_provider_ids("Series", ids),
+            )
+            .await?;
         }
-        let mut siblings = lock_versions_ordered_mixed(&tx, &candidates, &parents).await?;
-        siblings.retain(|(version, _)| candidates.binary_search(version).is_ok());
+        pin_library_key_share(&tx, library_id).await?;
+        let rows = lock_version_families(&tx, &[id], &[parent_id, series_id, season_id]).await?;
+        let entity_id = required_entity_id_for_version_tx(&tx, id).await?;
+        let siblings: Vec<_> = rows
+            .iter()
+            .filter(|v| v.entity_id == entity_id)
+            .map(|v| (v.id, v.presentation_id))
+            .collect();
         if !siblings.contains(&(id, presentation_id))
-            || required_entity_id_for_version_tx(&tx, id).await? != entity_id
+            || series != series_providers(&tx, Some(series_id)).await?
         {
             tx.rollback().await.map_err(orm_err)?;
             continue;
         }
-        let presentations: Vec<_> = siblings.iter().map(|(_, p)| *p).collect();
-        lock_presentations_ordered(&tx, &presentations).await?;
-        lock_entities_ordered(&tx, &[entity_id]).await?;
-
-        // An attach or split while waiting requires a new ordered lock pass.
-        if sibling_ids(&tx, entity_id, presentation_id).await? != candidates {
-            tx.rollback().await.map_err(orm_err)?;
-            continue;
+        let parents = resolve_parents(
+            &tx,
+            library_id,
+            "Episode",
+            Some(parent_id),
+            Some(series_id),
+            Some(season_id),
+        )
+        .await?;
+        if parents.browse.is_some() {
+            return Err(DbError::ValidationError(
+                "The episode browse parent must be its season".into(),
+            ));
         }
         let current = MediaEntities::find_by_id(entity_id)
             .into_partial_model::<EpisodeQueryRow>()
@@ -159,11 +139,10 @@ pub async fn update_tv_episode_structure(
             .map_err(orm_err)?
             .ok_or_else(|| orm_err(DbErr::RecordNotFound("episode entity".into())))?;
         let coords_changed = current.r#type != "Episode"
-            || current.parent_id != Some(parent_id)
-            || current.series_id != Some(series_id)
-            || current.season_id != Some(season_id)
+            || current.browse_parent_id != parents.browse
+            || current.tv_parent_id != parents.tv
             || current.index_number != index_number
-            || current.parent_index_number != parent_index_number;
+            || current.observed_season_number != parent_index_number;
 
         let (entity_id, base_extra, original_title) = if coords_changed && siblings.len() > 1 {
             let detached = detach_episode(&tx, id, presentation_id, entity_id, &siblings).await?;
@@ -193,11 +172,11 @@ pub async fn update_tv_episode_structure(
         let update = Query::update()
             .table(MediaEntities)
             .value(EntCol::Type, "Episode")
-            .value(EntCol::ParentId, parent_id)
-            .value(EntCol::SeriesId, series_id)
-            .value(EntCol::SeasonId, season_id)
+            .value(EntCol::BrowseParentId, parents.browse)
+            .value(EntCol::TvParentId, parents.tv)
+            .value(EntCol::TvParentType, parents.kind)
             .value(EntCol::IndexNumber, index_number)
-            .value(EntCol::ParentIndexNumber, parent_index_number)
+            .value(EntCol::ObservedSeasonNumber, parent_index_number)
             .value(EntCol::ExtraData, extra_data)
             .value(EntCol::SearchText, search_text)
             .value(EntCol::PinyinSortName, pinyin_sort_name)

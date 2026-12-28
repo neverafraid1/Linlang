@@ -1,18 +1,20 @@
-//! Image record integrity and denormalized item image tags.
+//! Image slots owned by a catalog entity, library, collection, genre or user.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
 
 use crate::error::{DbError, DbResult};
+use crate::projections::media_item::Catalog;
 use futures_util::{StreamExt, stream};
 use sea_orm::{
+    ActiveModelTrait,
     ActiveValue::Set,
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, DerivePartialModel,
     EntityTrait, ExprTrait, FromQueryResult, Iterable, JoinType, QueryFilter, QueryOrder,
     QueryResult, QuerySelect, Statement, TransactionTrait, Value,
     sea_query::{Alias, Expr, Func, LockType, OnConflict, Query, UnionType},
 };
-use serde_json::{Value as JsonValue, json};
+use serde_json::Value as JsonValue;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -73,16 +75,24 @@ pub(crate) async fn unreferenced_paths_on<C: ConnectionTrait>(
     string_column(conn.query_all_raw(stmt).await.map_err(orm_err)?)
 }
 
-fn owner_scope(owner_type: &str, ids: Expr) -> Condition {
-    Condition::all().add(Col::OwnerType.eq(owner_type)).add(ids)
+fn owner_column(owner_type: &str) -> DbResult<Col> {
+    match owner_type {
+        "Entity" => Ok(Col::EntityId),
+        "Collection" => Ok(Col::CollectionId),
+        "Library" => Ok(Col::LibraryId),
+        "Genre" => Ok(Col::GenreId),
+        _ => Err(DbError::ValidationError(format!(
+            "Invalid image owner type {owner_type}"
+        ))),
+    }
 }
 
-fn owner_filter(owner_type: &str, owner_id: i64) -> Condition {
-    owner_scope(owner_type, Col::OwnerId.eq(owner_id))
+fn owner_filter(owner_type: &str, owner_id: i64) -> DbResult<Condition> {
+    Ok(Condition::all().add(owner_column(owner_type)?.eq(owner_id)))
 }
 
-fn owner_images(owner_type: &str, owner_id: i64, image_type: &str) -> Condition {
-    owner_filter(owner_type, owner_id).add(Col::ImageType.eq(image_type))
+fn owner_images(owner_type: &str, owner_id: i64, image_type: &str) -> DbResult<Condition> {
+    Ok(owner_filter(owner_type, owner_id)?.add(Col::ImageType.eq(image_type)))
 }
 
 fn user_images_filter(user_id: Uuid, image_type: &str) -> Condition {
@@ -124,21 +134,27 @@ pub(crate) async fn delete_owner_image_paths_on<C: ConnectionTrait>(
     if owner_ids.is_empty() {
         return Ok(Vec::new());
     }
-    // The images_owner_type_check constraint stores item artwork as 'Entity'.
-    let owner_type = if owner_type == "item" {
-        "Entity"
-    } else {
-        owner_type
-    };
-    let filter = owner_scope(owner_type, col_eq_any(Col::OwnerId, owner_ids.to_vec()));
+    let filter = Condition::all().add(col_eq_any(owner_column(owner_type)?, owner_ids.to_vec()));
     delete_paths(conn, filter, Col::Path).await
 }
 
-pub(crate) async fn delete_entity_image_paths_on<C: ConnectionTrait>(
-    conn: &C,
+/// Capture paths under the owner lock, before ON DELETE CASCADE removes them.
+/// After deletion, filter out surviving owners and any other references.
+pub(crate) async fn entity_image_paths_on(
+    conn: &impl ConnectionTrait,
     entity_ids: &[i64],
 ) -> DbResult<Vec<String>> {
-    delete_owner_image_paths_on(conn, "item", entity_ids).await
+    if entity_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Images::find()
+        .select_only()
+        .column(Col::Path)
+        .filter(col_eq_any(Col::EntityId, entity_ids.to_vec()))
+        .into_tuple::<String>()
+        .all(conn)
+        .await
+        .map_err(orm_err)
 }
 
 pub(crate) async fn delete_user_avatar_paths_on<C: ConnectionTrait>(
@@ -170,7 +186,7 @@ const IMAGE_PRUNE_METADATA_CONCURRENCY: usize = 8;
 /// issuing millions of filesystem metadata calls during server startup.
 pub async fn prune_missing_files_for_entity(pool: &PgPool, entity_id: i64) -> DbResult<u64> {
     let rows = Images::find()
-        .filter(owner_filter("Entity", entity_id))
+        .filter(owner_filter("Entity", entity_id)?)
         .order_by_asc(Col::ImageType)
         .order_by_asc(Col::ImageIndex)
         .into_partial_model::<StoredImagePath>()
@@ -211,8 +227,7 @@ pub async fn prune_missing_files_for_entity(pool: &PgPool, entity_id: i64) -> Db
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
         "DELETE FROM images i USING UNNEST($1::bigint[], $2::text[]) AS missing(id, path)
-         WHERE i.id = missing.id AND i.path = missing.path AND i.owner_type = 'Entity'
-           AND i.owner_id = $3 RETURNING i.image_type",
+         WHERE i.id = missing.id AND i.path = missing.path AND i.entity_id = $3 RETURNING i.image_type",
         [image_ids.into(), paths.into(), entity_id.into()],
     );
     let types = string_column(tx.query_all_raw(stmt).await.map_err(orm_err)?)?;
@@ -236,7 +251,7 @@ pub async fn delete_missing_file_record(
     let owner_exists = lock_image_owner_exists(&tx, owner_type, owner_id).await?;
     let types = delete_returning(
         &tx,
-        owner_filter(owner_type, owner_id)
+        owner_filter(owner_type, owner_id)?
             .add(Col::Id.eq(image_id))
             .add(Col::Path.eq(observed_path)),
         Col::ImageType,
@@ -251,7 +266,7 @@ pub async fn delete_missing_file_record(
 }
 
 /// Prune stale artwork files for the entity owning `version_id` and return its
-/// current `(image_tags, backdrop_image_tags)` JSONB columns.
+/// current tags derived from the surviving image slots.
 pub async fn get_entity_image_tags(
     pool: &PgPool,
     version_id: i64,
@@ -268,20 +283,16 @@ pub async fn get_entity_image_tags(
         return Ok(None);
     };
     prune_missing_files_for_entity(pool, entity_id).await?;
-    MediaEntities::find_by_id(entity_id)
-        .select_only()
-        .columns([EntCol::ImageTags, EntCol::BackdropImageTags])
-        .into_tuple::<(JsonValue, JsonValue)>()
-        .one(&db)
+    let query = Query::select()
+        .columns([Catalog::ImageTags, Catalog::BackdropImageTags])
+        .from(Catalog::Table)
+        .and_where(Expr::col(EntCol::Id).eq(entity_id))
+        .take();
+    db.query_one(&query)
         .await
-        .map_err(orm_err)
-}
-
-/// Serialize all `Entity` image table mutations and denormalized `media_entities`
-/// tag refreshes for the same canonical entity so concurrent image writes/deletes
-/// cannot lose tags or race on `media_entities.image_tags`.
-async fn lock_entity_images_advisory(tx: &DatabaseTransaction, entity_id: i64) -> DbResult<()> {
-    super::lock_text_advisory_orm(tx, &format!("entity-images:{entity_id}")).await
+        .map_err(orm_err)?
+        .map(|row| row.try_get_many_by_index().map_err(orm_err))
+        .transpose()
 }
 
 // FOR NO KEY UPDATE serializes writers without blocking unrelated FK checks.
@@ -307,18 +318,13 @@ async fn lock_image_owner_exists(
     owner_id: i64,
 ) -> DbResult<bool> {
     match owner_type {
-        "Entity" => {
-            lock_entity_images_advisory(tx, owner_id).await?;
-            lock_owner_row(tx, EntCol::Id, owner_id).await
-        }
+        "Entity" => lock_owner_row(tx, EntCol::Id, owner_id).await,
         "Collection" => lock_owner_row(tx, collections::Column::Id, owner_id).await,
         "Library" => lock_owner_row(tx, libraries::Column::Id, owner_id).await,
         "Genre" => lock_owner_row(tx, taxonomy_items::Column::Id, owner_id).await,
-        _ => {
-            super::lock_text_advisory_orm(tx, &format!("owner-images:{owner_type}:{owner_id}"))
-                .await?;
-            Ok(true)
-        }
+        _ => Err(DbError::ValidationError(format!(
+            "Invalid image owner type {owner_type}"
+        ))),
     }
 }
 
@@ -344,69 +350,47 @@ async fn finish_image_deletion(
     if types.is_empty() {
         return Ok(());
     }
-    // Stage dense ranks as -1, -2, ... so neither update can collide with a live index.
-    // arch-guard: allow-raw-sql(PostgreSQL ranked UPDATE FROM stages negative indices partitioned by image type)
-    let stmt = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        r#"WITH ranked AS (
-               SELECT id, row_number() OVER (PARTITION BY image_type ORDER BY image_index) AS n
-               FROM images WHERE owner_type = $1 AND owner_id = $2 AND image_type = ANY($3)
-           )
-           UPDATE images i SET image_index = -ranked.n
-           FROM ranked WHERE i.id = ranked.id AND i.image_index <> ranked.n - 1"#,
-        [owner_type.into(), owner_id.into(), types.clone().into()],
-    );
-    tx.execute_raw(stmt).await.map_err(orm_err)?;
-    Images::update_many()
-        .col_expr(
-            Col::ImageIndex,
-            Expr::val(-1).sub(Expr::col(Col::ImageIndex)),
-        )
-        .filter(owner_filter(owner_type, owner_id))
-        .filter(col_eq_any(Col::ImageType, types))
-        .filter(Col::ImageIndex.lt(0))
-        .exec(tx)
-        .await
-        .map_err(orm_err)?;
-    if owner_type == "Entity" {
-        sync_entity_image_tags_in_transaction(tx, owner_id).await?;
-    }
-    Ok(())
+    let filter = owner_filter(owner_type, owner_id)?.add(col_eq_any(Col::ImageType, types));
+    compact_indices(tx, filter, Col::Id, Col::ImageType, Col::ImageIndex).await
 }
 
-async fn sync_entity_image_tags_in_transaction(
+// Each move takes an already vacated slot. A single owner lock covers both the
+// ordered read and all writes, including for sparse explicitly numbered uploads.
+async fn compact_indices<C: ColumnTrait>(
     tx: &DatabaseTransaction,
-    entity_id: i64,
+    filter: Condition,
+    id: C,
+    kind: C,
+    index: C,
 ) -> DbResult<()> {
-    let rows = Images::find()
-        .select_only()
-        .columns([Col::ImageType, Col::Tag])
-        .filter(owner_filter("Entity", entity_id))
-        .order_by_asc(Col::ImageType)
-        .order_by_asc(Col::ImageIndex)
-        .into_tuple::<(String, String)>()
-        .all(tx)
-        .await
-        .map_err(orm_err)?;
-
-    let mut image_tags = HashMap::new();
-    let mut backdrop_tags = Vec::new();
-    for (image_type, tag) in rows {
-        if image_type.eq_ignore_ascii_case("Backdrop") {
-            backdrop_tags.push(tag);
-        } else {
-            image_tags.entry(image_type).or_insert(tag);
+    let query = Query::select()
+        .columns([id, kind, index])
+        .from(id.entity_name())
+        .cond_where(filter)
+        .order_by(kind, sea_orm::Order::Asc)
+        .order_by(index, sea_orm::Order::Asc)
+        .take();
+    let mut previous = None;
+    let mut slot = 0_i32;
+    for row in tx.query_all(&query).await.map_err(orm_err)? {
+        let (image_id, image_type, current): (i64, String, i32) =
+            row.try_get_many_by_index().map_err(orm_err)?;
+        if previous.as_ref() != Some(&image_type) {
+            previous = Some(image_type);
+            slot = 0;
         }
+        if slot != current {
+            let update = Query::update()
+                .table(id.entity_name())
+                .value(index, slot)
+                .and_where(id.eq(image_id))
+                .take();
+            tx.execute(&update).await.map_err(orm_err)?;
+        }
+        slot = slot
+            .checked_add(1)
+            .ok_or_else(|| DbError::ValidationError("Too many images".into()))?;
     }
-
-    MediaEntities::update_many()
-        .col_expr(EntCol::ImageTags, Expr::val(json!(image_tags)))
-        .col_expr(EntCol::BackdropImageTags, Expr::val(json!(backdrop_tags)))
-        .col_expr(EntCol::DateModified, Expr::current_timestamp())
-        .filter(EntCol::Id.eq(entity_id))
-        .exec(tx)
-        .await
-        .map_err(orm_err)?;
     Ok(())
 }
 
@@ -420,14 +404,12 @@ pub async fn list_owner_image_tags(
     if owner_ids.is_empty() {
         return Ok(Vec::new());
     }
+    let owner = owner_column(owner_type)?;
     Images::find()
         .select_only()
-        .columns([Col::OwnerId, Col::ImageType, Col::Tag])
-        .filter(owner_scope(
-            owner_type,
-            col_in_scope(Col::OwnerId, owner_ids.iter().copied()),
-        ))
-        .order_by_asc(Col::OwnerId)
+        .columns([owner, Col::ImageType, Col::Tag])
+        .filter(col_in_scope(owner, owner_ids.iter().copied()))
+        .order_by_asc(owner)
         .order_by_asc(Col::ImageType)
         .order_by_asc(Col::ImageIndex)
         .into_tuple::<(i64, String, String)>()
@@ -446,11 +428,28 @@ pub struct MediaVersionImageTarget {
     pub image: Option<ImageRow>,
 }
 
-fn image_row(image: ImageModel) -> ImageRow {
-    ImageRow {
+fn image_row(image: ImageModel) -> Result<ImageRow, sea_orm::DbErr> {
+    let (owner_type, item_id) = match (
+        image.entity_id,
+        image.library_id,
+        image.collection_id,
+        image.genre_id,
+    ) {
+        (Some(id), None, None, None) => ("Entity", id),
+        (None, Some(id), None, None) => ("Library", id),
+        (None, None, Some(id), None) => ("Collection", id),
+        (None, None, None, Some(id)) => ("Genre", id),
+        _ => {
+            return Err(sea_orm::DbErr::Type(format!(
+                "Invalid owner of image {}",
+                image.id
+            )));
+        }
+    };
+    Ok(ImageRow {
         id: image.id,
-        item_id: image.owner_id,
-        owner_type: Some(image.owner_type),
+        item_id,
+        owner_type: Some(owner_type.into()),
         image_type: image.image_type,
         image_index: image.image_index,
         path: image.path,
@@ -459,7 +458,7 @@ fn image_row(image: ImageModel) -> ImageRow {
         height: image.height,
         size: image.size,
         format: image.format,
-    }
+    })
 }
 
 impl MediaVersionImageTarget {
@@ -467,13 +466,13 @@ impl MediaVersionImageTarget {
         // Only a NULL image primary key means no match. Propagate decode errors
         // for every other column of a matching image.
         let image = if row.try_get::<Option<i64>>(prefix, "id")?.is_some() {
-            Some(image_row(ImageModel::from_query_result(row, prefix)?))
+            Some(image_row(ImageModel::from_query_result(row, prefix)?)?)
         } else {
             None
         };
         Ok(Self {
-            entity_id: row.try_get(prefix, "entity_id")?,
-            library_id: row.try_get(prefix, "library_id")?,
+            entity_id: row.try_get(prefix, "scope_entity_id")?,
+            library_id: row.try_get(prefix, "scope_library_id")?,
             item_type: row.try_get(prefix, "item_type")?,
             official_rating: row.try_get(prefix, "official_rating")?,
             tags: row.try_get(prefix, "tags")?,
@@ -489,11 +488,16 @@ pub async fn get_media_version_image_target(
     image_type: &str,
     image_index: i32,
 ) -> DbResult<Option<MediaVersionImageTarget>> {
-    let series_v = Alias::new("series_v");
     let series_e = Alias::new("series_e");
     let query = Query::select()
-        .column((MediaVersions, VerCol::EntityId))
-        .column((MediaEntities, EntCol::LibraryId))
+        .expr_as(
+            Expr::col((MediaVersions, VerCol::EntityId)),
+            "scope_entity_id",
+        )
+        .expr_as(
+            Expr::col((MediaEntities, EntCol::LibraryId)),
+            "scope_library_id",
+        )
         .expr_as(
             Expr::col((MediaEntities, EntCol::Type)),
             Alias::new("item_type"),
@@ -511,31 +515,28 @@ pub async fn get_media_version_image_target(
         .column((MediaEntities, EntCol::Tags))
         .columns(Col::iter().map(|col| (Images, col)))
         .from(MediaVersions)
-        .join(
+        .join_as(
             JoinType::InnerJoin,
+            Catalog::Table,
             MediaEntities,
             Expr::col((MediaEntities, EntCol::Id)).equals((MediaVersions, VerCol::EntityId)),
-        )
-        .join_as(
-            JoinType::LeftJoin,
-            MediaVersions,
-            series_v.clone(),
-            Expr::col((series_v.clone(), VerCol::Id)).equals((MediaEntities, EntCol::SeriesId)),
         )
         .join_as(
             JoinType::LeftJoin,
             MediaEntities,
             series_e.clone(),
             Condition::all()
-                .add(Expr::col((series_e.clone(), EntCol::Id)).equals((series_v, VerCol::EntityId)))
+                .add(
+                    Expr::col((series_e.clone(), EntCol::Id))
+                        .equals((MediaEntities, Catalog::SeriesEntityId)),
+                )
                 .add(Expr::col((series_e, EntCol::Type)).eq("Series")),
         )
         .join(
             JoinType::LeftJoin,
             Images,
             Condition::all()
-                .add(Col::OwnerType.eq("Entity"))
-                .add(Expr::col((Images, Col::OwnerId)).equals((MediaVersions, VerCol::EntityId)))
+                .add(Expr::col((Images, Col::EntityId)).equals((MediaVersions, VerCol::EntityId)))
                 .add(Col::ImageType.eq(image_type))
                 .add(Col::ImageIndex.eq(image_index)),
         )
@@ -583,12 +584,12 @@ pub async fn get_owner_image(
     image_index: i32,
 ) -> DbResult<Option<ImageRow>> {
     let row = Images::find()
-        .filter(owner_images(owner_type, owner_id, image_type))
+        .filter(owner_images(owner_type, owner_id, image_type)?)
         .filter(Col::ImageIndex.eq(image_index))
         .one(&orm_db(pool))
         .await
         .map_err(orm_err)?;
-    Ok(row.map(image_row))
+    row.map(image_row).transpose().map_err(orm_err)
 }
 
 pub async fn delete_owner_images(
@@ -600,13 +601,11 @@ pub async fn delete_owner_images(
 ) -> DbResult<Vec<String>> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     lock_image_owner(&tx, owner_type, owner_id).await?;
-    let filter = owner_images(owner_type, owner_id, image_type)
+    let filter = owner_images(owner_type, owner_id, image_type)?
         .add_option(image_index.map(|index| Col::ImageIndex.eq(index)));
     let paths = delete_returning(&tx, filter, Col::Path).await?;
     if image_index.is_some() && !paths.is_empty() {
         finish_image_deletion(&tx, owner_type, owner_id, vec![image_type.to_owned()]).await?;
-    } else if owner_type == "Entity" {
-        sync_entity_image_tags_in_transaction(&tx, owner_id).await?;
     }
     tx.commit().await.map_err(orm_err)?;
     Ok(paths)
@@ -628,13 +627,16 @@ pub async fn list_owner_images_ordered(
         .finally(100)
         .into();
     let rows = Images::find()
-        .filter(owner_filter(owner_type, owner_id))
+        .filter(owner_filter(owner_type, owner_id)?)
         .order_by_asc(priority)
         .order_by_asc(Col::ImageIndex)
         .all(&orm_db(pool))
         .await
         .map_err(orm_err)?;
-    Ok(rows.into_iter().map(image_row).collect())
+    rows.into_iter()
+        .map(image_row)
+        .collect::<Result<_, _>>()
+        .map_err(orm_err)
 }
 
 async fn move_image_index_tx(
@@ -647,7 +649,7 @@ async fn move_image_index_tx(
 ) -> DbResult<u64> {
     let result = Images::update_many()
         .col_expr(Col::ImageIndex, Expr::val(to))
-        .filter(owner_images(owner_type, owner_id, image_type))
+        .filter(owner_images(owner_type, owner_id, image_type)?)
         .filter(Col::ImageIndex.eq(from))
         .exec(tx)
         .await
@@ -666,20 +668,14 @@ pub async fn swap_owner_image_index(
     if index < 0 || new_index < 0 {
         return Ok(false);
     }
-    let temp_index = i32::MIN;
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     lock_image_owner(&tx, owner_type, owner_id).await?;
-    Images::find()
-        .select_only()
-        .column(Col::Id)
-        .filter(owner_images(owner_type, owner_id, image_type))
-        .order_by_asc(Col::ImageIndex)
-        .lock_exclusive()
-        .into_tuple::<i64>()
-        .all(&tx)
-        .await
-        .map_err(orm_err)?;
-
+    let temp_index = next_image_index(
+        &tx,
+        owner_images(owner_type, owner_id, image_type)?,
+        Col::ImageIndex,
+    )
+    .await?;
     let updated =
         move_image_index_tx(&tx, owner_type, owner_id, image_type, index, temp_index).await?;
     if updated == 0 {
@@ -690,9 +686,6 @@ pub async fn swap_owner_image_index(
         move_image_index_tx(&tx, owner_type, owner_id, image_type, new_index, index).await?;
     }
     move_image_index_tx(&tx, owner_type, owner_id, image_type, temp_index, new_index).await?;
-    if owner_type == "Entity" {
-        sync_entity_image_tags_in_transaction(&tx, owner_id).await?;
-    }
     tx.commit().await.map_err(orm_err)?;
     Ok(true)
 }
@@ -711,11 +704,11 @@ pub async fn list_owner_primary_tags(
     } else {
         Col::ImageType.eq("Primary")
     };
+    let owner = owner_column(owner_type)?;
     Images::find()
         .select_only()
-        .columns([Col::OwnerId, Col::Tag])
-        .filter(Col::OwnerType.eq(owner_type))
-        .filter(col_eq_any(Col::OwnerId, owner_ids.to_vec()))
+        .columns([owner, Col::Tag])
+        .filter(col_eq_any(owner, owner_ids.to_vec()))
         .filter(primary)
         .filter(Col::ImageIndex.eq(0))
         .into_tuple::<(i64, String)>()
@@ -734,11 +727,10 @@ pub async fn get_entity_artwork_paths(
     }
     let rows = Images::find()
         .select_only()
-        .column(Col::OwnerId)
+        .column(Col::EntityId)
         .expr(Col::ImageType.eq("Backdrop"))
         .column(Col::Path)
-        .filter(Col::OwnerType.eq("Entity"))
-        .filter(col_eq_any(Col::OwnerId, entity_ids.to_vec()))
+        .filter(col_eq_any(Col::EntityId, entity_ids.to_vec()))
         .filter(Col::ImageIndex.eq(0))
         .filter(Col::ImageType.is_in(["Primary", "Backdrop"]))
         .into_tuple::<(i64, bool, String)>()
@@ -761,7 +753,7 @@ pub async fn get_owner_image_path_and_tag(
     Images::find()
         .select_only()
         .columns([Col::Path, Col::Tag])
-        .filter(owner_images(owner_type, owner_id, image_type))
+        .filter(owner_images(owner_type, owner_id, image_type)?)
         .filter(Col::ImageIndex.eq(image_index))
         .into_tuple::<(String, String)>()
         .one(&orm_db(pool))
@@ -816,7 +808,7 @@ pub async fn upsert_owner_image(
         None => {
             next_image_index(
                 &tx,
-                owner_images(owner_type, owner_id, image_type),
+                owner_images(owner_type, owner_id, image_type)?,
                 Col::ImageIndex,
             )
             .await?
@@ -832,30 +824,24 @@ pub async fn upsert_owner_image(
         size: size.into(),
         format: format.to_owned(),
     };
-    Images::insert(image.active_model(owner_type, owner_id))
+    let owner = owner_column(owner_type)?;
+    Images::insert(image.active_model(owner, owner_id))
         .on_conflict(
-            OnConflict::columns([
-                Col::OwnerType,
-                Col::OwnerId,
-                Col::ImageType,
-                Col::ImageIndex,
-            ])
-            .update_columns([
-                Col::Path,
-                Col::Tag,
-                Col::Width,
-                Col::Height,
-                Col::Size,
-                Col::Format,
-            ])
-            .to_owned(),
+            OnConflict::columns([owner, Col::ImageType, Col::ImageIndex])
+                .target_and_where(Expr::col(owner).is_not_null())
+                .update_columns([
+                    Col::Path,
+                    Col::Tag,
+                    Col::Width,
+                    Col::Height,
+                    Col::Size,
+                    Col::Format,
+                ])
+                .to_owned(),
         )
         .exec_without_returning(&tx)
         .await
         .map_err(orm_err)?;
-    if owner_type == "Entity" {
-        sync_entity_image_tags_in_transaction(&tx, owner_id).await?;
-    }
     tx.commit().await.map_err(orm_err)?;
     Ok(index)
 }
@@ -872,10 +858,8 @@ pub struct StagedImage {
 }
 
 impl StagedImage {
-    fn active_model(&self, owner_type: &str, owner_id: i64) -> ImageActiveModel {
-        ImageActiveModel {
-            owner_type: Set(owner_type.to_owned()),
-            owner_id: Set(owner_id),
+    fn active_model(&self, owner: Col, owner_id: i64) -> ImageActiveModel {
+        let mut image = ImageActiveModel {
             image_type: Set(self.image_type.clone()),
             image_index: Set(self.image_index),
             path: Set(self.path.clone()),
@@ -885,7 +869,9 @@ impl StagedImage {
             size: Set(self.size),
             format: Set(Some(self.format.clone())),
             ..Default::default()
-        }
+        };
+        image.set(owner, owner_id.into());
+        image
     }
 }
 
@@ -909,20 +895,23 @@ pub async fn replace_entity_images(
             "image owner".into(),
         )));
     }
+    if images.is_empty() {
+        tx.commit().await.map_err(orm_err)?;
+        return Ok(Vec::new());
+    }
     let paths = delete_returning(
         &tx,
-        owner_filter("Entity", entity_id).add(col_in_scope(Col::ImageType, types)),
+        owner_filter("Entity", entity_id)?.add(col_in_scope(Col::ImageType, types)),
         Col::Path,
     )
     .await?;
     let models = slots
         .into_values()
-        .map(|image| image.active_model("Entity", entity_id));
+        .map(|image| image.active_model(Col::EntityId, entity_id));
     Images::insert_many(models)
         .exec_without_returning(&tx)
         .await
         .map_err(orm_err)?;
-    sync_entity_image_tags_in_transaction(&tx, entity_id).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok(paths)
 }
@@ -957,29 +946,14 @@ async fn compact_user_image_indices(
     user_id: Uuid,
     image_type: &str,
 ) -> DbResult<()> {
-    // arch-guard: allow-raw-sql(PostgreSQL ranked UPDATE FROM stages negative user image indices without unique conflicts)
-    let stmt = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        r#"WITH ranked AS (
-               SELECT id, row_number() OVER (ORDER BY image_index) AS n
-               FROM user_images WHERE user_id = $1 AND image_type = $2
-           )
-           UPDATE user_images i SET image_index = -ranked.n
-           FROM ranked WHERE i.id = ranked.id AND i.image_index <> ranked.n - 1"#,
-        [user_id.into(), image_type.into()],
-    );
-    tx.execute_raw(stmt).await.map_err(orm_err)?;
-    UserImages::update_many()
-        .col_expr(
-            UserCol::ImageIndex,
-            Expr::val(-1).sub(Expr::col(UserCol::ImageIndex)),
-        )
-        .filter(user_images_filter(user_id, image_type))
-        .filter(UserCol::ImageIndex.lt(0))
-        .exec(tx)
-        .await
-        .map_err(orm_err)?;
-    Ok(())
+    compact_indices(
+        tx,
+        user_images_filter(user_id, image_type),
+        UserCol::Id,
+        UserCol::ImageType,
+        UserCol::ImageIndex,
+    )
+    .await
 }
 
 pub async fn get_user_image(

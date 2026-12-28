@@ -1,0 +1,206 @@
+//! A recursive walk triggered by a single file is only a discovery hint.
+//! Deletion requires an explicit, fully enumerated non-root directory.
+use super::*;
+
+pub(super) const MAX_RECOVERY_DIRS: usize = 16;
+const MAX_COOLDOWNS: usize = 1024;
+const COOLDOWN: Duration = Duration::from_secs(30);
+
+fn is_subdirectory(roots: &[PathBuf], dir: &Path) -> bool {
+    dir.is_absolute()
+        && dir.to_str().is_some()
+        && !dir
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        && roots.iter().any(|root| dir.starts_with(root))
+        && !roots.iter().any(|root| root.starts_with(dir))
+}
+
+pub(super) fn eligible_dirs(
+    roots: &[PathBuf],
+    originals: &HashSet<PathBuf>,
+    targets: &[ScanTarget],
+) -> Vec<PathBuf> {
+    targets
+        .iter()
+        .filter(|target| {
+            target.is_recursive()
+                && originals.contains(target.path())
+                && is_subdirectory(roots, target.path())
+        })
+        .map(|target| target.path().to_owned())
+        .collect()
+}
+
+pub(super) fn missing_parent<'a>(
+    path: &'a str,
+    remote: bool,
+    strm: bool,
+    error: Option<&emby_media::MediaError>,
+) -> Option<&'a Path> {
+    if remote || strm || emby_scanner::formats::is_strm_file(Path::new(path)) {
+        return None;
+    }
+    match error {
+        Some(emby_media::MediaError::NotFound(input)) if input == path => Path::new(path).parent(),
+        _ => None,
+    }
+}
+
+fn reserve(
+    protection: &SharedMountProtection,
+    library_id: i64,
+    parent: &Path,
+    now: Instant,
+) -> bool {
+    with_mount_protection(protection, |guard| {
+        let recent = &mut guard.probe_recoveries;
+        recent.retain(|_, at| now.saturating_duration_since(*at) < COOLDOWN);
+        let key = (library_id, parent.to_owned());
+        if recent.len() >= MAX_COOLDOWNS || recent.contains_key(&key) {
+            return false;
+        }
+        recent.insert(key, now);
+        true
+    })
+}
+
+// Called once by the outer dispatcher after enrichment has released all scan
+// and provider locks. The second pass cannot schedule another recovery.
+pub(super) async fn rescan_missing(
+    state: &AppState,
+    library_id: i64,
+    missing: HashSet<PathBuf>,
+    protection: &SharedMountProtection,
+    cancel_rx: &Option<watch::Receiver<bool>>,
+) -> anyhow::Result<()> {
+    let Some(lib) = libraries::get_by_id(&state.db, library_id).await? else {
+        return Ok(());
+    };
+    if lib.is_virtual() || state.indexing.is_library_import_active(library_id) {
+        return Ok(());
+    }
+    let roots = configured_library_root_paths(&lib.paths);
+    let cloud = with_mount_protection(protection, |guard| guard.clouddrive.clone());
+    let mut paths = HashSet::new();
+    for parent in missing.into_iter().take(MAX_RECOVERY_DIRS) {
+        if scan_is_cancelled(cancel_rx) {
+            return Ok(());
+        }
+        if !is_subdirectory(&roots, &parent)
+            || !reserve(protection, library_id, &parent, Instant::now())
+        {
+            continue;
+        }
+        let root = scan_root_for_path(&roots, &parent);
+        match probe_with_backoff(protection, root, &parent, probe_metadata(&parent)).await {
+            Ok(meta) if meta.is_dir() => {}
+            _ => continue,
+        }
+        if let Some(client) = &cloud
+            && let Some(path) = parent.to_str()
+            && let Some(result) = client.refresh_mounted_folder(path).await
+            && !result.refreshed
+        {
+            warn!(library_id, path, error = ?result.error, "Skipping recovery after failed CloudDrive refresh");
+            continue;
+        }
+        paths.insert(parent);
+    }
+    if !paths.is_empty()
+        && !scan_is_cancelled(cancel_rx)
+        && !state.indexing.is_library_import_active(library_id)
+    {
+        let rt = state.runtime_config.read().await.clone();
+        scan_single_library(
+            state,
+            lib,
+            Some(IncrementalScan {
+                paths: &paths,
+                collapsed: false,
+            }),
+            &HashSet::new(),
+            false,
+            cancel_rx,
+            protection,
+            &rt,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_subdirectories_can_authorize_deletions() {
+        let roots = [PathBuf::from("/lib"), PathBuf::from("/lib/nested/mount")];
+        let originals: HashSet<_> = [
+            "/lib",
+            "/lib/a/video.mkv",
+            "/lib/a2",
+            "/lib/nested",
+            "/lib/nested/mount",
+            "/lib/b/../c",
+            "/outside",
+            "/lib/shallow",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        let mut targets: Vec<_> = originals
+            .iter()
+            .filter(|p| *p != Path::new("/lib/shallow"))
+            .cloned()
+            .map(ScanTarget::RecursiveDir)
+            .collect();
+        targets.push(ScanTarget::RecursiveDir("/lib/a".into()));
+        targets.push(ScanTarget::ShallowDir("/lib/shallow".into()));
+        targets.retain(|target| target.path().extension().is_none());
+        assert_eq!(
+            eligible_dirs(&roots, &originals, &targets),
+            [PathBuf::from("/lib/a2")]
+        );
+    }
+
+    #[test]
+    fn probe_recovery_requires_a_matching_local_non_strm_not_found() {
+        use emby_media::MediaError;
+        let path = "/lib/a/movie.mkv";
+        let error = MediaError::NotFound(path.to_owned());
+        assert_eq!(
+            missing_parent(path, false, false, Some(&error)),
+            Some(Path::new("/lib/a"))
+        );
+        assert_eq!(missing_parent(path, true, false, Some(&error)), None);
+        assert_eq!(missing_parent(path, false, true, Some(&error)), None);
+        assert_eq!(
+            missing_parent("/lib/b/movie.mkv", false, false, Some(&error)),
+            None
+        );
+        let other = MediaError::MediaProbeError {
+            path: path.into(),
+            reason: "No such file or directory".into(),
+        };
+        assert_eq!(missing_parent(path, false, false, Some(&other)), None);
+        let strm = "/lib/a/movie.STRM";
+        assert_eq!(
+            missing_parent(strm, false, false, Some(&MediaError::NotFound(strm.into()))),
+            None
+        );
+    }
+
+    #[test]
+    fn cooldown_is_per_library_and_parent_and_does_not_slide_on_rejection() {
+        let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+        let now = Instant::now();
+        let dir = Path::new("/lib/a");
+        assert!(reserve(&protection, 1, dir, now));
+        assert!(!reserve(&protection, 1, dir, now + Duration::from_secs(29)));
+        assert!(reserve(&protection, 2, dir, now));
+        assert!(reserve(&protection, 1, Path::new("/lib/b"), now));
+        assert!(reserve(&protection, 1, dir, now + COOLDOWN));
+    }
+}

@@ -158,7 +158,7 @@ pub struct UserRow {
 #[derive(Debug, Clone)]
 pub struct UserItemDataRow {
     pub user_id: Uuid,
-    pub data_key: String,
+    pub content_id: i64,
     pub playback_position_ticks: i64,
     pub play_count: i32,
     pub is_favorite: bool,
@@ -176,6 +176,8 @@ pub struct UserItemDataRow {
 
 #[derive(Debug, Clone)]
 pub struct LibraryRow {
+    pub kind: String,
+    pub external_list_id: Option<i64>,
     pub id: i64,
     pub name: String,
     pub r#type: String,
@@ -187,21 +189,37 @@ pub struct LibraryRow {
 
 impl LibraryRow {
     pub fn is_virtual(&self) -> bool {
-        self.options
-            .get(emby_core::virtual_library::VIRTUAL_LIBRARY_OPTION_KEY)
-            .is_some()
+        self.kind != "physical"
     }
 
     pub fn virtual_library_config(
         &self,
     ) -> crate::DbResult<Option<emby_core::virtual_library::VirtualLibraryConfig>> {
-        emby_core::virtual_library::VirtualLibraryConfig::parse_from_library_options(&self.options)
-            .map_err(|_| {
-                crate::DbError::InternalError(format!(
-                    "Invalid persisted virtual library configuration for library {}",
-                    self.id
-                ))
-            })
+        use emby_core::virtual_library::{VirtualLibraryConfig, VirtualLibraryMode};
+        let invalid = || {
+            crate::DbError::InternalError(format!(
+                "Invalid persisted virtual library configuration for library {}",
+                self.id
+            ))
+        };
+        let rule = VirtualLibraryConfig::parse_from_library_options(&self.options)
+            .map_err(|_| invalid())?;
+        match (self.kind.as_str(), rule) {
+            ("physical", None) if self.external_list_id.is_none() => Ok(None),
+            ("virtual", Some(config))
+                if self.external_list_id.is_none()
+                    && config.mode != VirtualLibraryMode::ExternalList
+                    && config.external_list_id.is_none() =>
+            {
+                Ok(Some(config))
+            }
+            ("external", None) => Ok(Some(VirtualLibraryConfig {
+                mode: VirtualLibraryMode::ExternalList,
+                external_list_id: self.external_list_id,
+                ..Default::default()
+            })),
+            _ => Err(invalid()),
+        }
     }
 }
 
@@ -263,7 +281,7 @@ pub struct PlaylistRow {
 pub struct PlaylistItemRow {
     pub playlist_id: i64,
     pub entry_id: i64,
-    pub data_key: String,
+    pub content_id: i64,
     pub item_id: Option<i64>,
     pub sort_order: i32,
 }
@@ -456,7 +474,7 @@ pub struct ExternalListRow {
     pub target_collection_id: Option<i64>,
     pub show_missing_items: bool,
     pub collection_type: String,
-    pub source_library_ids: Vec<i64>,
+    pub source_library_ids: Option<Vec<i64>>,
     pub pinned_item_ids: Vec<i64>,
     pub max_items: Option<i32>,
     pub auto_refresh_hours: i32,

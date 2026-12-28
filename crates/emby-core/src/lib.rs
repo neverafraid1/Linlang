@@ -8,6 +8,7 @@ pub use error::{DomainError, DomainResult};
 pub mod jobs;
 pub mod library_options;
 pub mod media_info;
+pub mod media_name;
 pub mod metadata_fields;
 pub mod outbound;
 pub mod playback_reporting;

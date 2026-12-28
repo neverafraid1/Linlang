@@ -27,66 +27,25 @@ async fn insert_movie_with_versions(
     tmdb: u64,
     versions: &[(i32, i32, &str, i64, Option<&str>)],
 ) -> (i64, Vec<i64>) {
-    let data_key = format!("movie:tmdb:{tmdb}");
-    let entity_id: i64 = sqlx::query_scalar(
-        r#"INSERT INTO media_entities
-             (library_id, name, type, production_year, provider_ids, user_data_key)
-           VALUES ($1, $2, 'Movie', 2024, $3, $4)
-           RETURNING id"#,
-    )
-    .bind(library_id)
-    .bind(name)
-    .bind(json!({ "Tmdb": tmdb.to_string() }))
-    .bind(&data_key)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-
-    let source_group = (versions.len() > 1).then(|| format!("grp-{entity_id}"));
-    let presentation_id: i64 = sqlx::query_scalar(
-        r#"INSERT INTO media_presentations (entity_id, library_id, source_group)
-           VALUES ($1, $2, $3)
-           RETURNING id"#,
-    )
-    .bind(entity_id)
-    .bind(library_id)
-    .bind(&source_group)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-
+    let mut movie = crate::common::empty_media_insert(name.to_owned(), "Movie", library_id);
+    movie.provider_ids = json!({"Tmdb": tmdb.to_string()});
+    movie.production_year = Some(2024);
+    movie.run_time_ticks = Some(72_000_000_000);
+    movie.source_group = Some(format!("grp-{tmdb}"));
     let mut out = Vec::new();
     for (idx, &(width, height, codec, size, strm_target)) in versions.iter().enumerate() {
-        let ver_id: i64 = sqlx::query_scalar(
-            r#"INSERT INTO media_versions
-                 (entity_id, presentation_id, library_id, path, run_time_ticks,
-                  width, height, video_codec, size, entity_type, strm_target, source_group)
-               VALUES ($1, $2, $3, $4, 72000000000, $5, $6, $7, $8, 'Movie', $9, $10)
-               RETURNING id"#,
-        )
-        .bind(entity_id)
-        .bind(presentation_id)
-        .bind(library_id)
-        .bind(format!("/media/{name}-v{idx}-ent-{entity_id}.mkv"))
-        .bind(width)
-        .bind(height)
-        .bind(codec)
-        .bind(size)
-        .bind(strm_target)
-        .bind(&source_group)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        if idx == 0 {
-            sqlx::query("UPDATE media_entities SET primary_version_id = $2 WHERE id = $1")
-                .bind(entity_id)
-                .bind(ver_id)
-                .execute(pool)
-                .await
-                .unwrap();
-        }
-        out.push(ver_id);
+        movie.path = Some(format!("/media/{name}-v{idx}-{tmdb}.mkv"));
+        movie.width = Some(width);
+        movie.height = Some(height);
+        movie.video_codec = Some(codec.to_owned());
+        movie.size = Some(size);
+        movie.strm_target = strm_target.map(str::to_owned);
+        out.push(emby_db::repo::items::insert(pool, &movie).await.unwrap());
     }
+    let entity_id = emby_db::repo::items::entity_id_for_version(pool, out[0])
+        .await
+        .unwrap()
+        .unwrap();
     (entity_id, out)
 }
 

@@ -105,6 +105,7 @@ jobs:
             echo "Unexpected native FFmpeg dependency" >&2
             exit 1
           fi
+          cargo test -p emby-db --features test-support --locked
           cargo test -p emby-cover-render --locked
           cargo test -p emby-media --no-default-features --locked
 
@@ -158,7 +159,7 @@ jobs:
       - name: Test PostgreSQL and Emby comparison guards
         run: |
           python3 -m unittest discover -s scripts -p 'test_audit_pg_indexes.py'
-          python3 -m unittest discover -s scripts/perf -p 'test_pg18_bench.py'
+          python3 -m unittest discover -s scripts/perf -p 'test_pg19_bench.py'
           /usr/bin/python3 -m unittest discover -s scripts -p 'test_emby_compare_guards.py'
 
       - name: Check Rust formatting
@@ -204,8 +205,8 @@ jobs:
           git diff --exit-code admin-ui/src/api/generated/
           test -z "$(git ls-files --others --exclude-standard admin-ui/src/api/generated/)"
 
-  pg18-integration:
-    name: PostgreSQL 18 integration tests
+  pg19-integration:
+    name: PostgreSQL 19 integration tests
     runs-on: ubuntu-24.04
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
@@ -213,7 +214,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
     services:
       postgres:
-        image: postgres:18
+        image: postgres:19-trixie
         env:
           POSTGRES_USER: linlang
           POSTGRES_PASSWORD: password
@@ -236,7 +237,7 @@ jobs:
       - name: Restore Rust dependency cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: pg18-integration-ubuntu-24.04
+          shared-key: pg19-integration-ubuntu-24.04
           add-job-id-key: "false"
           cache-bin: "false"
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -262,10 +263,12 @@ jobs:
       - name: Check SeaORM generated entities drift
         env:
           TEST_DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/linlang_ci_test
+          DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/linlang_ci_test
         run: |
           bash scripts/sync-seaorm-entities.sh
-          git diff --exit-code crates/emby-db/src/entities/
-          test -z "$(git ls-files --others --exclude-standard crates/emby-db/src/entities/)"
+          paths=(crates/emby-db/src/entities/)
+          git diff --exit-code -- "${paths[@]}"
+          test -z "$(git ls-files --others --exclude-standard -- "${paths[@]}")"
 
       # Keep linlang_ci_test as a template. Give each suite a disposable copy.
       - name: Create isolated test databases
@@ -276,26 +279,29 @@ jobs:
             docker exec "$POSTGRES_CONTAINER" createdb -U linlang -T linlang_ci_test "$db"
           done
 
-      - name: Test database repositories against PostgreSQL 18
+      - name: Test database repositories against PostgreSQL 19
         env:
           TEST_DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/linlang_db_unit_test
           DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/linlang_db_unit_test
         run: cargo test --package emby-db --locked -- --ignored
 
-      - name: Test application task runtime against PostgreSQL 18
+      - name: Test application task runtime against PostgreSQL 19
         env:
           TEST_DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/linlang_ci_app_test
+          DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/linlang_ci_app_test
         run: |
-          cargo test --package emby-app --lib --locked tasks::pg18:: -- --ignored --test-threads=1
+          cargo test --package emby-app --lib --locked tasks::pg19:: -- --ignored --test-threads=1
 
-      - name: Test server workers against PostgreSQL 18
+      - name: Test server workers against PostgreSQL 19
         env:
           TEST_DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/linlang_ci_server_test
+          DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/linlang_ci_server_test
         run: cargo test --package linlang-server --locked -- --ignored
 
-      - name: Test API integration against PostgreSQL 18
+      - name: Test API integration against PostgreSQL 19
         env:
           TEST_DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/linlang_ci_integration_test
+          DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/linlang_ci_integration_test
         run: cargo test --package emby-integration-tests --locked -- --include-ignored
 
   admin_ui:

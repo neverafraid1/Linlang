@@ -1,9 +1,10 @@
 //! Parent provider context and transactional propagation of renamed TV folders.
 
 use crate::error::DbResult;
+use crate::projections::media_item::Catalog;
 use sea_orm::{
-    ConnectionTrait, DatabaseTransaction, DbBackend, ExprTrait, FromQueryResult, JoinType,
-    Statement,
+    ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, ExprTrait, FromQueryResult,
+    JoinType, QuerySelect, Statement, TransactionTrait,
     sea_query::{Expr, Query},
 };
 use serde_json::Value;
@@ -14,8 +15,8 @@ use crate::{
         media_entities::{Column as EntCol, Entity as MediaEntities},
         media_versions::{Column as VerCol, Entity as MediaVersions},
     },
-    orm::{col_eq_any, fetch_all, fetch_optional_row, orm_db, orm_err},
-    repo::{libraries::MetadataTargets, search_index::entity_search_and_sort_keys},
+    orm::{col_eq_any, fetch_all, fetch_optional_row, fetch_values, orm_db, orm_err},
+    repo::search_index::entity_search_and_sort_keys,
 };
 
 query_result! {
@@ -31,27 +32,22 @@ query_result! {
 pub async fn series_hierarchy(pool: &PgPool, item_id: i64) -> DbResult<Option<SeriesHierarchy>> {
     let mut query = Query::select();
     query
-        .column(("series_entity", EntCol::ProviderIds))
-        .column(("item_entity", EntCol::ParentIndexNumber))
+        .column(("series_entity", Catalog::ProviderIds))
+        .column(("item_entity", Catalog::ParentIndexNumber))
         .column(("item_entity", EntCol::IndexNumber))
         .from_as(MediaVersions, "item_version")
         .join_as(
             JoinType::InnerJoin,
-            MediaEntities,
+            Catalog::Table,
             "item_entity",
             Expr::col(("item_entity", EntCol::Id)).equals(("item_version", VerCol::EntityId)),
         )
         .join_as(
             JoinType::InnerJoin,
-            MediaVersions,
-            "series_version",
-            Expr::col(("series_version", VerCol::Id)).equals(("item_entity", EntCol::SeriesId)),
-        )
-        .join_as(
-            JoinType::InnerJoin,
-            MediaEntities,
+            Catalog::Table,
             "series_entity",
-            Expr::col(("series_entity", EntCol::Id)).equals(("series_version", VerCol::EntityId)),
+            Expr::col(("series_entity", EntCol::Id))
+                .equals(("item_entity", Catalog::SeriesEntityId)),
         )
         .and_where(Expr::col(("item_version", VerCol::Id)).eq(item_id));
 
@@ -62,12 +58,56 @@ pub async fn series_hierarchy(pool: &PgPool, item_id: i64) -> DbResult<Option<Se
     )
 }
 
+// The two parent FKs include library_id. Pin the parent's library, then
+// lock parent and descendants together in item-ID order. Recheck after
+// waiting: a concurrent reparent or merge can change both sets of IDs.
+async fn lock_hierarchy(
+    pool: &PgPool,
+    version_id: i64,
+    parent: Catalog,
+) -> DbResult<(DatabaseTransaction, Vec<i64>)> {
+    let db = orm_db(pool);
+    let owner = || {
+        MediaVersions::find_by_id(version_id)
+            .select_only()
+            .columns([VerCol::LibraryId, VerCol::EntityId])
+            .into_tuple::<(i64, i64)>()
+    };
+    loop {
+        let tx = db.begin().await.map_err(orm_err)?;
+        let Some((library, entity)) = owner().one(&tx).await.map_err(orm_err)? else {
+            return Ok((tx, Vec::new()));
+        };
+        super::version_locks::pin_library_key_share(&tx, library).await?;
+        let mut predicate = Expr::col(parent).eq(entity);
+        if matches!(parent, Catalog::SeasonEntityId) {
+            predicate = predicate.or(Expr::col(EntCol::Id).eq(entity));
+        }
+        let scope = Query::select()
+            .column(EntCol::Id)
+            .from(Catalog::Table)
+            .and_where(predicate)
+            .order_by(EntCol::Id, sea_orm::Order::Asc)
+            .take();
+        let ids: Vec<i64> = fetch_values(&tx, &scope).await?;
+        let mut targets = ids.clone();
+        targets.push(entity);
+        super::version_locks::lock_entities_ordered(&tx, &targets).await?;
+        if owner().one(&tx).await.map_err(orm_err)? == Some((library, entity))
+            && fetch_values::<i64>(&tx, &scope).await? == ids
+        {
+            return Ok((tx, ids));
+        }
+        tx.rollback().await.map_err(orm_err)?;
+    }
+}
+
 pub async fn propagate_series_name(
     pool: &PgPool,
     series_id: i64,
     series_name: &str,
 ) -> DbResult<()> {
-    let (tx, ids) = MetadataTargets::Series.lock(pool, series_id).await?;
+    let (tx, ids) = lock_hierarchy(pool, series_id, Catalog::SeriesEntityId).await?;
     propagate_extra_name_in_tx(&tx, ids, "SeriesName", series_name).await?;
     tx.commit().await.map_err(orm_err)
 }
@@ -77,7 +117,7 @@ pub async fn propagate_season_name(
     season_id: i64,
     season_name: &str,
 ) -> DbResult<()> {
-    let (tx, ids) = MetadataTargets::Season.lock(pool, season_id).await?;
+    let (tx, ids) = lock_hierarchy(pool, season_id, Catalog::SeasonEntityId).await?;
     propagate_extra_name_in_tx(&tx, ids, "SeasonName", season_name).await?;
     tx.commit().await.map_err(orm_err)
 }
@@ -155,7 +195,7 @@ async fn refresh_entity_search_keys_tx(
         search_texts.push(search_text);
         sort_names.push(pinyin_sort_name);
     }
-    // arch-guard: allow-raw-sql(PG18 UPDATE FROM UNNEST refreshes both search keys in one batch)
+    // arch-guard: allow-raw-sql(PG19 UPDATE FROM UNNEST refreshes both search keys in one batch)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
         r#"UPDATE media_entities AS target

@@ -184,18 +184,6 @@ async fn recover_startup_jobs_and_tasks(pool: &emby_db::PgPool) {
     }
 }
 
-async fn run_startup_backfills(pool: &emby_db::PgPool) {
-    recover_startup_jobs_and_tasks(pool).await;
-    match emby_db::repo::people::backfill_people_from_entity_credits(pool).await {
-        Ok(inserted) if inserted > 0 => info!(inserted, "Backfilled missing canonical people"),
-        Ok(_) => {}
-        Err(error) => {
-            error!("FATAL: Cannot backfill canonical people: {error}");
-            std::process::exit(1);
-        }
-    }
-}
-
 async fn maybe_resize_database_pool(
     config: &mut AppConfig,
     pool: &mut emby_db::PgPool,
@@ -242,7 +230,7 @@ async fn initialize_storage(
 ) {
     let mut pool = connect_database(config).await;
     migrate_database(&pool).await;
-    run_startup_backfills(&pool).await;
+    recover_startup_jobs_and_tasks(&pool).await;
 
     // 5. Verify FFmpeg
     verify_ffmpeg(&config.ffmpeg_path);
@@ -377,6 +365,17 @@ async fn load_runtime_config(
 #[tokio::main]
 async fn main() {
     disable_transparent_huge_pages();
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--probe-local")) {
+        #[cfg(feature = "native-probe")]
+        let outcome = emby_media::probe::run_local_probe_worker();
+        #[cfg(not(feature = "native-probe"))]
+        let outcome: Result<(), &str> = Err("Native media probing is disabled");
+        if let Err(error) = outcome {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // 1. Load configuration
     let mut config = match AppConfig::from_env() {
         Ok(c) => c,
@@ -610,13 +609,13 @@ async fn main() {
     // 10. Start background workers with a shared shutdown channel so in-memory
     // batching workers can flush pending writes cleanly before process exit.
     let (worker_shutdown_tx, worker_shutdown_rx) = watch::channel(false);
-    let mount_protection = Arc::new(std::sync::Mutex::new(
-        mount_guard::MountProtectionState::new(),
-    ));
+    let mut protection = mount_guard::MountProtectionState::new();
+    protection.clouddrive = Some(Arc::clone(&clouddrive_service));
+    let mount_protection = Arc::new(std::sync::Mutex::new(protection));
     let (deleted_media_handle, scan_dispatcher_handle, scan_handle) = start_fs_watcher(
         fs_event_rx,
         app_state.clone(),
-        Arc::clone(&mount_protection),
+        mount_protection,
         worker_shutdown_rx.clone(),
     )
     .await;
@@ -650,7 +649,6 @@ async fn main() {
     let _clouddrive_bridge_handle = clouddrive_bridge::start_clouddrive_bridge(
         app_state.clone(),
         Arc::clone(&clouddrive_service),
-        mount_protection,
         worker_shutdown_rx.clone(),
     );
 

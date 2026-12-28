@@ -24,7 +24,6 @@ pub struct Model {
     pub import_watched_enabled: bool,
     pub import_playback_progress: bool,
     pub skip_unwatched_import: bool,
-    pub excluded_library_ids: Vec<i64>,
     pub binding_version: i64,
     #[sea_orm(column_type = "JsonBinary")]
     pub last_activities: Json,
@@ -39,6 +38,8 @@ pub struct Model {
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
+    #[sea_orm(has_many = "super::scrobble_excluded_libraries::Entity")]
+    ScrobbleExcludedLibraries,
     #[sea_orm(
         belongs_to = "super::users::Entity",
         from = "Column::UserId",
@@ -47,6 +48,12 @@ pub enum Relation {
         on_delete = "Cascade"
     )]
     Users,
+}
+
+impl Related<super::scrobble_excluded_libraries::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::ScrobbleExcludedLibraries.def()
+    }
 }
 
 impl Related<super::users::Entity> for Entity {

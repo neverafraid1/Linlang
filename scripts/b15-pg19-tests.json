@@ -3,311 +3,471 @@
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::ambiguous_claim_commit_rollback_and_deferred_retry_never_affect_newer_run"
+      "test": "tasks::pg19::ambiguous_claim_commit_rollback_and_deferred_retry_never_affect_newer_run"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::blocked_settlement_does_not_starve_unrelated_pending_run"
+      "test": "tasks::pg19::blocked_settlement_does_not_starve_unrelated_pending_run"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::builtin_reinitialization_never_overwrites_custom_schedule"
+      "test": "tasks::pg19::builtin_reinitialization_never_overwrites_custom_schedule"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::claim_handoff_keeps_cancellation_and_active_registration_alive"
+      "test": "tasks::pg19::claim_handoff_keeps_cancellation_and_active_registration_alive"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::closed_receiver_batch_registers_all_runs_before_first_settlement_await"
+      "test": "tasks::pg19::closed_receiver_batch_registers_all_runs_before_first_settlement_await"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::closed_task_receiver_prevents_database_claim"
+      "test": "tasks::pg19::closed_task_receiver_prevents_database_claim"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::committed_user_stop_pending_delivery_beats_later_shutdown"
+      "test": "tasks::pg19::committed_user_stop_pending_delivery_beats_later_shutdown"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::committed_user_stop_pending_past_shutdown_timeout_is_preserved"
+      "test": "tasks::pg19::committed_user_stop_pending_past_shutdown_timeout_is_preserved"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::completion_recomputes_next_run_from_trigger_changed_while_running"
+      "test": "tasks::pg19::completion_recomputes_next_run_from_trigger_changed_while_running"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::corrupt_cover_settings_block_patches_and_rendered_tag_writeback"
+      "test": "tasks::pg19::corrupt_cover_settings_block_patches_and_rendered_tag_writeback"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::corrupt_enhancements_preserve_managed_schedule_and_runtime"
+      "test": "tasks::pg19::corrupt_enhancements_preserve_managed_schedule_and_runtime"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::delayed_cancel_ack_does_not_cancel_restarted_run"
+      "test": "tasks::pg19::delayed_cancel_ack_does_not_cancel_restarted_run"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::delayed_rollback_ack_preserves_newer_worker_cancellation"
+      "test": "tasks::pg19::delayed_rollback_ack_preserves_newer_worker_cancellation"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::dropped_http_stop_request_still_signals_and_repeated_stop_resignals"
+      "test": "tasks::pg19::dropped_http_stop_request_still_signals_and_repeated_stop_resignals"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::dropped_http_waiter_after_claim_does_not_orphan_running_task"
+      "test": "tasks::pg19::dropped_http_waiter_after_claim_does_not_orphan_running_task"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::dropped_manual_dispatch_after_reservation_completes_claim_and_handoff"
+      "test": "tasks::pg19::dropped_manual_dispatch_after_reservation_completes_claim_and_handoff"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::enhancement_save_rolls_back_when_catch_up_definition_is_missing"
+      "test": "tasks::pg19::enhancement_save_rolls_back_when_catch_up_definition_is_missing"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::exhausted_terminal_write_retries_retain_ownership_until_recovery"
+      "test": "tasks::pg19::exhausted_terminal_write_retries_retain_ownership_until_recovery"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::failed_undelivered_settlement_retains_ownership_until_recovery"
+      "test": "tasks::pg19::failed_undelivered_settlement_retains_ownership_until_recovery"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::late_failed_settlement_does_not_overwrite_newer_pending_run"
+      "test": "tasks::pg19::late_failed_settlement_does_not_overwrite_newer_pending_run"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::late_in_flight_stop_after_shutdown_cannot_override_pre_registration_shutdown"
+      "test": "tasks::pg19::late_in_flight_stop_after_shutdown_cannot_override_pre_registration_shutdown"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::locked_task_row_does_not_block_unrelated_task_controls"
+      "test": "tasks::pg19::locked_task_row_does_not_block_unrelated_task_controls"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::lost_terminal_commit_ack_still_wakes_scheduler_without_duplicate_webhook"
+      "test": "tasks::pg19::lost_terminal_commit_ack_still_wakes_scheduler_without_duplicate_webhook"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::managed_catch_up_toggle_does_not_reschedule_running_task"
+      "test": "tasks::pg19::managed_catch_up_toggle_does_not_reschedule_running_task"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::managed_catch_up_toggle_preserves_custom_daily_and_interval_triggers"
+      "test": "tasks::pg19::managed_catch_up_toggle_preserves_custom_daily_and_interval_triggers"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::manual_lost_claim_commit_ack_recovers_without_orphaning_running_task"
+      "test": "tasks::pg19::manual_lost_claim_commit_ack_recovers_without_orphaning_running_task"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::non_shutdown_undelivered_settlement_preserves_committed_user_cancel"
+      "test": "tasks::pg19::non_shutdown_undelivered_settlement_preserves_committed_user_cancel"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::operational_retry_recovers_undelivered_run_without_manual_call"
+      "test": "tasks::pg19::operational_retry_recovers_undelivered_run_without_manual_call"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::overlapping_future_claims_rollback_never_cancels_winner_or_pollutes_other_task"
+      "test": "tasks::pg19::overlapping_future_claims_rollback_never_cancels_winner_or_pollutes_other_task"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::permanent_settlement_error_stops_retry_and_releases_ownership"
+      "test": "tasks::pg19::permanent_settlement_error_stops_retry_and_releases_ownership"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::pre_db_stop_pending_past_shutdown_timeout_cannot_override_shutdown"
+      "test": "tasks::pg19::pre_db_stop_pending_past_shutdown_timeout_cannot_override_shutdown"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::prune_fails_on_corrupt_retention_and_skips_disabled_retention"
+      "test": "tasks::pg19::prune_fails_on_corrupt_retention_and_skips_disabled_retention"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::receiver_dropped_after_reservation_prevents_claim_before_persistence"
+      "test": "tasks::pg19::receiver_dropped_after_reservation_prevents_claim_before_persistence"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::receiver_dropped_during_persistence_settles_committed_run"
+      "test": "tasks::pg19::receiver_dropped_during_persistence_settles_committed_run"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::rolled_back_future_claim_never_cancels_subsequent_claim"
+      "test": "tasks::pg19::rolled_back_future_claim_never_cancels_subsequent_claim"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::scheduled_lost_claim_commit_ack_recovers_batch_without_orphaning_running_tasks"
+      "test": "tasks::pg19::scheduled_lost_claim_commit_ack_recovers_batch_without_orphaning_running_tasks"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::shutdown_during_claim_settles_late_registration_exactly_once"
+      "test": "tasks::pg19::scheduled_task_test_pool_creates_isolated_session_temp_table"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::shutdown_first_cancellation_beats_later_user_stop"
+      "test": "tasks::pg19::shutdown_during_claim_settles_late_registration_exactly_once"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::stale_settlement_retry_does_not_cancel_newer_run"
+      "test": "tasks::pg19::shutdown_first_cancellation_beats_later_user_stop"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::stopped_scheduler_skips_the_claim_query"
+      "test": "tasks::pg19::stale_settlement_retry_does_not_cancel_newer_run"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::task_supervisor_ignores_command_already_settled_by_shutdown"
+      "test": "tasks::pg19::stopped_scheduler_skips_the_claim_query"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::undelivered_settlement_during_pre_broadcast_cancel_drain_preserves_user_cancel"
+      "test": "tasks::pg19::task_supervisor_ignores_command_already_settled_by_shutdown"
     },
     {
       "ci_group": "app",
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "package": "emby-app",
-      "test": "tasks::pg18::user_cancel_before_registration_beats_later_shutdown"
+      "test": "tasks::pg19::undelivered_settlement_during_pre_broadcast_cancel_drain_preserves_user_cancel"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-app",
+      "test": "tasks::pg19::user_cancel_before_registration_beats_later_shutdown"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "orm::schema_tests::target_schema_roundtrip"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "projections::media_item::tests::counted_media_projections_on_postgres"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::items::version_locks::tests::advisory_and_mixed_locks_serialize_opposite_orders"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::items::version_locks::tests::clear_bindings_and_migrate_both_version_references"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::items::version_locks::tests::family_locks_cover_siblings_parents_and_membership"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::items::version_locks::tests::item_edit_rechecks_the_owner_without_locking_files_or_groups"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::items::version_locks::tests::missing_rows_and_stale_presentation_writes_keep_the_original_errors"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::items::version_locks::tests::split_and_move_promote_primaries_and_reclaim_only_unused_entities"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::tasks::tests::finish_nowait_returns_lock_not_available_without_blocking"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::tasks::tests::forced_shutdown_settlement_preserves_error_over_late_cancelling_state"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::tasks::tests::request_cancel_rejects_active_rows_without_run_identity"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::tasks::tests::request_cancel_returning_run_identifies_first_and_repeated_stops"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::tasks::tests::start_returning_run_tx_respects_commit_rollback_and_task_state"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::tasks::tests::task_claim_transaction_rollback_leaves_due_rows_idle"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::tasks::tests::task_definition_upsert_preserves_user_trigger_and_runtime_state"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::tasks::tests::task_finish_for_run_rejects_stale_run_identity_after_restart"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::tasks::tests::task_finish_observes_cancelling_before_worker_error"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::tasks::tests::task_finish_uses_latest_locked_trigger_and_clears_runtime_fields"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::tasks::tests::task_replace_matching_schedule_preserves_custom_and_running_next"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::tasks::tests::task_startup_recovery_and_initial_run_callbacks"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::tasks::tests::worker_unavailable_settlement_preserves_a_committed_user_stop"
     }
   ],
   "ci_groups": {
     "app": {
       "database": "linlang_ci_app_test",
       "environment": "TEST_DATABASE_URL",
-      "filter": "tasks::pg18::",
+      "filter": "tasks::pg19::",
       "package": "emby-app"
+    },
+    "db": {
+      "database": "linlang_db_unit_test",
+      "environment": "TEST_DATABASE_URL",
+      "filter": null,
+      "package": "emby-db"
     },
     "server": {
       "database": "linlang_ci_server_test",
@@ -358,7 +518,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/scanner_service.rs",
       "origin_package": "linlang-server",
       "origin_test": "full_scan_reconcile_aborts_when_mount_backoff_recorded_even_with_mass_delete"
@@ -372,7 +532,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/scanner_service.rs",
       "origin_package": "linlang-server",
       "origin_test": "settings_retry_recovers_strict_limits_before_enabling_deletions"
@@ -382,17 +542,17 @@
         {
           "ci_group": "app",
           "package": "emby-app",
-          "test": "tasks::pg18::dropped_manual_dispatch_on_full_task_queue_leaves_task_idle"
+          "test": "tasks::pg19::dropped_manual_dispatch_on_full_task_queue_leaves_task_idle"
         },
         {
           "ci_group": "app",
           "package": "emby-app",
-          "test": "tasks::pg18::full_fs_queue_does_not_block_non_scan_task_dispatch"
+          "test": "tasks::pg19::full_fs_queue_does_not_block_non_scan_task_dispatch"
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
-      "notes": "Migrated and split into emby-app::tasks::pg18.",
+      "kind": "pg19",
+      "notes": "Migrated and split into emby-app::tasks::pg19.",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "dropped_manual_dispatch_on_full_queue_leaves_task_idle"
@@ -406,7 +566,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "empty_minority_mount_blocks_realtime_and_full_library_deletion"
@@ -420,7 +580,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "full_and_incremental_scans_defer_pending_rename_destination"
@@ -434,7 +594,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "full_scan_aborts_when_mount_sentinel_file_missing"
@@ -448,7 +608,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "full_scan_blocks_reconcile_on_partial_submount_loss"
@@ -462,7 +622,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "full_scan_blocks_reconcile_when_mount_becomes_empty"
@@ -476,7 +636,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "full_scan_deletions_count_toward_rolling_ceiling_for_subsequent_scan"
@@ -490,7 +650,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "full_scan_preserves_rename_into_already_scanned_directory"
@@ -504,7 +664,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "full_scan_respects_tripped_realtime_delete_breaker_below_min_items"
@@ -518,7 +678,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "graceful_shutdown_flushes_buffered_playback_progress_and_activity"
@@ -532,7 +692,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "import_jobs_cancel_interrupted_marks_cancelled_with_server_shutdown"
@@ -546,7 +706,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "import_shutdown_persists_final_snapshot_and_library_errors"
@@ -560,7 +720,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "mount_loss_during_full_scan_preserves_existing_library_items"
@@ -574,7 +734,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "native_media_to_non_media_rename_uses_filtered_delete_protection"
@@ -588,7 +748,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "native_rename_event_preserves_version_id_and_managed_subtitles"
@@ -602,7 +762,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "real_scanner_keeps_distinct_provider_same_name_series_separate_and_updates_renamed_season_paths"
@@ -616,7 +776,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "realtime_directory_delete_enforces_ratio_protection_and_preserves_index"
@@ -630,7 +790,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "realtime_single_file_delete_burst_trips_circuit_breaker"
@@ -644,7 +804,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "realtime_tv_series_and_season_directory_delete_enforces_descendant_protection"
@@ -658,7 +818,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "rescan_preserves_uploaded_managed_subtitles_while_syncing_sibling_subtitles"
@@ -672,7 +832,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "notes": "Retained in linlang-server. Starts tasks through the repository and checks application completion for both Completed and Cancelled.",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
@@ -683,12 +843,12 @@
         {
           "ci_group": "app",
           "package": "emby-app",
-          "test": "tasks::pg18::server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel_webhook"
+          "test": "tasks::pg19::server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel_webhook"
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
-      "notes": "Migrated to emby-app::tasks::pg18 with the dedicated task queue and supervisor.",
+      "kind": "pg19",
+      "notes": "Migrated to emby-app::tasks::pg19 with the dedicated task queue and supervisor.",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel_webhook"
@@ -698,12 +858,12 @@
         {
           "ci_group": "app",
           "package": "emby-app",
-          "test": "tasks::pg18::shutdown_settles_claims_still_in_the_task_queue"
+          "test": "tasks::pg19::shutdown_settles_claims_still_in_the_task_queue"
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
-      "notes": "Migrated to emby-app::tasks::pg18 with the dedicated task queue and supervisor.",
+      "kind": "pg19",
+      "notes": "Migrated to emby-app::tasks::pg19 with the dedicated task queue and supervisor.",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "shutdown_settles_claims_still_in_the_event_queue"
@@ -717,7 +877,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "small_empty_mount_requires_explicit_mass_delete_override"
@@ -727,12 +887,12 @@
         {
           "ci_group": "app",
           "package": "emby-app",
-          "test": "tasks::pg18::startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_slots"
+          "test": "tasks::pg19::startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_slots"
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
-      "notes": "Migrated to emby-app::tasks::pg18.",
+      "kind": "pg19",
+      "notes": "Migrated to emby-app::tasks::pg19.",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_slots"
@@ -746,7 +906,7 @@
         }
       ],
       "environment": "TEST_DATABASE_URL",
-      "kind": "pg18",
+      "kind": "pg19",
       "origin_file": "crates/emby-server/src/tests.rs",
       "origin_package": "linlang-server",
       "origin_test": "watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only"

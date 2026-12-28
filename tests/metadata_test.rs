@@ -5,7 +5,7 @@ use uuid::Uuid;
 use crate::common::{TestApp, empty_media_insert, insert_test_library, test_pool, unique_tmdb_id};
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn invalid_identification_preserves_series_descendants_and_catalog() {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
@@ -117,7 +117,7 @@ async fn invalid_identification_preserves_series_descendants_and_catalog() {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn invalid_collection_identification_preserves_provider_ids() {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
@@ -152,7 +152,7 @@ async fn invalid_collection_identification_preserves_provider_ids() {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn applying_series_ids_to_unnumbered_children_preserves_distinct_entities() {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;

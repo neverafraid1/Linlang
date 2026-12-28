@@ -1,4 +1,4 @@
-//! PostgreSQL regressions for scoped taxonomy reads and the shared person count rollup.
+//! PostgreSQL regressions for scoped taxonomy reads and live person counts.
 
 use crate::common::{empty_media_insert, insert_test_library, test_database_url};
 use anyhow::Result;
@@ -15,7 +15,7 @@ enum Locale {
     Turkish,
 }
 
-// The dirty marker and the case-insensitive genre namespace are database-wide.
+// The case-insensitive genre namespace is database-wide.
 // Run each fixture independently and clean up even if an assertion panics.
 async fn with_taxonomy_db<F>(
     locale: Locale,
@@ -129,8 +129,7 @@ async fn seed_facets(pool: &PgPool, library: i64) -> Result<Vec<i64>> {
         }
     }
     sqlx::query(
-        "INSERT INTO people (identity_key, name, search_text)
-         VALUES ('Alpha', 'Canonical Actor', 'canonical actor')",
+        "UPDATE people SET name = 'Canonical Actor', search_text = 'canonical actor' WHERE identity_key = 'Alpha'",
     )
     .execute(pool)
     .await?;
@@ -205,7 +204,7 @@ async fn check_facets(pool: PgPool) -> Result<()> {
     )
     .await?;
     assert_eq!(canonical.unwrap().0, "Canonical Actor");
-    for (offset, expected) in [(0, Some("Alpha Actor")), (1, None)] {
+    for (offset, expected) in [(0, Some("Canonical Actor")), (1, None)] {
         let page = taxonomy::list_person_page_scoped(
             &pool,
             types,
@@ -295,24 +294,19 @@ async fn check_facets(pool: PgPool) -> Result<()> {
 async fn fast_person_pages_deduplicate_turkish_dotless_i_before_paging() -> Result<()> {
     with_taxonomy_db(Locale::Turkish, |pool| async move {
         let library = insert_test_library(&pool, "Turkish", "movies").await;
-        sqlx::query("INSERT INTO people (identity_key, name) VALUES ('a', 'Irmak'), ('b', 'ırmak')")
-            .execute(&pool)
-            .await?;
-        sqlx::query(
-            r#"INSERT INTO media_entities (library_id, name, type, people)
-               VALUES ($1, 'Movie', 'Movie', '[{"Id":"a","Name":"Irmak"},{"Id":"b","Name":"ırmak"}]')"#,
-        )
-        .bind(library)
-        .execute(&pool)
-        .await?;
+        let mut film = empty_media_insert("Film".into(), "Movie", library);
+        film.people = json!([{"Id":"a","Name":"Irmak"},{"Id":"b","Name":"ırmak"}]);
+        items::insert(&pool, &film).await?;
 
-        // Turkish LOWER maps both names to ırmak. Only 'b' has a matching sort key,
-        // while hydration must still choose the lowest visible identity key 'a'.
+        // Turkish LOWER maps both names to ırmak. Names and rows must select the same identity.
         let libraries = &[library];
-        assert_eq!(taxonomy::count_person_taxonomy_fast(&pool, libraries).await?, 1);
+        assert_eq!(
+            taxonomy::count_person_taxonomy_fast(&pool, libraries).await?,
+            1
+        );
         for descending in [false, true] {
             let names = taxonomy::list_person_page_fast(&pool, libraries, descending, 0, 2).await?;
-            assert_eq!(names, ["ırmak"]);
+            assert_eq!(names, ["Irmak"]);
             let rows =
                 taxonomy::list_person_rows_page_fast(&pool, libraries, descending, 0, 2).await?;
             assert_eq!(rows.len(), 1);
@@ -339,33 +333,40 @@ async fn fast_person_pages_keep_distinct_turkish_names_with_the_same_ascii_sort_
 {
     with_taxonomy_db(Locale::Turkish, |pool| async move {
         let library = insert_test_library(&pool, "Turkish collisions", "movies").await;
-        sqlx::query("INSERT INTO people (identity_key, name) VALUES ('a', 'Irmak'), ('b', 'irmak')")
-            .execute(&pool)
-            .await?;
-        sqlx::query(
-            r#"INSERT INTO media_entities (library_id, name, type, people)
-               VALUES ($1, 'Movie', 'Movie', '[{"Id":"a","Name":"Irmak"},{"Id":"b","Name":"irmak"}]')"#,
-        )
-        .bind(library)
-        .execute(&pool)
-        .await?;
+        let mut film = empty_media_insert("Film".into(), "Movie", library);
+        film.people = json!([{"Id":"a","Name":"Irmak"},{"Id":"b","Name":"irmak"}]);
+        items::insert(&pool, &film).await?;
 
         let libraries = &[library];
-        assert_eq!(taxonomy::count_person_taxonomy_fast(&pool, libraries).await?, 2);
+        assert_eq!(
+            taxonomy::count_person_taxonomy_fast(&pool, libraries).await?,
+            2
+        );
         for (descending, expected) in [
             (false, [("a", "Irmak"), ("b", "irmak")]),
             (true, [("b", "irmak"), ("a", "Irmak")]),
         ] {
             for (start, (key, name)) in expected.into_iter().enumerate() {
-                let names = taxonomy::list_person_page_fast(&pool, libraries, descending, start as i64, 1).await?;
-                let rows = taxonomy::list_person_rows_page_fast(&pool, libraries, descending, start as i64, 1).await?;
+                let names =
+                    taxonomy::list_person_page_fast(&pool, libraries, descending, start as i64, 1)
+                        .await?;
+                let rows = taxonomy::list_person_rows_page_fast(
+                    &pool,
+                    libraries,
+                    descending,
+                    start as i64,
+                    1,
+                )
+                .await?;
                 assert_eq!(names, [name]);
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].identity_key, key);
             }
         }
-        items::refresh_library_item_counts(&pool, library).await?;
-        assert_eq!(taxonomy::count_person_taxonomy_fast(&pool, libraries).await?, 2);
+        assert_eq!(
+            taxonomy::count_person_taxonomy_fast(&pool, libraries).await?,
+            2
+        );
         Ok(())
     })
     .await
@@ -373,48 +374,30 @@ async fn fast_person_pages_keep_distinct_turkish_names_with_the_same_ascii_sort_
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
-async fn fast_person_taxonomy_rollup_clean_vs_dirty_and_ascii_sort_page() -> Result<()> {
-    with_taxonomy_db(Locale::Default, check_person_rollup).await
+async fn person_taxonomy_reads_visible_credits_and_paginates_stably() -> Result<()> {
+    with_taxonomy_db(Locale::Default, check_person_visibility).await?;
+    with_taxonomy_db(Locale::Default, check_count_batches).await
 }
 
-async fn check_person_rollup(pool: PgPool) -> Result<()> {
+async fn check_person_visibility(pool: PgPool) -> Result<()> {
     let a = insert_test_library(&pool, "A", "movies").await;
     let b = insert_test_library(&pool, "B", "movies").await;
     let libraries = &[a, b];
-    sqlx::query(
-        "INSERT INTO people (identity_key, name) VALUES
-         ('a1','Alice'), ('b1','alice'), ('a2','bravo'), ('b2','Charlie'), ('new','Delta')",
-    )
-    .execute(&pool)
-    .await?;
-    let first: i64 = sqlx::query_scalar(
-        r#"INSERT INTO media_entities (library_id, name, type, people)
-           VALUES ($1, 'First', 'Movie', '[{"Id":"a1","Name":"Alice"},{"Id":"a2","Name":"bravo"}]')
-           RETURNING id"#,
-    )
-    .bind(a)
-    .fetch_one(&pool)
-    .await?;
-    sqlx::query(
-        r#"INSERT INTO media_entities (library_id, name, type, people)
-           VALUES ($1, 'Second', 'Movie', '[{"Id":"b1","Name":"alice"},{"Id":"b2","Name":"Charlie"}]')"#,
-    )
-    .bind(b)
-    .execute(&pool)
-    .await?;
-    items::refresh_library_item_counts(&pool, a).await?;
-    let dirty = || {
-        sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM person_count_dirty)")
-            .fetch_one(&pool)
-    };
-    assert!(!dirty().await?);
-    let shared: i64 = sqlx::query_scalar(
-        "SELECT name_count FROM person_library_set_counts WHERE library_ids = $1",
-    )
-    .bind(libraries.as_slice())
-    .fetch_one(&pool)
-    .await?;
-    assert_eq!(shared, 1);
+    let mut one = empty_media_insert("First".into(), "Movie", a);
+    one.people = json!([{"Id":"a1","Name":"Alice"},{"Id":"a2","Name":"bravo"},
+        {"Id":"a1","Name":"Alice","Type":"Director"}]);
+    let (_, first, _) = items::insert_with_status(&pool, &one).await?;
+    let mut two = empty_media_insert("Second".into(), "Movie", b);
+    two.people = json!([{"Id":"b1","Name":"alice"},{"Id":"b2","Name":"Charlie"}]);
+    items::insert(&pool, &two).await?;
+    assert_eq!(
+        taxonomy::count_person_taxonomy_fast(&pool, libraries).await?,
+        3
+    );
+    sqlx::query("DELETE FROM person_credits WHERE entity_id=$1 AND ordinal=2")
+        .bind(first)
+        .execute(&pool)
+        .await?;
     assert_eq!(
         taxonomy::count_person_taxonomy_fast(&pool, libraries).await?,
         3
@@ -422,7 +405,7 @@ async fn check_person_rollup(pool: PgPool) -> Result<()> {
     assert_eq!(taxonomy::count_person_taxonomy_fast(&pool, &[a]).await?, 2);
     for (descending, keys, names) in [
         (false, ["a1", "a2", "b2"], ["Alice", "bravo", "Charlie"]),
-        (true, ["b2", "a2", "a1"], ["Charlie", "bravo", "alice"]),
+        (true, ["b2", "a2", "a1"], ["Charlie", "bravo", "Alice"]),
     ] {
         let rows =
             taxonomy::list_person_rows_page_fast(&pool, libraries, descending, 0, 10).await?;
@@ -441,16 +424,15 @@ async fn check_person_rollup(pool: PgPool) -> Result<()> {
             ["bravo"]
         );
     }
-    // Delta already exists. Only the credit mutation can invalidate the clean buckets.
+    // A new credit is visible in the first statement after commit.
     sqlx::query(
-        "INSERT INTO person_credits (entity_id, library_id, identity_key, name, person_type, sort_order)
-         VALUES ($1, $2, 'new', 'Delta', 'Actor', 2)",
+        "WITH delta AS (INSERT INTO people (identity_key, name) VALUES ('new','Delta') RETURNING id)
+         INSERT INTO person_credits (entity_id, ordinal, person_id, credited_name, person_type)
+         SELECT $1, 2, id, 'Delta', 'Actor' FROM delta",
     )
     .bind(first)
-    .bind(a)
     .execute(&pool)
     .await?;
-    assert!(dirty().await?);
     assert_eq!(
         taxonomy::count_person_taxonomy_fast(&pool, libraries).await?,
         4
@@ -467,13 +449,12 @@ async fn check_person_row_plans(pool: &PgPool, library: i64, entity: i64) -> Res
              INSERT INTO people (identity_key, name, overview)
              SELECT 'extra-' || i, 'Extra ' || i, repeat('biography ', 60)
                FROM generate_series(1, 2000) AS g(i)
-             RETURNING identity_key, name
+             RETURNING id, name
          )
-         INSERT INTO person_credits (entity_id, library_id, identity_key, name, person_type, sort_order)
-         SELECT $1, $2, identity_key, name, 'Actor', 3 FROM actors",
+         INSERT INTO person_credits (entity_id, ordinal, person_id, credited_name, person_type)
+         SELECT $1, (row_number() OVER () + 2)::int, id, name, 'Actor' FROM actors",
     )
     .bind(entity)
-    .bind(library)
     .execute(pool)
     .await?;
     sqlx::query("VACUUM (ANALYZE) people, person_credits")
@@ -481,7 +462,7 @@ async fn check_person_row_plans(pool: &PgPool, library: i64, entity: i64) -> Res
         .await?;
     let pages: Vec<String> = sqlx::query_scalar(
         "SELECT statement FROM pg_prepared_statements
-          WHERE statement LIKE 'WITH page AS MATERIALIZED%FROM people p%'",
+          WHERE statement LIKE 'WITH page AS MATERIALIZED%JOIN person_profiles person%'",
     )
     .fetch_all(pool)
     .await?;
@@ -496,12 +477,85 @@ async fn check_person_row_plans(pool: &PgPool, library: i64, entity: i64) -> Res
         .fetch_all(pool)
         .await?
         .join("\n");
-        assert!(plan.contains("people_ascii_sort_name_idx"), "{plan}");
         assert!(
-            plan.contains("person_credits_identity_library_idx"),
+            plan.contains("person_credits") && plan.contains("media_entities"),
             "{plan}"
         );
-        assert!(!plan.contains("media_entities"), "{plan}");
+        assert!(
+            plan.contains("CTE page") && plan.contains("Limit"),
+            "{plan}"
+        );
+        assert!(!plan.contains("media_versions"), "{plan}");
+        assert!(
+            plan.lines()
+                .filter(|line| line.contains("person_provider_ids") && line.contains("loops="))
+                .all(|line| line
+                    .rsplit_once("loops=")
+                    .unwrap()
+                    .1
+                    .trim_end_matches(')')
+                    .parse::<usize>()
+                    .unwrap()
+                    <= 20),
+            "{plan}"
+        );
+    }
+    Ok(())
+}
+
+// Counts must reflect committed version changes, never an in-flight transaction.
+async fn check_count_batches(pool: PgPool) -> Result<()> {
+    use sqlx::{Connection, PgConnection};
+
+    let library = insert_test_library(&pool, "Batch", "movies").await;
+    let mut movie = empty_media_insert("First".into(), "Movie", library);
+    movie.path = Some("/movies/first.mkv".into());
+    items::insert(&pool, &movie).await?;
+    let counts = async || {
+        items::count_by_type_for_user_in_libraries(
+            &pool,
+            Some(library),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+    };
+    assert_eq!(counts().await?, [("Movie".into(), 1)]);
+    // Neither a second version nor a primary change alters the movie count.
+    sqlx::query(
+        "WITH added AS (
+        INSERT INTO media_presentations(entity_id,library_id)
+        SELECT id,library_id FROM media_entities WHERE library_id=$1
+        RETURNING entity_id,library_id,id
+    ) INSERT INTO media_versions(entity_id,library_id,presentation_id,path,run_time_ticks)
+        SELECT entity_id,library_id,id,'/movies/first-4k.mkv',42 FROM added",
+    )
+    .bind(library)
+    .execute(&pool)
+    .await?;
+    assert_eq!(counts().await?, [("Movie".into(), 1)]);
+    let mut writer = PgConnection::connect_with(&pool.connect_options()).await?;
+    for commit in [false, true] {
+        let mut edit = writer.begin().await?;
+        sqlx::query("DELETE FROM media_versions WHERE library_id=$1")
+            .bind(library)
+            .execute(&mut *edit)
+            .await?;
+        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM media_entities WHERE library_id=$1 AND primary_version_id IS NOT NULL")
+            .bind(library).fetch_one(&mut *edit).await?;
+        assert_eq!(remaining, 0);
+        assert_eq!(counts().await?, [("Movie".into(), 1)]);
+        if commit {
+            edit.commit().await?;
+            assert!(counts().await?.is_empty());
+        } else {
+            edit.rollback().await?;
+            assert_eq!(counts().await?, [("Movie".into(), 1)]);
+        }
     }
     Ok(())
 }

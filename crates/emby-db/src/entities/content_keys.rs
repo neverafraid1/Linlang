@@ -3,30 +3,28 @@
 use sea_orm::entity::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-#[sea_orm(table_name = "person_library_credits")]
+#[sea_orm(table_name = "content_keys")]
 pub struct Model {
-    #[sea_orm(primary_key, auto_increment = false)]
-    pub library_id: i64,
     #[sea_orm(primary_key, auto_increment = false, column_type = "Text")]
-    pub identity_key: String,
-    pub credit_count: i64,
+    pub data_key: String,
+    pub content_id: i64,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
     #[sea_orm(
-        belongs_to = "super::libraries::Entity",
-        from = "Column::LibraryId",
-        to = "super::libraries::Column::Id",
+        belongs_to = "super::content_identities::Entity",
+        from = "Column::ContentId",
+        to = "super::content_identities::Column::Id",
         on_update = "NoAction",
-        on_delete = "Cascade"
+        on_delete = "Restrict"
     )]
-    Libraries,
+    ContentIdentities,
 }
 
-impl Related<super::libraries::Entity> for Entity {
+impl Related<super::content_identities::Entity> for Entity {
     fn to() -> RelationDef {
-        Relation::Libraries.def()
+        Relation::ContentIdentities.def()
     }
 }
 

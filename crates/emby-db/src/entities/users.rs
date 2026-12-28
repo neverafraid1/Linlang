@@ -53,6 +53,8 @@ pub enum Relation {
     UserPersonData,
     #[sea_orm(has_many = "super::user_scrobble_accounts::Entity")]
     UserScrobbleAccounts,
+    #[sea_orm(has_many = "super::user_series_track_selections::Entity")]
+    UserSeriesTrackSelections,
     #[sea_orm(has_many = "super::user_track_selections::Entity")]
     UserTrackSelections,
 }
@@ -129,6 +131,12 @@ impl Related<super::user_scrobble_accounts::Entity> for Entity {
     }
 }
 
+impl Related<super::user_series_track_selections::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::UserSeriesTrackSelections.def()
+    }
+}
+
 impl Related<super::user_track_selections::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::UserTrackSelections.def()
@@ -144,12 +152,30 @@ impl Related<super::collections::Entity> for Entity {
     }
 }
 
+impl Related<super::content_identities::Entity> for Entity {
+    fn to() -> RelationDef {
+        super::user_item_data::Relation::ContentIdentities.def()
+    }
+    fn via() -> Option<RelationDef> {
+        Some(super::user_item_data::Relation::Users.def().rev())
+    }
+}
+
 impl Related<super::people::Entity> for Entity {
     fn to() -> RelationDef {
         super::user_person_data::Relation::People.def()
     }
     fn via() -> Option<RelationDef> {
         Some(super::user_person_data::Relation::Users.def().rev())
+    }
+}
+
+impl Related<super::scrobble_excluded_libraries::Entity> for Entity {
+    fn to() -> RelationDef {
+        super::user_scrobble_accounts::Relation::ScrobbleExcludedLibraries.def()
+    }
+    fn via() -> Option<RelationDef> {
+        Some(super::user_scrobble_accounts::Relation::Users.def().rev())
     }
 }
 

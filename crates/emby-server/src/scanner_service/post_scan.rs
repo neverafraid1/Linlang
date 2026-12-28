@@ -1,7 +1,7 @@
 //! Background probe, scrape and notification work after scan reconciliation.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -223,6 +223,7 @@ async fn run_two_phase_media<O: MediaPhaseOps>(
 }
 
 struct PostScanState {
+    missing_parents: HashSet<PathBuf>,
     pending_new_entities: HashSet<i64>,
     scrape_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
@@ -231,6 +232,7 @@ impl PostScanState {
     fn shared(pending_new_entities: HashSet<i64>) -> std::sync::Mutex<Self> {
         std::sync::Mutex::new(Self {
             pending_new_entities,
+            missing_parents: HashSet::new(),
             scrape_guard: None,
         })
     }
@@ -253,7 +255,7 @@ impl LibraryScan {
         self,
         changes: ScanChanges,
         work: Option<MetadataWork>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<HashSet<PathBuf>> {
         let had_catalog_changes =
             changes.inserted > 0 || changes.removed_count > 0 || changes.updated_count > 0;
         let Some(work) = work else {
@@ -263,7 +265,7 @@ impl LibraryScan {
             if had_catalog_changes {
                 self.refresh_smart_collections().await;
             }
-            return Ok(());
+            return Ok(HashSet::new());
         };
         let defer_movie_collection_sync = self.lib.r#type == "movies"
             && library_option_bool(&self.opts, "ImportCollections", false);
@@ -283,7 +285,9 @@ impl LibraryScan {
             .media_cache
             .invalidate_media_read_cache()
             .await;
-        Ok(())
+        Ok(std::mem::take(
+            &mut lock_unpoisoned(&post.tracking).missing_parents,
+        ))
     }
 
     async fn refresh_smart_collections(&self) {
@@ -362,7 +366,6 @@ impl PostScan {
     async fn publish_phase1_metadata(&self) -> anyhow::Result<()> {
         self.release_scrape_guard();
         if self.metadata_updated.swap(false, Ordering::AcqRel) {
-            items::refresh_library_item_counts(&self.scan.state.db, self.scan.lib.id).await?;
             self.sync_collections().await;
             self.scan
                 .state
@@ -397,7 +400,7 @@ impl PostScan {
         self.release_scrape_guard();
         media_result?;
         if self.metadata_updated.swap(false, Ordering::AcqRel) {
-            items::refresh_library_item_counts(&state.db, self.scan.lib.id).await?;
+            state.media_cache.invalidate_media_read_cache().await;
         }
         self.sync_collections().await;
         if !scan_is_cancelled(cancel_rx)
@@ -553,9 +556,22 @@ impl PostScan {
         let known_sibling_sidecar = queued
             .sibling_sidecar_checked
             .then_some(queued.mediainfo_sidecar_path.as_deref());
+        let cloud =
+            super::with_mount_protection(&self.scan.protection, |guard| guard.clouddrive.clone());
+        let isolate = !source.is_remote()
+            && self.scan.extract_media_info
+            && Path::new(path).is_absolute()
+            && match cloud {
+                Some(service) => service.isolate_probe(path).await,
+                None => false,
+            };
         let outcome =
             emby_media::probe::resolve_media_probe(emby_media::probe::MediaProbeRequest {
-                intent: emby_media::probe::ProbeIntent::Scan,
+                intent: if isolate {
+                    emby_media::probe::ProbeIntent::IsolatedScan
+                } else {
+                    emby_media::probe::ProbeIntent::Scan
+                },
                 source: &source,
                 media_path: stored_row.path.as_deref().map(Path::new),
                 data_dir: &state.config.data_dir,
@@ -573,6 +589,18 @@ impl PostScan {
                 known_local_file_size: stored_row.size,
             })
             .await;
+        if let Some(parent) = super::recovery::missing_parent(
+            path,
+            source.is_remote(),
+            stored_row.strm_target().is_some(),
+            outcome.as_ref().err(),
+        ) && stored_row.path.as_deref() == Some(path)
+        {
+            let mut tracking = lock_unpoisoned(&self.tracking);
+            if tracking.missing_parents.len() < super::recovery::MAX_RECOVERY_DIRS {
+                tracking.missing_parents.insert(parent.to_owned());
+            }
+        }
         self.record_probe_outcome(queued.id, &queued.name, path, source.is_remote(), outcome)
             .await;
     }
@@ -602,8 +630,13 @@ impl PostScan {
             Ok(None) => {}
             Err(e) => {
                 if !is_remote && emby_media::probe::is_probe_timeout_error(&e) {
-                    let root = super::scan_root_for_path(&self.scan.library_paths, Path::new(path));
-                    super::record_mount_failure(&self.scan.protection, root);
+                    super::check_probe_mount(
+                        &self.scan.library_paths,
+                        Path::new(path),
+                        self.scan.delete_policy.sentinel.as_deref(),
+                        &self.scan.protection,
+                    )
+                    .await;
                 }
                 warn!("Probe failed for '{name}': {e}");
             }

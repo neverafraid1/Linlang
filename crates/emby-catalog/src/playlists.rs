@@ -112,17 +112,17 @@ impl Playlist<'_> {
         Ok(changed)
     }
 
-    pub async fn addition_keys(&self, ids: &[i64]) -> DbResult<(Vec<String>, HashSet<String>)> {
+    pub async fn addition_keys(&self, ids: &[i64]) -> DbResult<(Vec<i64>, HashSet<i64>)> {
         let pool = self.actor.service.db;
         let entries = playlists::get_items(pool, self.id).await?;
-        let existing = entries.into_iter().map(|entry| entry.data_key).collect();
+        let existing = entries.into_iter().map(|entry| entry.content_id).collect();
         let expanded =
             expand_playlist_item_ids(self.actor.service, self.actor.user_id, ids).await?;
-        let keys = emby_db::repo::items::user_data_keys_for_versions(pool, &expanded).await?;
+        let keys = emby_db::repo::items::content_ids_for_versions(pool, &expanded).await?;
         Ok((
             expanded
                 .iter()
-                .filter_map(|id| keys.get(id).cloned())
+                .filter_map(|id| keys.get(id).copied())
                 .collect(),
             existing,
         ))

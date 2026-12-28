@@ -253,7 +253,7 @@ async fn assert_playable(viewer: &Viewer<'_>, video: &Version, line: &str, forbi
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn test_cross_library_boxset_playback_and_subtitle_acl_isolation() {
     with_catalog(|c| async move {
         let (visible, visible_dir) = c.library("VisibleLib", "movies").await;
@@ -346,7 +346,7 @@ async fn test_cross_library_boxset_playback_and_subtitle_acl_isolation() {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn test_multipart_additional_parts_and_multiversion_ordering_stability() {
     with_catalog(|c| async move {
         let (library, dir) = c.library("Movies", "movies").await;
@@ -442,7 +442,7 @@ async fn assert_search(viewer: &Viewer<'_>, parent: i64, term: &str, expected: &
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn test_scoped_search_ancestors_acl_and_per_user_item_counts() {
     with_catalog(|c| async move {
         let (tv, tv_dir) = c.library("TvLib", "tvshows").await;
@@ -483,12 +483,6 @@ async fn test_scoped_search_ancestors_acl_and_per_user_item_counts() {
         rated.official_rating = Some("R".into());
         rated.tags = json!(["restricted-tag"]);
         let rated_id = items::insert(&c.pool, &rated).await.unwrap();
-        for library in [tv, movies] {
-            items::refresh_library_item_counts(&c.pool, library)
-                .await
-                .unwrap();
-        }
-
         let admin = c.admin().await;
         let tv_user = c.viewer("tv", &[tv], &[]).await;
         let movie_user = c.viewer("films", &[movies], &["restricted-tag"]).await;
@@ -577,7 +571,7 @@ fn weak_etag(response: &Response) -> String {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn test_http_gzip_and_etag_304_contract_on_json_and_binary_routes() {
     with_catalog(|mut c| async move {
         c.app.client = reqwest::Client::builder().no_gzip().build().unwrap();

@@ -1,4 +1,4 @@
-//! SeaORM Batch 2 Task 6 (`collections`, `smart_collections`, `external_lists`) PostgreSQL 18 integration regressions.
+//! SeaORM Batch 2 Task 6 (`collections`, `smart_collections`, `external_lists`) PostgreSQL 19 integration regressions.
 
 use crate::common::{empty_media_insert, insert_test_library, test_pool, unique_tmdb_id};
 use emby_db::repo::{
@@ -194,7 +194,7 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
         target_collection_id: None,
         show_missing_items: false,
         collection_type: "movies",
-        source_library_ids: &[library],
+        source_library_ids: Some(&[library]),
         pinned_item_ids: &[v2],
         max_items: None,
         auto_refresh_hours: 24,
@@ -283,21 +283,17 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
     assert!(after[1].id > id2);
     assert!(lists::get_item_by_id(&pool, id1).await.unwrap().is_none());
 
-    // Only the normalized index can match v2, and only JSON can match v3.
-    sqlx::query(
-        "INSERT INTO media_entity_provider_ids (entity_id, library_id, media_type, provider, external_id)
-         SELECT id, library_id, type, 'Tmdb', provider_ids->>'Tmdb'
-         FROM media_entities WHERE primary_version_id = $1",
+    // Both titles must match through the normalized bindings.
+    let bound: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM media_entity_provider_ids
+        WHERE library_id=$1 AND provider='tmdb' AND external_id=ANY($2)",
     )
-    .bind(v2)
-    .execute(&pool)
+    .bind(library)
+    .bind(vec![indexed.clone(), fallback.clone()])
+    .fetch_one(&pool)
     .await
     .unwrap();
-    sqlx::query("UPDATE media_entities SET provider_ids = '{}' WHERE primary_version_id = $1")
-        .bind(v2)
-        .execute(&pool)
-        .await
-        .unwrap();
+    assert_eq!(bound, 2);
     let stubs = lists::list_item_stubs(&pool, list.id).await.unwrap();
     let matches =
         lists::match_items_to_local_targets(&pool, &stubs, &[library], VisibilityPolicy::default())
@@ -320,9 +316,7 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
             .unwrap();
     assert_eq!(pins.len(), 1);
     assert_eq!(pins[0].version_id, v2);
-
-    // While sync waits on the list it must not hold the collection lock
-    // required by an administrator who already owns the list.
+    // Every action locks the collection before the list.
     let mut barrier = pool.begin().await.unwrap();
     let pid: i32 =
         sqlx::query_scalar("SELECT pg_backend_pid() FROM external_lists WHERE id=$1 FOR UPDATE")
@@ -347,11 +341,16 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
                 .await
                 .unwrap();
             assert!(sql.contains("external_lists"), "{sql}");
-            sqlx::query("SELECT id FROM collections WHERE id=$1 FOR UPDATE NOWAIT")
-                .bind(target)
-                .fetch_one(&mut *barrier)
-                .await
-                .unwrap();
+            let unlocked =
+                sqlx::query("SELECT id FROM collections WHERE id=$1 FOR UPDATE SKIP LOCKED")
+                    .bind(target)
+                    .fetch_optional(&mut *barrier)
+                    .await
+                    .unwrap();
+            assert!(
+                unlocked.is_none(),
+                "sync must lock the collection before the list"
+            );
             barrier.commit().await.unwrap();
         }
     );
@@ -440,23 +439,16 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
         output_mode: input.output_mode,
         show_missing_items: false,
         collection_type: input.collection_type,
-        source_library_ids: &[library],
+        source_library_ids: Some(&[library]),
         pinned_item_ids: &[],
         max_items: None,
         auto_refresh_hours: 24,
         enabled: true,
     };
-    let reset = lists::update_and_reset_if_source_changed(
-        &pool,
-        &synced,
-        &update,
-        None,
-        false,
-        |_| unreachable!(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let reset = lists::update_and_reset_if_source_changed(&pool, &synced, &update, None, false)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(reset.last_sync_status, "pending");
     assert!(reset.last_synced_at.is_none());
     assert_eq!((reset.total_entries, reset.matched_entries), (0, 0));
@@ -477,14 +469,21 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE external_lists SET target_library_id=$2 WHERE id=$1")
+    let invalid = sqlx::query("UPDATE external_lists SET target_library_id=$2 WHERE id=$1")
         .bind(list.id)
         .bind(library)
         .execute(&pool)
         .await
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(
+        invalid
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("23514")
+    );
     assert!(matches!(
-        lists::delete_with_targets(&pool, list.id, true).await,
+        lists::set_targets(&pool, list.id, Some(library), Some(target)).await,
         Err(emby_db::DbError::Conflict(_))
     ));
     assert!(
@@ -499,11 +498,6 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
             .unwrap()
             .is_some()
     );
-    sqlx::query("UPDATE external_lists SET target_library_id=NULL WHERE id=$1")
-        .bind(list.id)
-        .execute(&pool)
-        .await
-        .unwrap();
     let deleted = lists::delete_with_targets(&pool, list.id, true)
         .await
         .unwrap()
@@ -523,7 +517,7 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
     users::delete(&pool, user).await.unwrap();
 }
 
-// Exercise both lock orders against live PG18 backends. A blocked statement,
+// Exercise both lock orders against live PG19 backends. A blocked statement,
 // not elapsed time, determines when to release each barrier.
 async fn check_target_lock_order(pool: &PgPool, list: i64, library: i64) -> anyhow::Result<()> {
     use crate::common::wait_for_blocked_query;
@@ -608,7 +602,7 @@ async fn check_library_ownership(
     pool: &PgPool,
     template: &lists::NewExternalList<'_>,
 ) -> anyhow::Result<()> {
-    use emby_core::virtual_library::{VirtualLibraryConfig, VirtualLibraryMode};
+    use emby_core::virtual_library::VirtualLibraryConfig;
     use emby_db::{
         DbError,
         repo::smart_collections::{CollectionDestination, CollectionRule},
@@ -620,10 +614,11 @@ async fn check_library_ownership(
         enabled: false,
         ..template.clone()
     };
-    let result = lists::insert_with_library(pool, &input, |_| {
-        Err(DbError::ValidationError("reject".into()))
-    })
-    .await;
+    let invalid = lists::NewExternalList {
+        pinned_item_ids: &[-1],
+        ..input.clone()
+    };
+    let result = lists::insert_with_library(pool, &invalid).await;
     assert!(matches!(result, Err(DbError::ValidationError(_))));
     assert!(
         !lists::get_all(pool)
@@ -634,22 +629,19 @@ async fn check_library_ownership(
 
     let other = lists::insert(pool, &input).await?;
     let physical = insert_test_library(pool, &name, "movies").await;
-    check_target_lock_order(pool, other.id, physical).await?;
-
-    let (owner, target) = lists::insert_with_library(pool, &input, |id| {
-        let mut options = json!({});
-        VirtualLibraryConfig::write_into_library_options(
-            &mut options,
-            &VirtualLibraryConfig {
-                mode: VirtualLibraryMode::ExternalList,
-                external_list_id: Some(id),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        Ok(options)
-    })
+    assert!(matches!(
+        lists::set_targets(pool, other.id, Some(physical), None).await,
+        Err(DbError::Conflict(_))
+    ));
+    let available: i64 = sqlx::query_scalar(
+        "INSERT INTO libraries(name,type,kind) VALUES ($1,'movies','external') RETURNING id",
+    )
+    .bind(format!("available-{name}"))
+    .fetch_one(pool)
     .await?;
+    check_target_lock_order(pool, other.id, available).await?;
+
+    let (owner, target) = lists::insert_with_library(pool, &input).await?;
     assert!(matches!(
         lists::rename_library(pool, owner.id, physical, "foreign").await,
         Err(DbError::Conflict(_))
@@ -660,13 +652,24 @@ async fn check_library_ownership(
         libraries::get_by_id(pool, target).await?.unwrap().name,
         "renamed"
     );
-    lists::set_targets(pool, owner.id, None, None).await?;
-    // The valid configuration alone still points at an existing list.
     assert!(matches!(
-        libraries::delete(pool, target).await,
-        Err(DbError::ValidationError(_))
+        lists::set_targets(pool, other.id, Some(target), None).await,
+        Err(DbError::Conflict(_))
     ));
-    lists::set_targets(pool, owner.id, Some(target), None).await?;
+    let duplicate = sqlx::query("UPDATE external_lists SET target_library_id=$2 WHERE id=$1")
+        .bind(other.id)
+        .bind(target)
+        .execute(pool)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        duplicate
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("23505")
+    );
+    lists::set_targets(pool, owner.id, None, None).await?;
     lists::set_targets(pool, other.id, Some(target), None).await?;
     let removed = lists::delete_with_targets(pool, owner.id, true)
         .await?
@@ -685,6 +688,7 @@ async fn check_library_ownership(
     ));
     lists::delete(pool, other.id).await?;
     libraries::delete(pool, target).await?;
+    libraries::delete(pool, physical).await?;
 
     let mut options = json!({});
     VirtualLibraryConfig::write_into_library_options(

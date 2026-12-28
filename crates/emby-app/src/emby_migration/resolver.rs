@@ -2,7 +2,7 @@
 //!
 //! Used consistently across collections, user watch/favorite state, and user
 //! playlists. Returns [`ResolvedMediaRef`] so database transactions always
-//! resolve live `user_data_key` values under Linlang's strict lock hierarchy
+//! resolve live `content_id` values under Linlang's strict lock hierarchy
 //! (Tier 1d advisory -> Tier 2a versions -> Tier 2c entities -> Tier 3 state).
 
 use std::collections::{HashMap, HashSet};
@@ -76,14 +76,14 @@ pub(super) async fn ensure_series_providers(
 }
 
 /// A unique selection guarantees that all eligible versions share this key.
-fn select_local<'a>(
-    candidates: impl Iterator<Item = (i64, Option<i64>, &'a str)>,
+fn select_local(
+    candidates: impl Iterator<Item = (i64, Option<i64>, i64)>,
     preferred_libraries: &HashSet<i64>,
-) -> Option<(i64, String)> {
+) -> Option<(i64, i64)> {
     let mut candidates = candidates.peekable();
     let key = candidates.peek()?.2;
     match select_unambiguous_candidate(candidates, Some(preferred_libraries)) {
-        CandidateSelection::Unique(id) => Some((id, key.to_owned())),
+        CandidateSelection::Unique(id) => Some((id, key)),
         CandidateSelection::Empty | CandidateSelection::Ambiguous => None,
     }
 }
@@ -93,7 +93,7 @@ fn pick_unambiguous_candidate(
     expected_type: &str,
     source_providers: &Value,
     preferred_libraries: &HashSet<i64>,
-) -> Option<(i64, String)> {
+) -> Option<(i64, i64)> {
     let expected_pairs = trusted_provider_pairs_from_json(source_providers);
     let filtered = candidates
         .iter()
@@ -101,7 +101,7 @@ fn pick_unambiguous_candidate(
             c.media_type.eq_ignore_ascii_case(expected_type)
                 && !has_trusted_provider_conflict(&expected_pairs, &c.provider_ids)
         })
-        .map(|c| (c.version_id, Some(c.library_id), c.user_data_key.as_str()));
+        .map(|c| (c.version_id, Some(c.library_id), c.content_id));
     select_local(filtered, preferred_libraries)
 }
 
@@ -110,7 +110,7 @@ fn pick_unambiguous_tv_child(
     source_series_pairs: &[(String, String)],
     source_child_providers: &Value,
     preferred_libraries: &HashSet<i64>,
-) -> Option<(i64, String)> {
+) -> Option<(i64, i64)> {
     let child_pairs = trusted_provider_pairs_from_json(source_child_providers);
     let filtered = candidates
         .iter()
@@ -119,7 +119,7 @@ fn pick_unambiguous_tv_child(
             !has_trusted_provider_conflict(source_series_pairs, &c.series_provider_ids)
                 && !has_trusted_provider_conflict(&child_pairs, &c.provider_ids)
         })
-        .map(|c| (c.version_id, Some(c.library_id), c.user_data_key.as_str()));
+        .map(|c| (c.version_id, Some(c.library_id), c.content_id));
     select_local(filtered, preferred_libraries)
 }
 
@@ -209,7 +209,7 @@ impl SourceMediaDescriptor {
 
 enum Selection {
     Cached(i64),
-    Matched(i64, String),
+    Matched(i64, i64),
     Absent,
     Rejected,
 }
@@ -234,7 +234,7 @@ impl Selection {
             Self::Rejected => return None,
             Self::Cached(id) => targets.get(&id)?,
             // Reject a move between candidate selection and the bulk snapshot.
-            Self::Matched(id, key) => targets.get(&id).filter(|t| t.user_data_key == key)?,
+            Self::Matched(id, key) => targets.get(&id).filter(|t| t.content_id == key)?,
         };
         Some(ResolvedMediaRef::local_target(
             target.clone(),
@@ -498,7 +498,7 @@ mod tests {
                 entity_id: 201,
                 library_id: lib_a,
                 media_type: "Movie".into(),
-                user_data_key: "movie:tmdb:100".into(),
+                content_id: 100,
                 provider_ids: json!({ "Tmdb": "100" }),
             },
             MigrationMediaCandidate {
@@ -506,7 +506,7 @@ mod tests {
                 entity_id: 202,
                 library_id: lib_b,
                 media_type: "Movie".into(),
-                user_data_key: "movie:tmdb:200".into(),
+                content_id: 200,
                 provider_ids: json!({ "Tmdb": "200" }),
             },
         ];
@@ -515,7 +515,7 @@ mod tests {
         // Source provider Tmdb=100 conflicts with v2 (Tmdb=200), uniquely selects v1
         assert_eq!(
             pick_unambiguous_candidate(&cands, "Movie", &json!({ "Tmdb": "100" }), &HashSet::new()),
-            Some((v1, "movie:tmdb:100".into()))
+            Some((v1, 100))
         );
         // Same canonical key across two libraries prefers migrated library
         let same_udk = vec![
@@ -524,7 +524,7 @@ mod tests {
                 entity_id: 203,
                 library_id: lib_a,
                 media_type: "Movie".into(),
-                user_data_key: "movie:tmdb:100".into(),
+                content_id: 100,
                 provider_ids: json!({ "Tmdb": "100" }),
             },
             MigrationMediaCandidate {
@@ -532,7 +532,7 @@ mod tests {
                 entity_id: 204,
                 library_id: lib_b,
                 media_type: "Movie".into(),
-                user_data_key: "movie:tmdb:100".into(),
+                content_id: 100,
                 provider_ids: json!({ "Tmdb": "100" }),
             },
         ];
@@ -543,7 +543,7 @@ mod tests {
                 &json!({ "Tmdb": "100" }),
                 &HashSet::from([lib_b])
             ),
-            Some((v2, "movie:tmdb:100".into()))
+            Some((v2, 100))
         );
     }
 
@@ -562,7 +562,7 @@ mod tests {
                 entity_id: 205,
                 library_id: lib_a,
                 media_type: "Movie".into(),
-                user_data_key: "movie:tmdb:100".into(),
+                content_id: 100,
                 provider_ids: json!({ "Imdb": "tt0111161", "Tmdb": "100" }),
             },
             MigrationMediaCandidate {
@@ -570,7 +570,7 @@ mod tests {
                 entity_id: 206,
                 library_id: lib_b,
                 media_type: "Movie".into(),
-                user_data_key: "movie:tmdb:200".into(),
+                content_id: 200,
                 provider_ids: json!({ "Imdb": "tt0111161", "Tmdb": "200" }),
             },
         ];

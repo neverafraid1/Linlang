@@ -1,8 +1,8 @@
-//! PG18 regression tests for:
+//! PG19 regression tests for:
 //! 1. Unified `search_text` superset & `enable_chinese_search` toggle parity
 //!    (Traditional/Simplified/Pinyin/1-character titles/raw-SQL fallback/no path matching).
 //! 2. Trigger-maintained `media_versions.has_subtitles` across all stream mutation paths.
-//! 3. PG18 planner verification for pruned & partialized indexes (and 0 GIN on `media_versions`).
+//! 3. PG19 planner verification for pruned & partialized indexes (and 0 GIN on `media_versions`).
 //! 4. Short and mixed-length search branches across items, people, taxonomy and collections.
 //! 5. Home, TV browse and person-credit page plans against an analyzed catalog.
 
@@ -84,7 +84,7 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
     let path_only_token = format!("RawPathOnlyToken{suffix}");
 
     // 1. Seed movies via standard repo insert (populates unified search_text)
-    let trad_movie_id = emby_db::repo::items::insert(
+    emby_db::repo::items::insert(
         &pool,
         &movie_insert(
             lib_id,
@@ -96,9 +96,6 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
     )
     .await
     .unwrap();
-    emby_db::repo::people::materialize_item_credits(&pool, trad_movie_id)
-        .await
-        .unwrap();
 
     for (title, fname) in [
         ("流浪地球", "earth.mkv"),
@@ -125,7 +122,7 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
     // Seed Greek uppercase person (`ΝΙΚΟΣ`) to verify Rust vs PG libc LOWER() final-sigma parity
     let greek_actor_key = format!("tmdb:greek-{suffix}");
     let greek_actor_name = format!("ΝΙΚΟΣ {suffix}");
-    let greek_movie_id = emby_db::repo::items::insert(
+    emby_db::repo::items::insert(
         &pool,
         &movie_insert(
             lib_id,
@@ -137,9 +134,6 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
     )
     .await
     .unwrap();
-    emby_db::repo::people::materialize_item_credits(&pool, greek_movie_id)
-        .await
-        .unwrap();
 
     // Seed an Episode whose path contains the path-only token (must NOT match SearchTerm)
     emby_db::repo::items::insert(
@@ -162,7 +156,7 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
     // 2. Raw SQL insert omitting `search_text` -> PG BEFORE INSERT trigger must populate fallback
     let raw_movie_name = format!("RawSqlMovie{suffix}");
     let raw_ent_id: i64 = sqlx::query_scalar(
-        "INSERT INTO media_entities (library_id, name, type, is_folder) VALUES ($1, $2, 'Movie', FALSE) RETURNING id",
+        "WITH c AS (INSERT INTO content_identities(type) VALUES ('Movie') RETURNING id) INSERT INTO media_entities (library_id, name, type, is_folder, content_id) SELECT $1,$2,'Movie',FALSE,id FROM c RETURNING id",
     )
     .bind(lib_id)
     .bind(&raw_movie_name)
@@ -178,7 +172,7 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO media_versions (entity_id, presentation_id, library_id, path, entity_type) VALUES ($1, $2, $3, $4, 'Movie')",
+        "INSERT INTO media_versions (entity_id, presentation_id, library_id, path) VALUES ($1, $2, $3, $4)",
     )
     .bind(raw_ent_id)
     .bind(raw_pres_id)
@@ -198,10 +192,10 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO person_credits (entity_id, library_id, identity_key, name, role, person_type, sort_order) VALUES ($1, $2, $3, $4, 'Lead', 'Actor', 0)",
+        "INSERT INTO person_credits (entity_id, ordinal, person_id, credited_name, role, person_type)
+         SELECT $1,0,id,$3,'Lead','Actor' FROM people WHERE identity_key=$2",
     )
     .bind(raw_ent_id)
-    .bind(lib_id)
     .bind(&raw_actor_key)
     .bind(&raw_actor_name)
     .execute(&pool)
@@ -565,7 +559,7 @@ fn sorted_names(names: impl Iterator<Item = String>) -> Vec<String> {
 
 #[tokio::test]
 #[ignore]
-async fn test_pg18_short_search_across_repositories() {
+async fn test_pg19_short_search_across_repositories() {
     use emby_db::repo::{collections, libraries, people, taxonomy};
 
     let _app = TestApp::spawn().await;
@@ -584,7 +578,7 @@ async fn test_pg18_short_search_across_repositories() {
     let mut collection_ids = Vec::new();
     for (i, name) in ["D", "D.", "谍影", "龙", "龍", "X"].into_iter().enumerate() {
         let key = format!("short-search-{suffix}-{i}");
-        let id = items::insert(
+        items::insert(
             &pool,
             &movie_insert(
                 library_id,
@@ -596,7 +590,6 @@ async fn test_pg18_short_search_across_repositories() {
         )
         .await
         .unwrap();
-        people::materialize_item_credits(&pool, id).await.unwrap();
         collection_ids.push(collections::insert(&pool, name, None, false).await.unwrap());
     }
 
@@ -715,7 +708,7 @@ async fn test_pg18_short_search_across_repositories() {
         assert_eq!(statements.len(), 4, "{case}: {statements:#?}");
         let mut items_sql_count = 0_usize;
         for sql in statements {
-            let is_items_sql = sql.contains("media_items.primary_version_id");
+            let is_items_sql = sql.contains("\"catalog_entries\" AS \"media_items\"");
             // Each indexed branch calls the function on both the column and the term.
             assert_eq!(
                 sql.matches("linlang_search_bigrams(").count(),
@@ -879,12 +872,16 @@ async fn test_has_subtitles_trigger_sync_and_filter() {
     assert!(fetch_ids(true).await.is_empty());
     assert_eq!(fetch_ids(false).await, both);
 
-    // 5. Malformed non-array JSONB must not raise a trigger error and must yield has_subtitles = FALSE
-    sqlx::query("UPDATE media_versions SET media_streams = '{}'::jsonb WHERE id = $1")
+    // A malformed document must be rejected without damaging the generated flag.
+    let error = sqlx::query("UPDATE media_versions SET media_streams = '{}'::jsonb WHERE id = $1")
         .bind(movie_a)
         .execute(&pool)
         .await
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(
+        error.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("23514")
+    );
     let flag: bool = sqlx::query_scalar("SELECT has_subtitles FROM media_versions WHERE id = $1")
         .bind(movie_a)
         .fetch_one(&pool)
@@ -910,7 +907,7 @@ async fn assert_catalog_search_plans(
         items::query_items(pool, &query).await.unwrap();
         let sql: String = sqlx::query_scalar(
             "SELECT statement FROM pg_prepared_statements
-             WHERE statement LIKE 'SELECT COUNT(*) FROM \"media_entities\" AS \"media_items\" %'",
+             WHERE statement LIKE 'SELECT COUNT(*) FROM \"catalog_entries\" AS \"media_items\" %'",
         )
         .fetch_one(pool)
         .await
@@ -938,7 +935,7 @@ async fn assert_catalog_search_plans(
 
 #[tokio::test]
 #[ignore]
-async fn test_pg18_planner_uses_pruned_partial_indexes() {
+async fn test_pg19_planner_uses_pruned_partial_indexes() {
     with_isolated_planner_db(|pool, capture| async move {
     let suffix = Uuid::new_v4().simple().to_string();
 
@@ -1010,38 +1007,37 @@ async fn test_pg18_planner_uses_pruned_partial_indexes() {
     )
     .await
     .unwrap();
-    emby_db::repo::people::materialize_item_credits(&pool, movie_id)
-        .await
-        .unwrap();
     sqlx::query("ANALYZE media_entities, media_versions, people")
         .execute(&pool)
         .await
         .unwrap();
 
-    // 2. Assert PG18 planner naturally selects each retained & partialized index
+    // 2. Assert PG19 planner naturally selects each retained & partialized index
     //    (seed 500 non-matching filler rows inside a rolled-back transaction so
     //    selectivity mirrors real libraries rather than a 60-row table).
     let mut tx = pool.begin().await.unwrap();
     sqlx::query(
-        r#"WITH filler AS (
-               SELECT
+        r#"WITH c AS (
+             INSERT INTO content_identities(type) SELECT 'Movie' FROM generate_series(1,2000) RETURNING id
+           ), filler AS (
+               SELECT id AS cid,
                    nextval(pg_get_serial_sequence('public.media_entities', 'id')) AS eid,
                    nextval(pg_get_serial_sequence('public.media_presentations', 'id')) AS pid,
                    nextval('public.emby_public_media_id_seq') AS vid,
-                   i
-               FROM generate_series(1, 2000) AS g(i)
+                   row_number() OVER () AS i
+               FROM c
            ),
            ins_e AS (
-               INSERT INTO media_entities (id, library_id, name, type, is_folder, genres, tags, search_text)
-               SELECT eid, $1, 'Filler Unrelated ' || i, 'Movie', FALSE, '["Documentary"]'::jsonb, '[]'::jsonb, 'filler unrelated ' || i
+               INSERT INTO media_entities (content_id,id, library_id, name, type, is_folder, genres, tags, search_text)
+               SELECT cid,eid, $1, 'Filler Unrelated ' || i, 'Movie', FALSE, '["Documentary"]'::jsonb, '[]'::jsonb, 'filler unrelated ' || i
                FROM filler
            ),
            ins_p AS (
                INSERT INTO media_presentations (id, entity_id, library_id)
                SELECT pid, eid, $1 FROM filler
            )
-           INSERT INTO media_versions (id, entity_id, presentation_id, library_id, path, entity_type)
-           SELECT vid, eid, pid, $1, '/tmp/filler_' || $2 || '_' || i || '.mkv', 'Movie'
+           INSERT INTO media_versions (id, entity_id, presentation_id, library_id, path)
+           SELECT vid, eid, pid, $1, '/tmp/filler_' || $2 || '_' || i || '.mkv'
            FROM filler"#,
     )
     .bind(lib_id)
@@ -1188,8 +1184,8 @@ async fn test_pg18_planner_uses_pruned_partial_indexes() {
         .await
         .unwrap();
     assert!(
-        p_subs.contains("media_versions_has_subtitles_idx"),
-        "expected partial media_versions_has_subtitles_idx under generic prepared plan, got:\n{p_subs}"
+        p_subs.contains("media_versions_subtitles_idx"),
+        "expected partial media_versions_subtitles_idx under generic prepared plan, got:\n{p_subs}"
     );
 
     // Replay the actual production page with the original parameter placeholders.
@@ -1215,7 +1211,7 @@ async fn test_pg18_planner_uses_pruned_partial_indexes() {
     .unwrap();
     assert_eq!(statements.len(), 1, "{statements:#?}");
     let sql = &statements[0];
-    assert!(sql.contains("version.has_subtitles = TRUE"), "{sql}");
+    assert!(sql.contains("\"version\".\"has_subtitles\" = TRUE"), "{sql}");
     let plan = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "EXPLAIN (GENERIC_PLAN, COSTS OFF) {sql}"
     )))
@@ -1227,20 +1223,20 @@ async fn test_pg18_planner_uses_pruned_partial_indexes() {
     .collect::<Vec<_>>()
     .join("\n");
     assert!(
-        plan.contains("media_versions_has_subtitles_idx"),
+        plan.contains("media_versions_subtitles_idx"),
         "expected subtitle index for query_items under a generic plan:\n{sql}\n{plan}"
     );
     // Also verify the index key leads with entity_id (not library_id) so cross-library
     // and entity-joined queries never skip-scan library_id.
     let sub_idx_def: String = sqlx::query_scalar(
-        "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'media_versions_has_subtitles_idx'",
+        "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'media_versions_subtitles_idx'",
     )
     .fetch_one(&mut *tx)
     .await
     .unwrap();
     assert!(
         sub_idx_def.contains("USING btree (entity_id, id)"),
-        "media_versions_has_subtitles_idx must lead with (entity_id, id), got: {sub_idx_def}"
+        "media_versions_subtitles_idx must lead with (entity_id, id), got: {sub_idx_def}"
     );
 
     // Verify counts.rs inclusive tag query matches the partial tags GIN index
@@ -1266,8 +1262,7 @@ async fn test_pg18_planner_uses_pruned_partial_indexes() {
     .await;
 }
 
-// Finish each level before inserting its children. The hierarchy points at
-// public version IDs, which the primary-version trigger publishes on the entity.
+// Give each fixture item a representative version.
 async fn add_plan_versions(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, libraries: &[i64]) {
     sqlx::query(
         r#"WITH added AS (
@@ -1293,68 +1288,49 @@ async fn seed_core_plan_media(
     prefix: &str,
 ) {
     let [movies, archive, tv] = *libraries;
-    // Each actor has one credit in each movie library. Let the production
-    // trigger populate person_credits from the cast, including the library ID.
     sqlx::query(
-        r#"INSERT INTO media_entities (library_id, type, name, sort_name, date_created, people)
-           SELECT CASE WHEN i % 2 = 0 THEN $1 ELSE $2 END, 'Movie', 'Movie ' || i, 'movie ' || i,
-                  now() - i * interval '1 hour',
-                  jsonb_build_array(jsonb_build_object(
-                      'Id', $3::text || ((i + 1) / 2), 'Name', 'Actor ' || ((i + 1) / 2),
-                      'Type', 'Actor'))
-           FROM generate_series(1, 4000) AS g(i)"#,
+        "INSERT INTO people(identity_key,name)
+        SELECT $1::text||i,'Actor '||i FROM generate_series(1,2000) g(i)",
     )
-    .bind(movies)
-    .bind(archive)
     .bind(prefix)
     .execute(&mut **tx)
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO people (identity_key, name)
-         SELECT identity_key, name FROM person_credits WHERE library_id = $1",
-    )
-    .bind(movies)
-    .execute(&mut **tx)
-    .await
-    .unwrap();
+        "WITH c AS (
+             INSERT INTO content_identities(type) SELECT 'Movie' FROM generate_series(1,4000) RETURNING id
+         ), numbered AS (
+             SELECT id, row_number() OVER () AS i FROM c
+         ), movies AS (
+             INSERT INTO media_entities (library_id,type,name,sort_name,date_created,content_id)
+             SELECT CASE WHEN i%2=0 THEN $1::bigint ELSE $2::bigint END,'Movie','Movie '||i,
+                    'movie '||i, now()-i*interval '1 hour',id FROM numbered RETURNING id,name
+         )
+         INSERT INTO person_credits (entity_id,ordinal,person_id,credited_name,person_type)
+         SELECT m.id,0,p.id,p.name,'Actor' FROM movies m JOIN people p
+           ON p.identity_key=$3::text||((split_part(m.name,' ',2)::int+1)/2)",
+    ).bind(movies).bind(archive).bind(prefix).execute(&mut **tx).await.unwrap();
     sqlx::query(
-        "INSERT INTO media_entities (library_id, type, name, is_folder)
-         SELECT $1, 'Series', 'Show ' || i, TRUE FROM generate_series(1, 100) AS g(i)",
-    )
-    .bind(tv)
-    .execute(&mut **tx)
-    .await
-    .unwrap();
+        "WITH c AS (
+            INSERT INTO content_identities(type) SELECT 'Series' FROM generate_series(1,100) RETURNING id
+         ) INSERT INTO media_entities (library_id,type,name,is_folder,content_id)
+           SELECT $1,'Series','Show '||id,TRUE,id FROM c",
+    ).bind(tv).execute(&mut **tx).await.unwrap();
+    for (kind, parent, n) in [("Season", "Series", 2), ("Episode", "Season", 10)] {
+        sqlx::query(
+            "WITH children AS MATERIALIZED (
+                 SELECT e.id, e.name, i, row_number() OVER () AS k
+                   FROM media_entities e CROSS JOIN generate_series(1,$3) AS g(i)
+                  WHERE e.library_id=$1 AND e.type=$2
+             ), c AS (
+                 INSERT INTO content_identities(type) SELECT $4 FROM children RETURNING id
+             )
+             INSERT INTO media_entities (library_id, type, name, is_folder, tv_parent_id,tv_parent_type,index_number,content_id)
+             SELECT $1,$4,x.name||' '||$4||' '||x.i,($4='Season'),x.id,$2,x.i,y.id
+             FROM children x JOIN (SELECT id,row_number() OVER () AS k FROM c) y USING (k)",
+        ).bind(tv).bind(parent).bind(n).bind(kind).execute(&mut **tx).await.unwrap();
+    }
     add_plan_versions(tx, libraries).await;
-    sqlx::query(
-        r#"INSERT INTO media_entities
-               (library_id, type, name, is_folder, parent_id, series_id, index_number)
-           SELECT $1, 'Season', s.name || ' S' || i, TRUE,
-                  s.primary_version_id, s.primary_version_id, i
-           FROM media_entities s CROSS JOIN generate_series(1, 2) AS g(i)
-           WHERE s.library_id = $1 AND s.type = 'Series'"#,
-    )
-    .bind(tv)
-    .execute(&mut **tx)
-    .await
-    .unwrap();
-    add_plan_versions(tx, &[tv]).await;
-    // Leave one episode per season reachable only through the parent fallback.
-    sqlx::query(
-        r#"INSERT INTO media_entities
-               (library_id, type, name, parent_id, series_id, season_id,
-                parent_index_number, index_number)
-           SELECT $1, 'Episode', s.name || ' E' || i, s.primary_version_id, s.series_id,
-                  CASE WHEN i > 1 THEN s.primary_version_id END, s.index_number, i
-           FROM media_entities s CROSS JOIN generate_series(1, 10) AS g(i)
-           WHERE s.library_id = $1 AND s.type = 'Season'"#,
-    )
-    .bind(tv)
-    .execute(&mut **tx)
-    .await
-    .unwrap();
-    add_plan_versions(tx, &[tv]).await;
 }
 
 async fn seed_plan_history(
@@ -1373,13 +1349,13 @@ async fn seed_plan_history(
     // Only 24 of each user's 160 entries are visible, unfinished movies.
     sqlx::query(
         r#"WITH history AS (
-               SELECT user_data_key, row_number() OVER (ORDER BY id) AS n
+               SELECT content_id, row_number() OVER (ORDER BY id) AS n
                FROM media_entities WHERE library_id = $2 ORDER BY id LIMIT 160
            )
            INSERT INTO user_item_data
-               (user_id, data_key, last_played_date, playback_position_ticks,
+               (user_id, content_id, last_played_date, playback_position_ticks,
                 played, hide_from_resume)
-           SELECT u.id, h.user_data_key, now() - h.n * interval '1 hour',
+           SELECT u.id, h.content_id, now() - h.n * interval '1 hour',
                   CASE WHEN h.n <= 28 THEN 1200000000 ELSE 0 END, h.n > 28, h.n <= 4
            FROM unnest($1::uuid[]) AS u(id) CROSS JOIN history h"#,
     )
@@ -1424,11 +1400,11 @@ fn assert_core_page_plan(
             && node["Actual Loops"].as_f64().is_some_and(|n| n > 0.0)
             && alias != Some("sort_user_data")
         {
-            if index == "person_credits_identity_library_idx" {
+            if index == "credits_by_person" {
                 let cond = node["Index Cond"].as_str().unwrap_or_default();
                 assert!(
-                    cond.contains("identity_key") && cond.contains("library_id"),
-                    "{case} expected credits indexed by identity and library\n{plan:#}"
+                    cond.contains("person_id"),
+                    "{case} expected credits indexed by person ID\n{plan:#}"
                 );
             }
             used.push(index);
@@ -1453,7 +1429,7 @@ fn assert_core_page_plan(
 
 #[tokio::test]
 #[ignore]
-async fn test_pg18_core_home_and_credits_explain_plans() {
+async fn test_pg19_core_home_and_credits_explain_plans() {
     use emby_db::repo::{people, playstate, taxonomy};
     use sqlx::Row;
 
@@ -1479,7 +1455,7 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
     let user = users[0];
     let visible = vec![movies, tv];
     let (series, season): (i64, i64) = sqlx::query_as(
-        "SELECT series_id, primary_version_id FROM media_entities
+        "SELECT series_id, primary_version_id FROM catalog_entries
          WHERE library_id = $1 AND type = 'Season' LIMIT 1",
     )
     .bind(tv)
@@ -1514,7 +1490,7 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
             $call.await.unwrap();
             let statements: Vec<String> = sqlx::query_scalar(
                 "SELECT statement FROM pg_prepared_statements
-                 WHERE (statement LIKE '%media_entities%' OR statement LIKE '%person_credits%')
+                 WHERE (statement LIKE '%media_entities%' OR statement LIKE '%person_credits%' OR statement LIKE '%catalog_entries%')
                    AND statement NOT LIKE '%pg_prepared_statements%'",
             )
             .fetch_all(&capture)
@@ -1578,7 +1554,7 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
         20,
         &[
             &["user_item_data_pkey"],
-            &["idx_media_entities_user_data_key"]
+            &["media_entities_content_idx"]
         ],
     );
     check_page!(
@@ -1600,11 +1576,11 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
         20,
         &[
             &["idx_user_item_data_resume_page"],
-            &["idx_media_entities_user_data_key"],
+            &["media_entities_content_idx"],
         ],
     );
 
-    let credit_index: &[&[&str]] = &[&["person_credits_identity_library_idx"]];
+    let credit_index: &[&[&str]] = &[&["credits_by_person"]];
     let person_ids = vec![format!("{prefix}1024")];
     let by_person = ItemQuery {
         person_ids: Some(person_ids.clone()),
@@ -1613,7 +1589,7 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
     check_page!(
         "Items PersonIds",
         items::query_items(&capture, &by_person),
-        [movies, &person_ids, movies, 20_i64, 0_i64],
+        [movies, &person_ids, 20_i64, 0_i64],
         1,
         credit_index,
     );
@@ -1721,28 +1697,21 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
     check_page!(
         "Show seasons",
         items::query_items(&capture, &seasons),
-        [&visible, series, "Season", 20_i64, 0_i64],
+        [&visible, series, "Series", "Season", 20_i64, 0_i64],
         2,
-        &[&["media_entities_series_idx"]],
+        &[&["media_entities_tv_idx"]],
     );
     let episodes = ItemQuery {
         season_id: Some(season),
         item_type: Some("Episode".into()),
         ..browse
     };
-    // SeasonId also matches episodes linked only by parent_id.
     check_page!(
         "Season episodes",
         items::query_items(&capture, &episodes),
-        [&visible, season, season, 20_i64, 0_i64],
+        [&visible, season, "Season", 20_i64, 0_i64],
         10,
-        &[
-            &[
-                "media_entities_season_idx",
-                "media_entities_episode_season_created_idx"
-            ],
-            &["media_entities_parent_idx"],
-        ],
+        &[&["media_entities_tv_idx"]],
     );
 
     tx.rollback().await.unwrap();
@@ -1753,7 +1722,7 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
                UNION ALL SELECT 1 FROM media_entities WHERE library_id = ANY($1)
                UNION ALL SELECT 1 FROM media_presentations WHERE library_id = ANY($1)
                UNION ALL SELECT 1 FROM media_versions WHERE library_id = ANY($1)
-               UNION ALL SELECT 1 FROM person_credits WHERE library_id = ANY($1)
+               UNION ALL SELECT 1 FROM person_credits c JOIN people p ON p.id=c.person_id WHERE p.identity_key LIKE $3
                UNION ALL SELECT 1 FROM users WHERE id = ANY($2)
                UNION ALL SELECT 1 FROM user_item_data WHERE user_id = ANY($2)
                UNION ALL SELECT 1 FROM people WHERE identity_key LIKE $3
@@ -1792,7 +1761,7 @@ fn collect_explain_json_nodes_and_indexes(plan: &serde_json::Value) -> (Vec<Stri
 
 #[tokio::test]
 #[ignore]
-async fn test_pg18_catalog_cjk_unigram_index_and_single_pass_count() {
+async fn test_pg19_catalog_cjk_unigram_index_and_single_pass_count() {
     with_isolated_planner_db(|pool, capture| async move {
         let suffix = Uuid::new_v4().simple().to_string();
 
@@ -1881,7 +1850,7 @@ async fn test_pg18_catalog_cjk_unigram_index_and_single_pass_count() {
                 is_synthetic: true,
                 path: None,
                 library_id: tv_lib,
-                ..MediaItemInsert::empty_json_defaults()
+                ..Default::default()
             },
         )
         .await
@@ -1896,7 +1865,7 @@ async fn test_pg18_catalog_cjk_unigram_index_and_single_pass_count() {
                 is_synthetic: true,
                 path: None,
                 library_id: tv_lib,
-                ..MediaItemInsert::empty_json_defaults()
+                ..Default::default()
             },
         )
         .await
@@ -1912,7 +1881,7 @@ async fn test_pg18_catalog_cjk_unigram_index_and_single_pass_count() {
                 path: Some(format!("/tmp/cjk_tv_{suffix}/ep_cat.mkv")),
                 library_id: tv_lib,
                 container: Some("mkv".to_string()),
-                ..MediaItemInsert::empty_json_defaults()
+                ..Default::default()
             },
         )
         .await
@@ -1920,14 +1889,15 @@ async fn test_pg18_catalog_cjk_unigram_index_and_single_pass_count() {
 
         let mut tx = pool.begin().await.unwrap();
         sqlx::query(
-            r#"INSERT INTO media_entities (library_id, name, sort_name, type, is_folder, search_text)
-               SELECT $1,
+            r#"WITH c AS (INSERT INTO content_identities(type) SELECT 'Movie' FROM generate_series(1,4000) RETURNING id)
+               INSERT INTO media_entities (content_id,library_id,name,sort_name,type,is_folder,search_text)
+               SELECT id,$1,
                       'Filler ' || chr(21000 + (i % 500)) || chr(22000 + ((i * 7) % 500)) || ' ' || i,
                       'filler ' || i,
                       'Movie',
                       FALSE,
                       'filler ' || chr(21000 + (i % 500)) || chr(22000 + ((i * 7) % 500)) || ' ' || i
-               FROM generate_series(1, 4000) AS g(i)"#,
+               FROM (SELECT id,row_number() OVER ()::integer AS i FROM c) g"#,
         )
         .bind(movies_lib)
         .execute(&mut *tx)
@@ -1960,7 +1930,7 @@ async fn test_pg18_catalog_cjk_unigram_index_and_single_pass_count() {
         let capture_statements = |pool: sqlx::PgPool| async move {
             sqlx::query_scalar::<_, String>(
                 "SELECT statement FROM pg_prepared_statements
-                 WHERE statement LIKE '%media_entities%'
+                 WHERE statement LIKE '%catalog_entries%'
                    AND statement NOT LIKE '%pg_prepared_statements%'",
             )
             .fetch_all(&pool)
@@ -2276,7 +2246,7 @@ async fn test_http_cjk_unigram_search_pagination_and_traditional_matching() {
             is_synthetic: true,
             path: None,
             library_id: lib_id,
-            ..MediaItemInsert::empty_json_defaults()
+            ..Default::default()
         },
     )
     .await
@@ -2379,7 +2349,6 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
     .unwrap();
 
     // 1. Seed a movie with heavy JSONB columns + source-only RunTimeTicks
-    //    (`person_credits` inserted BEFORE `people` via materialize_item_credits).
     let actor_a_key = format!("tmdb:lite-actor-a-{suffix}");
     let actor_a_name = format!("梁朝伟_{suffix}");
     let mut heavy_movie = movie_insert(
@@ -2397,9 +2366,6 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
     }]);
     heavy_movie.chapters = json!([{"StartPositionTicks": 0, "Name": "Intro"}]);
     let m_a_id = items::insert(&pool, &heavy_movie).await.unwrap();
-    emby_db::repo::people::materialize_item_credits(&pool, m_a_id)
-        .await
-        .unwrap();
 
     // 2. Reverse insert order (`people` inserted BEFORE `person_credits`) in lib_b,
     //    plus a case-insensitive duplicate display name under a second identity_key.
@@ -2509,7 +2475,7 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
     );
     assert_eq!(http_full["Items"][0]["Genres"].as_array().unwrap().len(), 2);
 
-    // 4. Verify `person_library_credits` read model + EXPLAIN plan (never scans `person_credits`).
+    // Both the page and count use live, visible credits.
     assert_eq!(
         emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_a])
             .await
@@ -2534,17 +2500,15 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
     let count_plan = explain_plan(
         &mut tx,
         &format!(
-            "SELECT COUNT(*)::BIGINT FROM (SELECT DISTINCT LOWER(BTRIM(p.name)) FROM (SELECT DISTINCT identity_key FROM person_library_credits WHERE library_id = ANY(ARRAY[{lib_a},{lib_b}]::bigint[])) plc JOIN people p ON p.identity_key = plc.identity_key WHERE BTRIM(p.name) <> '') d"
+            "SELECT COUNT(DISTINCT LOWER(BTRIM(p.name)) COLLATE \"C\")
+             FROM people p WHERE EXISTS (SELECT 1 FROM person_credits pc
+             JOIN media_entities e ON e.id=pc.entity_id WHERE pc.person_id=p.id
+             AND e.primary_version_id IS NOT NULL AND e.library_id=ANY(ARRAY[{lib_a},{lib_b}]::bigint[]))"
         ),
-    )
-    .await;
+    ).await;
     assert!(
-        count_plan.contains("person_library_credits"),
-        "expected person_library_credits scan, got:\n{count_plan}"
-    );
-    assert!(
-        !count_plan.contains("person_credits"),
-        "must not scan person_credits:\n{count_plan}"
+        count_plan.contains("person_credits") && count_plan.contains("media_entities"),
+        "{count_plan}"
     );
     tx.rollback().await.unwrap();
 
@@ -2563,7 +2527,7 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
         2
     );
 
-    // Deleting `m_b_id` prunes `lib_b` rollup rows automatically!
+    // Removing the last film removes these names from the visible catalog.
     items::delete(&pool, m_b_id).await.unwrap();
     assert_eq!(
         emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_b])
@@ -2572,63 +2536,28 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
         0
     );
 
-    // 4b. Concurrent two-connection READ COMMITTED verification:
-    //     (i) Concurrent first insert of `people` (tx1) and `media_entities`/`person_credits` (tx2)
-    //     (ii) Concurrent deletion of the last two movies crediting the same actor (tx1 & tx2)
+    // Two simultaneous first credits for one person must resolve to one profile.
     let race_actor_key = format!("tmdb:race-actor-{suffix}");
     let race_actor_name = format!("Concurrent Actor {suffix}");
-    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
-    let pool_ins_1 = pool.clone();
-    let pool_ins_2 = pool.clone();
-    let b1 = barrier.clone();
-    let b2 = barrier.clone();
-    let rk1 = race_actor_key.clone();
-    let rn1 = race_actor_name.clone();
-    let rk2 = race_actor_key.clone();
-    let rn2 = race_actor_name.clone();
-    let suffix_ins = suffix.clone();
-
-    let (ins_people_res, m_race_1_res) = tokio::join!(
-        tokio::spawn(async move {
-            let mut tx1 = pool_ins_1.begin().await.unwrap();
-            sqlx::query("INSERT INTO people (identity_key, name) VALUES ($1, $2)")
-                .bind(&rk1)
-                .bind(&rn1)
-                .execute(&mut *tx1)
-                .await
-                .unwrap();
-            b1.wait().await;
-            tx1.commit().await.unwrap();
-        }),
-        tokio::spawn(async move {
-            let mut tx2 = pool_ins_2.begin().await.unwrap();
-            let ent_id: i64 = sqlx::query_scalar(
-                "INSERT INTO media_entities (library_id, name, type, is_folder, people) VALUES ($1, $2, 'Movie', FALSE, $3) RETURNING id",
-            )
-            .bind(lib_b)
-            .bind(format!("RaceMovie1_{suffix_ins}"))
-            .bind(json!([{"Id": rk2, "Name": rn2, "Type": "Actor"}]))
-            .fetch_one(&mut *tx2)
-            .await
-            .unwrap();
-            b2.wait().await;
-            tx2.commit().await.unwrap();
-            ent_id
-        }),
-    );
-    ins_people_res.unwrap();
-    let race_ent_1 = m_race_1_res.unwrap();
-
-    // Add second movie crediting the exact same actor (`credit_count == 2` in `lib_b`).
-    let race_ent_2: i64 = sqlx::query_scalar(
-        "INSERT INTO media_entities (library_id, name, type, is_folder, people) VALUES ($1, $2, 'Movie', FALSE, $3) RETURNING id",
+    let insert = async |n| {
+        let row = movie_insert(
+            lib_b,
+            &format!("RaceMovie{n}_{suffix}"),
+            format!("/tmp/{suffix}/{n}.mkv"),
+            json!([]),
+            json!([{"Id":race_actor_key,"Name":race_actor_name,"Type":"Actor"}]),
+        );
+        items::insert_with_status(&pool, &row).await.unwrap().1
+    };
+    let (race_ent_1, race_ent_2) = tokio::join!(insert(1), insert(2));
+    let credits: (i64, i64) = sqlx::query_as(
+        "SELECT count(*),count(DISTINCT person_id) FROM person_credits WHERE entity_id=ANY($1)",
     )
-    .bind(lib_b)
-    .bind(format!("RaceMovie2_{suffix}"))
-    .bind(json!([{"Id": race_actor_key, "Name": race_actor_name, "Type": "Actor"}]))
+    .bind(vec![race_ent_1, race_ent_2])
     .fetch_one(&pool)
     .await
     .unwrap();
+    assert_eq!(credits, (2, 1));
 
     assert_eq!(
         emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_b])
@@ -2655,49 +2584,33 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
     .unwrap();
     assert_eq!(people_total_before, 1);
 
-    // Concurrently delete both `race_ent_1` and `race_ent_2` on two separate connections:
-    // tx1 holds the `person_library_credits` row lock briefly before committing while tx2
-    // concurrently attempts its delete, verifying MVCC `EvalPlanQual` decrements 2 -> 1 -> 0
-    // and leaves ZERO ghost rows!
-    let (tx1_locked_tx, tx1_locked_rx) = tokio::sync::oneshot::channel::<()>();
-    let pool_del_1 = pool.clone();
-    let pool_del_2 = pool.clone();
-    let del_1 = tokio::spawn(async move {
-        let mut tx1 = pool_del_1.begin().await.unwrap();
-        sqlx::query("DELETE FROM media_entities WHERE id = $1")
-            .bind(race_ent_1)
-            .execute(&mut *tx1)
+    // Both independent deletes may be in flight together. Readers observe
+    // a visible credit until the last transaction commits.
+    let remove = async |entity| {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("DELETE FROM media_entities WHERE id=$1")
+            .bind(entity)
+            .execute(&mut *tx)
             .await
             .unwrap();
-        let _ = tx1_locked_tx.send(());
-        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-        tx1.commit().await.unwrap();
-    });
-    let del_2 = tokio::spawn(async move {
-        let _ = tx1_locked_rx.await;
-        let mut tx2 = pool_del_2.begin().await.unwrap();
-        sqlx::query("DELETE FROM media_entities WHERE id = $1")
-            .bind(race_ent_2)
-            .execute(&mut *tx2)
-            .await
-            .unwrap();
-        tx2.commit().await.unwrap();
-    });
-    del_1.await.unwrap();
-    del_2.await.unwrap();
-
-    let remaining_rollup_rows: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM person_library_credits WHERE library_id = $1 AND identity_key = $2",
-    )
-    .bind(lib_b)
-    .bind(&race_actor_key)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+        tx
+    };
+    let (tx1, tx2) = tokio::join!(remove(race_ent_1), remove(race_ent_2));
+    tx1.commit().await.unwrap();
     assert_eq!(
-        remaining_rollup_rows, 0,
-        "concurrent deletion of last two credits must leave zero ghost rows in person_library_credits"
+        emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_b])
+            .await
+            .unwrap(),
+        1
     );
+    tx2.commit().await.unwrap();
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM person_credits WHERE entity_id=ANY($1)")
+            .bind(vec![race_ent_1, race_ent_2])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0);
     assert_eq!(
         emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_b])
             .await
@@ -2733,8 +2646,10 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
     )
     .await
     .unwrap();
-    // Wait briefly for pg_stat collector flush, then verify repeat call either skips or succeeds cleanly.
-    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    sqlx::query("SELECT pg_stat_clear_snapshot()")
+        .execute(&pool)
+        .await
+        .unwrap();
     let should_rerun = emby_db::repo::activity::should_run_lock_free_maintenance_op(
         &pool,
         emby_db::repo::activity::LockFreeMaintenanceOp::AnalyzeImages,
@@ -2826,7 +2741,7 @@ async fn library_date_created_desc_deep_offset_uses_covering_index_only_scan() {
         let _ = items::query_items(&capture, &deep_query).await.unwrap();
         let statements: Vec<String> = sqlx::query_scalar(
             "SELECT statement FROM pg_prepared_statements
-             WHERE statement LIKE '%media_entities%'
+             WHERE statement LIKE '%catalog_entries%'
                AND statement NOT LIKE '%pg_prepared_statements%'",
         )
         .fetch_all(&capture)

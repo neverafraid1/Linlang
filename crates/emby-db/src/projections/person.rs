@@ -1,4 +1,4 @@
-//! Canonical person columns shared by typed queries and PG18 page CTEs.
+//! Canonical person columns shared by typed queries and PG19 page CTEs.
 
 use sea_orm::sea_query::{Alias, Query, SelectStatement};
 
@@ -6,13 +6,13 @@ use crate::entities::people;
 
 pub(crate) fn apply_person_projection(select: &mut SelectStatement, person_alias: Alias) {
     use people::Column;
+    select.column((person_alias.clone(), "provider_ids"));
     select.columns(
         [
             Column::Id,
             Column::IdentityKey,
             Column::Name,
             Column::Overview,
-            Column::ProviderIds,
             Column::ExternalUrls,
             Column::ImageUrl,
             Column::ImagePath,
@@ -45,11 +45,11 @@ mod tests {
         assert_eq!(
             cols.split(", ").collect::<Vec<_>>(),
             [
+                "provider_ids",
                 "id",
                 "identity_key",
                 "name",
                 "overview",
-                "provider_ids",
                 "external_urls",
                 "image_url",
                 "image_path",

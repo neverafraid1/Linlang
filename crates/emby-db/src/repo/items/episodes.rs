@@ -6,11 +6,9 @@ use super::{
     sort::{SortKey, SortSpec, SqlSortTerm, apply_projected_sort_orders},
 };
 use crate::error::DbResult;
+use crate::projections::media_item::Catalog;
 use crate::{
-    entities::{
-        media_entities::{Column as EntCol, Entity as MediaEntities},
-        media_versions::Entity as MediaVersions,
-    },
+    entities::{media_entities::Column as EntCol, media_versions::Entity as MediaVersions},
     models::MediaItemRow,
     orm::{fetch_optional_value, orm_db, orm_err},
     projections::media_item::{apply_media_item_projection, fetch_media_items_from_select},
@@ -70,7 +68,7 @@ pub fn can_use_episode_browse_fast_path(q: &ItemQuery) -> bool {
 fn episode_scope(q: &ItemQuery) -> SelectStatement {
     let mut select = Query::select();
     select
-        .from_as(MediaEntities, "media_items")
+        .from_as(Catalog::Table, "media_items")
         .and_where(Expr::cust("media_items.type = 'Episode'"))
         .and_where(Expr::col(("media_items", EntCol::PrimaryVersionId)).is_not_null())
         .cond_where(library_scope("media_items", q))
@@ -81,7 +79,7 @@ fn episode_scope(q: &ItemQuery) -> SelectStatement {
 
 fn episode_page(q: &ItemQuery, start: i64, limit: Option<i64>) -> SelectStatement {
     let sort = SortSpec::parse(q.sort_by.as_deref(), q.sort_order.as_deref());
-    let terms = sort.sql_terms(true, false, q.enable_pinyin_sort);
+    let terms = sort.sql_terms(false, q.enable_pinyin_sort);
     let mut page = episode_scope(q);
     let paged = start > 0 || limit.is_some();
     if paged {
@@ -130,7 +128,7 @@ fn episode_page(q: &ItemQuery, start: i64, limit: Option<i64>) -> SelectStatemen
             )
             .join_as(
                 JoinType::InnerJoin,
-                MediaEntities,
+                Catalog::Table,
                 "media_items",
                 Expr::col(("media_items", "id")).equals(("page", "_selected_entity_id")),
             );

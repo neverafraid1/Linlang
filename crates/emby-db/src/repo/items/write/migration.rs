@@ -1,16 +1,9 @@
-use std::collections::BTreeSet;
-
-use sea_orm::{
-    ColumnTrait, DatabaseTransaction, EntityTrait, FromQueryResult, QueryFilter, QuerySelect,
-    TransactionTrait,
-};
+use sea_orm::{ColumnTrait, DatabaseTransaction, FromQueryResult, TransactionTrait};
 
 use super::*;
 use crate::orm::fetch_optional_row;
 use crate::repo::items::{provider_bindings, version_locks as locks, versions};
-use crate::repo::user_data_key::{
-    cross_library_scopes_for_provider_ids, merge_content_keys_in_tx_orm,
-};
+use crate::repo::user_data_key::cross_library_scopes_for_provider_ids;
 
 /// Identifies the survivor of a migration write. Only a newly created version
 /// belongs to the caller for the purpose of rolling back an empty hierarchy.
@@ -52,6 +45,7 @@ impl MediaItemInsert {
         let db = orm_db(pool);
         let extracted = extract_insert_fields(self);
         let identities = user_data_key::trusted_provider_pairs_from_json(&self.provider_ids);
+        let bindings = provider_bindings::provider_pairs(&self.provider_ids)?;
         for _ in 0..4 {
             let tx = db.begin().await.map_err(orm_err)?;
             if let Some(group) = self
@@ -62,7 +56,7 @@ impl MediaItemInsert {
             {
                 locks::lock_source_group(&tx, self.library_id, &self.item_type, group).await?;
             }
-            locks::lock_provider_identities(&tx, self.library_id, &self.item_type, &identities)
+            locks::lock_provider_identities(&tx, self.library_id, &self.item_type, &bindings)
                 .await?;
             let series = series_providers(&tx, series_version(self)).await?;
             let plan = MigrationPlan::read(&tx, self, &identities, series).await?;
@@ -89,37 +83,7 @@ struct ProviderOwner {
     is_locked: bool,
     primary_version_id: Option<i64>,
     provider_ids: JsonValue,
-    user_data_key: String,
     series_provider_ids: Option<JsonValue>,
-    parent_index_number: Option<i32>,
-    index_number: Option<i32>,
-}
-
-impl ProviderOwner {
-    fn added_aliases(&self, row: &MediaItemInsert, accepted: Option<&JsonValue>) -> Vec<String> {
-        // Mirror the JSON object merge and optional coordinate updates in
-        // write_entity_metadata, using only providers that survived binding.
-        let before = user_data_key::derive_entity_user_data_keys(
-            self.id,
-            &row.item_type,
-            &self.provider_ids,
-            self.series_provider_ids.as_ref(),
-            self.parent_index_number,
-            self.index_number,
-        );
-        let mut after = user_data_key::derive_entity_user_data_keys(
-            self.id,
-            &row.item_type,
-            &merge_entity_extra_data(&self.provider_ids, accepted, &[]),
-            self.series_provider_ids.as_ref(),
-            row.parent_index_number.or(self.parent_index_number),
-            row.index_number.or(self.index_number),
-        );
-        after
-            .alias_keys
-            .retain(|key| !before.alias_keys.contains(key));
-        after.alias_keys
-    }
 }
 
 struct MigrationPlan {
@@ -127,18 +91,6 @@ struct MigrationPlan {
     series: Option<JsonValue>,
     descendants: Vec<i64>,
     scopes: Vec<String>,
-}
-
-async fn series_providers(
-    tx: &DatabaseTransaction,
-    id: Option<i64>,
-) -> DbResult<Option<JsonValue>> {
-    let Some(id) = id else { return Ok(None) };
-    series_provider_query(id)
-        .into_tuple::<JsonValue>()
-        .one(tx)
-        .await
-        .map_err(orm_err)
 }
 
 impl MigrationPlan {
@@ -162,13 +114,8 @@ impl MigrationPlan {
             let mut query = user_data_key::entity_identity_query();
             query
                 .columns(
-                    [
-                        EntCol::Id,
-                        EntCol::SeriesId,
-                        EntCol::IsLocked,
-                        EntCol::PrimaryVersionId,
-                    ]
-                    .map(|col| (MediaEntities, col)),
+                    [EntCol::Id, EntCol::IsLocked, EntCol::PrimaryVersionId]
+                        .map(|col| (MediaEntities, col)),
                 )
                 .and_where(EntCol::Id.eq(id));
             fetch_optional_row::<ProviderOwner>(tx, &query).await?
@@ -181,7 +128,6 @@ impl MigrationPlan {
         }
         let mut descendants = Vec::new();
         if let Some(target) = &owner {
-            scopes.extend(cross_library_key_lock_scope(&target.user_data_key));
             scopes.extend(cross_library_scopes_for_provider_ids(
                 &row.item_type,
                 &target.provider_ids,
@@ -193,29 +139,18 @@ impl MigrationPlan {
             }
             if row.item_type == "Series" {
                 // Enriching the show can promote keys of existing children.
-                let versions = Query::select()
-                    .column(VerCol::Id)
-                    .from(MediaVersions)
-                    .and_where(VerCol::EntityId.eq(target.id))
+                use crate::projections::media_item::Catalog;
+                let children = Query::select()
+                    .columns([EntCol::Id, EntCol::Type])
+                    .column(Catalog::ProviderIds)
+                    .from(Catalog::Table)
+                    .and_where(Expr::col(Catalog::SeriesEntityId).eq(target.id))
+                    .order_by(EntCol::Id, sea_orm::Order::Asc)
                     .take();
-                let children = MediaEntities::find()
-                    .select_only()
-                    .columns([
-                        EntCol::Id,
-                        EntCol::UserDataKey,
-                        EntCol::Type,
-                        EntCol::ProviderIds,
-                    ])
-                    .filter(EntCol::SeriesId.in_subquery(versions))
-                    .filter(EntCol::Type.is_in(["Season", "Episode"]))
-                    .order_by_asc(EntCol::Id)
-                    .into_tuple::<(i64, String, String, JsonValue)>()
-                    .all(tx)
-                    .await
-                    .map_err(orm_err)?;
-                for (id, key, kind, providers) in children {
+                for (id, kind, providers) in
+                    fetch_values::<(i64, String, JsonValue)>(tx, &children).await?
+                {
                     descendants.push(id);
-                    scopes.extend(cross_library_key_lock_scope(&key));
                     scopes.extend(cross_library_scopes_for_provider_ids(&kind, &providers));
                 }
             }
@@ -248,45 +183,18 @@ impl MigrationPlan {
         row: &MediaItemInsert,
         identities: &[(String, String)],
     ) -> DbResult<Option<Self>> {
-        let parents = parent_versions(row);
-        let series = if let Some(owner) = &self.owner {
-            if !self.lock_owner_family(tx, row, owner, parents).await? {
-                return Ok(None);
-            }
-            series_providers(tx, series_version(row)).await?
-        } else {
-            locks::lock_versions_ordered_mixed(tx, &[], &parents).await?;
-            locked_series_providers(tx, row).await?
-        };
+        let mut parents = parent_versions(row);
+        let mut entities = self.descendants.clone();
+        let mut versions = Vec::new();
+        if let Some(owner) = &self.owner {
+            parents.extend(owner.series_id);
+            entities.push(owner.id);
+            versions.extend(owner.primary_version_id);
+        }
+        locks::lock_catalog(tx, &versions, &parents, &entities, &[]).await?;
+        let series = series_providers(tx, series_version(row)).await?;
         let live = Self::read(tx, row, identities, series).await?;
         Ok(self.covers(&live).then_some(live))
-    }
-
-    async fn lock_owner_family(
-        &self,
-        tx: &DatabaseTransaction,
-        row: &MediaItemInsert,
-        owner: &ProviderOwner,
-        mut parents: Vec<i64>,
-    ) -> DbResult<bool> {
-        parents.extend(owner.series_id);
-        let versions = locks::entity_version_ids(tx, owner.id).await?;
-        let locked = locks::lock_versions_ordered_mixed(tx, &versions, &parents).await?;
-        let presentations: Vec<_> = locked.iter().map(|v| v.1).collect();
-        lock_presentations_ordered(tx, &presentations).await?;
-        let mut entities = self.descendants.clone();
-        entities.push(owner.id);
-        for series_id in [series_version(row), owner.series_id]
-            .into_iter()
-            .flatten()
-            .collect::<BTreeSet<_>>()
-        {
-            entities.push(locks::required_entity_id_for_version_tx(tx, series_id).await?);
-        }
-        let locked_entities = lock_entities_ordered(tx, &entities).await?;
-        let ids: Vec<_> = locked.iter().map(|v| v.0).collect();
-        Ok(locked_entities.contains(&owner.id)
-            && version_membership_locked(tx, &[owner.id], &ids).await?)
     }
 
     async fn apply(
@@ -297,7 +205,7 @@ impl MigrationPlan {
         identities: &[(String, String)],
     ) -> DbResult<MigrationWrite> {
         if let Some(owner) = self.owner {
-            return attach_to_owner(tx, row, extracted, identities, owner, self.descendants).await;
+            return attach_to_owner(tx, row, extracted, owner, self.descendants).await;
         }
         let providers = provider_bindings::unclaimed_provider_ids(
             tx,
@@ -308,28 +216,8 @@ impl MigrationPlan {
         )
         .await?;
         let keys = insert_keys(row, &providers, self.series.as_ref());
-        let (version_id, entity_id) = insert_new_entity(
-            tx,
-            row,
-            extracted,
-            &providers,
-            &keys.canonical_key,
-            InsertMode::Migration,
-        )
-        .await?;
-        provider_bindings::insert_bindings(
-            tx,
-            entity_id,
-            row.library_id,
-            &row.item_type,
-            user_data_key::trusted_provider_pairs_from_json(&providers),
-            false,
-        )
-        .await?;
-        if !keys.alias_keys.is_empty() {
-            let targets = vec![keys.canonical_key; keys.alias_keys.len()];
-            merge_content_keys_in_tx_orm(tx, &keys.alias_keys, &targets).await?;
-        }
+        let (version_id, entity_id) =
+            insert_new_entity(tx, row, extracted, &providers, &keys, InsertMode::Migration).await?;
         Ok(MigrationWrite::created(version_id, entity_id))
     }
 }
@@ -338,7 +226,6 @@ async fn attach_to_owner(
     tx: &DatabaseTransaction,
     row: &MediaItemInsert,
     extracted: &ExtractedInsertFields,
-    identities: &[(String, String)],
     owner: ProviderOwner,
     descendants: Vec<i64>,
 ) -> DbResult<MigrationWrite> {
@@ -351,18 +238,14 @@ async fn attach_to_owner(
     } else {
         insert_singleton(tx, row, extracted, InsertMode::Migration, owner.id).await?
     };
-    let added_aliases = if owner.is_locked {
-        Vec::new()
-    } else {
-        let providers = provider_bindings::bind_canonical_provider_ids(
+    if !owner.is_locked {
+        provider_bindings::bind_canonical_provider_ids(
             tx,
             owner.id,
             row.library_id,
             &row.item_type,
-            identities.to_vec(),
-            Some(&row.provider_ids),
+            provider_bindings::provider_pairs(&row.provider_ids)?,
             false,
-            true,
         )
         .await?;
         let update = MediaItemUpdate {
@@ -370,10 +253,18 @@ async fn attach_to_owner(
             parent_index_number: row.parent_index_number,
             ..Default::default()
         };
-        write_entity_metadata(tx, owner.id, &update, providers.as_ref(), false).await?;
-        owner.added_aliases(row, providers.as_ref())
-    };
-    user_data_key::sync_migrated_keys(tx, owner.id, &added_aliases, descendants).await?;
+        write_entity_metadata(tx, owner.id, &update).await?;
+        sync_locked_entities_user_data_keys_orm(
+            tx,
+            &[owner.id],
+            &KeySyncExtra {
+                repointed_descendant_ids: descendants,
+                ..Default::default()
+            },
+            KeySyncMode::Enrich,
+        )
+        .await?;
+    }
     Ok(MigrationWrite {
         version_id,
         entity_id: owner.id,

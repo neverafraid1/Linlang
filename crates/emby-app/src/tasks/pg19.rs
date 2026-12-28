@@ -66,6 +66,29 @@ async fn insert_startup_tasks(pool: &emby_db::PgPool, keys: &[&'static str]) -> 
     Ok(())
 }
 
+// Exercise the same private session and public pool constructors as the task
+// tests. Both require the exact, disposable app database.
+#[tokio::test]
+#[ignore = "requires disposable linlang_ci_app_test PostgreSQL"]
+async fn scheduled_task_test_pool_creates_isolated_session_temp_table() -> anyhow::Result<()> {
+    let url = std::env::var("TEST_DATABASE_URL")?;
+    let first = emby_db::pool::scheduled_task_test_pool(&url).await?;
+    let second = emby_db::pool::scheduled_task_test_pool(&url).await?;
+    let public = emby_db::pool::scheduled_task_multi_conn_test_pool(&url, 1).await?;
+    const KEY: &str = "private-session-startup-task";
+    insert_startup_tasks(&first, &[KEY]).await?;
+    let task = tasks::get_by_id(&first, KEY)
+        .await?
+        .context("missing private task")?;
+    assert_eq!(task.key, KEY);
+    assert!(tasks::get_by_id(&second, KEY).await?.is_none());
+    assert!(tasks::get_by_id(&public, KEY).await?.is_none());
+    first.close().await;
+    second.close().await;
+    public.close().await;
+    Ok(())
+}
+
 async fn idle_task(service: &TaskService, id: &str) -> anyhow::Result<tasks::ScheduledTaskRow> {
     let row = tasks::get_by_id(service.db(), id)
         .await?
@@ -100,7 +123,7 @@ async fn commit_catch_up_toggle(
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn prune_fails_on_corrupt_retention_and_skips_disabled_retention() -> anyhow::Result<()> {
     use super::{CLEAN_PLAYBACK_REPORTING_TASK_KEY, execution::prune_playback_history};
     use emby_core::playback_reporting::PLAYBACK_REPORTING_SETTING_KEY;
@@ -162,7 +185,7 @@ async fn prune_fails_on_corrupt_retention_and_skips_disabled_retention() -> anyh
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn corrupt_cover_settings_block_patches_and_rendered_tag_writeback() -> anyhow::Result<()> {
     use crate::cover_generator::{
         COVER_GENERATOR_SETTING_KEY, CoverGeneratorConfig, CoverTargetKind, TargetDescriptor,
@@ -187,6 +210,8 @@ async fn corrupt_cover_settings_block_patches_and_rendered_tag_writeback() -> an
         collection_type: Some("movies".into()),
         is_virtual: false,
         source: TargetSource::PhysicalLibrary(LibraryRow {
+            kind: "physical".into(),
+            external_list_id: None,
             id: 7,
             name: "Movies".into(),
             r#type: "movies".into(),
@@ -228,7 +253,7 @@ async fn corrupt_cover_settings_block_patches_and_rendered_tag_writeback() -> an
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn corrupt_enhancements_preserve_managed_schedule_and_runtime() -> anyhow::Result<()> {
     use crate::enhancements::apply_enhancements_update;
     use crate::runtime::ENHANCEMENTS_SETTING_KEY;
@@ -274,7 +299,7 @@ async fn corrupt_enhancements_preserve_managed_schedule_and_runtime() -> anyhow:
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn enhancement_save_rolls_back_when_catch_up_definition_is_missing() -> anyhow::Result<()> {
     use crate::enhancements::apply_enhancements_update;
     use crate::runtime::ENHANCEMENTS_SETTING_KEY;
@@ -304,7 +329,7 @@ async fn enhancement_save_rolls_back_when_catch_up_definition_is_missing() -> an
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn managed_catch_up_toggle_preserves_custom_daily_and_interval_triggers() -> anyhow::Result<()>
 {
     let (_state, service, _commands, _fs_events) = task_test_state(1).await?;
@@ -348,7 +373,7 @@ async fn managed_catch_up_toggle_preserves_custom_daily_and_interval_triggers() 
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn managed_catch_up_toggle_does_not_reschedule_running_task() -> anyhow::Result<()> {
     let (_state, service, _commands, _fs_events) = task_test_state(1).await?;
     let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
@@ -384,7 +409,7 @@ async fn managed_catch_up_toggle_does_not_reschedule_running_task() -> anyhow::R
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn builtin_reinitialization_never_overwrites_custom_schedule() -> anyhow::Result<()> {
     let (_state, service, _commands, _fs_events) = task_test_state(1).await?;
     super::initialize_scheduled_tasks(service.db()).await?;
@@ -475,7 +500,7 @@ async fn assert_cancelled_run(
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn dropped_manual_dispatch_on_full_task_queue_leaves_task_idle() -> anyhow::Result<()> {
     let (state, service, mut commands, _fs_events) = task_test_state(1).await?;
     let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
@@ -529,7 +554,7 @@ async fn dropped_manual_dispatch_on_full_task_queue_leaves_task_idle() -> anyhow
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn full_fs_queue_does_not_block_non_scan_task_dispatch() -> anyhow::Result<()> {
     let (state, service, mut commands, mut fs_events) = task_test_state(1).await?;
     state.indexing.fs_event_tx.try_send(FsEvent {
@@ -555,7 +580,7 @@ async fn full_fs_queue_does_not_block_non_scan_task_dispatch() -> anyhow::Result
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_slots()
 -> anyhow::Result<()> {
     let (_state, service, mut commands, _fs_events) = task_test_state(1).await?;
@@ -609,7 +634,7 @@ async fn startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_s
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn closed_task_receiver_prevents_database_claim() -> anyhow::Result<()> {
     let (state, service, commands, _fs_events) = task_test_state(1).await?;
     insert_startup_tasks(service.db(), &["due"]).await?;
@@ -635,7 +660,7 @@ async fn closed_task_receiver_prevents_database_claim() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn receiver_dropped_after_reservation_prevents_claim_before_persistence() -> anyhow::Result<()>
 {
     let (manual_state, manual_service, commands, _fs_events) = task_test_state(1).await?;
@@ -681,7 +706,7 @@ async fn receiver_dropped_after_reservation_prevents_claim_before_persistence() 
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn receiver_dropped_during_persistence_settles_committed_run() -> anyhow::Result<()> {
     let (manual_state, manual_service, commands, _fs_events) = task_test_state(1).await?;
     let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
@@ -725,7 +750,7 @@ async fn receiver_dropped_during_persistence_settles_committed_run() -> anyhow::
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn failed_undelivered_settlement_retains_ownership_until_recovery() -> anyhow::Result<()> {
     let (manual_state, manual_service, commands, _fs_events) = task_test_state(1).await?;
     let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
@@ -917,7 +942,7 @@ async fn assert_automatic_recovery(
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn operational_retry_recovers_undelivered_run_without_manual_call() -> anyhow::Result<()> {
     let failures = ["transient db outage 1", "transient db outage 2"];
     let (state, service, commands, _fs_events) = task_test_state(1).await?;
@@ -949,7 +974,7 @@ async fn operational_retry_recovers_undelivered_run_without_manual_call() -> any
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn stale_settlement_retry_does_not_cancel_newer_run() -> anyhow::Result<()> {
     let (state, stale_service, commands, _fs_events) = task_test_state(1).await?;
     let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
@@ -1016,7 +1041,7 @@ async fn stale_settlement_retry_does_not_cancel_newer_run() -> anyhow::Result<()
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn late_failed_settlement_does_not_overwrite_newer_pending_run() -> anyhow::Result<()> {
     let (state, service, commands, _fs_events) = task_test_state(2).await?;
     let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
@@ -1098,7 +1123,7 @@ async fn late_failed_settlement_does_not_overwrite_newer_pending_run() -> anyhow
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn dropped_manual_dispatch_after_reservation_completes_claim_and_handoff()
 -> anyhow::Result<()> {
     let (state, service, mut commands, _fs_events) = task_test_state(1).await?;
@@ -1136,7 +1161,7 @@ async fn dropped_manual_dispatch_after_reservation_completes_claim_and_handoff()
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn stopped_scheduler_skips_the_claim_query() -> anyhow::Result<()> {
     let (state, service, mut commands, _fs_events) = task_test_state(1).await?;
     insert_startup_tasks(service.db(), &["due"]).await?;
@@ -1164,7 +1189,7 @@ async fn stopped_scheduler_skips_the_claim_query() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn claim_handoff_keeps_cancellation_and_active_registration_alive() -> anyhow::Result<()> {
     let (state, service, mut commands, _fs_events) = task_test_state(1).await?;
     assert!(matches!(
@@ -1320,7 +1345,7 @@ fn assert_shutdown_result(result: &Value) {
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn shutdown_settles_claims_still_in_the_task_queue() -> anyhow::Result<()> {
     let (state, service, mut commands, events) = supervisor_test_state().await?;
     let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
@@ -1341,7 +1366,7 @@ async fn shutdown_settles_claims_still_in_the_task_queue() -> anyhow::Result<()>
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel_webhook()
 -> anyhow::Result<()> {
     for (reason, shutdown_after_cancel) in [
@@ -1408,7 +1433,7 @@ async fn server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn shutdown_during_claim_settles_late_registration_exactly_once() -> anyhow::Result<()> {
     let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
     for path in [Dispatch::Manual, Dispatch::Scheduled] {
@@ -1510,7 +1535,7 @@ fn assert_completed_webhook(
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn dropped_http_waiter_after_claim_does_not_orphan_running_task() -> anyhow::Result<()> {
     let (state, service, commands, mut events) = supervisor_test_state().await?;
     let server = Arc::new(FakeServer::default());
@@ -1546,7 +1571,7 @@ async fn dropped_http_waiter_after_claim_does_not_orphan_running_task() -> anyho
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn task_supervisor_ignores_command_already_settled_by_shutdown() -> anyhow::Result<()> {
     let (state, service, commands, mut events) = supervisor_test_state().await?;
     let first_id = super::REFRESH_RECENT_EPISODES_TASK_ID;
@@ -1632,7 +1657,7 @@ async fn assert_lost_claim_recovered(
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn manual_lost_claim_commit_ack_recovers_without_orphaning_running_task() -> anyhow::Result<()>
 {
     let (state, service, _commands, events) = supervisor_test_state().await?;
@@ -1647,7 +1672,7 @@ async fn manual_lost_claim_commit_ack_recovers_without_orphaning_running_task() 
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn scheduled_lost_claim_commit_ack_recovers_batch_without_orphaning_running_tasks()
 -> anyhow::Result<()> {
     let (state, service, mut commands, events) = supervisor_state_with_capacity(2).await?;
@@ -1704,7 +1729,7 @@ async fn resume_and_drain_settlements(service: &TaskService, resume: oneshot::Se
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn ambiguous_claim_commit_rollback_and_deferred_retry_never_affect_newer_run()
 -> anyhow::Result<()> {
     let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
@@ -1746,7 +1771,7 @@ async fn ambiguous_claim_commit_rollback_and_deferred_retry_never_affect_newer_r
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn delayed_rollback_ack_preserves_newer_worker_cancellation() -> anyhow::Result<()> {
     let (state, service, mut commands, events) = supervisor_state_with_capacity(2).await?;
     let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
@@ -1797,7 +1822,7 @@ async fn delayed_rollback_ack_preserves_newer_worker_cancellation() -> anyhow::R
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn rolled_back_future_claim_never_cancels_subsequent_claim() -> anyhow::Result<()> {
     let (_state, service, _commands, events) = supervisor_test_state().await?;
     let id = "rolled-back-future";
@@ -1872,7 +1897,7 @@ async fn wait_for_blocked_claim(
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn overlapping_future_claims_rollback_never_cancels_winner_or_pollutes_other_task()
 -> anyhow::Result<()> {
     with_lock_test_tasks(4, async |state, key_a, key_b| {
@@ -1956,7 +1981,7 @@ async fn overlapping_future_claims_rollback_never_cancels_winner_or_pollutes_oth
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn locked_task_row_does_not_block_unrelated_task_controls() -> anyhow::Result<()> {
     with_lock_test_tasks(2, async |state, _, key_b| {
         let (state, service, _commands, _events) = supervisor_channels(state, 1);
@@ -2099,7 +2124,7 @@ fn assert_cancelled_pair(
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn blocked_settlement_does_not_starve_unrelated_pending_run() -> anyhow::Result<()> {
     with_lock_test_tasks(2, async |state, key_a, key_b| {
         let (state, service, _commands, mut events) = supervisor_channels(state, 2);
@@ -2250,7 +2275,7 @@ async fn check_closed_receiver_batch(
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn closed_receiver_batch_registers_all_runs_before_first_settlement_await()
 -> anyhow::Result<()> {
     with_lock_test_tasks(2, async |state, key_a, key_b| {
@@ -2261,7 +2286,7 @@ async fn closed_receiver_batch_registers_all_runs_before_first_settlement_await(
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn user_cancel_before_registration_beats_later_shutdown() -> anyhow::Result<()> {
     let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
     let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
@@ -2335,7 +2360,7 @@ async fn start_scan(
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn completion_recomputes_next_run_from_trigger_changed_while_running() -> anyhow::Result<()> {
     let (state, service, commands, _events) = supervisor_test_state().await?;
     let id = library_refresh_id(&service).await?;
@@ -2387,7 +2412,7 @@ async fn wait_for_scan_stop_commit(
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn delayed_cancel_ack_does_not_cancel_restarted_run() -> anyhow::Result<()> {
     let (state, service, commands, mut events) = supervisor_test_state().await?;
     let server = Arc::new(FakeServer::default());
@@ -2427,7 +2452,7 @@ async fn delayed_cancel_ack_does_not_cancel_restarted_run() -> anyhow::Result<()
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn dropped_http_stop_request_still_signals_and_repeated_stop_resignals() -> anyhow::Result<()>
 {
     let (state, service, commands, mut events) = supervisor_test_state().await?;
@@ -2581,7 +2606,7 @@ async fn check_permanent_settlement(code: &str, deferred: bool) -> anyhow::Resul
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn permanent_settlement_error_stops_retry_and_releases_ownership() -> anyhow::Result<()> {
     for code in [
         "22P02", "42P01", "23514", "08P01", "53400", "57014", "57P04",
@@ -2593,7 +2618,7 @@ async fn permanent_settlement_error_stops_retry_and_releases_ownership() -> anyh
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn exhausted_terminal_write_retries_retain_ownership_until_recovery() -> anyhow::Result<()> {
     let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
     let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
@@ -2659,7 +2684,7 @@ async fn exhausted_terminal_write_retries_retain_ownership_until_recovery() -> a
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn shutdown_first_cancellation_beats_later_user_stop() -> anyhow::Result<()> {
     let (state, service, commands, events) = supervisor_test_state().await?;
     let server = Arc::new(FakeServer::default());
@@ -2696,7 +2721,7 @@ async fn shutdown_first_cancellation_beats_later_user_stop() -> anyhow::Result<(
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn lost_terminal_commit_ack_still_wakes_scheduler_without_duplicate_webhook()
 -> anyhow::Result<()> {
     let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
@@ -2767,7 +2792,7 @@ async fn lost_terminal_commit_ack_still_wakes_scheduler_without_duplicate_webhoo
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn late_in_flight_stop_after_shutdown_cannot_override_pre_registration_shutdown()
 -> anyhow::Result<()> {
     let (state, service, mut commands, events) = supervisor_test_state().await?;
@@ -2811,7 +2836,7 @@ async fn late_in_flight_stop_after_shutdown_cannot_override_pre_registration_shu
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn pre_db_stop_pending_past_shutdown_timeout_cannot_override_shutdown() -> anyhow::Result<()>
 {
     for registered in [true, false] {
@@ -2894,7 +2919,7 @@ async fn check_pre_db_stop_timeout(
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn committed_user_stop_pending_delivery_beats_later_shutdown() -> anyhow::Result<()> {
     let key = super::REFRESH_LIBRARY_TASK_KEY;
     for registered in [true, false] {
@@ -2963,7 +2988,7 @@ async fn committed_user_stop_pending_delivery_beats_later_shutdown() -> anyhow::
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn non_shutdown_undelivered_settlement_preserves_committed_user_cancel() -> anyhow::Result<()>
 {
     let (state, service, commands, mut events) = supervisor_test_state().await?;
@@ -3079,7 +3104,7 @@ async fn check_pending_stop_settlement(registered: bool, drain: CancelDrain) -> 
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn committed_user_stop_pending_past_shutdown_timeout_is_preserved() -> anyhow::Result<()> {
     for registered in [true, false] {
         check_pending_stop_settlement(registered, CancelDrain::TimedOut).await?;
@@ -3113,7 +3138,7 @@ async fn committed_user_stop_pending_past_shutdown_timeout_is_preserved() -> any
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn undelivered_settlement_during_pre_broadcast_cancel_drain_preserves_user_cancel()
 -> anyhow::Result<()> {
     for registered in [false, true] {

@@ -7,7 +7,6 @@ use sea_orm::{
 use super::*;
 use crate::entities::media_versions::{Column as VerCol, Entity as MediaVersions};
 use crate::orm::{orm_db, orm_err};
-use crate::repo::items::version_locks::begin_version_change;
 
 enum StreamWrite {
     Edit,
@@ -23,7 +22,9 @@ async fn lock_media_streams(
         .select_only()
         .column(VerCol::MediaStreams);
     let query = match write {
-        StreamWrite::Edit => query.column(VerCol::MediaSources).lock_exclusive(),
+        StreamWrite::Edit => query
+            .column(VerCol::MediaSources)
+            .lock(LockType::NoKeyUpdate),
         // Probes replace sources. Skip the wide stored JSON and permit FK
         // ownership checks on a concurrently promoted sibling.
         StreamWrite::Probe => query
@@ -331,16 +332,10 @@ pub async fn update_media_info(
     size: Option<i64>,
     run_time_ticks: Option<i64>,
 ) -> DbResult<()> {
-    // A successful probe can only promote this row. Clearing a runtime can
-    // instead promote any sibling, which must be locked before the entity.
-    let db = orm_db(pool);
-    let tx = if run_time_ticks.is_some() {
-        let tx = db.begin().await.map_err(orm_err)?;
-        pin_version_libraries(&tx, &[id], None).await?;
-        tx
-    } else {
-        begin_version_change(&db, &[id]).await?
-    };
+    // Runtime changes can elect a different primary. Take the item before
+    // the file, the same order used by moves and deletions.
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    lock_item_for_edit(&tx, id).await?;
     let (_, existing) = lock_media_streams(&tx, id, StreamWrite::Probe)
         .await?
         .ok_or_else(|| DbError::NotFound(format!("Item {id} not found")))?;
@@ -418,7 +413,8 @@ pub async fn replace_media_content(
     id: i64,
     new_target: Option<&str>,
 ) -> DbResult<()> {
-    let tx = begin_version_change(&orm_db(pool), &[id]).await?;
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    lock_item_for_edit(&tx, id).await?;
     let (raw_streams, raw_chapters) = MediaVersions::find_by_id(id)
         .select_only()
         .columns([VerCol::MediaStreams, VerCol::Chapters])

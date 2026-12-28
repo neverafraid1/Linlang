@@ -8,7 +8,7 @@ pub async fn external_collection_scope(
     user_id: Uuid,
     is_admin: bool,
     collection: &emby_db::models::CollectionRow,
-    source_ids: &[i64],
+    source_ids: Option<&[i64]>,
     access: &UserAccessContext,
 ) -> emby_db::DbResult<Option<Vec<i64>>> {
     let col_id = collection.id;
@@ -87,7 +87,7 @@ pub async fn can_access_external_list_virtual_item(
                 user_id,
                 is_admin,
                 &collection,
-                &list.source_library_ids,
+                list.source_library_ids.as_deref(),
                 &access,
             )
             .await?

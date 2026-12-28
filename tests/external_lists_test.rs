@@ -1,4 +1,4 @@
-//! PostgreSQL 18 integration tests for external lists (MDBList & TMDB List),
+//! PostgreSQL 19 integration tests for external lists (MDBList & TMDB List),
 //! full-chart virtual item rendering (`LocationType: "Virtual"`), smart
 //! collection BoxSet sync, poster image proxy, ACL isolation, and admin CRUD.
 
@@ -385,11 +385,15 @@ async fn external_list_mdblist_virtual_library_full_chart_and_missing_items() {
     assert_eq!(owned_items.len(), 1);
     assert_eq!(owned_items[0]["Id"], inception_id.to_string());
 
-    // The old library still points at this list. A viewer with grants to both
-    // libraries must not follow a moved list through its stale parent.
+    // A physical library can never be adopted. An explicitly detached list
+    // must also refuse updates until a valid external target is restored.
     let chart = list_id.parse::<i64>().unwrap();
     let original = target_library_id.parse::<i64>().unwrap();
-    emby_db::repo::external_lists::set_targets(&pool, chart, Some(lib_a), None)
+    assert!(matches!(
+        emby_db::repo::external_lists::set_targets(&pool, chart, Some(lib_a), None).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    emby_db::repo::external_lists::set_targets(&pool, chart, None, None)
         .await
         .unwrap();
     let rejected=put_auth(&app,&format!("/Linlang/ExternalLists/{list_id}"),&admin_token)

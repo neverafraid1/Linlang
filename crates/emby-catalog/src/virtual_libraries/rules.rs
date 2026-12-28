@@ -75,7 +75,12 @@ pub async fn apply_virtual_library_config_to_item_query(
         return Ok(());
     }
 
-    let ids = visible_physical_library_ids(pool, &config.source_library_ids, access).await?;
+    let ids = visible_physical_library_ids(
+        pool,
+        (!config.source_library_ids.is_empty()).then_some(config.source_library_ids.as_slice()),
+        access,
+    )
+    .await?;
     apply_rules(
         pool,
         library_id,

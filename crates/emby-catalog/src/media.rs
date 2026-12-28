@@ -418,10 +418,9 @@ impl MediaReadCache {
         self.media_read_cache_epoch.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    fn advance_catalog_media_cache_epoch(&self) -> u64 {
+    fn advance_catalog_media_cache_epoch(&self) {
         self.catalog_media_cache_epoch
-            .fetch_add(1, Ordering::AcqRel)
-            + 1
+            .fetch_add(1, Ordering::AcqRel);
     }
 
     fn clear_local_media_read_cache(&self) {

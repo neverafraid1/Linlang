@@ -8,7 +8,7 @@ use crate::error::{MetadataError, ProviderResult};
 use emby_core::concurrency::lock_unpoisoned;
 use reqwest::{StatusCode, Url};
 use serde::de::DeserializeOwned;
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::{
@@ -17,6 +17,7 @@ use super::{
 
 const BUDGET: usize = 16 * 1024 * 1024;
 const NOT_FOUND_TTL: Duration = Duration::from_secs(10 * 60);
+const TRANSIENT_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CacheKind {
@@ -151,24 +152,65 @@ pub(crate) async fn get_artwork_response(
         .map_err(|_| MetadataError::ValidationError("Invalid artwork URL".into()))?;
     let key = artwork_cache_key(url.clone());
     let missing = || MetadataError::NotFound("Artwork HTTP 404 Not Found".into());
-    let flight = match super::RESPONSE_CACHE.acquire(key).await {
-        Lookup::Hit(_) => return Err(missing()),
+    let mut flight = match super::RESPONSE_CACHE.acquire(key, false).await {
+        Lookup::Hit(body) => {
+            let _ = body.into_result()?;
+            return Err(missing());
+        }
         Lookup::Leader(flight) => flight,
     };
     let response = client
         .get(url)
         .send()
         .await
-        .map_err(|error| classify_upstream_request_error("Artwork", error))?;
+        .map_err(|error| classify_upstream_request_error("Artwork", error))
+        .inspect_err(|error| flight.cooldown(error))?;
     if response.status() == StatusCode::NOT_FOUND {
-        flight.store(None, NOT_FOUND_TTL);
+        flight.store(Body::Missing, NOT_FOUND_TTL);
         return Err(missing());
+    }
+    if !response.status().is_success() {
+        let error = classify_upstream_http_status("Artwork", response.status());
+        if error.is_retryable() {
+            flight.cooldown(&error);
+            return Err(error);
+        }
     }
     Ok(response)
 }
 
-// None is a cached 404. Charge even empty responses for their keys and metadata.
-type Body = Option<Arc<[u8]>>;
+// Cache only sanitized, reproducible upstream failures. Cancellation and
+// credentials belong to individual callers and must never poison a key.
+#[derive(Clone)]
+enum Body {
+    Json(Arc<[u8]>),
+    Missing,
+    Timeout(Arc<str>),
+    Gateway(Arc<str>),
+    RateLimited(Arc<str>),
+}
+
+impl Body {
+    fn len(&self) -> usize {
+        match self {
+            Self::Json(bytes) => bytes.len(),
+            Self::Missing => 0,
+            Self::Timeout(message) | Self::Gateway(message) | Self::RateLimited(message) => {
+                message.len()
+            }
+        }
+    }
+
+    fn into_result(self) -> ProviderResult<Option<Arc<[u8]>>> {
+        match self {
+            Self::Json(bytes) => Ok(Some(bytes)),
+            Self::Missing => Ok(None),
+            Self::Timeout(message) => Err(MetadataError::GatewayTimeout(message.to_string())),
+            Self::Gateway(message) => Err(MetadataError::TransientGateway(message.to_string())),
+            Self::RateLimited(message) => Err(MetadataError::RateLimited(message.to_string())),
+        }
+    }
+}
 
 struct Entry {
     body: Body,
@@ -181,7 +223,7 @@ struct State {
     entries: HashMap<Arc<str>, Entry>,
     oldest: VecDeque<Arc<str>>,
     bytes: usize,
-    flights: HashMap<Arc<str>, Arc<Notify>>,
+    flights: HashMap<Arc<str>, watch::Sender<Option<Body>>>,
 }
 
 impl State {
@@ -204,11 +246,7 @@ impl State {
     fn insert(&mut self, key: Arc<str>, body: Body, ttl: Duration) {
         self.remove(&key);
         self.oldest.retain(|old| old.as_ref() != key.as_ref());
-        let cost = key.len()
-            + body.as_ref().map_or(0, |bytes| bytes.len())
-            + size_of::<Entry>()
-            + 2 * size_of::<Arc<str>>()
-            + 64;
+        let cost = key.len() + body.len() + size_of::<Entry>() + 2 * size_of::<Arc<str>>() + 64;
         if cost > BUDGET {
             return;
         }
@@ -242,41 +280,72 @@ enum Lookup<'a> {
 struct Inflight<'a> {
     cache: &'a ProviderResponseCache,
     key: Arc<str>,
+    outcome: Option<(Body, Duration)>,
 }
 
 impl Drop for Inflight<'_> {
     fn drop(&mut self) {
-        let notify = lock_unpoisoned(&self.cache.0).flights.remove(&self.key);
-        if let Some(notify) = notify {
-            notify.notify_waiters();
+        let mut state = lock_unpoisoned(&self.cache.0);
+        let sender = state.flights.remove(&self.key);
+        if let Some((body, ttl)) = self.outcome.take() {
+            // A transient failure during a forced refresh should be reported
+            // to its callers without discarding a still-valid normal response.
+            if matches!(body, Body::Json(_) | Body::Missing)
+                || !matches!(state.lookup(&self.key), Some(Body::Json(_) | Body::Missing))
+            {
+                state.insert(self.key.clone(), body.clone(), ttl);
+            }
+            drop(state);
+            if let Some(sender) = sender {
+                let _ = sender.send(Some(body));
+            }
         }
     }
 }
 
 impl ProviderResponseCache {
-    async fn acquire(&self, key: Arc<str>) -> Lookup<'_> {
+    async fn acquire(&self, key: Arc<str>, bypass: bool) -> Lookup<'_> {
         loop {
-            let waiting = {
+            let mut waiting = {
                 let mut state = lock_unpoisoned(&self.0);
-                if let Some(body) = state.lookup(&key) {
-                    return Lookup::Hit(body);
+                if let Some(sender) = state.flights.get(&key) {
+                    sender.subscribe()
+                } else {
+                    if !bypass && let Some(body) = state.lookup(&key) {
+                        return Lookup::Hit(body);
+                    }
+                    state.flights.insert(key.clone(), watch::channel(None).0);
+                    return Lookup::Leader(Inflight {
+                        cache: self,
+                        key,
+                        outcome: None,
+                    });
                 }
-                let Some(notify) = state.flights.get(&key) else {
-                    state.flights.insert(key.clone(), Arc::new(Notify::new()));
-                    return Lookup::Leader(Inflight { cache: self, key });
-                };
-                // Register before releasing the lock so even a completion
-                // before the first poll of this future cannot be lost.
-                notify.clone().notified_owned()
             };
-            waiting.await;
+            // Bypass skips past entries but shares a live fetch, including
+            // its result. A cancelled leader closes the channel with no value.
+            if waiting.changed().await.is_ok()
+                && let Some(body) = waiting.borrow_and_update().clone()
+            {
+                return Lookup::Hit(body);
+            }
         }
     }
 }
 
 impl Inflight<'_> {
-    fn store(&self, body: Body, ttl: Duration) {
-        lock_unpoisoned(&self.cache.0).insert(self.key.clone(), body, ttl);
+    fn store(&mut self, body: Body, ttl: Duration) {
+        self.outcome = Some((body, ttl));
+    }
+
+    fn cooldown(&mut self, error: &MetadataError) {
+        let body = match error {
+            MetadataError::GatewayTimeout(message) => Body::Timeout(message.as_str().into()),
+            MetadataError::TransientGateway(message) => Body::Gateway(message.as_str().into()),
+            MetadataError::RateLimited(message) => Body::RateLimited(message.as_str().into()),
+            _ => return,
+        };
+        self.store(body, TRANSIENT_TTL);
     }
 }
 
@@ -290,33 +359,38 @@ impl ProviderHttp {
         fetch: impl Future<Output = ProviderResult<ProviderResponse<'a>>>,
     ) -> ProviderResult<T> {
         let key = cache_key(self, path, params)?;
-        let _flight = if self.bypass_cache {
-            None
-        } else {
-            match self.cancellable(self.cache.acquire(key.clone())).await? {
-                Lookup::Hit(Some(bytes)) => return self.parse_bytes(&bytes),
-                Lookup::Hit(None) => return Err(self.missing()),
-                Lookup::Leader(flight) => Some(flight),
+        let mut flight = match self
+            .cancellable(self.cache.acquire(key, self.bypass_cache))
+            .await?
+        {
+            Lookup::Hit(body) => {
+                return match body.into_result()? {
+                    Some(bytes) => self.parse_bytes(&bytes),
+                    None => Err(self.missing()),
+                };
             }
+            Lookup::Leader(flight) => flight,
         };
-        let response = fetch.await?;
+        let response = fetch.await.inspect_err(|error| flight.cooldown(error))?;
         let status = response.status();
         if status == StatusCode::NOT_FOUND {
-            lock_unpoisoned(&self.cache.0).insert(key, None, NOT_FOUND_TTL);
+            flight.store(Body::Missing, NOT_FOUND_TTL);
             return Err(self.missing());
         }
         if !status.is_success() {
-            return Err(classify_upstream_http_status(self.name, status));
+            let error = classify_upstream_http_status(self.name, status);
+            flight.cooldown(&error);
+            return Err(error);
         }
         let bytes = self
             .cancellable(response.response.bytes())
             .await?
-            .map_err(|error| classify_upstream_request_error(self.name, error))?;
+            .map_err(|error| classify_upstream_request_error(self.name, error))
+            .inspect_err(|error| flight.cooldown(error))?;
         let parsed = self.parse_bytes(&bytes)?;
         if bytes.len() <= BUDGET {
-            lock_unpoisoned(&self.cache.0).insert(
-                key,
-                Some(Arc::from(bytes.as_ref())),
+            flight.store(
+                Body::Json(Arc::from(bytes.as_ref())),
                 CacheKind::for_path(path).ttl(),
             );
         }
@@ -373,8 +447,13 @@ mod tests {
             assert_eq!(CacheKind::for_path(path).ttl().as_secs(), seconds);
         }
         assert_eq!(NOT_FOUND_TTL.as_secs(), 600);
+        assert_eq!(TRANSIENT_TTL.as_secs(), 60);
         let mut state = State::default();
-        for body in [Some(Arc::<[u8]>::from(&b"{}"[..])), None] {
+        for body in [
+            Body::Json(Arc::from(&b"{}"[..])),
+            Body::Missing,
+            Body::Timeout("timeout".into()),
+        ] {
             state.insert("key".into(), body, Duration::ZERO);
             assert!(state.lookup("key").is_none());
             assert_eq!(state.bytes, 0);
@@ -386,9 +465,9 @@ mod tests {
     fn evicts_oldest_and_bounds_negative_entries_too() {
         let mut state = State::default();
         let body: Arc<[u8]> = vec![0; BUDGET / 2].into();
-        state.insert("missing".into(), None, NOT_FOUND_TTL);
-        state.insert("one".into(), Some(body.clone()), NOT_FOUND_TTL);
-        state.insert("two".into(), Some(body), NOT_FOUND_TTL);
+        state.insert("missing".into(), Body::Missing, NOT_FOUND_TTL);
+        state.insert("one".into(), Body::Json(body.clone()), NOT_FOUND_TTL);
+        state.insert("two".into(), Body::Json(body), NOT_FOUND_TTL);
         assert!(state.lookup("missing").is_none());
         assert!(state.lookup("one").is_none());
         assert!(state.lookup("two").is_some());
@@ -400,9 +479,9 @@ mod tests {
         let mut state = State::default();
         let small: Arc<[u8]> = vec![1; 128].into();
         let large: Arc<[u8]> = vec![2; 1024].into();
-        state.insert("same".into(), Some(small), NOT_FOUND_TTL);
+        state.insert("same".into(), Body::Json(small), NOT_FOUND_TTL);
         let first_bytes = state.bytes;
-        state.insert("same".into(), Some(large.clone()), NOT_FOUND_TTL);
+        state.insert("same".into(), Body::Json(large.clone()), NOT_FOUND_TTL);
         assert_eq!(state.entries.len(), 1);
         assert_eq!(state.oldest.len(), 1);
         assert_eq!(state.bytes - first_bytes, large.len() - 128);
@@ -411,10 +490,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timeout_is_shared_until_expiration_then_a_new_leader_fetches() -> ProviderResult<()> {
+        let mut http = ProviderHttp::new(
+            "Bangumi",
+            "https://example.test",
+            reqwest::Client::new(),
+            Arc::new(crate::provider::ProviderRateLimiter::new(1, Duration::ZERO)),
+        );
+        http.cache = Arc::default();
+        let path = "/v0/episodes";
+        let params = [("id", "621073"), ("page", "0")];
+        let key = cache_key(&http, path, &params)?;
+        let start = Instant::now();
+        let leader = http.cached_get::<serde_json::Value>(path, &params, async {
+            Err(MetadataError::GatewayTimeout("upstream timeout".into()))
+        });
+        assert!(matches!(
+            leader.await,
+            Err(MetadataError::GatewayTimeout(_))
+        ));
+        let cached = http
+            .cached_get::<serde_json::Value>(path, &params, async {
+                panic!("cooldown must not acquire a permit or send a request")
+            })
+            .await;
+        assert!(
+            matches!(cached, Err(MetadataError::GatewayTimeout(message)) if message == "upstream timeout")
+        );
+        {
+            let mut state = lock_unpoisoned(&http.cache.0);
+            let entry = state.entries.get_mut(&key).unwrap();
+            assert!(entry.expires >= start + TRANSIENT_TTL);
+            entry.expires = Instant::now();
+        }
+        let after = http
+            .cached_get::<serde_json::Value>(path, &params, async {
+                Err(MetadataError::ValidationError("credentials".into()))
+            })
+            .await;
+        assert!(matches!(after, Err(MetadataError::ValidationError(_))));
+        assert!(lock_unpoisoned(&http.cache.0).entries.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn dropping_leader_releases_waiter_even_without_a_result() {
         let cache = ProviderResponseCache::default();
-        let leader = cache.acquire("test".into()).await;
-        let waiter = cache.acquire("test".into());
+        let leader = cache.acquire("test".into(), false).await;
+        let waiter = cache.acquire("test".into(), false);
         tokio::pin!(waiter);
         assert!(futures_util::poll!(&mut waiter).is_pending());
         drop(leader);

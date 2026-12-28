@@ -7,7 +7,7 @@ use crate::error::DbResult;
 use sea_orm::{
     ColumnTrait, Condition, DatabaseTransaction, EntityTrait, ExprTrait, JoinType, QueryFilter,
     QuerySelect, Set,
-    sea_query::{Expr, OnConflict, Query},
+    sea_query::{Expr, Query},
 };
 use serde_json::Value as JsonValue;
 
@@ -22,6 +22,40 @@ use crate::{
 };
 
 type Identity = (String, String);
+
+/// A series/season hint on an episode is not the episode's external ID.
+/// Only identifiers of the item itself belong in the unique binding relation.
+pub(crate) fn provider_pairs(value: &JsonValue) -> DbResult<Vec<Identity>> {
+    let fields = value
+        .as_object()
+        .ok_or_else(|| crate::DbError::ValidationError("Expected provider IDs object".into()))?;
+    let mut bindings = std::collections::BTreeMap::new();
+    for (name, value) in fields {
+        let provider = name.trim().to_ascii_lowercase();
+        if matches!(
+            provider.as_str(),
+            "tmdbseries" | "tmdbseason" | "tvdbseries" | "tmdbcollection"
+        ) {
+            continue;
+        }
+        let id = value
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| crate::DbError::ValidationError(format!("Invalid {name} identifier")))?;
+        let external = if provider == "imdb" {
+            id.to_ascii_lowercase()
+        } else {
+            id.to_owned()
+        };
+        if provider.is_empty() || bindings.insert(provider, external).is_some() {
+            return Err(crate::DbError::ValidationError(
+                "Empty or duplicate provider name".into(),
+            ));
+        }
+    }
+    Ok(bindings.into_iter().collect())
+}
 type Binding = (i64, String, String);
 
 /// Imports have no source entity yet, but already know the parent version.
@@ -96,13 +130,21 @@ pub(super) async fn provider_owners(
                     "source",
                     Expr::col(("source", EntCol::Id)).eq(id),
                 );
-                Expr::col(("source", EntCol::SeriesId))
+                Expr::col(("source", EntCol::TvParentId))
             }
-            ProviderSource::Incoming { series_id } => Expr::val(series_id),
+            ProviderSource::Incoming { series_id } => {
+                use crate::entities::media_versions as v;
+                let parent = Query::select()
+                    .column(v::Column::EntityId)
+                    .from(v::Entity)
+                    .and_where(v::Column::Id.eq(series_id))
+                    .take();
+                Expr::SubQuery(None, Box::new(parent.into()))
+            }
         };
         query.and_where(Expr::cust_with_exprs(
             "$1 IS NOT DISTINCT FROM $2",
-            [Expr::col((MediaEntities, EntCol::SeriesId)), series_id],
+            [Expr::col((MediaEntities, EntCol::TvParentId)), series_id],
         ));
     }
     fetch_values(tx, &query).await
@@ -176,7 +218,6 @@ pub(super) async fn insert_bindings(
     library_id: i64,
     item_type: &str,
     identities: Vec<Identity>,
-    ignore_conflicts: bool,
 ) -> DbResult<()> {
     if identities.is_empty() {
         return Ok(());
@@ -190,30 +231,22 @@ pub(super) async fn insert_bindings(
             provider: Set(provider),
             external_id: Set(external_id),
         });
-    let mut insert = Providers::insert_many(rows);
-    if ignore_conflicts {
-        insert = insert.on_conflict(OnConflict::new().do_nothing().to_owned());
-    }
-    insert.exec_without_returning(tx).await.map_err(orm_err)?;
+    Providers::insert_many(rows)
+        .exec_without_returning(tx)
+        .await
+        .map_err(orm_err)?;
     Ok(())
 }
 
 /// Read both uniqueness constraints together, then insert all accepted pairs.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn bind_canonical_provider_ids(
     tx: &DatabaseTransaction,
     entity_id: i64,
     library_id: i64,
     item_type: &str,
     identities: Vec<Identity>,
-    provider_ids: Option<&JsonValue>,
     replace_existing: bool,
-    write_bindings: bool,
-) -> DbResult<Option<JsonValue>> {
-    let mut result = provider_ids.cloned();
-    if !write_bindings {
-        return Ok(result);
-    }
+) -> DbResult<()> {
     if replace_existing {
         Providers::delete_many()
             .filter(ProviderCol::EntityId.eq(entity_id))
@@ -222,7 +255,7 @@ pub(super) async fn bind_canonical_provider_ids(
             .map_err(orm_err)?;
     }
     if identities.is_empty() {
-        return Ok(result);
+        return Ok(());
     }
 
     let bindings = Providers::find()
@@ -237,21 +270,16 @@ pub(super) async fn bind_canonical_provider_ids(
         .all(tx)
         .await
         .map_err(orm_err)?;
-    let mut rejected = HashSet::new();
-    let mut pending = Vec::new();
-    for pair in identities {
-        let owner = bindings
-            .iter()
-            .find(|(_, p, id)| p == &pair.0 && id == &pair.1);
-        if conflicts(&bindings, entity_id, &pair) || owner.is_some_and(|row| row.0 != entity_id) {
-            rejected.insert(pair.0);
-        } else if owner.is_none() {
-            pending.push(pair);
-        }
-    }
-    insert_bindings(tx, entity_id, library_id, item_type, pending, true).await?;
-    if let Some(ids) = result.as_mut() {
-        strip_rejected(ids, &rejected);
-    }
-    Ok(result)
+    let pending = identities
+        .into_iter()
+        .filter(|pair| {
+            !conflicts(&bindings, entity_id, pair)
+                && !bindings
+                    .iter()
+                    .any(|(_, p, id)| p == &pair.0 && id == &pair.1)
+        })
+        .collect();
+    // The same advisory locks protect the owner check and the insert. A unique
+    // violation here means the caller did not hold the full binding scope.
+    insert_bindings(tx, entity_id, library_id, item_type, pending).await
 }

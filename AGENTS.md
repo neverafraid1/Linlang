@@ -51,7 +51,7 @@ TypeScript 类型检查。
 ## 测试要求
 
 需要 PostgreSQL 的端点测试应放入对应的 `tests/*_test.rs`，在 `tests/integration.rs` 注册，
-并标记 `#[ignore]`；新增的 `#[ignore]` PG18 测试需同步登记到 `scripts/b15-pg18-tests.json`
+并标记 `#[ignore]`；新增的 `#[ignore]` PG19 测试需同步登记到 `scripts/b15-pg19-tests.json`
 并更新 `scripts/test_check_arch_boundaries.py` 计数。复用会执行迁移并启动进程内服务的 `common::TestApp`。
 测试应验证状态码及 Emby 响应结构或副作用，严禁使用 `sleep` 充当时序/同步屏障；聚焦运行时，
 在 `-- --include-ignored` 前附加测试名称。

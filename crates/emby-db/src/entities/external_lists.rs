@@ -22,8 +22,6 @@ pub struct Model {
     pub show_missing_items: bool,
     #[sea_orm(column_type = "Text")]
     pub collection_type: String,
-    pub source_library_ids: Vec<i64>,
-    pub pinned_item_ids: Vec<i64>,
     pub max_items: Option<i32>,
     pub auto_refresh_hours: i32,
     pub enabled: bool,
@@ -36,24 +34,32 @@ pub struct Model {
     pub matched_entries: i32,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
+    #[sea_orm(column_type = "Text")]
+    pub management: String,
+    #[sea_orm(column_type = "Text")]
+    pub source_scope: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
     #[sea_orm(
         belongs_to = "super::collections::Entity",
-        from = "Column::TargetCollectionId",
-        to = "super::collections::Column::Id",
+        from = "(Column::TargetCollectionId, Column::Management)",
+        to = "(super::collections::Column::Id, super::collections::Column::Management)",
         on_update = "NoAction",
         on_delete = "SetNull"
     )]
     Collections,
     #[sea_orm(has_many = "super::external_list_items::Entity")]
     ExternalListItems,
+    #[sea_orm(has_many = "super::external_list_pins::Entity")]
+    ExternalListPins,
+    #[sea_orm(has_many = "super::external_list_sources::Entity")]
+    ExternalListSources,
     #[sea_orm(
         belongs_to = "super::libraries::Entity",
-        from = "Column::TargetLibraryId",
-        to = "super::libraries::Column::Id",
+        from = "(Column::TargetLibraryId, Column::Management)",
+        to = "(super::libraries::Column::Id, super::libraries::Column::Kind)",
         on_update = "NoAction",
         on_delete = "SetNull"
     )]
@@ -72,9 +78,41 @@ impl Related<super::external_list_items::Entity> for Entity {
     }
 }
 
+impl Related<super::external_list_pins::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::ExternalListPins.def()
+    }
+}
+
+impl Related<super::external_list_sources::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::ExternalListSources.def()
+    }
+}
+
 impl Related<super::libraries::Entity> for Entity {
     fn to() -> RelationDef {
-        Relation::Libraries.def()
+        super::external_list_sources::Relation::Libraries.def()
+    }
+    fn via() -> Option<RelationDef> {
+        Some(
+            super::external_list_sources::Relation::ExternalLists
+                .def()
+                .rev(),
+        )
+    }
+}
+
+impl Related<super::media_entities::Entity> for Entity {
+    fn to() -> RelationDef {
+        super::external_list_pins::Relation::MediaEntities.def()
+    }
+    fn via() -> Option<RelationDef> {
+        Some(
+            super::external_list_pins::Relation::ExternalLists
+                .def()
+                .rev(),
+        )
     }
 }
 

@@ -539,9 +539,6 @@ async fn import_media_page_item(
         ),
     );
 
-    // A forced stop can drop the future between a committed item write and
-    // its return, so mark the target before the first possible write.
-    reporter.dirty_libraries.insert(target.library_id);
     let import_outcome = target
         .import_item(
             &source_item,
@@ -867,17 +864,6 @@ async fn finish_media_library(
     reporter: &mut ProgressReporter<'_>,
 ) {
     let state = reporter.state;
-    if let Err(error) = items::refresh_library_item_counts(&state.db, library_id).await {
-        tracing::warn!(
-            library = %source_library.name,
-            library_id,
-            %error,
-            "Emby import could not refresh library item counts"
-        );
-    } else {
-        reporter.dirty_libraries.remove(&library_id);
-    }
-
     if !super::artwork::import_library_artwork_stage(
         state,
         source,

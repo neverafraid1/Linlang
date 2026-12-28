@@ -50,9 +50,10 @@ END
 pub fn inherited_parental_rating_value_sql(item_alias: &str) -> String {
     let effective_rating = format!(
         "COALESCE({item_alias}.official_rating, (SELECT series_entity.official_rating \
-         FROM media_versions series_version \
-         JOIN media_entities series_entity ON series_entity.id = series_version.entity_id \
-         WHERE series_version.id = {item_alias}.series_id AND series_entity.type = 'Series'))"
+         FROM media_entities series_entity WHERE series_entity.type = 'Series' \
+           AND series_entity.id = CASE {item_alias}.tv_parent_type \
+              WHEN 'Series' THEN {item_alias}.tv_parent_id \
+              WHEN 'Season' THEN (SELECT s.tv_parent_id FROM media_entities s WHERE s.id={item_alias}.tv_parent_id) END))"
     );
     // Preserve the NULL-only fallback used by direct item access. OFFSET 0
     // prevents PostgreSQL from inlining the series lookup into every CASE arm.
@@ -69,9 +70,10 @@ pub(crate) fn inherited_official_rating_sql(item_alias: &str) -> String {
     format!(
         "COALESCE(NULLIF(BTRIM({item_alias}.official_rating), ''), \
          (SELECT NULLIF(BTRIM(series_entity.official_rating), '') \
-          FROM media_versions series_version \
-          JOIN media_entities series_entity ON series_entity.id = series_version.entity_id \
-          WHERE series_version.id = {item_alias}.series_id AND series_entity.type = 'Series'))"
+          FROM media_entities series_entity WHERE series_entity.type = 'Series' \
+           AND series_entity.id = CASE {item_alias}.tv_parent_type \
+              WHEN 'Series' THEN {item_alias}.tv_parent_id \
+              WHEN 'Season' THEN (SELECT s.tv_parent_id FROM media_entities s WHERE s.id={item_alias}.tv_parent_id) END))"
     )
 }
 
@@ -234,7 +236,7 @@ mod tests {
     #[test]
     fn inherited_rating_uses_one_series_lookup_and_bounded_digits() {
         let sql = inherited_parental_rating_value_sql("media_items");
-        assert_eq!(sql.matches("FROM media_versions series_version").count(), 1);
+        assert_eq!(sql.matches("FROM media_entities series_entity").count(), 1);
         assert!(sql.contains("~ '^[0-9]{1,4}$'"));
         assert_eq!(parental_rating_value(Some(" 9999 ")), 9999);
         for invalid in ["00001", "999999999999999", "+1", "-5", "１２"] {

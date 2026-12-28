@@ -1,13 +1,13 @@
-"""Unit tests for scripts/perf/pg18_bench.py."""
+"""Unit tests for scripts/perf/pg19_bench.py."""
 
 from __future__ import annotations
 
 import unittest
 
-import pg18_bench
+import pg19_bench
 
 
-class Pg18BenchTests(unittest.TestCase):
+class Pg19BenchTests(unittest.TestCase):
     def test_validate_database_url_rejects_protected_databases(self) -> None:
         for bad in (
             "",
@@ -29,16 +29,16 @@ class Pg18BenchTests(unittest.TestCase):
         ):
             with self.subTest(url=bad):
                 with self.assertRaises(ValueError):
-                    pg18_bench.validate_database_url(bad)
+                    pg19_bench.validate_database_url(bad)
 
         for ok in (
             "postgres://u:p@localhost:15432/linlang_perf_bench",
             "postgres://u:p@localhost:15432/perf_bench_ab1",
         ):
-            self.assertEqual(pg18_bench.validate_database_url(ok), ok)
+            self.assertEqual(pg19_bench.validate_database_url(ok), ok)
 
     def test_render_seed_sql_uses_bigint_schema_and_populates_search_and_people(self) -> None:
-        sql = pg18_bench.render_seed_sql(
+        sql = pg19_bench.render_seed_sql(
             movies=100,
             series=10,
             seasons_per_series=2,
@@ -47,6 +47,7 @@ class Pg18BenchTests(unittest.TestCase):
             users=5,
         )
         self.assertNotIn("gen_random_uuid() AS entity_id", sql)
+        self.assertNotIn("refresh_library_item_counts", sql)
         for token in (
             "search_text",
             "pinyin_sort_name",
@@ -58,12 +59,13 @@ class Pg18BenchTests(unittest.TestCase):
             "三体",
             "\"Type\":\"Subtitle\"",
             "LinlangEmbyImport",
-            "refresh_library_item_counts",
+            "INSERT INTO content_identities",
+            "INSERT INTO content_keys",
         ):
             self.assertIn(token, sql, f"expected token missing from seed SQL: {token}")
 
     def test_summarize_timings_computes_percentiles(self) -> None:
-        summary = pg18_bench.summarize_timings([1.0, 2.0, 3.0, 4.0, 100.0])
+        summary = pg19_bench.summarize_timings([1.0, 2.0, 3.0, 4.0, 100.0])
         self.assertEqual(summary["min_ms"], 1.0)
         self.assertEqual(summary["p50_ms"], 3.0)
         self.assertEqual(summary["p95_ms"], 100.0)
@@ -72,11 +74,11 @@ class Pg18BenchTests(unittest.TestCase):
     def test_build_psql_cmd_supports_local_and_docker_exec(self) -> None:
         url = "postgres://u:p@127.0.0.1:15432/linlang_perf_bench"
         self.assertEqual(
-            pg18_bench.build_psql_cmd(url, None),
+            pg19_bench.build_psql_cmd(url, None),
             ["psql", "-v", "ON_ERROR_STOP=1", "-X", "-q", url],
         )
         self.assertEqual(
-            pg18_bench.build_psql_cmd(url, "linger-eval-db"),
+            pg19_bench.build_psql_cmd(url, "linger-eval-db"),
             ["docker", "exec", "-i", "linger-eval-db", "psql", "-v", "ON_ERROR_STOP=1", "-X", "-q", url],
         )
 
@@ -92,8 +94,8 @@ class Pg18BenchTests(unittest.TestCase):
             "emby_server_id": "bench-emby-server",
             "emby_item_id": "movie-10",
         }
-        before = dict(pg18_bench.build_bench_queries(False, True, samples))
-        after = dict(pg18_bench.build_bench_queries(True, False, samples))
+        before = dict(pg19_bench.build_bench_queries(False, True, samples))
+        after = dict(pg19_bench.build_bench_queries(True, False, samples))
 
         self.assertIn("media_streams @>", before["has_subtitles_true"])
         self.assertIn("version.has_subtitles = TRUE", after["has_subtitles_true"])
@@ -108,7 +110,7 @@ class Pg18BenchTests(unittest.TestCase):
 
     def test_compute_write_bench_total_items_matches_sql_ctes(self) -> None:
         # write_sql inserts bench_movies (500) + bench_series (100) + bench_episodes (5000) = 5600
-        self.assertEqual(pg18_bench.compute_write_bench_total_items(5000, 500), 5600)
+        self.assertEqual(pg19_bench.compute_write_bench_total_items(5000, 500), 5600)
 
 
 if __name__ == "__main__":

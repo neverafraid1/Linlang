@@ -5,7 +5,7 @@ name: linlang-eval
 
 services:
   db:
-    image: amd64/postgres:18
+    image: postgres:19-trixie
     container_name: linlang-eval-db
     environment:
       POSTGRES_USER: linlang
@@ -15,9 +15,9 @@ services:
     ports:
       - "127.0.0.1:15432:5432"
     volumes:
-      - linlang-eval-pg-data:/var/lib/postgresql
+      - linlang-eval-pg19-data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U linlang -d linlang"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U linlang -d linlang"]
       interval: 5s
       timeout: 5s
       retries: 15
@@ -78,7 +78,7 @@ services:
         condition: service_healthy
 
 volumes:
-  linlang-eval-pg-data:
+  linlang-eval-pg19-data:
   linlang-eval-cargo-home:
   linlang-eval-cargo-target:
   linlang-eval-data:

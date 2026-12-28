@@ -14,8 +14,6 @@ pub struct Model {
     #[sea_orm(column_type = "Text", nullable)]
     pub overview: Option<String>,
     #[sea_orm(column_type = "JsonBinary")]
-    pub provider_ids: Json,
-    #[sea_orm(column_type = "JsonBinary")]
     pub external_urls: Json,
     #[sea_orm(column_type = "Text", nullable)]
     pub image_url: Option<String>,
@@ -36,13 +34,38 @@ pub struct Model {
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
+    #[sea_orm(has_many = "super::person_credits::Entity")]
+    PersonCredits,
+    #[sea_orm(has_many = "super::person_provider_ids::Entity")]
+    PersonProviderIds,
     #[sea_orm(has_many = "super::user_person_data::Entity")]
     UserPersonData,
+}
+
+impl Related<super::person_credits::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::PersonCredits.def()
+    }
+}
+
+impl Related<super::person_provider_ids::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::PersonProviderIds.def()
+    }
 }
 
 impl Related<super::user_person_data::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::UserPersonData.def()
+    }
+}
+
+impl Related<super::media_entities::Entity> for Entity {
+    fn to() -> RelationDef {
+        super::person_credits::Relation::MediaEntities.def()
+    }
+    fn via() -> Option<RelationDef> {
+        Some(super::person_credits::Relation::People.def().rev())
     }
 }
 

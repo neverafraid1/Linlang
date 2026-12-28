@@ -37,6 +37,8 @@ Linlang 是一款**完全免费**、轻量高速、兼容 **Emby** 客户端的�
 
 ## 快速部署（Docker Compose）
 
+> 新部署默认使用 PostgreSQL 19。应用要求独立新库，已有部署请先阅读[建库边界](docs/guide/postgresql-19.md)，保留原数据卷。
+
 镜像发布在 GitHub Container Registry（支持 `amd64` / `arm64`）：
 
 ```text
@@ -89,13 +91,13 @@ services:
 
   db:
     container_name: linlang-db
-    image: postgres:18-trixie
+    image: postgres:19-trixie
     environment:
       <<: [*common-env, *db-auth]
     volumes:
-      - linlang-postgres18-data:/var/lib/postgresql
+      - linlang-postgres19-data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -113,7 +115,7 @@ services:
 
 volumes:
   linlang-data:
-  linlang-postgres18-data:
+  linlang-postgres19-data:
 ```
 
 ### 2. 启动与初始化

@@ -150,7 +150,13 @@ async fn collect_virtual_library_candidates(
         .await;
     }
 
-    let source_ids = physical_library_ids(pool, &config.source_library_ids, None, None).await?;
+    let source_ids = physical_library_ids(
+        pool,
+        (!config.source_library_ids.is_empty()).then_some(config.source_library_ids.as_slice()),
+        None,
+        None,
+    )
+    .await?;
     if source_ids.is_empty() {
         return Ok(Vec::new());
     }

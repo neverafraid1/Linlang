@@ -42,6 +42,8 @@ impl std::error::Error for ScanReadError {}
 pub(crate) struct MountProtectionState {
     pub(crate) probe_backoff: MountProbeBackoff,
     pub(crate) delete_breaker: RealtimeDeleteCircuitBreaker,
+    pub(crate) clouddrive: Option<Arc<emby_clouddrive::CloudDriveService>>,
+    pub(crate) probe_recoveries: HashMap<(i64, PathBuf), Instant>,
     pub(crate) pending_renames: HashMap<i64, Vec<Arc<RenamePaths>>>,
 }
 
@@ -63,6 +65,8 @@ impl MountProtectionState {
         Self {
             probe_backoff: MountProbeBackoff::new(),
             delete_breaker: RealtimeDeleteCircuitBreaker::new(),
+            clouddrive: None,
+            probe_recoveries: HashMap::new(),
             pending_renames: HashMap::new(),
         }
     }
@@ -448,13 +452,45 @@ pub(crate) fn should_extract_media_info_during_scan(
         && library_option_bool(options, "LinlangExtractMediaInfoDuringLibraryScan", false)
 }
 
-pub(crate) fn library_mount_sentinel_file(options: &serde_json::Value) -> Option<String> {
-    options
-        .get("LinlangMountSentinelFile")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
+/// Both watcher deletes and scan reconciliation use the persisted policy.
+pub(crate) struct LibraryDeletePolicy {
+    pub(crate) allow_mass_delete: bool,
+    pub(crate) sentinel: Option<String>,
+}
+
+impl LibraryDeletePolicy {
+    pub(crate) fn parse(
+        options: &serde_json::Value,
+        paths: &serde_json::Value,
+    ) -> anyhow::Result<Self> {
+        let Some(options) = options.as_object() else {
+            anyhow::bail!("Invalid library options");
+        };
+        let valid = paths.as_array().is_some_and(|paths| {
+            paths.iter().all(|p| {
+                p.as_str()
+                    .is_some_and(|path| !path.trim().is_empty() && path.trim() == path)
+            })
+        });
+        anyhow::ensure!(valid, "Invalid library mount paths");
+        let allow_mass_delete = match options.get("LinlangAllowMassDelete") {
+            None => false,
+            Some(serde_json::Value::Bool(value)) => *value,
+            _ => anyhow::bail!("Invalid LinlangAllowMassDelete"),
+        };
+        let sentinel = match options.get("LinlangMountSentinelFile") {
+            None => None,
+            Some(serde_json::Value::String(value)) if value.trim() == value => {
+                validate_sentinel_file_name(value).map_err(anyhow::Error::msg)?;
+                Some(value.clone())
+            }
+            _ => anyhow::bail!("Invalid LinlangMountSentinelFile"),
+        };
+        Ok(Self {
+            allow_mass_delete,
+            sentinel,
+        })
+    }
 }
 
 pub(crate) fn configured_library_root_paths(paths: &serde_json::Value) -> Vec<PathBuf> {
@@ -484,7 +520,7 @@ pub(crate) fn validate_sentinel_file_name(name: &str) -> Result<&Path, String> {
     let path = Path::new(name);
     let mut components = path.components();
     match (components.next(), components.next()) {
-        (Some(std::path::Component::Normal(_)), None) => Ok(path),
+        (Some(std::path::Component::Normal(file)), None) if file == name => Ok(path),
         _ => Err(format!(
             "Invalid LinlangMountSentinelFile '{name}': must be a single file name without path separators"
         )),

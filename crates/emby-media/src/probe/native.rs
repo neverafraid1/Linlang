@@ -130,18 +130,27 @@ impl AvFormatInput {
                 if !ctx.is_null() {
                     ffmpeg_sys_next::avformat_free_context(ctx);
                 }
+                // AVERROR(errno) is negative. Report only a missing local
+                // input at open time, never an HTTP 404 or a stream-info error.
+                if options.is_none()
+                    && !interrupt.timed_out.load(Ordering::Relaxed)
+                    && open_rc.checked_neg().is_some_and(|code| {
+                        std::io::Error::from_raw_os_error(code).kind()
+                            == std::io::ErrorKind::NotFound
+                    })
+                {
+                    return Err(MediaError::NotFound(error_path.to_owned()));
+                }
                 let err_msg = ffmpeg_error_string(open_rc);
-                let reason = if interrupt.timed_out.load(Ordering::Relaxed) {
-                    format!(
-                        "Media probe timed out after {}s ({err_msg})",
-                        timeout.as_secs().max(1)
-                    )
-                } else {
-                    format!("Cannot open media: {err_msg}")
-                };
+                if interrupt.timed_out.load(Ordering::Relaxed) {
+                    return Err(MediaError::ProbeTimeout {
+                        path: error_path.to_owned(),
+                        reason: format!("deadline {timeout:?} ({err_msg})"),
+                    });
+                }
                 return Err(MediaError::MediaProbeError {
-                    path: error_path.to_string(),
-                    reason,
+                    path: error_path.to_owned(),
+                    reason: format!("Cannot open media: {err_msg}"),
                 });
             }
 
@@ -153,17 +162,15 @@ impl AvFormatInput {
                 ffmpeg_sys_next::avformat_find_stream_info(guard.ctx, std::ptr::null_mut());
             if info_rc < 0 {
                 let err_msg = ffmpeg_error_string(info_rc);
-                let reason = if guard._interrupt.timed_out.load(Ordering::Relaxed) {
-                    format!(
-                        "Media probe timed out after {}s ({err_msg})",
-                        timeout.as_secs().max(1)
-                    )
-                } else {
-                    format!("Cannot read stream info: {err_msg}")
-                };
+                if guard._interrupt.timed_out.load(Ordering::Relaxed) {
+                    return Err(MediaError::ProbeTimeout {
+                        path: error_path.to_owned(),
+                        reason: format!("deadline {timeout:?} ({err_msg})"),
+                    });
+                }
                 return Err(MediaError::MediaProbeError {
-                    path: error_path.to_string(),
-                    reason,
+                    path: error_path.to_owned(),
+                    reason: format!("Cannot read stream info: {err_msg}"),
                 });
             }
             Ok(guard)

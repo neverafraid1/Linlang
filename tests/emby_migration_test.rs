@@ -1,4 +1,4 @@
-//! End-to-end PostgreSQL 18 integration tests for Emby Full One-Click Migration.
+//! End-to-end PostgreSQL 19 integration tests for Emby Full One-Click Migration.
 
 use axum::{
     Json, Router,
@@ -17,7 +17,10 @@ use std::sync::{
 use std::time::Duration;
 use uuid::Uuid;
 
-use crate::common::{TestApp, emby_auth_header, test_pool, unique_tmdb_id as unique_tmdb};
+use crate::common::{
+    TestApp, content_for_alias, emby_auth_header, seed_deferred_content, test_pool,
+    unique_tmdb_id as unique_tmdb,
+};
 
 async fn create_and_login_admin(
     app: &TestApp,
@@ -318,7 +321,7 @@ async fn spawn_mock_emby(state: MockEmbyState) -> String {
                     let recent_ts = (Utc::now() - ChronoDuration::days(2)).to_rfc3339();
 
                     if q.get("IsPlayed").map(String::as_str) == Some("true") {
-                        // Return BOTH physical versions of MigMovie -> tests PG18 batch dedup!
+                        // Return BOTH physical versions of MigMovie -> tests PG19 batch dedup!
                         // Plus a deferred unscanned movie to test pre-written provider key.
                         return Json(json!({
                             "Items": [
@@ -679,16 +682,22 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
             .await
             .unwrap()
             .expect("BoxSet must be imported");
-    let col_item_keys: Vec<String> = sqlx::query_scalar(
-        "SELECT data_key FROM collection_items WHERE collection_id = $1 ORDER BY sort_order",
+    let col_item_keys: Vec<i64> = sqlx::query_scalar(
+        "SELECT content_id FROM collection_items WHERE collection_id = $1 ORDER BY sort_order",
     )
     .bind(collection_id)
     .fetch_all(&pool)
     .await
     .unwrap();
     assert_eq!(col_item_keys.len(), 2);
-    assert!(col_item_keys.contains(&format!("movie:tmdb:{movie_tmdb}")));
-    assert!(col_item_keys.contains(&format!("series:tmdb:{series_tmdb}")));
+    assert!(
+        col_item_keys
+            .contains(&content_for_alias(&pool, &format!("movie:tmdb:{movie_tmdb}")).await)
+    );
+    assert!(
+        col_item_keys
+            .contains(&content_for_alias(&pool, &format!("series:tmdb:{series_tmdb}")).await)
+    );
     let fav_cols = emby_db::repo::collections::favorite_ids(&pool, admin_id, &[collection_id])
         .await
         .unwrap();
@@ -697,40 +706,40 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
     // Verify watched movie (merged across 2 versions -> play_count=3, favorite=true),
     // Season 0 resumable episode (9_000_000_000 ticks), Series favorite, and deferred movie key!
     let movie_ud: (bool, i32, bool) = sqlx::query_as(
-        "SELECT played, play_count, is_favorite FROM user_item_data WHERE user_id = $1 AND data_key = $2",
+        "SELECT played, play_count, is_favorite FROM user_item_data WHERE user_id = $1 AND content_id = $2",
     )
     .bind(admin_id)
-    .bind(format!("movie:tmdb:{movie_tmdb}"))
+    .bind(content_for_alias(&pool, &format!("movie:tmdb:{movie_tmdb}")).await)
     .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(movie_ud, (true, 3, true));
 
     let ep0_ud: (bool, i64) = sqlx::query_as(
-        "SELECT played, playback_position_ticks FROM user_item_data WHERE user_id = $1 AND data_key = $2",
+        "SELECT played, playback_position_ticks FROM user_item_data WHERE user_id = $1 AND content_id = $2",
     )
     .bind(admin_id)
-    .bind(format!("episode:tmdb:{series_tmdb}:s0:e1"))
+    .bind(content_for_alias(&pool, &format!("episode:tmdb:{series_tmdb}:s0:e1")).await)
     .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(ep0_ud, (false, 9_000_000_000));
 
     let series_fav: bool = sqlx::query_scalar(
-        "SELECT is_favorite FROM user_item_data WHERE user_id = $1 AND data_key = $2",
+        "SELECT is_favorite FROM user_item_data WHERE user_id = $1 AND content_id = $2",
     )
     .bind(admin_id)
-    .bind(format!("series:tmdb:{series_tmdb}"))
+    .bind(content_for_alias(&pool, &format!("series:tmdb:{series_tmdb}")).await)
     .fetch_one(&pool)
     .await
     .unwrap();
     assert!(series_fav);
 
     let deferred_ud: (bool, bool) = sqlx::query_as(
-        "SELECT played, is_favorite FROM user_item_data WHERE user_id = $1 AND data_key = $2",
+        "SELECT played, is_favorite FROM user_item_data WHERE user_id = $1 AND content_id = $2",
     )
     .bind(admin_id)
-    .bind(format!("movie:tmdb:{deferred_movie_tmdb}"))
+    .bind(content_for_alias(&pool, &format!("movie:tmdb:{deferred_movie_tmdb}")).await)
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -743,8 +752,8 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
         .unwrap();
     assert_eq!(user_playlists.len(), 1);
     assert_eq!(user_playlists[0].name, "Weekend Watchlist");
-    let pl_keys: Vec<String> = sqlx::query_scalar(
-        "SELECT data_key FROM playlist_items WHERE playlist_id = $1 ORDER BY sort_order",
+    let pl_keys: Vec<i64> = sqlx::query_scalar(
+        "SELECT content_id FROM playlist_items WHERE playlist_id = $1 ORDER BY sort_order",
     )
     .bind(user_playlists[0].id)
     .fetch_all(&pool)
@@ -753,9 +762,9 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
     assert_eq!(
         pl_keys,
         vec![
-            format!("movie:tmdb:{movie_tmdb}"),
-            format!("episode:tmdb:{series_tmdb}:s1:e1"),
-            format!("movie:tmdb:{movie_tmdb}"),
+            content_for_alias(&pool, &format!("movie:tmdb:{movie_tmdb}")).await,
+            content_for_alias(&pool, &format!("episode:tmdb:{series_tmdb}:s1:e1")).await,
+            content_for_alias(&pool, &format!("movie:tmdb:{movie_tmdb}")).await,
         ]
     );
 
@@ -781,9 +790,9 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
     //    - Mock Emby increases Playback Reporting duration from 600s -> 1800s.
     //    - Re-run migration WITHOUT explicit UserMapping for guest -> guest auto-resumes via source identity!
     let movie_ver_id: i64 = sqlx::query_scalar(
-        "SELECT primary_version_id FROM media_entities WHERE user_data_key = $1 LIMIT 1",
+        "SELECT primary_version_id FROM media_entities WHERE content_id = $1 LIMIT 1",
     )
-    .bind(format!("movie:tmdb:{movie_tmdb}"))
+    .bind(content_for_alias(&pool, &format!("movie:tmdb:{movie_tmdb}")).await)
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -791,9 +800,10 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO playlist_items (playlist_id, entry_id, data_key, sort_order) VALUES ($1, 99, 'movie:tmdb:999999', 99)",
+        "INSERT INTO playlist_items (playlist_id, entry_id, content_id, sort_order) VALUES ($1, 99, $2, 99)",
     )
     .bind(user_playlists[0].id)
+    .bind(crate::common::detached_content(&pool, "Movie").await)
     .execute(&pool)
     .await
     .unwrap();
@@ -844,10 +854,10 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
 
     // Actively unplayed movie MUST remain unplayed with play_count = 0!
     let movie_ud_after: (bool, i32) = sqlx::query_as(
-        "SELECT played, play_count FROM user_item_data WHERE user_id = $1 AND data_key = $2",
+        "SELECT played, play_count FROM user_item_data WHERE user_id = $1 AND content_id = $2",
     )
     .bind(admin_id)
-    .bind(format!("movie:tmdb:{movie_tmdb}"))
+    .bind(content_for_alias(&pool, &format!("movie:tmdb:{movie_tmdb}")).await)
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -1235,7 +1245,7 @@ async fn test_emby_migration_rejects_explicit_and_autoresume_user_collision() {
     }
 
     let leaked_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM user_item_data WHERE user_id = $1 AND data_key IN ($2, $3)",
+        "SELECT COUNT(*) FROM user_item_data WHERE user_id = $1 AND content_id IN (SELECT content_id FROM content_keys WHERE data_key IN ($2, $3))",
     )
     .bind(local_x)
     .bind(format!("movie:tmdb:{tmdb_a}"))
@@ -1630,7 +1640,7 @@ async fn test_emby_migration_deferred_attach_preserves_manual_mark_unplayed_zero
     .await
     .unwrap();
 
-    // 1. Local unscraped movie starts with an `entity:*` key.
+    // Unscraped content has its own ID but no trusted alias.
     let movie_ver = emby_db::repo::items::insert(
         &pool,
         &emby_db::repo::items::MediaItemInsert {
@@ -1645,14 +1655,8 @@ async fn test_emby_migration_deferred_attach_preserves_manual_mark_unplayed_zero
     )
     .await
     .unwrap();
-    let old_key: String = sqlx::query_scalar(
-        "SELECT me.user_data_key FROM media_versions mv JOIN media_entities me ON me.id = mv.entity_id WHERE mv.id = $1",
-    )
-    .bind(movie_ver)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert!(old_key.starts_with("entity:"));
+    let old_key = crate::common::content_for_version(&pool, movie_ver).await;
+    crate::common::assert_no_alias(&pool, old_key).await;
 
     // 2. User explicitly Marks Unplayed at NOW() -> played=false, play_count=0, last_played_date=NULL, playback_position_updated_at=NOW().
     emby_db::repo::playstate::mark_unplayed(&pool, user_id, movie_ver)
@@ -1703,10 +1707,10 @@ async fn test_emby_migration_deferred_attach_preserves_manual_mark_unplayed_zero
     //    while merging is_favorite=true!
     let row: (bool, i32, i64, bool, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
         "SELECT played, play_count, playback_position_ticks, is_favorite, last_played_date
-           FROM user_item_data WHERE user_id = $1 AND data_key = $2",
+           FROM user_item_data WHERE user_id = $1 AND content_id = $2",
     )
     .bind(user_id)
-    .bind(&target_key)
+    .bind(content_for_alias(&pool, &target_key).await)
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -1884,10 +1888,10 @@ async fn test_emby_migration_cross_chunk_same_udk_preserves_max_play_count() {
         assert_eq!(job["State"], "Completed");
 
         let play_count: i32 = sqlx::query_scalar(
-            "SELECT play_count FROM user_item_data WHERE user_id = $1 AND data_key = $2",
+            "SELECT play_count FROM user_item_data WHERE user_id = $1 AND content_id = $2",
         )
         .bind(uid)
-        .bind(format!("movie:tmdb:{shared_tmdb}"))
+        .bind(content_for_alias(&pool, &format!("movie:tmdb:{shared_tmdb}")).await)
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -1989,13 +1993,7 @@ async fn test_emby_migration_episode_child_provider_conflict_is_rejected() {
     )
     .await
     .unwrap();
-    let local_ep_key: String = sqlx::query_scalar(
-        "SELECT me.user_data_key FROM media_versions mv JOIN media_entities me ON me.id = mv.entity_id WHERE mv.id = $1",
-    )
-    .bind(local_ep_ver)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let local_ep_key = crate::common::content_for_version(&pool, local_ep_ver).await;
 
     // Source Emby has an Episode under the SAME Series Tmdb + S01E01,
     // but its own Episode Tmdb ID CONFLICTS with local_ep_ver's Episode Tmdb ID.
@@ -2099,10 +2097,10 @@ async fn test_emby_migration_episode_child_provider_conflict_is_rejected() {
     assert_eq!(job["State"], "Completed");
 
     let wrongly_marked: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM user_item_data WHERE user_id = $1 AND data_key = $2",
+        "SELECT COUNT(*) FROM user_item_data WHERE user_id = $1 AND content_id = $2",
     )
     .bind(admin_id)
-    .bind(&local_ep_key)
+    .bind(local_ep_key)
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -2172,7 +2170,8 @@ async fn test_emby_migration_local_version_concurrent_reidentify_conflict_skips(
     assert_eq!(
         resolved[1],
         Some(emby_db::repo::user_data_key::ResolvedLockedKey {
-            data_key: format!("movie:tmdb:{tmdb_200}"),
+            content_id: crate::common::content_for_alias(&pool, &format!("movie:tmdb:{tmdb_200}"))
+                .await,
             is_deferred: false,
         })
     );
@@ -2653,14 +2652,12 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
     )
     .await
     .unwrap();
-    let local_ep_key: String = sqlx::query_scalar(
-        "SELECT me.user_data_key FROM media_versions mv JOIN media_entities me ON me.id = mv.entity_id WHERE mv.id = $1",
-    )
-    .bind(ep_ver)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(local_ep_key, format!("episode:tmdb:{series_tmdb}:s1:e1"));
+    let local_ep_key = crate::common::content_for_version(&pool, ep_ver).await;
+    let episode_alias = format!("episode:tmdb:{series_tmdb}:s1:e1");
+    assert_eq!(
+        local_ep_key,
+        crate::common::content_for_alias(&pool, &episode_alias).await
+    );
 
     // A local match that lands after initial resolution must bind to the
     // selected local key, and still satisfy the source coordinates.
@@ -2676,7 +2673,7 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
         index_number: Some(number),
     };
     let by_series = ResolvedMediaRef::DeferredProviderKey {
-        canonical_key: local_ep_key.clone(),
+        canonical_key: episode_alias,
         media_type: "Episode".into(),
         lookup_providers: vec![("tmdb".into(), series_tmdb.clone())],
         item_providers: vec![],
@@ -2689,7 +2686,7 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
         .unwrap();
     tx.commit().await.unwrap();
     let local = Some(ResolvedLockedKey {
-        data_key: local_ep_key.clone(),
+        content_id: local_ep_key,
         is_deferred: false,
     });
     assert_eq!(resolved, vec![local.clone(), None, local]);
@@ -2778,10 +2775,10 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
     assert_eq!(job["State"], "Completed");
 
     let matched_on_canonical: Option<(bool, i32)> = sqlx::query_as(
-        "SELECT played, play_count FROM user_item_data WHERE user_id = $1 AND data_key = $2",
+        "SELECT played, play_count FROM user_item_data WHERE user_id = $1 AND content_id = $2",
     )
     .bind(admin_id)
-    .bind(&local_ep_key)
+    .bind(local_ep_key)
     .fetch_optional(&pool)
     .await
     .unwrap();
@@ -3057,8 +3054,8 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
     assert_eq!(failure["ItemType"], "CollectionLibrary");
 
     // Verify happy-path playlist replacement (4 -> 3 items in exact order [tmdb1, tmdb2, tmdb1])
-    let pl_keys: Vec<String> = sqlx::query_scalar(
-        "SELECT data_key FROM playlist_items WHERE playlist_id = $1 ORDER BY sort_order ASC",
+    let pl_keys: Vec<i64> = sqlx::query_scalar(
+        "SELECT content_id FROM playlist_items WHERE playlist_id = $1 ORDER BY sort_order ASC",
     )
     .bind(pl_id)
     .fetch_all(&pool)
@@ -3067,9 +3064,9 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
     assert_eq!(
         pl_keys,
         vec![
-            format!("movie:tmdb:{tmdb1}"),
-            format!("movie:tmdb:{tmdb2}"),
-            format!("movie:tmdb:{tmdb1}"),
+            content_for_alias(&pool, &format!("movie:tmdb:{tmdb1}")).await,
+            content_for_alias(&pool, &format!("movie:tmdb:{tmdb2}")).await,
+            content_for_alias(&pool, &format!("movie:tmdb:{tmdb1}")).await,
         ]
     );
 
@@ -3183,7 +3180,7 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
     assert_eq!(other_hist_count, 0);
 
     // Concurrent race: `merge_imported_user_data_batch` (with hide_from_resume=Some(true))
-    // racing `items::update_metadata` upgrading `entity:*` -> `movie:tmdb:{race_tmdb}`!
+    // racing an identity enrichment on the same version.
     let race_tmdb = unique_tmdb().to_string();
     let race_ver = emby_db::repo::items::insert(
         &pool,
@@ -3198,13 +3195,7 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
     )
     .await
     .unwrap();
-    let race_old_key: String = sqlx::query_scalar(
-        "SELECT me.user_data_key FROM media_versions mv JOIN media_entities me ON me.id = mv.entity_id WHERE mv.id = $1",
-    )
-    .bind(race_ver)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let race_old_key = crate::common::content_for_version(&pool, race_ver).await;
     let race_update = emby_db::repo::items::MediaItemUpdate {
         provider_ids: Some(json!({ "Tmdb": race_tmdb })),
         ..Default::default()
@@ -3226,27 +3217,23 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
     res_upgrade.unwrap();
     res_merge.unwrap();
 
-    let race_canonical = format!("movie:tmdb:{race_tmdb}");
+    let race_canonical = content_for_alias(&pool, &format!("movie:tmdb:{race_tmdb}")).await;
     let race_row: (bool, bool, bool) = sqlx::query_as(
-        "SELECT played, is_favorite, hide_from_resume FROM user_item_data WHERE user_id = $1 AND data_key = $2",
+        "SELECT played, is_favorite, hide_from_resume FROM user_item_data WHERE user_id = $1 AND content_id = $2",
     )
     .bind(admin_id)
-    .bind(&race_canonical)
+    .bind(race_canonical)
     .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(race_row, (true, true, true));
-    let orphan_old: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM user_item_data WHERE user_id = $1 AND data_key = $2",
-    )
-    .bind(admin_id)
-    .bind(&race_old_key)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
     assert_eq!(
-        orphan_old, 0,
-        "no orphaned user_item_data on old entity:* key after concurrent upgrade"
+        race_canonical, race_old_key,
+        "adding the first alias must preserve the original content ID"
+    );
+    assert_eq!(
+        crate::common::content_for_version(&pool, race_ver).await,
+        race_canonical
     );
 }
 
@@ -3711,7 +3698,7 @@ async fn test_emby_migration_guest_library_visibility_with_hyphenated_guid_and_c
 
 /// Regression test for cross-provider / unscraped multi-version chunk boundary:
 /// When two source Emby versions resolve to physical versions of the SAME local
-/// movie entity (sharing one `entity.user_data_key`), one carrying `Tmdb` and
+/// movie entity (sharing one `entity.content_id`), one carrying `Tmdb` and
 /// the other either unscraped (`{}`) or carrying only `Imdb`, separating them
 /// across a 200-item batch boundary MUST NOT split them into separate batches
 /// and lose the higher equal-timestamp `play_count`.
@@ -3832,7 +3819,7 @@ async fn test_emby_migration_cross_chunk_cross_provider_and_unscraped_multiversi
     // Build 210 filler deferred items whose canonical keys (`k:movie:tmdb:999...`)
     // sort strictly between `k:movie:imdb:tt9...` / `k:movie:tmdb:7...` and `v:<uuid>`,
     // forcing A1/A2 and B1/B2 into DIFFERENT 200-item batches unless grouped by
-    // the resolved local `entity.user_data_key`.
+    // the resolved local `entity.content_id`.
     let mut played_items = Vec::new();
     played_items.push(json!({
         "Id": "a-001",
@@ -4026,11 +4013,11 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
     // Seed pre-existing IMDb watch history to prove `insert_migrated_item`
     // upgrades alias keys (`movie:imdb:*` -> `movie:tmdb:*`) on fresh insert.
     sqlx::query(
-        r#"INSERT INTO user_item_data (user_id, data_key, played, play_count, is_favorite)
+        r#"INSERT INTO user_item_data (user_id, content_id, played, play_count, is_favorite)
            VALUES ($1, $2, TRUE, 4, TRUE)"#,
     )
     .bind(admin_id)
-    .bind(format!("movie:imdb:{movie_imdb}"))
+    .bind(seed_deferred_content(&pool, "Movie", &format!("movie:imdb:{movie_imdb}")).await)
     .execute(&pool)
     .await
     .unwrap();
@@ -4487,23 +4474,25 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
         "ghost Series with no disk files must not be created"
     );
 
-    // TV hierarchy + user_data_key + chapters + library_item_counts verified!
+    // Hierarchy, stable content identity, chapters and live item counts.
     let ep1_row = emby_db::repo::items::get_by_path(&pool, &ep1_s)
         .await
         .unwrap()
         .expect("Episode 1 must be imported directly");
     assert!(ep1_row.series_id.is_some() && ep1_row.season_id.is_some());
     assert_eq!(ep1_row.intro_start_ticks, Some(1_000_000_000));
-    let ep1_udk: String =
-        sqlx::query_scalar("SELECT user_data_key FROM media_entities WHERE id = $1")
-            .bind(ep1_row.entity_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(ep1_udk, format!("episode:tmdb:{series_tmdb}:s1:e1"));
+    let ep1_udk: i64 = sqlx::query_scalar("SELECT content_id FROM media_entities WHERE id = $1")
+        .bind(ep1_row.entity_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        ep1_udk,
+        content_for_alias(&pool, &format!("episode:tmdb:{series_tmdb}:s1:e1")).await
+    );
 
     let movie_count: i64 = sqlx::query_scalar(
-        "SELECT item_count FROM library_item_counts WHERE library_id = $1 AND item_type = 'Movie'",
+        "SELECT count(*) FROM media_entities WHERE library_id=$1 AND type='Movie' AND primary_version_id IS NOT NULL",
     )
     .bind(v1080.library_id)
     .fetch_one(&pool)
@@ -4516,10 +4505,10 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
 
     // Pre-existing IMDb watch history must have upgraded to TMDB canonical key on fresh insert.
     let upgraded_ud: (bool, i32, bool) = sqlx::query_as(
-        "SELECT played, play_count, is_favorite FROM user_item_data WHERE user_id = $1 AND data_key = $2",
+        "SELECT played, play_count, is_favorite FROM user_item_data WHERE user_id = $1 AND content_id = $2",
     )
     .bind(admin_id)
-    .bind(format!("movie:tmdb:{movie_tmdb}"))
+    .bind(content_for_alias(&pool, &format!("movie:tmdb:{movie_tmdb}")).await)
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -5059,9 +5048,9 @@ mod lazy_tv {
                 .unwrap()
         }
 
-        async fn key_and_xmin(&self, entity_id: i64) -> (String, i64) {
+        async fn key_and_xmin(&self, entity_id: i64) -> (i64, i64) {
             sqlx::query_as(
-                "SELECT user_data_key, xmin::text::bigint FROM media_entities WHERE id = $1",
+                "SELECT content_id, xmin::text::bigint FROM media_entities WHERE id = $1",
             )
             .bind(entity_id)
             .fetch_one(&self.pool)
@@ -5069,10 +5058,11 @@ mod lazy_tv {
             .unwrap()
         }
 
-        async fn episodes(&self, series_id: i64) -> Vec<(i64, String, i64)> {
-            let rows: Vec<(i64, String, i64)> = sqlx::query_as(
-                r#"SELECT id, user_data_key, xmin::text::bigint FROM media_entities
-                   WHERE series_id = $1 AND type = 'Episode' ORDER BY index_number"#,
+        async fn episodes(&self, series_id: i64) -> Vec<(i64, i64, i64)> {
+            let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+                r#"SELECT e.id, e.content_id, e.xmin::text::bigint FROM media_entities e
+                   JOIN catalog_entries c ON c.id=e.id
+                   WHERE c.series_id=$1 AND e.type='Episode' ORDER BY e.index_number"#,
             )
             .bind(series_id)
             .fetch_all(&self.pool)
@@ -5082,7 +5072,11 @@ mod lazy_tv {
             for (offset, (_, key, _)) in rows.iter().enumerate() {
                 assert_eq!(
                     key,
-                    &format!("episode:tmdb:{}:s1:e{}", self.source.tmdb, offset + 1)
+                    &content_for_alias(
+                        &self.pool,
+                        &format!("episode:tmdb:{}:s1:e{}", self.source.tmdb, offset + 1)
+                    )
+                    .await
                 );
             }
             rows
@@ -5090,7 +5084,7 @@ mod lazy_tv {
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn fresh_import_finalizes_series_without_rewriting_episode_keys() {
         let f = Fixture::new(Scenario::Fresh).await;
         let id = f.start().await;
@@ -5192,19 +5186,19 @@ mod lazy_tv {
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn reimport_upgrades_a_scanner_placeholder_in_place() {
         import_over_existing_series(false).await;
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn provider_collision_links_children_to_the_surviving_series_version() {
         import_over_existing_series(true).await;
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn locked_tvdb_collision_preserves_metadata_artwork_and_episode_keys() {
         let f = Fixture::new(Scenario::LockedCollision).await;
         let library = f.seed_library().await;
@@ -5214,9 +5208,9 @@ mod lazy_tv {
         seed.is_locked = true;
         seed.overview = Some("Curated overview".into());
         seed.people = json!([{"Id": "curated", "Name": "Curated Actor", "Type": "Actor"}]);
-        seed.image_tags = json!({"Logo": "curated-logo"});
         seed.provider_ids = json!({"Tvdb": f.source.tvdb});
         let (series_id, entity_id) = items::insert_migrated_item(&f.pool, &seed).await.unwrap();
+        crate::common::set_artwork(&f.pool, series_id, &[("Logo", "curated-logo")]).await;
 
         let mut child = empty_media_insert("Existing episode".into(), "Episode", library);
         child.series_id = Some(series_id);
@@ -5226,11 +5220,20 @@ mod lazy_tv {
         child.path = Some(path.to_string_lossy().into_owned());
         let (_, child_entity) = items::insert_migrated_item(&f.pool, &child).await.unwrap();
         let series_before = f.key_and_xmin(entity_id).await;
+        let cast_before = items::get_by_id(&f.pool, series_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .people;
+        assert_eq!(cast_before[0]["Id"], "curated");
         let child_before = f.key_and_xmin(child_entity).await;
-        assert_eq!(series_before.0, format!("series:tvdb:{}", f.source.tvdb));
+        assert_eq!(
+            series_before.0,
+            content_for_alias(&f.pool, &format!("series:tvdb:{}", f.source.tvdb)).await
+        );
         assert_eq!(
             child_before.0,
-            format!("episode:tvdb:{}:s1:e9", f.source.tvdb)
+            content_for_alias(&f.pool, &format!("episode:tvdb:{}:s1:e9", f.source.tvdb)).await
         );
 
         for _ in 0..2 {
@@ -5254,8 +5257,8 @@ mod lazy_tv {
             assert!(series.is_locked);
             assert_eq!(series.name, seed.name);
             assert_eq!(series.overview, seed.overview);
-            assert_eq!(series.people, seed.people);
-            assert_eq!(series.image_tags, seed.image_tags);
+            assert_eq!(series.people, cast_before);
+            assert_eq!(series.image_tags, json!({"Logo":"curated-logo"}));
             assert_eq!(series.provider_ids, seed.provider_ids);
             assert_eq!(f.key_and_xmin(entity_id).await, series_before);
             assert_eq!(f.key_and_xmin(child_entity).await, child_before);
@@ -5264,14 +5267,15 @@ mod lazy_tv {
                 assert_eq!(episode.series_id, Some(series_id));
                 assert_eq!(
                     f.key_and_xmin(episode.entity_id).await.0,
-                    format!("episode:tvdb:{}:s1:e{n}", f.source.tvdb)
+                    content_for_alias(&f.pool, &format!("episode:tvdb:{}:s1:e{n}", f.source.tvdb))
+                        .await
                 );
             }
         }
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn locked_season_on_an_existing_path_preserves_curated_fields() {
         let f = Fixture::new(Scenario::Reimport).await;
         let episodes = vec![episode(1, "season-u", Some(7))];
@@ -5283,10 +5287,10 @@ mod lazy_tv {
             is_locked: Some(true),
             provider_ids: Some(json!({"Tvdb": f.source.tvdb})),
             people: Some(json!([{"Name": "Curated Actor"}])),
-            image_tags: Some(json!({"Logo": "curated"})),
             ..Default::default()
         };
         items::update_metadata(&f.pool, id, &curated).await.unwrap();
+        crate::common::set_artwork(&f.pool, id, &[("Logo", "curated")]).await;
         let before = items::get_by_id(&f.pool, id).await.unwrap().unwrap();
         let key = f.key_and_xmin(before.entity_id).await;
         // The write itself must still respect a lock acquired after cast selection.
@@ -5309,7 +5313,7 @@ mod lazy_tv {
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn finalization_redirect_to_a_locked_series_skips_artwork() {
         let f = Fixture::new(Scenario::LockedCollision).await;
         let library = f.seed_library().await;
@@ -5318,10 +5322,10 @@ mod lazy_tv {
         survivor.is_synthetic = true;
         survivor.is_locked = true;
         survivor.provider_ids = json!({"Tvdb": f.source.tvdb});
-        survivor.image_tags = json!({"Logo": "original"});
         let (id, entity) = items::insert_migrated_item(&f.pool, &survivor)
             .await
             .unwrap();
+        crate::common::set_artwork(&f.pool, id, &[("Logo", "original")]).await;
         let before = f.key_and_xmin(entity).await;
         // The direct folder path wins in the physical pass. The collision
         // becomes visible only when the placeholder receives provider IDs.
@@ -5340,7 +5344,7 @@ mod lazy_tv {
         let actual = items::get_by_id(&f.pool, id).await.unwrap().unwrap();
         assert_eq!(actual.name, survivor.name);
         assert_eq!(actual.people, survivor.people);
-        assert_eq!(actual.image_tags, survivor.image_tags);
+        assert_eq!(actual.image_tags, json!({"Logo":"original"}));
         assert_eq!(actual.provider_ids, survivor.provider_ids);
         assert_eq!(f.key_and_xmin(entity).await, before);
         for n in 1..=3 {
@@ -5348,13 +5352,14 @@ mod lazy_tv {
             assert_eq!(child.series_id, Some(id));
             assert_eq!(
                 f.key_and_xmin(child.entity_id).await.0,
-                format!("episode:tvdb:{}:s1:e{n}", f.source.tvdb)
+                content_for_alias(&f.pool, &format!("episode:tvdb:{}:s1:e{n}", f.source.tvdb))
+                    .await
             );
         }
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn season_provider_collision_cannot_link_episodes_across_series() {
         let f = Fixture::new(Scenario::SeasonCollision).await;
         let folder = f.root.path().join("B/Season 01");
@@ -5430,7 +5435,8 @@ mod lazy_tv {
             if numbered {
                 assert_eq!(
                     f.key_and_xmin(episode.entity_id).await.0,
-                    format!("episode:tmdb:{}:s{n}:e1", f.source.tmdb)
+                    content_for_alias(&f.pool, &format!("episode:tmdb:{}:s{n}:e1", f.source.tmdb))
+                        .await
                 );
             }
         }
@@ -5438,19 +5444,19 @@ mod lazy_tv {
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn explicit_parents_use_distinct_prefetched_season_numbers() {
         assert_distinct_seasons(true).await;
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn explicit_parents_keep_unnumbered_seasons_distinct() {
         assert_distinct_seasons(false).await;
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn mixed_unnumbered_parents_keep_the_same_seasons_in_both_orders() {
         for explicit_first in [false, true] {
             let f = Fixture::new(Scenario::MixedUnnumbered { explicit_first }).await;
@@ -5536,7 +5542,7 @@ mod lazy_tv {
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn explicit_reimport_reuses_the_numbered_season_without_provider_ids() {
         for (existing_first, old_number) in [
             (false, Some(7)),
@@ -5559,11 +5565,10 @@ mod lazy_tv {
             );
 
             if old_number.is_none() {
-                // A previous import could leave the episode with only a fallback key.
-                sqlx::query(
-                    "UPDATE media_entities SET parent_index_number = NULL,
-                         user_data_key = 'entity:' || id::text WHERE id = $1",
-                )
+                // Reproduce an earlier incomplete import without a confirmed identity.
+                sqlx::query("WITH c AS (INSERT INTO content_identities(type) VALUES ('Episode') RETURNING id)
+                      UPDATE media_entities SET observed_season_number = NULL,
+                         content_id = c.id FROM c WHERE media_entities.id = $1")
                 .bind(original.entity_id)
                 .execute(&f.pool)
                 .await
@@ -5580,14 +5585,15 @@ mod lazy_tv {
                 assert_eq!(row.parent_index_number, Some(7));
                 assert_eq!(
                     f.key_and_xmin(row.entity_id).await.0,
-                    format!("episode:tmdb:{}:s7:e{n}", f.source.tmdb)
+                    content_for_alias(&f.pool, &format!("episode:tmdb:{}:s7:e{n}", f.source.tmdb))
+                        .await
                 );
             }
         }
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn explicit_reimport_adds_a_season_number_in_both_episode_orders() {
         for existing_first in [false, true] {
             let f = Fixture::new(Scenario::Reimport).await;
@@ -5621,7 +5627,7 @@ mod lazy_tv {
             );
             assert_eq!(
                 f.key_and_xmin(updated.entity_id).await.0,
-                format!("season:tmdb:{}:s7", f.source.tmdb)
+                content_for_alias(&f.pool, &format!("season:tmdb:{}:s7", f.source.tmdb)).await
             );
             for n in 1..=3 {
                 let child = f.episode_at(series.library_id, n).await;
@@ -5631,14 +5637,15 @@ mod lazy_tv {
                 assert_eq!(child.parent_index_number, Some(7));
                 assert_eq!(
                     f.key_and_xmin(child.entity_id).await.0,
-                    format!("episode:tmdb:{}:s7:e{n}", f.source.tmdb)
+                    content_for_alias(&f.pool, &format!("episode:tmdb:{}:s7:e{n}", f.source.tmdb))
+                        .await
                 );
             }
         }
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn missing_series_id_uses_the_prefetched_parent_on_insert_and_path_match() {
         let f = Fixture::new(Scenario::Reimport).await;
         let mut item = episode(1, "season-u", Some(7));
@@ -5649,7 +5656,7 @@ mod lazy_tv {
         assert_eq!(child.series_id, Some(series.id));
         assert_eq!(
             f.key_and_xmin(child.entity_id).await.0,
-            format!("episode:tmdb:{}:s7:e1", f.source.tmdb)
+            content_for_alias(&f.pool, &format!("episode:tmdb:{}:s7:e1", f.source.tmdb)).await
         );
         assert_eq!(series.extra_data["LinlangEmbyImport"]["ItemId"], "series-a");
         assert_eq!(series.people[0]["Name"], "Actor A");
@@ -5683,7 +5690,7 @@ mod lazy_tv {
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn nul_failure_keeps_the_terminal_summary_and_the_next_valid_episode() {
         let f = Fixture::new(Scenario::Reimport).await;
         let job = f
@@ -5711,7 +5718,7 @@ mod lazy_tv {
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn cancellation_after_metadata_failure_persists_the_sanitized_summary() {
         let f = Fixture::new(Scenario::CancelAfterFailure).await;
         let id = f.start().await;
@@ -5737,7 +5744,7 @@ mod lazy_tv {
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn failed_first_episode_removes_new_parents_and_skips_finalization() {
         let f = Fixture::new(Scenario::Reimport).await;
         let job = f.run_episodes(vec![malformed_episode()]).await;
@@ -5754,7 +5761,7 @@ mod lazy_tv {
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn failed_first_episode_keeps_a_redirected_existing_series() {
         let f = Fixture::new(Scenario::Reimport).await;
         let library = f.seed_library().await;
@@ -5775,7 +5782,7 @@ mod lazy_tv {
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn locked_physical_redirect_preserves_entity_but_imports_version_media_and_chapters() {
         let f = Fixture::new(Scenario::Reimport).await;
         let library = f.seed_library().await;
@@ -5883,7 +5890,7 @@ mod lazy_tv {
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn implicit_reimport_uses_only_markerless_synthetic_unnumbered_seasons_in_both_orders() {
         for previous in [
             PreviousSeason::Marked,
@@ -5932,17 +5939,15 @@ mod lazy_tv {
                     assert_eq!(row.parent_id, Some(target.id));
                     assert_eq!(row.season_id, Some(target.id));
                     assert_eq!(row.parent_index_number, None);
-                    assert_eq!(
-                        f.key_and_xmin(row.entity_id).await.0,
-                        format!("entity:{}", row.entity_id)
-                    );
+                    crate::common::assert_no_alias(&f.pool, f.key_and_xmin(row.entity_id).await.0)
+                        .await;
                 }
             }
         }
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn cancellation_on_second_prefetch_page_leaves_no_hierarchy() {
         let f = Fixture::new(Scenario::CancelPrefetch).await;
         let id = f.start().await;
@@ -5967,7 +5972,7 @@ mod lazy_tv {
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    #[ignore = "requires a disposable PostgreSQL test database"]
     async fn failed_prefetch_page_records_one_error_and_finalizes_the_first_page() {
         let f = Fixture::new(Scenario::FailPrefetch).await;
         let id = f.start().await;
@@ -6047,7 +6052,7 @@ mod verified_playback {
     }
 
     #[tokio::test]
-    #[ignore = "requires PostgreSQL 18"]
+    #[ignore = "requires PostgreSQL"]
     async fn test_emby_migration_rejects_disjoint_providers_and_changed_canonical_keys() {
         let (_app, pool, user) = fixture().await;
         let tmdb = unique_tmdb().to_string();
@@ -6055,7 +6060,10 @@ mod verified_playback {
         let targets = user_data_key::migration_targets_for_versions(&pool, &[id])
             .await
             .unwrap();
-        assert_eq!(targets[&id].user_data_key, format!("movie:tmdb:{tmdb}"));
+        assert_eq!(
+            targets[&id].content_id,
+            crate::common::content_for_alias(&pool, &format!("movie:tmdb:{tmdb}")).await
+        );
         let providers = vec![("tmdb".to_owned(), tmdb.clone())];
         let pinned = ResolvedMediaRef::local_target(
             targets[&id].clone(),
@@ -6068,35 +6076,23 @@ mod verified_playback {
 
         // Re-identification keeps the version addressable under an unrelated IMDb ID.
         let imdb = format!("tt{}", unique_tmdb());
-        sqlx::query(
-            "UPDATE media_entities SET provider_ids = $2, user_data_key = $3
-             WHERE id = (SELECT entity_id FROM media_versions WHERE id = $1)",
-        )
-        .bind(id)
-        .bind(json!({"Imdb": imdb}))
-        .bind(format!("movie:imdb:{imdb}"))
-        .execute(&pool)
-        .await
-        .unwrap();
+        items::apply_manual_identification(&pool, id, &json!({"Imdb":imdb}))
+            .await
+            .unwrap()
+            .unwrap();
         let checked = ResolvedMediaRef::local_checked(id, "Movie", providers);
         assert_rejected(&pool, user, &checked).await;
         assert_rejected(&pool, user, &pinned).await;
 
         // Even a matching provider cannot authorize a different canonical key.
-        sqlx::query(
-            "UPDATE media_entities SET provider_ids = $2
-             WHERE id = (SELECT entity_id FROM media_versions WHERE id = $1)",
-        )
-        .bind(id)
-        .bind(json!({"Tmdb": tmdb, "Imdb": imdb}))
-        .execute(&pool)
-        .await
-        .unwrap();
+        sqlx::query("INSERT INTO media_entity_provider_ids(entity_id,library_id,media_type,provider,external_id)
+            SELECT entity_id,library_id,'Movie','tmdb',$2 FROM media_versions WHERE id=$1")
+            .bind(id).bind(tmdb).execute(&pool).await.unwrap();
         assert_rejected(&pool, user, &pinned).await;
     }
 
     #[tokio::test]
-    #[ignore = "requires PostgreSQL 18"]
+    #[ignore = "requires PostgreSQL"]
     async fn test_emby_migration_rechecks_episode_coordinates_and_parent_series() {
         let (_app, pool, user) = fixture().await;
         let name = format!("Show_{}", Uuid::new_v4().simple());
@@ -6127,7 +6123,7 @@ mod verified_playback {
         // Leave the child's stored key untouched to test independent hierarchy checks.
         for (season, episode) in [(1, 1), (0, 2), (0, 1)] {
             sqlx::query(
-                "UPDATE media_entities SET parent_index_number = $2, index_number = $3
+                "UPDATE media_entities SET observed_season_number = $2, index_number = $3
                  WHERE id = (SELECT entity_id FROM media_versions WHERE id = $1)",
             )
             .bind(id)
@@ -6140,26 +6136,14 @@ mod verified_playback {
                 assert_rejected(&pool, user, &reference).await;
             }
         }
-        sqlx::query(
-            "UPDATE media_entities SET provider_ids = $2
-             WHERE id = (SELECT entity_id FROM media_versions WHERE id = $1)",
-        )
-        .bind(series)
-        .bind(json!({"Imdb": "tt999"}))
-        .execute(&pool)
-        .await
-        .unwrap();
+        sqlx::query("UPDATE media_entity_provider_ids SET provider='imdb',external_id='tt999'
+                  WHERE entity_id=(SELECT entity_id FROM media_versions WHERE id=$1) AND provider='tmdb'")
+            .bind(series).execute(&pool).await.unwrap();
         assert_rejected(&pool, user, &reference).await;
 
-        sqlx::query(
-            "UPDATE media_entities SET provider_ids = $2
-             WHERE id = (SELECT entity_id FROM media_versions WHERE id = $1)",
-        )
-        .bind(series)
-        .bind(json!({"Tmdb": tmdb.to_string(), "Imdb": "tt999"}))
-        .execute(&pool)
-        .await
-        .unwrap();
+        sqlx::query("INSERT INTO media_entity_provider_ids(entity_id,library_id,media_type,provider,external_id)
+            SELECT entity_id,library_id,'Series','tmdb',$2 FROM media_versions WHERE id=$1")
+            .bind(series).bind(tmdb.to_string()).execute(&pool).await.unwrap();
         let stats = playstate::merge_imported_user_data_batch(&pool, user, &[watch(reference)])
             .await
             .unwrap();
@@ -6174,30 +6158,68 @@ mod verified_playback {
     }
 
     #[tokio::test]
-    #[ignore = "requires PostgreSQL 18"]
+    #[ignore = "requires PostgreSQL"]
+    async fn conflicting_progress_or_ratings_abort_the_entire_content_merge() {
+        let (_app, pool, user) = fixture().await;
+        for (rating, into_existing) in [(true, true), (false, true), (true, false), (false, false)]
+        {
+            let from = crate::common::detached_content(&pool, "Movie").await;
+            let other = crate::common::detached_content(&pool, "Movie").await;
+            let target = if into_existing {
+                other
+            } else {
+                crate::common::detached_content(&pool, "Movie").await
+            };
+            sqlx::query("INSERT INTO user_item_data(user_id,content_id,playback_position_ticks,rating,playback_position_updated_at)
+               VALUES ($1,$2,120,4,now()),($1,$3,$4,$5,now()-interval '1 hour')")
+              .bind(user).bind(from).bind(other).bind(if rating {120_i64} else {60})
+              .bind(if rating {3_f32} else {4.0}).execute(&pool).await.unwrap();
+            let snapshot =
+                async || {
+                    sqlx::query_scalar::<_,Value>(
+                "SELECT to_jsonb(u) FROM user_item_data u WHERE user_id=$1 ORDER BY content_id"
+            ).bind(user).fetch_all(&pool).await.unwrap()
+                };
+            let before = snapshot().await;
+            let old = if into_existing {
+                vec![from]
+            } else {
+                vec![from, other]
+            };
+            let result =
+                user_data_key::merge_content_keys(&pool, &old, &vec![target; old.len()]).await;
+            assert!(
+                matches!(result, Err(emby_db::DbError::Conflict(_))),
+                "{result:?}"
+            );
+            assert_eq!(before, snapshot().await);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
     async fn test_emby_migration_alias_promotion_preserves_undated_watch_and_favorite() {
         let (_app, pool, user) = fixture().await;
-        let key = format!("movie:tmdb:{}", unique_tmdb());
-        // A synthetic inactive entity key sorts before the IMDb alias.
+        let key = crate::common::detached_content(&pool, "Movie").await;
         let old = [
-            format!("entity:9{}", unique_tmdb()),
-            format!("movie:imdb:tt{}", unique_tmdb()),
+            crate::common::detached_content(&pool, "Movie").await,
+            crate::common::detached_content(&pool, "Movie").await,
         ];
         sqlx::query(
-            "INSERT INTO user_item_data (user_id, data_key, played, play_count, is_favorite)
+            "INSERT INTO user_item_data (user_id, content_id, played, play_count, is_favorite)
              VALUES ($1, $2, FALSE, 0, TRUE), ($1, $3, TRUE, 3, FALSE)",
         )
         .bind(user)
-        .bind(&old[0])
-        .bind(&old[1])
+        .bind(old[0])
+        .bind(old[1])
         .execute(&pool)
         .await
         .unwrap();
-        user_data_key::merge_content_keys(&pool, &old, &[key.clone(), key.clone()])
+        user_data_key::merge_content_keys(&pool, &old, &[key, key])
             .await
             .unwrap();
-        let rows: Vec<(String, bool, i32, bool)> = sqlx::query_as(
-            "SELECT data_key, played, play_count, is_favorite
+        let rows: Vec<(i64, bool, i32, bool)> = sqlx::query_as(
+            "SELECT content_id, played, play_count, is_favorite
              FROM user_item_data WHERE user_id = $1",
         )
         .bind(user)
@@ -6208,17 +6230,19 @@ mod verified_playback {
     }
 
     #[tokio::test]
-    #[ignore = "requires PostgreSQL 18"]
+    #[ignore = "requires PostgreSQL"]
     async fn test_emby_migration_alias_ties_use_source_count_and_newer_reset_wins() {
         let (_app, pool, user) = fixture().await;
-        let suffix = Uuid::new_v4().simple().to_string();
-        let old = ["a", "b", "c", "d"].map(|id| format!("movie:imdb:tt{suffix}{id}"));
-        let watched = format!("movie:tmdb:{suffix}1");
-        let reset = format!("movie:tmdb:{suffix}2");
-        let new = [watched.clone(), watched.clone(), reset.clone(), reset];
+        let mut old = Vec::new();
+        for _ in 0..4 {
+            old.push(crate::common::detached_content(&pool, "Movie").await);
+        }
+        let watched = crate::common::detached_content(&pool, "Movie").await;
+        let reset = crate::common::detached_content(&pool, "Movie").await;
+        let new = [watched, watched, reset, reset];
         sqlx::query(
             "INSERT INTO user_item_data
-                (user_id, data_key, played, play_count, hide_from_resume,
+                (user_id, content_id, played, play_count, hide_from_resume,
                  last_played_date, playback_position_updated_at)
              VALUES ($1, $2, TRUE, 1, FALSE, NOW(), NOW()),
                     ($1, $3, TRUE, 3, TRUE, NOW(), NOW()),
@@ -6226,10 +6250,10 @@ mod verified_playback {
                     ($1, $5, FALSE, 0, FALSE, NULL, NOW())",
         )
         .bind(user)
-        .bind(&old[0])
-        .bind(&old[1])
-        .bind(&old[2])
-        .bind(&old[3])
+        .bind(old[0])
+        .bind(old[1])
+        .bind(old[2])
+        .bind(old[3])
         .execute(&pool)
         .await
         .unwrap();
@@ -6238,7 +6262,7 @@ mod verified_playback {
             .unwrap();
         let row: (i32, bool) = sqlx::query_as(
             "SELECT play_count, hide_from_resume FROM user_item_data
-             WHERE user_id = $1 AND data_key = $2",
+             WHERE user_id = $1 AND content_id = $2",
         )
         .bind(user)
         .bind(watched)
@@ -6263,7 +6287,7 @@ mod verified_playback {
     }
 
     #[tokio::test]
-    #[ignore = "requires PostgreSQL 18"]
+    #[ignore = "requires PostgreSQL"]
     async fn test_emby_migration_delayed_start_and_progress_cannot_undo_reset() {
         let (_app, pool, user) = fixture().await;
         let id = movie(&pool, &unique_tmdb().to_string()).await;
@@ -6299,7 +6323,7 @@ mod verified_playback {
     }
 
     #[tokio::test]
-    #[ignore = "requires PostgreSQL 18"]
+    #[ignore = "requires PostgreSQL"]
     async fn test_emby_migration_direct_zero_count_reset_blocks_older_watch() {
         let (_app, pool, user) = fixture().await;
         let id = movie(&pool, &unique_tmdb().to_string()).await;
@@ -6331,7 +6355,7 @@ mod verified_playback {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn seaorm_replace_and_delete_preserve_shared_artwork_and_external_subtitles()
 -> anyhow::Result<()> {
     use crate::common::{empty_media_insert, insert_test_library, wait_for_blocked_query};
@@ -6378,11 +6402,19 @@ async fn seaorm_replace_and_delete_preserve_shared_artwork_and_external_subtitle
             items::delete_orphaned_synthetic_tv_containers(&pool, library, kind, None).await?;
         assert!(cleanup.version_ids.is_empty());
     }
-    let keys =
-        items::user_data_keys_for_versions(&pool, &[series_id, season_id, episode_id]).await?;
-    assert_eq!(keys[&series_id], format!("series:tmdb:{tmdb}"));
-    assert_eq!(keys[&season_id], format!("season:tmdb:{tmdb}:s1"));
-    assert_eq!(keys[&episode_id], format!("episode:tmdb:{tmdb}:s1:e2"));
+    let keys = items::content_ids_for_versions(&pool, &[series_id, season_id, episode_id]).await?;
+    assert_eq!(
+        keys[&series_id],
+        crate::common::content_for_alias(&pool, &format!("series:tmdb:{tmdb}")).await
+    );
+    assert_eq!(
+        keys[&season_id],
+        crate::common::content_for_alias(&pool, &format!("season:tmdb:{tmdb}:s1")).await
+    );
+    assert_eq!(
+        keys[&episode_id],
+        crate::common::content_for_alias(&pool, &format!("episode:tmdb:{tmdb}:s1:e2")).await
+    );
 
     let fields = emby_core::media_info::ProbedMediaFields {
         media_streams: json!([{"Type": "Video", "Index": 0}]),
@@ -6415,7 +6447,7 @@ async fn seaorm_replace_and_delete_preserve_shared_artwork_and_external_subtitle
         items::sync_external_subtitles(&scanner_pool, episode_id, &subtitles).await
     });
     let (scanner_pid, query) = wait_for_blocked_query(&mut gate, gate_pid).await?;
-    assert!(query.contains("FOR UPDATE"), "{query}");
+    assert!(query.contains("FOR NO KEY UPDATE"), "{query}");
     let probe_pool = pool.clone();
     let probe =
         tokio::spawn(
@@ -6530,7 +6562,7 @@ async fn seaorm_replace_and_delete_preserve_shared_artwork_and_external_subtitle
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn migrated_child_pins_library_before_parent_version() -> anyhow::Result<()> {
     use crate::common::{
         assert_metadata_serializes_with_delete, empty_media_insert, insert_test_library,
@@ -6560,11 +6592,11 @@ async fn migrated_child_pins_library_before_parent_version() -> anyhow::Result<(
 async fn migrated_identity(
     pool: &emby_db::PgPool,
     entity_id: i64,
-) -> Result<(Value, String, Value), sqlx::Error> {
+) -> Result<(Value, i64, Value), sqlx::Error> {
     sqlx::query_as(
-        "SELECT e.provider_ids, e.user_data_key, jsonb_object_agg(p.provider, p.external_id)
-         FROM media_entities e JOIN media_entity_provider_ids p ON p.entity_id = e.id
-         WHERE e.id = $1 GROUP BY e.id",
+        "SELECT e.provider_ids, e.content_id, (SELECT jsonb_object_agg(p.provider,p.external_id)
+              FROM media_entity_provider_ids p WHERE p.entity_id=e.id)
+         FROM catalog_entries e WHERE e.id=$1",
     )
     .bind(entity_id)
     .fetch_one(pool)
@@ -6572,7 +6604,7 @@ async fn migrated_identity(
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn migration_shared_imdb_keeps_distinct_tmdb_movies_and_aliases_separate()
 -> anyhow::Result<()> {
     use crate::common::{empty_media_insert, insert_test_library};
@@ -6589,8 +6621,7 @@ async fn migration_shared_imdb_keeps_distinct_tmdb_movies_and_aliases_separate()
     row.provider_ids = json!({"Tmdb": tmdb_a, "Imdb": imdb});
     let first = row.insert_migrated_with_status(&pool).await?;
 
-    // A noncanonical IMDb key has no live canonical reference to prevent an
-    // accidental alias merge. Seed it after the first import.
+    // The first work owns this alias. A weaker match must never steal its state.
     let user = users::insert(
         &pool,
         &format!("shared-{suffix}"),
@@ -6599,10 +6630,11 @@ async fn migration_shared_imdb_keeps_distinct_tmdb_movies_and_aliases_separate()
         &json!({}),
     )
     .await?;
-    let alias = format!("movie:imdb:{}", imdb.to_ascii_lowercase());
-    sqlx::query("INSERT INTO user_item_data (user_id, data_key, play_count) VALUES ($1,$2,3)")
+    let alias =
+        content_for_alias(&pool, &format!("movie:imdb:{}", imdb.to_ascii_lowercase())).await;
+    sqlx::query("INSERT INTO user_item_data (user_id, content_id, play_count) VALUES ($1,$2,3)")
         .bind(user)
-        .bind(&alias)
+        .bind(alias)
         .execute(&pool)
         .await?;
     row.path = Some(format!("/{suffix}/two.mkv"));
@@ -6612,8 +6644,8 @@ async fn migration_shared_imdb_keeps_distinct_tmdb_movies_and_aliases_separate()
     assert_eq!(
         migrated_identity(&pool, first.entity_id).await?,
         (
-            json!({"Tmdb": tmdb_a, "Imdb": imdb}),
-            format!("movie:tmdb:{tmdb_a}"),
+            json!({"Tmdb": tmdb_a, "Imdb": imdb.to_ascii_lowercase()}),
+            content_for_alias(&pool, &format!("movie:tmdb:{tmdb_a}")).await,
             json!({"tmdb": tmdb_a, "imdb": imdb.to_ascii_lowercase()}),
         )
     );
@@ -6621,12 +6653,12 @@ async fn migration_shared_imdb_keeps_distinct_tmdb_movies_and_aliases_separate()
         migrated_identity(&pool, second.entity_id).await?,
         (
             json!({"Tmdb": tmdb_b}),
-            format!("movie:tmdb:{tmdb_b}"),
+            content_for_alias(&pool, &format!("movie:tmdb:{tmdb_b}")).await,
             json!({"tmdb": tmdb_b})
         )
     );
-    let state: Vec<(String, i32)> =
-        sqlx::query_as("SELECT data_key, play_count FROM user_item_data WHERE user_id=$1")
+    let state: Vec<(i64, i32)> =
+        sqlx::query_as("SELECT content_id, play_count FROM user_item_data WHERE user_id=$1")
             .bind(user)
             .fetch_all(&pool)
             .await?;
@@ -6637,7 +6669,7 @@ async fn migration_shared_imdb_keeps_distinct_tmdb_movies_and_aliases_separate()
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn migration_prefers_tmdb_owner_without_stealing_imdb() -> anyhow::Result<()> {
     use crate::common::{empty_media_insert, insert_test_library};
     use emby_db::repo::{libraries, users};
@@ -6671,11 +6703,12 @@ async fn migration_prefers_tmdb_owner_without_stealing_imdb() -> anyhow::Result<
         .await?;
         let prefix = kind.to_ascii_lowercase();
         let imdb = format!("tt{suffix}");
-        let imdb_key = format!("{prefix}:imdb:{imdb}");
-        sqlx::query("INSERT INTO user_item_data (user_id, data_key, play_count) VALUES ($1,$2,7), ($1,$3,3)")
+        let imdb_key = content_for_alias(&pool, &format!("{prefix}:imdb:{imdb}")).await;
+        let tvdb_key = seed_deferred_content(&pool, kind, &format!("{prefix}:tvdb:{suffix}")).await;
+        sqlx::query("INSERT INTO user_item_data (user_id, content_id, play_count) VALUES ($1,$2,7), ($1,$3,3)")
             .bind(user)
-            .bind(format!("{prefix}:tvdb:{suffix}"))
-            .bind(&imdb_key)
+            .bind(tvdb_key)
+            .bind(imdb_key)
             .execute(&pool)
             .await?;
         row.path = (!synthetic).then(|| format!("/{suffix}/incoming.mkv"));
@@ -6693,20 +6726,16 @@ async fn migration_prefers_tmdb_owner_without_stealing_imdb() -> anyhow::Result<
             migrated_identity(&pool, first.entity_id).await?,
             (
                 json!({"Tmdb": suffix.to_string()}),
-                format!("{prefix}:tmdb:{suffix}"),
+                content_for_alias(&pool, &format!("{prefix}:tmdb:{suffix}")).await,
                 json!({"tmdb": suffix.to_string()}),
             )
         );
         assert_eq!(
             migrated_identity(&pool, second.entity_id).await?,
-            (
-                json!({"Imdb": imdb}),
-                imdb_key.clone(),
-                json!({"imdb": imdb})
-            )
+            (json!({"Imdb": imdb}), imdb_key, json!({"imdb": imdb}))
         );
 
-        // An unclaimed provider still enriches the survivor and promotes its alias.
+        // A local binding cannot steal a global alias from another content identity.
         row.path = (!synthetic).then(|| format!("/{suffix}/enriched.mkv"));
         row.provider_ids = json!({"Tmdb": suffix.to_string(), "Tvdb": suffix.to_string()});
         let enriched = row.insert_migrated_with_status(&pool).await?;
@@ -6720,15 +6749,16 @@ async fn migration_prefers_tmdb_owner_without_stealing_imdb() -> anyhow::Result<
                 .fetch_one(&pool)
                 .await?;
         assert_eq!(bindings, 2);
-        let state: Vec<(String, i32)> = sqlx::query_as(
-            "SELECT data_key, play_count FROM user_item_data WHERE user_id=$1 ORDER BY play_count",
+        let state: Vec<(i64, i32)> = sqlx::query_as(
+            "SELECT content_id, play_count FROM user_item_data WHERE user_id=$1 ORDER BY play_count",
         )
         .bind(user)
         .fetch_all(&pool)
         .await?;
+        assert_eq!(state, [(imdb_key, 3), (tvdb_key, 7)]);
         assert_eq!(
-            state,
-            [(imdb_key, 3), (format!("{prefix}:tmdb:{suffix}"), 7)]
+            content_for_alias(&pool, &format!("{prefix}:tvdb:{suffix}")).await,
+            tvdb_key
         );
         users::delete(&pool, user).await?;
         libraries::delete(&pool, library).await?;
@@ -6737,7 +6767,7 @@ async fn migration_prefers_tmdb_owner_without_stealing_imdb() -> anyhow::Result<
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn migration_season_ranks_only_matches_in_the_same_series() -> anyhow::Result<()> {
     use crate::common::{empty_media_insert, insert_test_library};
     use emby_db::repo::libraries;
@@ -6750,6 +6780,7 @@ async fn migration_season_ranks_only_matches_in_the_same_series() -> anyhow::Res
     series.is_synthetic = true;
     let a = series.insert_migrated_with_status(&pool).await?;
     series.name = "Show B".into();
+    series.path = None;
     let b = series.insert_migrated_with_status(&pool).await?;
 
     let mut season = empty_media_insert("Season 1".into(), "Season", library);
@@ -6760,6 +6791,7 @@ async fn migration_season_ranks_only_matches_in_the_same_series() -> anyhow::Res
     season.series_id = Some(a.version_id);
     season.provider_ids = json!({"Tmdb": suffix});
     let first = season.insert_migrated_with_status(&pool).await?;
+    season.path = None;
     season.parent_id = Some(b.version_id);
     season.series_id = Some(b.version_id);
     season.provider_ids = json!({"Tvdb": suffix});
@@ -6781,7 +6813,7 @@ async fn migration_season_ranks_only_matches_in_the_same_series() -> anyhow::Res
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn migration_duplicate_path_rolls_back_provider_attachment() -> anyhow::Result<()> {
     use crate::common::{empty_media_insert, insert_test_library};
     use emby_db::repo::libraries;
@@ -6823,7 +6855,7 @@ async fn migration_duplicate_path_rolls_back_provider_attachment() -> anyhow::Re
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn migration_attachment_keeps_reidentified_imdb_history_isolated() -> anyhow::Result<()> {
     use crate::common::{empty_media_insert, insert_test_library};
     use emby_db::repo::{items, libraries, users};
@@ -6844,14 +6876,14 @@ async fn migration_attachment_keeps_reidentified_imdb_history_isolated() -> anyh
     row.path = Some(format!("/{tmdb}/original.mkv"));
     row.provider_ids = json!({"Imdb": imdb});
     let first = row.insert_migrated_with_status(&pool).await?;
-    let old_key = format!("movie:imdb:{imdb}");
+    let old_key = content_for_alias(&pool, &format!("movie:imdb:{imdb}")).await;
     assert_eq!(migrated_identity(&pool, first.entity_id).await?.1, old_key);
     sqlx::query(
-        "INSERT INTO user_item_data (user_id, data_key, play_count, played, is_favorite)
+        "INSERT INTO user_item_data (user_id, content_id, play_count, played, is_favorite)
          VALUES ($1, $2, 3, true, true)",
     )
     .bind(user)
-    .bind(&old_key)
+    .bind(old_key)
     .execute(&pool)
     .await?;
 
@@ -6862,7 +6894,10 @@ async fn migration_attachment_keeps_reidentified_imdb_history_isolated() -> anyh
     assert_eq!(identified.map(|v| v.0), Some(first.version_id));
     let (providers, key, _) = migrated_identity(&pool, first.entity_id).await?;
     assert_eq!(providers, ids);
-    assert_eq!(key, format!("movie:tmdb:{tmdb}"));
+    assert_eq!(
+        key,
+        content_for_alias(&pool, &format!("movie:tmdb:{tmdb}")).await
+    );
     row.provider_ids = json!({"Tmdb": tmdb});
     for locked in [false, true] {
         if locked {
@@ -6876,13 +6911,13 @@ async fn migration_attachment_keeps_reidentified_imdb_history_isolated() -> anyh
         assert_eq!(attached.entity_id, first.entity_id);
         assert_ne!(attached.version_id, first.version_id);
         assert_eq!(attached.preserved_locked_target, locked);
-        let state: Vec<(String, i32, bool, bool)> = sqlx::query_as(
-            "SELECT data_key, play_count, played, is_favorite FROM user_item_data WHERE user_id=$1",
+        let state: Vec<(i64, i32, bool, bool)> = sqlx::query_as(
+            "SELECT content_id, play_count, played, is_favorite FROM user_item_data WHERE user_id=$1",
         )
         .bind(user)
         .fetch_all(&pool)
         .await?;
-        assert_eq!(state, [(old_key.clone(), 3, true, true)]);
+        assert_eq!(state, [(old_key, 3, true, true)]);
     }
     users::delete(&pool, user).await?;
     libraries::delete(&pool, library).await?;

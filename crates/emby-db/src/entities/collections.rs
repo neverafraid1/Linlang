@@ -5,7 +5,7 @@ use sea_orm::entity::prelude::*;
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
 #[sea_orm(table_name = "collections")]
 pub struct Model {
-    #[sea_orm(primary_key)]
+    #[sea_orm(primary_key, unique_key = "collections_id_management_key")]
     pub id: i64,
     #[sea_orm(column_type = "Text")]
     pub name: String,
@@ -25,6 +25,8 @@ pub struct Model {
     pub search_text: String,
     #[sea_orm(column_type = "Text")]
     pub pinyin_sort_name: String,
+    #[sea_orm(column_type = "Text", unique_key = "collections_id_management_key")]
+    pub management: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -33,7 +35,9 @@ pub enum Relation {
     CollectionItems,
     #[sea_orm(has_many = "super::external_lists::Entity")]
     ExternalLists,
-    #[sea_orm(has_one = "super::smart_collections::Entity")]
+    #[sea_orm(has_many = "super::images::Entity")]
+    Images,
+    #[sea_orm(has_many = "super::smart_collections::Entity")]
     SmartCollections,
     #[sea_orm(has_many = "super::user_collection_data::Entity")]
     UserCollectionData,
@@ -59,6 +63,12 @@ impl Related<super::external_lists::Entity> for Entity {
     }
 }
 
+impl Related<super::images::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::Images.def()
+    }
+}
+
 impl Related<super::smart_collections::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::SmartCollections.def()
@@ -68,6 +78,15 @@ impl Related<super::smart_collections::Entity> for Entity {
 impl Related<super::user_collection_data::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::UserCollectionData.def()
+    }
+}
+
+impl Related<super::content_identities::Entity> for Entity {
+    fn to() -> RelationDef {
+        super::collection_items::Relation::ContentIdentities.def()
+    }
+    fn via() -> Option<RelationDef> {
+        Some(super::collection_items::Relation::Collections.def().rev())
     }
 }
 

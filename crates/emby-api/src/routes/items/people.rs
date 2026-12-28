@@ -1,9 +1,7 @@
 //! Virtual Person records, normalization, filtering, and mixed-list person projection.
 
 use super::query::{ItemsQuery, csv_values};
-use crate::error::ApiResult;
-use crate::state::ApiState;
-use emby_db::repo::{items::ItemQuery, people};
+use emby_db::repo::items::ItemQuery;
 use serde_json::Value;
 
 pub(super) fn should_include_requested_virtual_people(q: &ItemsQuery, user_route: bool) -> bool {
@@ -17,41 +15,16 @@ pub(super) fn should_include_requested_virtual_people(q: &ItemsQuery, user_route
     include_types.is_empty() || requested_item_types_include_person(q)
 }
 
-pub(super) async fn apply_person_filters(
-    state: &ApiState,
+pub(super) fn apply_person_filters(
     query: &mut ItemQuery,
     person_ids: Option<&str>,
     persons: Option<&str>,
     person_types: Option<&str>,
-) -> ApiResult<()> {
+) {
     let requested_ids = csv_values(person_ids);
-    let mut identity_keys = Vec::new();
     let names = csv_values(persons);
     if !requested_ids.is_empty() {
-        for id in &requested_ids {
-            let person = match id.parse::<i64>() {
-                Ok(person_id) => people::get_by_id(&state.db, person_id).await?,
-                Err(_) => people::get_by_identity(&state.db, id).await?,
-            };
-            if let Some(person) = person {
-                // Emby public Person IDs are a presentation identifier. Cast
-                // credits are keyed by the stable metadata identity, so never
-                // leak the decimal ID into the credit predicate. Doing so
-                // alongside a display-name OR forces a full cast scan.
-                if !identity_keys
-                    .iter()
-                    .any(|existing| existing == &person.identity_key)
-                {
-                    identity_keys.push(person.identity_key);
-                }
-            }
-        }
-    }
-    if !identity_keys.is_empty() {
-        query.person_ids = Some(identity_keys);
-    } else if !requested_ids.is_empty() {
-        // Preserve the normal no-match behavior for an unknown PersonId.
-        query.person_ids = Some(vec!["__linlang_missing_person__".into()]);
+        query.person_ids = Some(requested_ids);
     }
     if !names.is_empty() {
         query.person_names = Some(names);
@@ -60,7 +33,6 @@ pub(super) async fn apply_person_filters(
     if !types.is_empty() {
         query.person_types = Some(types);
     }
-    Ok(())
 }
 
 pub(super) fn person_type_filter_values(value: Option<&str>) -> Vec<String> {

@@ -815,6 +815,43 @@ fn movie_folder_context_groups_year_named_movie_directories() {
 }
 
 #[test]
+fn malformed_delete_settings_do_not_disable_mount_protection() -> anyhow::Result<()> {
+    let paths = json!(["/media"]);
+    let policy = LibraryDeletePolicy::parse(&json!({}), &paths)?;
+    assert!(!policy.allow_mass_delete && policy.sentinel.is_none());
+    for options in [
+        json!(null),
+        json!({"LinlangAllowMassDelete":"true"}),
+        json!({"LinlangMountSentinelFile":false}),
+        json!({"LinlangMountSentinelFile":" "}),
+        json!({"LinlangMountSentinelFile":"../ready"}),
+        json!({"LinlangMountSentinelFile":"ready/"}),
+    ] {
+        assert!(LibraryDeletePolicy::parse(&options, &paths).is_err());
+    }
+    assert!(LibraryDeletePolicy::parse(&json!({}), &json!(["/media", null])).is_err());
+    Ok(())
+}
+
+#[test]
+fn loose_versions_require_matching_release_and_directory() {
+    let group = |stem| loose_release_group(Path::new("/movies/file.mkv"), stem);
+    let first = group("甲.1080p");
+    assert!(first.is_some());
+    assert_eq!(first, group("甲.2160p"));
+    assert_ne!(first, group("乙.2160p"));
+    assert_ne!(
+        first,
+        loose_release_group(Path::new("/other/file.mkv"), "甲.2160p")
+    );
+    assert_ne!(group("Film.1970.1080p"), group("Film.2020.2160p"));
+    assert_ne!(group("Film [tmdb-1]"), group("Film [tmdb-2]"));
+    assert_ne!(group("Show.S01E01.1080p"), group("Show.S01E02.1080p"));
+    assert_eq!(group("Show.S01E01.1080p"), group("Show.S01E01.4K"));
+    assert!(group("Film.CD1.1080p").is_none());
+}
+
+#[test]
 fn movie_folder_context_rejects_a_different_release_in_the_same_directory() {
     let library_root = PathBuf::from("/media/movies");
     let movie_path = library_root
@@ -2013,8 +2050,6 @@ pub(super) async fn seed_mount_test_library_and_movies(
                 library_id,
                 path: Some(path.to_string_lossy().into_owned()),
                 provider_ids: json!({}),
-                image_tags: json!({}),
-                backdrop_image_tags: json!([]),
                 genres: json!([]),
                 studios: json!([]),
                 tags: json!([]),
@@ -2130,7 +2165,7 @@ impl SubtitleTestMovie {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL 18 test database"]
+#[ignore = "requires a disposable PostgreSQL test database"]
 async fn rescan_preserves_uploaded_managed_subtitles_while_syncing_sibling_subtitles()
 -> anyhow::Result<()> {
     let (temp, state) = mount_test_state().await?;
@@ -2191,7 +2226,7 @@ async fn watch_movie_rename(movie: &SubtitleTestMovie, to: &Path) -> anyhow::Res
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL 18 test database and native filesystem events"]
+#[ignore = "requires a disposable PostgreSQL test database and native filesystem events"]
 async fn native_rename_event_preserves_version_id_and_managed_subtitles() -> anyhow::Result<()> {
     let (temp, state) = mount_test_state().await?;
     let root = temp.path().join("Movies");
@@ -2256,7 +2291,7 @@ async fn native_rename_event_preserves_version_id_and_managed_subtitles() -> any
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL 18 test database"]
+#[ignore = "requires a disposable PostgreSQL test database"]
 async fn native_media_to_non_media_rename_uses_filtered_delete_protection() -> anyhow::Result<()> {
     let (temp, state) = mount_test_state().await?;
     let root = temp.path().join("Movies");
@@ -2417,20 +2452,20 @@ async fn move_during_scan(destination: &str, incremental: bool) -> anyhow::Resul
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires a disposable PostgreSQL 18 test database"]
+#[ignore = "requires a disposable PostgreSQL test database"]
 async fn full_scan_preserves_rename_into_already_scanned_directory() -> anyhow::Result<()> {
     move_during_scan("A", false).await
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires a disposable PostgreSQL 18 test database"]
+#[ignore = "requires a disposable PostgreSQL test database"]
 async fn full_and_incremental_scans_defer_pending_rename_destination() -> anyhow::Result<()> {
     move_during_scan("C", false).await?;
     move_during_scan("C", true).await
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL 18 test database"]
+#[ignore = "requires a disposable PostgreSQL test database"]
 async fn empty_minority_mount_blocks_realtime_and_full_library_deletion() -> anyhow::Result<()> {
     let (temp, state) = mount_test_state().await?;
     let local = temp.path().join("Local");
@@ -2470,7 +2505,7 @@ async fn empty_minority_mount_blocks_realtime_and_full_library_deletion() -> any
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL 18 test database"]
+#[ignore = "requires a disposable PostgreSQL test database"]
 async fn small_empty_mount_requires_explicit_mass_delete_override() -> anyhow::Result<()> {
     let (temp, state) = mount_test_state().await?;
     let root = temp.path().join("Movies");
@@ -2568,7 +2603,7 @@ async fn full_scan_blocks_reconcile_on_partial_submount_loss() -> anyhow::Result
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL 18 test database"]
+#[ignore = "requires a disposable PostgreSQL test database"]
 async fn full_scan_deletions_count_toward_rolling_ceiling_for_subsequent_scan() -> anyhow::Result<()>
 {
     let (temp, state) = mount_test_state().await?;
@@ -2610,7 +2645,7 @@ async fn full_scan_deletions_count_toward_rolling_ceiling_for_subsequent_scan() 
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL 18 test database"]
+#[ignore = "requires a disposable PostgreSQL test database"]
 async fn realtime_tv_series_and_season_directory_delete_enforces_descendant_protection()
 -> anyhow::Result<()> {
     let (temp, state) = mount_test_state().await?;
@@ -2755,7 +2790,7 @@ async fn realtime_single_file_delete_burst_trips_circuit_breaker() -> anyhow::Re
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL 18 test database"]
+#[ignore = "requires a disposable PostgreSQL test database"]
 async fn full_scan_respects_tripped_realtime_delete_breaker_below_min_items() -> anyhow::Result<()>
 {
     let (temp, state) = mount_test_state().await?;
@@ -2998,7 +3033,7 @@ async fn shutdown_waits_for_scheduler_and_final_webhook_before_flushing() -> any
 static IMPORT_JOB_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 database"]
+#[ignore = "Requires a disposable PostgreSQL database"]
 async fn import_shutdown_persists_final_snapshot_and_library_errors() -> anyhow::Result<()> {
     use anyhow::Context;
     use emby_db::repo::import_jobs;
@@ -3064,7 +3099,7 @@ async fn import_shutdown_persists_final_snapshot_and_library_errors() -> anyhow:
 }
 
 #[tokio::test]
-#[ignore = "Requires a disposable PostgreSQL 18 database"]
+#[ignore = "Requires a disposable PostgreSQL database"]
 async fn import_jobs_cancel_interrupted_marks_cancelled_with_server_shutdown() -> anyhow::Result<()>
 {
     use anyhow::Context;
@@ -3186,8 +3221,6 @@ async fn graceful_shutdown_flushes_buffered_playback_progress_and_activity() {
             media_sources: serde_json::json!([]),
             media_streams: serde_json::json!([]),
             provider_ids: serde_json::json!({}),
-            image_tags: serde_json::json!({}),
-            backdrop_image_tags: serde_json::json!([]),
             people: serde_json::json!([]),
             genres: serde_json::json!([]),
             studios: serde_json::json!([]),
@@ -3313,8 +3346,6 @@ async fn realtime_directory_delete_enforces_ratio_protection_and_preserves_index
                     library_id,
                     path: Some(path.to_string_lossy().into_owned()),
                     provider_ids: serde_json::json!({}),
-                    image_tags: serde_json::json!({}),
-                    backdrop_image_tags: serde_json::json!([]),
                     genres: serde_json::json!([]),
                     studios: serde_json::json!([]),
                     tags: serde_json::json!([]),
@@ -3656,6 +3687,21 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
     );
     drop(_import_guard);
 
+    // A flat library can contain several films alongside alternate files.
+    for file in ["甲.1080p.mkv", "甲.2160p.mkv", "乙.mkv"] {
+        std::fs::write(media_root.join(file), b"video")?;
+    }
+    run_library_scan(&state, Some(library_id), None, false, false, None, None).await?;
+    let mut owners = Vec::new();
+    for file in ["甲.1080p.mkv", "甲.2160p.mkv", "乙.mkv"] {
+        let movie = items::get_by_path(&pool, &media_root.join(file).to_string_lossy())
+            .await?
+            .context("missing loose movie")?;
+        owners.push((movie.entity_id, movie.presentation_id));
+    }
+    assert_eq!(owners[0], owners[1]);
+    assert_ne!(owners[0].0, owners[2].0);
+
     // 4. The application completion path must observe a cancellation recorded in the DB.
     emby_app::tasks::ensure_builtin_tasks(&pool).await?;
     let key = emby_app::tasks::REFRESH_LIBRARY_TASK_KEY;
@@ -3839,6 +3885,11 @@ async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only(
     )
     .await
     .unwrap();
+    let before_nfo = emby_db::repo::items::get_by_id(&pool, item.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(before_nfo.people[0]["Name"], seeded_people[0]["Name"]);
     std::fs::write(
         &nfo,
         "<movie><title>Blade Runner</title><plot>Updated local plot</plot><tmdbid>78</tmdbid></movie>",
@@ -3861,7 +3912,7 @@ async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only(
         .unwrap()
         .unwrap();
     assert_eq!(after_nfo.overview.as_deref(), Some("Updated local plot"));
-    assert_eq!(after_nfo.people, seeded_people);
+    assert_eq!(after_nfo.people, before_nfo.people);
     assert_eq!(after_nfo.genres, seeded_genres);
     assert_eq!(after_nfo.studios, seeded_studios);
     assert_eq!(after_nfo.tags, seeded_tags);

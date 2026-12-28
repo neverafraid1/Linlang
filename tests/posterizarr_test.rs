@@ -217,7 +217,7 @@ async fn changed(rx: &mut broadcast::Receiver<String>, id: i64) -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL 18"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn posterizarr_admin_config_reload_and_redaction() -> Result<()> {
     isolated(|mut f| async move {
         for req in [
@@ -326,7 +326,7 @@ async fn posterizarr_admin_config_reload_and_redaction() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL 18"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn posterizarr_upload_delete_and_available_options() -> Result<()> {
     isolated(|f| async move {
         let lib = f.library("Movies", &json!({})).await?;
@@ -509,7 +509,7 @@ async fn scrape(f: &Fixture, state: &AppState, id: i64) -> Result<ScrapeOutcome>
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL 18"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn posterizarr_fast_hit_or_ordered_fallback_and_dispatch() -> Result<()> {
     isolated(|mut f| async move {
         f.enable(false).await?;
@@ -630,7 +630,7 @@ async fn posterizarr_fast_hit_or_ordered_fallback_and_dispatch() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL 18"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn posterizarr_asset_updated_respects_scope_and_lock() -> Result<()> {
     isolated(|mut f| async move {
         let lib = f.library("Movies", &options()).await?;

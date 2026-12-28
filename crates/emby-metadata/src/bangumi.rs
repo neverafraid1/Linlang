@@ -327,10 +327,6 @@ impl BangumiProvider {
         }
     }
 
-    fn is_cancelled(&self) -> bool {
-        self.http.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
-    }
-
     fn auth_scope(&self) -> &'static str {
         if self.access_token.is_some() {
             "auth"
@@ -351,7 +347,7 @@ impl BangumiProvider {
     async fn get_optional_list<T: DeserializeOwned>(&self, path: &str) -> ProviderResult<Vec<T>> {
         match self.get_cached::<Vec<T>>(path).await {
             Ok(items) => Ok(items),
-            Err(error) if self.is_cancelled() => Err(error),
+            Err(error) if error.is_cancelled() => Err(error),
             Err(error) => {
                 tracing::debug!(path, %error, "Bangumi optional endpoint unavailable");
                 Ok(Vec::new())
@@ -461,31 +457,6 @@ impl BangumiProvider {
             Err(MetadataError::NotFound(_)) => Ok(Vec::new()),
             Err(error) => Err(error),
         }
-    }
-
-    async fn next_catalog_sequel(
-        &self,
-        current_id: &str,
-        season_num: i32,
-        visited: &mut HashSet<String>,
-    ) -> ProviderResult<Option<String>> {
-        let relations = match self.fetch_related_subjects(current_id).await {
-            Ok(items) => items,
-            Err(error) if self.is_cancelled() => return Err(error),
-            Err(error) => {
-                tracing::debug!(
-                    subject_id = %current_id,
-                    season_num,
-                    %error,
-                    "Bangumi related subjects unavailable while building catalog"
-                );
-                return Ok(None);
-            }
-        };
-        let Some(next_id) = pick_sequel(&relations, visited) else {
-            return Ok(None);
-        };
-        Ok(visited.insert(next_id.clone()).then_some(next_id))
     }
 
     async fn resolve_season_subject_id(
@@ -710,29 +681,18 @@ impl MetadataProvider for BangumiProvider {
         let mut current_id = subject_id.to_string();
         let mut visited = HashSet::from([current_id.clone()]);
         for season_num in 1..=MAX_CATALOG_SEASONS {
-            let main_eps = match self.fetch_subject_episodes(&current_id, 0).await {
-                Ok(eps) => eps,
-                Err(error) if season_num == 1 || self.is_cancelled() => return Err(error),
-                Err(error) => {
-                    tracing::debug!(
-                        subject_id = %current_id,
-                        season_num,
-                        %error,
-                        "Bangumi sequel episode list unavailable while building catalog"
-                    );
-                    break;
-                }
-            };
+            // The caller replaces the entire persisted catalog. A failed
+            // sequel fetch must never look like the end of the series.
+            let main_eps = self.fetch_subject_episodes(&current_id, 0).await?;
             append_catalog_entries(&mut entries, &mut seen, season_num, main_eps);
             if season_num == MAX_CATALOG_SEASONS {
                 break;
             }
-            let Some(next_id) = self
-                .next_catalog_sequel(&current_id, season_num, &mut visited)
-                .await?
-            else {
+            let relations = self.fetch_related_subjects(&current_id).await?;
+            let Some(next_id) = pick_sequel(&relations, &visited) else {
                 break;
             };
+            visited.insert(next_id.clone());
             current_id = next_id;
         }
 
@@ -1955,6 +1915,28 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn sequel_outage_cannot_replace_catalog_with_one_season() {
+        let server = MockBangumiServer::start(|req| match req.target.as_str() {
+            "/v0/episodes?subject_id=620001&type=0&limit=100&offset=0" => (
+                200,
+                r#"{"total":1,"data":[{"id":620101,"type":0,"name":"S1E1","sort":1,"ep":1}]}"#
+                    .into(),
+            ),
+            "/v0/subjects/620001/subjects" => (
+                200,
+                r#"[{"id":620002,"type":2,"relation":"续集","name":"Season 2","platform":"TV"}]"#
+                    .into(),
+            ),
+            "/v0/episodes?subject_id=620002&type=0&limit=100&offset=0" => (503, "{}".into()),
+            _ => (404, "{}".into()),
+        })
+        .await;
+        let provider = BangumiProvider::with_base_url(None, &server.base_url, 2);
+        let result = provider.get_episode_catalog("620001", None).await;
+        assert!(matches!(result, Err(error) if error.is_retryable()));
     }
 
     #[tokio::test]

@@ -8,69 +8,56 @@ use uuid::Uuid;
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
-async fn person_credit_trigger_skips_noop_updates_and_tolerates_imported_values() {
+async fn person_credits_preserve_roles_and_reject_invalid_replacements_atomically()
+-> anyhow::Result<()> {
     let pool = test_pool().await;
-
-    let suffix = Uuid::new_v4().simple().to_string();
-    let library_id: i64 =
-        sqlx::query_scalar("INSERT INTO libraries (name, type) VALUES ($1, 'movies') RETURNING id")
-            .bind(format!("Person credit trigger {suffix}"))
+    let library = insert_test_library(&pool, "Credits", "movies").await;
+    let mut film = empty_media_insert("Credit test".into(), "Movie", library);
+    let key = Uuid::new_v4().to_string();
+    film.people = json!([
+        {"Id":key, "Name":"Actor", "Role":"Twin 1","SortOrder":7, "Extra":"kept"},
+        {"Id":key, "Name":"Actor", "Role":"Twin 2","SortOrder":7},
+        {"Id":key, "Name":"Director", "Type":"Director"},
+        {"Name":"Actor"}, {"Name":"Actor"}
+    ]);
+    let (version, entity, _) = items::insert_with_status(&pool, &film).await?;
+    let cast = items::get_by_id(&pool, version).await?.unwrap().people;
+    assert_eq!(cast.as_array().unwrap().len(), 5);
+    assert_eq!(cast[0]["Extra"], "kept");
+    assert_eq!(cast[0]["Role"], "Twin 1");
+    assert_eq!(cast[1]["Role"], "Twin 2");
+    assert_eq!(cast[0]["PublicId"], cast[1]["PublicId"]);
+    assert_eq!(cast[0]["PublicId"], cast[2]["PublicId"]);
+    assert_eq!(cast[2]["Name"], "Director");
+    assert_ne!(cast[3]["PublicId"], cast[4]["PublicId"]);
+    for invalid in [json!({}), json!([{"Name":"Actor","SortOrder":"bad"}])] {
+        let patch = items::MediaItemUpdate {
+            people: Some(invalid),
+            ..Default::default()
+        };
+        assert!(matches!(
+            items::update_metadata(&pool, version, &patch).await,
+            Err(emby_db::DbError::ValidationError(_))
+        ));
+    }
+    let patch = items::MediaItemUpdate {
+        name: Some("Renamed film".into()),
+        ..Default::default()
+    };
+    items::update_metadata(&pool, version, &patch).await?;
+    assert_eq!(
+        items::get_by_id(&pool, version).await?.unwrap().people,
+        cast
+    );
+    libraries::delete(&pool, library).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM person_credits WHERE entity_id=$1")
+            .bind(entity)
             .fetch_one(&pool)
-            .await
-            .expect("Cannot create test library");
-    let entity_id: i64 = sqlx::query_scalar(
-        r#"INSERT INTO media_entities (library_id, name, type, people)
-           VALUES ($1, 'Trigger test', 'Movie',
-                   '[{"Id":"tmdb-person-1","Name":"Actor","Type":"Actor","SortOrder":"bad"}]')
-           RETURNING id"#,
-    )
-    .bind(library_id)
-    .fetch_one(&pool)
-    .await
-    .expect("Malformed imported sort order should fall back to array order");
-
-    let sort_order: i32 =
-        sqlx::query_scalar("SELECT sort_order FROM person_credits WHERE entity_id = $1")
-            .bind(entity_id)
-            .fetch_one(&pool)
-            .await
-            .expect("Cannot query synchronized credit");
-    assert_eq!(sort_order, 0);
-
-    sqlx::query("UPDATE person_credits SET role = 'preserved' WHERE entity_id = $1")
-        .bind(entity_id)
-        .execute(&pool)
-        .await
-        .expect("Cannot mark synchronized credit");
-    sqlx::query("UPDATE media_entities SET people = people WHERE id = $1")
-        .bind(entity_id)
-        .execute(&pool)
-        .await
-        .expect("No-op people update failed");
-    let role: String = sqlx::query_scalar("SELECT role FROM person_credits WHERE entity_id = $1")
-        .bind(entity_id)
-        .fetch_one(&pool)
-        .await
-        .expect("Cannot query preserved credit");
-    assert_eq!(role, "preserved");
-
-    sqlx::query("UPDATE media_entities SET people = '{}'::jsonb WHERE id = $1")
-        .bind(entity_id)
-        .execute(&pool)
-        .await
-        .expect("Non-array imported people value should be accepted");
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM person_credits WHERE entity_id = $1")
-        .bind(entity_id)
-        .fetch_one(&pool)
-        .await
-        .expect("Cannot count synchronized credits");
-    assert_eq!(count, 0);
-
-    sqlx::query("DELETE FROM libraries WHERE id = $1")
-        .bind(library_id)
-        .execute(&pool)
-        .await
-        .expect("Cannot remove test library");
+            .await?,
+        0
+    );
+    Ok(())
 }
 
 fn response_names(body: &Value) -> Vec<String> {
@@ -219,10 +206,7 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
         {"Id": key_charlie, "Name": "Charlie", "Type": "Actor"},
         {"Id": key_alice_1, "Name": "Alice", "Type": "Actor"}
     ]);
-    let movie_1_id = items::insert(&pool, &movie_1).await.unwrap();
-    people::materialize_item_credits(&pool, movie_1_id)
-        .await
-        .unwrap();
+    items::insert(&pool, &movie_1).await.unwrap();
 
     // Separate identities with different ASCII and Unicode casing for case-insensitive dedup.
     let mut movie_2 = empty_media_insert(format!("MovieTwo_{suffix}"), "Movie", lib_a);
@@ -232,10 +216,7 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
         {"Id": key_edith_1, "Name": "Édith Piaf", "Type": "Actor"},
         {"Id": key_edith_2, "Name": "édith piaf", "Type": "Actor"}
     ]);
-    let movie_2_id = items::insert(&pool, &movie_2).await.unwrap();
-    people::materialize_item_credits(&pool, movie_2_id)
-        .await
-        .unwrap();
+    items::insert(&pool, &movie_2).await.unwrap();
 
     // Non-Movie video type in lib_a to verify IncludeItemTypes=Movie fallback.
     let mut trailer_1 = empty_media_insert(format!("TrailerOne_{suffix}"), "Trailer", lib_a);
@@ -243,10 +224,7 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
     trailer_1.people = json!([
         {"Id": key_bravo, "Name": "Bravo", "Type": "Actor"}
     ]);
-    let trailer_1_id = items::insert(&pool, &trailer_1).await.unwrap();
-    people::materialize_item_credits(&pool, trailer_1_id)
-        .await
-        .unwrap();
+    items::insert(&pool, &trailer_1).await.unwrap();
 
     // Second visible library with a shared actor and a library-exclusive actor.
     let mut series_1 = empty_media_insert(format!("SeriesOne_{suffix}"), "Series", lib_b);
@@ -256,10 +234,7 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
         {"Id": key_delta, "Name": "Delta", "Type": "Actor"},
         {"Id": key_alice_1, "Name": "Alice", "Type": "Actor"}
     ]);
-    let series_1_id = items::insert(&pool, &series_1).await.unwrap();
-    people::materialize_item_credits(&pool, series_1_id)
-        .await
-        .unwrap();
+    items::insert(&pool, &series_1).await.unwrap();
 
     // Hidden library actor (sorts before Alice) must stay invisible and uncounted.
     let mut hidden_movie = empty_media_insert(format!("HiddenMovie_{suffix}"), "Movie", lib_hidden);
@@ -268,10 +243,7 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
         {"Id": key_hidden, "Name": "Aardvark Hidden", "Type": "Actor"},
         {"Id": key_alice_hidden, "Name": "ALICE", "Type": "Actor"}
     ]);
-    let hidden_movie_id = items::insert(&pool, &hidden_movie).await.unwrap();
-    people::materialize_item_credits(&pool, hidden_movie_id)
-        .await
-        .unwrap();
+    items::insert(&pool, &hidden_movie).await.unwrap();
 
     // Orphan person with no credits must never appear.
     sqlx::query("INSERT INTO people (identity_key, name) VALUES ($1, 'Aaa Orphan')")
@@ -527,7 +499,7 @@ fn collect_plan_nodes(root: &Value) -> Vec<&Value> {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
-async fn persons_fast_path_explain_uses_ascii_sort_index_without_seq_scans() {
+async fn persons_explain_reads_visible_credits_without_version_or_profile_expansion() {
     with_isolated_person_planner_db(|pool, capture| async move {
         let prefix = format!("plan-person-{}-", Uuid::new_v4().simple());
         let movies: i64 = sqlx::query_scalar(
@@ -545,53 +517,35 @@ async fn persons_fast_path_explain_uses_ascii_sort_index_without_seq_scans() {
         .await
         .unwrap();
 
-        // Seed 2,000 visible actors in `movies` (also credited in `archive`) plus
-        // 500 archive-only actors so visibility filtering is non-trivial.
-        sqlx::query(
-            r#"INSERT INTO media_entities (library_id, type, name, sort_name, people)
-               SELECT $1, 'Movie', 'Visible Movie ' || i, 'visible movie ' || i,
-                      jsonb_build_array(jsonb_build_object(
-                          'Id', $2::text || lpad(i::text, 5, '0'),
-                          'Name', 'Actor ' || lpad(i::text, 5, '0'),
-                          'Type', 'Actor'
-                      ))
-               FROM generate_series(1, 2000) AS g(i)"#,
+        // Seed 2,000 visible and 500 archive-only profiles with non-trivial biographies.
+        let (_, first, _) =
+            items::insert_with_status(&pool, &empty_media_insert("First".into(), "Movie", movies))
+                .await
+                .unwrap();
+        let (_, other, _) = items::insert_with_status(
+            &pool,
+            &empty_media_insert("Archive".into(), "Movie", archive),
         )
-        .bind(movies)
-        .bind(&prefix)
-        .execute(&pool)
         .await
         .unwrap();
         sqlx::query(
-            r#"INSERT INTO media_entities (library_id, type, name, sort_name, people)
-               SELECT $1, 'Movie', 'Archive Movie ' || i, 'archive movie ' || i,
-                      jsonb_build_array(jsonb_build_object(
-                          'Id', $2::text || lpad(i::text, 5, '0'),
-                          'Name', 'Actor ' || lpad(i::text, 5, '0'),
-                          'Type', 'Actor'
-                      ))
-               FROM generate_series(1, 2500) AS g(i)"#,
+            "WITH actors AS (
+               INSERT INTO people (identity_key,name,overview)
+               SELECT 'person-'||n, 'Actor '||n, repeat('biography ',60)
+               FROM generate_series(1,2500) n RETURNING id,name
+             ), numbered AS (SELECT *, row_number() OVER (ORDER BY id)::int AS ordinal FROM actors)
+             INSERT INTO person_credits (entity_id,ordinal,person_id,credited_name,person_type)
+             SELECT $1, ordinal, id, name, 'Actor' FROM numbered WHERE ordinal <= 2000
+             UNION ALL SELECT $2,ordinal,id,name,'Actor' FROM numbered",
         )
-        .bind(archive)
-        .bind(&prefix)
+        .bind(first)
+        .bind(other)
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
-            "INSERT INTO people (identity_key, name, overview)
-             SELECT DISTINCT identity_key, name, repeat('biography ', 60) FROM person_credits",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        // Committed VACUUM (ANALYZE) via simple query protocol sets visibility map
-        // bits so PG18 uses Index Only Scans just as it does on a production catalog.
-        pool.execute(
-            "VACUUM (ANALYZE) media_entities, people, person_credits, person_library_credits",
-        )
-        .await
-        .unwrap();
-
+        pool.execute("VACUUM (ANALYZE) media_entities, people, person_credits")
+            .await
+            .unwrap();
         let visible = vec![movies];
 
         for (label, descending) in [("fast page ASC", false), ("fast page DESC", true)] {
@@ -633,260 +587,58 @@ async fn persons_fast_path_explain_uses_ascii_sort_index_without_seq_scans() {
             );
 
             let nodes = collect_plan_nodes(root);
-            let used_ascii_idx = nodes.iter().any(|node| {
-                node["Index Name"].as_str() == Some("people_ascii_sort_name_idx")
-                    && node["Actual Loops"].as_f64().is_some_and(|n| n > 0.0)
-            });
-            assert!(
-                used_ascii_idx,
-                "{label} must use people_ascii_sort_name_idx:\n{plan:#}"
-            );
-
-            let used_credit_idx = nodes.iter().any(|node| {
-                node["Index Name"].as_str() == Some("person_credits_identity_library_idx")
-                    && node["Actual Loops"].as_f64().is_some_and(|n| n > 0.0)
-            });
-            assert!(
-                used_credit_idx,
-                "{label} must use person_credits_identity_library_idx:\n{plan:#}"
-            );
-
-            for node in &nodes {
-                let rel = node["Relation Name"].as_str();
-                assert_ne!(
-                    rel,
-                    Some("media_entities"),
-                    "{label} must not touch media_entities:\n{plan:#}"
-                );
-                if node["Node Type"] == "Seq Scan" {
-                    assert!(
-                        !matches!(rel, Some("person_credits" | "media_entities" | "people")),
-                        "{label} must not Seq Scan {rel:?}:\n{plan:#}"
-                    );
-                }
-            }
-        }
-
-        // Verify fast count uses the single-table reference-counted
-        // `person_library_credits` rollup + `Index Only Scan` on
-        // `people_identity_name_cover_idx` (`Heap Fetches == 0`), never scanning
-        // `media_entities`, `person_credits`, or the `people` heap.
-        {
-            let mut conn = capture.acquire().await.unwrap();
-            conn.clear_cached_statements().await.unwrap();
-        }
-        let total = taxonomy::count_person_taxonomy_fast(&capture, &visible)
-            .await
-            .unwrap();
-        assert_eq!(total, 2000);
-
-        let count_statements: Vec<String> = sqlx::query_scalar(
-            "SELECT statement FROM pg_prepared_statements
-             WHERE statement LIKE '%FROM person_library_credits%'
-               AND statement NOT LIKE '%pg_prepared_statements%'",
-        )
-        .fetch_all(&capture)
-        .await
-        .unwrap();
-        assert_eq!(
-            count_statements.len(),
-            1,
-            "fast count SQL: {count_statements:#?}"
-        );
-
-        let count_explain_row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) {}",
-            count_statements[0]
-        )))
-        .bind(&visible)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        let count_plan: Value = count_explain_row.get(0);
-        let count_nodes = collect_plan_nodes(&count_plan[0]["Plan"]);
-        assert!(
-            count_nodes
+            let relations = nodes
                 .iter()
-                .any(|node| node["Relation Name"].as_str() == Some("person_library_credits")),
-            "fast count must query person_library_credits:\n{count_plan:#}"
-        );
-        let used_people_cover_ios = count_nodes.iter().any(|node| {
-            node["Node Type"].as_str() == Some("Index Only Scan")
-                && node["Index Name"].as_str() == Some("people_identity_name_cover_idx")
-                && node["Heap Fetches"].as_f64() == Some(0.0)
-        });
-        assert!(
-            used_people_cover_ios,
-            "fast count must use Index Only Scan (0 heap fetches) on people_identity_name_cover_idx:\n{count_plan:#}"
-        );
-        for node in &count_nodes {
-            let rel = node["Relation Name"].as_str();
-            assert!(
-                !matches!(rel, Some("media_entities" | "person_credits")),
-                "fast count must not touch {rel:?}:\n{count_plan:#}"
-            );
-            if rel == Some("people") {
-                assert_eq!(
-                    node["Node Type"].as_str(),
-                    Some("Index Only Scan"),
-                    "fast count must never heap-scan people:\n{count_plan:#}"
-                );
+                .filter_map(|node| node["Relation Name"].as_str())
+                .collect::<Vec<_>>();
+            for needed in ["people", "person_credits", "media_entities"] {
+                assert!(relations.contains(&needed), "{label}: {plan:#}");
             }
-            assert_ne!(
-                node["Node Type"].as_str(),
-                Some("Sort"),
-                "fast count must aggregate via HashAggregate without external Sort:\n{count_plan:#}"
+            for unnecessary in ["media_versions", "person_provider_ids", "images"] {
+                assert!(!relations.contains(&unnecessary), "{label}: {plan:#}");
+            }
+            assert!(
+                nodes.iter().any(|node| node["Node Type"] == "Limit"),
+                "{plan:#}"
             );
         }
+        assert_eq!(
+            taxonomy::count_person_taxonomy_fast(&capture, &visible)
+                .await
+                .unwrap(),
+            2000
+        );
+        assert_eq!(
+            taxonomy::count_person_taxonomy_fast(&capture, &[archive])
+                .await
+                .unwrap(),
+            2500
+        );
     })
     .await;
 }
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
-async fn person_library_set_counts_serves_clean_buckets_and_dirty_fallback() {
-    with_isolated_person_planner_db(|pool, capture| async move {
-        let lib_a = insert_test_library(&pool, "BucketLibA", "movies").await;
-        let lib_b = insert_test_library(&pool, "BucketLibB", "movies").await;
-        let movie_a: i64 = sqlx::query_scalar(
-            "INSERT INTO media_entities (library_id, type, name, is_folder) VALUES ($1, 'Movie', 'Bucket Movie A', FALSE) RETURNING id",
-        )
-        .bind(lib_a)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        let movie_b: i64 = sqlx::query_scalar(
-            "INSERT INTO media_entities (library_id, type, name, is_folder) VALUES ($1, 'Movie', 'Bucket Movie B', FALSE) RETURNING id",
-        )
-        .bind(lib_b)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-
-        let shared_name_suffix = Uuid::new_v4().simple().to_string();
-        let shared_name_upper = format!("Shared Actor {shared_name_suffix}");
-        let shared_name_lower = shared_name_upper.to_lowercase();
-        let ikey_a1 = format!("tmdb:bucket-a1-{shared_name_suffix}");
-        let ikey_b1 = format!("tmdb:bucket-b1-{shared_name_suffix}");
-        let ikey_only_b = format!("tmdb:bucket-b2-{shared_name_suffix}");
-
-        // Two distinct identities sharing the same case-insensitive name across lib_a and lib_b,
-        // plus one distinct actor only in lib_b.
-        for (ikey, name) in [
-            (&ikey_a1, shared_name_upper.as_str()),
-            (&ikey_b1, shared_name_lower.as_str()),
-            (&ikey_only_b, "Unique Bucket B Actor"),
-        ] {
-            sqlx::query(
-                "INSERT INTO people (identity_key, name, search_text) VALUES ($1, $2, LOWER($2))",
-            )
-            .bind(ikey)
-            .bind(name)
-            .execute(&pool)
-            .await
-            .unwrap();
+async fn person_counts_distinguish_identities_and_names_across_visible_libraries() {
+    with_isolated_person_planner_db(|pool, _| async move {
+        let lib_a = insert_test_library(&pool, "A", "movies").await;
+        let lib_b = insert_test_library(&pool, "B", "movies").await;
+        let mut a = empty_media_insert("First".into(), "Movie", lib_a);
+        a.people = json!([{"Id":"first", "Name":"Shared Name"}]);
+        items::insert(&pool, &a).await.unwrap();
+        let mut b = empty_media_insert("Second".into(), "Movie", lib_b);
+        let ikey_b1 = "other";
+        b.people = json!([{"Id":ikey_b1, "Name":"shared name"}, {"Id":"unique","Name":"B Actor"}]);
+        items::insert(&pool, &b).await.unwrap();
+        for (visible, expected) in [(vec![lib_a], 1), (vec![lib_b], 2), (vec![lib_a, lib_b], 2)] {
+            assert_eq!(
+                taxonomy::count_person_taxonomy_fast(&pool, &visible)
+                    .await
+                    .unwrap(),
+                expected
+            );
         }
-        sqlx::query(
-            r#"INSERT INTO person_credits (entity_id, library_id, identity_key, name, person_type, sort_order)
-               VALUES ($1, $2, $3, $4, 'Actor', 0),
-                      ($5, $6, $7, $8, 'Actor', 0),
-                      ($5, $6, $9, 'Unique Bucket B Actor', 'Actor', 1)"#,
-        )
-        .bind(movie_a)
-        .bind(lib_a)
-        .bind(&ikey_a1)
-        .bind(&shared_name_upper)
-        .bind(movie_b)
-        .bind(lib_b)
-        .bind(&ikey_b1)
-        .bind(&shared_name_lower)
-        .bind(&ikey_only_b)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        // 1. Before refresh_library_item_counts, person_count_dirty is non-empty -> dirty fallback is exact.
-        assert_eq!(
-            emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_a])
-                .await
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_b])
-                .await
-                .unwrap(),
-            2
-        );
-        assert_eq!(
-            emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_a, lib_b])
-                .await
-                .unwrap(),
-            2,
-            "case-insensitive duplicate actor names across libraries must not be double-counted"
-        );
-
-        // 2. Refreshing library item counts rebuilds person_library_set_counts and clears dirty slots.
-        emby_db::repo::items::refresh_library_item_counts(&pool, lib_a)
-            .await
-            .unwrap();
-        let dirty_after_refresh: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM person_count_dirty LIMIT 1)")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert!(!dirty_after_refresh, "refresh must clear person_count_dirty");
-
-        // Clean read must execute person_library_set_counts without executing person_library_credits.
-        {
-            let mut conn = capture.acquire().await.unwrap();
-            conn.clear_cached_statements().await.unwrap();
-        }
-        let _ = emby_db::repo::taxonomy::count_person_taxonomy_fast(&capture, &[lib_a, lib_b])
-            .await
-            .unwrap();
-        let stmts: Vec<String> = sqlx::query_scalar(
-            "SELECT statement FROM pg_prepared_statements
-             WHERE statement LIKE '%person_library_credits%'
-               AND statement NOT LIKE '%pg_prepared_statements%'",
-        )
-        .fetch_all(&capture)
-        .await
-        .unwrap();
-        assert_eq!(stmts.len(), 1);
-        let explain_row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) {}",
-            stmts[0]
-        )))
-        .bind(vec![lib_a, lib_b])
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        let plan: Value = explain_row.get(0);
-        let nodes = collect_plan_nodes(&plan[0]["Plan"]);
-        let scanned_buckets = nodes.iter().any(|n| {
-            n["Relation Name"].as_str() == Some("person_library_set_counts")
-                && n["Actual Loops"].as_f64().unwrap_or(0.0) >= 1.0
-        });
-        assert!(
-            scanned_buckets,
-            "clean count must read person_library_set_counts:\n{plan:#}"
-        );
-        let executed_raw_credits = nodes.iter().any(|n| {
-            n["Relation Name"].as_str() == Some("person_library_credits")
-                && n["Actual Loops"].as_f64().unwrap_or(0.0) > 0.0
-        });
-        assert!(
-            !executed_raw_credits,
-            "clean count must short-circuit and never execute person_library_credits scan:\n{plan:#}"
-        );
-
-        assert_eq!(
-            emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_a, lib_b])
-                .await
-                .unwrap(),
-            2
-        );
         let (_, people_total_both) = emby_db::repo::people::people_page(
             &pool,
             &[lib_a, lib_b],
@@ -908,9 +660,9 @@ async fn person_library_set_counts_serves_clean_buckets_and_dirty_fallback() {
             "identity-keyed people_page count must return 3 distinct identities"
         );
 
-        // 3. Renaming ikey_b1 to a new name marks dirty immediately and updates taxonomy count 2 -> 3.
+        // Distinct names change as soon as the profile rename commits.
         sqlx::query("UPDATE people SET name = 'Renamed Distinct Actor' WHERE identity_key = $1")
-            .bind(&ikey_b1)
+            .bind(ikey_b1)
             .execute(&pool)
             .await
             .unwrap();

@@ -420,6 +420,28 @@ pub(super) async fn search_candidates(
     Ok(None)
 }
 
+// A genuine miss at a different provider does not settle an interrupted
+// lookup. Preserve the typed cause through the final queue decision.
+pub(super) fn remember_provider_failure(
+    failure: &mut Option<anyhow::Error>,
+    provider: &str,
+    operation: &str,
+    error: MetadataError,
+) -> anyhow::Result<()> {
+    if error.is_cancelled() {
+        return Err(error.into());
+    }
+    let message = format!(
+        "{provider} {operation} failed: {}",
+        sanitize_scrape_error(&error.to_string())
+    );
+    warn!("{message}");
+    if failure.is_none() || error.is_retryable() {
+        *failure = Some(anyhow::Error::new(error).context(message));
+    }
+    Ok(())
+}
+
 impl ScrapeSession<'_> {
     async fn reuse_by_ids(
         &mut self,
@@ -601,7 +623,7 @@ impl ScrapeSession<'_> {
         identity: &IdentityResolution,
         search_name: &str,
         search_year: Option<i32>,
-        last_error: &mut Option<String>,
+        last_error: &mut Option<anyhow::Error>,
     ) -> anyhow::Result<Option<ProviderLookup>> {
         let key = metadata_provider_key(source.name);
         if let Some(provider) = key
@@ -626,9 +648,7 @@ impl ScrapeSession<'_> {
             Ok(Some(hit)) => hit,
             Ok(None) => return Ok(None),
             Err(error) => {
-                let error = sanitize_scrape_error(&error.to_string());
-                warn!("{} search failed for '{}': {error}", source.name, self.name);
-                *last_error = Some(format!("{} search failed: {error}", source.name));
+                remember_provider_failure(last_error, source.name, "search", error)?;
                 return Ok(None);
             }
         };
@@ -647,23 +667,21 @@ impl ScrapeSession<'_> {
         &self,
         source: &ScrapeSource<'_>,
         id: &str,
-        last_error: &mut Option<String>,
-    ) -> Option<MetadataResult> {
+        last_error: &mut Option<anyhow::Error>,
+    ) -> anyhow::Result<Option<MetadataResult>> {
         match source
             .provider
             .get_metadata(id, self.media_type, Some(self.lang))
             .await
         {
-            Ok(detail) => Some(detail),
+            Ok(detail) => Ok(Some(detail)),
             Err(MetadataError::NotFound(message)) => {
                 debug!("{} has no metadata for {id}: {message}", source.name);
-                None
+                Ok(None)
             }
             Err(error) => {
-                let error = sanitize_scrape_error(&error.to_string());
-                warn!("{} get_metadata failed for {id}: {error}", source.name);
-                *last_error = Some(format!("{} get_metadata failed: {error}", source.name));
-                None
+                remember_provider_failure(last_error, source.name, "get_metadata", error)?;
+                Ok(None)
             }
         }
     }
@@ -725,7 +743,7 @@ impl ScrapeSession<'_> {
 
             let Some(detail) = self
                 .fetch_detail(source, lookup.external_id(), &mut last_error)
-                .await
+                .await?
             else {
                 continue;
             };

@@ -583,7 +583,10 @@ async fn user_data_key_lifecycle_promotion_alias_recovery_reidentify_isolation_a
         .await
         .unwrap()
         .expect("Provisional watch state must promote to TMDB key");
-    assert_eq!(promoted.data_key, format!("movie:tmdb:{tmdb_watch_first}"));
+    assert_eq!(
+        promoted.content_id,
+        crate::common::content_for_alias(&pool, &format!("movie:tmdb:{tmdb_watch_first}")).await
+    );
     assert_eq!(promoted.playback_position_ticks, 12_345_678);
     assert!(promoted.is_favorite);
     assert_eq!(
@@ -596,8 +599,8 @@ async fn user_data_key_lifecycle_promotion_alias_recovery_reidentify_isolation_a
         emby_db::repo::playlists::get_items(&pool, pl_id)
             .await
             .unwrap()[0]
-            .data_key,
-        format!("movie:tmdb:{tmdb_watch_first}")
+            .content_id,
+        crate::common::content_for_alias(&pool, &format!("movie:tmdb:{tmdb_watch_first}")).await
     );
 
     // 4. Metadata reset must NOT destroy the TMDB watch record
@@ -659,8 +662,8 @@ async fn user_data_key_lifecycle_promotion_alias_recovery_reidentify_isolation_a
         .expect("IMDb-only watch record must recover into TMDB key");
     assert!(recovered.played);
     assert_eq!(
-        recovered.data_key,
-        format!("movie:tmdb:{tmdb_alias_enriched}")
+        recovered.content_id,
+        crate::common::content_for_alias(&pool, &format!("movie:tmdb:{tmdb_alias_enriched}")).await
     );
 
     // 3. Re-identify Movie A -> Movie B MUST NOT pollute Movie B with Movie A's history!
@@ -809,9 +812,15 @@ async fn seaorm_manual_reidentify_isolates_history_while_version_merge_absorbs_s
         items::get_provider_ids_for_version(&pool, primary).await?,
         Some(json!({}))
     );
-    assert_eq!(
-        items::user_data_keys_for_versions(&pool, &[primary]).await?[&primary],
-        format!("entity:{entity}")
+    let provisional = crate::common::content_for_version(&pool, primary).await;
+    assert_ne!(provisional, history.content_id);
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM content_keys WHERE content_id = $1)"
+        )
+        .bind(provisional)
+        .fetch_one(&pool)
+        .await?
     );
     items::update_metadata(
         &pool,
@@ -850,7 +859,7 @@ async fn seaorm_manual_reidentify_isolates_history_while_version_merge_absorbs_s
     .await?;
     let before = playlists::get_items(&pool, playlist).await?;
     assert_eq!(before.len(), 2);
-    assert_ne!(before[0].data_key, before[1].data_key);
+    assert_ne!(before[0].content_id, before[1].content_id);
     assert!(matches!(
         items::merge_versions_into_primary(&pool, primary, &[secondary]).await?,
         MergeVersionsResult::Merged(paths) if paths.is_empty()
@@ -860,7 +869,10 @@ async fn seaorm_manual_reidentify_isolates_history_while_version_merge_absorbs_s
         Some(entity)
     );
     let state = playstate::get(&pool, user, primary).await?.unwrap();
-    assert_eq!(state.data_key, format!("movie:tmdb:{new_id}"));
+    assert_eq!(
+        state.content_id,
+        crate::common::content_for_alias(&pool, &format!("movie:tmdb:{new_id}")).await
+    );
     assert_eq!(state.playback_position_ticks, 123_456);
     assert!(!state.is_favorite);
     let after = playlists::get_items(&pool, playlist).await?;
@@ -868,21 +880,21 @@ async fn seaorm_manual_reidentify_isolates_history_while_version_merge_absorbs_s
     for (old, new) in before.iter().zip(&after) {
         assert_eq!(new.entry_id, old.entry_id);
         assert_eq!(new.sort_order, old.sort_order);
-        assert_eq!(new.data_key, state.data_key);
+        assert_eq!(new.content_id, state.content_id);
     }
-    let keys: Vec<String> =
-        sqlx::query_scalar("SELECT data_key FROM collection_items WHERE collection_id = $1")
+    let keys: Vec<i64> =
+        sqlx::query_scalar("SELECT content_id FROM collection_items WHERE collection_id = $1")
             .bind(collection)
             .fetch_all(&pool)
             .await?;
-    assert_eq!(keys, vec![state.data_key]);
+    assert_eq!(keys, vec![state.content_id]);
     let leftovers: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM media_entities WHERE id = $1)
-             OR EXISTS (SELECT 1 FROM user_item_data WHERE user_id = $2 AND data_key = $3)",
+             OR EXISTS (SELECT 1 FROM user_item_data WHERE user_id = $2 AND content_id = $3)",
     )
     .bind(orphan)
     .bind(user)
-    .bind(format!("entity:{orphan}"))
+    .bind(before[1].content_id)
     .fetch_one(&pool)
     .await?;
     assert!(!leftovers);
@@ -904,6 +916,7 @@ async fn seaorm_manual_reidentify_isolates_history_while_version_merge_absorbs_s
     )
     .await?;
     series.name = "Duplicate".into();
+    series.path = None;
     let duplicate = items::insert(&pool, &series).await?;
     assert_eq!(
         items::attach_version_to_existing_entity(
@@ -939,6 +952,37 @@ async fn seaorm_manual_reidentify_isolates_history_while_version_merge_absorbs_s
             .await?,
         None
     );
+    // Merging a series into its indirect browse descendant would redirect
+    // the intermediate folder back to its own child.
+    let ancestor = items::insert(&pool, &series).await?;
+    let mut folder = empty_media_insert("Browse folder".into(), "Folder", library);
+    folder.is_folder = true;
+    folder.parent_id = Some(ancestor);
+    let middle = items::insert(&pool, &folder).await?;
+    let descendant_ids = json!({"Tmdb": random_numeric_id(847)});
+    let mut child = empty_media_insert("Nested series".into(), "Series", library);
+    child.is_synthetic = true;
+    child.is_folder = true;
+    child.provider_ids = descendant_ids.clone();
+    child.parent_id = Some(middle);
+    let (child_id, child_entity, _) = items::insert_with_status(&pool, &child).await?;
+    assert!(matches!(
+        items::attach_version_to_existing_entity(
+            &pool,
+            ancestor,
+            child_entity,
+            &descendant_ids,
+            None
+        )
+        .await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    let chain = items::get_ancestors(&pool, child_id).await?;
+    assert_eq!(
+        chain.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [middle, ancestor]
+    );
+
     let imported = items::insert(&pool, &series).await?;
     let mut enriched = ids.clone();
     enriched["Imdb"] = json!(format!("tt{}", random_numeric_id(845)));
@@ -1853,7 +1897,7 @@ async fn series_reidentify_with_stale_tmdb_series_and_safe_merge_semantics() {
         .expect("Series A watch history must stay intact after re-identifying another show");
     assert!(restored_a.played && restored_a.is_favorite);
 
-    // 2. Rewatch preservation (#11): older `played=true` + newer `played=false, 30m` -> keeps rewatch
+    // 2. A rewatch conflicts with completed history. Keep both identities intact.
     let mut old_m = empty_media_insert("Rewatch Film".into(), "Movie", lib_b);
     old_m.path = Some(format!("/tmp/reid-b/{suffix}/rewatch-old.mkv"));
     old_m.provider_ids = json!({ "Tmdb": movie_rewatch_tmdb });
@@ -1880,8 +1924,8 @@ async fn series_reidentify_with_stale_tmdb_series_and_safe_merge_semantics() {
     )
     .await
     .unwrap();
-    // Scrape completes -> promotes provisional key into existing played TMDB key
-    emby_db::repo::items::update_metadata(
+    let original = crate::common::content_for_version(&pool, new_m_id).await;
+    let result = emby_db::repo::items::update_metadata(
         &pool,
         new_m_id,
         &emby_db::repo::items::MediaItemUpdate {
@@ -1889,18 +1933,32 @@ async fn series_reidentify_with_stale_tmdb_series_and_safe_merge_semantics() {
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
-    let merged_rewatch = emby_db::repo::playstate::get(&pool, user_id, new_m_id)
+    .await;
+    assert!(matches!(result, Err(emby_db::DbError::Conflict(_))));
+    assert_eq!(
+        crate::common::content_for_version(&pool, new_m_id).await,
+        original
+    );
+    let rewatch = emby_db::repo::playstate::get(&pool, user_id, new_m_id)
         .await
         .unwrap()
-        .expect("Merged rewatch state must exist");
-    assert!(
-        !merged_rewatch.played,
-        "Newer rewatch (played=false) must NOT be clobbered by older played=true"
-    );
-    assert_eq!(merged_rewatch.playback_position_ticks, 18_000_000_000);
-    assert_eq!(merged_rewatch.play_count, 1);
+        .unwrap();
+    assert!(!rewatch.played);
+    assert_eq!(rewatch.playback_position_ticks, 18_000_000_000);
+    let finished: bool =
+        sqlx::query_scalar("SELECT played FROM user_item_data WHERE user_id=$1 AND content_id=$2")
+            .bind(user_id)
+            .bind(
+                crate::common::content_for_alias(
+                    &pool,
+                    &format!("movie:tmdb:{movie_rewatch_tmdb}"),
+                )
+                .await,
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(finished);
 
     // 3. Active cross-library IMDb alias must NOT resurrect unfavorited state (#9)
     let mut imdb_live = empty_media_insert("Alias Film".into(), "Movie", lib_a);
@@ -3010,19 +3068,11 @@ async fn concurrent_pg_transactions_are_deadlock_free_and_race_safe() {
         res_series.expect("Series metadata update must succeed");
         let ep_id = res_ep.expect("Episode insert must succeed");
 
-        let ep_key: String = sqlx::query_scalar(
-            r#"SELECT e.user_data_key
-                 FROM media_versions v
-                 JOIN media_entities e ON e.id = v.entity_id
-                WHERE v.id = $1"#,
-        )
-        .bind(ep_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let ep_key = crate::common::content_for_version(&pool, ep_id).await;
         assert_eq!(
             ep_key,
-            format!("episode:tmdb:{series_tmdb}:s1:e1"),
+            crate::common::content_for_alias(&pool, &format!("episode:tmdb:{series_tmdb}:s1:e1"))
+                .await,
             "Episode inserted concurrently with parent Series TMDB update must NEVER stay on stale key"
         );
     }
@@ -3591,12 +3641,12 @@ async fn round2_identity_absorption_protection_series_reset_and_single_episode_r
         Option<chrono::DateTime<Utc>>,
     ) = sqlx::query_as(
         r#"SELECT
-               (SELECT playback_position_updated_at FROM user_item_data WHERE user_id = $1 AND data_key = $3),
-               (SELECT playback_position_updated_at FROM user_item_data WHERE user_id = $2 AND data_key = $3)"#,
+               (SELECT playback_position_updated_at FROM user_item_data WHERE user_id = $1 AND content_id = $3),
+               (SELECT playback_position_updated_at FROM user_item_data WHERE user_id = $2 AND content_id = $3)"#,
     )
     .bind(user_id)
     .bind(copied_user)
-    .bind(format!("movie:tmdb:{tmdb_absorb}"))
+    .bind(crate::common::content_for_alias(&pool,&format!("movie:tmdb:{tmdb_absorb}")).await)
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -3716,7 +3766,10 @@ async fn round2_deterministic_barriers_and_cross_library_concurrency() {
             .unwrap()
             .expect("Shared IMDb state MUST migrate once last live reference switches to TMDB");
         assert!(migrated.played && migrated.is_favorite);
-        assert_eq!(migrated.data_key, format!("movie:tmdb:{target_tmdb}"));
+        assert_eq!(
+            migrated.content_id,
+            crate::common::content_for_alias(&pool, &format!("movie:tmdb:{target_tmdb}")).await
+        );
     }
 
     // ── P1-8: Explicit PostgreSQL transaction barrier mutates target `{Tmdb: 111}` -> `{Tvdb: 999}`
@@ -3798,12 +3851,6 @@ async fn round2_deterministic_barriers_and_cross_library_concurrency() {
         .execute(&mut *barrier_tx)
         .await
         .unwrap();
-        sqlx::query("UPDATE media_entities SET provider_ids = $2 WHERE id = $1")
-            .bind(target_entity)
-            .bind(json!({ "Tvdb": tvdb_new }))
-            .execute(&mut *barrier_tx)
-            .await
-            .unwrap();
         barrier_tx.commit().await.unwrap();
 
         let attach_result = attach_handle.await.unwrap().unwrap();
@@ -4220,7 +4267,7 @@ async fn wait_until_blocked_on_pid(pool: &sqlx::PgPool, barrier_pid: i32) {
         if blocked {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
     }
     panic!("Timed out waiting for a PostgreSQL backend to block on barrier pid {barrier_pid}");
 }
@@ -4409,7 +4456,10 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
             .await
             .unwrap()
             .expect("P1-B: Unlocked target B's OWN IMDb favorite must upgrade to TMDB key");
-        assert_eq!(ud_b.data_key, format!("movie:tmdb:{tmdb_b}"));
+        assert_eq!(
+            ud_b.content_id,
+            crate::common::content_for_alias(&pool, &format!("movie:tmdb:{tmdb_b}")).await
+        );
         assert!(ud_b.is_favorite);
         assert!(
             !ud_b.played,
@@ -4489,7 +4539,11 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
             .unwrap()
             .expect("P1-C: Repointed Episode watched state must migrate to target Series TMDB key");
         assert!(ep_ud.played);
-        assert_eq!(ep_ud.data_key, format!("episode:tmdb:{ser_tmdb}:s1:e1"));
+        assert_eq!(
+            ep_ud.content_id,
+            crate::common::content_for_alias(&pool, &format!("episode:tmdb:{ser_tmdb}:s1:e1"))
+                .await
+        );
         let ser_ud = emby_db::repo::playstate::get(&pool, user_id, ser_b_id)
             .await
             .unwrap()
@@ -4569,12 +4623,6 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
         .execute(&mut *barrier_tx)
         .await
         .unwrap();
-        sqlx::query("UPDATE media_entities SET provider_ids = $2 WHERE id = $1")
-            .bind(target_entity)
-            .bind(json!({ "Tmdb": tmdb_222 }))
-            .execute(&mut *barrier_tx)
-            .await
-            .unwrap();
         barrier_tx.commit().await.unwrap();
 
         upd_handle.await.unwrap().unwrap();
@@ -4654,13 +4702,13 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
         v2.path = Some(format!("/tv/{suffix}/p1e-v2.mkv"));
         let v2_id = emby_db::repo::items::insert(&pool, &v2).await.unwrap();
 
-        // Stop the attach at E01, after it has locked V1 FOR SHARE. The
-        // structure edit still sees only V1, then waits for that share lock.
+        // Pause the attach at V1 after locking E01. A concurrent edit must
+        // wait on the item before it can discover the new sibling.
         let mut barrier_tx = pool.begin().await.unwrap();
         let barrier_pid = sqlx::query_scalar(
-            "SELECT pg_backend_pid() FROM media_entities WHERE id = $1 FOR UPDATE",
+            "SELECT pg_backend_pid() FROM media_versions WHERE id = $1 FOR UPDATE",
         )
-        .bind(e01_entity)
+        .bind(v1_id)
         .fetch_one(&mut *barrier_tx)
         .await
         .unwrap();
@@ -4680,7 +4728,7 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
             crate::common::wait_for_blocked_query(&mut barrier_tx, barrier_pid)
                 .await
                 .unwrap();
-        assert!(query.contains("media_entities"), "{query}");
+        assert!(query.contains("media_versions"), "{query}");
 
         let pool_struct = pool.clone();
         let struct_handle = tokio::spawn(async move {
@@ -4699,10 +4747,7 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
         let (_, query) = crate::common::wait_for_blocked_query(&mut barrier_tx, attach_pid)
             .await
             .unwrap();
-        assert!(
-            query.contains("media_versions") && query.contains("FOR UPDATE"),
-            "{query}"
-        );
+        assert!(query.contains("pg_advisory_xact_lock"), "{query}");
         // Let V2 join E01 before the edit rechecks its candidate siblings.
         barrier_tx.commit().await.unwrap();
         let attach_v2 = attach_handle.await.unwrap().unwrap();
@@ -4822,7 +4867,11 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
             .unwrap()
             .expect("P1-F: Mixed hierarchy upgrade MUST migrate shared episode:tmdb_id state");
         assert!(migrated.played);
-        assert_eq!(migrated.data_key, format!("episode:tmdb:{ser_tmdb}:s1:e1"));
+        assert_eq!(
+            migrated.content_id,
+            crate::common::content_for_alias(&pool, &format!("episode:tmdb:{ser_tmdb}:s1:e1"))
+                .await
+        );
     }
 
     // ── P1-G: Cross-provider source priority (`[tmdbid-111]` in path vs explicit NFO `<imdbid>tt222</imdbid>`)
@@ -4889,12 +4938,12 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
             &emby_db::repo::items::MediaItemUpdate {
                 overview: Some("Complete NFO B overview".into()),
                 provider_ids: Some(json!({ "Imdb": imdb_b })),
-                image_tags: Some(json!({ "Primary": "tag-b" })),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
+        crate::common::set_artwork(&pool, mb_id, &[("Primary", "tag-b")]).await;
         let entity_b = emby_db::repo::items::get_by_id(&pool, mb_id)
             .await
             .unwrap()
@@ -5168,10 +5217,10 @@ async fn test_round4_identity_conflict_isolation_and_atomic_identify() {
             "Partial IMDb redirect must detect A's conflicting TMDB vs B's TMDB and NOT migrate A's state into B"
         );
         let a_preserved: Option<(bool, bool)> = sqlx::query_as(
-            "SELECT played, is_favorite FROM user_item_data WHERE user_id = $1 AND data_key = $2",
+            "SELECT played, is_favorite FROM user_item_data WHERE user_id = $1 AND content_id = $2",
         )
         .bind(user_id)
-        .bind(format!("movie:tmdb:{tmdb_a}"))
+        .bind(crate::common::content_for_alias(&pool, &format!("movie:tmdb:{tmdb_a}")).await)
         .fetch_optional(&pool)
         .await
         .unwrap();
@@ -5598,7 +5647,7 @@ async fn wait_for_blocked_peer(writer: &mut sqlx::PgConnection) {
         if blocked {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
     }
     panic!("Peer did not block on the expected PostgreSQL row lock");
 }
@@ -5630,8 +5679,8 @@ async fn primary_version(pool: &sqlx::PgPool, entity_id: i64) -> Option<i64> {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
-async fn sibling_metadata_updates_lock_the_primary_before_the_entity() {
+#[ignore = "requires PostgreSQL"]
+async fn sibling_metadata_updates_serialize_on_the_item_only() {
     use emby_db::repo::{items, libraries};
 
     let pool = test_pool_with_size(2).await;
@@ -5664,15 +5713,9 @@ async fn sibling_metadata_updates_lock_the_primary_before_the_entity() {
         items::update_metadata(&pool, sibling, &description),
         async {
             wait_for_blocked_peer(&mut barrier).await;
-            // B is waiting for the entity. A must already be protected from
-            // another writer until B's deferred owner FK check completes.
-            let available =
-                sqlx::query("SELECT id FROM media_versions WHERE id = $1 FOR UPDATE SKIP LOCKED")
-                    .bind(primary)
-                    .fetch_optional(&mut *barrier)
-                    .await
-                    .unwrap();
-            assert!(available.is_none());
+            let available: Vec<i64> = sqlx::query_scalar("SELECT id FROM media_versions WHERE entity_id=$1 ORDER BY id FOR UPDATE SKIP LOCKED")
+                .bind(entity).fetch_all(&mut *barrier).await.unwrap();
+            assert_eq!(available, [primary, sibling]);
             barrier.commit().await.unwrap();
             items::update_metadata(&pool, primary, &title).await
         }
@@ -5688,7 +5731,7 @@ async fn sibling_metadata_updates_lock_the_primary_before_the_entity() {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn version_replacement_locks_library_before_concurrent_delete() {
     use emby_db::error::DbError;
     use emby_db::repo::{items, libraries};
@@ -5741,7 +5784,7 @@ async fn version_replacement_locks_library_before_concurrent_delete() {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn primary_version_rechecks_siblings_after_concurrent_probe_and_reassignment() {
     use emby_db::repo::items;
 
@@ -5778,8 +5821,7 @@ async fn primary_version_rechecks_siblings_after_concurrent_probe_and_reassignme
     let mut writer = pool.begin().await.unwrap();
     sqlx::query(
         r#"UPDATE media_versions AS moving
-           SET entity_id = dest.entity_id, presentation_id = dest.presentation_id,
-               source_group = dest.source_group
+           SET entity_id = dest.entity_id, presentation_id = dest.presentation_id
            FROM media_versions dest WHERE moving.id = $1 AND dest.id = $2"#,
     )
     .bind(first)
@@ -5817,7 +5859,7 @@ async fn primary_version_rechecks_siblings_after_concurrent_probe_and_reassignme
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn episode_people_round_trip_preserves_identities_roles_and_hidden_credits() {
     use emby_db::repo::{items, people};
 
@@ -5838,9 +5880,6 @@ async fn episode_people_round_trip_preserves_identities_roles_and_hidden_credits
         {"Id":director, "Name":"Crew", "Role":"Director", "Type":"Director", "SortOrder":8}
     ]);
     let (version, entity, _) = items::insert_with_status(&pool, &row).await.unwrap();
-    people::materialize_item_credits(&pool, version)
-        .await
-        .unwrap();
     let person = people::get_by_identity(&pool, &actor)
         .await
         .unwrap()
@@ -5849,9 +5888,6 @@ async fn episode_people_round_trip_preserves_identities_roles_and_hidden_credits
         .await
         .unwrap();
     people::set_local_image(&pool, &actor, "portrait.jpg", "portrait")
-        .await
-        .unwrap();
-    people::cache_item_person_projection(&pool, version)
         .await
         .unwrap();
     let stored = items::get_by_id(&pool, version)
@@ -5890,8 +5926,8 @@ async fn episode_people_round_trip_preserves_identities_roles_and_hidden_credits
         stored
     );
     let credits: Vec<(String, String, String)> = sqlx::query_as(
-        r#"SELECT identity_key, person_type, role FROM person_credits
-           WHERE entity_id = $1 ORDER BY sort_order"#,
+        r#"SELECT p.identity_key, c.person_type, c.role FROM person_credits c JOIN people p ON p.id=c.person_id
+           WHERE c.entity_id = $1 ORDER BY c.ordinal"#,
     )
     .bind(entity)
     .fetch_all(&pool)
@@ -5921,7 +5957,7 @@ async fn episode_people_round_trip_preserves_identities_roles_and_hidden_credits
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn migration_only_merges_aliases_from_the_locked_series() {
     use emby_db::repo::{items, users};
 
@@ -5934,12 +5970,14 @@ async fn migration_only_merges_aliases_from_the_locked_series() {
     let old_alias = format!("episode:tvdb:old-{suffix}:s1:e1");
     let new_alias = format!("episode:tvdb:new-{suffix}:s1:e1");
     let canonical = format!("episode:tmdb:new-{suffix}:s1:e1");
+    let old_content = crate::common::seed_deferred_content(&pool, "Episode", &old_alias).await;
+    let new_content = crate::common::seed_deferred_content(&pool, "Episode", &new_alias).await;
     sqlx::query(
-        "INSERT INTO user_item_data (user_id, data_key, play_count) VALUES ($1,$2,1), ($1,$3,2)",
+        "INSERT INTO user_item_data (user_id, content_id, play_count) VALUES ($1,$2,1), ($1,$3,2)",
     )
     .bind(user)
-    .bind(&old_alias)
-    .bind(&new_alias)
+    .bind(old_content)
+    .bind(new_content)
     .execute(&pool)
     .await
     .unwrap();
@@ -5959,37 +5997,48 @@ async fn migration_only_merges_aliases_from_the_locked_series() {
     // The advisory-lock probe sees old providers, then the series FOR SHARE
     // waits for this re-identification to commit.
     let mut writer = pool.begin().await.unwrap();
-    sqlx::query("UPDATE media_entities SET provider_ids = $2 WHERE id = $1")
+    sqlx::query("SELECT id FROM media_entities WHERE id=$1 FOR UPDATE")
         .bind(entity)
-        .bind(json!({"Tmdb":format!("new-{suffix}"), "Tvdb":format!("new-{suffix}")}))
-        .execute(&mut *writer)
+        .fetch_one(&mut *writer)
         .await
         .unwrap();
+    let edited =
+        sqlx::query("UPDATE media_entity_provider_ids SET external_id=$2 WHERE entity_id=$1")
+            .bind(entity)
+            .bind(format!("new-{suffix}"))
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+    assert_eq!(edited.rows_affected(), 2);
     let ((), migrated) = tokio::join!(
         commit_after_peer_blocks(writer),
         items::insert_migrated_item(&pool, &episode)
     );
     let (_, episode_entity) = migrated.unwrap();
-    let key: String = sqlx::query_scalar("SELECT user_data_key FROM media_entities WHERE id = $1")
+    let key: i64 = sqlx::query_scalar("SELECT content_id FROM media_entities WHERE id = $1")
         .bind(episode_entity)
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(key, canonical);
-    let state: Vec<(String, i32)> = sqlx::query_as(
-        "SELECT data_key, play_count FROM user_item_data WHERE user_id = $1 ORDER BY play_count",
+    assert_eq!(key, new_content);
+    assert_eq!(
+        key,
+        crate::common::content_for_alias(&pool, &canonical).await
+    );
+    let state: Vec<(i64, i32)> = sqlx::query_as(
+        "SELECT content_id, play_count FROM user_item_data WHERE user_id = $1 ORDER BY play_count",
     )
     .bind(user)
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(state, vec![(old_alias, 1), (canonical, 2)]);
+    assert_eq!(state, vec![(old_content, 1), (new_content, 2)]);
     emby_db::repo::libraries::delete(&pool, lib).await.unwrap();
     users::delete(&pool, user).await.unwrap();
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn scanner_skips_renamed_versions_and_replaces_paths_atomically() {
     use emby_db::repo::items;
 
@@ -6082,7 +6131,7 @@ async fn scanner_skips_renamed_versions_and_replaces_paths_atomically() {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn person_refresh_keeps_concurrent_portraits_and_updates_profile() {
     use emby_db::repo::people;
 
@@ -6140,8 +6189,8 @@ async fn person_refresh_keeps_concurrent_portraits_and_updates_profile() {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
-async fn cast_projection_retries_manual_edits_and_image_updates_return_locked_paths() {
+#[ignore = "requires PostgreSQL"]
+async fn cast_projection_tracks_committed_edits_and_image_updates_return_locked_paths() {
     use emby_db::repo::people::ConditionalLocalImageUpdate::{Stale, Updated};
     use emby_db::repo::{items, people};
 
@@ -6162,18 +6211,14 @@ async fn cast_projection_retries_manual_edits_and_image_updates_return_locked_pa
     row.people = json!([{"Name":"Actor", "Id":key, "Role":"Before", "Type":"Actor"}]);
     let (version, entity, _) = items::insert_with_status(&pool, &row).await.unwrap();
     let mut writer = pool.begin().await.unwrap();
-    row.people[0]["Role"] = json!("Edited");
-    sqlx::query("UPDATE media_entities SET people = $2 WHERE id = $1")
+    sqlx::query("UPDATE person_credits SET role = 'Edited' WHERE entity_id = $1")
         .bind(entity)
-        .bind(&row.people)
         .execute(&mut *writer)
         .await
         .unwrap();
-    let ((), refresh) = tokio::join!(
-        commit_after_peer_blocks(writer),
-        people::cache_item_person_projection(&pool, version)
-    );
-    refresh.unwrap();
+    let prior = items::get_by_id(&pool, version).await.unwrap().unwrap();
+    assert_eq!(prior.people[0]["Role"], "Before");
+    writer.commit().await.unwrap();
     let stored = items::get_by_id(&pool, version)
         .await
         .unwrap()

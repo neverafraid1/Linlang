@@ -274,8 +274,6 @@ async fn strm_playback_info_uses_mediainfo_sidecar_without_remote_probe() {
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -451,8 +449,6 @@ async fn emby_compat_case_insensitive_routes_trailing_slash_websocket_and_unproj
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([
                 {
                     "Id": "tmdb-person-999999",
@@ -494,11 +490,12 @@ async fn emby_compat_case_insensitive_routes_trailing_slash_websocket_and_unproj
     let person_id = people[0]["Id"]
         .as_str()
         .expect("BaseItemPerson.Id must always be a non-null string");
-    assert!(
-        person_id.starts_with("person-"),
-        "expected safe non-numeric fallback person Id, got {person_id:?}"
-    );
-    assert!(person_id.parse::<i64>().is_err());
+    let expected: i64 =
+        sqlx::query_scalar("SELECT id FROM people WHERE identity_key = 'tmdb-person-999999'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(person_id, expected.to_string());
 
     // 4. Posterizarr-style lowercase + trailing-slash image upload & fetch:
     //    POST /emby/items/{id}/images/Primary/ followed by GET /emby/items/{id}/images/Primary/
@@ -615,8 +612,6 @@ async fn emby_410_contract_home_sections_logs_direct_stream_parent_artwork_and_s
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({ "Primary": "series-primary-tag", "Logo": "series-logo-tag" }),
-            backdrop_image_tags: json!(["series-backdrop-tag"]),
             people: json!([]),
             genres: json!(["Action", "Sci-Fi"]),
             studios: json!([]),
@@ -631,6 +626,16 @@ async fn emby_410_contract_home_sections_logs_direct_stream_parent_artwork_and_s
     )
     .await
     .unwrap();
+    crate::common::set_artwork(
+        &pool,
+        series_id,
+        &[
+            ("Primary", "series-primary-tag"),
+            ("Logo", "series-logo-tag"),
+            ("Backdrop", "series-backdrop-tag"),
+        ],
+    )
+    .await;
 
     let similar_series_id = emby_db::repo::items::insert(
         &pool,
@@ -669,8 +674,6 @@ async fn emby_410_contract_home_sections_logs_direct_stream_parent_artwork_and_s
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!(["Action", "Sci-Fi"]),
             studios: json!([]),
@@ -723,8 +726,6 @@ async fn emby_410_contract_home_sections_logs_direct_stream_parent_artwork_and_s
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -777,8 +778,6 @@ async fn emby_410_contract_home_sections_logs_direct_stream_parent_artwork_and_s
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({ "Primary": "ep-thumb-tag" }),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -793,6 +792,7 @@ async fn emby_410_contract_home_sections_logs_direct_stream_parent_artwork_and_s
     )
     .await
     .unwrap();
+    crate::common::set_artwork(&pool, ep_id, &[("Primary", "ep-thumb-tag")]).await;
 
     // 1. GET /Users/{uid}/HomeSections returns 200 JSON array with userviews/resume/latestmedia
     let hs_resp = app
@@ -1043,8 +1043,6 @@ async fn parameter_matrix_parent_id_taxonomy_filters_and_episode_windowing() {
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!(["ActionMatrix"]),
             studios: json!([{"Name": "StudioAlpha"}]),
@@ -1097,8 +1095,6 @@ async fn parameter_matrix_parent_id_taxonomy_filters_and_episode_windowing() {
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!(["DramaMatrix"]),
             studios: json!([{"Name": "StudioZeta"}]),
@@ -1151,8 +1147,6 @@ async fn parameter_matrix_parent_id_taxonomy_filters_and_episode_windowing() {
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!(["TvOnlyGenre"]),
             studios: json!([]),
@@ -1204,8 +1198,6 @@ async fn parameter_matrix_parent_id_taxonomy_filters_and_episode_windowing() {
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -1260,8 +1252,6 @@ async fn parameter_matrix_parent_id_taxonomy_filters_and_episode_windowing() {
                 media_sources: json!([]),
                 media_streams: json!([]),
                 provider_ids: json!({}),
-                image_tags: json!({}),
-                backdrop_image_tags: json!([]),
                 people: json!([]),
                 genres: json!([]),
                 studios: json!([]),
@@ -1650,8 +1640,6 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
                 { "Type": "Subtitle", "Codec": "ass" }
             ]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([{ "Id": "actor-a", "Name": "ActorA", "Type": "Actor" }]),
             genres: json!(["GenreA"]),
             studios: json!([{ "Name": "StudioA" }]),
@@ -1706,8 +1694,6 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
                 { "Type": "Subtitle", "Codec": "subrip" }
             ]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([{ "Id": "actor-z", "Name": "ActorZ", "Type": "Actor" }]),
             genres: json!(["GenreZ"]),
             studios: json!([{ "Name": "StudioZ" }]),
@@ -1759,8 +1745,6 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
             media_sources: json!([]),
             media_streams: json!([{ "Type": "Audio", "Codec": "opus" }]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([{ "Id": "actor-m", "Name": "ActorM", "Type": "Actor" }]),
             genres: json!(["GenreM"]),
             studios: json!([{ "Name": "StudioM" }]),
@@ -1817,8 +1801,6 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -1870,8 +1852,6 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -1923,8 +1903,6 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -1976,8 +1954,6 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -2340,8 +2316,6 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
                 }
             ]),
             provider_ids: json!({ "Tmdb": "999001" }),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([{ "Id": format!("rich-person-{suffix}"), "Name": format!("Rich Actor {suffix}"), "Type": "Actor" }]),
             genres: json!([format!("GenreChip{suffix}")]),
             studios: json!([{ "Id": 999888, "Name": format!("StudioChip{suffix}") }]),
@@ -2363,7 +2337,7 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
     .unwrap();
     let movie_pub = movie_id.to_string();
 
-    // Upsert person profile with birthday + birthplace and refresh projection
+    // Upsert person profile with birthday and birthplace
     let person_key = format!("rich-person-{suffix}");
     let person_name = format!("Rich Actor {suffix}");
     let stubs = vec![emby_db::repo::people::PersonStub {
@@ -2391,9 +2365,6 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
     )
     .await
     .unwrap();
-    emby_db::repo::people::cache_item_person_projection(&pool, movie_id)
-        .await
-        .unwrap();
 
     // Insert Episode with IntroStart / IntroEnd chapters
     let ep_id = emby_db::repo::items::insert(
@@ -2433,8 +2404,6 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -2852,8 +2821,6 @@ async fn refactor_regressions_lock_data_cache_hot_reload_and_sql_dictionaries() 
                 }
             ]),
             provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
             people: json!([]),
             genres: json!([]),
             studios: json!([]),

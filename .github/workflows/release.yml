@@ -72,13 +72,14 @@ jobs:
                     [.check_runs[] | select(.name == $name)] | sort_by(.started_at) | last;
                   [
                     latest("Format, lint, and test"),
+                    latest("Verify standalone crates without FFmpeg dev libraries"),
                     latest("Build admin UI"),
-                    latest("PostgreSQL 18 integration tests"),
+                    latest("PostgreSQL 19 integration tests"),
                     latest("Validate container build graph")
                   ] | map(if . == null then "missing" else "\(.status):\(.conclusion // "")" end) | join(",")'
             )"
             case "$state" in
-              completed:success,completed:success,completed:success,completed:success)
+              completed:success,completed:success,completed:success,completed:success,completed:success)
                 echo "Repository verification passed for ${RELEASE_TAG}."
                 exit 0
                 ;;

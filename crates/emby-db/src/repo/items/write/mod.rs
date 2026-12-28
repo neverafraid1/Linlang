@@ -30,8 +30,7 @@ use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
 use super::version_locks::{
-    lock_entities_ordered, lock_presentations_ordered, lock_version_families,
-    pin_version_libraries, version_membership_locked,
+    lock_catalog, lock_item_for_edit, lock_item_rows, pin_version_libraries,
 };
 use crate::{
     PgPool,
@@ -44,8 +43,8 @@ use crate::{
     repo::{
         search_index::entity_search_and_sort_keys,
         user_data_key::{
-            self, EntityUserDataKeys, KeySyncExtra, KeySyncMode, cross_library_key_lock_scope,
-            lock_udk_scopes_advisory_orm, sync_locked_entities_user_data_keys_orm,
+            self, EntityUserDataKeys, KeySyncExtra, KeySyncMode, lock_udk_scopes_advisory_orm,
+            sync_locked_entities_user_data_keys_orm,
         },
     },
 };
@@ -158,13 +157,12 @@ fn version_entity(version_id: i64) -> SelectStatement {
         .take()
 }
 
-fn unnumbered_episodes(season_id: i64, series_id: i64) -> Expr {
+fn unnumbered_episodes(season_id: i64) -> Expr {
     // Keep the Episode predicate literal for the partial season index.
     Expr::col((MediaEntities, EntCol::Type))
         .eq(Expr::Constant("Episode".into()))
-        .and(EntCol::SeasonId.eq(season_id))
-        .and(EntCol::SeriesId.eq(series_id))
-        .and(EntCol::ParentIndexNumber.is_null())
+        .and(EntCol::TvParentId.in_subquery(version_entity(season_id)))
+        .and(EntCol::ObservedSeasonNumber.is_null())
         .and(Expr::col((MediaEntities, EntCol::IsLocked)).not())
 }
 
@@ -178,7 +176,6 @@ impl super::lookup::MigrationSeasonTarget {
         // before taking any version or entity row locks.
         let mut candidates = Query::select()
             .column((MediaVersions, VerCol::Id))
-            .column((MediaEntities, EntCol::UserDataKey))
             .from(MediaVersions)
             .inner_join(
                 MediaEntities,
@@ -186,23 +183,25 @@ impl super::lookup::MigrationSeasonTarget {
             )
             .take();
         let mut children = candidates.clone();
-        children.and_where(unnumbered_episodes(self.id, series_id));
+        children.and_where(unnumbered_episodes(self.id));
         candidates
             .and_where(VerCol::Id.is_in([self.id, series_id]))
             .union(UnionType::All, children);
-        let mut ids = Vec::new();
-        let mut scopes = Vec::new();
-        for (id, key) in fetch_values::<(i64, String)>(&tx, &candidates).await? {
-            ids.push(id);
-            scopes.extend(cross_library_key_lock_scope(&key));
+        let ids = fetch_values::<i64>(&tx, &candidates).await?;
+        let providers = series_providers(&tx, Some(series_id)).await?;
+        if let Some(ids) = providers.as_ref() {
+            lock_udk_scopes_advisory_orm(
+                &tx,
+                &user_data_key::cross_library_scopes_for_provider_ids("Series", ids),
+            )
+            .await?;
         }
-        lock_udk_scopes_advisory_orm(&tx, &scopes).await?;
         pin_version_libraries(&tx, &ids, None).await?;
-        let versions = lock_version_families(&tx, &ids, &[]).await?;
-        let entities: Vec<_> = versions.iter().map(|v| v.entity_id).collect();
-        let locked: Vec<_> = versions.iter().map(|v| v.id).collect();
-        lock_entities_ordered(&tx, &entities).await?;
-        if !version_membership_locked(&tx, &entities, &locked).await? {
+        let entities = lock_item_rows(&tx, &ids, &[], &[], LockType::NoKeyUpdate).await?;
+        let current = fetch_values::<i64>(&tx, &candidates).await?;
+        if providers != series_providers(&tx, Some(series_id)).await?
+            || ids.iter().collect::<HashSet<_>>() != current.iter().collect::<HashSet<_>>()
+        {
             return Err(DbError::Conflict(
                 "Season membership changed during number reconciliation".into(),
             ));
@@ -213,7 +212,7 @@ impl super::lookup::MigrationSeasonTarget {
         let season = EntCol::Id
             .in_subquery(synthetic)
             .and(EntCol::Type.eq("Season"))
-            .and(EntCol::SeriesId.eq(series_id));
+            .and(EntCol::TvParentId.in_subquery(version_entity(series_id)));
         let update = Query::update()
             .table(MediaEntities)
             .value(EntCol::IndexNumber, number)
@@ -226,9 +225,9 @@ impl super::lookup::MigrationSeasonTarget {
             let season_id: i64 = row.try_get_by_index(0).map_err(orm_err)?;
             let update = Query::update()
                 .table(MediaEntities)
-                .value(EntCol::ParentIndexNumber, number)
+                .value(EntCol::ObservedSeasonNumber, number)
                 .and_where(col_eq_any(EntCol::Id, entities))
-                .and_where(unnumbered_episodes(self.id, series_id))
+                .and_where(unnumbered_episodes(self.id))
                 .returning_col(EntCol::Id)
                 .take();
             let mut changed = vec![season_id];
@@ -288,17 +287,15 @@ fn merge_entity_extra_data(
 /// Linlang learned to decode it during library discovery.
 pub async fn update_scanned_display_name(pool: &PgPool, id: i64, name: &str) -> DbResult<()> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    // Lock only the entity. The version subquery just resolves its owner.
-    let current = MediaEntities::find()
+    let entity_id = lock_item_for_edit(&tx, id).await?;
+    let current = MediaEntities::find_by_id(entity_id)
         .select_only()
-        .columns([EntCol::Id, EntCol::OriginalTitle, EntCol::ExtraData])
-        .filter(EntCol::Id.in_subquery(version_entity(id)))
-        .lock(LockType::NoKeyUpdate)
-        .into_tuple::<(i64, Option<String>, JsonValue)>()
+        .columns([EntCol::OriginalTitle, EntCol::ExtraData])
+        .into_tuple::<(Option<String>, JsonValue)>()
         .one(&tx)
         .await
         .map_err(orm_err)?;
-    if let Some((entity_id, original_title, extra_data)) = current {
+    if let Some((original_title, extra_data)) = current {
         let sort_name = name.to_lowercase();
         let (search_text, pinyin_sort_name) = entity_search_and_sort_keys(
             name,
@@ -338,6 +335,33 @@ pub async fn remove_alternate_media_sources(pool: &PgPool, id: i64) -> DbResult<
     Ok(result.rows_affected() > 0)
 }
 
+async fn version_reset_scope(
+    tx: &sea_orm::DatabaseTransaction,
+    item_ids: &[i64],
+) -> DbResult<(Vec<i64>, Vec<i64>)> {
+    use crate::projections::media_item::Catalog;
+    let targets = MediaVersions::find()
+        .select_only()
+        .column(VerCol::EntityId)
+        .distinct()
+        .filter(col_eq_any(VerCol::Id, item_ids.to_vec()))
+        .order_by_asc(VerCol::EntityId)
+        .into_tuple::<i64>()
+        .all(tx)
+        .await
+        .map_err(orm_err)?;
+    let query = Query::select()
+        .column(EntCol::Id)
+        .from(Catalog::Table)
+        .and_where(Expr::col(Catalog::SeriesEntityId).is_in(targets.iter().copied()))
+        .take();
+    let mut affected = fetch_values::<i64>(tx, &query).await?;
+    affected.extend_from_slice(&targets);
+    affected.sort_unstable();
+    affected.dedup();
+    Ok((targets, affected))
+}
+
 /// Reset scraped metadata columns across all entities referenced by `item_ids`,
 /// clearing `media_entity_provider_ids` in the same transaction so reset items
 /// do not retain phantom provider identities or block future scrapes.
@@ -347,39 +371,27 @@ pub async fn reset_metadata_fields_for_versions(pool: &PgPool, item_ids: &[i64])
     }
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     pin_version_libraries(&tx, item_ids, None).await?;
-    let targets = MediaVersions::find()
-        .select_only()
-        .columns([VerCol::Id, VerCol::PresentationId, VerCol::EntityId])
-        .filter(col_eq_any(VerCol::Id, item_ids.to_vec()))
-        .order_by_asc(VerCol::Id)
-        .lock_exclusive()
-        .into_tuple::<(i64, i64, i64)>()
-        .all(&tx)
-        .await
-        .map_err(orm_err)?;
-    if targets.is_empty() {
+    let targets = version_reset_scope(&tx, item_ids).await?;
+    let (entity_ids, locked) = targets;
+    if entity_ids.is_empty() {
         return tx.commit().await.map_err(orm_err);
     }
-    let presentation_ids: Vec<_> = targets.iter().map(|(_, p, _)| *p).collect();
-    lock_presentations_ordered(&tx, &presentation_ids).await?;
-    let version_ids: Vec<_> = targets.iter().map(|(v, _, _)| *v).collect();
-    let mut entity_ids: Vec<_> = targets.iter().map(|(_, _, e)| *e).collect();
-    entity_ids.sort_unstable();
-    entity_ids.dedup();
-
-    // Descendants keep their metadata, but their keys may depend on a reset series.
-    let mut affected = MediaEntities::find()
-        .select_only()
-        .column(EntCol::Id)
-        .filter(col_eq_any(EntCol::SeriesId, version_ids))
-        .filter(EntCol::Type.is_in(["Season", "Episode"]))
-        .into_tuple::<i64>()
-        .all(&tx)
+    lock_catalog(&tx, item_ids, &[], &locked, &[]).await?;
+    let (live, affected) = version_reset_scope(&tx, item_ids).await?;
+    if live != entity_ids || locked != affected {
+        return Err(DbError::Conflict(
+            "Hierarchy changed during metadata reset".into(),
+        ));
+    }
+    use crate::entities::person_credits;
+    person_credits::Entity::delete_many()
+        .filter(col_eq_any(
+            person_credits::Column::EntityId,
+            entity_ids.clone(),
+        ))
+        .exec(&tx)
         .await
         .map_err(orm_err)?;
-    affected.extend_from_slice(&entity_ids);
-    let locked = lock_entities_ordered(&tx, &affected).await?;
-
     media_entity_provider_ids::Entity::delete_many()
         .filter(col_eq_any(
             media_entity_provider_ids::Column::EntityId,
@@ -394,10 +406,8 @@ pub async fn reset_metadata_fields_for_versions(pool: &PgPool, item_ids: &[i64])
         .value(EntCol::Tagline, None::<String>)
         .value(EntCol::CommunityRating, None::<f32>)
         .value(EntCol::OfficialRating, None::<String>)
-        .value(EntCol::ProviderIds, serde_json::json!({}))
         .value(EntCol::TmdbCollectionId, None::<String>)
         .value(EntCol::TmdbCollectionName, None::<String>)
-        .value(EntCol::People, serde_json::json!([]))
         .value(EntCol::Genres, serde_json::json!([]))
         .value(EntCol::Studios, serde_json::json!([]))
         .value(EntCol::Tags, serde_json::json!([]))
@@ -523,7 +533,7 @@ pub async fn remove_entity_tags_for_version(
 // Parameter structs
 // ============================================================
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MediaItemInsert {
     pub name: String,
     pub original_title: Option<String>,
@@ -546,8 +556,8 @@ pub struct MediaItemInsert {
     /// Non-playable Series/Season container that still has an Emby item ID.
     pub is_synthetic: bool,
     pub path: Option<String>,
-    /// Scanner-only package key for local movie folders. This is kept on the
-    /// physical version and is never treated as a metadata-provider identity.
+    /// Scanner-confirmed release hint stored on the group. A directory alone
+    /// is insufficient to choose a group or a shared content identity.
     pub source_group: Option<String>,
     pub library_id: i64,
     pub overview: Option<String>,
@@ -562,8 +572,6 @@ pub struct MediaItemInsert {
     pub media_sources: JsonValue,
     pub media_streams: JsonValue,
     pub provider_ids: JsonValue,
-    pub image_tags: JsonValue,
-    pub backdrop_image_tags: JsonValue,
     pub people: JsonValue,
     pub genres: JsonValue,
     pub studios: JsonValue,
@@ -579,17 +587,45 @@ pub struct MediaItemInsert {
     pub strm_target: Option<String>,
 }
 
-impl MediaItemInsert {
-    /// Initialize all JSON lists (including media sources and streams) as empty
-    /// arrays and the provider and image maps as empty objects. Other fields
-    /// retain their defaults, including JSON null for `extra_data`.
-    pub fn empty_json_defaults() -> Self {
+// A new record may omit relations. JSON null is not an empty cast or
+// provider map and must still be rejected when supplied explicitly.
+impl Default for MediaItemInsert {
+    fn default() -> Self {
         Self {
+            name: String::new(),
+            original_title: None,
+            sort_name: None,
+            item_type: String::new(),
+            parent_id: None,
+            series_id: None,
+            season_id: None,
+            index_number: None,
+            parent_index_number: None,
+            production_year: None,
+            community_rating: None,
+            official_rating: None,
+            date_created: Default::default(),
+            date_modified: None,
+            premiere_date: None,
+            end_date: None,
+            run_time_ticks: None,
+            is_folder: false,
+            is_synthetic: false,
+            path: None,
+            source_group: None,
+            library_id: 0,
+            overview: None,
+            tagline: None,
+            video_codec: None,
+            audio_codec: None,
+            width: None,
+            height: None,
+            average_frame_rate: None,
+            container: None,
+            size: None,
             media_sources: serde_json::json!([]),
             media_streams: serde_json::json!([]),
             provider_ids: serde_json::json!({}),
-            image_tags: serde_json::json!({}),
-            backdrop_image_tags: serde_json::json!([]),
             people: serde_json::json!([]),
             genres: serde_json::json!([]),
             studios: serde_json::json!([]),
@@ -598,7 +634,11 @@ impl MediaItemInsert {
             external_urls: serde_json::json!([]),
             remote_trailers: serde_json::json!([]),
             locked_fields: serde_json::json!([]),
-            ..Self::default()
+            extra_data: Default::default(),
+            is_locked: false,
+            tmdb_collection_id: None,
+            tmdb_collection_name: None,
+            strm_target: None,
         }
     }
 }
@@ -623,8 +663,6 @@ pub struct MediaItemUpdate {
     pub provider_ids: Option<JsonValue>,
     /// Manual edits replace the object. Provider refreshes merge by default.
     pub replace_provider_ids: bool,
-    pub image_tags: Option<JsonValue>,
-    pub backdrop_image_tags: Option<JsonValue>,
     pub people: Option<JsonValue>,
     pub genres: Option<JsonValue>,
     pub studios: Option<JsonValue>,

@@ -8,10 +8,8 @@ use people::{
 };
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, PgPool};
-use std::time::Duration;
 use uuid::Uuid;
 
-// Dirty markers and the backfill completion setting apply to the whole database.
 // Keep one session for the repository calls so we can inspect their actual plans.
 async fn isolated<F>(check: impl FnOnce(PgPool) -> F) -> Result<()>
 where
@@ -38,7 +36,7 @@ where
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
-async fn people_stubs_credit_materialization_projection_cache_and_favorites() -> Result<()> {
+async fn people_stubs_credits_live_projection_and_favorites() -> Result<()> {
     isolated(check_writes).await
 }
 
@@ -87,9 +85,6 @@ async fn check_writes(pool: PgPool) -> Result<()> {
         search_index::person_search_text("Alice")
     );
 
-    sqlx::query("SELECT refresh_person_library_set_counts()")
-        .execute(&pool)
-        .await?;
     let mut item = empty_media_insert("Film".into(), "Movie", library);
     item.path = Some("/media/cast.mkv".into());
     item.people = json!([
@@ -97,23 +92,17 @@ async fn check_writes(pool: PgPool) -> Result<()> {
         {"Id":"actor","Name":"Alias","Type":"Actor","Role":"Lead","PublicId":"old"}
     ]);
     let version = items::insert(&pool, &item).await?;
-    people::materialize_item_credits(&pool, version).await?;
     let writer = people::get_by_identity(&pool, "writer").await?.unwrap();
     assert_eq!(writer.name, "Writer");
     let credits: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM person_credits c
-         JOIN person_library_credits l USING (library_id, identity_key)
-         WHERE c.library_id = $1 AND l.credit_count = 1",
+         JOIN media_entities e ON e.id = c.entity_id
+         WHERE e.library_id = $1 AND e.primary_version_id IS NOT NULL",
     )
     .bind(library)
     .fetch_one(&pool)
     .await?;
     assert_eq!(credits, 2);
-    assert!(
-        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM person_count_dirty)")
-            .fetch_one(&pool)
-            .await?
-    );
 
     people::set_favorite(&pool, user, id, true).await?;
     assert!(people::is_favorite(&pool, user, id).await?);
@@ -129,9 +118,6 @@ async fn check_writes(pool: PgPool) -> Result<()> {
     sqlx::query("SELECT id FROM people WHERE id = $1 FOR UPDATE")
         .bind(writer.id)
         .execute(&mut *lock)
-        .await?;
-    sqlx::query("SET lock_timeout = '1s'")
-        .execute(&pool)
         .await?;
     let keys = ["writer".into(), "actor".into()];
     let claimed = people::claim_metadata_refreshes(&pool, &keys).await?;
@@ -203,16 +189,14 @@ async fn check_writes(pool: PgPool) -> Result<()> {
         ConditionalLocalImageUpdate::Stale
     );
 
-    people::cache_item_person_projection(&pool, version).await?;
-    let cast: Value = sqlx::query_scalar("SELECT people FROM media_entities WHERE library_id = $1")
-        .bind(library)
-        .fetch_one(&pool)
-        .await?;
+    let cast = items::get_by_id(&pool, version).await?.unwrap().people;
     assert_eq!(
         cast,
         json!([
-            {"Id":"writer","Name":"Writer","Type":"Writer","PublicId":writer.id.to_string()},
-            {"Id":"actor","Name":"Alias","Type":"Actor","Role":"Lead","PublicId":id.to_string(),"PrimaryImageTag":"tag"}
+            {"Id":"writer","Name":"Writer","Type":"Writer","PublicId":writer.id.to_string(),
+             "SortOrder":0,"ProviderIds":{}},
+            {"Id":"actor","Name":"Alias","Type":"Actor","Role":"Lead","PublicId":id.to_string(),
+             "PrimaryImageTag":"tag","SortOrder":1,"ProviderIds":row.provider_ids,"ImageUrl":"original"}
         ])
     );
     assert_eq!(
@@ -241,30 +225,32 @@ async fn check_writes(pool: PgPool) -> Result<()> {
             .is_none()
     );
 
-    sqlx::query("UPDATE media_entities SET people = '[{\"Id\":\"legacy\",\"Name\":\"Legacy\"}]'")
-        .execute(&pool)
-        .await?;
-    assert_eq!(people::backfill_people_from_entity_credits(&pool).await?, 1);
-    assert_eq!(people::backfill_people_from_entity_credits(&pool).await?, 0);
-    let legacy = people::get_by_identity(&pool, "legacy").await?.unwrap();
-    assert_eq!(
-        sqlx::query_scalar::<_, String>("SELECT people->0->>'PublicId' FROM media_entities")
-            .fetch_one(&pool)
-            .await?,
-        legacy.id.to_string()
-    );
+    let original = items::get_by_id(&pool, version).await?.unwrap();
+    assert!(original.people[1].get("PrimaryImageTag").is_none());
+    // A contradictory provider binding must leave both title and credits intact.
+    let bad = items::MediaItemUpdate {
+        name: Some("Changed".into()),
+        people: Some(json!([{"Id":"actor","Name":"Alias","ProviderIds":{"Tmdb":"99"}}])),
+        ..Default::default()
+    };
+    assert!(matches!(
+        items::update_metadata(&pool, version, &bad).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    let after = items::get_by_id(&pool, version).await?.unwrap();
+    assert_eq!((after.name, after.people), (original.name, original.people));
     Ok(())
 }
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
-async fn materialization_waits_for_version_reassignment() -> Result<()> {
+async fn credit_update_waits_for_version_reassignment() -> Result<()> {
     isolated(|pool| check_version_reassignment(pool, false)).await
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
-async fn materialization_retries_after_cross_library_version_reassignment() -> Result<()> {
+#[ignore = "requires PostgreSQL"]
+async fn credit_update_rechecks_cross_library_version_reassignment() -> Result<()> {
     isolated(|pool| check_version_reassignment(pool, true)).await
 }
 
@@ -286,11 +272,7 @@ async fn check_version_reassignment(pool: PgPool, cross_library: bool) -> Result
     let (_, new_entity, _) = items::insert_with_status(&pool, &target).await?;
     assert_ne!(old_entity, new_entity);
 
-    // The single-connection pool is the materializer. Keep the presentation
-    // move uncommitted on a second session until PostgreSQL reports the wait.
-    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&pool)
-        .await?;
+    // Hold the move on a second session until the writer blocks.
     let mut mover = PgConnection::connect_with(&pool.connect_options()).await?;
     let mut tx = mover.begin().await?;
     let presentation: i64 =
@@ -311,87 +293,65 @@ async fn check_version_reassignment(pool: PgPool, cross_library: bool) -> Result
         .execute(&mut *tx)
         .await?;
 
+    let blocker = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await?;
     let commit_move = async {
-        while !sqlx::query_scalar::<_, bool>("SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))")
-            .bind(writer_pid)
-            .fetch_one(&mut *tx)
-            .await?
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        tx.commit().await
+        crate::common::wait_for_blocked_query(&mut tx, blocker).await?;
+        tx.commit().await?;
+        anyhow::Ok(())
     };
-    let (moved, materialized) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(
-            commit_move,
-            people::materialize_item_credits(&pool, version)
-        )
-    })
-    .await?;
+    let update = items::MediaItemUpdate {
+        people: Some(json!([{"Id":"new","Name":"Alias","Role":"Lead"}])),
+        ..Default::default()
+    };
+    let (moved, written) =
+        tokio::join!(commit_move, items::update_metadata(&pool, version, &update));
     moved?;
-    materialized?;
-
-    assert!(people::get_by_identity(&pool, "old").await?.is_none());
+    written?;
     let person = people::get_by_identity(&pool, "new").await?.unwrap();
-    let original: Value = sqlx::query_scalar("SELECT people FROM media_entities WHERE id = $1")
+    let original: Value = sqlx::query_scalar("SELECT people FROM catalog_entries WHERE id = $1")
         .bind(old_entity)
         .fetch_one(&pool)
         .await?;
-    assert_eq!(original, source.people);
-    let projected: Value = sqlx::query_scalar("SELECT people FROM media_entities WHERE id = $1")
-        .bind(new_entity)
-        .fetch_one(&pool)
-        .await?;
-    assert_eq!(projected[0]["PublicId"], person.id.to_string());
+    assert_eq!(original[0]["Name"], "Old");
+    let projected = items::get_by_id(&pool, version).await?.unwrap();
+    assert_eq!(projected.entity_id, new_entity);
+    assert_eq!(projected.people[0]["PublicId"], person.id.to_string());
+    assert_eq!(projected.people[0]["Name"], "Alias");
+    assert_eq!(projected.people[0]["Role"], "Lead");
     Ok(())
 }
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
-async fn people_page_rollup_short_circuit_dirty_fallback_and_lateral_name_lookup() -> Result<()> {
+async fn people_page_live_count_and_lateral_name_lookup() -> Result<()> {
     isolated(check_reads).await
 }
 
-async fn check_count_plan(pool: &PgPool, libraries: &[i64], dirty: bool) -> Result<()> {
-    // Replay the actual prepared count, binding the same library set in both branches.
+async fn check_count_plan(pool: &PgPool, libraries: &[i64]) -> Result<()> {
+    // Replay the actual prepared count, including the library set.
     let explain: String = sqlx::query_scalar(
         "SELECT format('EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) EXECUTE %I(%s)', name,
             (SELECT string_agg(quote_literal($1::bigint[]), ',') FROM unnest(parameter_types)))
-         FROM pg_prepared_statements WHERE statement LIKE '%person_library_set_counts%'
-           AND statement LIKE '%person_library_credits%' AND statement NOT LIKE '%pg_prepared_statements%'",
-    ).bind(libraries).fetch_one(pool).await?;
+         FROM pg_prepared_statements WHERE statement LIKE '%COUNT(DISTINCT%'
+           AND statement LIKE '%person_credits%' AND statement NOT LIKE '%pg_prepared_statements%'",
+    )
+    .bind(libraries)
+    .fetch_one(pool)
+    .await?;
     let plan: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(explain))
         .fetch_one(pool)
         .await?;
-    let mut nodes = vec![&plan[0]["Plan"]];
-    let mut scans = std::collections::HashMap::new();
-    let mut covered = false;
-    while let Some(node) = nodes.pop() {
-        if let Some(relation) = node["Relation Name"].as_str() {
-            scans.insert(relation, node["Actual Loops"].as_u64().unwrap() > 0);
-        }
-        if node["Index Name"] == "people_identity_name_cover_idx"
-            && node["Actual Loops"].as_u64().is_some_and(|loops| loops > 0)
-        {
-            assert_eq!(node["Node Type"], "Index Only Scan", "{plan:#}");
-            assert_eq!(node["Heap Fetches"], 0, "{plan:#}");
-            covered = true;
-        }
-        if let Some(children) = node["Plans"].as_array() {
-            nodes.extend(children);
-        }
-    }
-    assert_eq!(
-        scans.get("person_library_set_counts"),
-        Some(&!dirty),
+    let sql = plan.to_string();
+    assert!(
+        sql.contains("person_credits") && sql.contains("media_entities"),
         "{plan:#}"
     );
-    assert_eq!(
-        scans.get("person_library_credits"),
-        Some(&dirty),
+    assert!(
+        !sql.contains("media_versions") && !sql.contains("person_provider_ids"),
         "{plan:#}"
     );
-    assert_eq!(covered, dirty, "{plan:#}");
     Ok(())
 }
 
@@ -412,8 +372,7 @@ async fn check_reads(pool: PgPool) -> Result<()> {
         {"Id":"beta","Name":"Beta","Type":"Actor"},
         {"Id":"alice-2","Name":"Alice","Type":"Actor"}
     ]);
-    let (visible, entity, _) = items::insert_with_status(&pool, &movie).await?;
-    people::materialize_item_credits(&pool, visible).await?;
+    let (_, entity, _) = items::insert_with_status(&pool, &movie).await?;
     let mut blocked = empty_media_insert("Tagged".into(), "Movie", b);
     blocked.path = Some("/media/b.mkv".into());
     blocked.tags = json!(["Hidden"]);
@@ -422,8 +381,7 @@ async fn check_reads(pool: PgPool) -> Result<()> {
         {"Id":"alice-1","Name":"ALICE","Type":"Actor"},
         {"Id":"li","Name":"李小明","Type":"Actor"}
     ]);
-    let tagged = items::insert(&pool, &blocked).await?;
-    people::materialize_item_credits(&pool, tagged).await?;
+    items::insert(&pool, &blocked).await?;
     // Uncredited people make indexed identity probes cheaper than a table scan.
     sqlx::query(
         "INSERT INTO people (identity_key, name)
@@ -431,9 +389,6 @@ async fn check_reads(pool: PgPool) -> Result<()> {
     )
     .execute(&pool)
     .await?;
-    sqlx::query("SELECT refresh_person_library_set_counts()")
-        .execute(&pool)
-        .await?;
     sqlx::query("SET plan_cache_mode = force_generic_plan")
         .execute(&pool)
         .await?;
@@ -455,15 +410,14 @@ async fn check_reads(pool: PgPool) -> Result<()> {
     .await?;
     assert_eq!(total, 5);
     assert_eq!(keys(&page), ["alice-1", "alice-2", "beta"]);
-    check_count_plan(&pool, libraries, false).await?;
+    check_count_plan(&pool, libraries).await?;
 
     let mut adult = empty_media_insert("Restricted".into(), "Movie", b);
     adult.path = Some("/media/c.mkv".into());
     adult.official_rating = Some("R".into());
     adult.people = json!([{"Id":"rated","Name":"Rated","Type":"Actor"}]);
     let rated = items::insert(&pool, &adult).await?;
-    people::materialize_item_credits(&pool, rated).await?;
-    sqlx::query("VACUUM (ANALYZE) people, person_library_credits")
+    sqlx::query("VACUUM (ANALYZE) people, person_credits, media_entities")
         .execute(&pool)
         .await?;
     let (rows, total) = people::people_page(
@@ -482,7 +436,7 @@ async fn check_reads(pool: PgPool) -> Result<()> {
     )
     .await?;
     assert_eq!((rows.len(), total), (6, 6));
-    check_count_plan(&pool, libraries, true).await?;
+    check_count_plan(&pool, libraries).await?;
 
     let names = [
         "Beta",
@@ -591,61 +545,63 @@ async fn check_reads(pool: PgPool) -> Result<()> {
     assert_eq!(keys(&matches), ["alice-2"]);
     assert_eq!(total, 1);
 
-    // Identity buckets include canonical rows with blank display names, but
-    // a credit whose person has not been materialized is not yet a person.
-    sqlx::query("UPDATE people SET name = ' ' WHERE identity_key = 'beta'")
+    // Removing an in-use profile is illegal. Removing its last live copy
+    // hides the profile immediately, with no extra writes to the profile.
+    let error = sqlx::query("DELETE FROM people WHERE identity_key = 'rated'")
         .execute(&pool)
-        .await?;
-    sqlx::query("DELETE FROM people WHERE identity_key = 'rated'")
-        .execute(&pool)
-        .await?;
-    for refresh in [false, true] {
-        if refresh {
-            sqlx::query("SELECT refresh_person_library_set_counts()")
-                .execute(&pool)
-                .await?;
-        }
-        let (page, total) = people::people_page(
-            &pool,
-            libraries,
-            unrestricted,
-            None,
-            None,
-            false,
-            false,
-            false,
-            false,
-            0,
-            10,
-            true,
-        )
-        .await?;
-        assert_eq!((page.len(), total), (5, 5));
-    }
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("23001")
+    );
+    items::delete_many(&pool, &[rated]).await?;
+    let (page, total) = people::people_page(
+        &pool,
+        libraries,
+        unrestricted,
+        None,
+        None,
+        false,
+        false,
+        false,
+        false,
+        0,
+        10,
+        true,
+    )
+    .await?;
+    assert_eq!((page.len(), total), (5, 5));
+    assert!(people::get_by_identity(&pool, "rated").await?.is_some());
     Ok(())
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
+#[ignore = "requires PostgreSQL"]
 async fn credit_writes_lock_library_before_concurrent_delete() -> Result<()> {
     let pool = crate::common::test_pool_with_size(3).await;
-    for materialize in [true, false] {
+    for replace in [true, false] {
         let library = insert_test_library(&pool, "Credit lock", "movies").await;
         let mut movie = empty_media_insert("Film".into(), "Movie", library);
         movie.path = Some(format!("/media/{library}/credits.mkv"));
         movie.people =
             json!([{"Id": format!("cast:{library}"), "Name":"Actor", "PublicId":"stale"}]);
         let version = items::insert(&pool, &movie).await?;
-        crate::common::assert_metadata_serializes_with_delete(&pool, version, &[library], async {
-            if materialize {
-                people::materialize_item_credits(&pool, version).await
+        let update = items::MediaItemUpdate {
+            people: Some(if replace {
+                json!([{"Name":"New Actor"}])
             } else {
-                people::cache_item_person_projection(&pool, version).await
-            }
+                json!([])
+            }),
+            ..Default::default()
+        };
+        crate::common::assert_metadata_serializes_with_delete(&pool, version, &[library], async {
+            items::update_metadata(&pool, version, &update)
+                .await
+                .map(|_| ())
         })
         .await?;
-        people::materialize_item_credits(&pool, version).await?;
-        people::cache_item_person_projection(&pool, version).await?;
+        assert!(items::get_by_id(&pool, version).await?.is_none());
     }
     Ok(())
 }

@@ -1,6 +1,6 @@
 //! Replay interrupted scans and deferred scrapes, one bounded page at a time.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -12,7 +12,7 @@ use emby_app::runtime::RuntimeConfig;
 use emby_core::concurrency::KeyedAsyncLocks;
 use emby_core::library_options::effective_library_options;
 use emby_db::models::{LibraryRow, ScrapeQueueItem};
-use emby_db::repo::{items, libraries, scrape_tracking};
+use emby_db::repo::{libraries, scrape_tracking};
 use emby_metadata::provider::ProviderBundle;
 use emby_metadata::scraper::ScrapeOutcome;
 use serde_json::Value;
@@ -195,28 +195,10 @@ struct LibraryResumeContext {
     providers: ProviderBundle,
 }
 
-async fn flush_dirty_resume_libraries(
-    state: &AppState,
-    dirty_libraries: &mut HashSet<i64>,
-) -> AppResult<()> {
-    if dirty_libraries.is_empty() {
-        return Ok(());
+async fn publish_resume_changes(state: &AppState, changed: &mut bool) {
+    if std::mem::take(changed) {
+        state.media_cache.invalidate_media_read_cache().await;
     }
-    let mut library_ids: Vec<i64> = dirty_libraries.drain().collect();
-    library_ids.sort_unstable();
-    state.media_cache.invalidate_media_read_cache().await;
-    let mut first_error = None;
-    for library_id in library_ids {
-        if let Err(error) = items::refresh_library_item_counts(&state.db, library_id).await
-            && first_error.is_none()
-        {
-            first_error = Some(error);
-        }
-    }
-    if let Some(error) = first_error {
-        return Err(error.into());
-    }
-    Ok(())
 }
 
 async fn load_or_build_resume_context<'a>(
@@ -255,7 +237,7 @@ async fn drain_due(
 ) -> AppResult<()> {
     let rt = state.runtime_config.read().await.clone();
     let mut contexts = HashMap::<i64, Option<LibraryResumeContext>>::new();
-    let mut dirty_libraries = HashSet::<i64>::new();
+    let mut dirty = false;
     let mut last_flush = Instant::now();
     let mut busy = Vec::new();
     let outcome = drain_due_batches(
@@ -264,13 +246,13 @@ async fn drain_due(
         cancel,
         shutdown_rx,
         &mut contexts,
-        &mut dirty_libraries,
+        &mut dirty,
         &mut last_flush,
         &mut busy,
     )
     .await;
-    let flush_result = flush_dirty_resume_libraries(state, &mut dirty_libraries).await;
-    outcome.and(flush_result)
+    publish_resume_changes(state, &mut dirty).await;
+    outcome
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -280,7 +262,7 @@ async fn drain_due_batches(
     cancel: &watch::Receiver<bool>,
     shutdown_rx: &watch::Receiver<bool>,
     contexts: &mut HashMap<i64, Option<LibraryResumeContext>>,
-    dirty_libraries: &mut HashSet<i64>,
+    dirty: &mut bool,
     last_flush: &mut Instant,
     busy: &mut Vec<i64>,
 ) -> AppResult<()> {
@@ -310,7 +292,7 @@ async fn drain_due_batches(
             match resume_library(state, ctx, rt, batch, cancel, shutdown_rx).await {
                 Ok((finished, changed)) => {
                     if changed {
-                        dirty_libraries.insert(library_id);
+                        *dirty = true;
                     }
                     if !finished {
                         busy.push(library_id);
@@ -318,17 +300,17 @@ async fn drain_due_batches(
                 }
                 Err((changed_before_err, error)) => {
                     if changed_before_err {
-                        dirty_libraries.insert(library_id);
+                        *dirty = true;
                     }
                     return Err(error);
                 }
             }
         }
-        if !dirty_libraries.is_empty()
+        if *dirty
             && !should_stop_resume(cancel, shutdown_rx)
             && last_flush.elapsed() >= RESUME_CACHE_FLUSH_INTERVAL
         {
-            flush_dirty_resume_libraries(state, dirty_libraries).await?;
+            publish_resume_changes(state, dirty).await;
             *last_flush = Instant::now();
         }
     }

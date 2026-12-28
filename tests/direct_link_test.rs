@@ -299,7 +299,7 @@ fn assert_diagnostic(result: &Value) {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL 18 test database"]
+#[ignore = "requires a disposable PostgreSQL test database"]
 async fn admin_only_config_survives_reload_and_clears_secrets_on_origin_change() {
     with_app(|f| async move {
         for request in [
@@ -366,7 +366,7 @@ async fn admin_only_config_survives_reload_and_clears_secrets_on_origin_change()
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL 18 test database"]
+#[ignore = "requires a disposable PostgreSQL test database"]
 async fn stale_admin_credentials_cannot_overwrite_another_editors_resolver() {
     with_app(|f| async move {
         f.enable().await;
@@ -418,7 +418,7 @@ async fn stale_admin_credentials_cannot_overwrite_another_editors_resolver() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL 18 test database"]
+#[ignore = "requires a disposable PostgreSQL test database"]
 async fn wan_direct_play_redirects_ranges_and_suppresses_session_prefetch() {
     with_app(|f| async move {
         f.enable().await;
@@ -480,7 +480,7 @@ async fn wan_direct_play_redirects_ranges_and_suppresses_session_prefetch() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL 18 test database"]
+#[ignore = "requires a disposable PostgreSQL test database"]
 async fn local_strm_uses_mounted_target_for_redirect_start_progress_and_stop() {
     with_app(|f| async move {
         f.enable().await;
@@ -525,7 +525,7 @@ async fn local_strm_uses_mounted_target_for_redirect_start_progress_and_stop() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL 18 test database"]
+#[ignore = "requires a disposable PostgreSQL test database"]
 async fn real_item_test_bypasses_cache_and_clear_forces_fresh_remote_resolution() {
     with_app(|f| async move {
         f.enable().await;
@@ -578,7 +578,7 @@ async fn real_item_test_bypasses_cache_and_clear_forces_fresh_remote_resolution(
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL 18 test database"]
+#[ignore = "requires a disposable PostgreSQL test database"]
 async fn only_authorized_wan_direct_play_gets_reach_the_resolver() {
     with_app(|f| async move {
         assert_local(f.stream(WAN)).await;
@@ -648,7 +648,7 @@ async fn only_authorized_wan_direct_play_gets_reach_the_resolver() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL 18 test database"]
+#[ignore = "requires a disposable PostgreSQL test database"]
 async fn fallback_policy_applies_to_204_500_and_unsafe_redirects_only_in_scope() {
     with_app(|f| async move {
         f.enable().await;
@@ -696,7 +696,7 @@ async fn fallback_policy_applies_to_204_500_and_unsafe_redirects_only_in_scope()
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL 18 test database"]
+#[ignore = "requires a disposable PostgreSQL test database"]
 async fn download_and_file_respect_access_head_download_policy_and_scope() {
     with_app(|f| async move {
         f.enable().await;

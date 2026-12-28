@@ -975,7 +975,7 @@ async fn deliver_playstate_batch(
         };
 
     // Filter to Movie/Episode, respect excluded libraries, and deduplicate by
-    // `user_data_key` so multi-version & tree expansions collapse cleanly.
+    // `content_id` so multi-version & tree expansions collapse cleanly.
     let mut seen_keys = HashSet::new();
     let mut movies: Vec<(ExternalMediaIds, String, Option<i32>, DateTime<Utc>)> = Vec::new();
     let mut episodes: Vec<EpisodeHistoryEntry> = Vec::new();
@@ -984,7 +984,7 @@ async fn deliver_playstate_batch(
         if policy.excluded_library_ids.contains(&target.library_id) {
             continue;
         }
-        if !seen_keys.insert(target.data_key.clone()) {
+        if !seen_keys.insert(target.content_id) {
             continue;
         }
         let at = timestamp_by_id
@@ -1086,7 +1086,7 @@ async fn deliver_favorites_batch(
         if policy.excluded_library_ids.contains(&target.library_id) {
             continue;
         }
-        if !seen_keys.insert(target.data_key.clone()) {
+        if !seen_keys.insert(target.content_id) {
             continue;
         }
         let ids = ExternalMediaIds::from_provider_ids_json(&target.provider_ids);
@@ -1635,7 +1635,7 @@ mod tests {
             version_id: 500,
             entity_type: "Episode".into(),
             library_id: 1,
-            data_key: "ep:1".into(),
+            content_id: 1,
             name: "Pilot".into(),
             production_year: Some(2008),
             provider_ids: json!({ "Tmdb": "62085", "Tvdb": "349232", "Imdb": "tt0959621" }),

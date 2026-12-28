@@ -51,7 +51,7 @@ export default function ExternalListPanel({
             const status = externalListStatusBadge(list)
             const isSyncing = pendingIds.has(list.Id)
             const sourceText = formatExternalListSource(list)
-            const scopeNames = list.SourceLibraryIds.map(id => physicalNameById[id] || `#${id}`)
+            const scopeNames = list.SourceScope === 'all_visible' ? ['全部可见库'] : list.SourceLibraryIds.length === 0 ? ['未选择来源库'] : list.SourceLibraryIds.map(id => physicalNameById[id] || `#${id}`)
             const coverTargetKey =
               list.OutputMode === 'collection'
                 ? list.TargetCollectionId

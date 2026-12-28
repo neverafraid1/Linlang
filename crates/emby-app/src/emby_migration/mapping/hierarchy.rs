@@ -256,7 +256,7 @@ fn synthetic_folder_defaults(library_id: i64) -> items::MediaItemInsert {
         date_created: Utc::now(),
         is_folder: true,
         is_synthetic: true,
-        ..items::MediaItemInsert::empty_json_defaults()
+        ..items::MediaItemInsert::default()
     }
 }
 

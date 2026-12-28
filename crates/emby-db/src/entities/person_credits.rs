@@ -7,29 +7,22 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub entity_id: i64,
-    pub library_id: i64,
-    #[sea_orm(primary_key, auto_increment = false, column_type = "Text")]
-    pub identity_key: String,
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub ordinal: i32,
+    pub person_id: i64,
     #[sea_orm(column_type = "Text")]
-    pub name: String,
+    pub credited_name: String,
+    #[sea_orm(column_type = "Text")]
+    pub person_type: String,
     #[sea_orm(column_type = "Text")]
     pub role: String,
-    #[sea_orm(primary_key, auto_increment = false, column_type = "Text")]
-    pub person_type: String,
-    #[sea_orm(primary_key, auto_increment = false)]
     pub sort_order: i32,
+    #[sea_orm(column_type = "JsonBinary")]
+    pub extra_data: Json,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
-    #[sea_orm(
-        belongs_to = "super::libraries::Entity",
-        from = "Column::LibraryId",
-        to = "super::libraries::Column::Id",
-        on_update = "NoAction",
-        on_delete = "Cascade"
-    )]
-    Libraries,
     #[sea_orm(
         belongs_to = "super::media_entities::Entity",
         from = "Column::EntityId",
@@ -38,17 +31,25 @@ pub enum Relation {
         on_delete = "Cascade"
     )]
     MediaEntities,
-}
-
-impl Related<super::libraries::Entity> for Entity {
-    fn to() -> RelationDef {
-        Relation::Libraries.def()
-    }
+    #[sea_orm(
+        belongs_to = "super::people::Entity",
+        from = "Column::PersonId",
+        to = "super::people::Column::Id",
+        on_update = "NoAction",
+        on_delete = "Restrict"
+    )]
+    People,
 }
 
 impl Related<super::media_entities::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::MediaEntities.def()
+    }
+}
+
+impl Related<super::people::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::People.def()
     }
 }
 

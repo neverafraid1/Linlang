@@ -11,8 +11,7 @@ use crate::entities::{
 };
 use crate::orm::{col_eq_any, fetch_values, orm_db, orm_err};
 use crate::repo::items::version_locks::{
-    LockedVersion, lock_entities_ordered, lock_presentations_ordered, lock_version_families,
-    migrate_version_references, version_membership_locked,
+    LockedVersion, lock_version_families, migrate_version_references,
 };
 use crate::repo::{images, items::cleanup};
 
@@ -107,65 +106,57 @@ async fn stage_candidates(
     paths: Option<&ExpectedPaths<'_>>,
     expected: Option<(&crate::models::LibraryRow, RemovalScope)>,
 ) -> DbResult<StagedDeletion> {
-    loop {
-        let tx = db.begin().await.map_err(orm_err)?;
-        if let Some((library, _)) = expected {
-            // Pin the destructive policy before version, presentation and entity locks.
-            let current = crate::entities::libraries::Entity::find_by_id(library.id)
-                .lock_shared()
-                .one(&tx)
-                .await
-                .map_err(orm_err)?;
-            if current
-                .is_none_or(|row| row.paths != library.paths || row.options != library.options)
-            {
-                return Err(DbError::Conflict("Library changed during deletion".into()));
-            }
-        } else {
-            pin_version_libraries(&tx, ids, None).await?;
+    let tx = db.begin().await.map_err(orm_err)?;
+    if let Some((library, _)) = expected {
+        // Pin the destructive policy before version, presentation and entity locks.
+        let current = crate::entities::libraries::Entity::find_by_id(library.id)
+            .lock_shared()
+            .one(&tx)
+            .await
+            .map_err(orm_err)?;
+        if current.is_none_or(|row| row.paths != library.paths || row.options != library.options) {
+            return Err(DbError::Conflict("Library changed during deletion".into()));
         }
-        let deletion = lock_deletion_versions(&tx, ids, paths, &[]).await?;
-        if let Some((library, _)) = expected
-            && (deletion.targets.len() != ids.len()
-                || deletion.versions.iter().any(|v| v.library_id != library.id))
-        {
-            return Err(DbError::Conflict("Media changed during deletion".into()));
-        }
-        if !deletion.lock_parents(&tx, None, Vec::new()).await? {
-            tx.rollback().await.map_err(orm_err)?;
-            continue;
-        }
-        if let Some((library, scope)) = expected {
-            let same_members = match scope {
-                RemovalScope::Version(entity_id) => {
-                    ids.len() == 1 && deletion.targets[0].1 == entity_id
-                }
-                RemovalScope::Group(entity_id) => {
-                    deletion.versions.len() == ids.len()
-                        && deletion
-                            .versions
-                            .iter()
-                            .all(|row| row.entity_id == entity_id)
-                }
-                RemovalScope::Tree { root, entity_id } => {
-                    let mut query = crate::repo::items::lookup::item_tree(root);
-                    query
-                        .column((MediaVersions, VerCol::Id))
-                        .and_where(VerCol::LibraryId.eq(library.id))
-                        .order_by((MediaVersions, VerCol::Id), Order::Asc);
-                    deletion.targets.contains(&(root, entity_id))
-                        && fetch_values::<i64>(&tx, &query).await? == ids
-                }
-            };
-            if !same_members {
-                return Err(DbError::Conflict(
-                    "Media group changed during deletion".into(),
-                ));
-            }
-        }
-        let cleanup = deletion.execute(&tx).await?;
-        return Ok(StagedDeletion { tx, cleanup });
+    } else {
+        pin_version_libraries(&tx, ids, None).await?;
     }
+    let deletion = lock_deletion_versions(&tx, ids, paths, &[]).await?;
+    if let Some((library, _)) = expected
+        && (deletion.targets.len() != ids.len()
+            || deletion.versions.iter().any(|v| v.library_id != library.id))
+    {
+        return Err(DbError::Conflict("Media changed during deletion".into()));
+    }
+    if let Some((library, scope)) = expected {
+        let same_members = match scope {
+            RemovalScope::Version(entity_id) => {
+                ids.len() == 1 && deletion.targets[0].1 == entity_id
+            }
+            RemovalScope::Group(entity_id) => {
+                deletion.versions.len() == ids.len()
+                    && deletion
+                        .versions
+                        .iter()
+                        .all(|row| row.entity_id == entity_id)
+            }
+            RemovalScope::Tree { root, entity_id } => {
+                let mut query = crate::repo::items::lookup::item_tree(root);
+                query
+                    .column((MediaVersions, VerCol::Id))
+                    .and_where(VerCol::LibraryId.eq(library.id))
+                    .order_by((MediaVersions, VerCol::Id), Order::Asc);
+                deletion.targets.contains(&(root, entity_id))
+                    && fetch_values::<i64>(&tx, &query).await? == ids
+            }
+        };
+        if !same_members {
+            return Err(DbError::Conflict(
+                "Media group changed during deletion".into(),
+            ));
+        }
+    }
+    let cleanup = deletion.execute(&tx).await?;
+    Ok(StagedDeletion { tx, cleanup })
 }
 
 #[derive(Default)]
@@ -181,45 +172,28 @@ pub(super) async fn lock_deletion_versions(
     parent_ids: &[i64],
 ) -> DbResult<LockedDeletion> {
     let rows = lock_version_families(tx, ids, parent_ids).await?;
-    let requested: HashSet<_> = ids.iter().copied().collect();
-    let targets: Vec<_> = rows
-        .iter()
-        .filter(|v| requested.contains(&v.id))
-        .filter(|v| paths.is_none_or(|paths| paths.contains(&(v.id, v.path.as_deref()))))
-        .map(|v| (v.id, v.entity_id))
-        .collect();
-    let affected: HashSet<_> = targets.iter().map(|&(_, entity)| entity).collect();
-    let versions = rows
-        .into_iter()
-        .filter(|v| affected.contains(&v.entity_id))
-        .collect();
-    Ok(LockedDeletion { versions, targets })
+    Ok(LockedDeletion::from_versions(rows, ids, paths))
 }
 
 impl LockedDeletion {
-    pub(super) async fn lock_parents(
-        &self,
-        tx: &DatabaseTransaction,
-        destination: Option<i64>,
-        mut entities: Vec<i64>,
-    ) -> DbResult<bool> {
-        let presentations: Vec<_> = self
-            .versions
+    pub(super) fn from_versions(
+        rows: Vec<LockedVersion>,
+        ids: &[i64],
+        paths: Option<&ExpectedPaths<'_>>,
+    ) -> Self {
+        let requested: HashSet<_> = ids.iter().copied().collect();
+        let targets: Vec<_> = rows
             .iter()
-            .map(|v| v.presentation_id)
-            .chain(destination)
+            .filter(|v| requested.contains(&v.id))
+            .filter(|v| paths.is_none_or(|paths| paths.contains(&(v.id, v.path.as_deref()))))
+            .map(|v| (v.id, v.entity_id))
             .collect();
-        lock_presentations_ordered(tx, &presentations).await?;
-        let affected: Vec<_> = self.targets.iter().map(|t| t.1).collect();
-        entities.extend_from_slice(&affected);
-        lock_entities_ordered(tx, &entities).await?;
-        if affected.is_empty() {
-            return Ok(true);
-        }
-        // A sibling may have joined while we waited. Retry from the version
-        // tier instead of acquiring a late lock when promoting the survivor.
-        let locked: Vec<_> = self.versions.iter().map(|v| v.id).collect();
-        version_membership_locked(tx, &affected, &locked).await
+        let affected: HashSet<_> = targets.iter().map(|&(_, entity)| entity).collect();
+        let versions = rows
+            .into_iter()
+            .filter(|v| affected.contains(&v.entity_id))
+            .collect();
+        Self { versions, targets }
     }
 
     pub(super) async fn execute(&self, tx: &DatabaseTransaction) -> DbResult<DeletedMediaCleanup> {
@@ -293,13 +267,12 @@ async fn delete_many_in_locked_tx(
     let presentation_ids: Vec<_> = deleted.iter().map(|v| v.presentation_id).collect();
     let entity_ids: Vec<_> = deleted.iter().map(|v| v.entity_id).collect();
     cleanup::delete_empty_presentations(transaction, presentation_ids).await?;
+    let candidate_paths = images::entity_image_paths_on(transaction, &entity_ids).await?;
     let removed_entities: Vec<_> = cleanup::delete_empty_entities(transaction, entity_ids)
         .await?
         .into_iter()
         .map(|(id, _)| id)
         .collect();
-    let candidate_paths =
-        images::delete_entity_image_paths_on(transaction, &removed_entities).await?;
     // Imported artwork can still belong to another entity, an avatar or a person.
     let image_paths = images::unreferenced_paths_on(transaction, &candidate_paths).await?;
 
@@ -324,11 +297,9 @@ pub async fn delete_orphaned_synthetic_tv_containers(
     container_type: &str,
     candidate_ids: Option<&[i64]>,
 ) -> DbResult<DeletedMediaCleanup> {
-    let child_link_col = match container_type {
-        "Season" => EntCol::SeasonId,
-        "Series" => EntCol::SeriesId,
-        _ => return Ok(DeletedMediaCleanup::default()),
-    };
+    if !matches!(container_type, "Season" | "Series") {
+        return Ok(DeletedMediaCleanup::default());
+    }
     if let Some(ids) = candidate_ids
         && ids.is_empty()
     {
@@ -336,43 +307,28 @@ pub async fn delete_orphaned_synthetic_tv_containers(
     }
 
     let db = orm_db(pool);
-    loop {
-        let tx = db.begin().await.map_err(orm_err)?;
-        let ids = orphaned_tv_ids(
-            &tx,
-            library_id,
-            container_type,
-            child_link_col,
-            candidate_ids,
-        )
-        .await?;
-        if ids.is_empty() {
-            tx.commit().await.map_err(orm_err)?;
-            return Ok(DeletedMediaCleanup::default());
-        }
-        crate::repo::locks::pin_libraries_ordered(&tx, &[library_id]).await?;
-        let mut deletion = lock_deletion_versions(&tx, &ids, None, &[]).await?;
-        if !deletion.lock_parents(&tx, None, Vec::new()).await? {
-            tx.rollback().await.map_err(orm_err)?;
-            continue;
-        }
-        // Verify the type and absence of children after taking the parent
-        // locks. Only a verified subset may be passed to reference migration.
-        let verified =
-            orphaned_tv_ids(&tx, library_id, container_type, child_link_col, Some(&ids)).await?;
-        let verified: HashSet<_> = verified.into_iter().collect();
-        deletion.targets.retain(|(id, _)| verified.contains(id));
-        let cleanup = deletion.execute(&tx).await?;
+    let tx = db.begin().await.map_err(orm_err)?;
+    let ids = orphaned_tv_ids(&tx, library_id, container_type, candidate_ids).await?;
+    if ids.is_empty() {
         tx.commit().await.map_err(orm_err)?;
-        return Ok(cleanup);
+        return Ok(DeletedMediaCleanup::default());
     }
+    crate::repo::locks::pin_libraries_ordered(&tx, &[library_id]).await?;
+    let mut deletion = lock_deletion_versions(&tx, &ids, None, &[]).await?;
+    // Verify the type and absence of children after taking the parent
+    // locks. Only a verified subset may be passed to reference migration.
+    let verified = orphaned_tv_ids(&tx, library_id, container_type, Some(&ids)).await?;
+    let verified: HashSet<_> = verified.into_iter().collect();
+    deletion.targets.retain(|(id, _)| verified.contains(id));
+    let cleanup = deletion.execute(&tx).await?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok(cleanup)
 }
 
 async fn orphaned_tv_ids(
     tx: &DatabaseTransaction,
     library_id: i64,
     container_type: &str,
-    child_link_col: EntCol,
     candidate_ids: Option<&[i64]>,
 ) -> DbResult<Vec<i64>> {
     let children = Query::select()
@@ -381,8 +337,8 @@ async fn orphaned_tv_ids(
         .and_where(EntCol::LibraryId.eq(library_id))
         .cond_where(
             Condition::any()
-                .add(Expr::col(EntCol::ParentId).equals((MediaVersions, VerCol::Id)))
-                .add(Expr::col(child_link_col).equals((MediaVersions, VerCol::Id))),
+                .add(Expr::col(EntCol::BrowseParentId).equals((MediaVersions, VerCol::EntityId)))
+                .add(Expr::col(EntCol::TvParentId).equals((MediaVersions, VerCol::EntityId))),
         )
         .take();
     let mut candidates = Query::select();

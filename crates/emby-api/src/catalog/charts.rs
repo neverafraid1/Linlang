@@ -35,7 +35,7 @@ pub(crate) async fn evaluate_external_list_for_library(
     }
     let visible = emby_catalog::virtual_libraries::visible_physical_library_ids(
         pool,
-        &list.source_library_ids,
+        list.source_library_ids.as_deref(),
         access,
     )
     .await?;

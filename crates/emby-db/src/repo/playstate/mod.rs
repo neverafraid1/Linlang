@@ -1,4 +1,4 @@
-//! Repository for `user_item_data` keyed by content-addressed `data_key`.
+//! Repository for `user_item_data` keyed by content-addressed `content_id`.
 //! Cross-table coordinators retain transaction ownership. The write helpers
 //! below accept an existing transaction after the coordinator locks parents.
 
@@ -14,6 +14,8 @@ pub use import::{
     ImportedUserItemData, MergeImportedUserDataStats, WatchStateSnapshot,
     merge_imported_user_data_batch, merge_watch_snapshot,
 };
+#[cfg(test)]
+pub(crate) use local::seed_content_progress;
 pub use local::{
     PlaybackProgressUpdate, is_played_to_completion, mark_played, mark_played_many, mark_unplayed,
     mark_unplayed_many, record_playback_progress, record_playback_progress_batch,

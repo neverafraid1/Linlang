@@ -1,11 +1,9 @@
-//! Content-addressed `user_data_key` derivation, locked version-to-key resolution,
-//! and transactional state migration.
-//!
-//! Aligns with Emby's `UserDataKey` model so watch progress, play counts,
-//! favorites, ratings, collections, and playlists bind to logical content
-//! identity rather than volatile `media_versions(id)` rows.
+//! Resolve version IDs and provider aliases to stable content identities.
+//! Lock ownership before applying playback or curation changes.
 
+mod identity;
 use crate::error::DbResult;
+use crate::projections::media_item::Catalog;
 use crate::{
     entities::{
         collection_items::{Column as CollectionItemCol, Entity as CollectionItems},
@@ -19,6 +17,7 @@ use crate::{
     },
     orm::{col_eq_any, fetch_all, fetch_rows, orm_db, orm_err},
 };
+pub(crate) use identity::{allocate, for_insert};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, ExprTrait,
     FromQueryResult, JoinType, Order, QueryFilter, QueryOrder, QuerySelect, Statement,
@@ -38,7 +37,7 @@ pub enum KeySyncMode {
     /// changed canonical key.
     Enrich,
     /// Explicit identity replacement, re-identification, or metadata reset:
-    /// updates `media_entities.user_data_key` only and never merges old keys.
+    /// updates `media_entities.content_id` only and never merges old keys.
     Reidentify,
 }
 
@@ -49,7 +48,7 @@ pub enum KeySyncMode {
 pub struct KeySyncExtra {
     /// `(old_key, target_entity_id)` pairs from non-conflicting source entities
     /// deleted during safe entity absorption.
-    pub absorbed_source_keys: Vec<(String, i64)>,
+    pub absorbed_source_keys: Vec<(i64, i64)>,
     /// Season/Episode entities repointed from an absorbed Series into a
     /// surviving Series during safe `Enrich` absorption; their prior trusted
     /// coordinate keys migrate cleanly even if the surviving Series didn't copy
@@ -61,7 +60,7 @@ pub struct KeySyncExtra {
     pub reidentify_entity_ids: Vec<i64>,
     /// Pre-mutation keys owned by a re-identified or conflicted source
     /// entity/descendant that MUST NEVER be migrated as aliases into the target.
-    pub forbidden_source_keys: Vec<String>,
+    pub forbidden_source_keys: Vec<i64>,
 }
 
 impl KeySyncExtra {
@@ -205,76 +204,6 @@ pub fn derive_entity_user_data_keys(
     }
 }
 
-/// Derives the initial `user_data_key` for an uninserted `media_entities` row.
-/// Returns `""` when no provider-backed key exists so PostgreSQL's `BEFORE INSERT`
-/// trigger automatically assigns `'entity:' || NEW.id::text` after allocating
-/// the identity primary key.
-pub fn derive_entity_user_data_key_for_insert(
-    item_type: &str,
-    provider_ids: &JsonValue,
-    series_provider_ids: Option<&JsonValue>,
-    parent_index_number: Option<i32>,
-    index_number: Option<i32>,
-) -> String {
-    let derived = derive_entity_user_data_keys(
-        0,
-        item_type,
-        provider_ids,
-        series_provider_ids,
-        parent_index_number,
-        index_number,
-    );
-    if is_entity_fallback_key(&derived.canonical_key) {
-        String::new()
-    } else {
-        derived.canonical_key
-    }
-}
-
-/// Determine which source keys may be safely merged into `new_keys.canonical_key`
-/// when an entity transitions from `old_key` to `new_keys`.
-///
-/// Safety invariants:
-/// - `KeySyncMode::Reidentify` (explicit re-identification / reset): NEVER merge.
-/// - No canonical key change (`old_key == new_keys.canonical_key`): NEVER merge
-///   (avoids unnecessary locks/WAL on refreshes and prevents re-copying active
-///   cross-library aliases over user edits).
-/// - Fallback destination (`entity:{id}`): NEVER merge.
-/// - Provisional fallback (`entity:{id}`) or valid alias transition under
-///   `KeySyncMode::Enrich`: returns candidate source keys (which `merge_content_keys_in_tx_orm`
-///   further restricts to keys with zero live `media_entities` references).
-pub fn collect_safe_merge_source_keys(
-    entity_id: i64,
-    old_key: &str,
-    new_keys: &EntityUserDataKeys,
-    mode: KeySyncMode,
-) -> Vec<String> {
-    if mode == KeySyncMode::Reidentify
-        || is_entity_fallback_key(&new_keys.canonical_key)
-        || old_key == new_keys.canonical_key
-    {
-        return Vec::new();
-    }
-
-    let mut sources = Vec::new();
-    let mut seen = HashSet::new();
-    let fallback = entity_fallback_key(entity_id);
-    if !old_key.is_empty()
-        && (old_key == fallback || new_keys.alias_keys.iter().any(|alias| alias == old_key))
-        && seen.insert(old_key.to_string())
-    {
-        sources.push(old_key.to_string());
-    }
-
-    for alias in &new_keys.alias_keys {
-        if alias != &new_keys.canonical_key && seen.insert(alias.clone()) {
-            sources.push(alias.clone());
-        }
-    }
-
-    sources
-}
-
 /// Map a content `user_data_key` to its cross-library advisory lock scope so
 /// concurrent upgrades of the SAME trusted source key across two libraries
 /// serialize their "last live reference disappeared" migration check.
@@ -336,11 +265,12 @@ pub(crate) async fn lock_udk_scopes_advisory_orm(
     Ok(())
 }
 
-/// Live locked snapshot of a `media_versions` row and its canonical `media_entities` row
-/// acquired under Tier 2a (`media_versions FOR SHARE`) -> Tier 2c (`media_entities FOR SHARE`).
-#[derive(Debug, Clone)]
+/// The entity is the write boundary for catalog identity. Lock it before
+/// the requested versions, then re-read membership after any wait. A savepoint
+/// releases all locks from a stale attempt before retrying in ascending order.
+#[derive(Debug, Clone, FromQueryResult)]
 struct LockedVersionEntity {
-    user_data_key: String,
+    content_id: i64,
     media_type: String,
     provider_ids: JsonValue,
     series_id: Option<i64>,
@@ -348,137 +278,91 @@ struct LockedVersionEntity {
     index_number: Option<i32>,
 }
 
-#[derive(Debug, sea_orm::DerivePartialModel)]
-#[sea_orm(entity = "crate::entities::media_entities::Entity")]
-struct LockedEntityPartial {
-    id: i64,
-    user_data_key: String,
-    r#type: String,
-    provider_ids: JsonValue,
-    series_id: Option<i64>,
-    parent_index_number: Option<i32>,
-    index_number: Option<i32>,
-}
-
-async fn lock_version_entity_ids_orm(
+pub(super) async fn lock_version_entity_ids_orm(
     tx: &DatabaseTransaction,
     version_ids: &[i64],
-) -> DbResult<(Vec<(i64, i64)>, Vec<i64>)> {
-    if version_ids.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let mut unique_versions = version_ids.to_vec();
-    unique_versions.sort_unstable();
-    unique_versions.dedup();
-
-    // Tier 2a: lock versions in ascending ID order (`FOR SHARE`) and read live `entity_id`.
-    let version_entities: Vec<(i64, i64)> = MediaVersions::find()
-        .select_only()
-        .column(VerCol::Id)
-        .column(VerCol::EntityId)
-        .filter(col_eq_any(VerCol::Id, unique_versions))
-        .order_by_asc(VerCol::Id)
-        .lock_shared()
-        .into_tuple::<(i64, i64)>()
-        .all(tx)
-        .await
-        .map_err(orm_err)?;
-
-    let mut entity_ids: Vec<i64> = version_entities.iter().map(|(_, e)| *e).collect();
-    entity_ids.sort_unstable();
-    entity_ids.dedup();
-    Ok((version_entities, entity_ids))
+) -> DbResult<Vec<(i64, i64)>> {
+    Ok(super::items::lock_version_owners(tx, version_ids)
+        .await?
+        .into_iter()
+        .map(|row| (row.id, row.entity_id))
+        .collect())
 }
 
 async fn resolve_locked_version_entities_orm(
     tx: &DatabaseTransaction,
     version_ids: &[i64],
 ) -> DbResult<HashMap<i64, LockedVersionEntity>> {
-    let (version_entities, entity_ids) = lock_version_entity_ids_orm(tx, version_ids).await?;
-    if entity_ids.is_empty() {
+    #[derive(FromQueryResult)]
+    struct Row {
+        id: i64,
+        #[sea_orm(nested)]
+        identity: LockedVersionEntity,
+    }
+    let versions = lock_version_entity_ids_orm(tx, version_ids).await?;
+    if versions.is_empty() {
         return Ok(HashMap::new());
     }
-    // Tier 2c: lock live entities in ascending ID order (`FOR SHARE`).
-    let entity_rows: HashMap<i64, LockedVersionEntity> = MediaEntities::find()
-        .filter(col_eq_any(EntCol::Id, entity_ids))
-        .order_by_asc(EntCol::Id)
-        .lock_shared()
-        .into_partial_model::<LockedEntityPartial>()
-        .all(tx)
-        .await
-        .map_err(orm_err)?
+    let mut query = entity_identity_query();
+    query
+        .column((MediaEntities, EntCol::Id))
+        .expr_as(Expr::col((MediaEntities, EntCol::Type)), "media_type")
+        .and_where(col_eq_any(
+            EntCol::Id,
+            versions.iter().map(|v| v.1).collect::<Vec<_>>(),
+        ));
+    let rows: HashMap<_, _> = fetch_rows::<Row>(tx, &query)
+        .await?
         .into_iter()
-        .map(|p| {
-            (
-                p.id,
-                LockedVersionEntity {
-                    user_data_key: p.user_data_key,
-                    media_type: p.r#type,
-                    provider_ids: p.provider_ids,
-                    series_id: p.series_id,
-                    parent_index_number: p.parent_index_number,
-                    index_number: p.index_number,
-                },
-            )
-        })
+        .map(|row| (row.id, row.identity))
         .collect();
-
-    Ok(version_entities
-        .into_iter()
-        .filter_map(|(version_id, entity_id)| {
-            entity_rows
-                .get(&entity_id)
-                .map(|info| (version_id, info.clone()))
-        })
-        .collect())
-}
-
-/// SeaORM `DatabaseTransaction` counterpart of [`resolve_version_data_keys_locked`],
-/// strictly obeying `Tier 2a (media_versions ORDER BY id FOR SHARE)` ->
-/// `Tier 2c (media_entities ORDER BY id FOR SHARE)`.
-pub(crate) async fn resolve_version_data_keys_locked_orm(
-    tx: &DatabaseTransaction,
-    version_ids: &[i64],
-) -> DbResult<HashMap<i64, String>> {
-    let (versions, entity_ids) = lock_version_entity_ids_orm(tx, version_ids).await?;
-    if entity_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let keys: HashMap<i64, String> = MediaEntities::find()
-        .select_only()
-        .column(EntCol::Id)
-        .column(EntCol::UserDataKey)
-        .filter(col_eq_any(EntCol::Id, entity_ids))
-        .order_by_asc(EntCol::Id)
-        .lock_shared()
-        .into_tuple::<(i64, String)>()
-        .all(tx)
-        .await
-        .map_err(orm_err)?
-        .into_iter()
-        .collect();
-
     Ok(versions
         .into_iter()
-        .filter_map(|(version, entity)| keys.get(&entity).map(|key| (version, key.clone())))
+        .filter_map(|(v, e)| rows.get(&e).map(|row| (v, row.clone())))
         .collect())
 }
 
-/// SeaORM `DatabaseTransaction` counterpart of [`resolve_single_version_data_key_locked`].
-pub(crate) async fn resolve_single_version_data_key_locked_orm(
+pub(crate) async fn resolve_version_content_ids_locked_orm(
     tx: &DatabaseTransaction,
-    version_id: i64,
-) -> DbResult<Option<String>> {
-    let mut map = resolve_version_data_keys_locked_orm(tx, &[version_id]).await?;
-    Ok(map.remove(&version_id))
+    version_ids: &[i64],
+) -> DbResult<HashMap<i64, i64>> {
+    let versions = lock_version_entity_ids_orm(tx, version_ids).await?;
+    if versions.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let contents: HashMap<i64, i64> = MediaEntities::find()
+        .select_only()
+        .columns([EntCol::Id, EntCol::ContentId])
+        .filter(col_eq_any(
+            EntCol::Id,
+            versions.iter().map(|row| row.1).collect::<Vec<_>>(),
+        ))
+        .into_tuple()
+        .all(tx)
+        .await
+        .map_err(orm_err)?
+        .into_iter()
+        .collect();
+    Ok(versions
+        .into_iter()
+        .filter_map(|(version, entity)| contents.get(&entity).map(|&id| (version, id)))
+        .collect())
 }
 
-/// Opaque [`crate::DbTransaction`] wrapper around [`resolve_single_version_data_key_locked_orm`].
-pub async fn resolve_single_version_data_key_locked_in_tx(
+pub(crate) async fn resolve_single_version_content_id_locked_orm(
+    tx: &DatabaseTransaction,
+    version_id: i64,
+) -> DbResult<Option<i64>> {
+    Ok(resolve_version_content_ids_locked_orm(tx, &[version_id])
+        .await?
+        .remove(&version_id))
+}
+
+pub async fn resolve_single_version_content_id_locked_in_tx(
     tx: &crate::DbTransaction,
     version_id: i64,
-) -> DbResult<Option<String>> {
-    resolve_single_version_data_key_locked_orm(tx.conn(), version_id).await
+) -> DbResult<Option<i64>> {
+    resolve_single_version_content_id_locked_orm(tx.conn(), version_id).await
 }
 
 /// Extracts normalized `(provider_lower, external_id_lower)` pairs for trusted
@@ -521,10 +405,10 @@ query_result! {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct MigrationTarget {
         pub version_id: i64,
-        pub user_data_key: String,
+        pub content_id: i64,
         provider_ids: JsonValue,
         series_id: Option<i64>,
-        series_key: Option<String>,
+        series_key: Option<i64>,
         series_provider_ids: Option<JsonValue>,
         parent_index_number: Option<i32>,
         index_number: Option<i32>,
@@ -533,35 +417,28 @@ query_result! {
     struct MigrationTargetQueryRow;
 }
 
-// Both optimistic migration snapshots and locked key sync resolve series_id
-// through the parent version, including children with no local Series.
+/// Use the same relation for optimistic checks and locked reconciliation.
 pub(crate) fn entity_identity_query() -> SelectStatement {
     Query::select()
+        .columns([EntCol::ContentId, EntCol::IndexNumber].map(|col| (MediaEntities, col)))
         .columns(
             [
-                EntCol::UserDataKey,
-                EntCol::ProviderIds,
-                EntCol::ParentIndexNumber,
-                EntCol::IndexNumber,
+                Catalog::ProviderIds,
+                Catalog::ParentIndexNumber,
+                Catalog::SeriesId,
             ]
             .map(|col| (MediaEntities, col)),
         )
         .expr_as(
-            Expr::col(("se", EntCol::ProviderIds)),
+            Expr::col(("se", Catalog::ProviderIds)),
             "series_provider_ids",
         )
-        .from(MediaEntities)
+        .from_as(Catalog::Table, MediaEntities)
         .join_as(
             JoinType::LeftJoin,
-            MediaVersions,
-            "sv",
-            Expr::col(("sv", VerCol::Id)).equals((MediaEntities, EntCol::SeriesId)),
-        )
-        .join_as(
-            JoinType::LeftJoin,
-            MediaEntities,
+            Catalog::Table,
             "se",
-            Expr::col(("se", EntCol::Id)).equals(("sv", VerCol::EntityId)),
+            Expr::col(("se", EntCol::Id)).equals((MediaEntities, Catalog::SeriesEntityId)),
         )
         .take()
 }
@@ -578,8 +455,7 @@ pub async fn migration_targets_for_versions(
     let mut query = entity_identity_query();
     query
         .expr_as(Expr::col((MediaVersions, VerCol::Id)), "version_id")
-        .column((MediaEntities, EntCol::SeriesId))
-        .expr_as(Expr::col(("se", EntCol::UserDataKey)), "series_key")
+        .expr_as(Expr::col(("se", EntCol::ContentId)), "series_key")
         .inner_join(
             MediaVersions,
             Expr::col((MediaVersions, VerCol::EntityId)).equals((MediaEntities, EntCol::Id)),
@@ -598,7 +474,7 @@ impl MigrationTarget {
         live: &LockedVersionEntity,
         series: Option<&LockedVersionEntity>,
     ) -> bool {
-        if self.user_data_key != live.user_data_key
+        if self.content_id != live.content_id
             || has_trusted_provider_conflict(
                 &trusted_provider_pairs_from_json(&self.provider_ids),
                 &live.provider_ids,
@@ -620,7 +496,7 @@ impl MigrationTarget {
             (None, None) => true,
             (Some(_), Some(parent)) => {
                 parent.media_type == "Series"
-                    && self.series_key.as_ref() == Some(&parent.user_data_key)
+                    && self.series_key.as_ref() == Some(&parent.content_id)
                     && self.series_provider_ids.as_ref().is_some_and(|ids| {
                         !has_trusted_provider_conflict(
                             &trusted_provider_pairs_from_json(ids),
@@ -695,7 +571,7 @@ impl ExpectedMediaIdentity {
 /// Live `user_data_key` returned by [`resolve_media_refs_locked`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedLockedKey {
-    pub data_key: String,
+    pub content_id: i64,
     /// `true` only when a [`ResolvedMediaRef::DeferredProviderKey`] stayed
     /// deferred under lock (no live local entity existed yet).
     pub is_deferred: bool,
@@ -789,7 +665,7 @@ impl ResolvedMediaRef {
             } => expected
                 .as_ref()
                 .and_then(|identity| identity.target.as_ref())
-                .map(|target| format!("k:{}", target.user_data_key))
+                .map(|target| format!("k:{}", target.content_id))
                 .unwrap_or_else(|| format!("v:{version_id}")),
             Self::DeferredProviderKey { canonical_key, .. } => format!("k:{canonical_key}"),
         }
@@ -812,14 +688,14 @@ pub enum CandidateSelection {
 /// - Returns `Ambiguous` when candidates span >1 distinct `user_data_key`.
 /// - Otherwise returns `Unique(version_id)`, using `preferred_libraries`
 ///   strictly as a tie-breaker among candidates sharing the SAME canonical key.
-pub fn select_unambiguous_candidate<'a, I>(
+pub fn select_unambiguous_candidate<I>(
     candidates: I,
     preferred_libraries: Option<&HashSet<i64>>,
 ) -> CandidateSelection
 where
-    I: IntoIterator<Item = (i64, Option<i64>, &'a str)>,
+    I: IntoIterator<Item = (i64, Option<i64>, i64)>,
 {
-    let mut distinct_udks: HashSet<&'a str> = HashSet::new();
+    let mut distinct_udks: HashSet<i64> = HashSet::new();
     let mut first_ver: Option<i64> = None;
     let mut preferred_ver: Option<i64> = None;
     for (ver_id, lib_id, udk) in candidates {
@@ -941,7 +817,7 @@ impl ResolvedMediaRef {
                         .as_ref()
                         .is_some_and(|ids| !has_trusted_provider_conflict(&series_providers, ids)))
         });
-        let candidates = eligible.map(|hit| (hit.version_id, None, hit.user_data_key.as_str()));
+        let candidates = eligible.map(|hit| (hit.version_id, None, hit.content_id));
         let CandidateSelection::Unique(id) = select_unambiguous_candidate(candidates, None) else {
             return None;
         };
@@ -974,15 +850,14 @@ impl ResolvedMediaRef {
     fn resolve_locked(
         &self,
         locked: &HashMap<i64, LockedVersionEntity>,
+        deferred: &HashMap<String, i64>,
     ) -> Option<ResolvedLockedKey> {
         let (version_id, expected) = match self {
             Self::DeferredProviderKey { canonical_key, .. } => {
-                return (!canonical_key.is_empty() && !is_entity_fallback_key(canonical_key)).then(
-                    || ResolvedLockedKey {
-                        data_key: canonical_key.clone(),
-                        is_deferred: true,
-                    },
-                );
+                return Some(ResolvedLockedKey {
+                    content_id: *deferred.get(canonical_key)?,
+                    is_deferred: true,
+                });
             }
             Self::LocalVersion {
                 version_id,
@@ -997,7 +872,7 @@ impl ResolvedMediaRef {
             return None;
         }
         Some(ResolvedLockedKey {
-            data_key: live.user_data_key.clone(),
+            content_id: live.content_id,
             is_deferred: false,
         })
     }
@@ -1052,35 +927,33 @@ async fn deferred_candidates_orm(
                  FROM queries q
                  JOIN media_entity_provider_ids p
                    ON p.media_type = q.media_type
-                  AND LOWER(p.provider) = q.provider
-                  AND LOWER(p.external_id) = q.external_id
+                  AND p.provider = q.provider
+                  AND p.external_id = q.external_id
                 WHERE NOT q.via_series
                UNION ALL
                SELECT q.slot, child.id
                  FROM queries q
                  JOIN media_entity_provider_ids p
                    ON p.media_type = 'Series'
-                  AND LOWER(p.provider) = q.provider
-                  AND LOWER(p.external_id) = q.external_id
-                 JOIN media_versions parent ON parent.entity_id = p.entity_id
-                 JOIN media_entities child
-                   ON child.series_id = parent.id AND child.type = q.media_type
+                  AND p.provider = q.provider
+                  AND p.external_id = q.external_id
+                 JOIN catalog_entries child
+                   ON child.series_entity_id = p.entity_id AND child.type = q.media_type
                   AND child.index_number IS NOT DISTINCT FROM q.idx
                   AND (q.media_type = 'Season'
                        OR child.parent_index_number IS NOT DISTINCT FROM q.parent_idx)
                 WHERE q.via_series
            )
            SELECT hits.slot, e.primary_version_id AS version_id,
-                  e.user_data_key, e.provider_ids, e.series_id,
-                  se.user_data_key AS series_key, se.provider_ids AS series_provider_ids,
+                  e.content_id, e.provider_ids, e.series_id,
+                  se.content_id AS series_key, se.provider_ids AS series_provider_ids,
                   e.parent_index_number, e.index_number
              FROM hits
-             JOIN media_entities e ON e.id = hits.entity_id
-             LEFT JOIN media_versions sv ON sv.id = e.series_id
-             LEFT JOIN media_entities se ON se.id = sv.entity_id
+             JOIN catalog_entries e ON e.id = hits.entity_id
+             LEFT JOIN catalog_entries se ON se.id = e.series_entity_id
             WHERE e.primary_version_id IS NOT NULL
             ORDER BY hits.slot, e.date_created, e.id"#;
-    // arch-guard: allow-raw-sql(PG18 jsonb_to_recordset provider and series-hierarchy deferred candidate lookup)
+    // arch-guard: allow-raw-sql(PG19 jsonb_to_recordset provider and series-hierarchy deferred candidate lookup)
     let stmt = Statement::from_sql_and_values(DbBackend::Postgres, sql, [payload.into()]);
     let landed = fetch_all::<LandedCandidateOrm>(tx, stmt).await?;
 
@@ -1110,9 +983,28 @@ pub(crate) async fn resolve_media_refs_locked_orm(
         .flatten()
         .collect();
     let locked = resolve_locked_version_entities_orm(tx, &version_ids).await?;
+    let mut deferred = HashMap::new();
+    for reference in planned.iter().flatten() {
+        if let ResolvedMediaRef::DeferredProviderKey {
+            canonical_key,
+            media_type,
+            ..
+        } = reference.as_ref()
+            && !canonical_key.is_empty()
+            && !is_entity_fallback_key(canonical_key)
+            && !deferred.contains_key(canonical_key)
+        {
+            let aliases = EntityUserDataKeys {
+                canonical_key: canonical_key.clone(),
+                alias_keys: Vec::new(),
+            };
+            let id = for_insert(tx, media_type, &aliases).await?;
+            deferred.insert(canonical_key.clone(), id);
+        }
+    }
     Ok(planned
         .into_iter()
-        .map(|reference| reference.and_then(|r| r.resolve_locked(&locked)))
+        .map(|reference| reference.and_then(|r| r.resolve_locked(&locked, &deferred)))
         .collect())
 }
 
@@ -1125,51 +1017,28 @@ pub async fn resolve_media_refs_locked_in_tx(
 }
 
 /// Merge inactive aliases into their canonical content keys in one transaction.
-pub async fn merge_content_keys(
-    pool: &PgPool,
-    old_keys: &[String],
-    new_keys: &[String],
-) -> DbResult<()> {
+pub async fn merge_content_keys(pool: &PgPool, old_keys: &[i64], new_keys: &[i64]) -> DbResult<()> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     merge_content_keys_in_tx_orm(&tx, old_keys, new_keys).await?;
     tx.commit().await.map_err(orm_err)
 }
 
-fn filter_key_pairs(old_keys: &[String], new_keys: &[String]) -> (Vec<String>, Vec<String>) {
-    debug_assert_eq!(old_keys.len(), new_keys.len());
-
-    let mut filtered_old = Vec::with_capacity(old_keys.len());
-    let mut filtered_new = Vec::with_capacity(new_keys.len());
-    let mut seen = HashSet::with_capacity(old_keys.len());
-    for (old_key, new_key) in old_keys.iter().zip(new_keys.iter()) {
-        if !old_key.is_empty()
-            && !new_key.is_empty()
-            && old_key != new_key
-            && seen.insert((old_key.as_str(), new_key.as_str()))
-        {
-            filtered_old.push(old_key.clone());
-            filtered_new.push(new_key.clone());
-        }
-    }
-    (filtered_old, filtered_new)
-}
-
 const ACTIVE_PAIRS_SQL: &str = r#"SELECT DISTINCT m.old_key, m.new_key
-             FROM UNNEST($1::text[], $2::text[]) AS m(old_key, new_key)
+             FROM UNNEST($1::bigint[], $2::bigint[]) AS m(old_key, new_key)
             WHERE m.old_key <> m.new_key
               AND NOT EXISTS (
-                  SELECT 1 FROM media_entities e WHERE e.user_data_key = m.old_key
+                  SELECT 1 FROM media_entities e WHERE e.content_id = m.old_key
               )
               AND (
-                  EXISTS (SELECT 1 FROM user_item_data u WHERE u.data_key = m.old_key)
-                  OR EXISTS (SELECT 1 FROM collection_items c WHERE c.data_key = m.old_key)
-                  OR EXISTS (SELECT 1 FROM playlist_items p WHERE p.data_key = m.old_key)
+                  EXISTS (SELECT 1 FROM user_item_data u WHERE u.content_id = m.old_key)
+                  OR EXISTS (SELECT 1 FROM collection_items c WHERE c.content_id = m.old_key)
+                  OR EXISTS (SELECT 1 FROM playlist_items p WHERE p.content_id = m.old_key)
               )
             ORDER BY m.old_key, m.new_key"#;
 
 /// Merge `user_item_data`, `collection_items`, and `playlist_items` from `old_keys`
 /// into `new_keys` inside an existing transaction (Tier 3 lock order: strictly after
-/// `media_entities` have already been updated to their new `user_data_key`).
+/// `media_entities` have already been updated to their new `content_id`).
 ///
 /// Only migrates source keys that:
 /// 1. Have ZERO remaining live `media_entities` pointing to them (consistent
@@ -1178,10 +1047,12 @@ const ACTIVE_PAIRS_SQL: &str = r#"SELECT DISTINCT m.old_key, m.new_key
 ///    fresh scrapes).
 pub(crate) async fn merge_content_keys_in_tx_orm(
     tx: &DatabaseTransaction,
-    old_keys: &[String],
-    new_keys: &[String],
+    old_keys: &[i64],
+    new_keys: &[i64],
 ) -> DbResult<()> {
-    let (old, new) = filter_key_pairs(old_keys, new_keys);
+    let (old, new): (Vec<_>, Vec<_>) = identity::validate_merge(old_keys, new_keys)?
+        .into_iter()
+        .unzip();
     if old.is_empty() {
         return Ok(());
     }
@@ -1195,9 +1066,9 @@ pub(crate) async fn merge_content_keys_in_tx_orm(
     if pairs.is_empty() {
         return Ok(());
     }
-    let (old, new): (Vec<String>, Vec<String>) = pairs
+    let (old, new): (Vec<i64>, Vec<i64>) = pairs
         .into_iter()
-        .map(|row| row.try_get_many_by_index::<(String, String)>())
+        .map(|row| row.try_get_many_by_index::<(i64, i64)>())
         .collect::<Result<_, _>>()
         .map_err(orm_err)?;
 
@@ -1212,8 +1083,8 @@ pub(crate) async fn merge_content_keys_in_tx_orm(
 // Lock the union in one global order, then re-read children after any wait.
 async fn lock_content_key_owners(
     tx: &DatabaseTransaction,
-    old: &[String],
-    new: &[String],
+    old: &[i64],
+    new: &[i64],
 ) -> DbResult<()> {
     let collection_owners = Query::select()
         .column((Collections, CollectionCol::UserId))
@@ -1223,7 +1094,7 @@ async fn lock_content_key_owners(
             Expr::col((CollectionItems, CollectionItemCol::CollectionId))
                 .equals((Collections, CollectionCol::Id)),
         )
-        .and_where(col_eq_any(CollectionItemCol::DataKey, old.to_vec()))
+        .and_where(col_eq_any(CollectionItemCol::ContentId, old.to_vec()))
         .take();
     let playlist_owners = Query::select()
         .column((Playlists, PlaylistCol::UserId))
@@ -1233,14 +1104,14 @@ async fn lock_content_key_owners(
             Expr::col((PlaylistItems, PlaylistItemCol::PlaylistId))
                 .equals((Playlists, PlaylistCol::Id)),
         )
-        .and_where(col_eq_any(PlaylistItemCol::DataKey, old.to_vec()))
+        .and_where(col_eq_any(PlaylistItemCol::ContentId, old.to_vec()))
         .take();
     let owners = Query::select()
         .column(DataCol::UserId)
         .from(UserItemData)
         .and_where(
-            col_eq_any(DataCol::DataKey, old.to_vec())
-                .or(col_eq_any(DataCol::DataKey, new.to_vec())),
+            col_eq_any(DataCol::ContentId, old.to_vec())
+                .or(col_eq_any(DataCol::ContentId, new.to_vec())),
         )
         .union(UnionType::All, collection_owners)
         .union(UnionType::All, playlist_owners)
@@ -1258,35 +1129,31 @@ async fn lock_content_key_owners(
 
 const MERGE_COLLECTION_ITEMS_SQL: &str = r#"WITH raw_mapping AS (
                    SELECT old_key, new_key
-                     FROM UNNEST($1::text[], $2::text[]) AS m(old_key, new_key)
+                     FROM UNNEST($1::bigint[], $2::bigint[]) AS m(old_key, new_key)
                ),
                deduped AS (
                    SELECT DISTINCT ON (c.collection_id, m.new_key)
                           c.collection_id, m.new_key, c.sort_order, c.added_at
                      FROM collection_items c
-                     JOIN raw_mapping m ON m.old_key = c.data_key
+                     JOIN raw_mapping m ON m.old_key = c.content_id
                     WHERE c.collection_id = ANY($3)
                     ORDER BY c.collection_id, m.new_key, c.sort_order, c.added_at
                )
-               INSERT INTO collection_items (collection_id, data_key, sort_order, added_at)
+               INSERT INTO collection_items (collection_id, content_id, sort_order, added_at)
                SELECT collection_id, new_key, sort_order, added_at
                  FROM deduped
                 ORDER BY collection_id, new_key
-               ON CONFLICT (collection_id, data_key) DO UPDATE SET
+               ON CONFLICT (collection_id, content_id) DO UPDATE SET
                    sort_order = EXCLUDED.sort_order,
                    added_at = EXCLUDED.added_at
                WHERE (EXCLUDED.sort_order, EXCLUDED.added_at)
                    < (collection_items.sort_order, collection_items.added_at)"#;
 
-async fn merge_collection_keys(
-    tx: &DatabaseTransaction,
-    old: &[String],
-    new: &[String],
-) -> DbResult<()> {
+async fn merge_collection_keys(tx: &DatabaseTransaction, old: &[i64], new: &[i64]) -> DbResult<()> {
     let parents = Query::select()
         .column(CollectionItemCol::CollectionId)
         .from(CollectionItems)
-        .and_where(col_eq_any(CollectionItemCol::DataKey, old.to_vec()))
+        .and_where(col_eq_any(CollectionItemCol::ContentId, old.to_vec()))
         .take();
     let ids = Collections::find()
         .select_only()
@@ -1308,11 +1175,11 @@ async fn merge_collection_keys(
         .from(CollectionItems)
         .and_where(col_eq_any(CollectionItemCol::CollectionId, ids.clone()))
         .and_where(
-            col_eq_any(CollectionItemCol::DataKey, old.to_vec())
-                .or(col_eq_any(CollectionItemCol::DataKey, new.to_vec())),
+            col_eq_any(CollectionItemCol::ContentId, old.to_vec())
+                .or(col_eq_any(CollectionItemCol::ContentId, new.to_vec())),
         )
         .order_by(CollectionItemCol::CollectionId, Order::Asc)
-        .order_by_expr(Expr::cust(r#"data_key COLLATE "C""#), Order::Asc)
+        .order_by(CollectionItemCol::ContentId, Order::Asc)
         .lock_exclusive()
         .take();
     tx.execute(&lock).await.map_err(orm_err)?;
@@ -1326,7 +1193,7 @@ async fn merge_collection_keys(
     tx.execute_raw(merge).await.map_err(orm_err)?;
     CollectionItems::delete_many()
         .filter(col_eq_any(CollectionItemCol::CollectionId, ids))
-        .filter(col_eq_any(CollectionItemCol::DataKey, old.to_vec()))
+        .filter(col_eq_any(CollectionItemCol::ContentId, old.to_vec()))
         .exec(tx)
         .await
         .map_err(orm_err)?;
@@ -1335,24 +1202,20 @@ async fn merge_collection_keys(
 
 const REPOINT_PLAYLIST_ITEMS_SQL: &str = r#"WITH raw_mapping AS (
                    SELECT DISTINCT ON (old_key) old_key, new_key
-                     FROM UNNEST($1::text[], $2::text[]) AS m(old_key, new_key)
+                     FROM UNNEST($1::bigint[], $2::bigint[]) AS m(old_key, new_key)
                     ORDER BY old_key, new_key
                )
                UPDATE playlist_items p
-                  SET data_key = m.new_key
+                  SET content_id = m.new_key
                  FROM raw_mapping m
                 WHERE p.playlist_id = ANY($3)
-                  AND p.data_key = m.old_key"#;
+                  AND p.content_id = m.old_key"#;
 
-async fn repoint_playlist_keys(
-    tx: &DatabaseTransaction,
-    old: &[String],
-    new: &[String],
-) -> DbResult<()> {
+async fn repoint_playlist_keys(tx: &DatabaseTransaction, old: &[i64], new: &[i64]) -> DbResult<()> {
     let parents = Query::select()
         .column(PlaylistItemCol::PlaylistId)
         .from(PlaylistItems)
-        .and_where(col_eq_any(PlaylistItemCol::DataKey, old.to_vec()))
+        .and_where(col_eq_any(PlaylistItemCol::ContentId, old.to_vec()))
         .take();
     let ids = Playlists::find()
         .select_only()
@@ -1381,7 +1244,7 @@ struct EntityIdentityQueryRow {
     id: i64,
     media_type: String,
     provider_ids: JsonValue,
-    user_data_key: String,
+    content_id: i64,
     parent_index_number: Option<i32>,
     index_number: Option<i32>,
     series_provider_ids: Option<JsonValue>,
@@ -1400,217 +1263,148 @@ fn key_sync_entity_ids(entity_ids: &[i64], extra: &KeySyncExtra) -> Vec<i64> {
     all_query_ids
 }
 
-struct KeySyncPlan {
-    update_ids: Vec<i64>,
-    update_keys: Vec<String>,
-    merge_old_keys: Vec<String>,
-    merge_new_keys: Vec<String>,
-}
-
-fn plan_key_sync(
-    rows: Vec<EntityIdentityQueryRow>,
-    extra: &KeySyncExtra,
-    mode: KeySyncMode,
-    migration_aliases: Option<(i64, &[String])>,
-) -> KeySyncPlan {
-    let repointed_set: HashSet<i64> = extra.repointed_descendant_ids.iter().copied().collect();
-    let reidentify_set: HashSet<i64> = extra.reidentify_entity_ids.iter().copied().collect();
-    let forbidden_set: HashSet<&str> = extra
-        .forbidden_source_keys
-        .iter()
-        .map(String::as_str)
-        .collect();
-
-    let mut update_ids = Vec::new();
-    let mut update_keys = Vec::new();
-    let mut merge_old_keys = Vec::new();
-    let mut merge_new_keys = Vec::new();
-    let mut final_key_by_entity: HashMap<i64, String> = HashMap::with_capacity(rows.len());
-
-    for row in rows {
-        let derived = derive_entity_user_data_keys(
-            row.id,
-            &row.media_type,
-            &row.provider_ids,
-            row.series_provider_ids.as_ref(),
-            row.parent_index_number,
-            row.index_number,
-        );
-        final_key_by_entity.insert(row.id, derived.canonical_key.clone());
-        if derived.canonical_key == row.user_data_key {
-            if mode == KeySyncMode::Enrich
-                && let Some((owner, added_aliases)) = migration_aliases
-                && owner == row.id
-                && !reidentify_set.contains(&row.id)
-            {
-                for alias in derived.alias_keys {
-                    if added_aliases.contains(&alias) && !forbidden_set.contains(alias.as_str()) {
-                        merge_old_keys.push(alias);
-                        merge_new_keys.push(derived.canonical_key.clone());
-                    }
-                }
-            }
-        } else {
-            update_ids.push(row.id);
-            update_keys.push(derived.canonical_key.clone());
-            let effective_mode = if reidentify_set.contains(&row.id) {
-                KeySyncMode::Reidentify
-            } else {
-                mode
-            };
-            let mut sources = collect_safe_merge_source_keys(
-                row.id,
-                &row.user_data_key,
-                &derived,
-                effective_mode,
-            );
-            if effective_mode == KeySyncMode::Enrich
-                && repointed_set.contains(&row.id)
-                && !is_entity_fallback_key(&derived.canonical_key)
-                && !sources.iter().any(|k| k == &row.user_data_key)
-            {
-                sources.push(row.user_data_key.clone());
-            }
-            for source_key in sources {
-                if !forbidden_set.contains(source_key.as_str()) {
-                    merge_old_keys.push(source_key);
-                    merge_new_keys.push(derived.canonical_key.clone());
-                }
-            }
-        }
-    }
-
-    if mode == KeySyncMode::Enrich {
-        for (source_key, target_entity_id) in &extra.absorbed_source_keys {
-            if forbidden_set.contains(source_key.as_str()) {
-                continue;
-            }
-            if let Some(target_key) = final_key_by_entity.get(target_entity_id)
-                && source_key != target_key
-                && (!is_entity_fallback_key(target_key) || is_entity_fallback_key(source_key))
-            {
-                merge_old_keys.push(source_key.clone());
-                merge_new_keys.push(target_key.clone());
-            }
-        }
-    }
-
-    KeySyncPlan {
-        update_ids,
-        update_keys,
-        merge_old_keys,
-        merge_new_keys,
-    }
-}
-
-/// Recompute and persist `media_entities.user_data_key` for an already-locked
-/// batch of entity IDs, then safely merge eligible user/collection/playlist keys
-/// according to `mode` and [`KeySyncExtra`].
-///
-/// Callers acquire `lock_udk_scopes_advisory_orm` before any row locks and
-/// lock all affected entities in ascending ID order (Tier 2c) before syncing.
+/// Reconcile changed items in one batch. Enriching a known work generally
+/// adds aliases only. A correction leaves the previous content and all
+/// user history intact. Only an unambiguous, retired source can donate state.
 pub(crate) async fn sync_locked_entities_user_data_keys_orm(
     tx: &DatabaseTransaction,
     entity_ids: &[i64],
     extra: &KeySyncExtra,
     mode: KeySyncMode,
 ) -> DbResult<()> {
-    sync_locked_keys(tx, entity_ids, extra, mode, None).await
-}
-
-/// Migration can add aliases without changing the survivor's canonical key.
-/// Only aliases first accepted by this attachment are eligible. Older aliases
-/// may still have history deliberately isolated by Reidentify.
-pub(crate) async fn sync_migrated_keys(
-    tx: &DatabaseTransaction,
-    owner: i64,
-    added_aliases: &[String],
-    mut descendants: Vec<i64>,
-) -> DbResult<()> {
-    descendants.push(owner);
-    sync_locked_keys(
-        tx,
-        &descendants,
-        &KeySyncExtra::default(),
-        KeySyncMode::Enrich,
-        Some((owner, added_aliases)),
-    )
-    .await
-}
-
-async fn sync_locked_keys(
-    tx: &DatabaseTransaction,
-    entity_ids: &[i64],
-    extra: &KeySyncExtra,
-    mode: KeySyncMode,
-    migration_aliases: Option<(i64, &[String])>,
-) -> DbResult<()> {
-    if entity_ids.is_empty() && extra.absorbed_source_keys.is_empty() {
+    let ids = key_sync_entity_ids(entity_ids, extra);
+    if ids.is_empty() {
         return Ok(());
     }
-
     let mut query = entity_identity_query();
     query
         .column((MediaEntities, EntCol::Id))
         .expr_as(Expr::col((MediaEntities, EntCol::Type)), "media_type")
-        .and_where(col_eq_any(
-            EntCol::Id,
-            key_sync_entity_ids(entity_ids, extra),
-        ))
+        .and_where(col_eq_any(EntCol::Id, ids))
         .order_by((MediaEntities, EntCol::Id), Order::Asc);
-    let rows = fetch_rows(tx, &query).await?;
-    let plan = plan_key_sync(rows, extra, mode, migration_aliases);
-
-    if !plan.update_ids.is_empty() {
-        // PostgreSQL expands these equal-length arrays in lockstep. Publish all
-        // changed keys before checking which aliases have no live references.
-        let changes = Query::select()
-            .expr_as(
-                Expr::cust_with_values("UNNEST($1::bigint[])", [plan.update_ids]),
-                "id",
+    let rows = fetch_rows::<EntityIdentityQueryRow>(tx, &query).await?;
+    let candidates: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            derive_entity_user_data_keys(
+                row.id,
+                &row.media_type,
+                &row.provider_ids,
+                row.series_provider_ids.as_ref(),
+                row.parent_index_number,
+                row.index_number,
             )
-            .expr_as(
-                Expr::cust_with_values("UNNEST($1::text[])", [plan.update_keys]),
-                "new_key",
+        })
+        .collect();
+    let mut identities = identity::Identities::load(
+        tx,
+        rows.iter().map(|row| row.content_id).collect(),
+        candidates
+            .iter()
+            .flat_map(EntityUserDataKeys::confirmed)
+            .map(str::to_owned)
+            .collect(),
+    )
+    .await?;
+    let forbidden: HashSet<_> = extra.forbidden_source_keys.iter().copied().collect();
+    let corrected: HashSet<_> = extra.reidentify_entity_ids.iter().copied().collect();
+    let repointed: HashSet<_> = extra.repointed_descendant_ids.iter().copied().collect();
+    let mut assignments = HashMap::new();
+    let mut changed = Vec::new();
+    let mut merge = Vec::new();
+    for (row, aliases) in rows.iter().zip(&candidates) {
+        let action = if corrected.contains(&row.id) {
+            KeySyncMode::Reidentify
+        } else {
+            mode
+        };
+        let provisional = !identities.known(row.content_id);
+        let keys: Vec<_> = aliases.confirmed().collect();
+        let id = identities
+            .resolve(
+                tx,
+                &row.media_type,
+                Some(row.content_id),
+                &keys,
+                action,
+                &forbidden,
             )
-            .take();
-        let update = Query::update()
-            .table(MediaEntities)
-            .value(EntCol::UserDataKey, Expr::col(("updated", "new_key")))
-            .from(TableRef::SubQuery(Box::new(changes), "updated".into_iden()))
-            .and_where(Expr::col((MediaEntities, EntCol::Id)).equals(("updated", "id")))
-            .and_where(Expr::cust(
-                "media_entities.user_data_key IS DISTINCT FROM updated.new_key",
-            ))
-            .to_owned();
-        tx.execute(&update).await.map_err(orm_err)?;
+            .await?;
+        assignments.insert(row.id, id);
+        if id != row.content_id {
+            changed.push((row.id, id));
+            if action == KeySyncMode::Enrich
+                && !forbidden.contains(&row.content_id)
+                && (provisional || repointed.contains(&row.id))
+            {
+                merge.push((row.content_id, id));
+            }
+        }
     }
-    merge_content_keys_in_tx_orm(tx, &plan.merge_old_keys, &plan.merge_new_keys).await
+    identities.publish(tx).await?;
+    if mode == KeySyncMode::Enrich {
+        for &(source, target) in &extra.absorbed_source_keys {
+            if !forbidden.contains(&source)
+                && let Some(&dest) = assignments.get(&target)
+            {
+                merge.push((source, dest));
+            }
+        }
+    }
+    publish_assignments(tx, changed).await?;
+    let (old, new): (Vec<_>, Vec<_>) = merge.into_iter().unzip();
+    merge_content_keys_in_tx_orm(tx, &old, &new).await
 }
 
-/// Migrate absorbed provisional keys from deleted secondary entities into
-/// `target_entity_id`'s `user_data_key` (used by manual version merge AFTER the
-/// unused secondary entities have been deleted).
-pub(crate) async fn merge_absorbed_entity_keys_into_target_orm(
-    tx: &DatabaseTransaction,
-    source_keys: &[String],
-    target_entity_id: i64,
-) -> DbResult<()> {
-    if source_keys.is_empty() {
+async fn publish_assignments(tx: &DatabaseTransaction, pairs: Vec<(i64, i64)>) -> DbResult<()> {
+    if pairs.is_empty() {
         return Ok(());
     }
-    let Some(target_key) = MediaEntities::find_by_id(target_entity_id)
+    let (items, contents): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+    let changes = Query::select()
+        .expr_as(
+            Expr::cust_with_values("UNNEST($1::bigint[])", [items]),
+            "id",
+        )
+        .expr_as(
+            Expr::cust_with_values("UNNEST($1::bigint[])", [contents]),
+            "content_id",
+        )
+        .take();
+    let update = Query::update()
+        .table(MediaEntities)
+        .value(EntCol::ContentId, Expr::col(("updated", "content_id")))
+        .from(TableRef::SubQuery(Box::new(changes), "updated".into_iden()))
+        .and_where(Expr::col((MediaEntities, EntCol::Id)).equals(("updated", "id")))
+        .take();
+    tx.execute(&update).await.map_err(orm_err)?;
+    Ok(())
+}
+
+/// Manual grouping must not merge two externally identified works.
+pub(crate) async fn merge_absorbed_entity_keys_into_target_orm(
+    tx: &DatabaseTransaction,
+    source_ids: &[i64],
+    target_entity_id: i64,
+) -> DbResult<()> {
+    if source_ids.is_empty() {
+        return Ok(());
+    }
+    let known = identity::Identities::load(tx, source_ids.to_vec(), Vec::new()).await?;
+    let sources: Vec<_> = source_ids
+        .iter()
+        .copied()
+        .filter(|&id| !known.known(id))
+        .collect();
+    let target = MediaEntities::find_by_id(target_entity_id)
         .select_only()
-        .column(EntCol::UserDataKey)
-        .into_tuple::<String>()
+        .column(EntCol::ContentId)
+        .into_tuple::<i64>()
         .one(tx)
         .await
         .map_err(orm_err)?
-    else {
-        return Ok(());
-    };
-    let new_keys = vec![target_key; source_keys.len()];
-    merge_content_keys_in_tx_orm(tx, source_keys, &new_keys).await
+        .ok_or_else(|| crate::DbError::NotFound("Merge target no longer exists".into()))?;
+    merge_content_keys_in_tx_orm(tx, &sources, &vec![target; sources.len()]).await
 }
 
 #[cfg(test)]
@@ -1644,7 +1438,7 @@ mod tests {
             target: None,
         };
         let mut episode = LockedVersionEntity {
-            user_data_key: "episode:tmdb:100:s0:e1".into(),
+            content_id: 8,
             media_type: "Episode".into(),
             provider_ids: json!({"TmdbSeries": "100"}),
             series_id: Some(11),
@@ -1652,7 +1446,7 @@ mod tests {
             index_number: Some(1),
         };
         let mut series = LockedVersionEntity {
-            user_data_key: "series:tmdb:100".into(),
+            content_id: 9,
             media_type: "Series".into(),
             provider_ids: json!({"Tmdb": "100"}),
             series_id: None,
@@ -1816,86 +1610,6 @@ mod tests {
         let keys = derive_entity_user_data_keys(id, "Episode", &ep_ids, None, Some(1), Some(2));
         assert_eq!(keys.canonical_key, "episode:tmdb:1396:s1:e2");
         assert_eq!(keys.alias_keys, vec!["episode:tmdb_id:62085"]);
-    }
-
-    #[test]
-    fn safe_merge_respects_mode_unchanged_key_and_reidentify_isolation() {
-        let id = 42_i64;
-        let fallback = entity_fallback_key(id);
-        let movie_b = EntityUserDataKeys {
-            canonical_key: "movie:tmdb:222".into(),
-            alias_keys: vec!["movie:imdb:tt0000222".into()],
-        };
-
-        // Provisional -> identified under Enrich: merges fallback + alias recovery.
-        assert_eq!(
-            collect_safe_merge_source_keys(id, &fallback, &movie_b, KeySyncMode::Enrich),
-            vec![fallback.clone(), "movie:imdb:tt0000222".to_string()]
-        );
-
-        // Unchanged canonical key: MUST NOT submit aliases again (prevents #9 & #22).
-        assert!(
-            collect_safe_merge_source_keys(id, "movie:tmdb:222", &movie_b, KeySyncMode::Enrich)
-                .is_empty()
-        );
-
-        // IMDb-only -> TMDB+IMDb enrichment: merges old IMDb key into TMDB key.
-        assert_eq!(
-            collect_safe_merge_source_keys(
-                id,
-                "movie:imdb:tt0000222",
-                &movie_b,
-                KeySyncMode::Enrich
-            ),
-            vec!["movie:imdb:tt0000222".to_string()]
-        );
-
-        // Re-identify mode: NEVER merges ANY old key or alias!
-        assert!(
-            collect_safe_merge_source_keys(id, "movie:tmdb:111", &movie_b, KeySyncMode::Reidentify)
-                .is_empty()
-        );
-
-        // Metadata reset (tmdb:111 -> entity:id): NEVER migrates back to fallback!
-        let reset_keys = EntityUserDataKeys {
-            canonical_key: fallback.clone(),
-            alias_keys: Vec::new(),
-        };
-        assert!(
-            collect_safe_merge_source_keys(id, "movie:tmdb:111", &reset_keys, KeySyncMode::Enrich)
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn key_sync_isolates_reidentified_and_forbidden_sources_during_absorption() {
-        let rows = || {
-            Vec::from([1, 2].map(|id| EntityIdentityQueryRow {
-                id,
-                media_type: "Movie".into(),
-                user_data_key: format!("movie:imdb:tt{id}"),
-                provider_ids: json!({"Imdb": format!("tt{id}"), "Tmdb": id.to_string()}),
-                parent_index_number: None,
-                index_number: None,
-                series_provider_ids: None,
-            }))
-        };
-        let extra = KeySyncExtra {
-            absorbed_source_keys: vec![("entity:3".into(), 1), ("movie:imdb:tt4".into(), 1)],
-            reidentify_entity_ids: vec![2],
-            forbidden_source_keys: vec!["movie:imdb:tt4".into()],
-            ..Default::default()
-        };
-        let enrich = plan_key_sync(rows(), &extra, KeySyncMode::Enrich, None);
-        assert_eq!(enrich.update_ids, [1, 2]);
-        assert_eq!(enrich.update_keys, ["movie:tmdb:1", "movie:tmdb:2"]);
-        assert_eq!(enrich.merge_old_keys, ["movie:imdb:tt1", "entity:3"]);
-        assert_eq!(enrich.merge_new_keys, ["movie:tmdb:1", "movie:tmdb:1"]);
-
-        let reidentify = plan_key_sync(rows(), &extra, KeySyncMode::Reidentify, None);
-        assert_eq!(reidentify.update_keys, enrich.update_keys);
-        assert!(reidentify.merge_old_keys.is_empty());
-        assert!(reidentify.merge_new_keys.is_empty());
     }
 
     #[test]

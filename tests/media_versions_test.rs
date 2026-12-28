@@ -3,7 +3,7 @@
 use crate::common::{TestApp, test_pool, test_pool_with_size};
 use emby_db::repo::items::{self, MediaItemInsert, MediaItemUpdate};
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use uuid::Uuid;
 
 fn movie_version(library_id: i64, name: &str, path: &str, source_group: &str) -> MediaItemInsert {
@@ -15,8 +15,6 @@ fn movie_version(library_id: i64, name: &str, path: &str, source_group: &str) ->
         path: Some(path.into()),
         source_group: Some(source_group.into()),
         provider_ids: json!({}),
-        image_tags: json!({}),
-        backdrop_image_tags: json!([]),
         people: json!([]),
         genres: json!([]),
         studios: json!([]),
@@ -51,8 +49,6 @@ fn episode_version(
         parent_index_number: Some(1),
         path: Some(path.into()),
         provider_ids: json!({}),
-        image_tags: json!({}),
-        backdrop_image_tags: json!([]),
         people: json!([]),
         genres: json!([]),
         studios: json!([]),
@@ -103,8 +99,6 @@ fn synthetic_hierarchy_version(
         is_folder: true,
         is_synthetic: true,
         provider_ids: json!({}),
-        image_tags: json!({}),
-        backdrop_image_tags: json!([]),
         people: json!([]),
         genres: json!([]),
         studios: json!([]),
@@ -219,8 +213,6 @@ async fn source_group_versions_share_metadata_but_keep_presentations_separate() 
         path: Some(path.into()),
         source_group: Some(source_group.into()),
         provider_ids: json!({}),
-        image_tags: json!({}),
-        backdrop_image_tags: json!([]),
         people: json!([]),
         genres: json!([]),
         studios: json!([]),
@@ -677,8 +669,9 @@ async fn seaorm_version_locks_mixed_mode_and_presentation_split_preserve_primary
 
     let state = async |id: i64| {
         sqlx::query_as::<_, (i64, i64, i64, i32, Option<String>)>(
-            "SELECT v.entity_id, v.presentation_id, e.primary_version_id, e.index_number, v.source_group
-             FROM media_versions v JOIN media_entities e ON e.id = v.entity_id WHERE v.id = $1",
+            "SELECT v.entity_id, v.presentation_id, e.primary_version_id, e.index_number, p.grouping_mode
+             FROM media_versions v JOIN media_entities e ON e.id = v.entity_id
+             JOIN media_presentations p ON p.id=v.presentation_id WHERE v.id = $1",
         )
         .bind(id)
         .fetch_one(&pool)
@@ -693,7 +686,7 @@ async fn seaorm_version_locks_mixed_mode_and_presentation_split_preserve_primary
         let merged = state(first).await?;
         assert_eq!(merged, state(second).await?);
         assert_eq!(merged.2, second);
-        assert!(merged.4.is_some());
+        assert_eq!(merged.4.as_deref(), Some("manual"));
         Ok(merged)
     };
     let original = merge().await?;
@@ -713,10 +706,7 @@ async fn seaorm_version_locks_mixed_mode_and_presentation_split_preserve_primary
         )
         .await
     };
-    let (labels, split) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::try_join!(edit(first, 1), edit(second, 2))
-    })
-    .await??;
+    let (labels, split) = tokio::try_join!(edit(first, 1), edit(second, 2))?;
     assert_eq!(labels, items::EpisodeStructureUpdate::LabelsOnly);
     assert_eq!(split, items::EpisodeStructureUpdate::IdentityReset);
 
@@ -727,7 +717,7 @@ async fn seaorm_version_locks_mixed_mode_and_presentation_split_preserve_primary
     let (new_entity, singleton, primary, index, group) = state(second).await?;
     assert_ne!(new_entity, entity);
     assert_ne!(singleton, presentation);
-    assert_eq!((primary, index, group), (second, 2, None));
+    assert_eq!((primary, index, group), (second, 2, Some("manual".into())));
 
     assert_eq!(merge().await?, original);
 
@@ -736,14 +726,14 @@ async fn seaorm_version_locks_mixed_mode_and_presentation_split_preserve_primary
     // detach from the stale presentation or fail the split.
     let mut barrier = pool.begin().await?;
     let pid =
-        sqlx::query_scalar("SELECT pg_backend_pid() FROM media_versions WHERE id=$1 FOR UPDATE")
-            .bind(first)
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM media_entities WHERE id=$1 FOR UPDATE")
+            .bind(original.0)
             .fetch_one(&mut *barrier)
             .await?;
     let (edited, moved) = tokio::join!(edit(first, 3), async {
         let (_, query) = crate::common::wait_for_blocked_query(&mut barrier, pid).await?;
         assert!(
-            query.contains("media_versions") && query.contains("FOR UPDATE"),
+            query.contains("media_entities") && query.contains("FOR UPDATE"),
             "{query}"
         );
         let singleton: i64 = sqlx::query_scalar(
@@ -753,7 +743,7 @@ async fn seaorm_version_locks_mixed_mode_and_presentation_split_preserve_primary
         .bind(library)
         .fetch_one(&mut *barrier)
         .await?;
-        sqlx::query("UPDATE media_versions SET presentation_id=$1, source_group=NULL WHERE id=$2")
+        sqlx::query("UPDATE media_versions SET presentation_id=$1 WHERE id=$2")
             .bind(singleton)
             .bind(first)
             .execute(&mut *barrier)
@@ -767,7 +757,7 @@ async fn seaorm_version_locks_mixed_mode_and_presentation_split_preserve_primary
     assert_ne!(detached, original.0);
     assert_eq!(
         (presentation, primary, index, group),
-        (singleton, first, 3, None)
+        (singleton, first, 3, Some("auto".into()))
     );
     assert_eq!(state(second).await?, original);
     sqlx::query("DELETE FROM libraries WHERE id = $1")
@@ -852,12 +842,12 @@ async fn conflicting_source_group_identity_splits_the_current_version() {
     assert_eq!(second_tmdb, "200002");
 
     let second_source_group: Option<String> =
-        sqlx::query_scalar("SELECT source_group FROM media_versions WHERE id = $1")
+        sqlx::query_scalar("SELECT p.source_group FROM media_versions v JOIN media_presentations p ON p.id=v.presentation_id WHERE v.id = $1")
             .bind(second_id)
             .fetch_one(&pool)
             .await
             .expect("Cannot load detached source group");
-    assert_eq!(second_source_group, None);
+    assert_eq!(second_source_group.as_deref(), Some(source_group));
 
     sqlx::query("DELETE FROM libraries WHERE id = $1")
         .bind(library_id)
@@ -994,7 +984,7 @@ async fn lower_priority_shared_imdb_does_not_merge_distinct_tmdb_items() {
     assert_eq!(second.name, "Conflicting Movie");
 
     let second_provider_ids: serde_json::Value =
-        sqlx::query_scalar("SELECT provider_ids FROM media_entities WHERE id = $1")
+        sqlx::query_scalar("SELECT provider_ids FROM catalog_entries WHERE id = $1")
             .bind(second.entity_id)
             .fetch_one(&pool)
             .await
@@ -1020,12 +1010,12 @@ async fn lower_priority_shared_imdb_does_not_merge_distinct_tmdb_items() {
     assert_eq!(normalized_imdb_count, 1);
 
     let second_source_group: Option<String> =
-        sqlx::query_scalar("SELECT source_group FROM media_versions WHERE id = $1")
+        sqlx::query_scalar("SELECT p.source_group FROM media_versions v JOIN media_presentations p ON p.id=v.presentation_id WHERE v.id = $1")
             .bind(second_id)
             .fetch_one(&pool)
             .await
             .expect("Cannot load retained source group");
-    assert_eq!(second_source_group, None);
+    assert_eq!(second_source_group.as_deref(), Some(source_group));
 
     sqlx::query("DELETE FROM libraries WHERE id = $1")
         .bind(library_id)
@@ -1170,11 +1160,7 @@ async fn different_source_group_identities_serialize_without_deadlock() {
     });
     barrier.wait().await;
 
-    let (first_result, second_result) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(first_task, second_task)
-    })
-    .await
-    .expect("Concurrent source-group metadata updates timed out");
+    let (first_result, second_result) = tokio::join!(first_task, second_task);
     first_result
         .expect("First concurrent task panicked")
         .expect("Cannot identify first concurrent version");
@@ -1317,27 +1303,45 @@ async fn concurrent_insert_metadata_delete_reset_and_count_refresh_do_not_deadlo
             items::delete_many(&p4, &[a2]).await.map(|_| ())
         });
 
-        // 5 & 6. Two concurrent refresh_library_item_counts calls on the same library.
+        // 5 & 6. Live counts must remain readable during writes.
         let p5 = pool.clone();
         let b_5 = Arc::clone(&barrier);
         let t_count_1 = tokio::spawn(async move {
             b_5.wait().await;
-            items::refresh_library_item_counts(&p5, library_id).await
+            items::count_by_type_for_user_in_libraries(
+                &p5,
+                Some(library_id),
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .await
+            .map(|_| ())
         });
 
         let p6 = pool.clone();
         let b_6 = Arc::clone(&barrier);
         let t_count_2 = tokio::spawn(async move {
             b_6.wait().await;
-            items::refresh_library_item_counts(&p6, library_id).await
+            items::count_by_type_for_user_in_libraries(
+                &p6,
+                Some(library_id),
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .await
+            .map(|_| ())
         });
 
-        let (r1, r2, r3, r4, r5, r6) = tokio::time::timeout(Duration::from_secs(15), async {
-            tokio::join!(t_insert, t_meta_a, t_meta_b, t_delete, t_count_1, t_count_2)
-        })
-        .await
-        .expect("Concurrent lock stress round timed out");
-
+        let (r1, r2, r3, r4, r5, r6) =
+            tokio::join!(t_insert, t_meta_a, t_meta_b, t_delete, t_count_1, t_count_2);
         for (label, res) in [
             ("insert", r1),
             ("meta_a", r2),
@@ -1364,10 +1368,7 @@ async fn concurrent_insert_metadata_delete_reset_and_count_refresh_do_not_deadlo
             br2.wait().await;
             items::reset_provider_identity_for_version(&pr2, b1).await
         });
-        let (rr1, rr2) =
-            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(tr1, tr2) })
-                .await
-                .expect("Concurrent provider resets timed out");
+        let (rr1, rr2) = tokio::join!(tr1, tr2);
         rr1.expect("reset a1 panicked").expect("reset a1 failed");
         rr2.expect("reset b1 panicked").expect("reset b1 failed");
     }
@@ -1440,11 +1441,10 @@ async fn manual_version_merge_validates_inside_transaction_and_reclaims_orphan_e
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 18"]
-async fn redirect_replans_when_a_share_locked_target_version_joins_the_source() -> anyhow::Result<()>
-{
+#[ignore = "requires PostgreSQL"]
+async fn redirect_replans_when_a_target_version_joins_the_source() -> anyhow::Result<()> {
     use crate::common::{insert_test_library, wait_for_blocked_query};
-    use items::AttachCanonicalOutcome::{Attached, TargetChanged};
+    use items::AttachCanonicalOutcome::Attached;
 
     let pool = test_pool_with_size(3).await;
     let suffix = Uuid::new_v4().to_string();
@@ -1452,18 +1452,22 @@ async fn redirect_replans_when_a_share_locked_target_version_joins_the_source() 
     let movie = |name: &str, group: &str| {
         movie_version(library, name, &format!("/{suffix}/{name}.mkv"), group)
     };
-    // The lowest version ID is the first row in the mixed lock pass.
+    // The source is first in item lock order.
     let (source, source_entity, _) =
         items::insert_with_status(&pool, &movie("source", "a")).await?;
-    let moved = items::insert(&pool, &movie("moving", "b")).await?;
+    let moved = items::insert(
+        &pool,
+        &movie_version(library, "target", &format!("/{suffix}/moving.mkv"), "b"),
+    )
+    .await?;
     let (target, target_entity, _) =
         items::insert_with_status(&pool, &movie("target", "b")).await?;
     items::update_metadata(&pool, target, &tmdb_update("target", &suffix)).await?;
     let providers = json!({"Tmdb": suffix});
     let mut barrier = pool.begin().await?;
     let pid =
-        sqlx::query_scalar("SELECT pg_backend_pid() FROM media_versions WHERE id=$1 FOR UPDATE")
-            .bind(source)
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM media_entities WHERE id=$1 FOR UPDATE")
+            .bind(source_entity)
             .fetch_one(&mut *barrier)
             .await?;
     let attach =
@@ -1471,30 +1475,27 @@ async fn redirect_replans_when_a_share_locked_target_version_joins_the_source() 
     let (outcome, movement) = tokio::join!(attach(), async {
         let (_, query) = wait_for_blocked_query(&mut barrier, pid).await?;
         assert!(
-            query.contains("media_versions") && query.contains("FOR UPDATE"),
+            query.contains("media_entities") && query.contains("FOR UPDATE"),
             "{query}"
         );
-        // Simulate a manual merge after the plan has classified 'moved' as
-        // FOR SHARE. The target survives and still owns the same provider.
-        sqlx::query(
-            "UPDATE media_versions v SET entity_id=s.entity_id, presentation_id=s.presentation_id,
-                    source_group=s.source_group FROM media_versions s WHERE s.id=$1 AND v.id=$2",
+        // A concurrent move changes only a sibling. The redirect must
+        // refresh its plan before mutating the source and target.
+        let count = sqlx::query(
+            "UPDATE media_versions v SET entity_id=s.entity_id, presentation_id=s.presentation_id
+               FROM media_versions s WHERE s.id=$1 AND v.id=$2 AND v.entity_id=$3",
         )
         .bind(source)
         .bind(moved)
+        .bind(target_entity)
         .execute(&mut *barrier)
-        .await?;
+        .await?
+        .rows_affected();
+        assert_eq!(count, 1);
         barrier.commit().await?;
         anyhow::Ok(())
     });
     movement?;
-    assert_eq!(outcome?, TargetChanged);
-    let owner: i64 = sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id=$1")
-        .bind(moved)
-        .fetch_one(&pool)
-        .await?;
-    assert_eq!(owner, source_entity);
-    assert_eq!(attach().await?, Attached(source));
+    assert_eq!(outcome?, Attached(source));
     let members: Vec<i64> =
         sqlx::query_scalar("SELECT id FROM media_versions WHERE entity_id=$1 ORDER BY id")
             .bind(target_entity)

@@ -16,8 +16,6 @@ use super::{
 use crate::{models::MediaItemRow, orm::orm_db};
 
 #[cfg(test)]
-pub(super) use counts::compact_library_total_type;
-#[cfg(test)]
 pub(super) use filters::{
     escaped_substring_pattern, hdr_stream_predicate_sql, item_query_can_include_series,
     item_query_is_catalog_only, virtual_rule_has_predicates,
@@ -292,7 +290,7 @@ impl<'a> QueryPlan<'a> {
                 SqlSortTerm::column("member.added_at", SortDirection::Ascending),
             ]
         } else {
-            sort.sql_terms(entity, sort_user.is_some(), q.enable_pinyin_sort)
+            sort.sql_terms(sort_user.is_some(), q.enable_pinyin_sort)
         };
         // Target resolution covers the entire matching pool, including its cap.
         let (start, limit) = if projection == Projection::Targets {
@@ -331,7 +329,7 @@ fn version_group_sql(
     has_virtual_rule: bool,
 ) -> &'static str {
     if has_collection_id {
-        "member.data_key"
+        "member.content_id"
     } else if collapse_media_versions || has_virtual_rule {
         "CASE WHEN media_items.type IN ('Movie', 'Episode') THEN -media_items.id WHEN media_items.type IN ('Series', 'Season') AND version.is_synthetic THEN -media_items.id ELSE version.id END"
     } else {

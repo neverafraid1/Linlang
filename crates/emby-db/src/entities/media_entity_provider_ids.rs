@@ -5,11 +5,7 @@ use sea_orm::entity::prelude::*;
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
 #[sea_orm(table_name = "media_entity_provider_ids")]
 pub struct Model {
-    #[sea_orm(
-        primary_key,
-        auto_increment = false,
-        unique_key = "media_entity_provider_ids_entity_provider_unique"
-    )]
+    #[sea_orm(primary_key, auto_increment = false)]
     pub entity_id: i64,
     #[sea_orm(unique_key = "media_entity_provider_ids_identity_unique")]
     pub library_id: i64,
@@ -26,8 +22,6 @@ pub struct Model {
     )]
     pub provider: String,
     #[sea_orm(
-        primary_key,
-        auto_increment = false,
         column_type = "Text",
         unique_key = "media_entity_provider_ids_identity_unique"
     )]
@@ -38,20 +32,18 @@ pub struct Model {
 pub enum Relation {
     #[sea_orm(
         belongs_to = "super::media_entities::Entity",
-        from = "Column::EntityId",
-        to = "super::media_entities::Column::Id",
+        from = "(Column::EntityId, Column::LibraryId, Column::MediaType)",
+        to = "(super::media_entities::Column::Id, super::media_entities::Column::LibraryId, super::media_entities::Column::Type)",
         on_update = "NoAction",
         on_delete = "Cascade"
     )]
-    MediaEntities2,
-    #[sea_orm(
-        belongs_to = "super::media_entities::Entity",
-        from = "(Column::EntityId, Column::LibraryId)",
-        to = "(super::media_entities::Column::Id, super::media_entities::Column::LibraryId)",
-        on_update = "NoAction",
-        on_delete = "Cascade"
-    )]
-    MediaEntities1,
+    MediaEntities,
+}
+
+impl Related<super::media_entities::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::MediaEntities.def()
+    }
 }
 
 impl ActiveModelBehavior for ActiveModel {}

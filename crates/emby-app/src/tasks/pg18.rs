@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use emby_core::concurrency::lock_unpoisoned;
 use emby_core::error::{AppError, AppResult};
 use emby_core::jobs::CancelReason;
@@ -73,6 +73,158 @@ async fn idle_task(service: &TaskService, id: &str) -> anyhow::Result<tasks::Sch
     Ok(row)
 }
 
+fn daily_at_two() -> Value {
+    json!([{"Type": "DailyTrigger", "TimeOfDayTicks": 72_000_000_000_i64}])
+}
+
+fn limited_twelve_hour_interval() -> Value {
+    json!([{
+        "Type": "IntervalTrigger",
+        "IntervalTicks": 432_000_000_000_i64,
+        "MaxRuntimeTicks": 36_000_000_000_i64
+    }])
+}
+
+async fn commit_catch_up_toggle(
+    service: &TaskService,
+    enabled: bool,
+) -> anyhow::Result<tasks::ScheduledTaskRow> {
+    let tx = emby_db::begin_tx(service.db()).await?;
+    super::sync_catch_up_default_trigger_tx(&tx, enabled).await?;
+    tx.commit().await?;
+    tasks::get_by_id(service.db(), super::REFRESH_RECENT_EPISODES_TASK_ID)
+        .await?
+        .context("missing catch-up task after toggle")
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn managed_catch_up_toggle_preserves_custom_daily_and_interval_triggers() -> anyhow::Result<()>
+{
+    let (_state, service, _commands, _fs_events) = task_test_state(1).await?;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+    super::ensure_builtin_tasks(service.db()).await?;
+    let initial = idle_task(&service, id).await?;
+    assert_eq!(initial.triggers, json!([]));
+    assert_eq!(initial.next_run_at, None);
+
+    let interval = chrono::Duration::hours(12);
+    let earliest = (Utc::now() + interval).trunc_subsecs(6);
+    let enabled = commit_catch_up_toggle(&service, true).await?;
+    assert_eq!(
+        enabled.triggers,
+        super::triggers::managed_catch_up_triggers()
+    );
+    let next = enabled.next_run_at.context("missing managed next run")?;
+    assert!((earliest..=Utc::now() + interval).contains(&next));
+
+    let tx = emby_db::begin_tx(service.db()).await?;
+    super::sync_catch_up_default_trigger_tx(&tx, false).await?;
+    tx.rollback().await?;
+    let restored = idle_task(&service, id).await?;
+    assert_eq!(restored.triggers, enabled.triggers);
+    assert_eq!(restored.next_run_at, enabled.next_run_at);
+
+    let disabled = commit_catch_up_toggle(&service, false).await?;
+    assert_eq!(disabled.triggers, json!([]));
+    assert_eq!(disabled.next_run_at, None);
+
+    // A distinct deadline detects a rewrite even if the trigger JSON stays the same.
+    let custom_next = Some("2099-07-29T02:00:00Z".parse::<DateTime<Utc>>()?);
+    for custom in [daily_at_two(), limited_twelve_hour_interval()] {
+        assert!(tasks::set_schedule(service.db(), id, custom.clone(), custom_next).await?);
+        for enabled in [true, false] {
+            let row = commit_catch_up_toggle(&service, enabled).await?;
+            assert_eq!(row.triggers, custom);
+            assert_eq!(row.next_run_at, custom_next);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn managed_catch_up_toggle_does_not_reschedule_running_task() -> anyhow::Result<()> {
+    let (_state, service, _commands, _fs_events) = task_test_state(1).await?;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
+    super::ensure_builtin_tasks(service.db()).await?;
+    assert_eq!(
+        tasks::start_returning_key(service.db(), id).await?,
+        tasks::StartTaskKeyResult::Started(key.into())
+    );
+    let started = assert_running_task(&service, id).await?;
+    let managed = super::triggers::managed_catch_up_triggers();
+    for (enabled, expected) in [(true, managed.clone()), (false, json!([])), (true, managed)] {
+        let row = commit_catch_up_toggle(&service, enabled).await?;
+        assert_eq!(row.state, "Running");
+        assert_eq!(row.started_at, Some(started));
+        assert_eq!(row.triggers, expected);
+        assert_eq!(row.next_run_at, None);
+    }
+
+    let completion = super::finish_by_key(service.db(), key, None)
+        .await?
+        .context("missing catch-up completion")?;
+    assert_eq!(completion.status, super::TaskCompletionStatus::Completed);
+    let row = idle_task(&service, id).await?;
+    let result = row
+        .last_execution_result
+        .context("missing catch-up result")?;
+    let end: DateTime<Utc> = serde_json::from_value(result["EndTimeUtc"].clone())?;
+    assert_eq!(
+        row.next_run_at,
+        Some((end + chrono::Duration::hours(12)).trunc_subsecs(6))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn builtin_reinitialization_never_overwrites_custom_schedule() -> anyhow::Result<()> {
+    let (_state, service, _commands, _fs_events) = task_test_state(1).await?;
+    super::initialize_scheduled_tasks(service.db()).await?;
+    let builtins = service.list(None, None).await?;
+    assert_eq!(builtins.len(), 11);
+    assert!(service.list(None, Some(false)).await?.is_empty());
+
+    let daily_next = "2099-07-29T02:00:00Z".parse::<DateTime<Utc>>()?;
+    let custom = [
+        (
+            super::REFRESH_LIBRARY_TASK_KEY,
+            daily_at_two(),
+            Some(daily_next),
+        ),
+        (
+            super::REFRESH_EXTERNAL_LISTS_TASK_KEY,
+            limited_twelve_hour_interval(),
+            Some(daily_next + chrono::Duration::hours(12)),
+        ),
+        (super::CLEAN_PLAYBACK_REPORTING_TASK_KEY, json!([]), None),
+    ];
+    for (key, triggers, next) in &custom {
+        let task = builtins
+            .iter()
+            .find(|task| task.key == *key)
+            .with_context(|| format!("missing built-in task {key}"))?;
+        assert!(tasks::set_schedule(service.db(), &task.id, triggers.clone(), *next).await?);
+    }
+
+    super::ensure_builtin_tasks(service.db()).await?;
+    super::initialize_scheduled_tasks(service.db()).await?;
+    let reloaded = service.list(None, None).await?;
+    assert_eq!(reloaded.len(), 11);
+    for (key, triggers, next) in custom {
+        let task = reloaded
+            .iter()
+            .find(|task| task.key == key)
+            .with_context(|| format!("missing reinitialized task {key}"))?;
+        assert_eq!(task.triggers, triggers, "{key}");
+        assert_eq!(task.next_run_at, next, "{key}");
+    }
+    Ok(())
+}
+
 async fn assert_no_claims(state: &AppState, service: &TaskService) {
     assert!(service.claimed_keys().is_empty());
     assert!(service.wait_for_claims(Duration::ZERO).await);
@@ -122,8 +274,8 @@ async fn assert_cancelled_run(
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn dropped_manual_dispatch_on_full_task_queue_leaves_task_idle() -> anyhow::Result<()> {
     let (state, service, mut commands, _fs_events) = task_test_state(1).await?;
-    tasks::ensure_builtin_tasks(service.db()).await?;
-    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    super::ensure_builtin_tasks(service.db()).await?;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
 
     for release_slot in [false, true] {
         service.sender().try_send(TaskCommand {
@@ -157,14 +309,14 @@ async fn dropped_manual_dispatch_on_full_task_queue_leaves_task_idle() -> anyhow
     // Start directly in the repository so the service owns no existing claim.
     assert_eq!(
         tasks::start_returning_key(service.db(), id).await?,
-        tasks::StartTaskKeyResult::Started(tasks::REFRESH_RECENT_EPISODES_TASK_KEY.into())
+        tasks::StartTaskKeyResult::Started(super::REFRESH_RECENT_EPISODES_TASK_KEY.into())
     );
     assert!(matches!(
         service.dispatch_by_id(id).await?,
         StartTaskResult::NotIdle
     ));
     assert_eq!(service.sender().capacity(), 1);
-    assert!(!state.cancel_running_task(tasks::REFRESH_RECENT_EPISODES_TASK_KEY));
+    assert!(!state.cancel_running_task(super::REFRESH_RECENT_EPISODES_TASK_KEY));
     assert_no_claims(&state, &service).await;
     Ok(())
 }
@@ -182,13 +334,13 @@ async fn full_fs_queue_does_not_block_non_scan_task_dispatch() -> anyhow::Result
 
     let result = timeout(
         Duration::from_secs(3),
-        service.dispatch_by_id(tasks::REFRESH_RECENT_EPISODES_TASK_ID),
+        service.dispatch_by_id(super::REFRESH_RECENT_EPISODES_TASK_ID),
     )
     .await??;
     assert!(matches!(result, StartTaskResult::Started));
     assert_eq!(
         commands.try_recv()?.task_key,
-        tasks::REFRESH_RECENT_EPISODES_TASK_KEY
+        super::REFRESH_RECENT_EPISODES_TASK_KEY
     );
     assert_eq!(state.fs_event_tx.capacity(), 0);
     assert!(fs_events.try_recv().is_ok());
@@ -212,11 +364,9 @@ async fn startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_s
         tasks::CancelTaskResult::CancelRequested(key) if key == "b"
     ));
 
-    tasks::ensure_builtin_tasks(service.db()).await?;
-    tasks::recover_interrupted_tasks(service.db()).await?;
-    tasks::initialize_next_runs(service.db()).await?;
+    super::initialize_scheduled_tasks(service.db()).await?;
     assert!(
-        tasks::get_by_key(service.db(), tasks::REFRESH_LIBRARY_TASK_KEY)
+        tasks::get_by_key(service.db(), super::REFRESH_LIBRARY_TASK_KEY)
             .await?
             .is_some()
     );
@@ -256,11 +406,11 @@ async fn startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_s
 async fn closed_task_receiver_prevents_database_claim() -> anyhow::Result<()> {
     let (state, service, commands, _fs_events) = task_test_state(1).await?;
     insert_startup_tasks(service.db(), &["due"]).await?;
-    tasks::ensure_builtin_tasks(service.db()).await?;
-    tasks::initialize_next_runs(service.db()).await?;
+    super::ensure_builtin_tasks(service.db()).await?;
+    tasks::initialize_next_runs_with(service.db(), super::triggers::initial_run).await?;
     drop(commands);
 
-    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
     assert!(matches!(
         service.dispatch_by_id(id).await,
         Err(AppError::InternalError(_))
@@ -283,8 +433,8 @@ async fn closed_task_receiver_prevents_database_claim() -> anyhow::Result<()> {
 async fn receiver_dropped_after_reservation_prevents_claim_before_persistence() -> anyhow::Result<()>
 {
     let (manual_state, manual_service, commands, _fs_events) = task_test_state(1).await?;
-    tasks::ensure_builtin_tasks(manual_service.db()).await?;
-    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    super::ensure_builtin_tasks(manual_service.db()).await?;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
     let mut dispatch = Box::pin(manual_service.dispatch_by_id(id));
     assert!(futures_util::poll!(&mut dispatch).is_pending());
     assert_eq!(manual_service.sender().capacity(), 0);
@@ -301,7 +451,7 @@ async fn receiver_dropped_after_reservation_prevents_claim_before_persistence() 
 
     let (state, service, commands, _fs_events) = task_test_state(1).await?;
     insert_startup_tasks(service.db(), &["due"]).await?;
-    tasks::initialize_next_runs(service.db()).await?;
+    tasks::initialize_next_runs_with(service.db(), super::triggers::initial_run).await?;
     let blocker = emby_db::begin_tx(service.db()).await?;
     let (_stop, mut shutdown) = watch::channel(false);
     let mut dispatch = Box::pin(service.dispatch_due_tasks(&mut shutdown));
@@ -329,8 +479,8 @@ async fn receiver_dropped_after_reservation_prevents_claim_before_persistence() 
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn receiver_dropped_during_persistence_settles_committed_run() -> anyhow::Result<()> {
     let (manual_state, manual_service, commands, _fs_events) = task_test_state(1).await?;
-    tasks::ensure_builtin_tasks(manual_service.db()).await?;
-    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    super::ensure_builtin_tasks(manual_service.db()).await?;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
     let (persisted_rx, resume_tx) = manual_service.arm_after_persist_gate();
     let producer = manual_service.clone();
     let dispatch = tokio::spawn(async move { producer.dispatch_by_id(id).await });
@@ -342,7 +492,7 @@ async fn receiver_dropped_during_persistence_settles_committed_run() -> anyhow::
 
     let (state, service, commands, _fs_events) = task_test_state(1).await?;
     insert_startup_tasks(service.db(), &["due"]).await?;
-    tasks::initialize_next_runs(service.db()).await?;
+    tasks::initialize_next_runs_with(service.db(), super::triggers::initial_run).await?;
     let (persisted_rx, resume_tx) = service.arm_after_persist_gate();
     let (_stop, mut shutdown) = watch::channel(false);
     let producer = service.clone();
@@ -364,7 +514,7 @@ async fn receiver_dropped_during_persistence_settles_committed_run() -> anyhow::
     ));
     assert_eq!(
         fresh_commands.try_recv()?.task_key,
-        tasks::REFRESH_RECENT_EPISODES_TASK_KEY
+        super::REFRESH_RECENT_EPISODES_TASK_KEY
     );
     assert_running_task(&fresh_service, id).await?;
     Ok(())
@@ -374,9 +524,9 @@ async fn receiver_dropped_during_persistence_settles_committed_run() -> anyhow::
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn failed_undelivered_settlement_retains_ownership_until_recovery() -> anyhow::Result<()> {
     let (manual_state, manual_service, commands, _fs_events) = task_test_state(1).await?;
-    tasks::ensure_builtin_tasks(manual_service.db()).await?;
-    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
-    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    super::ensure_builtin_tasks(manual_service.db()).await?;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
     let (manual_ready, resume_manual) = manual_service.arm_retry_worker_gate();
     dispatch_with_failed_settlement(
         &manual_service,
@@ -389,7 +539,7 @@ async fn failed_undelivered_settlement_retains_ownership_until_recovery() -> any
 
     let (state, service, commands, mut events) = supervisor_test_state().await?;
     insert_startup_tasks(service.db(), &["due"]).await?;
-    tasks::initialize_next_runs(service.db()).await?;
+    tasks::initialize_next_runs_with(service.db(), super::triggers::initial_run).await?;
     let (scheduled_ready, resume_scheduled) = service.arm_retry_worker_gate();
     dispatch_with_failed_settlement(
         &service,
@@ -488,7 +638,7 @@ async fn failed_undelivered_settlement_retains_ownership_until_recovery() -> any
     assert_no_claims(&state, &service).await;
 
     let (fresh_service, mut fresh_commands) = TaskService::channel(state.clone(), 1);
-    tasks::initialize_next_runs(fresh_service.db()).await?;
+    tasks::initialize_next_runs_with(fresh_service.db(), super::triggers::initial_run).await?;
     let (_stop, mut shutdown) = watch::channel(false);
     fresh_service.dispatch_due_tasks(&mut shutdown).await?;
     assert_eq!(fresh_commands.try_recv()?.task_key, "due");
@@ -562,9 +712,9 @@ async fn assert_automatic_recovery(
 async fn operational_retry_recovers_undelivered_run_without_manual_call() -> anyhow::Result<()> {
     let failures = ["transient db outage 1", "transient db outage 2"];
     let (state, service, commands, _fs_events) = task_test_state(1).await?;
-    tasks::ensure_builtin_tasks(service.db()).await?;
-    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
-    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    super::ensure_builtin_tasks(service.db()).await?;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
     dispatch_with_failed_settlement(&service, commands, id, Dispatch::Manual, &failures).await?;
     assert_automatic_recovery(&state, &service, id).await?;
     let (fresh_service, mut fresh_commands) = TaskService::channel(state.clone(), 1);
@@ -577,12 +727,12 @@ async fn operational_retry_recovers_undelivered_run_without_manual_call() -> any
 
     let (state, service, commands, _fs_events) = task_test_state(1).await?;
     insert_startup_tasks(service.db(), &["due"]).await?;
-    tasks::initialize_next_runs(service.db()).await?;
+    tasks::initialize_next_runs_with(service.db(), super::triggers::initial_run).await?;
     dispatch_with_failed_settlement(&service, commands, "due", Dispatch::Scheduled, &failures)
         .await?;
     assert_automatic_recovery(&state, &service, "due").await?;
     let (fresh_service, mut fresh_commands) = TaskService::channel(state.clone(), 1);
-    tasks::initialize_next_runs(fresh_service.db()).await?;
+    tasks::initialize_next_runs_with(fresh_service.db(), super::triggers::initial_run).await?;
     let (_stop, mut shutdown) = watch::channel(false);
     fresh_service.dispatch_due_tasks(&mut shutdown).await?;
     assert_eq!(fresh_commands.try_recv()?.task_key, "due");
@@ -594,9 +744,9 @@ async fn operational_retry_recovers_undelivered_run_without_manual_call() -> any
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn stale_settlement_retry_does_not_cancel_newer_run() -> anyhow::Result<()> {
     let (state, stale_service, commands, _fs_events) = task_test_state(1).await?;
-    tasks::ensure_builtin_tasks(stale_service.db()).await?;
-    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
-    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    super::ensure_builtin_tasks(stale_service.db()).await?;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
     let (retry_ready, resume_retry) = stale_service.arm_retry_worker_gate();
     dispatch_with_failed_settlement(
         &stale_service,
@@ -609,9 +759,15 @@ async fn stale_settlement_retry_does_not_cancel_newer_run() -> anyhow::Result<()
     timeout(Duration::from_secs(3), retry_ready).await??;
 
     // Simulate a committed cancellation whose acknowledgement never reached the service.
-    tasks::finish_cancelled_by_key(stale_service.db(), key, Some("committed before ack lost"))
-        .await?
-        .context("missing run 1 cancellation")?;
+    tasks::finish_task(
+        stale_service.db(),
+        key,
+        Some("committed before ack lost"),
+        true,
+        super::next_run_after,
+    )
+    .await?
+    .context("missing run 1 cancellation")?;
     idle_task(&stale_service, id).await?;
 
     let (fresh_service, mut fresh_commands) = TaskService::channel(state.clone(), 1);
@@ -656,8 +812,8 @@ async fn stale_settlement_retry_does_not_cancel_newer_run() -> anyhow::Result<()
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn late_failed_settlement_does_not_overwrite_newer_pending_run() -> anyhow::Result<()> {
     let (state, service, commands, _fs_events) = task_test_state(2).await?;
-    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
-    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
     let limit = Duration::from_secs(3);
     let (persisted, resume_first) = service.arm_after_persist_gate();
     let first = service.clone();
@@ -735,9 +891,9 @@ async fn late_failed_settlement_does_not_overwrite_newer_pending_run() -> anyhow
 async fn dropped_manual_dispatch_after_reservation_completes_claim_and_handoff()
 -> anyhow::Result<()> {
     let (state, service, mut commands, _fs_events) = task_test_state(1).await?;
-    tasks::ensure_builtin_tasks(service.db()).await?;
-    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
-    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    super::ensure_builtin_tasks(service.db()).await?;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
     let blocker = emby_db::begin_tx(service.db()).await?;
     let mut dispatch = Box::pin(service.dispatch_by_id(id));
     assert!(futures_util::poll!(&mut dispatch).is_pending());
@@ -774,7 +930,7 @@ async fn dropped_manual_dispatch_after_reservation_completes_claim_and_handoff()
 async fn stopped_scheduler_skips_the_claim_query() -> anyhow::Result<()> {
     let (state, service, mut commands, _fs_events) = task_test_state(1).await?;
     insert_startup_tasks(service.db(), &["due"]).await?;
-    tasks::initialize_next_runs(service.db()).await?;
+    tasks::initialize_next_runs_with(service.db(), super::triggers::initial_run).await?;
 
     for shutdown_requested in [true, false] {
         if !shutdown_requested {
@@ -803,13 +959,13 @@ async fn claim_handoff_keeps_cancellation_and_active_registration_alive() -> any
     let (state, service, mut commands, _fs_events) = task_test_state(1).await?;
     assert!(matches!(
         service
-            .dispatch_by_id(tasks::REFRESH_RECENT_EPISODES_TASK_ID)
+            .dispatch_by_id(super::REFRESH_RECENT_EPISODES_TASK_ID)
             .await?,
         StartTaskResult::Started
     ));
     assert_eq!(service.settle_pending_undelivered().await?, 0);
     let key = commands.try_recv()?.task_key;
-    assert_eq!(key, tasks::REFRESH_RECENT_EPISODES_TASK_KEY);
+    assert_eq!(key, super::REFRESH_RECENT_EPISODES_TASK_KEY);
     assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
     assert!(service.wait_for_claims(Duration::ZERO).await);
     assert!(state.cancel_running_task(&key));
@@ -880,15 +1036,15 @@ impl FakeServer {
 
 impl ServerTaskHooks for FakeServer {
     fn detect_markers(&self) -> BoxFuture<'_, Result<(), String>> {
-        self.complete(tasks::INTRO_MARKERS_TASK_KEY)
+        self.complete(super::INTRO_MARKERS_TASK_KEY)
     }
 
     fn refresh_chapter_images(&self) -> BoxFuture<'_, Result<(), String>> {
-        self.complete(tasks::REFRESH_CHAPTER_IMAGES_TASK_KEY)
+        self.complete(super::REFRESH_CHAPTER_IMAGES_TASK_KEY)
     }
 
     fn refresh_recent_episodes(&self) -> BoxFuture<'_, Result<(), String>> {
-        self.complete(tasks::REFRESH_RECENT_EPISODES_TASK_KEY)
+        self.complete(super::REFRESH_RECENT_EPISODES_TASK_KEY)
     }
 }
 
@@ -897,7 +1053,7 @@ impl ScanHandle for FakeServer {
         &self,
         mut cancel_rx: watch::Receiver<bool>,
     ) -> BoxFuture<'_, Result<(), String>> {
-        lock_unpoisoned(&self.calls).push(tasks::REFRESH_LIBRARY_TASK_KEY);
+        lock_unpoisoned(&self.calls).push(super::REFRESH_LIBRARY_TASK_KEY);
         Box::pin(async move {
             self.scan_started.notify_one();
             tokio::select! {
@@ -953,8 +1109,8 @@ fn assert_shutdown_result(result: &Value) {
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn shutdown_settles_claims_still_in_the_task_queue() -> anyhow::Result<()> {
     let (state, service, mut commands, events) = supervisor_test_state().await?;
-    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
-    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
     dispatch_started(&service, id).await?;
     assert_eq!(service.claimed_keys(), [key]);
     assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
@@ -983,8 +1139,8 @@ async fn server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel
         let server = Arc::new(FakeServer::default());
         let (stop, shutdown) = watch::channel(false);
         let supervisor = server.spawn(&service, commands, shutdown);
-        let key = tasks::REFRESH_LIBRARY_TASK_KEY;
-        tasks::ensure_builtin_tasks(service.db()).await?;
+        let key = super::REFRESH_LIBRARY_TASK_KEY;
+        super::ensure_builtin_tasks(service.db()).await?;
         let id = tasks::get_by_key(service.db(), key)
             .await?
             .context("missing library refresh task")?
@@ -1041,7 +1197,7 @@ async fn server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel
 #[tokio::test]
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn shutdown_during_claim_settles_late_registration_exactly_once() -> anyhow::Result<()> {
-    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
     for path in [Dispatch::Manual, Dispatch::Scheduled] {
         let (state, service, commands, events) = supervisor_test_state().await?;
         let server = Arc::new(FakeServer::default());
@@ -1057,7 +1213,7 @@ async fn shutdown_during_claim_settles_late_registration_exactly_once() -> anyho
         let (id, dispatch, queued) = match path {
             Dispatch::Manual => {
                 // The last acceptance check passed, but the write has not started yet.
-                let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+                let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
                 let (accepted, start) = service.arm_before_start_gate();
                 let dispatch =
                     tokio::spawn(async move { producer.dispatch_by_id(id).await.map(|_| ()) });
@@ -1071,7 +1227,8 @@ async fn shutdown_during_claim_settles_late_registration_exactly_once() -> anyho
             Dispatch::Scheduled => {
                 // The batch has committed. Let the supervisor exit before registration.
                 insert_startup_tasks(service.db(), &[key]).await?;
-                tasks::initialize_next_runs(service.db()).await?;
+                tasks::initialize_next_runs_with(service.db(), super::triggers::initial_run)
+                    .await?;
                 let supervisor = server.spawn(&service, commands, shutdown.clone());
                 let dispatch =
                     tokio::spawn(async move { producer.dispatch_due_tasks(&mut shutdown).await });
@@ -1144,8 +1301,8 @@ async fn dropped_http_waiter_after_claim_does_not_orphan_running_task() -> anyho
     let server = Arc::new(FakeServer::default());
     let (stop, shutdown) = watch::channel(false);
     let supervisor = server.spawn(&service, commands, shutdown);
-    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
-    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
     let (persisted, resume) = service.arm_after_persist_gate();
     let mut dispatch = Box::pin(service.dispatch_by_id(id));
     assert!(futures_util::poll!(&mut dispatch).is_pending());
@@ -1177,7 +1334,7 @@ async fn dropped_http_waiter_after_claim_does_not_orphan_running_task() -> anyho
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn task_supervisor_ignores_command_already_settled_by_shutdown() -> anyhow::Result<()> {
     let (state, service, commands, mut events) = supervisor_test_state().await?;
-    let first_id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    let first_id = super::REFRESH_RECENT_EPISODES_TASK_ID;
     dispatch_started(&service, first_id).await?;
     TaskSupervisor::settle_queued(&service);
     let first = terminal_result(&state, &service, first_id).await?;
@@ -1186,7 +1343,7 @@ async fn task_supervisor_ignores_command_already_settled_by_shutdown() -> anyhow
     assert_eq!(commands.len(), 1);
 
     // A one-slot FIFO requires the supervisor to dequeue the stale command first.
-    let key = tasks::INTRO_MARKERS_TASK_KEY;
+    let key = super::INTRO_MARKERS_TASK_KEY;
     let second_id = tasks::get_by_key(service.db(), key)
         .await?
         .context("missing markers task")?
@@ -1234,8 +1391,8 @@ fn assert_user_cancelled(
 #[tokio::test]
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn user_cancel_before_registration_beats_later_shutdown() -> anyhow::Result<()> {
-    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
-    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
     for close_receiver in [false, true] {
         let (state, service, commands, mut events) = supervisor_test_state().await?;
         let server = Arc::new(FakeServer::default());
@@ -1289,8 +1446,8 @@ async fn user_cancel_before_registration_beats_later_shutdown() -> anyhow::Resul
 }
 
 async fn library_refresh_id(service: &TaskService) -> anyhow::Result<String> {
-    tasks::ensure_builtin_tasks(service.db()).await?;
-    let task = tasks::get_by_key(service.db(), tasks::REFRESH_LIBRARY_TASK_KEY)
+    super::ensure_builtin_tasks(service.db()).await?;
+    let task = tasks::get_by_key(service.db(), super::REFRESH_LIBRARY_TASK_KEY)
         .await?
         .context("missing library refresh task")?;
     Ok(task.id)
@@ -1306,6 +1463,44 @@ async fn start_scan(
     assert_running_task(service, id).await
 }
 
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
+async fn completion_recomputes_next_run_from_trigger_changed_while_running() -> anyhow::Result<()> {
+    let (state, service, commands, _events) = supervisor_test_state().await?;
+    let id = library_refresh_id(&service).await?;
+    let server = Arc::new(FakeServer::default());
+    let (stop, shutdown) = watch::channel(false);
+    let supervisor = server.spawn(&service, commands, shutdown);
+    let hourly = super::triggers::hourly_triggers();
+    let four_hours = super::triggers::interval_triggers(4 * super::triggers::TICKS_PER_HOUR);
+
+    for updated in [daily_at_two(), four_hours.clone()] {
+        assert!(service.update_triggers(&id, hourly.clone()).await?);
+        let started = start_scan(&service, &server, &id).await?;
+        assert!(service.update_triggers(&id, updated.clone()).await?);
+        assert_eq!(assert_running_task(&service, &id).await?, started);
+        server.finish_scan.notify_one();
+
+        let result = terminal_result(&state, &service, &id).await?;
+        assert_eq!(result["Status"], "Completed");
+        assert_eq!(result["StartTimeUtc"], json!(started));
+        let end: DateTime<Utc> = serde_json::from_value(result["EndTimeUtc"].clone())?;
+        let expected = super::next_run_after(&updated, end)
+            .context("missing next run for the updated schedule")?
+            .trunc_subsecs(6);
+        let row = idle_task(&service, &id).await?;
+        assert_eq!(row.triggers, updated);
+        assert_eq!(row.next_run_at, Some(expected));
+        if updated == four_hours {
+            let old_next = (end + chrono::Duration::hours(1)).trunc_subsecs(6);
+            assert_ne!(row.next_run_at, Some(old_next));
+        }
+    }
+    stop.send_replace(true);
+    timeout(SUPERVISOR_TIMEOUT, supervisor).await??;
+    Ok(())
+}
+
 async fn wait_for_scan_stop_commit(
     service: &TaskService,
     stop: impl Future<Output = AppResult<tasks::CancelTaskResult>>,
@@ -1316,7 +1511,7 @@ async fn wait_for_scan_stop_commit(
         _ = stop => anyhow::bail!("stop returned before the cancellation gate"),
         ready = timeout(SUPERVISOR_TIMEOUT, persisted) => ready??,
     }
-    assert!(tasks::is_cancelling(service.db(), tasks::REFRESH_LIBRARY_TASK_KEY).await?);
+    assert!(tasks::is_cancelling(service.db(), super::REFRESH_LIBRARY_TASK_KEY).await?);
     Ok(())
 }
 
@@ -1327,7 +1522,7 @@ async fn delayed_cancel_ack_does_not_cancel_restarted_run() -> anyhow::Result<()
     let server = Arc::new(FakeServer::default());
     let (shutdown_tx, shutdown) = watch::channel(false);
     let supervisor = server.spawn(&service, commands, shutdown);
-    let key = tasks::REFRESH_LIBRARY_TASK_KEY;
+    let key = super::REFRESH_LIBRARY_TASK_KEY;
     let id = library_refresh_id(&service).await?;
     let first = start_scan(&service, &server, &id).await?;
     let (persisted, resume) = service.arm_after_cancel_persist_gate();
@@ -1368,7 +1563,7 @@ async fn dropped_http_stop_request_still_signals_and_repeated_stop_resignals() -
     let server = Arc::new(FakeServer::default());
     let (shutdown_tx, shutdown) = watch::channel(false);
     let supervisor = server.spawn(&service, commands, shutdown);
-    let key = tasks::REFRESH_LIBRARY_TASK_KEY;
+    let key = super::REFRESH_LIBRARY_TASK_KEY;
     let id = library_refresh_id(&service).await?;
     let first = start_scan(&service, &server, &id).await?;
     let (persisted, resume) = service.arm_after_cancel_persist_gate();
@@ -1427,8 +1622,8 @@ async fn assert_retained_terminal_write(
     started_at: DateTime<Utc>,
     shutting_down: bool,
 ) -> anyhow::Result<()> {
-    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
-    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
     assert_eq!(assert_running_task(service, id).await?, started_at);
     assert_eq!(service.pending_undelivered_count(), 1);
     assert!(service.has_pending_run(key, started_at));
@@ -1447,8 +1642,8 @@ async fn assert_retained_terminal_write(
 #[tokio::test]
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn exhausted_terminal_write_retries_retain_ownership_until_recovery() -> anyhow::Result<()> {
-    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
-    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
     for shutting_down in [false, true] {
         let (state, service, commands, mut events) = supervisor_test_state().await?;
         let server = Arc::new(FakeServer::default());
@@ -1531,7 +1726,7 @@ async fn shutdown_first_cancellation_beats_later_user_stop() -> anyhow::Result<(
     assert_eq!(assert_running_task(&service, &id).await?, started_at);
 
     // A stop already in flight can still commit while the scan cleans up.
-    let key = tasks::REFRESH_LIBRARY_TASK_KEY;
+    let key = super::REFRESH_LIBRARY_TASK_KEY;
     assert!(matches!(
         tasks::request_cancel_returning_run(service.db(), &id).await?,
         tasks::CancelTaskRunResult::CancelRequested(run)
@@ -1551,13 +1746,14 @@ async fn shutdown_first_cancellation_beats_later_user_stop() -> anyhow::Result<(
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn lost_terminal_commit_ack_still_wakes_scheduler_without_duplicate_webhook()
 -> anyhow::Result<()> {
-    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
     let mut wakeups = Vec::new();
     for exhaust_immediate in [false, true] {
         let (state, service, commands, events) = supervisor_test_state().await?;
-        tasks::ensure_builtin_tasks(service.db()).await?;
+        super::ensure_builtin_tasks(service.db()).await?;
         let hourly = json!([{"Type": "IntervalTrigger", "IntervalTicks": 36_000_000_000_i64}]);
-        assert!(tasks::set_triggers(service.db(), id, hourly).await?);
+        let next = super::next_run_after(&hourly, Utc::now());
+        assert!(tasks::set_schedule(service.db(), id, hourly, next).await?);
 
         let retry_gate = if exhaust_immediate {
             for attempt in 1..=3 {
@@ -1623,8 +1819,8 @@ async fn lost_terminal_commit_ack_still_wakes_scheduler_without_duplicate_webhoo
 async fn late_in_flight_stop_after_shutdown_cannot_override_pre_registration_shutdown()
 -> anyhow::Result<()> {
     let (state, service, mut commands, events) = supervisor_test_state().await?;
-    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
-    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
     let (persisted, resume_claim) = service.arm_after_persist_gate();
     let producer = service.clone();
     let dispatch = tokio::spawn(async move { producer.dispatch_by_id(id).await });
@@ -1671,7 +1867,7 @@ async fn pre_db_stop_pending_past_shutdown_timeout_cannot_override_shutdown() ->
         let (id, started_at) = if registered {
             let server = Arc::new(FakeServer::default());
             let id = library_refresh_id(&service).await?;
-            let key = tasks::REFRESH_LIBRARY_TASK_KEY;
+            let key = super::REFRESH_LIBRARY_TASK_KEY;
             let (_shutdown_tx, shutdown) = watch::channel(false);
             let supervisor = server.spawn(&service, commands, shutdown);
             let started_at = start_scan(&service, &server, &id).await?;
@@ -1680,8 +1876,8 @@ async fn pre_db_stop_pending_past_shutdown_timeout_cannot_override_shutdown() ->
             timeout(SUPERVISOR_TIMEOUT, supervisor).await??;
             (id, started_at)
         } else {
-            let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
-            let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+            let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+            let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
             let (persisted, resume_claim) = service.arm_after_persist_gate();
             let producer = service.clone();
             let dispatch = tokio::spawn(async move { producer.dispatch_by_id(id).await });
@@ -1748,7 +1944,7 @@ async fn check_pre_db_stop_timeout(
 #[tokio::test]
 #[ignore = "Requires a disposable PostgreSQL 18 linlang_ci_app_test database"]
 async fn committed_user_stop_pending_delivery_beats_later_shutdown() -> anyhow::Result<()> {
-    let key = tasks::REFRESH_LIBRARY_TASK_KEY;
+    let key = super::REFRESH_LIBRARY_TASK_KEY;
     for registered in [true, false] {
         let (state, service, commands, mut events) = supervisor_test_state().await?;
         let server = Arc::new(FakeServer::default());
@@ -1819,8 +2015,8 @@ async fn committed_user_stop_pending_delivery_beats_later_shutdown() -> anyhow::
 async fn non_shutdown_undelivered_settlement_preserves_committed_user_cancel() -> anyhow::Result<()>
 {
     let (state, service, commands, mut events) = supervisor_test_state().await?;
-    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
-    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
     let (persisted, resume_claim) = service.arm_after_persist_gate();
     let producer = service.clone();
     let dispatch = tokio::spawn(async move { producer.dispatch_by_id(id).await });
@@ -1884,8 +2080,8 @@ async fn start_pending_stop_pair(
 async fn check_pending_stop_settlement(registered: bool, drain: CancelDrain) -> anyhow::Result<()> {
     let (state, service, commands, mut events) = supervisor_state_with_capacity(2).await?;
     let id = library_refresh_id(&service).await?;
-    let key = tasks::REFRESH_LIBRARY_TASK_KEY;
-    let sibling = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = super::REFRESH_LIBRARY_TASK_KEY;
+    let sibling = super::REFRESH_RECENT_EPISODES_TASK_ID;
     let pending = start_pending_stop_pair(&service, [id.as_str(), sibling], registered).await?;
     let started_at = assert_running_task(&service, &id).await?;
     let sibling_start = assert_running_task(&service, sibling).await?;
@@ -1943,7 +2139,7 @@ async fn committed_user_stop_pending_past_shutdown_timeout_is_preserved() -> any
     let (_shutdown_tx, shutdown) = watch::channel(false);
     let supervisor = server.spawn(&service, commands, shutdown);
     let id = library_refresh_id(&service).await?;
-    let key = tasks::REFRESH_LIBRARY_TASK_KEY;
+    let key = super::REFRESH_LIBRARY_TASK_KEY;
     let started_at = start_scan(&service, &server, &id).await?;
     let (committed, resume_stop) = service.arm_after_cancel_persist_gate();
     let mut stop = Box::pin(service.request_cancel(&id));
@@ -1975,8 +2171,8 @@ async fn undelivered_settlement_during_pre_broadcast_cancel_drain_preserves_user
     // A pre-broadcast queued write must keep its decision even if recovery runs
     // after a clean drain, when a fresh shutdown snapshot would override the stop.
     let (state, service, _commands, mut events) = supervisor_test_state().await?;
-    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
-    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    let id = super::REFRESH_RECENT_EPISODES_TASK_ID;
+    let key = super::REFRESH_RECENT_EPISODES_TASK_KEY;
     dispatch_started(&service, id).await?;
     let started_at = assert_running_task(&service, id).await?;
     assert!(matches!(

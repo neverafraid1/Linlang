@@ -5,6 +5,13 @@
       "environment": "TEST_DATABASE_URL",
       "kind": "pg18",
       "package": "emby-app",
+      "test": "tasks::pg18::builtin_reinitialization_never_overwrites_custom_schedule"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
       "test": "tasks::pg18::claim_handoff_keeps_cancellation_and_active_registration_alive"
     },
     {
@@ -27,6 +34,13 @@
       "kind": "pg18",
       "package": "emby-app",
       "test": "tasks::pg18::committed_user_stop_pending_past_shutdown_timeout_is_preserved"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::completion_recomputes_next_run_from_trigger_changed_while_running"
     },
     {
       "ci_group": "app",
@@ -90,6 +104,20 @@
       "kind": "pg18",
       "package": "emby-app",
       "test": "tasks::pg18::lost_terminal_commit_ack_still_wakes_scheduler_without_duplicate_webhook"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::managed_catch_up_toggle_does_not_reschedule_running_task"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg18",
+      "package": "emby-app",
+      "test": "tasks::pg18::managed_catch_up_toggle_preserves_custom_daily_and_interval_triggers"
     },
     {
       "ci_group": "app",

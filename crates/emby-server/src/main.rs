@@ -162,16 +162,6 @@ async fn migrate_database(pool: &emby_db::PgPool) {
     info!("Database migrations complete");
 }
 
-pub(crate) async fn initialize_scheduled_tasks(
-    pool: &emby_db::PgPool,
-) -> emby_core::error::AppResult<()> {
-    use emby_db::repo::tasks;
-
-    tasks::ensure_builtin_tasks(pool).await?;
-    tasks::recover_interrupted_tasks(pool).await?;
-    tasks::initialize_next_runs(pool).await
-}
-
 async fn recover_startup_jobs_and_tasks(pool: &emby_db::PgPool) {
     match emby_db::repo::import_jobs::cancel_interrupted(pool).await {
         Ok(count) if count > 0 => warn!(
@@ -185,7 +175,7 @@ async fn recover_startup_jobs_and_tasks(pool: &emby_db::PgPool) {
         }
     }
     // Recovery must finish before either HTTP or the scheduler can claim a new run.
-    if let Err(error) = initialize_scheduled_tasks(pool).await {
+    if let Err(error) = emby_app::tasks::initialize_scheduled_tasks(pool).await {
         error!("FATAL: Cannot initialize scheduled tasks: {error}");
         std::process::exit(1);
     }

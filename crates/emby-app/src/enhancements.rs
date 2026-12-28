@@ -116,11 +116,8 @@ pub async fn apply_enhancements_update(
     let tx = emby_db::begin_tx(&state.db).await?;
     if let Some((ref sanitized, ref serialized)) = global_update {
         emby_db::repo::settings::set_tx(&tx, ENHANCEMENTS_SETTING_KEY, serialized).await?;
-        emby_db::repo::tasks::sync_catch_up_default_trigger_tx(
-            &tx,
-            sanitized.enable_episode_catch_up,
-        )
-        .await?;
+        crate::tasks::sync_catch_up_default_trigger_tx(&tx, sanitized.enable_episode_catch_up)
+            .await?;
     }
 
     let mut libraries_changed = false;
@@ -279,7 +276,7 @@ pub async fn trigger_catch_up_refresh(
     tasks: &crate::tasks::TaskService,
 ) -> AppResult<BackgroundTriggerResponse> {
     match tasks
-        .dispatch_by_id(emby_db::repo::tasks::REFRESH_RECENT_EPISODES_TASK_ID)
+        .dispatch_by_id(crate::tasks::REFRESH_RECENT_EPISODES_TASK_ID)
         .await?
     {
         crate::tasks::StartTaskResult::Started => Ok(BackgroundTriggerResponse {

@@ -3675,8 +3675,8 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
     drop(_import_guard);
 
     // 4. The application completion path must observe a cancellation recorded in the DB.
-    tasks::ensure_builtin_tasks(&pool).await?;
-    let key = tasks::REFRESH_LIBRARY_TASK_KEY;
+    emby_app::tasks::ensure_builtin_tasks(&pool).await?;
+    let key = emby_app::tasks::REFRESH_LIBRARY_TASK_KEY;
     let task = tasks::get_by_key(&pool, key)
         .await?
         .context("missing library refresh task")?;

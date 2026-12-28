@@ -517,8 +517,9 @@ async fn db_transaction_rolls_back_settings_and_tasks_when_library_patch_fails()
     let (pool, admin_pool, iso_db_name) = create_isolated_test_pool("tx_rb").await;
     let suffix = Uuid::new_v4().simple().to_string();
 
-    tasks::ensure_builtin_tasks(&pool).await.unwrap();
-    tasks::set_triggers(&pool, tasks::REFRESH_RECENT_EPISODES_TASK_ID, json!([]))
+    emby_app::tasks::ensure_builtin_tasks(&pool).await.unwrap();
+    let task_id = emby_app::tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    tasks::set_schedule(&pool, task_id, json!([]), None)
         .await
         .unwrap();
 
@@ -537,7 +538,7 @@ async fn db_transaction_rolls_back_settings_and_tasks_when_library_patch_fails()
     settings::set_tx(&tx, &setting_key, "staged_value")
         .await
         .unwrap();
-    tasks::sync_catch_up_default_trigger_tx(&tx, true)
+    emby_app::tasks::sync_catch_up_default_trigger_tx(&tx, true)
         .await
         .unwrap();
     let patch_err = libraries::update_locked_with_tx(&tx, vlib_id, |row| {
@@ -551,11 +552,9 @@ async fn db_transaction_rolls_back_settings_and_tasks_when_library_patch_fails()
     tx.rollback().await.unwrap();
 
     assert_eq!(settings::get(&pool, &setting_key).await.unwrap(), None);
-    let catchup = tasks::get_by_id(&pool, tasks::REFRESH_RECENT_EPISODES_TASK_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let catchup = tasks::get_by_id(&pool, task_id).await.unwrap().unwrap();
     assert_eq!(catchup.triggers, json!([]));
+    assert_eq!(catchup.next_run_at, None);
 
     // Verify `playback_reporting::replace_ignored_users_tx` normalization, deduplication, and rollback.
     let u1 = Uuid::new_v4();

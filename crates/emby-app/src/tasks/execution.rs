@@ -36,33 +36,33 @@ impl TaskExecution {
     pub(super) async fn run(self, state: AppState, key: String) -> Result<(), String> {
         let key = key.as_str();
         let (provider, direction) = match key {
-            tasks::REFRESH_LIBRARY_TASK_KEY => {
+            super::REFRESH_LIBRARY_TASK_KEY => {
                 let Some((cancel_rx, _guard)) = register_task_unless_cancelling(&state, key).await
                 else {
                     return Ok(());
                 };
                 return self.scan.refresh_library(cancel_rx).await;
             }
-            tasks::INTRO_MARKERS_TASK_KEY => return self.hooks.detect_markers().await,
-            tasks::REFRESH_CHAPTER_IMAGES_TASK_KEY => {
+            super::INTRO_MARKERS_TASK_KEY => return self.hooks.detect_markers().await,
+            super::REFRESH_CHAPTER_IMAGES_TASK_KEY => {
                 return self.hooks.refresh_chapter_images().await;
             }
-            tasks::REFRESH_RECENT_EPISODES_TASK_KEY => {
+            super::REFRESH_RECENT_EPISODES_TASK_KEY => {
                 return self.hooks.refresh_recent_episodes().await;
             }
-            tasks::CLEAN_PLAYBACK_REPORTING_TASK_KEY => {
+            super::CLEAN_PLAYBACK_REPORTING_TASK_KEY => {
                 return prune_playback_history(&state, key).await;
             }
-            tasks::REFRESH_EXTERNAL_LISTS_TASK_KEY => {
+            super::REFRESH_EXTERNAL_LISTS_TASK_KEY => {
                 return run_refresh_external_lists_task(&state, key).await;
             }
-            tasks::REFRESH_LIBRARY_COVERS_TASK_KEY => {
+            super::REFRESH_LIBRARY_COVERS_TASK_KEY => {
                 return run_refresh_library_covers_task(&state, key).await;
             }
-            tasks::DUCKLOG_IMPORT_TASK_KEY => (ScrobbleProvider::DuckLog, SyncDirection::Import),
-            tasks::DUCKLOG_EXPORT_TASK_KEY => (ScrobbleProvider::DuckLog, SyncDirection::Export),
-            tasks::TRAKT_IMPORT_TASK_KEY => (ScrobbleProvider::Trakt, SyncDirection::Import),
-            tasks::TRAKT_EXPORT_TASK_KEY => (ScrobbleProvider::Trakt, SyncDirection::Export),
+            super::DUCKLOG_IMPORT_TASK_KEY => (ScrobbleProvider::DuckLog, SyncDirection::Import),
+            super::DUCKLOG_EXPORT_TASK_KEY => (ScrobbleProvider::DuckLog, SyncDirection::Export),
+            super::TRAKT_IMPORT_TASK_KEY => (ScrobbleProvider::Trakt, SyncDirection::Import),
+            super::TRAKT_EXPORT_TASK_KEY => (ScrobbleProvider::Trakt, SyncDirection::Export),
             _ => return Err("Scheduled task is not implemented by Linlang.".into()),
         };
         let Some((mut cancel_rx, _guard)) = register_task_unless_cancelling(&state, key).await

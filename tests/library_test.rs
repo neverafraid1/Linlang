@@ -581,17 +581,15 @@ async fn enhancements_endpoint_persists_global_and_library_toggles() {
         .await
         .unwrap();
     assert_eq!(disable_resp.status(), 200);
-    let task_after_disable = emby_db::repo::tasks::get_by_id(
-        &pool,
-        emby_db::repo::tasks::REFRESH_RECENT_EPISODES_TASK_ID,
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let task_after_disable =
+        emby_db::repo::tasks::get_by_id(&pool, emby_app::tasks::REFRESH_RECENT_EPISODES_TASK_ID)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(task_after_disable.triggers, serde_json::json!([]));
-    let _ = emby_db::repo::tasks::finish_by_key(
+    let _ = emby_app::tasks::finish_by_key(
         &pool,
-        emby_db::repo::tasks::REFRESH_RECENT_EPISODES_TASK_KEY,
+        emby_app::tasks::REFRESH_RECENT_EPISODES_TASK_KEY,
         None,
     )
     .await;
@@ -1154,11 +1152,9 @@ async fn test_p0_data_safety_refresh_chapters_strm_and_task_triggers() {
     );
 
     // 4. User-configured 12h library scan trigger survives GET /ScheduledTasks
-    emby_db::repo::tasks::ensure_builtin_tasks(&pool)
-        .await
-        .unwrap();
+    emby_app::tasks::ensure_builtin_tasks(&pool).await.unwrap();
     let refresh_task =
-        emby_db::repo::tasks::get_by_key(&pool, emby_db::repo::tasks::REFRESH_LIBRARY_TASK_KEY)
+        emby_db::repo::tasks::get_by_key(&pool, emby_app::tasks::REFRESH_LIBRARY_TASK_KEY)
             .await
             .unwrap()
             .expect("RefreshLibrary task should exist");
@@ -1166,7 +1162,8 @@ async fn test_p0_data_safety_refresh_chapters_strm_and_task_triggers() {
         "Type": "IntervalTrigger",
         "IntervalTicks": 432_000_000_000i64
     }]);
-    emby_db::repo::tasks::set_triggers(&pool, &refresh_task.id, custom_triggers.clone())
+    let next = emby_app::tasks::next_run_after(&custom_triggers, chrono::Utc::now());
+    emby_db::repo::tasks::set_schedule(&pool, &refresh_task.id, custom_triggers.clone(), next)
         .await
         .unwrap();
     let tasks_resp: serde_json::Value = app
@@ -1182,12 +1179,12 @@ async fn test_p0_data_safety_refresh_chapters_strm_and_task_triggers() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|t| t["Key"] == emby_db::repo::tasks::REFRESH_LIBRARY_TASK_KEY)
+        .find(|t| t["Key"] == emby_app::tasks::REFRESH_LIBRARY_TASK_KEY)
         .unwrap();
     assert_eq!(listed["Triggers"], custom_triggers);
 
     // Reset trigger & clean up
-    emby_db::repo::tasks::set_triggers(&pool, &refresh_task.id, serde_json::json!([]))
+    emby_db::repo::tasks::set_schedule(&pool, &refresh_task.id, serde_json::json!([]), None)
         .await
         .unwrap();
     let _ = emby_db::repo::items::delete(&pool, item_id).await;

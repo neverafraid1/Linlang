@@ -1,13 +1,22 @@
+mod catalog;
 mod execution;
 mod scheduler;
 mod service;
 mod supervisor;
+mod triggers;
 
 #[cfg(test)]
 mod pg18;
 #[cfg(test)]
 mod tests;
 
+pub use catalog::{
+    CLEAN_PLAYBACK_REPORTING_TASK_KEY, DUCKLOG_EXPORT_TASK_KEY, DUCKLOG_IMPORT_TASK_KEY,
+    INTRO_MARKERS_TASK_KEY, REFRESH_CHAPTER_IMAGES_TASK_KEY, REFRESH_EXTERNAL_LISTS_TASK_KEY,
+    REFRESH_LIBRARY_COVERS_TASK_KEY, REFRESH_LIBRARY_TASK_KEY, REFRESH_RECENT_EPISODES_TASK_ID,
+    REFRESH_RECENT_EPISODES_TASK_KEY, TRAKT_EXPORT_TASK_KEY, TRAKT_IMPORT_TASK_KEY,
+    ensure_builtin_tasks, sync_catch_up_default_trigger_tx,
+};
 pub use emby_db::repo::tasks::{
     CancelTaskResult, ScheduledTaskRow, TaskCompletion, TaskCompletionStatus,
 };
@@ -15,11 +24,18 @@ pub use execution::{ScanHandle, ServerTaskHooks};
 pub use scheduler::TaskScheduler;
 pub use service::{DEFAULT_TASK_QUEUE_CAPACITY, StartTaskResult, TaskCommand, TaskService};
 pub use supervisor::TaskSupervisor;
+pub use triggers::{next_run_after, validate_triggers};
+
+pub async fn initialize_scheduled_tasks(pool: &emby_db::PgPool) -> emby_core::error::AppResult<()> {
+    catalog::ensure_builtin_tasks(pool).await?;
+    emby_db::repo::tasks::recover_interrupted_tasks_with(pool, triggers::next_run_after).await?;
+    emby_db::repo::tasks::initialize_next_runs_with(pool, triggers::initial_run).await
+}
 
 pub async fn finish_by_key(
     pool: &emby_db::PgPool,
     key: &str,
     error: Option<&str>,
 ) -> emby_core::error::AppResult<Option<TaskCompletion>> {
-    emby_db::repo::tasks::finish_by_key(pool, key, error).await
+    emby_db::repo::tasks::finish_task(pool, key, error, false, triggers::next_run_after).await
 }

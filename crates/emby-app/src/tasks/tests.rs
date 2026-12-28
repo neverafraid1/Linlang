@@ -5,7 +5,7 @@ use emby_core::config::AppConfig;
 use emby_core::error::AppError;
 use emby_core::jobs::{CancelReason, JobCancellationRegistry};
 use emby_core::state::AppState;
-use emby_db::repo::tasks::{ClaimedTaskRun, REFRESH_LIBRARY_TASK_KEY};
+use emby_db::repo::tasks::ClaimedTaskRun;
 use futures_util::FutureExt;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::timeout;
@@ -14,7 +14,16 @@ use super::scheduler::{bounded_schedule_delay, run_scheduler_loop};
 use super::supervisor::{
     TASK_COMPLETION_RETRY_DELAYS, retry_task_completion_write, run_scheduled_worker,
 };
-use super::{TaskCommand, TaskScheduler, TaskService};
+use super::{REFRESH_LIBRARY_TASK_KEY, TaskCommand, TaskScheduler, TaskService};
+
+#[test]
+fn enabled_filter_does_not_treat_missing_triggers_as_disabled() {
+    use super::service::is_enabled_filter_includes_builtin_tasks;
+
+    assert!(is_enabled_filter_includes_builtin_tasks(None));
+    assert!(is_enabled_filter_includes_builtin_tasks(Some(true)));
+    assert!(!is_enabled_filter_includes_builtin_tasks(Some(false)));
+}
 
 pub(super) fn task_test_config(database_url: String) -> AppConfig {
     AppConfig {

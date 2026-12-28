@@ -30,6 +30,10 @@ const WORKER_UNAVAILABLE_SETTLEMENT: &str = "Scheduled task worker is unavailabl
 const SETTLEMENT_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(50);
 const SETTLEMENT_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 
+pub(super) fn is_enabled_filter_includes_builtin_tasks(is_enabled: Option<bool>) -> bool {
+    is_enabled != Some(false)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskCommand {
     pub task_key: String,
@@ -630,7 +634,14 @@ impl TaskService {
         }
         let completion = match write {
             TerminalWrite::WorkerExit(error) => {
-                tasks::finish_by_key_for_run(self.db(), key, started_at, error).await?
+                tasks::finish_by_key_for_run(
+                    self.db(),
+                    key,
+                    started_at,
+                    error,
+                    super::next_run_after,
+                )
+                .await?
             }
             TerminalWrite::CancelPreservingUserStop(error) => {
                 tasks::finish_cancelled_preserving_user_stop_for_run(
@@ -638,6 +649,7 @@ impl TaskService {
                     key,
                     started_at,
                     error,
+                    super::next_run_after,
                 )
                 .await?
             }
@@ -647,6 +659,7 @@ impl TaskService {
                     key,
                     started_at,
                     Some(SERVER_SHUTDOWN_SETTLEMENT),
+                    super::next_run_after,
                 )
                 .await?
             }
@@ -942,12 +955,15 @@ impl TaskService {
         hidden: Option<bool>,
         enabled: Option<bool>,
     ) -> AppResult<Vec<tasks::ScheduledTaskRow>> {
-        tasks::ensure_builtin_tasks(self.db()).await?;
-        tasks::list(self.db(), hidden, enabled).await
+        super::ensure_builtin_tasks(self.db()).await?;
+        if !is_enabled_filter_includes_builtin_tasks(enabled) {
+            return Ok(Vec::new());
+        }
+        tasks::list(self.db(), hidden).await
     }
 
     pub async fn get(&self, id: &str) -> AppResult<Option<tasks::ScheduledTaskRow>> {
-        tasks::ensure_builtin_tasks(self.db()).await?;
+        super::ensure_builtin_tasks(self.db()).await?;
         tasks::get_by_id(self.db(), id).await
     }
 
@@ -955,8 +971,9 @@ impl TaskService {
         if self.get(id).await?.is_none() {
             return Ok(false);
         }
-        tasks::validate_triggers(&body).map_err(AppError::ValidationError)?;
-        let updated = tasks::set_triggers(self.db(), id, body).await?;
+        super::validate_triggers(&body).map_err(AppError::ValidationError)?;
+        let next_run_at = super::next_run_after(&body, Utc::now());
+        let updated = tasks::set_schedule(self.db(), id, body, next_run_at).await?;
         if updated {
             self.notify();
         }
@@ -993,7 +1010,7 @@ impl TaskService {
     }
 
     async fn cancel_by_id(&self, id: &str) -> AppResult<tasks::CancelTaskResult> {
-        tasks::ensure_builtin_tasks(self.db()).await?;
+        super::ensure_builtin_tasks(self.db()).await?;
         if self.is_stopping() {
             return Err(stopping_error());
         }
@@ -1056,7 +1073,7 @@ impl TaskService {
 
     async fn claim_manual(&self, id: &str, permit: TaskPermit) -> AppResult<StartTaskResult> {
         self.ensure_accepting_claims()?;
-        tasks::ensure_builtin_tasks(self.db()).await?;
+        super::ensure_builtin_tasks(self.db()).await?;
         self.ensure_accepting_claims()?;
         #[cfg(test)]
         Self::wait_at_gate(&BEFORE_START_GATES, Arc::as_ptr(&self.inner) as usize).await;

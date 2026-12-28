@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Datelike, Duration, Utc};
+use chrono::{DateTime, Utc};
 use emby_core::error::{AppError, AppResult};
 use sea_orm::{
     ActiveValue::Set,
@@ -18,33 +18,6 @@ use crate::{
     entities::scheduled_tasks::{ActiveModel, Column, Entity as ScheduledTasks, Model},
     orm::{col_eq_any, fetch_optional_value, orm_db, orm_err},
 };
-
-pub const REFRESH_LIBRARY_TASK_KEY: &str = "RefreshLibrary";
-pub const INTRO_MARKERS_TASK_KEY: &str = "markers";
-pub const REFRESH_CHAPTER_IMAGES_TASK_KEY: &str = "RefreshChapterImages";
-pub const REFRESH_RECENT_EPISODES_TASK_KEY: &str = "RefreshRecentEpisodes";
-pub const DUCKLOG_IMPORT_TASK_KEY: &str = "DuckLogImportPlaystates";
-pub const DUCKLOG_EXPORT_TASK_KEY: &str = "DuckLogExportPlaystates";
-pub const TRAKT_IMPORT_TASK_KEY: &str = "TraktImportPlaystates";
-pub const TRAKT_EXPORT_TASK_KEY: &str = "TraktExportPlaystates";
-pub const CLEAN_PLAYBACK_REPORTING_TASK_KEY: &str = "CleanPlaybackReportingHistory";
-pub const REFRESH_EXTERNAL_LISTS_TASK_KEY: &str = "RefreshExternalLists";
-pub const REFRESH_LIBRARY_COVERS_TASK_KEY: &str = "RefreshLibraryCovers";
-
-const REFRESH_LIBRARY_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770001";
-const INTRO_MARKERS_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770002";
-const REFRESH_CHAPTER_IMAGES_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770003";
-pub const REFRESH_RECENT_EPISODES_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770004";
-const DUCKLOG_IMPORT_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770005";
-const DUCKLOG_EXPORT_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770006";
-const TRAKT_IMPORT_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770007";
-const TRAKT_EXPORT_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770008";
-const CLEAN_PLAYBACK_REPORTING_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770009";
-const REFRESH_EXTERNAL_LISTS_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770010";
-const REFRESH_LIBRARY_COVERS_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770011";
-const CATCH_UP_DEFAULT_INTERVAL_TICKS: i64 = 432_000_000_000; // 12 hours
-const TICKS_PER_HOUR: i64 = 36_000_000_000;
-const TICKS_PER_DAY: i64 = 864_000_000_000;
 
 #[derive(Debug, Clone)]
 pub struct TaskDefinition {
@@ -95,143 +68,6 @@ fn model_to_row(m: Model) -> ScheduledTaskRow {
     }
 }
 
-struct BuiltinTask {
-    id: &'static str,
-    key: &'static str,
-    name: &'static str,
-    description: &'static str,
-    category: &'static str,
-    default_triggers: fn() -> Value,
-}
-
-const BUILTIN_TASKS: [BuiltinTask; 11] = [
-    BuiltinTask {
-        id: REFRESH_LIBRARY_TASK_ID,
-        key: REFRESH_LIBRARY_TASK_KEY,
-        name: "扫描媒体库",
-        description: "扫描媒体库中的新增和已更新文件。",
-        category: "媒体库",
-        default_triggers: no_triggers,
-    },
-    BuiltinTask {
-        id: INTRO_MARKERS_TASK_ID,
-        key: INTRO_MARKERS_TASK_KEY,
-        name: "检测剧集片头片尾",
-        description: "为已启用的剧集检测片头和片尾的起止时间。",
-        category: "媒体库",
-        default_triggers: no_triggers,
-    },
-    BuiltinTask {
-        id: REFRESH_CHAPTER_IMAGES_TASK_ID,
-        key: REFRESH_CHAPTER_IMAGES_TASK_KEY,
-        name: "提取视频预览缩略图",
-        description: "为视频生成预览缩略图。",
-        category: "媒体库",
-        default_triggers: no_triggers,
-    },
-    BuiltinTask {
-        id: REFRESH_RECENT_EPISODES_TASK_ID,
-        key: REFRESH_RECENT_EPISODES_TASK_KEY,
-        name: "追更元数据刷新",
-        description: "为近期入库或播出的连载剧集自动补全缺失标题、简介与单集封面。",
-        category: "媒体库",
-        default_triggers: no_triggers,
-    },
-    BuiltinTask {
-        id: DUCKLOG_IMPORT_TASK_ID,
-        key: DUCKLOG_IMPORT_TASK_KEY,
-        name: "从 DuckLog 导入观看状态",
-        description: "从已连接的 DuckLog 账号增量导入已看记录与续播进度。",
-        category: "DuckLog",
-        default_triggers: no_triggers,
-    },
-    BuiltinTask {
-        id: DUCKLOG_EXPORT_TASK_ID,
-        key: DUCKLOG_EXPORT_TASK_KEY,
-        name: "导出观看状态到 DuckLog",
-        description: "将本地新增已看记录差异同步到已连接的 DuckLog 账号。",
-        category: "DuckLog",
-        default_triggers: no_triggers,
-    },
-    BuiltinTask {
-        id: TRAKT_IMPORT_TASK_ID,
-        key: TRAKT_IMPORT_TASK_KEY,
-        name: "从 Trakt 导入观看状态",
-        description: "从已连接的 Trakt 账号增量导入已看记录与续播进度。",
-        category: "Trakt",
-        default_triggers: no_triggers,
-    },
-    BuiltinTask {
-        id: TRAKT_EXPORT_TASK_ID,
-        key: TRAKT_EXPORT_TASK_KEY,
-        name: "导出观看状态到 Trakt",
-        description: "将本地新增已看记录与片库 Collection 差异同步到已连接的 Trakt 账号。",
-        category: "Trakt",
-        default_triggers: no_triggers,
-    },
-    BuiltinTask {
-        id: CLEAN_PLAYBACK_REPORTING_TASK_ID,
-        key: CLEAN_PLAYBACK_REPORTING_TASK_KEY,
-        name: "清理过期播放统计记录",
-        description: "按配置的保留天数自动清理过期的播放统计明细记录。",
-        category: "播放统计",
-        default_triggers: daily_triggers,
-    },
-    BuiltinTask {
-        id: REFRESH_EXTERNAL_LISTS_TASK_ID,
-        key: REFRESH_EXTERNAL_LISTS_TASK_KEY,
-        name: "同步外部榜单",
-        description: "按配置周期自动拉取 MDBList 与 TMDB 外部榜单并同步关联虚拟库或合集。",
-        category: "媒体库",
-        default_triggers: hourly_triggers,
-    },
-    BuiltinTask {
-        id: REFRESH_LIBRARY_COVERS_TASK_ID,
-        key: REFRESH_LIBRARY_COVERS_TASK_KEY,
-        name: "刷新媒体库与合集封面",
-        description: "为未排除的媒体库和合集重新生成静态艺术封面（自动跳过手动上传的封面）。",
-        category: "媒体库",
-        default_triggers: no_triggers,
-    },
-];
-
-fn hourly_triggers() -> Value {
-    interval_triggers(TICKS_PER_HOUR)
-}
-
-fn daily_triggers() -> Value {
-    interval_triggers(TICKS_PER_DAY)
-}
-
-fn interval_triggers(interval_ticks: i64) -> Value {
-    json!([{
-        "Type": "IntervalTrigger",
-        "IntervalTicks": interval_ticks,
-    }])
-}
-
-fn no_triggers() -> Value {
-    json!([])
-}
-
-fn builtin_task_triggers(task: &BuiltinTask) -> Value {
-    (task.default_triggers)()
-}
-
-fn builtin_task_definitions() -> Vec<TaskDefinition> {
-    BUILTIN_TASKS
-        .iter()
-        .map(|task| TaskDefinition {
-            id: task.id,
-            key: task.key,
-            name: task.name,
-            description: task.description,
-            category: task.category,
-            triggers: builtin_task_triggers(task),
-        })
-        .collect()
-}
-
 /// Use default triggers only on insert. Existing schedules and execution state are user data.
 pub async fn upsert_definitions_tx(
     tx: &DbTransaction,
@@ -271,48 +107,7 @@ pub async fn upsert_definitions_tx(
     Ok(())
 }
 
-pub async fn ensure_builtin_tasks(pool: &PgPool) -> AppResult<()> {
-    let tx = crate::begin_tx(pool).await?;
-    ensure_builtin_tasks_tx(&tx).await?;
-    tx.commit().await
-}
-
-pub async fn ensure_builtin_tasks_tx(tx: &DbTransaction) -> AppResult<()> {
-    upsert_definitions_tx(tx, &builtin_task_definitions()).await
-}
-
-/// Synchronize the managed 12-hour interval trigger for `RefreshRecentEpisodes`
-/// when toggled from Media Enhancements, without overwriting user-defined
-/// custom schedules configured in Scheduled Tasks.
-pub async fn sync_catch_up_default_trigger_tx(tx: &DbTransaction, enabled: bool) -> AppResult<()> {
-    ensure_builtin_tasks_tx(tx).await?;
-    let managed_default = interval_triggers(CATCH_UP_DEFAULT_INTERVAL_TICKS);
-    let (expected, replacement) = if enabled {
-        (no_triggers(), managed_default)
-    } else {
-        (managed_default, no_triggers())
-    };
-    let next_run_at = next_run_after(&replacement, Utc::now());
-    replace_matching_schedule_tx(
-        tx,
-        REFRESH_RECENT_EPISODES_TASK_ID,
-        &expected,
-        &replacement,
-        next_run_at,
-        enabled,
-    )
-    .await?;
-    Ok(())
-}
-
-pub async fn list(
-    pool: &PgPool,
-    is_hidden: Option<bool>,
-    is_enabled: Option<bool>,
-) -> AppResult<Vec<ScheduledTaskRow>> {
-    if !is_enabled_filter_includes_builtin_tasks(is_enabled) {
-        return Ok(Vec::new());
-    }
+pub async fn list(pool: &PgPool, is_hidden: Option<bool>) -> AppResult<Vec<ScheduledTaskRow>> {
     let mut query = ScheduledTasks::find();
     if let Some(hidden) = is_hidden {
         query = query.filter(Column::IsHidden.eq(hidden));
@@ -324,10 +119,6 @@ pub async fn list(
         .await
         .map_err(orm_err)?;
     Ok(rows.into_iter().map(model_to_row).collect())
-}
-
-fn is_enabled_filter_includes_builtin_tasks(is_enabled: Option<bool>) -> bool {
-    is_enabled != Some(false)
 }
 
 pub async fn get_by_id(pool: &PgPool, id: &str) -> AppResult<Option<ScheduledTaskRow>> {
@@ -509,161 +300,6 @@ pub async fn request_cancel_returning_run(
     Ok(CancelTaskRunResult::NotRunning)
 }
 
-pub fn validate_triggers(triggers: &Value) -> Result<(), String> {
-    let Some(entries) = triggers.as_array() else {
-        return Err("Task triggers must be a JSON array.".into());
-    };
-    for trigger in entries {
-        let Some(kind) = trigger.get("Type").and_then(Value::as_str) else {
-            return Err("Each task trigger must provide Type.".into());
-        };
-        validate_max_runtime(trigger)?;
-        match kind {
-            "IntervalTrigger" => {
-                let Some(ticks) = trigger.get("IntervalTicks").and_then(Value::as_i64) else {
-                    return Err("IntervalTrigger requires a positive IntervalTicks value.".into());
-                };
-                if ticks <= 0 || ticks.checked_mul(100).is_none() {
-                    return Err("IntervalTicks is outside Linlang's supported range.".into());
-                }
-            }
-            "DailyTrigger" => validate_time_of_day(trigger)?,
-            "WeeklyTrigger" => {
-                validate_time_of_day(trigger)?;
-                if trigger
-                    .get("DayOfWeek")
-                    .and_then(Value::as_str)
-                    .and_then(day_of_week)
-                    .is_none()
-                {
-                    return Err("WeeklyTrigger requires a valid DayOfWeek value.".into());
-                }
-            }
-            "StartupTrigger" => {}
-            _ => {
-                return Err(format!(
-                    "Task trigger type {kind} is not supported by Linlang."
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_max_runtime(trigger: &Value) -> Result<(), String> {
-    let Some(value) = trigger.get("MaxRuntimeTicks") else {
-        return Ok(());
-    };
-    if value.is_null() {
-        return Ok(());
-    }
-    let Some(ticks) = value.as_i64() else {
-        return Err("MaxRuntimeTicks must be a positive integer or null.".into());
-    };
-    if ticks <= 0 || ticks.checked_mul(100).is_none() {
-        return Err("MaxRuntimeTicks is outside Linlang's supported range.".into());
-    }
-    Ok(())
-}
-
-fn validate_time_of_day(trigger: &Value) -> Result<(), String> {
-    let Some(ticks) = trigger.get("TimeOfDayTicks").and_then(Value::as_i64) else {
-        return Err("DailyTrigger requires a TimeOfDayTicks value.".into());
-    };
-    if !(0..TICKS_PER_DAY).contains(&ticks) {
-        return Err("TimeOfDayTicks must be within a single day.".into());
-    }
-    Ok(())
-}
-
-fn day_of_week(value: &str) -> Option<u32> {
-    match value {
-        "Sunday" => Some(0),
-        "Monday" => Some(1),
-        "Tuesday" => Some(2),
-        "Wednesday" => Some(3),
-        "Thursday" => Some(4),
-        "Friday" => Some(5),
-        "Saturday" => Some(6),
-        _ => None,
-    }
-}
-
-fn ticks_to_duration(ticks: i64) -> Option<Duration> {
-    ticks.checked_mul(100).map(Duration::nanoseconds)
-}
-
-fn next_time_of_day(from: DateTime<Utc>, ticks: i64) -> Option<DateTime<Utc>> {
-    let time = ticks_to_duration(ticks)?;
-    let midnight = from.date_naive().and_hms_opt(0, 0, 0)?;
-    let candidate = DateTime::from_naive_utc_and_offset(midnight.checked_add_signed(time)?, Utc);
-    if candidate > from {
-        Some(candidate)
-    } else {
-        Some(candidate + Duration::days(1))
-    }
-}
-
-fn next_weekly_time(from: DateTime<Utc>, ticks: i64, target_day: u32) -> Option<DateTime<Utc>> {
-    let current_day = from.weekday().num_days_from_sunday();
-    let days_until = (target_day + 7 - current_day) % 7;
-    let date = from
-        .date_naive()
-        .checked_add_signed(Duration::days(i64::from(days_until)))?;
-    let time = ticks_to_duration(ticks)?;
-    let midnight = date.and_hms_opt(0, 0, 0)?;
-    let candidate = DateTime::from_naive_utc_and_offset(midnight.checked_add_signed(time)?, Utc);
-    if candidate > from {
-        Some(candidate)
-    } else {
-        Some(candidate + Duration::days(7))
-    }
-}
-
-fn has_startup_trigger(triggers: &Value) -> bool {
-    triggers.as_array().is_some_and(|entries| {
-        entries
-            .iter()
-            .any(|trigger| trigger.get("Type").and_then(Value::as_str) == Some("StartupTrigger"))
-    })
-}
-
-fn next_run_after(triggers: &Value, from: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    triggers
-        .as_array()?
-        .iter()
-        .filter_map(
-            |trigger| match trigger.get("Type").and_then(Value::as_str) {
-                Some("IntervalTrigger") => trigger
-                    .get("IntervalTicks")
-                    .and_then(Value::as_i64)
-                    .and_then(ticks_to_duration)
-                    .and_then(|duration| from.checked_add_signed(duration)),
-                Some("DailyTrigger") => trigger
-                    .get("TimeOfDayTicks")
-                    .and_then(Value::as_i64)
-                    .and_then(|ticks| next_time_of_day(from, ticks)),
-                Some("WeeklyTrigger") => trigger
-                    .get("TimeOfDayTicks")
-                    .and_then(Value::as_i64)
-                    .zip(
-                        trigger
-                            .get("DayOfWeek")
-                            .and_then(Value::as_str)
-                            .and_then(day_of_week),
-                    )
-                    .and_then(|(ticks, day)| next_weekly_time(from, ticks, day)),
-                _ => None,
-            },
-        )
-        .min()
-}
-
-pub async fn set_triggers(pool: &PgPool, id: &str, triggers: Value) -> AppResult<bool> {
-    let next_run_at = next_run_after(&triggers, Utc::now());
-    set_schedule(pool, id, triggers, next_run_at).await
-}
-
 pub async fn set_schedule(
     pool: &PgPool,
     id: &str,
@@ -710,23 +346,9 @@ pub async fn replace_matching_schedule_tx(
     Ok(updated.rows_affected == 1)
 }
 
-fn default_initial_run(task: &ScheduledTaskRow, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    if has_startup_trigger(&task.triggers) {
-        Some(now)
-    } else if task.next_run_at.is_none() {
-        next_run_after(&task.triggers, now)
-    } else {
-        None
-    }
-}
-
-pub async fn initialize_next_runs(pool: &PgPool) -> AppResult<()> {
-    initialize_next_runs_with(pool, default_initial_run).await
-}
-
 pub async fn initialize_next_runs_with(pool: &PgPool, initial: InitialRun) -> AppResult<()> {
     let db = orm_db(pool);
-    for task in list(pool, None, None).await? {
+    for task in list(pool, None).await? {
         if task.state != "Idle" {
             continue;
         }
@@ -747,14 +369,9 @@ pub async fn initialize_next_runs_with(pool: &PgPool, initial: InitialRun) -> Ap
     Ok(())
 }
 
-/// A process restart cannot resume an in-memory scanner or marker detector.
-pub async fn recover_interrupted_tasks(pool: &PgPool) -> AppResult<()> {
-    recover_interrupted_tasks_with(pool, next_run_after).await
-}
-
 pub async fn recover_interrupted_tasks_with(pool: &PgPool, next: NextRun) -> AppResult<()> {
     let db = orm_db(pool);
-    for task in list(pool, None, None).await? {
+    for task in list(pool, None).await? {
         if task.state != "Running" && task.state != "Cancelling" {
             continue;
         }
@@ -906,20 +523,13 @@ enum FinishMode {
     CancelOverridingUserStop,
 }
 
-pub async fn finish_by_key(
-    pool: &PgPool,
-    key: &str,
-    error: Option<&str>,
-) -> AppResult<Option<TaskCompletion>> {
-    finish_task(pool, key, error, false, next_run_after).await
-}
-
 /// Ignore late completion attempts from a previous run of the same task.
 pub async fn finish_by_key_for_run(
     pool: &PgPool,
     key: &str,
     expected_started_at: DateTime<Utc>,
     error: Option<&str>,
+    next: NextRun,
 ) -> AppResult<Option<TaskCompletion>> {
     finish_task_for_run(
         pool,
@@ -927,17 +537,9 @@ pub async fn finish_by_key_for_run(
         Some(expected_started_at),
         error,
         FinishMode::WorkerExit,
-        next_run_after,
+        next,
     )
     .await
-}
-
-pub async fn finish_cancelled_by_key(
-    pool: &PgPool,
-    key: &str,
-    error_message: Option<&str>,
-) -> AppResult<Option<TaskCompletion>> {
-    finish_task(pool, key, error_message, true, next_run_after).await
 }
 
 /// A retry after a lost commit acknowledgement may encounter a newer run.
@@ -946,6 +548,7 @@ pub async fn finish_cancelled_by_key_for_run(
     key: &str,
     expected_started_at: DateTime<Utc>,
     error_message: Option<&str>,
+    next: NextRun,
 ) -> AppResult<Option<TaskCompletion>> {
     finish_task_for_run(
         pool,
@@ -953,7 +556,7 @@ pub async fn finish_cancelled_by_key_for_run(
         Some(expected_started_at),
         error_message,
         FinishMode::CancelOverridingUserStop,
-        next_run_after,
+        next,
     )
     .await
 }
@@ -964,6 +567,7 @@ pub async fn finish_cancelled_preserving_user_stop_for_run(
     key: &str,
     expected_started_at: DateTime<Utc>,
     error_message: Option<&str>,
+    next: NextRun,
 ) -> AppResult<Option<TaskCompletion>> {
     finish_task_for_run(
         pool,
@@ -971,7 +575,7 @@ pub async fn finish_cancelled_preserving_user_stop_for_run(
         Some(expected_started_at),
         error_message,
         FinishMode::CancelPreservingUserStop,
-        next_run_after,
+        next,
     )
     .await
 }
@@ -1078,6 +682,7 @@ async fn finish_task_for_run(
 mod tests {
     use super::*;
     use crate::orm::truncate_to_micros;
+    use chrono::Duration;
     use tokio::sync::RwLock;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -1087,6 +692,19 @@ mod tests {
 
     fn unique(prefix: &str) -> &'static str {
         Box::leak(format!("{prefix}-{}", uuid::Uuid::new_v4()).into_boxed_str())
+    }
+
+    fn empty_schedule() -> Value {
+        json!([])
+    }
+
+    fn test_schedule_hours(hours: i64) -> Value {
+        json!([{"hours": hours}])
+    }
+
+    fn test_next_run(schedule: &Value, end: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let hours = schedule.get(0)?.get("hours")?.as_i64()?;
+        end.checked_add_signed(Duration::try_hours(hours)?)
     }
 
     async fn insert_task(
@@ -1173,11 +791,11 @@ mod tests {
             name: "Original task",
             description: "Original description",
             category: "Original category",
-            triggers: hourly_triggers(),
+            triggers: test_schedule_hours(1),
         };
         upsert_definitions_tx(&tx, &[original]).await?;
 
-        let custom = interval_triggers(3 * TICKS_PER_HOUR);
+        let custom = test_schedule_hours(3);
         let started = truncate_to_micros(Utc::now());
         let future = started + Duration::hours(3);
         ScheduledTasks::update_many()
@@ -1196,7 +814,7 @@ mod tests {
             name: "Updated task",
             description: "Updated description",
             category: "Updated category",
-            triggers: daily_triggers(),
+            triggers: test_schedule_hours(24),
         };
         upsert_definitions_tx(&tx, std::slice::from_ref(&updated)).await?;
         tx.commit().await?;
@@ -1223,10 +841,10 @@ mod tests {
         let middle = earlier + Duration::minutes(1);
         let later = earlier + Duration::minutes(2);
         let future = truncate_to_micros(Utc::now() + Duration::hours(2));
-        let (later_id, later_key) = insert_task(&pool, no_triggers(), Some(later)).await?;
-        let (middle_id, middle_key) = insert_task(&pool, no_triggers(), Some(middle)).await?;
-        let (earlier_id, earlier_key) = insert_task(&pool, no_triggers(), Some(earlier)).await?;
-        let (future_id, future_key) = insert_task(&pool, no_triggers(), Some(future)).await?;
+        let (later_id, later_key) = insert_task(&pool, empty_schedule(), Some(later)).await?;
+        let (middle_id, middle_key) = insert_task(&pool, empty_schedule(), Some(middle)).await?;
+        let (earlier_id, earlier_key) = insert_task(&pool, empty_schedule(), Some(earlier)).await?;
+        let (future_id, future_key) = insert_task(&pool, empty_schedule(), Some(future)).await?;
 
         let tx1 = crate::begin_tx(&pool).await?;
         assert!(claim_due_tasks_tx(&tx1, 0).await?.is_empty());
@@ -1273,13 +891,13 @@ mod tests {
     async fn task_finish_for_run_rejects_stale_run_identity_after_restart() -> TestResult {
         let _guard = TASK_TESTS.write().await;
         let pool = crate::pool::migrated_test_pool(4).await?;
-        let (id, key) = insert_task(&pool, no_triggers(), None).await?;
+        let (id, key) = insert_task(&pool, empty_schedule(), None).await?;
         let StartTaskRunResult::Started(run1) = start_returning_run(&pool, id).await? else {
             return Err("first run did not start".into());
         };
         assert_eq!(run1.key, key);
         assert_eq!(task_row(&pool, id).await?.started_at, Some(run1.started_at));
-        finish_by_key_for_run(&pool, key, run1.started_at, None)
+        finish_by_key_for_run(&pool, key, run1.started_at, None, test_next_run)
             .await?
             .ok_or("missing run 1")?;
         let StartTaskRunResult::Started(run2) = start_returning_run(&pool, id).await? else {
@@ -1288,22 +906,33 @@ mod tests {
         assert_eq!(run2.key, key);
         assert!(run2.started_at > run1.started_at);
         assert!(
-            finish_by_key_for_run(&pool, key, run1.started_at, None)
+            finish_by_key_for_run(&pool, key, run1.started_at, None, test_next_run)
                 .await?
                 .is_none()
         );
         assert!(
-            finish_cancelled_by_key_for_run(&pool, key, run1.started_at, Some("stale"))
-                .await?
-                .is_none()
+            finish_cancelled_by_key_for_run(
+                &pool,
+                key,
+                run1.started_at,
+                Some("stale"),
+                test_next_run,
+            )
+            .await?
+            .is_none()
         );
         let row = task_row(&pool, id).await?;
         assert_eq!(row.state, "Running");
         assert_eq!(row.started_at, Some(run2.started_at));
-        let completion =
-            finish_cancelled_by_key_for_run(&pool, key, run2.started_at, Some("current"))
-                .await?
-                .ok_or("missing run 2 cancellation")?;
+        let completion = finish_cancelled_by_key_for_run(
+            &pool,
+            key,
+            run2.started_at,
+            Some("current"),
+            test_next_run,
+        )
+        .await?
+        .ok_or("missing run 2 cancellation")?;
         assert_eq!(completion.status, TaskCompletionStatus::Cancelled);
         assert_eq!(completion.error_message.as_deref(), Some("current"));
         assert_idle(&task_row(&pool, id).await?);
@@ -1322,15 +951,15 @@ mod tests {
             return Err("third run did not start".into());
         };
         assert_eq!(run3.started_at, future + Duration::microseconds(1));
-        finish_by_key(&pool, key, None)
+        finish_task(&pool, key, None, false, test_next_run)
             .await?
             .ok_or("missing run 3")?;
 
         // The last row inserted is due first. Equal deadlines use the task ID.
         let due = "2000-01-01T00:00:00Z".parse::<DateTime<Utc>>()?;
-        assert!(set_schedule(&pool, id, no_triggers(), Some(due)).await?);
-        let other = insert_task(&pool, no_triggers(), Some(due)).await?;
-        let first = insert_task(&pool, no_triggers(), Some(due - Duration::minutes(1))).await?;
+        assert!(set_schedule(&pool, id, empty_schedule(), Some(due)).await?);
+        let other = insert_task(&pool, empty_schedule(), Some(due)).await?;
+        let first = insert_task(&pool, empty_schedule(), Some(due - Duration::minutes(1))).await?;
         let mut tied = [(id, key), other];
         tied.sort_by_key(|&(id, _)| id);
         let tx = crate::begin_tx(&pool).await?;
@@ -1355,7 +984,7 @@ mod tests {
         let _guard = TASK_TESTS.read().await;
         let pool = crate::pool::migrated_test_pool(4).await?;
         let future = truncate_to_micros(Utc::now() + Duration::hours(1));
-        let (id, key) = insert_task(&pool, hourly_triggers(), Some(future)).await?;
+        let (id, key) = insert_task(&pool, test_schedule_hours(1), Some(future)).await?;
         assert_started(&pool, id, key).await?;
         assert!(matches!(
             start_returning_key(&pool, id).await?,
@@ -1371,16 +1000,17 @@ mod tests {
         assert!(running.started_at.is_some());
 
         let tx_lock = crate::begin_tx(&pool).await?;
-        let updated_triggers = interval_triggers(4 * TICKS_PER_HOUR);
+        let updated_triggers = test_schedule_hours(4);
         ScheduledTasks::update_many()
             .col_expr(Column::Triggers, Expr::val(updated_triggers.clone()))
             .filter(Column::Id.eq(id))
             .exec(tx_lock.conn())
             .await?;
         let pool_clone = pool.clone();
-        let mut handle = tokio::spawn(async move {
-            finish_task(&pool_clone, key, None, false, next_run_after).await
-        });
+        let mut handle =
+            tokio::spawn(
+                async move { finish_task(&pool_clone, key, None, false, test_next_run).await },
+            );
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(80), &mut handle)
                 .await
@@ -1399,7 +1029,7 @@ mod tests {
 
         let row = task_row(&pool, id).await?;
         assert_eq!(row.triggers, updated_triggers);
-        let result = assert_finished(&row, "Completed", next_run_after)?;
+        let result = assert_finished(&row, "Completed", test_next_run)?;
         assert!(result.get("ErrorMessage").is_none());
         delete_tasks(&pool, &[id]).await
     }
@@ -1409,7 +1039,7 @@ mod tests {
     async fn request_cancel_returning_run_identifies_first_and_repeated_stops() -> TestResult {
         let _guard = TASK_TESTS.read().await;
         let pool = crate::pool::migrated_test_pool(4).await?;
-        let (id, key) = insert_task(&pool, no_triggers(), None).await?;
+        let (id, key) = insert_task(&pool, empty_schedule(), None).await?;
         assert_eq!(
             request_cancel_returning_run(&pool, unique("missing")).await?,
             CancelTaskRunResult::NotFound
@@ -1443,7 +1073,7 @@ mod tests {
     async fn forced_shutdown_settlement_preserves_error_over_late_cancelling_state() -> TestResult {
         let _guard = TASK_TESTS.read().await;
         let pool = crate::pool::migrated_test_pool(4).await?;
-        let (id, key) = insert_task(&pool, hourly_triggers(), None).await?;
+        let (id, key) = insert_task(&pool, test_schedule_hours(1), None).await?;
         for error in [Some("SERVER_SHUTDOWN: stopping"), None] {
             assert_started(&pool, id, key).await?;
             let CancelTaskRunResult::CancelRequested(run) =
@@ -1452,13 +1082,14 @@ mod tests {
                 return Err("task cancellation was not recorded".into());
             };
             assert_eq!(task_row(&pool, id).await?.state, "Cancelling");
-            let completion = finish_cancelled_by_key_for_run(&pool, key, run.started_at, error)
-                .await?
-                .ok_or("missing cancellation")?;
+            let completion =
+                finish_cancelled_by_key_for_run(&pool, key, run.started_at, error, test_next_run)
+                    .await?
+                    .ok_or("missing cancellation")?;
             assert_eq!(completion.status, TaskCompletionStatus::Cancelled);
             assert_eq!(completion.error_message.as_deref(), error);
             let row = task_row(&pool, id).await?;
-            let result = assert_finished(&row, "Cancelled", next_run_after)?;
+            let result = assert_finished(&row, "Cancelled", test_next_run)?;
             assert_eq!(result["StartTimeUtc"], json!(run.started_at));
             match error {
                 Some(message) => assert_eq!(result["ErrorMessage"], message),
@@ -1473,7 +1104,7 @@ mod tests {
     async fn worker_unavailable_settlement_preserves_a_committed_user_stop() -> TestResult {
         let _guard = TASK_TESTS.read().await;
         let pool = crate::pool::migrated_test_pool(4).await?;
-        let (id, key) = insert_task(&pool, hourly_triggers(), None).await?;
+        let (id, key) = insert_task(&pool, test_schedule_hours(1), None).await?;
         let unavailable = "Scheduled task worker is unavailable";
         for (state, expected) in [("Running", Some(unavailable)), ("Cancelling", None)] {
             let StartTaskRunResult::Started(run) = start_returning_run(&pool, id).await? else {
@@ -1491,13 +1122,14 @@ mod tests {
                 key,
                 run.started_at,
                 Some(unavailable),
+                test_next_run,
             )
             .await?
             .ok_or("missing cancellation")?;
             assert_eq!(completion.status, TaskCompletionStatus::Cancelled);
             assert_eq!(completion.error_message.as_deref(), expected);
             let row = task_row(&pool, id).await?;
-            let result = assert_finished(&row, "Cancelled", next_run_after)?;
+            let result = assert_finished(&row, "Cancelled", test_next_run)?;
             assert_eq!(result["StartTimeUtc"], json!(run.started_at));
             match expected {
                 Some(message) => assert_eq!(result["ErrorMessage"], message),
@@ -1512,7 +1144,7 @@ mod tests {
     async fn task_finish_observes_cancelling_before_worker_error() -> TestResult {
         let _guard = TASK_TESTS.read().await;
         let pool = crate::pool::migrated_test_pool(4).await?;
-        let triggers = interval_triggers(2 * TICKS_PER_HOUR);
+        let triggers = test_schedule_hours(2);
         let (id, key) = insert_task(&pool, triggers.clone(), None).await?;
         assert_started(&pool, id, key).await?;
         assert!(matches!(
@@ -1524,7 +1156,7 @@ mod tests {
             key,
             Some("worker failed unexpectedly"),
             false,
-            next_run_after,
+            test_next_run,
         )
         .await?
         .ok_or("missing user cancellation")?;
@@ -1532,18 +1164,18 @@ mod tests {
         assert_eq!(completion.error_message, None);
         let row = task_row(&pool, id).await?;
         assert_eq!(row.triggers, triggers);
-        let result = assert_finished(&row, "Cancelled", next_run_after)?;
+        let result = assert_finished(&row, "Cancelled", test_next_run)?;
         assert!(result.get("ErrorMessage").is_none());
 
         assert_started(&pool, id, key).await?;
         let shutdown = "SERVER_SHUTDOWN: stopping";
-        let completion = finish_task(&pool, key, Some(shutdown), true, next_run_after)
+        let completion = finish_task(&pool, key, Some(shutdown), true, test_next_run)
             .await?
             .ok_or("missing shutdown cancellation")?;
         assert_eq!(completion.status, TaskCompletionStatus::Cancelled);
         assert_eq!(completion.error_message.as_deref(), Some(shutdown));
         let row = task_row(&pool, id).await?;
-        let result = assert_finished(&row, "Cancelled", next_run_after)?;
+        let result = assert_finished(&row, "Cancelled", test_next_run)?;
         assert_eq!(result["ErrorMessage"], shutdown);
         delete_tasks(&pool, &[id]).await
     }
@@ -1553,10 +1185,10 @@ mod tests {
     async fn task_replace_matching_schedule_preserves_custom_and_running_next() -> TestResult {
         let _guard = TASK_TESTS.read().await;
         let pool = crate::pool::migrated_test_pool(4).await?;
-        let (id, _) = insert_task(&pool, no_triggers(), None).await?;
-        let custom = interval_triggers(3 * TICKS_PER_HOUR);
-        let hourly = hourly_triggers();
-        let daily = daily_triggers();
+        let (id, _) = insert_task(&pool, empty_schedule(), None).await?;
+        let custom = test_schedule_hours(3);
+        let hourly = test_schedule_hours(1);
+        let daily = test_schedule_hours(24);
         let now = truncate_to_micros(Utc::now());
         let custom_next = Some(now + Duration::hours(3));
         let daily_next = Some(now + Duration::days(1));
@@ -1585,7 +1217,7 @@ mod tests {
         let hourly_next = Some(now + Duration::hours(1));
         assert!(replace_matching_schedule_tx(&tx, id, &daily, &hourly, hourly_next, true).await?);
         check_schedule(&hourly, daily_next).await?;
-        let disabled = no_triggers();
+        let disabled = empty_schedule();
         assert!(replace_matching_schedule_tx(&tx, id, &hourly, &disabled, None, false).await?);
         check_schedule(&disabled, None).await?;
         tx.commit().await?;
@@ -1596,7 +1228,7 @@ mod tests {
     #[ignore = "requires disposable PostgreSQL 18"]
     async fn task_startup_recovery_and_initial_run_callbacks() -> TestResult {
         fn custom_next(triggers: &Value, end: DateTime<Utc>) -> Option<DateTime<Utc>> {
-            next_run_after(triggers, end + Duration::minutes(17))
+            test_next_run(triggers, end + Duration::minutes(17))
         }
 
         fn custom_initial(task: &ScheduledTaskRow, _now: DateTime<Utc>) -> Option<DateTime<Utc>> {
@@ -1606,10 +1238,11 @@ mod tests {
         let _guard = TASK_TESTS.write().await;
         let pool = crate::pool::migrated_test_pool(4).await?;
         let initial = truncate_to_micros(Utc::now() + Duration::hours(7));
-        let mut triggers = hourly_triggers();
+        let mut triggers = test_schedule_hours(1);
         triggers[0]["TestInitialRunUtc"] = json!(initial);
         let (running, running_key) = insert_task(&pool, triggers.clone(), None).await?;
-        let (cancelling, cancelling_key) = insert_task(&pool, daily_triggers(), None).await?;
+        let (cancelling, cancelling_key) =
+            insert_task(&pool, test_schedule_hours(24), None).await?;
         assert_started(&pool, running, running_key).await?;
         assert_started(&pool, cancelling, cancelling_key).await?;
         assert!(matches!(
@@ -1643,150 +1276,5 @@ mod tests {
         assert_eq!(after.current_progress, before.current_progress);
         assert_eq!(after.last_execution_result, before.last_execution_result);
         delete_tasks(&pool, &[running, cancelling, idle]).await
-    }
-
-    #[test]
-    fn accepts_empty_or_interval_triggers() {
-        assert!(validate_triggers(&json!([])).is_ok());
-        assert!(validate_triggers(&interval_triggers(100)).is_ok());
-    }
-
-    #[test]
-    fn accepts_the_schedulable_trigger_shapes_used_by_emby() {
-        assert!(validate_triggers(&json!([{"Type": "StartupTrigger"}])).is_ok());
-        assert!(
-            validate_triggers(&json!([
-                {"Type": "DailyTrigger", "TimeOfDayTicks": 72_000_000_000i64}
-            ]))
-            .is_ok()
-        );
-        assert!(
-            validate_triggers(&json!([
-                {
-                    "Type": "WeeklyTrigger",
-                    "TimeOfDayTicks": 108_000_000_000i64,
-                    "DayOfWeek": "Sunday"
-                }
-            ]))
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_trigger_shapes() {
-        assert!(validate_triggers(&json!({})).is_err());
-        assert!(validate_triggers(&json!([{"Type": "DailyTrigger"}])).is_err());
-        assert!(
-            validate_triggers(&json!([{"Type": "IntervalTrigger", "IntervalTicks": 0}])).is_err()
-        );
-        assert!(
-            validate_triggers(&json!([
-                {"Type": "DailyTrigger", "TimeOfDayTicks": 0, "MaxRuntimeTicks": 0}
-            ]))
-            .is_err()
-        );
-        assert!(
-            validate_triggers(&json!([
-                {"Type": "DailyTrigger", "TimeOfDayTicks": 0, "MaxRuntimeTicks": "one hour"}
-            ]))
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn accepts_emby_task_time_limits() {
-        assert!(
-            validate_triggers(&json!([{
-                "Type": "DailyTrigger",
-                "TimeOfDayTicks": 72_000_000_000i64,
-                "MaxRuntimeTicks": 144_000_000_000i64,
-            }]))
-            .is_ok()
-        );
-        assert!(
-            validate_triggers(&json!([
-                {"Type": "DailyTrigger", "TimeOfDayTicks": 0, "MaxRuntimeTicks": null}
-            ]))
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn builtin_media_tasks_are_disabled_by_default_and_localized() {
-        let marker = BUILTIN_TASKS
-            .iter()
-            .find(|task| task.key == INTRO_MARKERS_TASK_KEY)
-            .expect("marker task exists");
-        let refresh = BUILTIN_TASKS
-            .iter()
-            .find(|task| task.key == REFRESH_LIBRARY_TASK_KEY)
-            .expect("library refresh task exists");
-        let previews = BUILTIN_TASKS
-            .iter()
-            .find(|task| task.key == REFRESH_CHAPTER_IMAGES_TASK_KEY)
-            .expect("preview task exists");
-
-        assert_eq!(marker.name, "检测剧集片头片尾");
-        assert_eq!(refresh.name, "扫描媒体库");
-        assert_eq!(previews.name, "提取视频预览缩略图");
-        assert_eq!(builtin_task_triggers(marker), json!([]));
-        assert_eq!(builtin_task_triggers(refresh), json!([]));
-        assert_eq!(builtin_task_triggers(previews), json!([]));
-
-        let external_lists = BUILTIN_TASKS
-            .iter()
-            .find(|task| task.key == REFRESH_EXTERNAL_LISTS_TASK_KEY)
-            .expect("external list sync task exists");
-        assert_eq!(external_lists.name, "同步外部榜单");
-        assert_eq!(external_lists.category, "媒体库");
-        assert_eq!(
-            builtin_task_triggers(external_lists),
-            interval_triggers(TICKS_PER_HOUR)
-        );
-
-        let library_covers = BUILTIN_TASKS
-            .iter()
-            .find(|task| task.key == REFRESH_LIBRARY_COVERS_TASK_KEY)
-            .expect("library covers refresh task exists");
-        assert_eq!(library_covers.name, "刷新媒体库与合集封面");
-        assert_eq!(library_covers.category, "媒体库");
-        assert_eq!(builtin_task_triggers(library_covers), json!([]));
-    }
-
-    #[test]
-    fn enabled_filter_does_not_treat_missing_triggers_as_disabled() {
-        assert!(is_enabled_filter_includes_builtin_tasks(None));
-        assert!(is_enabled_filter_includes_builtin_tasks(Some(true)));
-        assert!(!is_enabled_filter_includes_builtin_tasks(Some(false)));
-    }
-
-    #[test]
-    fn computes_daily_weekly_and_interval_next_runs() {
-        let from = "2026-07-29T01:30:00Z"
-            .parse::<DateTime<Utc>>()
-            .expect("valid test timestamp");
-        let daily = next_run_after(
-            &json!([{"Type": "DailyTrigger", "TimeOfDayTicks": 72_000_000_000i64}]),
-            from,
-        )
-        .expect("daily trigger has a next run");
-        assert_eq!(daily.to_rfc3339(), "2026-07-29T02:00:00+00:00");
-
-        let weekly = next_run_after(
-            &json!([
-                {
-                    "Type": "WeeklyTrigger",
-                    "TimeOfDayTicks": 108_000_000_000i64,
-                    "DayOfWeek": "Sunday"
-                }
-            ]),
-            from,
-        )
-        .expect("weekly trigger has a next run");
-        assert_eq!(weekly.to_rfc3339(), "2026-08-02T03:00:00+00:00");
-
-        let startup_only = json!([{"Type": "StartupTrigger"}]);
-        assert!(has_startup_trigger(&startup_only));
-        assert_eq!(next_run_after(&startup_only, from), None);
     }
 }

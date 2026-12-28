@@ -12,7 +12,9 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from collections.abc import Iterable
 from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
 
 GUARD_SCRIPT = pathlib.Path(__file__).resolve().with_name("check-arch-boundaries.py")
 APP = "crates/emby-app"
@@ -53,6 +55,30 @@ W0_PRODUCTION_EDGES = {
 }
 PG18_LEDGER = "scripts/b15-pg18-tests.json"
 CI_WORKFLOW = ".github/workflows/ci.yml"
+RELEASE_WORKFLOW = ".github/workflows/release.yml"
+MEDIA = "crates/emby-media"
+SERVER = "crates/emby-server"
+FFMPEG_BINDINGS = """[dependencies.ffmpeg-sys-next]
+version = "9.0.0"
+optional = true
+default-features = false
+features = ["avcodec", "avformat"]"""
+MEDIA_PROBE = f"""{FFMPEG_BINDINGS}
+
+[features]
+default = []
+native-probe = ["dep:ffmpeg-sys-next"]
+ffmpeg-static = ["native-probe", "ffmpeg-sys-next/static"]"""
+SERVER_TARGETS = """[lib]
+name = "linlang_server"
+path = "src/lib.rs"
+[[bin]]
+name = "linlang-server"
+path = "src/main.rs"
+[features]
+default = ["native-probe"]
+native-probe = ["emby-media/native-probe"]
+ffmpeg-static = ["native-probe", "emby-media/ffmpeg-static"]"""
 SERVER_TESTS = "crates/emby-server/src/tests.rs"
 SCANNER_SERVICE = "crates/emby-server/src/scanner_service.rs"
 APP_PG18_TESTS = f"{APP}/src/tasks/pg18.rs"
@@ -92,6 +118,12 @@ W0_SERVER_ORIGINS = (
     "small_empty_mount_requires_explicit_mass_delete_override",
     "watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only",
 )
+
+
+W1_SERVER_ORIGINS = tuple(name for name in W0_SERVER_ORIGINS if name not in W1_MIGRATION_ORIGINS)
+W1_APP_NAMES = (*W1_MIGRATION_ORIGINS, "full_fs_queue_does_not_block_dispatch")
+W1_APP_TESTS = {f"tasks::pg18::{name}" for name in W1_APP_NAMES}
+RETAINED_ORIGIN = "graceful_shutdown_flushes_buffered_playback_progress_and_activity"
 
 
 def pg18_test(name: str) -> str:
@@ -158,7 +190,7 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         self.assertEqual(output.count(f": {rule}: "), 1, output)
 
     def write_b15_workspace(self, *, baseline: bool = False) -> None:
-        """Opt into the complete W0 graph without changing the minimal legacy fixture."""
+        """Opt into the complete workspace without changing the minimal legacy fixture."""
         members = {name: f"crates/{name}" for name in W0_DEPENDENCIES}
         members["linlang-server"] = "crates/emby-server"
         members["emby-integration-tests"] = "tests"
@@ -175,6 +207,12 @@ members = {json.dumps(list(members.values()))}
             for target in targets:
                 path = pathlib.Path(os.path.relpath(members[target], member)).as_posix()
                 manifest.append(f'{target} = {{ path = "{path}" }}')
+            if name == "emby-media":
+                manifest.append(MEDIA_PROBE)
+            if name == "linlang-server":
+                manifest.append(SERVER_TARGETS)
+                self.write(f"{member}/src/lib.rs", "pub mod wiring;")
+                self.write(f"{member}/src/wiring.rs", "pub fn build_task_wiring() {}")
             self.write(f"{member}/Cargo.toml", "\n".join(manifest))
             if name == "linlang-server":
                 self.write(f"{member}/src/main.rs", "fn main() {}")
@@ -275,7 +313,8 @@ jobs:
         self.append_fixture("crates/emby-server/src/main.rs", """mod scanner_service;
 #[cfg(test)]
 mod tests;""")
-        self.write(SERVER_TESTS, "\n\n".join(pg18_test(name) for name in W0_SERVER_ORIGINS))
+        self.write(f"{APP}/src/lib.rs", "mod tasks;")
+        self.write(f"{APP}/src/tasks/mod.rs", "#[cfg(test)]\nmod pg18;")
         scanner_tests = "\n\n".join(f"""    #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL 18 test database"]
     async fn {name}() {{
@@ -301,41 +340,40 @@ mod tests;""")
                 })
         ledger = {
             "schema_version": 1,
-            "wave": "W0",
+            "wave": "W1",
             "origin_counts": {SCANNER_SERVICE: 2, SERVER_TESTS: 26},
+            "additional_tests": [],
             "ci_groups": {
                 "server": {
                     "package": "linlang-server", "database": "linlang_ci_server_test",
                     "filter": None, "environment": "TEST_DATABASE_URL",
                 },
+                "app": {
+                    "package": "emby-app", "database": "linlang_ci_app_test",
+                    "filter": "tasks::pg18::", "environment": "TEST_DATABASE_URL",
+                },
             },
             "w1_migration_origins": list(W1_MIGRATION_ORIGINS),
             "tests": tests,
         }
-        self.write_pg18_config(ledger)
+        for test in tests:
+            name = test["origin_test"]
+            if name in W1_MIGRATION_ORIGINS:
+                names = [name]
+                if name == W1_MIGRATION_ORIGINS[0]:
+                    names.append(W1_APP_NAMES[-1])
+                self.set_app_destinations(test, *names)
+        self.write_w1_pg18_destinations(ledger)
         return ledger
 
-    def move_startup_to_app(self, ledger: dict, *names: str) -> dict:
-        server = (self.root / SERVER_TESTS).read_text(encoding="utf-8")
-        self.write(SERVER_TESTS, server.replace(pg18_test(STARTUP_ORIGIN), ""))
-        self.append_fixture(f"{APP}/src/lib.rs", "mod tasks;")
-        self.write(f"{APP}/src/tasks/mod.rs", "#[cfg(test)]\nmod pg18;")
-        self.write(APP_PG18_TESTS, "\n\n".join(pg18_test(name) for name in names))
-        entry = next(test for test in ledger["tests"] if test["origin_test"] == STARTUP_ORIGIN)
+    def set_app_destinations(self, entry: dict, *names: str) -> None:
         entry["destinations"] = [
             {"package": "emby-app", "test": f"tasks::pg18::{name}", "ci_group": "app"}
             for name in names
         ]
-        ledger["ci_groups"]["app"] = {
-            "package": "emby-app", "database": "linlang_ci_app_test",
-            "filter": "tasks::pg18::", "environment": "TEST_DATABASE_URL",
-        }
-        self.write_pg18_config(ledger)
-        return entry
 
     def write_additional_pg18_test(self) -> dict:
         ledger = self.write_pg18_workspace()
-        self.move_startup_to_app(ledger, STARTUP_ORIGIN)
         self.append_fixture(APP_PG18_TESTS, pg18_test("late_registration"))
         ledger["additional_tests"] = [{
             "package": "emby-app", "test": "tasks::pg18::late_registration", "ci_group": "app",
@@ -393,6 +431,622 @@ mod tests {
         let _ = std::env::var("CLOUDDRIVE_LIVE_URL");
     }
 }""")
+
+    def assert_w1_rejected(self, path: str) -> None:
+        """Require a diagnostic on the offending input, even in a multi-file fixture."""
+        output = self.b15_failure()
+        self.assertRegex(output, rf"(?m)^{re.escape(path)}:\d+: \S+: ")
+
+    def assert_forbidden_rust(self, path: str, snippets: Iterable[str]) -> None:
+        self.write(path, "")
+        self.assert_clean()
+        for source in snippets:
+            with self.subTest(path=path, source=source):
+                self.write(path, source)
+                self.assert_w1_rejected(path)
+        self.write(path, "")
+
+    def check_isolated_manifest(self, crate: str) -> None:
+        # Exercise the per-crate rules independently. The full B-15 graph already
+        # rejects these edges and would hide omissions in the manifest checks.
+        self.write_b15_workspace()
+        path = f"crates/{crate}/Cargo.toml"
+        original = (self.root / path).read_text(encoding="utf-8")
+        package = original.removesuffix("[dependencies]\n")
+        line = package.count("\n") + 2
+        targets = [name for name in W0_DEPENDENCIES if name != crate]
+        targets.append("emby-integration-tests")
+        for index, target in enumerate(targets):
+            self.append_fixture(
+                "Cargo.toml", f'shared{index} = {{ package = "{target}", version = "0.1.0" }}'
+            )
+        self.assertEqual(list(self.guard.manifest_violations(self.root)), [])
+
+        for index, target in enumerate(targets):
+            directory = {"linlang-server": SERVER, "emby-integration-tests": "tests"}.get(
+                target, f"crates/{target}"
+            )
+            relative = pathlib.Path(os.path.relpath(directory, f"crates/{crate}")).as_posix()
+            direct = f'{target} = {{ path = "{relative}" }}'
+            alias = f'bridge = {{ package = "{target}", version = "0.1.0" }}'
+            for table, declaration in (
+                ("dependencies", direct),
+                ("dev-dependencies", direct),
+                ("build-dependencies", direct),
+                ("target.'cfg(unix)'.dependencies", direct),
+                ("target.'cfg(unix)'.dev-dependencies", alias),
+                ("target.'cfg(unix)'.build-dependencies", alias),
+                ("dependencies", alias),
+                ("dependencies", f'{target} = {{ version = "0.1.0", optional = true }}'),
+                ("dependencies", f"shared{index}.workspace = true"),
+            ):
+                with self.subTest(crate=crate, table=table, dependency=declaration):
+                    self.write(path, f"{package}[{table}]\n{declaration}")
+                    errors = list(self.guard.manifest_violations(self.root))
+                    self.assertTrue(
+                        any(file == self.root / path and number == line and target in message
+                            for file, number, _, message in errors),
+                        f"Expected a manifest violation for {crate} -> {target}, got {errors}",
+                    )
+        self.write(path, original)
+
+    def test_w1_cover_render_rejects_every_workspace_dependency(self) -> None:
+        self.check_isolated_manifest("emby-cover-render")
+        self.write_b15_baseline()
+        src = "crates/emby-cover-render/src"
+        self.write(f"{src}/lib.rs", "mod fonts;")
+        self.assert_forbidden_rust(f"{src}/fonts.rs", (
+            'const KEY: &str = "LINLANG_FONTS_DIR";',
+            'const ROOT: &str = "/usr/share/fonts";',
+            'fn find() { let _ = fontconfig::Fontconfig::new(); }',
+            "use fontdb as db;",
+            'fn load() { let _ = std::fs::read("a.ttf"); }',
+            'async fn load() { let _ = tokio::fs::read("a.ttf").await; }',
+            "use std::fs as disk;",
+            "pub use std::fs;",
+            "use std::{fs as disk, io};",
+            'fn load() { let _ = File::open("a.ttf"); }',
+            'fn load() { let _ = read_dir("."); }',
+            'fn get() { let _ = std::env::var("HOME"); }',
+            "use std::env as e;",
+            "pub use std::env::var;",
+            'fn get() { let _ = std::env::var_os("HOME"); }',
+        ))
+
+    def test_w1_clouddrive_rejects_dto_through_alias_and_dev_dependencies(self) -> None:
+        self.check_isolated_manifest("emby-clouddrive")
+
+    def test_w1_db_rejects_app_state_and_filesystem_events(self) -> None:
+        src = "crates/emby-db/src"
+        self.write(f"{src}/lib.rs", "mod pool;\nmod repo;")
+        self.write(f"{src}/repo/mod.rs", "mod tasks;")
+        self.assert_forbidden_rust(f"{src}/pool.rs", (
+            "use emby_core::state::{AppState as Shared, FsEvent as Event};",
+            "pub use emby_core::state::{AppState, FsEventKind};",
+            "use emby_core::state as st; fn f(_: &st::AppState) {}",
+            "use emby_core::state::{FsEvent as Event};",
+            "pub use emby_core::state::FsEventKind;",
+            "fn f(_: &AppState) {}",
+            "fn f(_: FsEvent) {}",
+            "fn f(_: FsEventKind) {}",
+            "fn f(_: &emby_core::state::AppState) {}",
+            "fn f(_: emby_core::state::FsEvent) {}",
+            "fn f(_: emby_core::state::FsEventKind) {}",
+            "#[cfg(test)] mod tests { use emby_core::state::AppState; }",
+        ))
+        self.assert_forbidden_rust(f"{src}/repo/tasks.rs", (
+            "const BUILTIN_TASKS: &[TaskDefinition] = &[];",
+            "fn ensure_builtin_tasks() {}",
+            "fn sync_catch_up_default_trigger() {}",
+            "fn sync_catch_up_default_trigger_tx() {}",
+            'const TITLE: &str = "扫描媒体库";',
+            'const TRIGGER: &str = "DailyTrigger";',
+            'const TRIGGER: &str = "WeeklyTrigger";',
+            'const TRIGGER: &str = "IntervalTrigger";',
+            'fn time(t: Value) { let _ = t["TimeOfDayTicks"]; }',
+            'fn day(t: Value) { let _ = t["DayOfWeek"]; }',
+            "fn next_run_after() {}",
+            "use chrono::Datelike;",
+            "use chrono::{Timelike as Time};",
+            "use tokio::sync::mpsc as queue;",
+            "fn f(_: mpsc::Sender<Job>) {}",
+            "fn f(tx: Tx) { let _ = tx.try_send(job); }",
+            "async fn f(tx: Tx) { let _ = tx.reserve_owned().await; }",
+            "fn f(fs_event_tx: Tx) {}",
+            "fn f(_: TaskCommand) {}",
+        ))
+
+    def test_w1_scanner_and_core_reject_scheduled_task_event(self) -> None:
+        for crate, root, module in (
+            ("emby-core", "lib", "events"),
+            ("emby-scanner", "lib", "watcher"),
+            ("emby-server", "main", "scanner_service"),
+        ):
+            src = f"crates/{crate}/src"
+            path = f"{src}/{module}.rs"
+            for gate in ("", "#[cfg(test)]\n"):
+                with self.subTest(crate=crate, gate=gate):
+                    self.write(f"{src}/{root}.rs", f"{gate}mod {module};")
+                    self.assert_forbidden_rust(path, (
+                        "enum FsEventKind { RunScheduledTask(String) }",
+                        "fn f(e: Event) { match e { RunScheduledTask(_) => (), _ => () } }",
+                        "use emby_core::state::FsEventKind::RunScheduledTask as TaskEvt;",
+                        "pub use emby_core::state::FsEventKind::RunScheduledTask;",
+                        "fn f() { let _ = FsEventKind::RunScheduledTask(key); }",
+                        "#[cfg(test)] fn f() { let _ = Event::RunScheduledTask(key); }",
+                    ))
+
+    def test_w1_task_queue_rejects_filesystem_sender(self) -> None:
+        tasks = f"{APP}/src/tasks"
+        self.write(f"{APP}/src/lib.rs", "mod tasks;")
+        self.write(f"{tasks}/mod.rs", "mod service;\n#[cfg(test)]\nmod pg18;")
+        fill = "fn fill(state: &AppState) { let _ = state.fs_event_tx.try_send(event); }"
+        self.write(APP_PG18_TESTS, "use emby_core::state::{FsEvent, FsEventKind};\n" + fill)
+        self.write(f"{tasks}/service.rs", "fn dispatch(tx: Tx) { let _ = tx.try_send(cmd); }")
+        self.assert_clean()
+
+        snippets = (
+            fill,
+            "fn f(state: AppState) { let AppState { fs_event_tx, .. } = state; }",
+            "struct Queue { fs_event_tx: Tx }",
+            "fn f(fs_event_tx: Tx) { enqueue(fs_event_tx); }",
+            "fn f(state: &AppState) { enqueue(&state.fs_event_tx); }",
+            "fn fs_event_tx() -> Tx { todo!() }",
+            "fn f(_: FsEvent) {}",
+            "fn f(_: emby_core::state::FsEventKind) {}",
+            "use emby_core::state::{FsEvent as Event};",
+            "pub use emby_core::state::{FsEventKind as Kind};",
+        )
+        gates = ("", "#[cfg(not(test))]\n", "#[cfg(any(test, unix))]\n")
+        self.assert_forbidden_rust(
+            f"{tasks}/service.rs", (gate + source for gate in gates for source in snippets)
+        )
+        # The pg18 filename alone must never exempt a production module.
+        for gate in gates:
+            with self.subTest(module="pg18", gate=gate):
+                self.write(f"{tasks}/mod.rs", f"{gate}mod pg18;")
+                self.assert_w1_rejected(APP_PG18_TESTS)
+
+    def assert_rejected_edits(self, path: str, edits: Iterable[tuple[str, str]]) -> None:
+        """Check independent changes against one known-good file."""
+        original = (self.root / path).read_text(encoding="utf-8")
+        self.assert_clean()
+        for before, after in edits:
+            with self.subTest(path=path, before=before, after=after):
+                self.assertEqual(original.count(before), 1, before)
+                changed = original.replace(before, after)
+                if path.endswith(".toml"):
+                    tomllib.loads(changed)
+                self.write(path, changed)
+                self.assert_w1_rejected(path)
+        (self.root / path).write_text(original, encoding="utf-8")
+
+    def write_media_manifest(self) -> None:
+        self.write(f"{MEDIA}/Cargo.toml", f"""[package]
+name = "emby-media"
+version = "0.1.0"
+
+{MEDIA_PROBE}""")
+
+    def test_w1_media_requires_optional_native_probe_feature(self) -> None:
+        self.write_media_manifest()
+        self.write("Cargo.toml", """[workspace.dependencies]
+bindings = { package = "ffmpeg-sys-next", version = "9.0.0" }
+player = { package = "emby-media", path = "crates/emby-media" }""")
+        path = f"{MEDIA}/Cargo.toml"
+        native = 'native-probe = ["dep:ffmpeg-sys-next"]'
+        static = 'ffmpeg-static = ["native-probe", "ffmpeg-sys-next/static"]'
+        self.assert_rejected_edits(path, (
+            ("optional = true", ""),
+            ("optional = true", "optional = false"),
+            (FFMPEG_BINDINGS, '[dependencies]\nffmpeg-sys-next = "9.0.0"'),
+            ("default = []", 'default = ["native-probe"]'),
+            ("default = []", 'default = ["ffmpeg-static"]'),
+            ("default = []", 'default = ["dep:ffmpeg-sys-next"]'),
+            ("default = []", 'default = ["other"]\nother = []'),
+            (native, ""),
+            (native, "native-probe = []"),
+            (static, ""),
+            (static, 'ffmpeg-static = ["ffmpeg-sys-next/static"]'),
+            (static, 'ffmpeg-static = ["native-probe"]'),
+        ))
+
+        # Leave the optional dependency intact so an extra non-optional entry
+        # cannot be caught merely by checking for a missing optional binding.
+        original = (self.root / path).read_text(encoding="utf-8")
+        for table in (
+            "dependencies", "dev-dependencies", "build-dependencies",
+            "target.'cfg(unix)'.dependencies",
+        ):
+            declarations = [
+                'sys = { package = "ffmpeg-sys-next", version = "9.0.0" }',
+                "bindings.workspace = true",
+            ]
+            if table != "dependencies":
+                declarations.append('ffmpeg-sys-next = "9.0.0"')
+            for declaration in declarations:
+                with self.subTest(table=table, dependency=declaration):
+                    source = original + f"\n[{table}]\n{declaration}"
+                    tomllib.loads(source)
+                    self.write(path, source)
+                    self.assert_w1_rejected(path)
+        self.write(path, original)
+
+        for crate in ("emby-app", "emby-api", "emby-core"):
+            path = f"crates/{crate}/Cargo.toml"
+            header = f'[package]\nname = "{crate}"\nversion = "0.1.0"\n[dependencies]\n'
+            self.write(path, header)
+            self.assert_clean()
+            for feature in ("native-probe", "ffmpeg-static"):
+                for dependency in (
+                    f'emby-media = {{ path = "../emby-media", features = ["{feature}"] }}',
+                    f'player = {{ workspace = true, features = ["{feature}"] }}',
+                    f'player.workspace = true\n[features]\nprobe = ["player/{feature}"]',
+                ):
+                    with self.subTest(crate=crate, dependency=dependency):
+                        self.write(path, header + dependency)
+                        self.assert_w1_rejected(path)
+            for dependency in ('ffmpeg-sys-next = "9.0.0"', "bindings.workspace = true"):
+                with self.subTest(crate=crate, dependency=dependency):
+                    self.write(path, header + dependency)
+                    self.assert_w1_rejected(path)
+            self.write(path, header)
+
+    def test_w1_native_ffi_requires_positive_feature_gate(self) -> None:
+        self.write_media_manifest()
+        src = f"{MEDIA}/src"
+        lib = f"{src}/lib.rs"
+        feature = 'feature = "native-probe"'
+        references = (
+            "fn probe(_: *mut ffmpeg_sys_next::AVFormatContext) {}",
+            "use ffmpeg_sys_next;",
+            "use ffmpeg_sys_next as ffi;",
+            "pub use ffmpeg_sys_next::AVCodec;",
+            "extern crate ffmpeg_sys_next;",
+            "extern crate ffmpeg_sys_next as ffi;",
+        )
+        for reference in references:
+            for cfg in (feature, f"all(unix, {feature})", f"all(test, {feature})"):
+                with self.subTest(allowed=cfg, reference=reference):
+                    self.write(lib, f"#[cfg({cfg})]\n{reference}")
+                    self.assert_clean()
+            for cfg in ("", f"not({feature})", f"any(test, {feature})", "test", f"any(unix, {feature})"):
+                with self.subTest(forbidden=cfg, reference=reference):
+                    gate = f"#[cfg({cfg})]\n" if cfg else ""
+                    self.write(lib, gate + reference)
+                    self.assert_w1_rejected(lib)
+
+        # A feature on one item does not guard its next sibling.
+        with self.subTest(case="ungated sibling"):
+            self.write(lib, f"#[cfg({feature})]\nmod enabled {{}}\nuse ffmpeg_sys_next;")
+            self.assert_w1_rejected(lib)
+
+        parent = f"#[cfg({feature})]\nmod native;"
+        native = f"{src}/native.rs"
+        nested = f"{src}/native/codec.rs"
+        self.write(lib, parent)
+        self.write(native, "mod codec;")
+        for reference in references:
+            with self.subTest(inherited=reference):
+                self.write(nested, reference)
+                self.assert_clean()
+        for cfg in ("", "#[cfg(test)]", f"#[cfg(any(unix, {feature}))]"):
+            with self.subTest(ungated_parent=cfg):
+                self.write(lib, f"{cfg}\nmod native;")
+                self.assert_w1_rejected(nested)
+
+        # Reach the same physical file through a second declaration. Try both
+        # orders so a traversal cannot trust only the first route it visits.
+        self.write(lib, parent)
+        self.write(nested, "")
+        self.write(native, "use ffmpeg_sys_next as ffi;")
+        self.write(f"{src}/fallback.rs", "")
+        self.assert_clean()
+        for other in (
+            '#[path = "native.rs"] mod fallback;',
+            '#[cfg_attr(not(feature = "native-probe"), path = "native.rs")] mod fallback;',
+        ):
+            for declarations in ((parent, other), (other, parent)):
+                with self.subTest(declarations=declarations):
+                    self.write(lib, "\n".join(declarations))
+                    self.assert_w1_rejected(native)
+
+    def test_w1_server_forwards_native_probe_and_static_linking(self) -> None:
+        self.write_media_manifest()
+        manifest = f"{SERVER}/Cargo.toml"
+        self.write(manifest, f"""[package]
+name = "linlang-server"
+version = "0.1.0"
+{SERVER_TARGETS}
+[dependencies]
+emby-media = {{ path = "../emby-media" }}""")
+        allocator = "#[global_allocator]\nstatic GLOBAL: std::alloc::System = std::alloc::System;"
+        conf = '#[unsafe(export_name = "malloc_conf")]\nstatic CONFIG: usize = 0;'
+        apple = '#[unsafe(export_name = "_rjem_malloc_conf")]\nstatic APPLE: usize = 0;'
+        self.write(f"{SERVER}/src/main.rs", f"""mod scanner_service;
+mod workers;
+{allocator}
+{conf}
+{apple}
+fn main() {{}}""")
+        self.write(SCANNER_SERVICE, "")
+        self.write(f"{SERVER}/src/workers.rs", "")
+        lib = f"{SERVER}/src/lib.rs"
+        wiring = f"{SERVER}/src/wiring.rs"
+        self.write(lib, "pub mod wiring;")
+        self.write(wiring, "pub fn build_task_wiring() {}")
+        static = 'ffmpeg-static = ["native-probe", "emby-media/ffmpeg-static"]'
+        self.assert_rejected_edits(manifest, (
+            ('default = ["native-probe"]', "default = []"),
+            ('native-probe = ["emby-media/native-probe"]', "native-probe = []"),
+            (static, 'ffmpeg-static = ["emby-media/ffmpeg-static"]'),
+            (static, 'ffmpeg-static = ["native-probe"]'),
+            ('path = "../emby-media"', 'path = "../emby-media", features = ["native-probe"]'),
+            ('path = "../emby-media"', 'path = "../emby-media", features = ["ffmpeg-static"]'),
+        ))
+        for path in (lib, wiring):
+            original = (self.root / path).read_text(encoding="utf-8")
+            for source in (
+                allocator, conf, apple,
+                "#[unsafe(no_mangle)] static malloc_conf: usize = 0;",
+                "#[unsafe(no_mangle)] static _rjem_malloc_conf: usize = 0;",
+                "pub mod scanner_service;",
+                "pub mod workers;",
+                "pub mod task_adapters;",
+                "pub use crate::scanner_service;",
+                "pub use crate::{workers as background};",
+            ):
+                with self.subTest(path=path, source=source):
+                    self.write(path, original + source)
+                    self.assert_w1_rejected(path)
+            self.write(path, original)
+
+    def write_w1_delivery(self) -> None:
+        self.write_b15_workspace(baseline=True)
+        for path in (DOCKERFILE, RELEASE_WORKFLOW):
+            self.write(path, (self.guard.ROOT / path).read_text(encoding="utf-8"))
+        self.write(CI_WORKFLOW, """on: [push, pull_request]
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: sudo apt-get install libavcodec-dev libavformat-dev libavutil-dev
+      - run: cargo test --workspace --locked
+  without-ffmpeg:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test standalone crates
+        run: |
+          cargo test -p emby-cover-render --locked
+          cargo test -p emby-media --no-default-features --locked""")
+        self.assert_clean()
+
+    def test_w1_docker_requires_both_server_targets(self) -> None:
+        self.write_w1_delivery()
+        original = (self.root / DOCKERFILE).read_text(encoding="utf-8")
+        for target in (
+            f"{SERVER}/src/lib.rs", f"{SERVER}/src/main.rs", "tests/integration.rs",
+            "crates/emby-cover-render/src/lib.rs",
+        ):
+            stubs = [line for line in original.splitlines(keepends=True) if f"> {target}" in line]
+            self.assertEqual(len(stubs), 1, target)
+            without = original.replace(stubs[0], "")
+            for case, source in (
+                ("missing", without),
+                ("late", without.replace("COPY . .", f'RUN echo "" > {target}\nCOPY . .')),
+            ):
+                with self.subTest(target=target, case=case):
+                    self.write(DOCKERFILE, source)
+                    output = self.b15_failure()
+                    self.assertIn(DOCKER_RULE, output)
+                    self.assertIn(target, output)
+
+    def test_w1_release_and_docker_builds_enable_native_probe(self) -> None:
+        self.write_w1_delivery()
+        flag = " --features native-probe"
+        for path, count in ((DOCKERFILE, 4), (RELEASE_WORKFLOW, 1)):
+            original = (self.root / path).read_text(encoding="utf-8")
+            # Keep all other invocations intact, including the same profile in
+            # the other Docker layer. One correct command cannot cover another.
+            builds = [line for line in original.splitlines() if "cargo build " in line]
+            self.assertEqual(len(builds), count, path)
+            self.assertEqual(sum("--release" in line for line in builds), 2 if count == 4 else 1)
+            for line in builds:
+                self.assertIn("--locked --package linlang-server --bin linlang-server", line)
+                self.assertIn(flag, line)
+            self.assert_rejected_edits(path, (
+                (line, line.replace(flag, replacement))
+                for line in builds for replacement in ("", " --no-default-features")
+            ))
+
+        self.assert_rejected_edits(DOCKERFILE, (
+            ("COPY . .", "COPY . .\nRUN cd /tmp/ffmpeg && ./configure --prefix=/opt/ffmpeg && make -j4"),
+            ("COPY . .", "COPY . .\nRUN make -C /tmp/FFmpeg install"),
+        ))
+        cover = "cargo test -p emby-cover-render --locked"
+        media = "cargo test -p emby-media --no-default-features --locked"
+        job = "  without-ffmpeg:\n"
+        step = "      - name: Test standalone crates\n"
+        workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
+        isolated = workflow[workflow.index(job):]
+        edits = [
+            (isolated, ""),
+            (job, job + "    if: github.event_name == 'push'\n"),
+            (step, step + "        if: false\n"),
+            (media, media.replace(" --no-default-features", "")),
+            (media, media + " --features native-probe"),
+            (media, "true\n  other:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: " + media),
+        ]
+        for command in (cover, media):
+            for replacement in ("true", f"echo '{command}'", command.replace(" --locked", "")):
+                edits.append((command, replacement))
+        for package in ("libavcodec-dev", "libavformat-dev", "libavutil-dev"):
+            edits.append((step, f"      - run: sudo apt-get install -y {package}\n{step}"))
+        for key in ("PKG_CONFIG_LIBDIR", "BINDGEN_EXTRA_CLANG_ARGS"):
+            edits.extend((
+                ("jobs:\n", f"env:\n  {key}: /opt/ffmpeg\njobs:\n"),
+                (job, job + f"    env:\n      {key}: /opt/ffmpeg\n"),
+                (step, step + f"        env:\n          {key}: /opt/ffmpeg\n"),
+            ))
+        self.assert_rejected_edits(CI_WORKFLOW, edits)
+
+    def write_w1_pg18_destinations(self, ledger: dict) -> None:
+        """Keep Rust registration, the ledger and CI in sync even for invalid migrations."""
+        destinations = [dest for test in ledger["tests"] for dest in test["destinations"]]
+        destinations.extend(ledger["additional_tests"])
+        for package, prefix, path in (
+            ("linlang-server", "tests::", SERVER_TESTS),
+            ("emby-app", "tasks::pg18::", APP_PG18_TESTS),
+        ):
+            self.write(path, "\n\n".join(
+                pg18_test(dest["test"].removeprefix(prefix)) for dest in destinations
+                if dest["package"] == package and dest["test"].startswith(prefix)
+            ))
+        self.write_pg18_config(ledger)
+
+    def check_w1_workspace_edges(self, snapshot: dict) -> None:
+        self.assertEqual(len(snapshot["production_packages"]), 11)
+        self.assertEqual(len(snapshot["production_edges"]), 31)
+        self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
+        integration = "emby-integration-tests"
+        self.assertCountEqual(snapshot["test_packages"][integration], W0_TEST_DEPENDENCIES)
+        for member, dependency in ((APP, "emby-cover-render"), ("tests", "linlang-server")):
+            path = self.root / member / "Cargo.toml"
+            original = path.read_text(encoding="utf-8")
+            missing = deepcopy(snapshot)
+            if member == APP:
+                missing["production_edges"].remove(["emby-app", dependency])
+            else:
+                missing["test_packages"][integration].remove(dependency)
+            with self.subTest(missing_baseline_edge=dependency):
+                self.write(B15_BASELINE, json.dumps(missing))
+                self.assert_w1_rejected(B15_BASELINE)
+            self.write(B15_BASELINE, json.dumps(snapshot))
+            with self.subTest(missing_manifest_edge=dependency):
+                lines = [line for line in original.splitlines() if not line.startswith(dependency + " =")]
+                self.write(f"{member}/Cargo.toml", "\n".join(lines))
+                self.b15_failure()
+            path.write_text(original, encoding="utf-8")
+
+    def test_w1_migrated_pg_tests_require_application_ci_filter(self) -> None:
+        ledger = self.write_pg18_workspace()
+        snapshot = json.loads((self.root / B15_BASELINE).read_text(encoding="utf-8"))
+        # Test the wave lock separately. Exercise the semantic checks with the
+        # writer's schema so a schema error cannot satisfy every negative case.
+        ledger["wave"] = snapshot["wave"]
+        with self.subTest(case="baseline writer"):
+            self.assertEqual(snapshot["wave"], "W1")
+
+        self.write(f"{APP}/src/lib.rs", "mod tasks;")
+        self.write(f"{APP}/src/tasks/mod.rs", "#[cfg(test)]\nmod pg18;")
+        ledger["ci_groups"]["app"] = {
+            "package": "emby-app", "database": "linlang_ci_app_test",
+            "filter": "tasks::pg18::", "environment": "TEST_DATABASE_URL",
+        }
+
+        def app_test(name: str) -> dict:
+            return {"package": "emby-app", "test": f"tasks::pg18::{name}", "ci_group": "app"}
+
+        origins = {entry["origin_test"]: i for i, entry in enumerate(ledger["tests"])}
+        migrated = [origins[name] for name in W1_MIGRATION_ORIGINS]
+        for name in W1_MIGRATION_ORIGINS:
+            ledger["tests"][origins[name]]["destinations"] = [app_test(name)]
+        split = migrated[0]
+        ledger["tests"][split]["destinations"].append(app_test("full_fs_queue_does_not_block_dispatch"))
+        ledger["additional_tests"] = [
+            dict(app_test("late_registration"), environment="TEST_DATABASE_URL", kind="pg18"),
+        ]
+        self.write_w1_pg18_destinations(ledger)
+        self.assertEqual(len(self.guard.collect_ignored_pg_tests(self.root, "linlang-server")), 24)
+        self.assertEqual(len(self.guard.collect_ignored_pg_tests(self.root, "emby-app")), 6)
+        self.assert_clean()
+        self.check_w1_workspace_edges(snapshot)
+
+        with self.subTest(case="downgrade ledger"):
+            self.write_pg18_config(dict(ledger, wave="W0"))
+            self.assert_pg18_violation()
+        self.write_pg18_config(ledger)
+        with self.subTest(case="downgrade baseline"):
+            self.write(B15_BASELINE, json.dumps(dict(snapshot, wave="W0")))
+            self.assert_w1_rejected(B15_BASELINE)
+        for section, key, wave in (
+            ("state_uses", "emby-app / tasks::service / db / AppState / db", "W2"),
+            ("route_edges", "items / images / load", "W3"),
+        ):
+            with self.subTest(residual=section):
+                changed = deepcopy(snapshot)
+                changed[section][key] = {"count": 1, "wave": wave}
+                self.write(B15_BASELINE, json.dumps(changed))
+                self.assert_clean()
+                changed[section][key]["wave"] = "W1"
+                self.write(B15_BASELINE, json.dumps(changed))
+                self.assert_w1_rejected(B15_BASELINE)
+        self.write(B15_BASELINE, json.dumps(snapshot))
+
+        # Swapping ownership preserves all counts, registered tests and filters.
+        retained = origins["graceful_shutdown_flushes_buffered_playback_progress_and_activity"]
+        for index in migrated:
+            with self.subTest(wrong_owner=ledger["tests"][index]["origin_test"]):
+                changed = deepcopy(ledger)
+                task, server = changed["tests"][index], changed["tests"][retained]
+                task["destinations"], server["destinations"] = server["destinations"], task["destinations"]
+                self.write_pg18_config(changed)
+                self.assert_pg18_violation()
+
+        with self.subTest(case="only four migrated destinations"):
+            changed = deepcopy(ledger)
+            extra = changed["tests"][split]["destinations"].pop()
+            changed["additional_tests"].append(dict(extra, environment="TEST_DATABASE_URL", kind="pg18"))
+            self.write_pg18_config(changed)
+            self.assert_pg18_violation()
+
+        for count in (23, 25):
+            with self.subTest(server_count=count):
+                changed = deepcopy(ledger)
+                entry = changed["tests"][retained]
+                if count == 23:
+                    entry["destinations"] = [app_test(entry["origin_test"])]
+                else:
+                    entry["destinations"].append({
+                        "package": "linlang-server", "test": "tests::extra_flush", "ci_group": "server",
+                    })
+                self.write_w1_pg18_destinations(changed)
+                self.assertEqual(len(self.guard.collect_ignored_pg_tests(self.root, "linlang-server")), count)
+                self.assert_pg18_violation()
+
+        self.write_w1_pg18_destinations(ledger)
+        workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
+        self.assert_clean()
+        for selector in (None, "", "tasks::", "tasks::pg18::startup"):
+            with self.subTest(ledger_and_ci_filter=selector):
+                changed = deepcopy(ledger)
+                changed["ci_groups"]["app"]["filter"] = selector
+                self.write_pg18_config(changed)
+                self.assert_pg18_violation()
+        with self.subTest(case="missing ledger filter"):
+            changed = deepcopy(ledger)
+            del changed["ci_groups"]["app"]["filter"]
+            self.write(PG18_LEDGER, json.dumps(changed))
+            self.write(CI_WORKFLOW, workflow)
+            self.assert_pg18_violation()
+
+        self.write_pg18_config(ledger)
+        command = "cargo test --package emby-app --locked tasks::pg18:: -- --ignored"
+        self.assertEqual(workflow.count(command), 1)
+        unfiltered = "cargo test -p emby-app -- --ignored"
+        for replacement in (
+            "true",
+            unfiltered,
+            command.replace("tasks::pg18::", "''"),
+            command.replace("tasks::pg18::", "tasks::pg18::startup"),
+            command + "\n          " + unfiltered,
+            command + f" --skip {STARTUP_ORIGIN}",
+            command + " --skip late_registration",
+        ):
+            with self.subTest(ci_command=replacement):
+                self.write(CI_WORKFLOW, workflow.replace(command, replacement))
+                self.assert_pg18_violation()
 
     def test_b15_resolves_workspace_alias_target_and_optional_edges(self) -> None:
         self.write_b15_workspace()
@@ -1338,7 +1992,10 @@ fn read(state: &AppState) { let _ = state.db; }""")
         expected = {f"tests::{name}" for name in W0_SERVER_ORIGINS}
         expected.update(f"scanner_service::tests::{name}" for name in W0_SCANNER_ORIGINS)
         self.assertEqual(len(expected), 28)
+        expected -= {f"tests::{name}" for name in W1_MIGRATION_ORIGINS}
+        self.assertEqual(len(expected), 24)
         self.assert_ignored_pg_tests("linlang-server", expected)
+        self.assert_ignored_pg_tests("emby-app", W1_APP_TESTS)
         self.assertEqual(list(self.guard.pg18_ledger_violations(self.root)), [])
 
         # Choose an origin outside W1 so its removal cannot trip the W1 list check.
@@ -1380,7 +2037,7 @@ fn read(state: &AppState) { let _ = state.db; }""")
 
     def test_b15_pg18_ledger_requires_matching_ci_group(self) -> None:
         ledger = self.write_pg18_workspace()
-        entry = self.move_startup_to_app(ledger, STARTUP_ORIGIN)
+        entry = next(t for t in ledger["tests"] if t["origin_test"] == STARTUP_ORIGIN)
         self.assert_clean()
         destination = entry["destinations"][0]
         destination["ci_group"] = "unknown"
@@ -1452,12 +2109,12 @@ fn read(state: &AppState) { let _ = state.db; }""")
             "emby-clouddrive": "client::tests::live_clouddrive2_readonly_system_info_and_auth_probe",
         }
         for package in excluded:
-            self.assert_ignored_pg_tests(package, set())
+            self.assert_ignored_pg_tests(package, W1_APP_TESTS if package == "emby-app" else set())
 
         destinations = ledger["tests"][0]["destinations"]
         for package, test in excluded.items():
             with self.subTest(package=package):
-                group = package.removeprefix("emby-")
+                group = f"excluded-{package}"
                 ledger["ci_groups"][group] = {
                     "package": package, "database": f"linlang_ci_{group}_test",
                     "filter": test, "environment": "TEST_DATABASE_URL",
@@ -1468,8 +2125,8 @@ fn read(state: &AppState) { let _ = state.db; }""")
             destinations.pop()
             del ledger["ci_groups"][group]
 
-        self.move_startup_to_app(ledger, STARTUP_ORIGIN)
-        self.assert_ignored_pg_tests("emby-app", {f"tasks::pg18::{STARTUP_ORIGIN}"})
+        self.write_pg18_config(ledger)
+        self.assert_ignored_pg_tests("emby-app", W1_APP_TESTS)
         self.assert_clean()
 
         # Dropping both filters would also run the destructive backup test.
@@ -1481,14 +2138,17 @@ fn read(state: &AppState) { let _ = state.db; }""")
         ledger = self.write_pg18_workspace()
         first = "startup_recovers_interrupted_tasks"
         second = "scheduler_claims_only_reserved_slots"
-        self.move_startup_to_app(ledger, first, second)
+        entry = next(t for t in ledger["tests"] if t["origin_test"] == STARTUP_ORIGIN)
+        self.set_app_destinations(entry, first, second)
+        self.write_w1_pg18_destinations(ledger)
         self.assert_clean()
-        self.write(APP_PG18_TESTS, pg18_test(first))
+        source = (self.root / APP_PG18_TESTS).read_text(encoding="utf-8")
+        self.write(APP_PG18_TESTS, source.replace(pg18_test(second), ""))
         self.assert_pg18_violation()
 
     def test_b15_pg18_ledger_rejects_deleted_additional_test(self) -> None:
         self.write_additional_pg18_test()
-        self.write(APP_PG18_TESTS, pg18_test(STARTUP_ORIGIN))
+        self.write(APP_PG18_TESTS, "\n\n".join(pg18_test(name) for name in W1_APP_NAMES))
         self.assert_pg18_errors(
             "additional_tests[0]: missing ignored PG18 test emby-app tasks::pg18::late_registration"
         )
@@ -1519,6 +2179,12 @@ fn read(state: &AppState) { let _ = state.db; }""")
         ledger["ci_groups"]["app"]["filter"] = STARTUP_ORIGIN
         self.write_pg18_config(ledger)
         self.assert_pg18_errors(
+            "app: emby-app requires filter 'tasks::pg18::'",
+            "emby-app: ignored CI tests must be scoped to 'tasks::pg18::'",
+            *(msg for test in W1_APP_TESTS if STARTUP_ORIGIN not in test for msg in (
+                f"app: filter {STARTUP_ORIGIN!r} misses {test}",
+                f"app: CI filters do not run {test}",
+            )),
             f"app: filter {STARTUP_ORIGIN!r} misses tasks::pg18::late_registration",
             "app: CI filters do not run tasks::pg18::late_registration",
         )
@@ -1538,8 +2204,7 @@ fn read(state: &AppState) { let _ = state.db; }""")
             self.assert_pg18_violation()
 
         self.write(main, source)
-        self.move_startup_to_app(ledger, STARTUP_ORIGIN)
-        migrated = {f"tasks::pg18::{STARTUP_ORIGIN}"}
+        migrated = W1_APP_TESTS
         self.assert_ignored_pg_tests("emby-app", migrated)
         self.assert_clean()
         tasks = f"{APP}/src/tasks/mod.rs"
@@ -1571,7 +2236,7 @@ fn read(state: &AppState) { let _ = state.db; }""")
         source = (self.root / main).read_text(encoding="utf-8")
         tests = (self.root / SERVER_TESTS).read_text(encoding="utf-8")
         scanner = {f"scanner_service::tests::{name}" for name in W0_SCANNER_ORIGINS}
-        server = scanner | {f"tests::{name}" for name in W0_SERVER_ORIGINS}
+        server = scanner | {f"tests::{name}" for name in W1_SERVER_ORIGINS}
 
         def assert_server_tests(expected: set[str]) -> None:
             self.assert_ignored_pg_tests("linlang-server", expected)
@@ -1642,8 +2307,8 @@ fn read(state: &AppState) { let _ = state.db; }""")
                 self.write(SERVER_TESTS, inner + "\n" + tests)
                 assert_server_tests(expected)
 
-        startup = pg18_test(STARTUP_ORIGIN)
-        missing = f"{STARTUP_ORIGIN}: missing ignored PG18 test linlang-server tests::{STARTUP_ORIGIN}"
+        startup = pg18_test(RETAINED_ORIGIN)
+        missing = f"{RETAINED_ORIGIN}: missing ignored PG18 test linlang-server tests::{RETAINED_ORIGIN}"
         for predicate, errors in (("custom_unknown_cfg", [missing]), ("proc_macro", [])):
             with self.subTest(required=predicate):
                 gated = f"#[cfg_attr({predicate}, cfg(any()))]\n{startup}"
@@ -1659,10 +2324,9 @@ fn read(state: &AppState) { let _ = state.db; }""")
         ):
             with self.subTest(function=gated):
                 self.write(SERVER_TESTS, tests.replace(startup, gated))
-                assert_server_tests(server - {f"tests::{STARTUP_ORIGIN}"})
+                assert_server_tests(server - {f"tests::{RETAINED_ORIGIN}"})
 
         self.write(SERVER_TESTS, tests)
-        self.move_startup_to_app(ledger, STARTUP_ORIGIN)
         self.assert_clean()
         self.write(f"{APP}/src/tasks/mod.rs", "#[cfg(any())]\nmod pg18;")
         self.assert_ignored_pg_tests("emby-app", set())
@@ -1723,7 +2387,8 @@ mod inline { mod nested; }""")
         )
         member = self.root / "crates/emby-server"
         registered, excluded = self.guard.ignored_test_inventory(member)
-        self.assertEqual((len(registered), excluded), (28, set()))
+        self.assertEqual((len(registered), excluded), (24, set()))
+        self.assert_ignored_pg_tests("emby-app", W1_APP_TESTS)
         self.assertEqual(self.guard.ignored_test_inventory(member, possible=True), (
             registered | {f"{module}::{name}" for _, module, name in cases},
             {f"{module}::backup_{name}" for _, module, name in cases},
@@ -1731,13 +2396,13 @@ mod inline { mod nested; }""")
 
     def test_b15_pg18_ledger_checks_possible_exclusions(self) -> None:
         ledger = self.write_pg18_workspace()
-        test = f"tests::{STARTUP_ORIGIN}"
+        test = f"tests::{RETAINED_ORIGIN}"
         ledger["excluded_tests"] = [{
             "package": "linlang-server", "test": test, "environment": "LINLANG_BACKUP_TEST_DATABASE_URL",
         }]
         self.write_pg18_config(ledger)
         source = (self.root / SERVER_TESTS).read_text(encoding="utf-8")
-        startup = pg18_test(STARTUP_ORIGIN)
+        startup = pg18_test(RETAINED_ORIGIN)
         for predicate in ("custom_unknown_cfg", "windows"):
             with self.subTest(predicate=predicate):
                 extra = f'#[cfg_attr({predicate}, ignore = "pg_restore")]'
@@ -1782,7 +2447,6 @@ path = "external.rs"
 
     def test_b15_pg18_ledger_rejects_disabled_or_conditional_ci_steps(self) -> None:
         ledger = self.write_pg18_workspace()
-        self.move_startup_to_app(ledger, STARTUP_ORIGIN)
         self.assert_clean()
         workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
 
@@ -1826,7 +2490,6 @@ path = "external.rs"
 
     def test_b15_pg18_ledger_requires_independent_databases_per_package(self) -> None:
         ledger = self.write_pg18_workspace()
-        self.move_startup_to_app(ledger, STARTUP_ORIGIN)
         # These suites share the job but have no historical server ledger entries.
         workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
         workflow = workflow.replace("for db in ", "for db in linlang_db_unit_test linlang_ci_integration_test ")
@@ -1868,7 +2531,6 @@ path = "external.rs"
     def test_b15_pg18_ledger_rejects_workspace_wide_ignored_invocations(self) -> None:
         ledger = self.write_pg18_workspace()
         self.write_excluded_ignored_tests()
-        self.move_startup_to_app(ledger, STARTUP_ORIGIN)
         workflow = (self.root / CI_WORKFLOW).read_text(encoding="utf-8")
         workflow = workflow.replace("for db in ", "for db in linlang_ci_extra_test ")
         self.write(CI_WORKFLOW, workflow)
@@ -1922,6 +2584,7 @@ path = "external.rs"
         self.assertTrue(path.is_file(), path)
         raw = path.read_bytes().decode("utf-8")
         ledger = json.loads(raw)
+        self.assertEqual(ledger["wave"], "W1")
         self.assertEqual(raw, json.dumps(ledger, sort_keys=True, ensure_ascii=False, indent=2) + "\n")
         self.assertNotIn(str(root), raw)
         self.assertNotRegex(raw, r'"(?:/|[A-Za-z]:[\\/])')
@@ -1971,6 +2634,7 @@ path = "external.rs"
         self.assertTrue(path.is_file(), path)
         raw = path.read_bytes().decode("utf-8")
         snapshot = json.loads(raw)
+        self.assertEqual(snapshot["wave"], "W1")
         self.assertEqual(raw, json.dumps(snapshot, sort_keys=True, ensure_ascii=False, indent=2) + "\n")
         self.assertNotIn(str(root), raw)
         self.assertNotRegex(raw, r'"(?:/|[A-Za-z]:[\\/])')

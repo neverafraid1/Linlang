@@ -33,6 +33,7 @@ MAX_API_ROUTE_COMPLEXITY_EXEMPTIONS = 7
 B15_BASELINE = "scripts/b15-boundaries.json"
 B15_PG18_LEDGER = "scripts/b15-pg18-tests.json"
 PG18_RULE = "b15-pg18-ledger"
+APP_PG18_FILTER = "tasks::pg18::"
 B15_W1_PG18_MIGRATION_ORIGINS = {
     "dropped_manual_dispatch_on_full_queue_leaves_task_idle",
     "startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_slots",
@@ -112,6 +113,12 @@ B15_ALLOWED_TEST_INTERNAL = {
         "emby-metadata", "linlang-server",
     },
 }
+W1_PACKAGES = B15_PRODUCTION_MEMBERS.keys() | B15_TEST_MEMBERS.keys()
+W1_EDGES = {
+    (source, target)
+    for source, targets in (B15_ALLOWED_INTERNAL | B15_ALLOWED_TEST_INTERNAL).items()
+    for target in targets
+}
 LOWER_CRATES = (
     "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner",
     "emby-metadata", "emby-clouddrive", "emby-cover-render",
@@ -152,6 +159,10 @@ MANIFEST_RULES = {
     **{
         crate: ("lower-crate-dag", {"emby-app", "emby-api", "linlang-server", "sea-orm"})
         for crate in NON_DB_LOWER_CRATES
+    },
+    **{
+        crate: ("lower-crate-dag", W1_PACKAGES | {"sea-orm"})
+        for crate in ("emby-cover-render", "emby-clouddrive")
     },
 }
 SOURCE_RULES = {
@@ -363,6 +374,10 @@ def workspace_violations(root: Path, members, declarations):
             reason = " (reverse dependency on the integration tests)"
         yield path, line, "b15-dependency", f"{source} must not depend on {target}{reason}"
 
+    for source, target in sorted(W1_EDGES - locations.keys()):
+        path = root / expected[source] / "Cargo.toml"
+        yield path, 1, "b15-dependency", f"missing required workspace edge {source} -> {target}"
+
     for cycle in dependency_cycles(set(locations)):
         path, line = locations[cycle[0], cycle[1]]
         yield path, line, "b15-dependency-cycle", f"dependency cycle detected: {' -> '.join(cycle)}"
@@ -399,25 +414,158 @@ def docker_cache_inputs(path: Path):
 
 def dockerfile_violations(root: Path, workspace: dict):
     path = root / "docker/Dockerfile"
+    rule = "dockerfile-workspace-members"
     if not path.is_file():
+        if root.resolve() == ROOT.resolve():
+            yield path, 1, rule, "missing Dockerfile"
         return
 
-    rule = "dockerfile-workspace-members"
     inputs = docker_cache_inputs(path)
     if inputs is None:
         yield path, 1, rule, "missing cargo build for dependency cache"
         return
     copies, stubs = inputs
-    for member in workspace_directories(root, workspace):
+    members = workspace_directories(root, workspace)
+    for member in members:
         manifest = (f"{member}/Cargo.toml", f"{member}/")
         if manifest not in copies:
             yield path, 1, rule, f"missing COPY {manifest[0]} {manifest[1]} before first cargo build"
-        targets = [f"{member}/src/lib.rs", f"{member}/src/main.rs"]
+        lib, main = f"{member}/src/lib.rs", f"{member}/src/main.rs"
+        manifest_path = root / member / "Cargo.toml"
+        data = tomllib.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
         if member == "tests":
             targets = ["tests/integration.rs"]
-        if stubs.isdisjoint(targets):
-            expected = " or ".join(targets)
-            yield path, 1, rule, f"missing placeholder for {expected} before first cargo build"
+        elif (member == B15_PRODUCTION_MEMBERS["linlang-server"]
+              or ("lib" in data and "bin" in data)
+              or ((root / lib).is_file() and (root / main).is_file())):
+            targets = [lib, main]
+        elif not stubs.isdisjoint((lib, main)):
+            continue
+        else:
+            targets = [f"{lib} or {main}"]
+        for target in targets:
+            if target not in stubs:
+                yield path, 1, rule, f"missing placeholder for {target} before first cargo build"
+
+    if B15_PRODUCTION_MEMBERS["linlang-server"] in members:
+        yield from server_build_violations(path, docker=True)
+
+
+def option_values(args, *flags):
+    for i, arg in enumerate(args):
+        key, equals, value = arg.partition("=")
+        if key in flags:
+            yield value if equals else (args[i + 1] if i + 1 < len(args) else "")
+
+
+def server_build_violations(path: Path, *, docker=False):
+    """Check each shell invocation independently, including both BUILD_MODE arms."""
+    rule = "b15-native-build"
+    source = path.read_text(encoding="utf-8")
+    stage = "cache" if docker else "release"
+    seen = set()
+    source_build = re.compile(
+        r"ffmpeg-builder|FFmpeg/archive|\bmake\s+-j|\./configure\s+--prefix=/opt/ffmpeg"
+        r"|\bmake\s+-C\s+[^;&|]*ffmpeg", re.I,
+    )
+    command = re.compile(r"(?:^\s*(?:RUN\s+|run:\s*)?|[;&|]\s*(?:then\s+)?)cargo\s+build\b([^;&|#]*)")
+    # Join shell continuations without merging separate commands in a single RUN.
+    logical = ""
+    for number, line in enumerate(source.splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        if line.endswith("\\"):
+            logical += line[:-1] + " "
+            continue
+        line, logical = logical + line, ""
+        if docker and source_build.search(line):
+            yield path, number, rule, "ordinary Docker builds must use the FFmpeg runtime payload"
+        if docker and line.strip() == "COPY . .":
+            stage = "final"
+        for match in command.finditer(line):
+            try:
+                args = shlex.split(match[1])
+            except ValueError as error:
+                yield path, number, rule, f"cannot parse build: {error}"
+                continue
+            if "linlang-server" not in option_values(args, "-p", "--package"):
+                continue
+            seen.add((stage, "--release" in args))
+            features = {f for value in option_values(args, "-F", "--features")
+                        for f in value.replace(",", " ").split()}
+            if "native-probe" not in features or "--no-default-features" in args:
+                yield path, number, rule, f"{stage} server build must enable --features native-probe"
+    if docker:
+        for layer in ("cache", "final"):
+            for release in (False, True):
+                if (layer, release) not in seen:
+                    mode = "release" if release else "debug"
+                    yield path, 1, rule, f"missing {layer} {mode} linlang-server build"
+    elif not seen:
+        yield path, 1, rule, "missing release linlang-server build"
+
+
+NATIVE_FEATURES = {"native-probe", "ffmpeg-static"}
+
+
+def native_manifest_errors(crate, source, manifest, inherited, deps):
+    """Check both halves of an inherited dependency. Cargo unions their features."""
+    media_names = set()
+    optional_binding = False
+    for keys, package in deps:
+        if package not in ("ffmpeg-sys-next", "emby-media"):
+            continue
+        name = keys[-1]
+        local = manifest
+        for key in keys:
+            local = local[key]
+        spec = local if isinstance(local, dict) else {}
+        base = inherited.get(name) if spec.get("workspace") else None
+        base = base if isinstance(base, dict) else {}
+        line = dependency_line(source, keys)
+        if package == "ffmpeg-sys-next":
+            if (crate == "emby-media" and keys == ("dependencies", "ffmpeg-sys-next")
+                    and spec.get("optional") is True):
+                optional_binding = True
+            else:
+                yield line, "ffmpeg-sys-next is only allowed as an optional emby-media dependency"
+        else:
+            media_names.add(name)
+            if any(NATIVE_FEATURES.intersection(entry.get("features", [])) for entry in (base, spec)):
+                yield line, f"{name} must not unconditionally enable native media features"
+
+    features = manifest.get("features", {})
+    if not isinstance(features, dict) or any(
+        not isinstance(values, list) or not all(isinstance(v, str) for v in values)
+        for values in features.values()
+    ):
+        yield 1, "expected a Cargo feature table of string arrays"
+        return
+    # Partial manifest fragments still go through the dependency checks above.
+    if crate in ("emby-server", "emby-media") and ("package" in manifest or "features" in manifest):
+        server = crate == "emby-server"
+        if not server and not optional_binding:
+            yield 1, "emby-media requires optional ffmpeg-sys-next in [dependencies]"
+        if server and "emby-media" not in media_names:
+            yield 1, "linlang-server requires emby-media for feature forwarding"
+        required = {
+            "default": {"native-probe"} if server else set(),
+            "native-probe": {"emby-media/native-probe" if server else "dep:ffmpeg-sys-next"},
+            "ffmpeg-static": {"native-probe", "emby-media/ffmpeg-static" if server else "ffmpeg-sys-next/static"},
+        }
+        for name, expected in required.items():
+            actual = features.get(name)
+            if (not isinstance(actual, list) or not expected.issubset(actual)
+                    or (not expected and actual)):
+                line = dependency_line(source, ("features", name))
+                yield line, f"invalid {crate} feature {name}, requires {sorted(expected)}"
+
+    for feature, values in features.items():
+        for value in values:
+            alias, _, flag = value.partition("/")
+            if alias.rstrip("?") in media_names and flag in NATIVE_FEATURES:
+                if crate != "emby-server" or feature != flag:
+                    yield dependency_line(source, ("features", feature)), f"unexpected forwarding of {value}"
 
 
 def manifest_violations(root: Path):
@@ -440,9 +588,12 @@ def manifest_violations(root: Path):
         except tomllib.TOMLDecodeError as error:
             yield path, 1, rule, f"invalid Cargo manifest: {error}"
             continue
-        for keys, package in dependencies(
+        deps = list(dependencies(
             manifest, inherited, manifest_dir=path.parent, workspace_root=root,
-        ):
+        ))
+        for line, message in native_manifest_errors(crate, source, manifest, inherited, deps):
+            yield path, line, "b15-native-features", message
+        for keys, package in deps:
             name = keys[-1]
             if name in forbidden or package in forbidden:
                 line = dependency_line(source, keys)
@@ -633,7 +784,16 @@ def path_attribute(attr: list[str], base: Path) -> Path | None:
     return None
 
 
-def module_paths(attrs, directory: Path, path_base: Path, name: str, gated: bool):
+def requires_native(expr):
+    # Unknown flags (including test and unix) can be true in a non-native build.
+    if expr[:2] == ["cfg_attr", "("]:
+        args = arguments(expr)
+        return (cfg_eval(next(args, []), native_off=True) is True
+                and any(requires_native(attr) for attr in args))
+    return cfg_eval(expr, native_off=True) is False
+
+
+def module_paths(attrs, directory: Path, path_base: Path, name: str, gated: bool, gate):
     """A conditional path can select a test file without gating the default file."""
     for _, _, attr in attrs:
         if path := path_attribute(attr, path_base):
@@ -641,24 +801,24 @@ def module_paths(attrs, directory: Path, path_base: Path, name: str, gated: bool
             return
         if attr[:2] == ["cfg_attr", "("]:
             args = arguments(attr)
-            test_path = test_only(next(args, []))
+            path_gated = gate(next(args, []))
             for arg in args:
                 if path := path_attribute(arg, path_base):
-                    yield path, gated or test_path
+                    yield path, gated or path_gated
     yield directory / f"{name}.rs", gated
     yield directory / name / "mod.rs", gated
 
 
 def module_declarations(
     words: list[str], pairs: dict[int, int], directory: Path, path_base: Path,
-    i: int = 0, in_tests: bool = False,
+    i: int = 0, inherited: bool = False, gate=test_only,
 ):
     """Resolve external modules, descending into inline modules but skipping other bodies."""
     while i < len(words) and words[i] != "}":
         i, attrs = attributes(words, pairs, i)
-        gated = in_tests or any(attr[:1] == ["cfg"] and test_only(attr) for _, _, attr in attrs)
+        gated = inherited or any(gate(attr) for _, _, attr in attrs)
         if attrs and attrs[0][1]:  # Inner #![cfg(test)] gates the entire module.
-            in_tests = gated
+            inherited = gated
             continue
         if words[i:i + 1] == ["pub"]:
             i += 1
@@ -669,25 +829,31 @@ def module_declarations(
             continue
         name, delimiter = words[i + 1:i + 3]
         if delimiter == ";":
-            yield from module_paths(attrs, directory, path_base, name, gated)
+            yield from module_paths(attrs, directory, path_base, name, gated, gate)
         elif delimiter == "{":
             child = directory / name
-            yield from module_declarations(words, pairs, child, child, i + 3, gated)
+            yield from module_declarations(words, pairs, child, child, i + 3, gated, gate)
         i = pairs.get(i + 2, i + 2) + 1
 
 
-def test_only_modules(src: Path, modules: dict[Path, list[tuple[Path, bool]]]) -> set[Path]:
-    """Unresolved files and files reachable in any production build stay in scope."""
-    production, tests = set(), set()
-    pending = [(src / "lib.rs", False), (src / "main.rs", False)]
+def module_reachability(modules, *roots):
+    """Track both states. A second path can reach a previously gated file."""
+    ungated, gated_files = set(), set()
+    pending = [(root, False) for root in roots]
     while pending:
         path, gated = pending.pop()
-        reached = tests if gated else production
+        reached = gated_files if gated else ungated
         if path in reached or path not in modules:
             continue
         reached.add(path)
         pending.extend((child, gated or local_gate) for child, local_gate in modules[path])
-    return tests - production
+    return ungated, gated_files
+
+
+def gated_modules(src: Path, modules: dict[Path, list[tuple[Path, bool]]]) -> set[Path]:
+    """Unresolved files and files reachable through any ungated path stay in scope."""
+    ungated, gated = module_reachability(modules, src / "lib.rs", src / "main.rs")
+    return gated - ungated
 
 
 def scan_source(
@@ -723,22 +889,114 @@ def scan_source(
     return references, exemptions
 
 
+DB_TASK_POLICY = {
+    "BUILTIN_TASKS", "ensure_builtin_tasks", "sync_catch_up_default_trigger",
+    "sync_catch_up_default_trigger_tx", "DailyTrigger", "WeeklyTrigger", "IntervalTrigger",
+    "TimeOfDayTicks", "DayOfWeek", "next_run_after", "Datelike", "Timelike",
+    "mpsc", "Sender", "try_send", "reserve_owned", "fs_event_tx", "TaskCommand",
+}
+SERVER_ENGINES = {
+    "scanner_service", "workers", "task_adapters", "clouddrive_bridge", "discovery",
+    "episode_catch_up", "intro_detection", "media_analysis", "media_parser", "metadata_queue",
+    "metadata_resume", "mount_guard", "video_previews", "scheduled_tasks",
+}
+
+
+def db_boundary_errors(src, path, words, lines, pairs):
+    for word, line in zip(words, lines):
+        if word in ("AppState", "FsEvent", "FsEventKind"):
+            yield path, line, "b15-db-state", f"emby-db must not reference {word}"
+    if path == src / "repo/tasks.rs":
+        file = active_rust(words, lines, pairs)
+        for word, line in zip(file.words, file.lines):
+            literal = cfg_string(word)
+            if word in DB_TASK_POLICY or literal in DB_TASK_POLICY or (literal and not literal.isascii()):
+                yield path, line, "b15-db-tasks", f"task policy belongs in emby-app: {word}"
+
+
+def cover_host_access(words, i):
+    word = words[i]
+    value = cfg_string(word) or word
+    if ("LINLANG_FONTS_DIR" in value or "/usr/share/fonts" in value
+            or value in ("fontconfig", "fontdb", "read_dir")
+            or words[i:i + 3] == ["File", "::", "open"]):
+        return True
+    if word in ("env", "fs"):
+        # Grouped imports and renamed modules still spell the source segment.
+        if i and words[i - 1] in ("::", "{", ","):
+            return True
+        if words[i + 1:i + 2] == ["::"]:
+            return True
+    if word in ("env", "option_env") and words[i + 1:i + 2] == ["!"]:
+        return words[i + 3:i + 4] != ['"CARGO_MANIFEST_DIR"']
+    return word in ("var", "var_os") and words[i + 1:i + 2] == ["("]
+
+
+def server_library_errors(words, lines, pairs):
+    for i, word in enumerate(words):
+        if (word == "global_allocator" or word.lower() in ("malloc_conf", "_rjem_malloc_conf")
+                or cfg_string(word) in ("malloc_conf", "_rjem_malloc_conf")):
+            yield lines[i], word
+        if word != "pub" or i + 2 >= len(words):
+            continue
+        if words[i + 1] == "mod" and words[i + 2] in SERVER_ENGINES:
+            yield lines[i], words[i + 2]
+        if words[i + 1] == "use":
+            end = statement_end(words, pairs, i + 2)
+            for full, _, line in parse_use_tree(words, lines, pairs, i + 2, end):
+                if SERVER_ENGINES.intersection(full):
+                    yield line, "::".join(full)
+
+
+def w1_source_violations(crate, src, files, modules):
+    gated = gated_modules(src, modules)
+    library = set()
+    if crate == "emby-server":
+        direct, conditional = module_reachability(modules, src / "lib.rs")
+        library = direct | conditional
+    for path, file in files.items():
+        if crate in ("emby-core", "emby-scanner", "emby-server"):
+            for word, line in zip(file.words, file.lines):
+                if word == "RunScheduledTask":
+                    yield path, line, "b15-task-event", "RunScheduledTask is retired, including in tests"
+        if path in library:
+            for line, name in server_library_errors(*file):
+                yield path, line, "b15-server-library", f"{name} belongs in the server binary"
+        if crate == "emby-cover-render":
+            for i, line in enumerate(file.lines):
+                if cover_host_access(file.words, i):
+                    yield path, line, "b15-cover-purity", f"host access via {file.words[i]}"
+        if crate == "emby-app" and path not in gated and path.is_relative_to(src / "tasks"):
+            active = active_rust(*file)
+            for word, line in zip(active.words, active.lines):
+                if word in ("fs_event_tx", "FsEvent", "FsEventKind"):
+                    yield path, line, "b15-task-queue", f"tasks must not use {word}"
+        if "ffmpeg_sys_next" in file.words and not (crate == "emby-media" and path in gated):
+            active = active_rust(*file, exclude=requires_native)
+            for word, line in zip(active.words, active.lines):
+                if word == "ffmpeg_sys_next":
+                    yield path, line, "b15-native-ffi", "ffmpeg_sys_next requires native-probe"
+
+
 def source_violations(root: Path, ceiling: int):
     exemptions = []
     for crate, (rule, _) in SOURCE_RULES.items():
         src = root / "crates" / crate / "src"
-        findings, modules = {}, {}
+        findings, modules, files = {}, {}, {}
+        gate = requires_native if crate == "emby-media" else test_only
         for path in sorted(src.rglob("*.rs")):
             words, lines = lex(path.read_text(encoding="utf-8"))
             pairs = delimiter_pairs(words)
+            files[path] = RustFile(words, lines, pairs)
             findings[path] = scan_source(words, lines, pairs, crate)
-            if crate == "emby-api":
+            if crate in ("emby-api", "emby-media", "emby-app", "emby-server"):
                 directory = path.parent
                 if path.name != "mod.rs" and path not in (src / "lib.rs", src / "main.rs"):
                     directory = path.with_suffix("")
-                modules[path] = list(module_declarations(words, pairs, directory, path.parent))
+                modules[path] = list(module_declarations(words, pairs, directory, path.parent, gate=gate))
 
-        excluded = test_only_modules(src, modules)
+        yield from w1_source_violations(crate, src, files, modules)
+        excluded = gated_modules(src, modules) if crate == "emby-api" else set()
         for path, (references, lines) in findings.items():
             if path in excluded:
                 continue
@@ -773,7 +1031,7 @@ def api_tx_violations(root: Path):
         if path.name != "mod.rs" and path not in (src / "lib.rs", src / "main.rs"):
             directory = path.with_suffix("")
         modules[path] = list(module_declarations(words, pairs, directory, path.parent))
-    excluded = test_only_modules(src, modules)
+    excluded = gated_modules(src, modules)
     tx_symbols = {"begin_tx", "DbTransaction"}
     for path, (words, lines, pairs) in parsed.items():
         if path in excluded:
@@ -978,6 +1236,7 @@ def emby_db_violations(root: Path):
         aliases, bindings = collect_active_bindings(words, lines, pairs, skip_tests=False)
         files[path] = words, lines, pairs, aliases, bindings
         yield from raw_sql_violations(path, words, lines, guards)
+        yield from db_boundary_errors(src, path, words, lines, pairs)
 
     sqlx = sqlx_aliases(src, files)
     for path, (words, lines, pairs, aliases, bindings) in files.items():
@@ -1182,15 +1441,19 @@ class RustFile(NamedTuple):
     pairs: dict[int, int]
 
 
-def active_rust(words, lines, pairs) -> RustFile:
-    """Remove attributes and test-only items while preserving original source lines."""
+def test_item(attr):
+    return test_only(attr) or attr[:3] == ["tokio", "::", "test"]
+
+
+def active_rust(words, lines, pairs, *, exclude=test_item) -> RustFile:
+    """Remove attributes and excluded items while preserving original source lines."""
     active, numbers = [], []
     i = 0
     while i < len(words):
         if words[i] == "#":
             end, attrs = attributes(words, pairs, i)
             if attrs:
-                if any(test_only(a) or a[:3] == ["tokio", "::", "test"] for _, _, a in attrs):
+                if any(exclude(a) for _, _, a in attrs):
                     end = skip_test_item(words, pairs, end, attrs[0][1])
                 i = end
                 continue
@@ -1210,7 +1473,7 @@ def production_sources(src: Path) -> dict[Path, RustFile]:
             directory = path.with_suffix("")
         modules[path] = list(module_declarations(words, pairs, directory, path.parent))
         files[path] = RustFile(words, lines, pairs)
-    excluded = test_only_modules(src, modules)
+    excluded = gated_modules(src, modules)
     return {path: active_rust(*file) for path, file in files.items() if path not in excluded}
 
 
@@ -2134,7 +2397,7 @@ def b15_snapshot(edges, fields, uses, routes, candidates):
 
     return {
         "schema_version": 1,
-        "wave": "W0",
+        "wave": "W1",
         "production_packages": sorted(B15_PRODUCTION_MEMBERS),
         "production_edges": sorted([a, b] for a, b in edges if a in B15_PRODUCTION_MEMBERS),
         "test_packages": {
@@ -2164,24 +2427,20 @@ def valid_b15_snapshot(data) -> bool:
     def strings(value):
         return isinstance(value, list) and all(isinstance(s, str) and s for s in value)
 
-    if not isinstance(data, dict) or data.get("wave") != "W0":
+    if not isinstance(data, dict) or data.get("wave") != "W1":
         return False
     if type(data.get("schema_version")) is not int or data["schema_version"] != 1:
         return False
     if data.get("production_packages") != sorted(B15_PRODUCTION_MEMBERS):
         return False
-    edges = data.get("production_edges")
-    if not isinstance(edges, list) or not all(
-        strings(edge) and len(edge) == 2 and edge[1] in B15_ALLOWED_INTERNAL.get(edge[0], ())
-        for edge in edges
+    if data.get("production_edges") != sorted(
+        [a, b] for a, b in W1_EDGES if a in B15_PRODUCTION_MEMBERS
     ):
         return False
-    tests = data.get("test_packages")
-    if not isinstance(tests, dict) or tests.keys() != B15_TEST_MEMBERS.keys():
+    if data.get("test_packages") != {
+        name: sorted(targets) for name, targets in B15_ALLOWED_TEST_INTERNAL.items()
+    }:
         return False
-    for name, targets in tests.items():
-        if not strings(targets) or not set(targets) <= B15_ALLOWED_TEST_INTERNAL[name]:
-            return False
     fields = data.get("state_fields")
     if not isinstance(fields, dict) or fields.keys() != STATE_SOURCES.keys():
         return False
@@ -2196,7 +2455,7 @@ def valid_b15_snapshot(data) -> bool:
                 return False
             if type(record.get("count")) is not int or record["count"] < 1:
                 return False
-            if record.get("wave") not in ("W1", "W2", "W3", "W4", "W5"):
+            if record.get("wave") not in ("W2", "W3", "W4", "W5"):
                 return False
     audit = data.get("manual_audit")
     if not isinstance(audit, dict) or not strings(audit.get("limitations")) or not audit["limitations"]:
@@ -2241,6 +2500,9 @@ def b15_violations(root: Path, *, write_baseline: bool = False):
     if write_baseline:
         edges = {edge for edge, _, _ in declarations}
         snapshot = b15_snapshot(edges, fields, uses, routes, candidates)
+        if not valid_b15_snapshot(snapshot):
+            yield baseline, 1, "b15-baseline", "cannot register retired W1 debt in the W1 baseline"
+            return
         baseline.parent.mkdir(parents=True, exist_ok=True)
         baseline.write_text(
             json.dumps(snapshot, sort_keys=True, ensure_ascii=False, indent=2) + "\n",
@@ -2372,8 +2634,13 @@ def cfg_or(*values: bool | None) -> bool | None:
     return None if None in values else False
 
 
-def cfg_eval(expr: list[str], *, proc_macro: bool = False) -> bool | None:
-    """Keep unknown predicates unknown under negation in the PG18 CI build."""
+def cfg_eval(expr: list[str], *, proc_macro: bool = False, native_off: bool = False) -> bool | None:
+    """Evaluate either the PG18 target or all targets without native probing."""
+    if native_off:
+        if len(expr) == 1:
+            return {"true": True, "false": False}.get(expr[0])
+        if len(expr) == 3 and expr[1] == "=":
+            return False if expr[0] == "feature" and cfg_string(expr[2]) == "native-probe" else None
     if len(expr) == 1:
         if expr[0] == "proc_macro":
             return proc_macro
@@ -2394,7 +2661,7 @@ def cfg_eval(expr: list[str], *, proc_macro: bool = False) -> bool | None:
         return None
     if len(expr) < 3 or expr[1] != "(" or expr[-1] != ")":
         return None
-    values = [cfg_eval(arg, proc_macro=proc_macro) for arg in arguments(expr)]
+    values = [cfg_eval(arg, proc_macro=proc_macro, native_off=native_off) for arg in arguments(expr)]
     if expr[0] == "all":
         return cfg_and(*values)
     if expr[0] == "any":
@@ -2619,7 +2886,7 @@ def workflow_env(fields, inherited):
     }
 
 
-def pg18_steps(job):
+def workflow_steps(job):
     """Audit every run step. Only unconditional steps can establish coverage."""
     env = workflow_env(job, {})
     _, lines = job.get("steps", ("", []))
@@ -2650,6 +2917,67 @@ def shell_commands(script):
                 args.append(word)
         if args:
             yield args
+
+
+FFMPEG_ENV = {"PKG_CONFIG_LIBDIR", "BINDGEN_EXTRA_CLANG_ARGS"}
+FFMPEG_DEV = {"libavcodec-dev", "libavformat-dev", "libavutil-dev"}
+
+
+def standalone_job(job):
+    """A single clean runner must execute both tests as separate Cargo commands."""
+    if (workflow_condition(job) != "unconditional" or "continue-on-error" in job
+            or FFMPEG_ENV.intersection(workflow_env(job, {}))):
+        return False
+    covered = set()
+    for condition, env, script in workflow_steps(job):
+        if FFMPEG_ENV.intersection(env):
+            return False
+        for args in shell_commands(script):
+            if "install" in args and any(a.split("=")[0].split(":")[0] in FFMPEG_DEV for a in args):
+                return False
+            if any(word.partition("=")[0] in FFMPEG_ENV and "=" in word for word in args):
+                return False
+            if condition != "unconditional" or args[:2] != ["cargo", "test"]:
+                continue
+            packages = list(option_values(args, "-p", "--package"))
+            if len(packages) != 1 or "--locked" not in args:
+                continue
+            package = packages[0]
+            if package == "emby-media" and "--no-default-features" not in args:
+                continue
+            allowed = {"-p", "--package", package, "--locked", "--no-default-features"}
+            if all(arg in allowed for arg in args[2:]):
+                covered.add(package)
+    return {"emby-media", "emby-cover-render"} <= covered
+
+
+def delivery_violations(root):
+    release = root / ".github/workflows/release.yml"
+    if release.is_file():
+        yield from server_build_violations(release)
+    elif root.resolve() == ROOT.resolve():
+        yield release, 1, "b15-native-build", "missing release workflow"
+    ci = root / ".github/workflows/ci.yml"
+    if not ci.is_file():
+        if root.resolve() == ROOT.resolve():
+            yield ci, 1, "b15-standalone-ci", "missing CI workflow"
+        return
+    lines = [s for s in ci.read_text(encoding="utf-8").splitlines()
+             if s.strip() and not s.lstrip().startswith("#")]
+    fields = workflow_fields(lines)
+    jobs = workflow_fields(fields.get("jobs", ("", []))[1])
+    if "verify" not in jobs and root.resolve() != ROOT.resolve():
+        return
+    if not FFMPEG_ENV.intersection(workflow_env(fields, {})):
+        for name, (_, body) in jobs.items():
+            if name in ("verify", "pg18-integration") or not any("emby-cover-render" in s for s in body):
+                continue
+            try:
+                if standalone_job(workflow_fields(body)):
+                    return
+            except ValueError as error:
+                yield ci, 1, "b15-standalone-ci", f"cannot parse {name}: {error}"
+    yield ci, 1, "b15-standalone-ci", "run both locked standalone tests unconditionally without FFmpeg SDK"
 
 
 def postgres_database(url: str) -> str:
@@ -2786,7 +3114,7 @@ def pg18_ci(source, packages):
     job = workflow_fields(lines)
     job_condition = workflow_condition(job)
     databases, commands = set(), []
-    for condition, env, script in pg18_steps(job):
+    for condition, env, script in workflow_steps(job):
         unconditional = job_condition == condition == "unconditional"
         loops = {}
         for args in shell_commands(script):
@@ -2840,6 +3168,8 @@ def pg18_group_errors(groups, destinations, possible_inventory, databases, comma
             yield f"invalid ci_group {name!r}"
             continue
         package, database, selector = group["package"], group["database"], group["filter"]
+        if package == "emby-app" and selector != APP_PG18_FILTER:
+            yield f"{name}: emby-app requires filter {APP_PG18_FILTER!r}"
         owners[database].add(package)
         runs = [c for c in commands if c.unconditional and not c.workspace_wide
                 and c.package == package and c.test_database == database
@@ -2858,6 +3188,10 @@ def pg18_group_errors(groups, destinations, possible_inventory, databases, comma
     if any(c.workspace_wide for c in commands):
         yield "pg18-integration forbids workspace-wide ignored tests. Select packages with -p or --package."
     for command in commands:
+        if command.package == "emby-app" and (
+            not command.filters or any(not f.startswith(APP_PG18_FILTER) for f in command.filters)
+        ):
+            yield f"emby-app: ignored CI tests must be scoped to {APP_PG18_FILTER!r}"
         targets = {command.test_database, command.fallback_database} - {None}
         if not targets or "" in targets:
             yield f"{command.package}: missing or invalid PostgreSQL URL in TEST_DATABASE_URL or DATABASE_URL"
@@ -2884,7 +3218,7 @@ def pg18_group_errors(groups, destinations, possible_inventory, databases, comma
 
 def pg18_registration_errors(data, definite_inventory, possible_inventory, destinations):
     counts = Counter()
-    origins, registered = set(), set()
+    origins, registered, migrated = set(), set(), set()
 
     def register(dest, label):
         if not named_fields(dest, "package", "test", "ci_group"):
@@ -2894,6 +3228,8 @@ def pg18_registration_errors(data, definite_inventory, possible_inventory, desti
         if (owner, test) in registered:
             yield f"duplicate destination {owner} {test}"
         registered.add((owner, test))
+        if owner == "emby-app" and not test.startswith(APP_PG18_FILTER):
+            yield f"{label}: expected a test under {APP_PG18_FILTER}"
         if group not in data["ci_groups"]:
             yield f"{label}: unknown ci_group {group!r}"
         destinations[group].append((owner, test))
@@ -2915,8 +3251,15 @@ def pg18_registration_errors(data, definite_inventory, possible_inventory, desti
             yield f"duplicate origin {package} {path} {name}"
         origins.add(origin)
         counts[path] += 1
+        moving = name in B15_W1_PG18_MIGRATION_ORIGINS
+        expected_owner = "emby-app" if moving else "linlang-server"
         for dest in entry["destinations"]:
             yield from register(dest, name)
+            if named_fields(dest, "package", "test"):
+                if dest["package"] != expected_owner:
+                    yield f"{name}: W1 requires all destinations in {expected_owner}"
+                elif moving:
+                    migrated.add(dest["test"])
 
     for index, entry in enumerate(data.get("additional_tests", [])):
         label = f"additional_tests[{index}]"
@@ -2940,7 +3283,12 @@ def pg18_registration_errors(data, definite_inventory, possible_inventory, desti
             or Counter(migrations) != Counter(B15_W1_PG18_MIGRATION_ORIGINS)):
         yield "w1_migration_origins must contain exactly the four frozen W1 task origins"
 
-    packages = {"linlang-server"}
+    if len(migrated) < 5:
+        yield "the four W1 origins require at least five distinct emby-app destinations"
+    if sum(owner == "linlang-server" for owner, _ in registered) != 24:
+        yield "W1 requires exactly 24 linlang-server PG18 destinations"
+
+    packages = {"linlang-server", "emby-app"}
     packages.update(group["package"] for group in data["ci_groups"].values()
                     if named_fields(group, "package"))
     for package in sorted(packages):
@@ -2969,7 +3317,7 @@ def pg18_ledger_violations(root: Path):
         yield path, getattr(error, "lineno", 1), PG18_RULE, f"cannot read ledger: {error}"
         return
     if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
-            or data["schema_version"] != 1 or data.get("wave") != "W0"
+            or data["schema_version"] != 1 or data.get("wave") != "W1"
             or not isinstance(data.get("tests"), list) or not isinstance(data.get("ci_groups"), dict)
             or not isinstance(data.get("additional_tests", []), list)
             or not data["ci_groups"] or not isinstance(data.get("excluded_tests", []), list)):
@@ -3017,6 +3365,7 @@ def main(
     root = args.root
     try:
         violations = list(manifest_violations(root))
+        violations.extend(delivery_violations(root))
     except tomllib.TOMLDecodeError as error:
         violations = [(root / "Cargo.toml", 1, "workspace-manifest", f"invalid manifest: {error}")]
     violations.extend(source_violations(root, max_api_route_complexity_exemptions))

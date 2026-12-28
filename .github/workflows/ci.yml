@@ -69,6 +69,45 @@ jobs:
           docker buildx build --call=check --build-arg FFMPEG_RUNTIME_IMAGE=debian:trixie-slim --file docker/Dockerfile .
           docker buildx build --call=check --file docker/Dockerfile.ffmpeg .
 
+  verify_no_ffmpeg:
+    name: Verify standalone crates without FFmpeg dev libraries
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+
+      - name: Install the repository Rust toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - name: Install Rust linker dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang mold
+
+      - name: Verify isolation and test standalone crates
+        run: |
+          set -euo pipefail
+          for package in libavcodec-dev libavformat-dev libavutil-dev; do
+            if [[ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null || true)" == installed ]]; then
+              echo "Unexpected FFmpeg development package $package" >&2
+              exit 1
+            fi
+          done
+          if [[ -v PKG_CONFIG_LIBDIR || -v BINDGEN_EXTRA_CLANG_ARGS ]]; then
+            echo "Unexpected FFmpeg SDK environment" >&2
+            exit 1
+          fi
+          tree="$(cargo tree -p emby-media --locked --no-default-features -e normal,build,dev)"
+          if grep -Fq 'ffmpeg-sys-next' <<< "$tree"; then
+            echo "Unexpected native FFmpeg dependency" >&2
+            exit 1
+          fi
+          cargo test -p emby-cover-render --locked
+          cargo test -p emby-media --no-default-features --locked
+
   verify:
     name: Format, lint, and test
     runs-on: ubuntu-24.04

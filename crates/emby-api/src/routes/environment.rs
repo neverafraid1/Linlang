@@ -13,9 +13,8 @@ use serde_json::{Value, json};
 
 use crate::access::require_admin;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::state::ApiState;
 
-pub fn router() -> Router<ApiState> {
+pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
         .route("/Environment/ValidatePath", post(validate_path))
         .route(

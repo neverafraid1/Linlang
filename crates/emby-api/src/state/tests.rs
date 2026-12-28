@@ -1,9 +1,10 @@
 use super::{
-    CachedRenderedImage, ImageDimensionCache, InflightRenderJoin, KeyedAsyncLocks,
-    RenderedImageMemoryCache, SharedRenderError,
+    CachedRenderedImage, ImageDimensionCache, InflightRenderJoin, RenderedImageMemoryCache,
+    SharedRenderError,
 };
 use dashmap::DashMap;
 use emby_app::configuration::normalize_log_level;
+use emby_core::concurrency::KeyedAsyncLocks;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::oneshot;
 use tokio::time::timeout;

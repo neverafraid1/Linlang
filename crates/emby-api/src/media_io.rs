@@ -11,7 +11,6 @@
 //!   warning, NEVER delete database references, and return `503 Service
 //!   Unavailable`.
 
-pub use emby_app::temp_file::TempFileGuard;
 pub(crate) use emby_catalog::item_dto::container_to_mime;
 #[cfg(test)]
 use emby_catalog::item_dto::media_mime_type;
@@ -19,7 +18,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use crate::range::RangePlan;
-use emby_media::strm::{StrmRelayHandler, redact_media_url};
+use emby_app::delivery::Delivery;
 
 use axum::{
     body::Body,
@@ -178,7 +177,7 @@ pub(crate) async fn serve_local_media(
 }
 
 pub(crate) async fn relay_remote_media(
-    relay: &StrmRelayHandler,
+    relay: &Delivery,
     url: &str,
     fallback_content_type: &str,
     headers: HeaderMap,
@@ -210,13 +209,7 @@ pub(crate) async fn relay_remote_media(
                 .body(Body::from_stream(remote.stream))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
-        Err(err) => {
-            tracing::warn!(
-                "Remote STRM direct relay failed for {}: {err}",
-                redact_media_url(url)
-            );
-            (StatusCode::BAD_GATEWAY, "Remote STRM source unavailable").into_response()
-        }
+        Err(_) => (StatusCode::BAD_GATEWAY, "Remote STRM source unavailable").into_response(),
     }
 }
 

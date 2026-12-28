@@ -208,7 +208,7 @@ async fn stream_item_head(
     }
 
     let content_type = direct_stream_content_type(&row, &path, content_type, explicit_container);
-    let metadata_len = if is_remote_play_path(&path) {
+    let metadata_len = if row.remote() {
         None
     } else {
         match tokio::fs::metadata(&path).await {
@@ -238,7 +238,7 @@ async fn stream_item_head(
 }
 
 fn head_content_type_for_item(
-    row: &emby_db::models::MediaItemRow,
+    row: &emby_app::delivery::DeliverySource,
     play_path: &str,
     fallback: &str,
 ) -> String {
@@ -269,7 +269,7 @@ fn head_content_type_for_item(
 }
 
 fn direct_stream_content_type(
-    row: &emby_db::models::MediaItemRow,
+    row: &emby_app::delivery::DeliverySource,
     play_path: &str,
     requested_content_type: &str,
     explicit_container: bool,
@@ -334,9 +334,9 @@ async fn stream_item(
         }
         let direct_content_type =
             direct_stream_content_type(&row, &path, content_type, explicit_container);
-        if is_remote_play_path(&path) {
+        if row.remote() {
             return crate::media_io::relay_remote_media(
-                &state.strm_relay,
+                &state.delivery,
                 &path,
                 &direct_content_type,
                 headers,
@@ -390,7 +390,7 @@ async fn stream_item(
     .await
     {
         Ok(params) => params,
-        Err(error) => return error.into_response(),
+        Err(error) => return ApiError::from(error).into_response(),
     };
 
     let target = StreamTarget {

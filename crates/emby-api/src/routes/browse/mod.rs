@@ -1,4 +1,4 @@
-use crate::{ApiResult, middleware::auth::AuthenticatedUser, state::ApiState};
+use crate::{ApiResult, middleware::auth::AuthenticatedUser};
 use axum::http::header;
 use axum::{
     Json, Router,
@@ -12,7 +12,7 @@ use emby_app::browse::{
     discovery::{self, BrowseQuery},
 };
 use serde_json::json;
-pub fn router() -> Router<ApiState> {
+pub fn router(previews: emby_app::bif::PreviewAssets) -> Router<Browse> {
     Router::new()
         .route("/Movies/Recommendations", get(get_movie_recommendations))
         .route("/Shows/NextUp", get(get_next_up))
@@ -31,7 +31,10 @@ pub fn router() -> Router<ApiState> {
         .route("/Items/{id}/ThemeMedia", get(get_theme_media))
         .route("/Items/{id}/ThemeVideos", get(get_theme_items))
         .route("/Items/{id}/ThemeSongs", get(get_theme_items))
-        .route("/Items/{id}/ThumbnailSet", get(get_thumbnail_set))
+        .route(
+            "/Items/{id}/ThumbnailSet",
+            get(get_thumbnail_set).with_state(previews),
+        )
         .route(
             "/Videos/{id}/AdditionalParts",
             get(get_video_additional_parts),
@@ -40,7 +43,7 @@ pub fn router() -> Router<ApiState> {
 
 /// GET /Items/{id}/ThumbnailSet — returns cached seek thumbnail metadata.
 async fn get_thumbnail_set(
-    State(state): State<ApiState>,
+    State(state): State<emby_app::bif::PreviewAssets>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     RawQuery(raw_query): RawQuery,
@@ -52,13 +55,12 @@ async fn get_thumbnail_set(
         Ok(width) => width,
         Err(error) => return error.into_response(),
     };
-    let item =
-        match crate::bif::accessible_bif_item(&state.preview_assets(), auth.user_id, &id).await {
-            Ok(Some(item)) => item,
-            Ok(None) => return Json(json!({ "Thumbnails": [] })).into_response(),
-            Err(error) => return crate::ApiError::from(error).into_response(),
-        };
-    let thumbnails: Vec<_> = crate::bif::cached_bif_asset(&state.preview_assets(), &item, width)
+    let item = match crate::bif::accessible_bif_item(&state, auth.user_id, &id).await {
+        Ok(Some(item)) => item,
+        Ok(None) => return Json(json!({ "Thumbnails": [] })).into_response(),
+        Err(error) => return crate::ApiError::from(error).into_response(),
+    };
+    let thumbnails: Vec<_> = crate::bif::cached_bif_asset(&state, &item, width)
         .await
         .into_iter()
         .flat_map(|asset| asset.manifest.thumbnails)

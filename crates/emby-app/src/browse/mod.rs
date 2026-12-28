@@ -333,7 +333,7 @@ impl Browse {
     pub fn item_dto_gate(&self) -> Arc<DynamicGate> {
         self.item_dto_gate.clone()
     }
-    fn catalog_access(&self) -> emby_catalog::access::AccessService<'_> {
+    pub fn catalog_access(&self) -> emby_catalog::access::AccessService<'_> {
         self.libraries.catalog_access()
     }
     async fn search_sort_flags(&self) -> emby_catalog::SearchSortFlags {

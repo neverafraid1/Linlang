@@ -292,7 +292,8 @@ esac
             meta.clone(),
             false,
         )
-        .await,
+        .await
+        .map_err(Into::into),
         &auth,
         None,
     );
@@ -308,7 +309,8 @@ esac
             meta,
             true,
         )
-        .await,
+        .await
+        .map_err(Into::into),
         &auth,
         None,
     );

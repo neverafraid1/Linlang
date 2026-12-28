@@ -15,7 +15,7 @@ pub(super) fn needs_embedded_subtitle_check(source: &MediaSourceInfo) -> bool {
 }
 
 pub(super) async fn source_allows_embedded_subtitle_extraction(
-    state: &ApiState,
+    state: &PlaybackInfo,
     library_id: i64,
     source: &MediaSourceInfo,
     ctx: &PlaybackSourceConfigContext<'_>,
@@ -32,13 +32,7 @@ pub(super) async fn source_allows_embedded_subtitle_extraction(
     else {
         return true;
     };
-    !crate::delivery::is_managed_subtitle_path(
-        &state.direct_link,
-        &state.clouddrive,
-        library_id,
-        path,
-    )
-    .await
+    !state.delivery.managed_subtitle(library_id, path).await
 }
 
 pub(super) fn configure_media_source_for_playback(

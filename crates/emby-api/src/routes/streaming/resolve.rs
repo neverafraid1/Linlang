@@ -13,7 +13,7 @@ pub(super) async fn resolve_streaming_item(
     auth: &AuthenticatedUser,
     id: &str,
     media_source_id: Option<&str>,
-) -> Result<(i64, emby_db::models::MediaItemRow, MediaPermissions), Response> {
+) -> Result<(i64, emby_app::delivery::DeliverySource, MediaPermissions), Response> {
     let Some(item_id) = parse_media_id(id) else {
         return Err(streaming_id_error(id));
     };
@@ -25,7 +25,7 @@ pub(super) async fn resolve_streaming_item(
     if !row.is_playable() {
         return Err(plain_streaming_error(NON_MEDIA_SOURCE_CAST));
     }
-    Ok((row.id, row, permissions))
+    Ok((row.id, row.into(), permissions))
 }
 
 pub(super) fn streaming_id_error(id: &str) -> Response {

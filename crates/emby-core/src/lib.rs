@@ -32,3 +32,7 @@ pub fn linlang_version() -> &'static str {
 pub fn linlang_build_revision() -> &'static str {
     option_env!("LINLANG_GIT_REVISION").unwrap_or("local")
 }
+
+pub mod timing;
+
+pub mod hls;

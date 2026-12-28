@@ -162,12 +162,19 @@ fn build_api_routes(state: &ApiState) -> Router<ApiState> {
                 ),
             }),
         )
-        .merge(routes::items::router())
+        .merge(
+            routes::items::router().with_state(routes::items::ItemRoutes {
+                browse: state.browse.clone(),
+                deletion: emby_app::media_cleanup::ContentDeletion::new(&state.inner),
+                delivery: state.delivery.clone(),
+                libraries: state.library_admin(),
+            }),
+        )
         .merge(routes::library::router().with_state(libraries.clone()))
         .merge(routes::virtual_libraries::router().with_state(libraries.clone()))
         .merge(routes::external_lists::router().with_state(libraries.clone()))
         .merge(routes::cover_generator::router().with_state(state.image_store()))
-        .merge(routes::browse::router())
+        .merge(routes::browse::router(state.preview_assets()).with_state(state.browse.clone()))
         .merge(routes::taxonomy::router())
         .merge(routes::streaming::router())
         .merge(routes::videos::router().with_state(state.library_admin()))
@@ -203,7 +210,7 @@ fn build_api_routes(state: &ApiState) -> Router<ApiState> {
             }),
         )
         .merge(routes::clouddrive::router().with_state(state.cloud_admin(state.clouddrive.clone())))
-        .merge(routes::direct_link::router())
+        .merge(routes::direct_link::router().with_state(state.delivery.clone()))
         .merge(
             routes::posterizarr::router()
                 .with_state(state.posterizarr_admin(state.posterizarr.clone())),
@@ -224,7 +231,11 @@ fn build_api_routes(state: &ApiState) -> Router<ApiState> {
         )))
         .merge(routes::display::router().with_state(state.accounts()))
         .merge(routes::views::router().with_state(state.browse.clone()))
-        .merge(routes::media_info::router())
+        .merge(
+            routes::media_info::router().with_state(
+                state.playback_info(state.delivery.clone(), state.browse.probes.clone()),
+            ),
+        )
         .merge(routes::environment::router())
         .merge(routes::notifications::router().with_state(state.webhooks.clone()))
         .merge(

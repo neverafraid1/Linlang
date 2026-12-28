@@ -12,7 +12,31 @@ use axum::{
 };
 
 use crate::router::fallback_handler;
-use crate::state::ApiState;
+use emby_app::{
+    browse::Browse, delivery::Delivery, library_admin::LibraryAdmin, media_cleanup::ContentDeletion,
+};
+#[derive(Clone)]
+pub(crate) struct ItemRoutes {
+    pub browse: Browse,
+    pub deletion: ContentDeletion,
+    pub delivery: Delivery,
+    pub libraries: LibraryAdmin,
+}
+impl axum::extract::FromRef<ItemRoutes> for Browse {
+    fn from_ref(state: &ItemRoutes) -> Self {
+        state.browse.clone()
+    }
+}
+impl axum::extract::FromRef<ItemRoutes> for ContentDeletion {
+    fn from_ref(state: &ItemRoutes) -> Self {
+        state.deletion.clone()
+    }
+}
+impl axum::extract::FromRef<ItemRoutes> for LibraryAdmin {
+    fn from_ref(state: &ItemRoutes) -> Self {
+        state.libraries.clone()
+    }
+}
 
 use crate::catalog::params::get_instant_mix;
 use delete::{
@@ -31,7 +55,7 @@ use user_data::{
     favorite_get_not_found, hide_from_resume, item_rating, mark_favorite, unmark_favorite,
 };
 
-pub fn router() -> Router<ApiState> {
+pub(crate) fn router() -> Router<ItemRoutes> {
     Router::new()
         .route("/Items", get(query_items).delete(bulk_delete_items))
         .route("/Search/Hints", any(get_search_hints))

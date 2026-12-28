@@ -1,66 +1,32 @@
-//! Shared subtitle resolution, extraction, caching and HTTP delivery.
-mod cache;
-mod extraction;
-
-use crate::{ApiError, ApiResult, media_io::TempFileGuard, state::SubtitleState};
+use crate::state::SubtitleState;
 use axum::{
     body::Body,
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-pub(crate) use cache::read_subtitle_payload;
-use emby_core::concurrency::lock_unpoisoned;
-use emby_media::subtitle::{
-    HlsSubtitleSegment as HlsSubtitleWindow, IndexedSubtitleCues, SubtitleFormat, SubtitleWindow,
-    apply_subtitle_window, apply_vtt_timestamp_map, convert_file, embedded_delivery_extension,
-    subtitle_mime,
-};
-use extraction::resolve_subtitle_path;
-pub(crate) use extraction::{cached_extraction, subtitle_io_error_response};
-#[cfg(test)]
-pub(crate) use extraction::{
-    extract_embedded_subtitle_to_cache, is_text_subtitle_stream, subtitle_output_format,
+pub(crate) use emby_app::subtitles::SubtitleRequest;
+use emby_app::{
+    AppError,
+    subtitles::{read_subtitle_payload, resolve_subtitle_path},
 };
 use serde_json::Value;
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-    sync::{Arc, LazyLock, Mutex as StdMutex},
-    time::SystemTime,
-};
-use uuid::Uuid;
-pub(crate) enum SubtitleRequest {
-    Direct {
-        format: String,
-        window: SubtitleWindow,
-    },
-    Hls(HlsSubtitleWindow),
-}
-
-impl SubtitleRequest {
-    fn format(&self) -> &str {
-        match self {
-            Self::Direct { format, .. } => format,
-            Self::Hls(_) => "vtt",
-        }
-    }
-
-    fn render_direct(
-        format: String,
-        window: SubtitleWindow,
-        path: &str,
-        data: Vec<u8>,
-    ) -> ApiResult<(Vec<u8>, &'static str)> {
-        let data = convert_file(data, path, &format)?;
-        let data = apply_subtitle_window(data, &format, window);
-        let data = apply_vtt_timestamp_map(data, &format, window);
-        Ok((data, subtitle_mime(&format)))
-    }
+pub(crate) fn subtitle_io_error_response(
+    path: &str,
+    not_found_message: &'static str,
+    error: std::io::Error,
+) -> Response {
+    crate::media_io::file_io_error_response(
+        path,
+        "subtitle",
+        "read",
+        || (StatusCode::NOT_FOUND, not_found_message).into_response(),
+        error,
+    )
 }
 
 pub(crate) async fn serve_resolved_subtitle(
     state: &SubtitleState,
-    row: &emby_db::models::MediaItemRow,
+    row: &emby_app::delivery::DeliverySource,
     source: Option<&Value>,
     index: i32,
     request: SubtitleRequest,
@@ -68,7 +34,7 @@ pub(crate) async fn serve_resolved_subtitle(
 ) -> Response {
     let path = match resolve_subtitle_path(state, row, source, index, request.format()).await {
         Ok(path) => path,
-        Err(error) => return error.into_response(),
+        Err(error) => return crate::ApiError::from(error).into_response(),
     };
     serve_subtitle_file(&path, request, include_body).await
 }
@@ -80,10 +46,10 @@ pub(crate) async fn serve_subtitle_file(
 ) -> Response {
     let (data, mime) = match read_subtitle_payload(path, request).await {
         Ok(payload) => payload,
-        Err(ApiError::IoError(error)) => {
+        Err(AppError::IoError(error)) => {
             return subtitle_io_error_response(path, "Subtitle file not found", error);
         }
-        Err(error) => return error.into_response(),
+        Err(error) => return crate::ApiError::from(error).into_response(),
     };
     Response::builder()
         .status(StatusCode::OK)

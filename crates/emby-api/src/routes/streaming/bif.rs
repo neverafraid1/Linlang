@@ -15,7 +15,7 @@ pub(super) fn serve_bif_bytes(bytes: Vec<u8>, headers: HeaderMap) -> Response {
 }
 
 pub(super) async fn video_index_bif(
-    State(state): State<ApiState>,
+    State(state): State<emby_app::bif::PreviewAssets>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     RawQuery(raw_query): RawQuery,
@@ -28,8 +28,7 @@ pub(super) async fn video_index_bif(
         Ok(width) => width,
         Err(error) => return error.into_response(),
     };
-    let asset =
-        crate::bif::accessible_bif_asset(&state.preview_assets(), auth.user_id, &id, width).await;
+    let asset = crate::bif::accessible_bif_asset(&state, auth.user_id, &id, width).await;
     match asset {
         Ok(Some(asset)) => {
             let path = asset.bif_path.to_string_lossy().to_string();
@@ -37,5 +36,10 @@ pub(super) async fn video_index_bif(
         }
         Ok(None) => serve_bif_bytes(crate::bif::empty_bif_bytes(), headers),
         Err(error) => crate::ApiError::from(error).into_response(),
+    }
+}
+impl axum::extract::FromRef<ApiState> for emby_app::bif::PreviewAssets {
+    fn from_ref(state: &ApiState) -> Self {
+        state.preview_assets()
     }
 }

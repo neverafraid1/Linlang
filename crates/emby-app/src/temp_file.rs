@@ -75,7 +75,7 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(2), async {
             while tokio::fs::try_exists(&path).await.unwrap() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::task::yield_now().await;
             }
         })
         .await

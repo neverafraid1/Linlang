@@ -184,17 +184,12 @@ pub(super) fn subtitle_segment_window(
     length: i32,
     runtime_ticks: Option<i64>,
     clock: HlsClock,
-) -> Option<emby_media::subtitle::HlsSubtitleSegment> {
+) -> Option<SubtitleRequest> {
     let (index, extension) = split_hls_segment_file(segment_file)?;
     if !extension.eq_ignore_ascii_case("vtt") {
         return None;
     }
-    emby_media::subtitle::HlsSubtitleSegment::at_clock(
-        index.parse().ok()?,
-        length,
-        runtime_ticks?,
-        clock,
-    )
+    SubtitleRequest::segment(index.parse().ok()?, length, runtime_ticks?, clock)
 }
 
 pub(super) async fn serve_hls_subtitle_segment(
@@ -231,15 +226,8 @@ pub(super) async fn serve_hls_subtitle_segment(
         .current_subtitle_stream_index
         .or(q.subtitle_stream_index)
         .unwrap_or_default();
-    let response = subtitles::serve_resolved_subtitle(
-        state,
-        &row,
-        source,
-        index,
-        SubtitleRequest::Hls(window),
-        include_body,
-    )
-    .await;
+    let response =
+        subtitles::serve_resolved_subtitle(state, &row, source, index, window, include_body).await;
     if response.status() == StatusCode::NOT_FOUND {
         return missing_hls_subtitle_segment_response(include_body);
     }

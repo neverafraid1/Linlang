@@ -28,21 +28,6 @@ pub(super) struct PlaybackInfoPostQuery {
     pub(super) enable_transcoding: Option<bool>,
 }
 
-#[derive(Debug, Default)]
-pub(super) struct PlaybackInfoQuery {
-    pub(super) user_id: Option<String>,
-    pub(super) media_source_id: Option<String>,
-    pub(super) media_source_id_from_body: bool,
-    pub(super) start_time_ticks: Option<i64>,
-    pub(super) audio_stream_index: Option<i32>,
-    pub(super) subtitle_stream_index: Option<i32>,
-    pub(super) max_streaming_bitrate: Option<i64>,
-    pub(super) is_playback: Option<bool>,
-    pub(super) enable_direct_play: Option<bool>,
-    pub(super) enable_direct_stream: Option<bool>,
-    pub(super) enable_transcoding: Option<bool>,
-}
-
 impl From<PlaybackInfoGetQuery> for PlaybackInfoQuery {
     fn from(query: PlaybackInfoGetQuery) -> Self {
         Self {
@@ -169,61 +154,59 @@ where
     })
 }
 
-impl PlaybackInfoQuery {
-    pub(super) fn merge_post_body(&mut self, request: PlaybackInfoRequestBody) {
-        if request.user_id.is_some() {
-            self.user_id = request.user_id;
-        }
-        if request.media_source_id.is_some() {
-            self.media_source_id = request.media_source_id;
-            self.media_source_id_from_body = true;
-        }
-        if request.start_time_ticks.is_some() {
-            self.start_time_ticks = request.start_time_ticks;
-        }
-        if request.audio_stream_index.is_some() {
-            self.audio_stream_index = request.audio_stream_index;
-        }
-        if request.subtitle_stream_index.is_some() {
-            self.subtitle_stream_index = request.subtitle_stream_index;
-        }
-        if request.max_streaming_bitrate.is_some() {
-            self.max_streaming_bitrate = request.max_streaming_bitrate;
-        } else if self.max_streaming_bitrate.is_none()
-            && let Some(profile_max) = request
-                .device_profile
-                .and_then(|profile| profile.max_streaming_bitrate)
-        {
-            self.max_streaming_bitrate = Some(profile_max);
-        }
-        if request.enable_direct_play.is_some() {
-            self.enable_direct_play = request.enable_direct_play;
-        }
-        if request.enable_direct_stream.is_some() {
-            self.enable_direct_stream = request.enable_direct_stream;
-        }
-        if request.enable_transcoding.is_some() {
-            self.enable_transcoding = request.enable_transcoding;
-        }
-        if request.is_playback.is_some() {
-            self.is_playback = request.is_playback;
-        }
+pub(super) fn merge_post_body(query: &mut PlaybackInfoQuery, request: PlaybackInfoRequestBody) {
+    if request.user_id.is_some() {
+        query.user_id = request.user_id;
+    }
+    if request.media_source_id.is_some() {
+        query.media_source_id = request.media_source_id;
+        query.media_source_id_from_body = true;
+    }
+    if request.start_time_ticks.is_some() {
+        query.start_time_ticks = request.start_time_ticks;
+    }
+    if request.audio_stream_index.is_some() {
+        query.audio_stream_index = request.audio_stream_index;
+    }
+    if request.subtitle_stream_index.is_some() {
+        query.subtitle_stream_index = request.subtitle_stream_index;
+    }
+    if request.max_streaming_bitrate.is_some() {
+        query.max_streaming_bitrate = request.max_streaming_bitrate;
+    } else if query.max_streaming_bitrate.is_none()
+        && let Some(profile_max) = request
+            .device_profile
+            .and_then(|profile| profile.max_streaming_bitrate)
+    {
+        query.max_streaming_bitrate = Some(profile_max);
+    }
+    if request.enable_direct_play.is_some() {
+        query.enable_direct_play = request.enable_direct_play;
+    }
+    if request.enable_direct_stream.is_some() {
+        query.enable_direct_stream = request.enable_direct_stream;
+    }
+    if request.enable_transcoding.is_some() {
+        query.enable_transcoding = request.enable_transcoding;
+    }
+    if request.is_playback.is_some() {
+        query.is_playback = request.is_playback;
     }
 }
 
 pub(super) async fn get_playback_info(
-    State(state): State<ApiState>,
+    State(state): State<PlaybackInfo>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<PlaybackInfoGetQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let item_id =
         parse_media_id(&id).ok_or_else(|| ApiError::ValidationError("Invalid item ID".into()))?;
-    build_playback_info_inner(&state, &auth, &id, item_id, q.into()).await
+    Ok(Json(state.build(&auth, &id, item_id, q.into()).await?))
 }
 
 pub(super) async fn get_playback_info_post(
-    State(state): State<ApiState>,
+    State(state): State<PlaybackInfo>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<PlaybackInfoPostQuery>,
@@ -232,7 +215,7 @@ pub(super) async fn get_playback_info_post(
 ) -> ApiResult<impl IntoResponse> {
     let mut q: PlaybackInfoQuery = q.into();
     let (request, request_body) = parse_playback_info_request(&headers, &body);
-    q.merge_post_body(request);
+    merge_post_body(&mut q, request);
     tracing::debug!(
         item_id = %id,
         user_id = ?q.user_id,
@@ -242,7 +225,7 @@ pub(super) async fn get_playback_info_post(
     );
     let item_id =
         parse_media_id(&id).ok_or_else(|| ApiError::ValidationError("Invalid item ID".into()))?;
-    build_playback_info_inner(&state, &auth, &id, item_id, q).await
+    Ok(Json(state.build(&auth, &id, item_id, q).await?))
 }
 
 pub(super) fn parse_playback_info_request(

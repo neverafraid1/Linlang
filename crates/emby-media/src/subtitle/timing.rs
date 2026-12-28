@@ -1,13 +1,6 @@
 use super::format_vtt_timestamp;
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SubtitleWindow {
-    pub start_ticks: Option<i64>,
-    pub end_ticks: Option<i64>,
-    pub copy_timestamps: bool,
-    pub vtt_time_map_mpegts: Option<u64>,
-}
-
+pub use emby_core::timing::SubtitleWindow;
 pub fn apply_vtt_timestamp_map(
     data: Vec<u8>,
     requested_format: &str,

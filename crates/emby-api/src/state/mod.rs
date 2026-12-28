@@ -6,73 +6,34 @@ mod images;
 
 pub(crate) use images::*;
 
-use crate::error::{ApiError, ApiResult};
 use dashmap::{DashMap, mapref::entry::Entry};
 pub use emby_app::http_client::{ProxyClientBuildError, ProxyHttpClientCache};
 pub use emby_app::types::{BackupStatus, EMBY_COMPAT_VERSION, ServerControl, emby_date};
 use emby_app::{runtime::AppState, sessions::SessionUpdates};
 use emby_clouddrive::{CloudDriveConfig, CloudDriveService};
 use emby_core::{
-    concurrency::{DynamicGate, KeyedAsyncLocks, lock_unpoisoned},
+    concurrency::{DynamicGate, lock_unpoisoned},
     config::{
         MAX_PASSWORD_VERIFICATION_CONCURRENCY, MAX_RENDERED_IMAGE_MEM_ENTRY_BYTES,
         default_password_verification_concurrency, rendered_image_memory_cache_bytes,
     },
 };
 use emby_db::repo::images::MediaVersionImageTarget;
-use emby_media::{strm::StrmRelayHandler, transcode::TranscodeManager};
+use emby_media::transcode::TranscodeManager;
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock},
 };
-use tokio::sync::{Mutex, watch};
+use tokio::sync::watch;
 
-pub(crate) struct SubtitleState {
-    access: emby_catalog::access::CatalogAccess,
-    pub config: Arc<emby_core::config::AppConfig>,
-    pub runtime_config: Arc<emby_app::runtime::RuntimeConfigStore>,
-    pub direct_link: Arc<emby_playback::direct_link::DirectLinkService>,
-    pub clouddrive: Arc<CloudDriveService>,
-    media_extraction_locks: Arc<KeyedAsyncLocks<String>>,
-    media_extraction_semaphore: Arc<tokio::sync::Semaphore>,
-}
-
+pub(crate) use emby_app::subtitles::SubtitleState;
 impl axum::extract::FromRef<ApiState> for SubtitleState {
     fn from_ref(state: &ApiState) -> Self {
-        Self {
-            access: emby_catalog::access::CatalogAccess::new(
-                state.db.clone(),
-                state.authorization.clone(),
-            ),
-            config: state.config.clone(),
-            runtime_config: state.runtime_config.clone(),
-            direct_link: state.direct_link.clone(),
-            clouddrive: state.clouddrive.clone(),
-            media_extraction_locks: state.media_extraction_locks.clone(),
-            media_extraction_semaphore: state.media_extraction_semaphore.clone(),
-        }
+        state.subtitles.clone()
     }
 }
-impl SubtitleState {
-    pub fn catalog_access(&self) -> emby_catalog::access::AccessService<'_> {
-        self.access.service()
-    }
-    pub fn media_extraction_lock(&self, key: String) -> Arc<Mutex<()>> {
-        self.media_extraction_locks.lock_for(key)
-    }
-    pub(crate) async fn acquire_media_extraction_permit(
-        &self,
-    ) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
-        self.media_extraction_semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| ApiError::ServiceUnavailable("媒体提取并发队列暂不可用".into()))
-    }
-}
-
 pub(crate) const DEFAULT_IMAGE_DIMENSION_CACHE_LIMIT: usize = 16_384;
 pub(crate) const DEFAULT_IMAGE_TARGET_CACHE_LIMIT: usize = 16_384;
 const IMAGE_TARGET_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -91,10 +52,7 @@ pub struct ApiState {
     pub(crate) tasks: Option<emby_app::tasks::TaskService>,
     /// Transcode manager for FFmpeg operations
     pub transcode_manager: Arc<TranscodeManager>,
-    /// Process-wide HTTP client for remote STRM relay.  Reqwest clients own
-    /// their connection pool, so rebuilding one per Range request prevents
-    /// keep-alive and TLS reuse during seeking.
-    pub strm_relay: StrmRelayHandler,
+    pub(crate) delivery: emby_app::delivery::Delivery,
     /// Built-in CloudDrive2 integration service (gRPC-Web client, change
     /// monitor status, and playback prefetch coordinator).
     pub clouddrive: Arc<CloudDriveService>,
@@ -118,14 +76,8 @@ pub struct ApiState {
     pub(crate) branding: emby_app::branding::Branding,
     pub(crate) browse: emby_app::browse::Browse,
     pub(crate) images: Arc<ImageState>,
-    /// Collapses concurrent extraction requests for the same cached subtitle
-    /// or attachment. This avoids launching multiple FFmpeg processes for a
-    /// single cache miss.
-    media_extraction_locks: Arc<KeyedAsyncLocks<String>>,
+    pub(crate) subtitles: SubtitleState,
     pub(crate) playback: Arc<emby_playback::PlaybackRuntime>,
-    /// Limits auxiliary FFmpeg work (subtitle and attachment extraction) so
-    /// bursts of metadata requests cannot compete with active playback.
-    media_extraction_semaphore: Arc<tokio::sync::Semaphore>,
     /// Bounds CPU-bound Argon2 work so authentication bursts do not occupy
     /// every Tokio worker that serves media APIs. Dynamically resizable live.
     pub(crate) password_verification_gate: Arc<DynamicGate>,
@@ -144,7 +96,12 @@ impl axum::extract::FromRef<ApiState> for emby_app::browse::Browse {
 }
 impl ApiState {
     pub fn new(inner: AppState, transcode_manager: Arc<TranscodeManager>) -> Self {
+        let direct_link = Arc::new(emby_playback::direct_link::DirectLinkService::new());
+        let clouddrive = CloudDriveService::new(CloudDriveConfig::default());
+        let delivery = inner.delivery(direct_link.clone(), clouddrive.clone());
         Self {
+            subtitles: inner.subtitles(delivery.clone()),
+            delivery,
             encoders: inner.encoder_service(),
             webhooks: Arc::new(crate::webhooks::WebhookService::new(&inner)),
             images: Arc::new(ImageState::new(inner.remote_images())),
@@ -153,9 +110,8 @@ impl ApiState {
             inner,
             tasks: None,
             transcode_manager,
-            strm_relay: StrmRelayHandler::new(),
-            clouddrive: CloudDriveService::new(CloudDriveConfig::default()),
-            direct_link: Arc::new(emby_playback::direct_link::DirectLinkService::new()),
+            direct_link,
+            clouddrive,
             posterizarr: Arc::default(),
             scrobble: Arc::new(crate::scrobble::ScrobbleState::new()),
             playback_reporting: Arc::new(
@@ -164,13 +120,8 @@ impl ApiState {
             server_control_tx: None,
             logging: LogControl::default(),
             session_updates: Arc::default(),
-            media_extraction_locks: Arc::new(KeyedAsyncLocks::default()),
+
             playback: Arc::default(),
-            media_extraction_semaphore: Arc::new(tokio::sync::Semaphore::new(
-                std::thread::available_parallelism()
-                    .map(|parallelism| parallelism.get().clamp(1, 4))
-                    .unwrap_or(1),
-            )),
             password_verification_gate: Arc::new(DynamicGate::new(
                 default_password_verification_concurrency(),
             )),
@@ -196,6 +147,7 @@ impl ApiState {
     }
 
     pub fn with_clouddrive(mut self, clouddrive: Arc<CloudDriveService>) -> Self {
+        self.delivery.set_clouddrive(clouddrive.clone());
         self.clouddrive = clouddrive;
         self
     }
@@ -211,10 +163,6 @@ impl ApiState {
     ) -> Self {
         self.playback_reporting = playback_reporting;
         self
-    }
-
-    pub(crate) fn media_extraction_lock(&self, cache_key: String) -> Arc<Mutex<()>> {
-        self.media_extraction_locks.lock_for(cache_key)
     }
 
     pub fn set_item_dto_concurrency(&self, limit: usize) {

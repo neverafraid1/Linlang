@@ -1,10 +1,14 @@
 //! Apply live playback policy consistently to HEAD, new and reused media sessions.
+mod params;
 mod segments;
 use crate::runtime::RuntimeConfigStore;
 use emby_media::{
     MediaError, MediaResult,
     command::TranscodeParams,
     transcode::{HlsRequestMetadata, HlsSessionHandle, PlaylistOutcome, TranscodeManager},
+};
+pub use params::{
+    ReusedPlaylist, StreamQuery, StreamState, StreamTiming, bitrate_kbps, build_transcode_params,
 };
 pub use segments::{HlsSegments, SegmentLookup};
 use std::sync::Arc;
@@ -15,11 +19,29 @@ pub struct StreamTarget {
     pub user_id: uuid::Uuid,
 }
 
+#[derive(Clone)]
 pub struct StreamExecution {
     transcode_manager: Arc<TranscodeManager>,
     runtime_config: Arc<RuntimeConfigStore>,
 }
 impl StreamExecution {
+    pub async fn cancel(
+        &self,
+        auth: &crate::authentication::AuthenticatedUser,
+        session: Option<&str>,
+        device: Option<&str>,
+    ) -> crate::AppResult<()> {
+        emby_media::transcode::TranscodeControl::new(self.transcode_manager.clone())
+            .cancel(
+                auth.user_id,
+                &auth.device_id,
+                auth.is_admin,
+                session,
+                device,
+            )
+            .await?;
+        Ok(())
+    }
     pub fn new(
         transcode_manager: Arc<TranscodeManager>,
         runtime_config: Arc<RuntimeConfigStore>,

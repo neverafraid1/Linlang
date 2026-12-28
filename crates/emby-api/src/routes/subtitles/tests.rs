@@ -1,11 +1,12 @@
 use super::*;
-use crate::subtitles::{
-    extract_embedded_subtitle_to_cache, is_text_subtitle_stream, read_subtitle_payload,
-    subtitle_output_format,
-};
 use axum::extract::FromRef;
+use emby_app::subtitles::{
+    attachment_cache_name, cached_extraction, external_subtitle_path,
+    extract_embedded_subtitle_to_cache, has_attachment_data, is_text_subtitle_stream,
+    read_subtitle_payload, subtitle_output_format, write_managed_subtitle,
+};
+use emby_app::temp_file::TempFileGuard;
 use emby_media::subtitle::{HlsSubtitleSegment as HlsSubtitleWindow, apply_subtitle_window};
-use std::time::Duration;
 
 #[test]
 fn subtitle_aliases_are_visible_to_the_path_normalizer() {
@@ -30,16 +31,16 @@ fn subtitle_aliases_are_visible_to_the_path_normalizer() {
 async fn concurrent_subtitle_saves_isolate_same_title_and_failed_save_cleanup() {
     let dir = std::env::temp_dir().join(format!("linlang-subtitles-{}", Uuid::new_v4()));
     let first = ManagedSubtitle {
-        data: b"first",
-        display_title: "download.srt",
-        format: "srt",
-        language: "und",
+        data: bytes::Bytes::from_static(b"first"),
+        display_title: "download.srt".into(),
+        format: "srt".into(),
+        language: "und".into(),
         is_forced: false,
         is_hearing_impaired: false,
     };
     let second = ManagedSubtitle {
-        data: b"second",
-        ..first
+        data: bytes::Bytes::from_static(b"second"),
+        ..first.clone()
     };
     let (one, two) = tokio::try_join!(
         write_managed_subtitle(&dir, &first),
@@ -134,19 +135,14 @@ async fn attachment_dump_requires_nonempty_data_and_cleans_up_on_early_exit() {
     let path = dir.path().join("font.ttf");
     assert!(!has_attachment_data(&path).await.unwrap());
     {
-        let _guard = TempFileGuard::new(path.clone());
+        let guard = TempFileGuard::new(path.clone());
         tokio::fs::write(&path, []).await.unwrap();
         assert!(!has_attachment_data(&path).await.unwrap());
         tokio::fs::write(&path, b"font").await.unwrap();
         assert!(has_attachment_data(&path).await.unwrap());
+        guard.remove_now().await;
     }
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while tokio::fs::try_exists(&path).await.unwrap() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("temporary attachment still exists two seconds after dropping the guard");
+    assert!(!tokio::fs::try_exists(&path).await.unwrap());
 }
 
 #[test]
@@ -432,68 +428,15 @@ fn test_api_state_for_subtitles(cache_dir: std::path::PathBuf) -> ApiState {
     ApiState::new(app, std::sync::Arc::new(transcode))
 }
 
-fn test_media_row(path: &str, strm_target: Option<&str>) -> emby_db::models::MediaItemRow {
-    let now = chrono::Utc::now();
-    emby_db::models::MediaItemRow {
+fn test_media_row(path: &str, strm_target: Option<&str>) -> emby_app::delivery::DeliverySource {
+    emby_app::delivery::DeliverySource {
         id: 42,
-        entity_id: 42,
-        presentation_id: 42,
-        guid: None,
-        etag: None,
-        name: "Test".into(),
-        original_title: None,
-        sort_name: None,
-        r#type: "Movie".into(),
-        parent_id: None,
-        series_id: None,
-        season_id: None,
-        index_number: None,
-        parent_index_number: None,
-        production_year: None,
-        community_rating: None,
-        official_rating: None,
-        date_created: now,
-        date_modified: Some(now),
-        premiere_date: None,
-        end_date: None,
-        run_time_ticks: None,
-        is_folder: false,
-        path: Some(path.into()),
         library_id: 1,
-        overview: None,
-        tagline: None,
-        video_codec: None,
-        audio_codec: None,
-        width: None,
-        height: None,
-        average_frame_rate: None,
-        container: Some("mkv".into()),
-        size: Some(1024),
-        media_source_run_time_ticks: None,
-        media_sources: json!([]),
-        media_streams: json!([]),
-        provider_ids: json!({}),
-        image_tags: json!({}),
-        backdrop_image_tags: json!([]),
-        people: json!([]),
-        genres: json!([]),
-        studios: json!([]),
-        tags: json!([]),
-        chapters: json!([]),
-        external_urls: json!([]),
-        remote_trailers: json!([]),
-        locked_fields: json!([]),
-        extra_data: json!({}),
-        is_locked: false,
-        tmdb_collection_id: None,
-        tmdb_collection_name: None,
-        strm_target: strm_target.map(str::to_owned),
-        intro_start_ticks: None,
-        intro_end_ticks: None,
-        credits_start_ticks: None,
+        path: Some(path.to_owned()),
+        target: strm_target.map(str::to_owned),
+        ..Default::default()
     }
 }
-
 #[tokio::test]
 async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remote_strm() {
     let dir = tempfile::tempdir().unwrap();
@@ -504,11 +447,11 @@ async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remot
     // 1. Default off blocks even local embedded extraction without touching cache/ffmpeg.
     assert!(matches!(
         extract_embedded_subtitle_to_cache(&crate::state::SubtitleState::from_ref(&state), &local_row, 2, "srt").await,
-        Err(ApiError::NotFound(msg)) if msg.contains("disabled")
+        Err(emby_app::AppError::NotFound(msg)) if msg.contains("disabled")
     ));
     assert!(matches!(
         extract_attachment_to_cache(&crate::state::SubtitleState::from_ref(&state), &local_row, 3, "font.ttf").await,
-        Err(ApiError::NotFound(msg)) if msg.contains("disabled")
+        Err(emby_app::AppError::NotFound(msg)) if msg.contains("disabled")
     ));
     assert!(!dir.path().join("subtitles").exists());
     assert!(!dir.path().join("attachments").exists());
@@ -521,11 +464,11 @@ async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remot
     }
     assert!(matches!(
         extract_embedded_subtitle_to_cache(&crate::state::SubtitleState::from_ref(&state), &remote_row, 2, "srt").await,
-        Err(ApiError::NotFound(msg)) if msg.contains("remote")
+        Err(emby_app::AppError::NotFound(msg)) if msg.contains("remote")
     ));
     assert!(matches!(
         extract_attachment_to_cache(&crate::state::SubtitleState::from_ref(&state), &remote_row, 3, "font.ttf").await,
-        Err(ApiError::NotFound(msg)) if msg.contains("remote")
+        Err(emby_app::AppError::NotFound(msg)) if msg.contains("remote")
     ));
     assert!(!dir.path().join("subtitles").exists());
     assert!(!dir.path().join("attachments").exists());
@@ -543,7 +486,7 @@ async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remot
     let cd_row = test_media_row("/mnt/cd2/115/Movie.mkv", None);
     assert!(matches!(
         extract_embedded_subtitle_to_cache(&crate::state::SubtitleState::from_ref(&state), &cd_row, 2, "vtt").await,
-        Err(ApiError::NotFound(msg)) if msg.contains("CloudDrive2")
+        Err(emby_app::AppError::NotFound(msg)) if msg.contains("CloudDrive2")
     ));
     assert!(!dir.path().join("subtitles").exists());
 
@@ -575,7 +518,9 @@ async fn cancelled_extraction_keeps_cache_lock_until_publish() {
         .join("attachments")
         .join(row.id.to_string())
         .join("font.ttf");
-    let lock = state.media_extraction_lock("attachment-test".into());
+    let lock = state
+        .subtitles
+        .media_extraction_lock("attachment-test".into());
     let (started, ready) = tokio::sync::oneshot::channel();
     let (release, resume) = tokio::sync::oneshot::channel();
     let caller = tokio::spawn(async move {

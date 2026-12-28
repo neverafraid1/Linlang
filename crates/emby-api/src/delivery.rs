@@ -3,7 +3,6 @@ use crate::{
     ApiError, ApiResult,
     access::{resolve_client_ip, resolve_client_network, resolve_client_network_checked},
     middleware::auth::{AuthenticatedUser, header_value},
-    state::ApiState,
 };
 use axum::{
     body::Body,
@@ -11,46 +10,32 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use emby_app::clouddrive::{CloudDriveObserver, local_media_path};
-use emby_db::{models::MediaItemRow, repo::users::get_name_by_id};
+use emby_app::delivery::{Delivery, DeliverySource};
+
+#[cfg(test)]
+use emby_app::delivery::{CONTEXT_UNAVAILABLE, NETWORK_UNAVAILABLE};
+#[cfg(test)]
 use emby_dto::admin::DirectLinkNetworkPolicy;
+#[cfg(test)]
+use emby_playback::direct_link::CONFIG_UNAVAILABLE;
 use emby_playback::{
-    delivery::{DeliveryPlan, DirectPlay},
-    direct_link::{
-        CONFIG_UNAVAILABLE, DirectLinkContext, DirectLinkRequestType, ResolvedDirectLink,
-    },
+    delivery::DeliveryPlan,
+    direct_link::{DirectLinkContext, DirectLinkRequestType, ResolvedDirectLink},
 };
 use std::net::{IpAddr, SocketAddr};
 
-pub(crate) async fn is_managed_subtitle_path(
-    direct_link: &emby_playback::direct_link::DirectLinkService,
-    clouddrive: &emby_clouddrive::CloudDriveService,
-    library_id: i64,
-    path: &str,
-) -> bool {
-    direct_link
-        .config()
-        .manages_subtitle_path(Some(library_id), path)
-        || clouddrive.is_managed_media_path(path).await
-}
-
 pub(crate) async fn diagnostic_context(
-    state: &ApiState,
+    state: &Delivery,
     auth: &AuthenticatedUser,
-    item: Option<&MediaItemRow>,
+    item: Option<&DeliverySource>,
     path: &str,
     request: DirectLinkRequest<'_>,
 ) -> ApiResult<DirectLinkContext> {
-    let network = resolve_client_network(state, request.headers, request.peer_ip()).await;
+    let network = resolve_client_network(&state.accounts, request.headers, request.peer_ip()).await;
     let mut ctx = build_context(auth, item, path, &request, network);
-    ctx.username = lookup_username(&state.db, auth)
-        .await?
-        .ok_or_else(missing_user)?;
+    ctx.username = state.username(auth).await?.ok_or_else(missing_user)?;
     Ok(ctx)
 }
-
-const NETWORK_UNAVAILABLE: &str = "Unable to verify client network for direct-link policy";
-const CONTEXT_UNAVAILABLE: &str = "Unable to resolve direct-link context";
 
 pub(crate) struct DirectLinkRequest<'a> {
     pub request_type: DirectLinkRequestType,
@@ -67,32 +52,13 @@ impl DirectLinkRequest<'_> {
     }
 }
 
-async fn lookup_username(
-    db: &emby_db::PgPool,
-    auth: &AuthenticatedUser,
-) -> ApiResult<Option<String>> {
-    if auth.user_id.is_nil() {
-        // Server-wide admin API keys have no associated user row.
-        Ok(Some("API Key".into()))
-    } else if let Some(name) = auth
-        .user_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-    {
-        Ok(Some(name.to_owned()))
-    } else {
-        get_name_by_id(db, auth.user_id).await.map_err(Into::into)
-    }
-}
-
 fn missing_user() -> ApiError {
     ApiError::Unauthorized("User no longer exists".into())
 }
 
 fn build_context(
     auth: &AuthenticatedUser,
-    item: Option<&MediaItemRow>,
+    item: Option<&DeliverySource>,
     path: &str,
     request: &DirectLinkRequest<'_>,
     (client_ip, is_lan): (Option<IpAddr>, bool),
@@ -118,117 +84,37 @@ fn build_context(
     }
 }
 
-pub(crate) struct DeliveryState {
-    db: emby_db::PgPool,
-    accounts: emby_app::authentication::Accounts,
-    direct_link: std::sync::Arc<emby_playback::direct_link::DirectLinkService>,
-    clouddrive: std::sync::Arc<emby_clouddrive::CloudDriveService>,
-}
-impl From<&ApiState> for DeliveryState {
-    fn from(state: &ApiState) -> Self {
-        Self {
-            db: state.db.clone(),
-            accounts: state.accounts(),
-            direct_link: state.direct_link.clone(),
-            clouddrive: state.clouddrive.clone(),
-        }
-    }
-}
 /// Call only after authorizing access to the selected media source and operation.
 pub(crate) async fn try_direct_link_redirect(
-    state: &DeliveryState,
+    state: &Delivery,
     auth: &AuthenticatedUser,
-    item: &MediaItemRow,
+    item: &DeliverySource,
     path: &str,
     request: DirectLinkRequest<'_>,
 ) -> Option<Response> {
-    let read = state.direct_link.ensure_loaded(&state.db);
+    let read = state.load();
     redirect_with_setting(state, auth, item, path, request, read).await
 }
 
 async fn redirect_with_setting(
-    state: &DeliveryState,
+    state: &Delivery,
     auth: &AuthenticatedUser,
-    item: &MediaItemRow,
+    item: &DeliverySource,
     path: &str,
     request: DirectLinkRequest<'_>,
     read: impl Future<Output = emby_playback::PlaybackResult<()>>,
 ) -> Option<Response> {
-    let context = |network| build_context(auth, Some(item), path, &request, network);
-    if read.await.is_err() {
-        return preparation_error(state, context((None, false)), false, CONFIG_UNAVAILABLE);
-    }
-    let config = state.direct_link.config();
-    let download = request.request_type == DirectLinkRequestType::Download;
-    // Exclude unrelated libraries, paths and operations before classifying the network.
-    if !config.matches_scope(Some(item.library_id), path, false, download) {
-        return None;
-    }
     let peer = request.peer_ip();
-    let wan_only = config.network_policy == DirectLinkNetworkPolicy::WanOnly;
-    let network = match resolve_client_network_checked(&state.accounts, request.headers, peer).await
-    {
-        Ok((_, true)) if wan_only => return None,
-        Ok(network) => network,
-        Err(_) => {
-            let ip = resolve_client_ip(request.headers, peer, false).map(|ip| ip.to_canonical());
-            if wan_only {
-                return preparation_error(
-                    state,
-                    context((ip, false)),
-                    config.allow_fallback,
-                    NETWORK_UNAVAILABLE,
-                );
-            }
-            (ip, false)
-        }
-    };
-    resolve_in_scope(
-        state,
-        &auth.session_id,
-        path,
-        context(network),
-        lookup_username(&state.db, auth).await,
-        config.allow_fallback,
-    )
-    .await
+    let socket = resolve_client_ip(request.headers, peer, false).map(|ip| ip.to_canonical());
+    let context = build_context(auth, Some(item), path, &request, (socket, false));
+    let network = resolve_client_network_checked(&state.accounts, request.headers, peer);
+    plan_response(state.decide(auth, context, read, network).await)
 }
-
-async fn resolve_in_scope(
-    state: &DeliveryState,
-    session_id: &str,
-    path: &str,
-    mut ctx: DirectLinkContext,
-    username: ApiResult<Option<String>>,
-    allow_fallback: bool,
-) -> Option<Response> {
-    match username {
-        Ok(Some(name)) => {
-            ctx.username = name;
-            let intent = ctx.request_type;
-            let resolution = state.direct_link.resolve(ctx).await;
-            let observer = CloudDriveObserver(&state.clouddrive);
-            let local = local_media_path(path).map(|local_media_path| DirectPlay {
-                session_id,
-                local_media_path,
-                observer: &observer,
-            });
-            resolution_response(resolution.into_plan(intent, local))
-        }
-        Ok(None) => Some(missing_user().into_response()),
-        Err(_) => preparation_error(state, ctx, allow_fallback, CONTEXT_UNAVAILABLE),
+fn plan_response(plan: emby_app::AppResult<DeliveryPlan<ResolvedDirectLink>>) -> Option<Response> {
+    match plan {
+        Ok(plan) => resolution_response(plan),
+        Err(error) => Some(ApiError::from(error).into_response()),
     }
-}
-
-fn preparation_error(
-    state: &DeliveryState,
-    ctx: DirectLinkContext,
-    allow_fallback: bool,
-    message: &'static str,
-) -> Option<Response> {
-    let intent = ctx.request_type;
-    let resolution = state.direct_link.record_error(ctx, allow_fallback, message);
-    resolution_response(resolution.into_plan(intent, None))
 }
 
 fn resolution_response(resolution: DeliveryPlan<ResolvedDirectLink>) -> Option<Response> {
@@ -268,7 +154,8 @@ fn redirect_response(resolved: ResolvedDirectLink) -> Response {
 mod tests {
     use super::*;
     use crate::middleware::path_normalizer::canonicalize_emby_path;
-    use crate::routes::direct_link::{parse_request_type, router, test_source};
+    use crate::routes::direct_link::{parse_request_type, router};
+    use crate::state::ApiState;
     use axum::{Json, Router, routing::post};
     use axum::{
         body::to_bytes,
@@ -336,7 +223,7 @@ mod tests {
         let (app, _, _) = AppState::new(pool, config, tx, None);
         let state = ApiState::new(app, Arc::new(transcode));
         let routes = router()
-            .with_state(state.clone())
+            .with_state(state.delivery.clone())
             .layer(Extension(test_user(is_admin)));
         Ok((routes, state))
     }
@@ -354,64 +241,13 @@ mod tests {
         }
     }
 
-    fn test_item(library_id: i64) -> MediaItemRow {
-        MediaItemRow {
+    fn test_item(library_id: i64) -> DeliverySource {
+        DeliverySource {
             id: 1,
-            entity_id: 1,
-            presentation_id: 1,
-            guid: None,
-            etag: None,
             name: "Example".into(),
-            original_title: None,
-            sort_name: None,
-            r#type: "Movie".into(),
-            parent_id: None,
-            series_id: None,
-            season_id: None,
-            index_number: None,
-            parent_index_number: None,
-            production_year: None,
-            community_rating: None,
-            official_rating: None,
-            date_created: Default::default(),
-            date_modified: None,
-            premiere_date: None,
-            end_date: None,
-            run_time_ticks: None,
-            is_folder: false,
-            path: Some("/media/example.mkv".into()),
             library_id,
-            overview: None,
-            tagline: None,
-            video_codec: None,
-            audio_codec: None,
-            width: None,
-            height: None,
-            average_frame_rate: None,
-            container: None,
-            size: None,
-            media_source_run_time_ticks: None,
-            media_sources: Value::Null,
-            media_streams: Value::Null,
-            provider_ids: Value::Null,
-            image_tags: Value::Null,
-            backdrop_image_tags: Value::Null,
-            people: Value::Null,
-            genres: Value::Null,
-            studios: Value::Null,
-            tags: Value::Null,
-            chapters: Value::Null,
-            external_urls: Value::Null,
-            remote_trailers: Value::Null,
-            locked_fields: Value::Null,
-            extra_data: Value::Null,
-            is_locked: false,
-            tmdb_collection_id: None,
-            tmdb_collection_name: None,
-            strm_target: None,
-            intro_start_ticks: None,
-            intro_end_ticks: None,
-            credits_start_ticks: None,
+            path: Some("/media/example.mkv".into()),
+            ..Default::default()
         }
     }
 
@@ -474,14 +310,8 @@ mod tests {
                 connect_info: Some(Extension(ConnectInfo(proxy))),
                 ..stream_request(&headers)
             };
-            let result = try_direct_link_redirect(
-                &DeliveryState::from(&state),
-                &auth,
-                &item,
-                "/media/a",
-                request,
-            )
-            .await;
+            let result =
+                try_direct_link_redirect(&state.delivery, &auth, &item, "/media/a", request).await;
             assert_policy_error(&state, result, allow_fallback, NETWORK_UNAVAILABLE).await?;
         }
         Ok(())
@@ -506,8 +336,7 @@ mod tests {
             let item = test_item(library_id);
             let request = stream_request(&headers);
             let result =
-                try_direct_link_redirect(&DeliveryState::from(&state), &auth, &item, path, request)
-                    .await;
+                try_direct_link_redirect(&state.delivery, &auth, &item, path, request).await;
             assert!(result.is_none(), "library {library_id} {path}");
         }
         assert!(state.direct_link.logs().is_empty());
@@ -524,21 +353,17 @@ mod tests {
                 ..stream_request(&headers)
             };
             let result =
-                try_direct_link_redirect(&DeliveryState::from(&state), &auth, &item, path, request)
-                    .await;
+                try_direct_link_redirect(&state.delivery, &auth, &item, path, request).await;
             assert_policy_error(&state, result, allow_fallback, CONTEXT_UNAVAILABLE).await?;
 
             let request = stream_request(&headers);
             let context = build_context(&auth, Some(&item), path, &request, (None, false));
-            let response = resolve_in_scope(
-                &DeliveryState::from(&state),
-                &auth.session_id,
-                path,
-                context,
-                Ok(None),
-                allow_fallback,
+            let response = plan_response(
+                state
+                    .delivery
+                    .resolve(&auth.session_id, context, Ok(None), allow_fallback)
+                    .await,
             )
-            .await
             .ok_or("expected missing user rejection")?;
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
             let body = to_bytes(response.into_body(), 4096).await?;
@@ -567,9 +392,7 @@ mod tests {
         let unavailable = DirectLinkLoadFailure::DatabaseUnavailable;
         state.direct_link.mark_load_failed(unavailable);
         let request = stream_request(&headers);
-        let response =
-            try_direct_link_redirect(&DeliveryState::from(&state), &auth, &item, path, request)
-                .await;
+        let response = try_direct_link_redirect(&state.delivery, &auth, &item, path, request).await;
         assert_blocked(response, CONFIG_UNAVAILABLE).await?;
         assert_eq!(state.direct_link.load_failure(), Some(unavailable));
         for method in [Method::GET, Method::POST] {
@@ -584,7 +407,7 @@ mod tests {
 
         // Only replace the setting read. The closed pool still exercises the All
         // policy's socket fallback, and the admin API key needs no user row.
-        let delivery = DeliveryState::from(&state);
+        let delivery = state.delivery.clone();
         let retry = |raw| {
             let read = state
                 .direct_link
@@ -718,14 +541,14 @@ mod tests {
             path: Some("  /media/video.mkv  ".into()),
             ..Default::default()
         };
-        let (path, item) = test_source(&state, &req).await?;
+        let (path, item) = state.delivery.test_source(&req).await?;
         assert_eq!(path, "/media/video.mkv");
         assert!(item.is_none());
         let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-for", "203.0.113.9".parse()?);
         let peer = Some("::ffff:192.168.1.50".parse()?);
         assert_eq!(
-            resolve_client_network(&state, &headers, peer).await,
+            resolve_client_network(&state.accounts(), &headers, peer).await,
             (Some(IpAddr::from([192, 168, 1, 50])), true)
         );
         Ok(())
@@ -778,7 +601,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-for", "203.0.113.42".parse()?);
         let response = try_direct_link_redirect(
-            &DeliveryState::from(&state),
+            &state.delivery,
             &auth,
             &item,
             "/media/example.mkv",

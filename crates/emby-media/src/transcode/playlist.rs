@@ -1,11 +1,6 @@
 //! HLS startup and playlist readiness for new and reused sessions.
 use super::{HlsRequestMetadata, HlsSessionHandle, MediaResult, TranscodeManager, TranscodeParams};
-pub enum PlaylistOutcome {
-    Ready(String),
-    HardwareFailed,
-    NotReady,
-}
-
+pub use emby_core::hls::PlaylistOutcome;
 impl HlsSessionHandle {
     pub async fn playlist(self, retry_hw: bool) -> PlaylistOutcome {
         match wait_for_playlist(

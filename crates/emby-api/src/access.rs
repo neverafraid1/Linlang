@@ -10,6 +10,7 @@ use axum::http::{HeaderMap, StatusCode};
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
+#[cfg(test)]
 use crate::state::ApiState;
 
 pub use emby_catalog::access::*;
@@ -172,11 +173,11 @@ pub(crate) async fn resolve_request_ip_string(
 }
 
 pub(crate) async fn resolve_client_network(
-    state: &ApiState,
+    state: &Accounts,
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
 ) -> (Option<IpAddr>, bool) {
-    resolve_client_network_checked(&state.accounts(), headers, peer_ip)
+    resolve_client_network_checked(state, headers, peer_ip)
         .await
         .unwrap_or_else(|_| {
             // Without settings, trust only the socket peer and the built-in LAN ranges.
@@ -477,7 +478,7 @@ mod tests {
             ("::ffff:203.0.113.9", "203.0.113.9", false),
         ] {
             assert_eq!(
-                resolve_client_network(&state, &headers, Some(peer.parse()?)).await,
+                resolve_client_network(&state.accounts(), &headers, Some(peer.parse()?)).await,
                 (Some(canonical.parse()?), is_lan)
             );
         }

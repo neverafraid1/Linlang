@@ -16,7 +16,7 @@ pub(super) async fn get_attachment_stream(
     )
     .await
     {
-        Ok(row) => row,
+        Ok(row) => emby_app::delivery::DeliverySource::from(row),
         Err(e) => return crate::ApiError::from(e).into_response(),
     };
 
@@ -26,18 +26,18 @@ pub(super) async fn get_attachment_stream(
     }
     match extract_attachment_to_cache(&state, &row, index, &filename).await {
         Ok(path) => serve_attachment_file(&path.to_string_lossy(), &filename).await,
-        Err(ApiError::NotFound(_)) => {
+        Err(emby_app::AppError::NotFound(_)) => {
             (StatusCode::NOT_FOUND, "Attachment stream not found").into_response()
         }
         Err(error) => {
             tracing::warn!(item_id = %id, index, %error, "Attachment stream extraction failed");
-            error.into_response()
+            ApiError::from(error).into_response()
         }
     }
 }
 
 fn find_media_stream_path(
-    row: &emby_db::models::MediaItemRow,
+    row: &emby_app::delivery::DeliverySource,
     index: i32,
     stream_type: &str,
 ) -> Option<String> {
@@ -80,74 +80,7 @@ pub(super) async fn serve_attachment_file(path: &str, filename: &str) -> Respons
     }
 }
 
-pub(super) async fn extract_attachment_to_cache(
-    state: &crate::state::SubtitleState,
-    row: &emby_db::models::MediaItemRow,
-    index: i32,
-    filename: &str,
-) -> ApiResult<std::path::PathBuf> {
-    if !state
-        .runtime_config
-        .read()
-        .await
-        .enable_on_the_fly_attachment_extraction
-    {
-        return Err(ApiError::NotFound(
-            "On-the-fly attachment extraction is disabled".into(),
-        ));
-    }
-    let ffmpeg_path = state.config.ffmpeg_path.clone();
-    cached_extraction(
-        state,
-        row,
-        "attachments",
-        attachment_cache_name(index, filename),
-        format!("attachment:{}:{index}", row.id),
-        move |input, temp_path| async move {
-            let input = input.as_str();
-            let temp_path = temp_path.as_path();
-            // FFmpeg dumps attachments while opening the input. With no normal
-            // output specified it can then exit nonzero despite a complete dump.
-            for dump in [true, false] {
-                let mut command = emby_media::process::extraction_command(&ffmpeg_path);
-                if dump {
-                    command
-                        .arg(format!("-dump_attachment:{index}"))
-                        .arg(temp_path)
-                        .args(["-i", input]);
-                } else {
-                    command
-                        .args(["-i", input, "-map", &format!("0:{index}"), "-c", "copy"])
-                        .arg(temp_path);
-                }
-                command.stderr(std::process::Stdio::null());
-                let status =
-                    tokio::time::timeout(std::time::Duration::from_secs(60), command.status())
-                        .await
-                        .map_err(|_| {
-                            ApiError::GatewayTimeout("提取内嵌附件超时（60 秒）".into())
-                        })??;
-                if (dump || status.success()) && has_attachment_data(temp_path).await? {
-                    return Ok(());
-                }
-            }
-            Err(ApiError::NotFound(
-                "Attachment stream could not be extracted".into(),
-            ))
-        },
-    )
-    .await
-}
-
-pub(super) async fn has_attachment_data(path: &std::path::Path) -> std::io::Result<bool> {
-    match tokio::fs::metadata(path).await {
-        Ok(metadata) => Ok(metadata.is_file() && metadata.len() > 0),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-fn attachment_file_name(row: &emby_db::models::MediaItemRow, index: i32) -> String {
+fn attachment_file_name(row: &emby_app::delivery::DeliverySource, index: i32) -> String {
     let candidate = row.media_streams.as_array().and_then(|streams| {
         streams.iter().find_map(|stream| {
             let stream_index = stream.get("Index").and_then(|v| v.as_i64()).unwrap_or(-1);
@@ -166,10 +99,6 @@ fn attachment_file_name(row: &emby_db::models::MediaItemRow, index: i32) -> Stri
         })
     });
     sanitize_attachment_filename(candidate.as_deref().unwrap_or("attachment.bin"))
-}
-
-pub(super) fn attachment_cache_name(index: i32, filename: &str) -> String {
-    format!("{index}_{filename}")
 }
 
 pub(super) fn sanitize_attachment_filename(name: &str) -> String {

@@ -10,16 +10,16 @@ use axum::{
 };
 use emby_playback::direct_link::DirectLinkRequestType;
 
+use super::ItemRoutes;
 use crate::access::require_item_with_permissions;
 use crate::delivery::{DirectLinkRequest, try_direct_link_redirect};
 use crate::middleware::auth::AuthenticatedUser;
-use crate::state::ApiState;
 use emby_app::browse::items::query::parse_item_resource_id;
 
 // ── 文件下载 ──────────────────────────────────────────────────
 
 pub(super) async fn download_item(
-    State(state): State<ApiState>,
+    State(state): State<ItemRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     method: Method,
     headers: HeaderMap,
@@ -30,7 +30,7 @@ pub(super) async fn download_item(
 }
 
 pub(super) async fn file_item(
-    State(state): State<ApiState>,
+    State(state): State<ItemRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     method: Method,
     headers: HeaderMap,
@@ -43,7 +43,7 @@ pub(super) async fn file_item(
 }
 
 pub(super) async fn serve_item_file(
-    state: ApiState,
+    state: ItemRoutes,
     auth: AuthenticatedUser,
     method: Method,
     headers: HeaderMap,
@@ -53,11 +53,11 @@ pub(super) async fn serve_item_file(
 ) -> ApiResult<Response> {
     let uid = parse_item_resource_id(&id)?;
     let (row, permissions) =
-        require_item_with_permissions(state.catalog_access(), auth.user_id, uid).await?;
+        require_item_with_permissions(state.browse.catalog_access(), auth.user_id, uid).await?;
     if (enforce_download_policy || !permissions.allows("EnableMediaPlayback"))
         && let Some(user_name) = permissions
             .denied_user_name(
-                state.catalog_access(),
+                state.browse.catalog_access(),
                 auth.user_id,
                 "EnableContentDownloading",
             )
@@ -78,13 +78,14 @@ pub(super) async fn serve_item_file(
     if row.is_folder {
         return Err(ApiError::NotFound("Item has no downloadable file".into()));
     }
+    let row = emby_app::delivery::DeliverySource::from(row);
     let path = row
         .play_path()
         .ok_or_else(|| ApiError::NotFound("Item has no file path".into()))?;
 
     if method == Method::GET
         && let Some(response) = try_direct_link_redirect(
-            &crate::delivery::DeliveryState::from(&state),
+            &state.delivery,
             &auth,
             &row,
             path,
@@ -100,10 +101,10 @@ pub(super) async fn serve_item_file(
         return Ok(response);
     }
 
-    if emby_media::strm::is_remote_target(path) {
+    if row.remote() {
         let download_name = safe_remote_download_filename(&row);
         return Ok(crate::media_io::relay_remote_media(
-            &state.strm_relay,
+            &state.delivery,
             path,
             "application/octet-stream",
             headers,
@@ -160,7 +161,7 @@ pub(super) fn attachment_header(path: &str) -> String {
     format!("attachment; filename=\"{}\"", urlencoding::encode(path))
 }
 
-pub(super) fn safe_remote_download_filename(row: &emby_db::models::MediaItemRow) -> String {
+pub(super) fn safe_remote_download_filename(row: &emby_app::delivery::DeliverySource) -> String {
     let base = row
         .path
         .as_deref()

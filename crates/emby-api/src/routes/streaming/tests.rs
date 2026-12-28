@@ -238,12 +238,7 @@ async fn hls_subtitle_urls_serve_the_advertised_vtt_windows() {
             parsed.timing.hls_clock(),
         )
         .unwrap();
-        let response = subtitles::serve_subtitle_file(
-            file.to_str().unwrap(),
-            SubtitleRequest::Hls(window),
-            true,
-        )
-        .await;
+        let response = subtitles::serve_subtitle_file(file.to_str().unwrap(), window, true).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers()[header::CONTENT_TYPE],

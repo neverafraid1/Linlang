@@ -4,8 +4,6 @@ use crate::{
     access::require_admin,
     delivery::{DirectLinkRequest, diagnostic_context},
     middleware::auth::AuthenticatedUser,
-    resource_ids::parse_media_id,
-    state::ApiState,
 };
 use axum::{
     Json, Router,
@@ -13,7 +11,7 @@ use axum::{
     http::HeaderMap,
     routing::{get, post},
 };
-use emby_db::models::MediaItemRow;
+use emby_app::delivery::Delivery;
 use emby_dto::admin::{
     DirectLinkCacheClearResult, DirectLinkConfigView, DirectLinkLogEntry, DirectLinkTestRequest,
     DirectLinkTestResult, UpdateDirectLinkConfigPayload,
@@ -21,7 +19,7 @@ use emby_dto::admin::{
 use emby_playback::direct_link::DirectLinkRequestType;
 use std::net::SocketAddr;
 
-pub fn router() -> Router<ApiState> {
+pub fn router() -> Router<Delivery> {
     Router::new()
         .route(
             "/Linlang/DirectLink/Config",
@@ -33,21 +31,21 @@ pub fn router() -> Router<ApiState> {
 }
 
 async fn get_config(
-    State(state): State<ApiState>,
+    State(state): State<Delivery>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<Json<DirectLinkConfigView>> {
     require_admin(&auth)?;
-    state.direct_link.ensure_loaded(&state.db).await?;
+    state.load().await?;
     Ok(Json(state.direct_link.config_view()))
 }
 
 async fn update_config(
-    State(state): State<ApiState>,
+    State(state): State<Delivery>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(patch): Json<UpdateDirectLinkConfigPayload>,
 ) -> ApiResult<Json<DirectLinkConfigView>> {
     require_admin(&auth)?;
-    Ok(Json(state.direct_link.update(&state.db, patch).await?))
+    Ok(Json(state.update(patch).await?))
 }
 
 pub(crate) fn parse_request_type(value: Option<&str>) -> ApiResult<DirectLinkRequestType> {
@@ -59,43 +57,17 @@ pub(crate) fn parse_request_type(value: Option<&str>) -> ApiResult<DirectLinkReq
     }
 }
 
-pub(crate) async fn test_source(
-    state: &ApiState,
-    req: &DirectLinkTestRequest,
-) -> ApiResult<(String, Option<MediaItemRow>)> {
-    let Some(item_id) = req.item_id.as_deref() else {
-        let path = req
-            .path
-            .as_deref()
-            .map(str::trim)
-            .filter(|path| !path.is_empty())
-            .ok_or_else(|| ApiError::ValidationError("ItemId or Path is required".into()))?;
-        return Ok((path.to_owned(), None));
-    };
-
-    let id = parse_media_id(item_id)
-        .ok_or_else(|| ApiError::ValidationError("Invalid ItemId".into()))?;
-    let row = emby_db::repo::items::get_by_id(&state.db, id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Item {id} not found")))?;
-    let path = row
-        .play_path()
-        .filter(|path| !path.trim().is_empty())
-        .ok_or_else(|| ApiError::ValidationError("Item has no playback path".into()))?;
-    Ok((path.to_owned(), Some(row)))
-}
-
 async fn test_resolve(
-    State(state): State<ApiState>,
+    State(state): State<Delivery>,
     Extension(auth): Extension<AuthenticatedUser>,
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<DirectLinkTestRequest>,
 ) -> ApiResult<Json<DirectLinkTestResult>> {
     require_admin(&auth)?;
-    state.direct_link.ensure_loaded(&state.db).await?;
+    state.load().await?;
     let request_type = parse_request_type(req.request_type.as_deref())?;
-    let (path, item) = test_source(&state, &req).await?;
+    let (path, item) = state.test_source(&req).await?;
     let request = DirectLinkRequest {
         request_type,
         headers: &headers,
@@ -107,7 +79,7 @@ async fn test_resolve(
 }
 
 async fn get_logs(
-    State(state): State<ApiState>,
+    State(state): State<Delivery>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<Json<Vec<DirectLinkLogEntry>>> {
     require_admin(&auth)?;
@@ -115,7 +87,7 @@ async fn get_logs(
 }
 
 async fn clear_cache(
-    State(state): State<ApiState>,
+    State(state): State<Delivery>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<Json<DirectLinkCacheClearResult>> {
     require_admin(&auth)?;

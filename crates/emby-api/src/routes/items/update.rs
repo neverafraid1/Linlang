@@ -4,19 +4,19 @@ use crate::access::{emby_guid_format_error, emby_object_ref_error, require_admin
 use crate::error::{ApiError, ApiResult};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
-use crate::state::ApiState;
 use axum::{
     Json,
     extract::{Extension, Path, State},
     http::StatusCode,
     response::IntoResponse,
 };
+use emby_app::library_admin::LibraryAdmin;
 use serde_json::Value;
 
 // ── POST /Items/{id} — update item metadata ──────────────────
 
 pub(super) async fn update_item_handler(
-    State(state): State<ApiState>,
+    State(state): State<LibraryAdmin>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     body: Option<Json<serde_json::Value>>,
@@ -38,7 +38,7 @@ pub(super) async fn update_item_handler(
         return Err(update_item_type_error(&body));
     }
     let uid = parse_update_item_resource_id(&id)?;
-    emby_app::library_admin::edits::update(&state.library_admin(), uid, body).await?;
+    emby_app::library_admin::edits::update(&state, uid, body).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 pub(super) fn update_item_type_error(body: &Value) -> ApiError {

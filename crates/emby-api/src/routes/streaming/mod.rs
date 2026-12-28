@@ -33,10 +33,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use emby_media::{
-    command::{HlsClock, TranscodeParams},
-    strm::is_remote_target as is_remote_play_path,
+use emby_app::streaming::{
+    StreamQuery, StreamState, StreamTarget, StreamTiming, bitrate_kbps, build_transcode_params,
 };
+use emby_core::timing::HlsClock;
+#[cfg(test)]
+use emby_media::command::TranscodeParams;
 use emby_playback::direct_link::DirectLinkRequestType;
 use serde::Deserialize;
 use serde_json::Value;
@@ -53,10 +55,6 @@ use crate::subtitles::{self, SubtitleRequest};
 
 fn query_token(auth: &AuthenticatedUser) -> String {
     urlencoding::encode(&auth.token).into_owned()
-}
-
-fn bitrate_kbps(bits_per_second: Option<u32>) -> Option<u32> {
-    bits_per_second.map(|value| value.div_ceil(1_000))
 }
 
 pub fn router() -> Router<ApiState> {
@@ -125,68 +123,6 @@ pub fn router() -> Router<ApiState> {
                 .head(list_active_encodings)
                 .delete(cancel_active_encodings_handler),
         )
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "PascalCase", default)]
-struct StreamQuery {
-    media_source_id: Option<String>,
-    device_id: Option<String>,
-    play_session_id: Option<String>,
-    video_codec: Option<String>,
-    audio_codec: Option<String>,
-    #[serde(deserialize_with = "crate::query::empty_i32_as_none")]
-    audio_stream_index: Option<i32>,
-    #[serde(deserialize_with = "crate::query::empty_i32_as_none")]
-    video_stream_index: Option<i32>,
-    #[serde(deserialize_with = "crate::query::empty_i32_as_none")]
-    subtitle_stream_index: Option<i32>,
-    #[serde(deserialize_with = "crate::query::empty_i32_as_none")]
-    current_subtitle_stream_index: Option<i32>,
-    #[serde(deserialize_with = "crate::query::empty_i32_as_none")]
-    subtitle_segment_length: Option<i32>,
-    #[serde(deserialize_with = "crate::query::empty_u32_as_none")]
-    max_width: Option<u32>,
-    #[serde(deserialize_with = "crate::query::empty_u32_as_none")]
-    max_height: Option<u32>,
-    #[serde(deserialize_with = "crate::query::empty_u32_as_none")]
-    video_bit_rate: Option<u32>,
-    #[serde(deserialize_with = "crate::query::empty_u32_as_none")]
-    audio_bit_rate: Option<u32>,
-    #[serde(deserialize_with = "crate::query::empty_u32_as_none")]
-    audio_channels: Option<u32>,
-    #[serde(deserialize_with = "crate::query::empty_u32_as_none")]
-    audio_sample_rate: Option<u32>,
-    #[serde(flatten)]
-    timing: StreamTiming,
-    container: Option<String>,
-    #[serde(rename = "Static")]
-    static_param: Option<bool>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "PascalCase", default)]
-struct StreamTiming {
-    #[serde(deserialize_with = "crate::query::empty_i64_as_none")]
-    start_time_ticks: Option<i64>,
-    #[serde(
-        alias = "vttTimestampMap",
-        alias = "vtttimestampmap",
-        deserialize_with = "crate::query::empty_i64_as_none"
-    )]
-    vtt_timestamp_map: Option<i64>,
-}
-
-impl StreamTiming {
-    fn start_time_secs(&self) -> Option<f64> {
-        self.start_time_ticks
-            .filter(|ticks| *ticks > 0)
-            .map(|ticks| ticks as f64 / 10_000_000.0)
-    }
-
-    fn hls_clock(&self) -> HlsClock {
-        HlsClock::new(self.start_time_secs(), self.vtt_timestamp_map)
-    }
 }
 
 #[cfg(test)]

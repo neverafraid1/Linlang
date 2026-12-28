@@ -1,5 +1,6 @@
 use super::*;
-use emby_media::transcode::PlaylistOutcome;
+use emby_app::streaming::ReusedPlaylist;
+use emby_core::hls::PlaylistOutcome;
 
 pub(super) async fn hls_master(
     method: Method,
@@ -171,7 +172,7 @@ fn playlist_not_ready() -> Response {
 }
 
 pub(super) fn playlist_response(
-    result: emby_media::MediaResult<PlaylistOutcome>,
+    result: emby_app::AppResult<PlaylistOutcome>,
     auth: &AuthenticatedUser,
     media_source_id: Option<&str>,
 ) -> Response {
@@ -195,33 +196,34 @@ pub(super) async fn hls_media_playlist(
     let user_id_str = auth.user_id.to_string();
     let mut force_software_fallback = false;
     if let Some(parsed_id) = parse_media_id(&id) {
-        match try_prepare_reusable_hls(&state, &auth, &q, parsed_id, &media_source_id, &user_id_str)
-            .await
+        match try_prepare_reusable_hls(
+            &state,
+            &auth,
+            &q,
+            parsed_id,
+            &media_source_id,
+            &user_id_str,
+            method == Method::HEAD,
+        )
+        .await
         {
             Err(response) => return *response,
             Ok(None) => {}
-            Ok(Some((handle, hardware))) => {
-                if method == Method::HEAD {
-                    return hls_playlist_head_ok_response(
-                        Some(&handle.playlist_path),
-                        &auth,
-                        q.media_source_id.as_deref(),
-                    )
-                    .await;
-                }
-                let retry = state.execution.retry_hardware(hardware).await;
-                match handle.playlist(retry).await {
-                    PlaylistOutcome::Ready(content) => {
-                        return hls_playlist_ok_response(
-                            &content,
-                            &auth,
-                            q.media_source_id.as_deref(),
-                        );
-                    }
-                    PlaylistOutcome::NotReady => return playlist_not_ready(),
-                    PlaylistOutcome::HardwareFailed => force_software_fallback = true,
-                }
+            Ok(Some(ReusedPlaylist::Head(path))) => {
+                return hls_playlist_head_ok_response(
+                    Some(&path),
+                    &auth,
+                    q.media_source_id.as_deref(),
+                )
+                .await;
             }
+            Ok(Some(ReusedPlaylist::Body(outcome))) => match outcome {
+                PlaylistOutcome::Ready(content) => {
+                    return hls_playlist_ok_response(&content, &auth, q.media_source_id.as_deref());
+                }
+                PlaylistOutcome::NotReady => return playlist_not_ready(),
+                PlaylistOutcome::HardwareFailed => force_software_fallback = true,
+            },
         }
     }
 
@@ -290,7 +292,7 @@ pub(super) async fn hls_media_playlist(
     .await
     {
         Ok(params) => params,
-        Err(error) => return error.into_response(),
+        Err(error) => return ApiError::from(error).into_response(),
     };
 
     let target = StreamTarget {
@@ -309,7 +311,7 @@ pub(super) async fn hls_media_playlist(
         .await;
     }
 
-    let request_meta = emby_media::transcode::HlsRequestMetadata {
+    let request_meta = emby_core::hls::HlsRequestMetadata {
         requested_item_id: parse_media_id(&id).unwrap_or(item_id).to_string(),
         media_source_id,
         access_epoch,
@@ -320,5 +322,9 @@ pub(super) async fn hls_media_playlist(
         .execution
         .playlist(target, params, request_meta, force_software_fallback)
         .await;
-    playlist_response(result, &auth, q.media_source_id.as_deref())
+    playlist_response(
+        result.map_err(Into::into),
+        &auth,
+        q.media_source_id.as_deref(),
+    )
 }

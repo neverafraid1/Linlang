@@ -1,12 +1,12 @@
 use super::*;
 
-pub(crate) async fn resolve_subtitle_path(
+pub async fn resolve_subtitle_path(
     state: &SubtitleState,
-    row: &emby_db::models::MediaItemRow,
+    row: &DeliverySource,
     source: Option<&Value>,
     index: i32,
     requested_format: &str,
-) -> ApiResult<String> {
+) -> AppResult<String> {
     let streams = source
         .and_then(|source| source.get("MediaStreams"))
         .and_then(Value::as_array)
@@ -22,7 +22,7 @@ pub(crate) async fn resolve_subtitle_path(
                     .and_then(Value::as_str)
                     .is_some_and(|value| value.eq_ignore_ascii_case("Subtitle"))
         })
-        .ok_or_else(|| ApiError::NotFound("Subtitle stream not found".into()))?;
+        .ok_or_else(|| AppError::NotFound("Subtitle stream not found".into()))?;
     if let Some(path) = stream
         .get("Path")
         .and_then(Value::as_str)
@@ -31,10 +31,10 @@ pub(crate) async fn resolve_subtitle_path(
         return Ok(path.to_owned());
     }
     if stream.get("IsExternal").and_then(Value::as_bool) == Some(true) {
-        return Err(ApiError::NotFound("Subtitle file not found".into()));
+        return Err(AppError::NotFound("Subtitle file not found".into()));
     }
     if !is_text_subtitle_stream(stream) {
-        return Err(ApiError::ValidationError(
+        return Err(AppError::ValidationError(
             "Unsupported embedded subtitle codec".into(),
         ));
     }
@@ -42,14 +42,14 @@ pub(crate) async fn resolve_subtitle_path(
     Ok(path.to_string_lossy().into_owned())
 }
 
-pub(crate) async fn extract_embedded_subtitle_to_cache(
+pub async fn extract_embedded_subtitle_to_cache(
     state: &SubtitleState,
-    row: &emby_db::models::MediaItemRow,
+    row: &DeliverySource,
     index: i32,
     requested_format: &str,
-) -> ApiResult<std::path::PathBuf> {
+) -> AppResult<std::path::PathBuf> {
     if !state.runtime_config.read().await.enable_subtitle_extraction {
-        return Err(ApiError::NotFound(
+        return Err(AppError::NotFound(
             "On-the-fly embedded subtitle extraction is disabled".into(),
         ));
     }
@@ -73,7 +73,7 @@ pub(crate) async fn extract_embedded_subtitle_to_cache(
     .await
 }
 
-pub(crate) fn is_text_subtitle_stream(stream: &Value) -> bool {
+pub fn is_text_subtitle_stream(stream: &Value) -> bool {
     stream
         .get("Codec")
         .and_then(Value::as_str)
@@ -81,44 +81,30 @@ pub(crate) fn is_text_subtitle_stream(stream: &Value) -> bool {
         .is_some()
 }
 
-pub(crate) fn subtitle_output_format(format: &str) -> ApiResult<SubtitleFormat> {
+pub fn subtitle_output_format(format: &str) -> AppResult<SubtitleFormat> {
     SubtitleFormat::from_extension(format)
-        .ok_or_else(|| ApiError::ValidationError(format!("Unsupported subtitle format: {format}")))
+        .ok_or_else(|| AppError::ValidationError(format!("Unsupported subtitle format: {format}")))
 }
 
-pub(crate) fn subtitle_io_error_response(
-    path: &str,
-    not_found_message: &'static str,
-    error: std::io::Error,
-) -> Response {
-    crate::media_io::file_io_error_response(
-        path,
-        "subtitle",
-        "read",
-        || (StatusCode::NOT_FOUND, not_found_message).into_response(),
-        error,
-    )
-}
-
-pub(crate) async fn cached_extraction<F: Future<Output = ApiResult<()>> + Send + 'static>(
+pub async fn cached_extraction<F: Future<Output = AppResult<()>> + Send + 'static>(
     state: &SubtitleState,
-    row: &emby_db::models::MediaItemRow,
+    row: &DeliverySource,
     folder: &str,
     filename: String,
     lock_key: String,
     extract: impl FnOnce(String, PathBuf) -> F + Send + 'static,
-) -> ApiResult<PathBuf> {
+) -> AppResult<PathBuf> {
     let subtitle = folder == "subtitles";
     let input = row
         .play_path()
-        .ok_or_else(|| ApiError::NotFound(format!("Item {} has no file path", row.id)))?;
+        .ok_or_else(|| AppError::NotFound(format!("Item {} has no file path", row.id)))?;
     if emby_media::strm::is_remote_target(input) {
         let kind = if subtitle {
             "Embedded subtitle"
         } else {
             "Attachment"
         };
-        return Err(ApiError::NotFound(format!(
+        return Err(AppError::NotFound(format!(
             "{kind} extraction is not supported for remote media streams"
         )));
     }
@@ -130,50 +116,43 @@ pub(crate) async fn cached_extraction<F: Future<Output = ApiResult<()>> + Send +
         Ok(metadata) if metadata.len() > 0 => return Ok(output_path),
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(ApiError::IoError(error)),
+        Err(error) => return Err(AppError::IoError(error)),
     }
 
-    if subtitle
-        && crate::delivery::is_managed_subtitle_path(
-            &state.direct_link,
-            &state.clouddrive,
-            row.library_id,
-            input,
-        )
-        .await
-    {
-        return Err(ApiError::NotFound(
+    if subtitle && state.delivery.managed_subtitle(row.library_id, input).await {
+        return Err(AppError::NotFound(
             "Embedded subtitle extraction is disabled for CloudDrive2 and 302 direct-link mounts"
                 .into(),
         ));
     }
     if subtitle && !tokio::fs::try_exists(input).await? {
-        return Err(ApiError::NotFound("Subtitle source file not found".into()));
+        return Err(AppError::NotFound("Subtitle source file not found".into()));
     }
     let permit = state.acquire_media_extraction_permit().await?;
     let input = input.to_owned();
     // A disconnected client must not release the per-output lock while FFmpeg
     // or the blocking rename is still mutating files.
-    tokio::spawn(async move {
-        let _ownership = (cache_guard, permit);
-        tokio::fs::create_dir_all(&dir).await?;
-        let extension = output_path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or("bin");
-        let temp_path = dir.join(format!(".extract-{}.{extension}", Uuid::new_v4().simple()));
-        let mut guard = TempFileGuard::new(temp_path.clone());
-        if let Err(error) = extract(input, temp_path.clone()).await {
-            guard.remove_now().await;
-            return Err(error);
-        }
-        if let Err(error) = tokio::fs::rename(&temp_path, &output_path).await {
-            guard.remove_now().await;
-            return Err(error.into());
-        }
-        guard.disarm();
-        Ok(output_path)
-    })
-    .await
-    .map_err(|error| ApiError::InternalError(format!("Extraction worker failed: {error}")))?
+    state
+        .jobs
+        .run_owned(async move {
+            let _ownership = (cache_guard, permit);
+            tokio::fs::create_dir_all(&dir).await?;
+            let extension = output_path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("bin");
+            let temp_path = dir.join(format!(".extract-{}.{extension}", Uuid::new_v4().simple()));
+            let mut guard = TempFileGuard::new(temp_path.clone());
+            if let Err(error) = extract(input, temp_path.clone()).await {
+                guard.remove_now().await;
+                return Err(error);
+            }
+            if let Err(error) = tokio::fs::rename(&temp_path, &output_path).await {
+                guard.remove_now().await;
+                return Err(error.into());
+            }
+            guard.disarm();
+            Ok(output_path)
+        })
+        .await
 }

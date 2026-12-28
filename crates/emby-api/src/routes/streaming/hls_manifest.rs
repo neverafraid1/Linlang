@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn build_hls_master_playlist(
-    row: &emby_db::models::MediaItemRow,
+    row: &emby_app::delivery::DeliverySource,
     auth: &AuthenticatedUser,
     video_transcoding_enabled: bool,
     q: &StreamQuery,
@@ -93,7 +93,7 @@ pub(super) fn hls_media_playlist_url(
 /// Emby advertises source codec capabilities in the HLS master only when the
 /// user's policy disallows video transcoding. Clients use this to decide if
 /// direct HLS is possible before requesting the media playlist.
-fn hls_direct_stream_attributes(row: &emby_db::models::MediaItemRow) -> String {
+fn hls_direct_stream_attributes(row: &emby_app::delivery::DeliverySource) -> String {
     hls_direct_stream_attributes_for_streams(&row.media_streams)
 }
 
@@ -182,7 +182,7 @@ fn hls_audio_codec(stream: &Value) -> Option<&'static str> {
     (codec.eq_ignore_ascii_case("aac") && profile.eq_ignore_ascii_case("LC")).then_some("mp4a.40.2")
 }
 
-fn hls_bandwidth(row: &emby_db::models::MediaItemRow) -> u64 {
+fn hls_bandwidth(row: &emby_app::delivery::DeliverySource) -> u64 {
     let stream_bitrate = streams_of_type(&row.media_streams, "Video")
         .find_map(|stream| stream.get("BitRate").and_then(Value::as_u64));
     stream_bitrate
@@ -195,7 +195,7 @@ fn hls_bandwidth(row: &emby_db::models::MediaItemRow) -> u64 {
         .max(64_000)
 }
 
-fn hls_resolution(row: &emby_db::models::MediaItemRow) -> Option<(i32, i32)> {
+fn hls_resolution(row: &emby_app::delivery::DeliverySource) -> Option<(i32, i32)> {
     match (row.width, row.height) {
         (Some(width), Some(height)) if width > 0 && height > 0 => Some((width, height)),
         _ => streams_of_type(&row.media_streams, "Video").find_map(|stream| {
@@ -206,7 +206,7 @@ fn hls_resolution(row: &emby_db::models::MediaItemRow) -> Option<(i32, i32)> {
     }
 }
 
-fn hls_frame_rate(row: &emby_db::models::MediaItemRow) -> Option<f32> {
+fn hls_frame_rate(row: &emby_app::delivery::DeliverySource) -> Option<f32> {
     row.average_frame_rate.filter(|fps| *fps > 0.0).or_else(|| {
         streams_of_type(&row.media_streams, "Video").find_map(|stream| {
             stream

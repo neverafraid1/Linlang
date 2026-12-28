@@ -9,7 +9,7 @@ mod timing;
 use crate::error::{MediaError, MediaResult};
 pub use timing::{SubtitleWindow, apply_subtitle_window, apply_vtt_timestamp_map};
 
-use crate::command::HlsClock;
+use emby_core::timing::HlsClock;
 
 /// Supported subtitle formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

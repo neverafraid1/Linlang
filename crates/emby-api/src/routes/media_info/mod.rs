@@ -1,15 +1,6 @@
 //! MediaInfoService + LiveStreamsService route handlers.
 
-mod playback;
 mod request;
-mod source;
-mod urls;
-
-use playback::*;
-use request::*;
-use source::*;
-use urls::*;
-
 use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
@@ -19,22 +10,15 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{any, get, post},
 };
-use emby_dto::{
-    enums::MediaStreamType,
-    media_source::{MediaSourceInfo, MediaStream},
-};
+use emby_app::playback_info::{PlaybackInfo, PlaybackInfoQuery};
+use request::*;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
 
-use crate::access::{parse_emby_query_user_id, require_item_with_permissions};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::parse_media_id;
-use crate::state::ApiState;
-
-use emby_catalog::item_dto::playback_media_sources_for_row;
-
-pub fn router() -> Router<ApiState> {
+pub fn router() -> Router<PlaybackInfo> {
     Router::new()
         .route("/LiveStreams/Open", post(open_live_stream))
         .route("/LiveStreams/Close", post(live_stream_noop))

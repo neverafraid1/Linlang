@@ -10,8 +10,7 @@ use provider::*;
 
 use crate::error::{ApiError, ApiResult};
 use crate::subtitles::{
-    SubtitleRequest, cached_extraction, match_media_source, serve_resolved_subtitle,
-    subtitle_io_error_response,
+    SubtitleRequest, match_media_source, serve_resolved_subtitle, subtitle_io_error_response,
 };
 use axum::{
     Json, Router,
@@ -22,17 +21,18 @@ use axum::{
     routing::{delete, get, post},
 };
 use emby_app::runtime::non_empty_config_value;
-use emby_media::{
-    command::HlsClock,
-    subtitle::{SubtitleWindow, subtitle_mime},
+use emby_app::subtitles::{
+    ManagedSubtitle, SubtitleState, delete_subtitle_stream, extract_attachment_to_cache,
+    sanitize_subtitle_format, save_managed_subtitle,
 };
+use emby_core::timing::{HlsClock, SubtitleWindow};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
+
 use uuid::Uuid;
 
 use crate::access::{require_admin, require_item_media_source_access};
-use crate::media_io::TempFileGuard;
+
 use crate::middleware::auth::AuthenticatedUser;
 use crate::opensubtitles::{OpenSubtitlesClient, OpenSubtitlesConfig, OpenSubtitlesSearch};
 use crate::resource_ids::parse_media_id;
@@ -201,7 +201,7 @@ async fn serve_subtitle(
     )
     .await
     {
-        Ok(row) => row,
+        Ok(row) => emby_app::delivery::DeliverySource::from(row),
         Err(e) => return crate::ApiError::from(e).into_response(),
     };
     let Some(source) = match_media_source(&row.media_sources, row.id, media_source_id) else {
@@ -223,7 +223,7 @@ pub fn media_source_id_matches(media_sources: &Value, item_id: i64, requested_id
 fn empty_subtitle_response(format: &str) -> Response {
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, subtitle_mime(format))
+        .header(header::CONTENT_TYPE, SubtitleRequest::mime(format))
         .header(header::CONTENT_LENGTH, "0")
         .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())

@@ -20,23 +20,13 @@ pub(crate) struct CancelEncodingsQuery {
 }
 
 pub(crate) async fn cancel_active_encodings_handler(
-    State(state): State<emby_media::transcode::TranscodeControl>,
+    State(state): State<StreamState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<CancelEncodingsQuery>,
 ) -> ApiResult<StatusCode> {
     state
-        .cancel(
-            auth.user_id,
-            &auth.device_id,
-            auth.is_admin,
-            q.play_session_id.as_deref(),
-            q.device_id.as_deref(),
-        )
+        .execution
+        .cancel(&auth, q.play_session_id.as_deref(), q.device_id.as_deref())
         .await?;
     Ok(StatusCode::NO_CONTENT)
-}
-impl axum::extract::FromRef<ApiState> for emby_media::transcode::TranscodeControl {
-    fn from_ref(state: &ApiState) -> Self {
-        Self::new(state.transcode_manager.clone())
-    }
 }

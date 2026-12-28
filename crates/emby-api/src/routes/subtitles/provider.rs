@@ -9,7 +9,7 @@ pub(super) struct RemoteSubtitleQuery {
     is_hearing_impaired: Option<bool>,
 }
 
-async fn require_subtitle_downloading(state: &ApiState, user_id: Uuid) -> ApiResult<()> {
+async fn require_subtitle_downloading(state: &SubtitleState, user_id: Uuid) -> ApiResult<()> {
     if let Some(user_name) = crate::access::policy_denied_user_name(
         state.catalog_access(),
         user_id,
@@ -25,7 +25,7 @@ async fn require_subtitle_downloading(state: &ApiState, user_id: Uuid) -> ApiRes
 }
 
 pub(super) async fn download_remote_subtitle(
-    State(state): State<ApiState>,
+    State(state): State<SubtitleState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, subtitle_id)): Path<(String, String)>,
     Query(q): Query<RemoteSubtitleQuery>,
@@ -55,10 +55,10 @@ pub(super) async fn download_remote_subtitle(
         &state,
         row.id,
         ManagedSubtitle {
-            data: &downloaded.data,
-            display_title: &downloaded.file_name,
-            format: &downloaded.format,
-            language: "und",
+            data: downloaded.data,
+            display_title: downloaded.file_name,
+            format: downloaded.format,
+            language: "und".into(),
             is_forced: q.is_forced.unwrap_or(false),
             is_hearing_impaired: q.is_hearing_impaired.unwrap_or(false),
         },
@@ -75,7 +75,7 @@ pub(super) async fn download_remote_subtitle(
 }
 
 pub(super) async fn download_provider_subtitle(
-    State(state): State<ApiState>,
+    State(state): State<SubtitleState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(subtitle_id): Path<String>,
 ) -> ApiResult<Response> {
@@ -85,7 +85,7 @@ pub(super) async fn download_provider_subtitle(
     }
     let client = build_opensubtitles_client(&state).await?;
     let downloaded = client.download(&subtitle_id).await?;
-    let mime = subtitle_mime(&downloaded.format);
+    let mime = SubtitleRequest::mime(&downloaded.format);
     let file_name = sanitize_attachment_filename(&downloaded.file_name);
     let response = Response::builder()
         .status(StatusCode::OK)
@@ -100,7 +100,7 @@ pub(super) async fn download_provider_subtitle(
 }
 
 pub(super) async fn search_remote_subtitles(
-    State(state): State<ApiState>,
+    State(state): State<SubtitleState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, language)): Path<(String, String)>,
     Query(q): Query<RemoteSubtitleQuery>,
@@ -168,7 +168,7 @@ pub(super) async fn search_remote_subtitles(
     Ok(Json(filtered))
 }
 
-async fn build_opensubtitles_client(state: &ApiState) -> ApiResult<OpenSubtitlesClient> {
+async fn build_opensubtitles_client(state: &SubtitleState) -> ApiResult<OpenSubtitlesClient> {
     let rt = state.runtime_config.read().await;
     OpenSubtitlesClient::new(OpenSubtitlesConfig {
         api_key: non_empty_config_value(rt.opensubtitles_api_key.clone()).unwrap_or_default(),
@@ -179,7 +179,7 @@ async fn build_opensubtitles_client(state: &ApiState) -> ApiResult<OpenSubtitles
     .map_err(Into::into)
 }
 
-async fn opensubtitles_is_configured(state: &ApiState) -> bool {
+async fn opensubtitles_is_configured(state: &SubtitleState) -> bool {
     let rt = state.runtime_config.read().await;
     if non_empty_config_value(rt.opensubtitles_api_key.clone()).is_some() {
         return true;

@@ -4,7 +4,7 @@ use crate::access::emby_object_ref_error;
 use crate::error::{ApiError, ApiResult};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::parse_media_id;
-use crate::state::ApiState;
+
 use axum::{
     Json,
     body::Bytes,
@@ -17,11 +17,6 @@ use emby_app::browse::{
     params::{BulkMediaIdsQuery, csv_media_ids},
 };
 use emby_app::media_cleanup::{ContentDeletion, DeletionAction};
-impl axum::extract::FromRef<ApiState> for ContentDeletion {
-    fn from_ref(state: &ApiState) -> Self {
-        Self::new(&state.inner)
-    }
-}
 use serde::Deserialize;
 use serde_json::{Value, json};
 

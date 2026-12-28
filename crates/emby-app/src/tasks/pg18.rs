@@ -260,7 +260,11 @@ async fn corrupt_enhancements_preserve_managed_schedule_and_runtime() -> anyhow:
         let result = apply_enhancements_update(&state, &service, Some(patch.clone()), vec![]).await;
         assert!(matches!(result, Err(AppError::InternalError(_))));
         assert_eq!(settings::get(&state.db, key).await?.as_deref(), Some(raw));
-        assert_eq!(state.runtime_config.read().await.enhancements, saved.global);
+        let live = state.runtime_config.read().await.enhancements.clone();
+        assert_eq!(
+            serde_json::to_value(live)?,
+            serde_json::to_value(&saved.global)?
+        );
         let after = idle_task(&service, id).await?;
         assert_eq!(after.triggers, before.triggers);
         assert_eq!(after.next_run_at, before.next_run_at);

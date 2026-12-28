@@ -114,7 +114,7 @@ async fn resolve_live_probe(
     complete_probe_metadata(&mut result, &resolved_target, is_remote).await;
 
     // 3. Persist sanitized `-mediainfo.json` sidecar if enabled.
-    if req.persist_mode != emby_core::state::MediaInfoPersistMode::Off
+    if req.persist_mode != emby_core::settings::MediaInfoPersistMode::Off
         && let Some(media_path) = req.media_path
         && let Err(error) =
             persist_mediainfo_sidecar(req.persist_mode, req.data_dir, media_path, &result).await

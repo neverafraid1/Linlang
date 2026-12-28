@@ -153,7 +153,7 @@ pub struct MediaProbeRequest<'a> {
     pub media_path: Option<&'a Path>,
     pub data_dir: &'a Path,
     pub prefer_sidecar: bool,
-    pub persist_mode: emby_core::state::MediaInfoPersistMode,
+    pub persist_mode: emby_core::settings::MediaInfoPersistMode,
     pub allow_live_probe: bool,
     pub allow_remote_strm_probe: bool,
     pub remote_strm_interval_ms: u64,

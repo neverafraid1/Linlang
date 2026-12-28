@@ -19,7 +19,8 @@ use emby_core::{
     error::{AppError, AppResult},
     state::MediaResourceKind,
     virtual_library::{
-        VirtualLibraryConfig, VirtualLibraryMode, VirtualWatchedFilter, builtin_templates,
+        VirtualHdrFilter, VirtualLibraryConfig, VirtualLibraryMode, VirtualRandomPickEvery,
+        VirtualResolutionFilter, VirtualWatchedFilter, builtin_templates,
         normalize_external_id_token,
     },
 };
@@ -28,10 +29,11 @@ use emby_db::{
     repo::items::ItemQuery,
 };
 use emby_dto::admin::{
-    SmartCollectionSyncResponse, UpsertVirtualLibraryRequest, VirtualLibraryConfigDto,
-    VirtualLibraryDto, VirtualLibraryListResponse, VirtualLibraryPreviewItem,
-    VirtualLibraryPreviewRequest, VirtualLibraryPreviewResponse, VirtualLibraryTemplateDto,
-    VirtualLibraryTemplatesResponse, VirtualOutputModeDto,
+    SmartCollectionSyncResponse, UpsertVirtualLibraryRequest, VirtualHdrFilterDto,
+    VirtualLibraryConfigDto, VirtualLibraryDto, VirtualLibraryListResponse, VirtualLibraryModeDto,
+    VirtualLibraryPreviewItem, VirtualLibraryPreviewRequest, VirtualLibraryPreviewResponse,
+    VirtualLibraryTemplateDto, VirtualLibraryTemplatesResponse, VirtualOutputModeDto,
+    VirtualRandomPickEveryDto, VirtualResolutionFilterDto, VirtualWatchedFilterDto,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -74,7 +76,11 @@ pub fn router() -> Router<ApiState> {
 
 pub(crate) fn config_to_dto(config: &VirtualLibraryConfig) -> VirtualLibraryConfigDto {
     VirtualLibraryConfigDto {
-        mode: config.mode,
+        mode: match config.mode {
+            VirtualLibraryMode::Rules => VirtualLibraryModeDto::Rules,
+            VirtualLibraryMode::TasteRecommend => VirtualLibraryModeDto::TasteRecommend,
+            VirtualLibraryMode::ExternalList => VirtualLibraryModeDto::ExternalList,
+        },
         source_library_ids: config
             .source_library_ids
             .iter()
@@ -94,14 +100,32 @@ pub(crate) fn config_to_dto(config: &VirtualLibraryConfig) -> VirtualLibraryConf
         studios: config.studios.clone(),
         people: config.people.clone(),
         external_ids: config.external_ids.clone(),
-        resolution: config.resolution,
-        hdr_mode: config.hdr_mode,
+        resolution: match config.resolution {
+            VirtualResolutionFilter::Any => VirtualResolutionFilterDto::Any,
+            VirtualResolutionFilter::Uhd4k => VirtualResolutionFilterDto::Uhd4k,
+            VirtualResolutionFilter::Hd => VirtualResolutionFilterDto::Hd,
+        },
+        hdr_mode: match config.hdr_mode {
+            VirtualHdrFilter::Any => VirtualHdrFilterDto::Any,
+            VirtualHdrFilter::Hdr => VirtualHdrFilterDto::Hdr,
+            VirtualHdrFilter::DolbyVision => VirtualHdrFilterDto::DolbyVision,
+            VirtualHdrFilter::Hdr10 => VirtualHdrFilterDto::Hdr10,
+        },
         added_within_days: config.added_within_days,
-        watched_filter: config.watched_filter,
+        watched_filter: match config.watched_filter {
+            VirtualWatchedFilter::Any => VirtualWatchedFilterDto::Any,
+            VirtualWatchedFilter::Played => VirtualWatchedFilterDto::Played,
+            VirtualWatchedFilter::Unplayed => VirtualWatchedFilterDto::Unplayed,
+            VirtualWatchedFilter::Favorite => VirtualWatchedFilterDto::Favorite,
+        },
         taste_seed_days: config.taste_seed_days,
         default_sort_by: config.default_sort_by.clone(),
         default_sort_order: config.default_sort_order.clone(),
-        random_pick_every: config.random_pick_every,
+        random_pick_every: match config.random_pick_every {
+            VirtualRandomPickEvery::None => VirtualRandomPickEveryDto::None,
+            VirtualRandomPickEvery::Day => VirtualRandomPickEveryDto::Day,
+            VirtualRandomPickEvery::Week => VirtualRandomPickEveryDto::Week,
+        },
         max_items: config.max_items,
         pinned_item_ids: config
             .pinned_item_ids
@@ -166,7 +190,11 @@ pub(crate) fn dto_to_config(dto: &VirtualLibraryConfigDto) -> Result<VirtualLibr
         })
         .transpose()?;
     Ok(VirtualLibraryConfig {
-        mode: dto.mode,
+        mode: match dto.mode {
+            VirtualLibraryModeDto::Rules => VirtualLibraryMode::Rules,
+            VirtualLibraryModeDto::TasteRecommend => VirtualLibraryMode::TasteRecommend,
+            VirtualLibraryModeDto::ExternalList => VirtualLibraryMode::ExternalList,
+        },
         source_library_ids,
         genres: dto.genres.clone(),
         exclude_genres: dto.exclude_genres.clone(),
@@ -182,14 +210,32 @@ pub(crate) fn dto_to_config(dto: &VirtualLibraryConfigDto) -> Result<VirtualLibr
         studios: dto.studios.clone(),
         people: dto.people.clone(),
         external_ids: dto.external_ids.clone(),
-        resolution: dto.resolution,
-        hdr_mode: dto.hdr_mode,
+        resolution: match dto.resolution {
+            VirtualResolutionFilterDto::Any => VirtualResolutionFilter::Any,
+            VirtualResolutionFilterDto::Uhd4k => VirtualResolutionFilter::Uhd4k,
+            VirtualResolutionFilterDto::Hd => VirtualResolutionFilter::Hd,
+        },
+        hdr_mode: match dto.hdr_mode {
+            VirtualHdrFilterDto::Any => VirtualHdrFilter::Any,
+            VirtualHdrFilterDto::Hdr => VirtualHdrFilter::Hdr,
+            VirtualHdrFilterDto::DolbyVision => VirtualHdrFilter::DolbyVision,
+            VirtualHdrFilterDto::Hdr10 => VirtualHdrFilter::Hdr10,
+        },
         added_within_days: dto.added_within_days,
-        watched_filter: dto.watched_filter,
+        watched_filter: match dto.watched_filter {
+            VirtualWatchedFilterDto::Any => VirtualWatchedFilter::Any,
+            VirtualWatchedFilterDto::Played => VirtualWatchedFilter::Played,
+            VirtualWatchedFilterDto::Unplayed => VirtualWatchedFilter::Unplayed,
+            VirtualWatchedFilterDto::Favorite => VirtualWatchedFilter::Favorite,
+        },
         taste_seed_days: dto.taste_seed_days,
         default_sort_by: dto.default_sort_by.clone(),
         default_sort_order: dto.default_sort_order.clone(),
-        random_pick_every: dto.random_pick_every,
+        random_pick_every: match dto.random_pick_every {
+            VirtualRandomPickEveryDto::None => VirtualRandomPickEvery::None,
+            VirtualRandomPickEveryDto::Day => VirtualRandomPickEvery::Day,
+            VirtualRandomPickEveryDto::Week => VirtualRandomPickEvery::Week,
+        },
         max_items: dto.max_items,
         pinned_item_ids,
         external_list_id,
@@ -1147,10 +1193,31 @@ pub(crate) fn intersect_lowercase_types(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use emby_dto::admin::{
-        VirtualHdrFilterDto, VirtualLibraryModeDto, VirtualRandomPickEveryDto,
-        VirtualResolutionFilterDto, VirtualWatchedFilterDto,
-    };
+
+    #[test]
+    fn virtual_enum_values_round_trip_with_persisted_names()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (field, variants) in [
+            ("Mode", &["rules", "taste_recommend", "external_list"][..]),
+            ("Resolution", &["any", "4k", "hd"]),
+            ("HdrMode", &["any", "hdr", "dolby_vision", "hdr10"]),
+            ("WatchedFilter", &["any", "played", "unplayed", "favorite"]),
+            ("RandomPickEvery", &["none", "day", "week"]),
+        ] {
+            for variant in variants {
+                let dto: VirtualLibraryConfigDto =
+                    serde_json::from_value(json!({(field): variant}))?;
+                let config = dto_to_config(&dto)?;
+                assert_eq!(serde_json::to_value(&config)?[field], *variant, "{field}");
+                assert_eq!(
+                    serde_json::to_value(config_to_dto(&config))?[field],
+                    *variant,
+                    "{field}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn dto_round_trip_and_id_validation_work() -> Result<(), String> {

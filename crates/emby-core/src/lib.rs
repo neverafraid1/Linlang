@@ -13,6 +13,7 @@ pub mod playback_reporting;
 pub mod posterizarr;
 pub mod redaction;
 pub mod scrobble;
+pub mod settings;
 pub mod state;
 pub mod virtual_library;
 pub mod webhook;

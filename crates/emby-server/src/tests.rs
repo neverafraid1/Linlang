@@ -1003,7 +1003,7 @@ fn post_scan_automation_defaults_and_limits_are_stable() {
         true,
     ));
 
-    let defaults = emby_core::state::EnhancementConfig::default();
+    let defaults = emby_core::settings::EnhancementConfig::default();
     assert_eq!(defaults.media_info_concurrency, 2);
     assert_eq!(defaults.metadata_scrape_concurrency, 3);
     assert_eq!(defaults.marker_detection_concurrency, 1);
@@ -1011,7 +1011,7 @@ fn post_scan_automation_defaults_and_limits_are_stable() {
     assert_eq!(defaults.remote_strm_probe_interval_ms, 1000);
     assert!(defaults.prefer_strm_mediainfo_sidecar);
 
-    let clamped_low = emby_core::state::EnhancementConfig {
+    let clamped_low = emby_core::settings::EnhancementConfig {
         media_info_concurrency: 0,
         metadata_scrape_concurrency: 0,
         marker_detection_concurrency: 0,
@@ -1024,7 +1024,7 @@ fn post_scan_automation_defaults_and_limits_are_stable() {
     assert_eq!(clamped_low.marker_detection_concurrency, 1);
     assert_eq!(clamped_low.remote_strm_probe_interval_ms, 60_000);
 
-    let clamped_high = emby_core::state::EnhancementConfig {
+    let clamped_high = emby_core::settings::EnhancementConfig {
         media_info_concurrency: 99,
         metadata_scrape_concurrency: 99,
         marker_detection_concurrency: 99,
@@ -3982,7 +3982,7 @@ async fn jemalloc_process_probes_real_media_clip_via_libavformat_without_crash()
         media_path: Some(&clip_path),
         data_dir: &dir,
         prefer_sidecar: false,
-        persist_mode: emby_core::state::MediaInfoPersistMode::Off,
+        persist_mode: emby_core::settings::MediaInfoPersistMode::Off,
         allow_live_probe: true,
         allow_remote_strm_probe: false,
         remote_strm_interval_ms: 0,

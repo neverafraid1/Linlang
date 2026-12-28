@@ -103,10 +103,6 @@
       "emby-scanner"
     ],
     [
-      "emby-core",
-      "emby-dto"
-    ],
-    [
       "emby-db",
       "emby-core"
     ],

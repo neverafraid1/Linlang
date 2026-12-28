@@ -328,12 +328,12 @@ pub async fn delete_central_mediainfo_sidecar(data_dir: &Path, media_path: &Path
 /// Atomically persist a probed `ProbeResult` as a StrmAssistant-compatible
 /// `-mediainfo.json` file (`[{ "MediaSourceInfo": { ... } }]`).
 pub async fn persist_mediainfo_sidecar(
-    mode: emby_core::state::MediaInfoPersistMode,
+    mode: emby_core::settings::MediaInfoPersistMode,
     data_dir: &Path,
     media_path: &Path,
     probe_result: &ProbeResult,
 ) -> io::Result<Option<PathBuf>> {
-    use emby_core::state::MediaInfoPersistMode;
+    use emby_core::settings::MediaInfoPersistMode;
 
     if !probe_result.has_av_stream() {
         return Ok(None);
@@ -379,7 +379,7 @@ pub async fn persist_mediainfo_sidecar(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use emby_core::state::MediaInfoPersistMode;
+    use emby_core::settings::MediaInfoPersistMode;
     use tokio::sync::oneshot;
 
     fn sample() -> io::Result<ProbeResult> {

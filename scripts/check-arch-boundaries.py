@@ -86,7 +86,7 @@ B15_PRODUCTION_MEMBERS = {
 }
 B15_ALLOWED_INTERNAL = {
     "emby-dto": set(),
-    "emby-core": {"emby-dto"},
+    "emby-core": set(),
     "emby-db": {"emby-core"},
     "emby-scanner": {"emby-core"},
     "emby-media": {"emby-core", "emby-dto"},

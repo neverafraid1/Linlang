@@ -203,7 +203,7 @@ fn parses_strm_assistant_array_sidecar_format_and_sanitizes_central_path() {
 
 #[tokio::test]
 async fn persist_mediainfo_sidecar_roundtrips_central_and_alongside_and_invalidates_stale_local() {
-    use emby_core::state::MediaInfoPersistMode;
+    use emby_core::settings::MediaInfoPersistMode;
 
     let root = std::env::temp_dir().join(format!(
         "linlang-mediainfo-persist-{}",
@@ -351,7 +351,7 @@ fn playback_request<'a>(
         media_path: None,
         data_dir: Path::new("."),
         prefer_sidecar: false,
-        persist_mode: emby_core::state::MediaInfoPersistMode::Off,
+        persist_mode: emby_core::settings::MediaInfoPersistMode::Off,
         allow_live_probe: true,
         allow_remote_strm_probe: false,
         remote_strm_interval_ms: 0,

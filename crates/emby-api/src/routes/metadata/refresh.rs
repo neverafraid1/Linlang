@@ -344,7 +344,7 @@ pub(super) struct MetadataProviderConfig {
     pub(super) proxy_url: Option<String>,
     pub(super) language: String,
     prefer_mediainfo_sidecar: bool,
-    persist_media_info_mode: emby_core::state::MediaInfoPersistMode,
+    persist_media_info_mode: emby_core::settings::MediaInfoPersistMode,
 }
 
 pub(super) async fn refresh_library_config(

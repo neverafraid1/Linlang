@@ -104,7 +104,7 @@ async fn trigger_catch_up_refresh(
 mod tests {
     use super::*;
     use emby_app::enhancements::merge_enhancement_global_patch;
-    use emby_core::state::EnhancementConfig;
+    use emby_core::settings::EnhancementConfig;
     use serde_json::json;
 
     #[test]
@@ -117,7 +117,7 @@ mod tests {
             extract_remote_strm_media_info: true,
             remote_strm_probe_interval_ms: 2500,
             prefer_strm_mediainfo_sidecar: false,
-            persist_media_info_mode: emby_core::state::MediaInfoPersistMode::Central,
+            persist_media_info_mode: emby_core::settings::MediaInfoPersistMode::Central,
             enable_chinese_search: false,
             enable_pinyin_sort: false,
             enable_episode_catch_up: true,
@@ -136,7 +136,7 @@ mod tests {
         assert!(!merged.prefer_strm_mediainfo_sidecar);
         assert_eq!(
             merged.persist_media_info_mode,
-            emby_core::state::MediaInfoPersistMode::Central
+            emby_core::settings::MediaInfoPersistMode::Central
         );
         assert!(!merged.enable_chinese_search);
         assert!(!merged.enable_pinyin_sort);

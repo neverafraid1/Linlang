@@ -26,7 +26,7 @@ DOCKERFILE = "docker/Dockerfile"
 B15_BASELINE = "scripts/b15-boundaries.json"
 W0_DEPENDENCIES = {
     "emby-dto": (),
-    "emby-core": ("emby-dto",),
+    "emby-core": (),
     "emby-db": ("emby-core",),
     "emby-scanner": ("emby-core",),
     "emby-media": ("emby-core", "emby-dto"),
@@ -489,6 +489,15 @@ mod tests {
                         f"Expected a manifest violation for {crate} -> {target}, got {errors}",
                     )
         self.write(path, original)
+
+    def test_w2_core_rejects_dto_even_when_renamed(self) -> None:
+        self.write_b15_workspace()
+        self.write_b15_baseline()
+        path = "crates/emby-core/Cargo.toml"
+        line = self.append_fixture(path, 'wire = { package = "emby-dto", path = "../emby-dto" }')
+        self.assert_b15_diagnostic(
+            self.b15_failure(), path, line, "b15-dependency", "emby-core", "emby-dto"
+        )
 
     def test_w2_playstate_owns_explicit_writes(self) -> None:
         path = "crates/emby-db/src/repo/users.rs"
@@ -1043,7 +1052,7 @@ jobs:
 
     def check_w1_workspace_edges(self, snapshot: dict) -> None:
         self.assertEqual(len(snapshot["production_packages"]), 11)
-        self.assertEqual(len(snapshot["production_edges"]), 31)
+        self.assertEqual(len(snapshot["production_edges"]), 30)
         self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
         integration = "emby-integration-tests"
         self.assertCountEqual(snapshot["test_packages"][integration], W0_TEST_DEPENDENCIES)
@@ -1236,7 +1245,7 @@ alias = { package = "emby-app", path = "../emby-app" }""")
                 edges = self.guard.workspace_edges(self.root)
                 self.assertEqual(
                     {target for pkg, target in edges if pkg == "emby-core"},
-                    {"emby-dto", "linlang-server"},
+                    {"linlang-server"},
                 )
                 self.assert_b15_diagnostic(
                     self.b15_failure(), path, line, "b15-dependency", "emby-core", "linlang-server"
@@ -2954,7 +2963,7 @@ path = "external.rs"
 
         self.assertEqual(len(snapshot["production_packages"]), 11)
         self.assertCountEqual(snapshot["production_packages"], W0_DEPENDENCIES)
-        self.assertEqual(len(snapshot["production_edges"]), 31)
+        self.assertEqual(len(snapshot["production_edges"]), 30)
         self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
         audit = snapshot["manual_audit"]
         self.assertIsInstance(audit["limitations"], list)

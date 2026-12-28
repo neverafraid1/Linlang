@@ -27,12 +27,54 @@ const MAX_TASTE_SEED_DAYS: i32 = 365;
 const MIN_MAX_ITEMS: i64 = 1;
 const MAX_MAX_ITEMS: i64 = 500;
 
-pub use emby_dto::admin::{
-    VirtualHdrFilterDto as VirtualHdrFilter, VirtualLibraryModeDto as VirtualLibraryMode,
-    VirtualRandomPickEveryDto as VirtualRandomPickEvery,
-    VirtualResolutionFilterDto as VirtualResolutionFilter,
-    VirtualWatchedFilterDto as VirtualWatchedFilter,
-};
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VirtualLibraryMode {
+    #[default]
+    Rules,
+    TasteRecommend,
+    ExternalList,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VirtualResolutionFilter {
+    #[default]
+    #[serde(rename = "any")]
+    Any,
+    #[serde(rename = "4k")]
+    Uhd4k,
+    #[serde(rename = "hd")]
+    Hd,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VirtualHdrFilter {
+    #[default]
+    Any,
+    Hdr,
+    DolbyVision,
+    Hdr10,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VirtualWatchedFilter {
+    #[default]
+    Any,
+    Unplayed,
+    Played,
+    Favorite,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VirtualRandomPickEvery {
+    #[default]
+    None,
+    Day,
+    Week,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]

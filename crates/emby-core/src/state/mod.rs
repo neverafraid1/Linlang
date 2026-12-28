@@ -1,3 +1,4 @@
+use crate::settings::EnhancementConfig;
 use crate::{
     cache::{RedisCache, RedisCacheError},
     concurrency::{DynamicGate, ProviderRateLimiter, RemoteStrmThrottle},
@@ -206,10 +207,6 @@ impl PlaybackTrackPreferences {
             .sanitized()
     }
 }
-
-pub use emby_dto::admin::enhancements::{
-    EnhancementGlobalConfig as EnhancementConfig, MediaInfoPersistMode,
-};
 
 /// Cached client-network trust configuration (`is_behind_proxy` + configured LAN ranges).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

@@ -1222,7 +1222,6 @@ dependencies = [
  "chrono",
  "dashmap",
  "dotenvy",
- "emby-dto",
  "fast2s",
  "hex",
  "pinyin",

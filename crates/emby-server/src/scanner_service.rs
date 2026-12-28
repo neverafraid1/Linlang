@@ -12,9 +12,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use emby_core::library_options::effective_library_options;
+use emby_core::settings::EnhancementConfig;
 use emby_core::state::{
-    AppState, EnhancementConfig, FsEvent, FsEventKind, RuntimeConfig, RuntimeConfigStore,
-    ScanDeleteSettings,
+    AppState, FsEvent, FsEventKind, RuntimeConfig, RuntimeConfigStore, ScanDeleteSettings,
 };
 use emby_db::models::LibraryRow;
 use emby_db::repo::{items, libraries};

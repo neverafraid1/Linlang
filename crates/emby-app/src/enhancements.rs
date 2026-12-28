@@ -10,13 +10,36 @@ use std::sync::{
 use emby_core::{
     error::{AppError, AppResult},
     library_options::effective_library_options,
-    state::{AppState, ENHANCEMENTS_SETTING_KEY, EnhancementConfig},
+    settings::{EnhancementConfig, MediaInfoPersistMode},
+    state::{AppState, ENHANCEMENTS_SETTING_KEY},
 };
 use emby_dto::admin::{
-    BackgroundTriggerResponse, EnhancementsPayload, LibraryEnhancementEntry,
-    LibraryEnhancementPatch,
+    BackgroundTriggerResponse, EnhancementGlobalConfig, EnhancementsPayload,
+    LibraryEnhancementEntry, LibraryEnhancementPatch, MediaInfoPersistMode as PersistModeDto,
 };
 use serde_json::{Value, json};
+
+fn global_to_dto(config: EnhancementConfig) -> EnhancementGlobalConfig {
+    EnhancementGlobalConfig {
+        media_info_concurrency: config.media_info_concurrency,
+        metadata_scrape_concurrency: config.metadata_scrape_concurrency,
+        marker_detection_concurrency: config.marker_detection_concurrency,
+        extract_remote_strm_media_info: config.extract_remote_strm_media_info,
+        remote_strm_probe_interval_ms: config.remote_strm_probe_interval_ms,
+        prefer_strm_mediainfo_sidecar: config.prefer_strm_mediainfo_sidecar,
+        persist_media_info_mode: match config.persist_media_info_mode {
+            MediaInfoPersistMode::Off => PersistModeDto::Off,
+            MediaInfoPersistMode::Central => PersistModeDto::Central,
+            MediaInfoPersistMode::Alongside => PersistModeDto::Alongside,
+        },
+        enable_chinese_search: config.enable_chinese_search,
+        enable_pinyin_sort: config.enable_pinyin_sort,
+        enable_episode_catch_up: config.enable_episode_catch_up,
+        episode_catch_up_lookback_days: config.episode_catch_up_lookback_days,
+        episode_catch_up_refresh_non_chinese_titles: config
+            .episode_catch_up_refresh_non_chinese_titles,
+    }
+}
 
 fn build_library_entry(lib: &emby_db::models::LibraryRow) -> LibraryEnhancementEntry {
     let opts = effective_library_options(&lib.options, &lib.r#type);
@@ -56,7 +79,10 @@ pub async fn load_enhancements_payload(state: &AppState) -> AppResult<Enhancemen
         .filter(|lib| !lib.is_virtual())
         .map(build_library_entry)
         .collect();
-    Ok(EnhancementsPayload { global, libraries })
+    Ok(EnhancementsPayload {
+        global: global_to_dto(global),
+        libraries,
+    })
 }
 
 pub fn merge_enhancement_global_patch(
@@ -294,5 +320,46 @@ pub async fn trigger_catch_up_refresh(
         crate::tasks::StartTaskResult::NotFound => Err(AppError::InternalError(
             "Catch-up scheduled task registration missing".into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enhancement_responses_preserve_domain_values_and_protocol_defaults() -> serde_json::Result<()>
+    {
+        assert_eq!(
+            global_to_dto(EnhancementConfig::default()),
+            EnhancementGlobalConfig::default()
+        );
+        for mode in [
+            MediaInfoPersistMode::Off,
+            MediaInfoPersistMode::Central,
+            MediaInfoPersistMode::Alongside,
+        ] {
+            let config = EnhancementConfig {
+                media_info_concurrency: 6,
+                metadata_scrape_concurrency: 11,
+                marker_detection_concurrency: 4,
+                extract_remote_strm_media_info: true,
+                remote_strm_probe_interval_ms: 1234,
+                prefer_strm_mediainfo_sidecar: false,
+                persist_media_info_mode: mode,
+                enable_chinese_search: false,
+                enable_pinyin_sort: false,
+                enable_episode_catch_up: true,
+                episode_catch_up_lookback_days: 30,
+                episode_catch_up_refresh_non_chinese_titles: false,
+            };
+            let dto = global_to_dto(config.clone());
+            assert_eq!(serde_json::to_value(&config)?, serde_json::to_value(&dto)?);
+            assert_eq!(
+                EnhancementConfig::parse_persisted(Some(&serde_json::to_string(&dto)?))?,
+                config
+            );
+        }
+        Ok(())
     }
 }

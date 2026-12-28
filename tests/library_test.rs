@@ -640,7 +640,7 @@ async fn enhancements_endpoint_persists_global_and_library_toggles() {
     let _ = emby_db::repo::settings::set(
         &pool,
         emby_core::state::ENHANCEMENTS_SETTING_KEY,
-        &serde_json::to_string(&emby_core::state::EnhancementConfig::default()).unwrap(),
+        &serde_json::to_string(&emby_core::settings::EnhancementConfig::default()).unwrap(),
     )
     .await;
 }

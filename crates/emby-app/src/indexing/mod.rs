@@ -161,11 +161,25 @@ pub async fn start_fs_watcher(
     let deleted_media_handle = start_deleted_media_refresher(deleted_media_rx, app_state.clone());
 
     let mut debounce_shutdown = shutdown_rx.clone();
+    let mut jobs_shutdown = app_state.jobs.subscribe_job_shutdown();
+    let events_jobs_shutdown = jobs_shutdown.clone();
     let debounce = tokio::spawn(async move {
-        tokio::select! {
-            _ = wait_for_shutdown(&mut debounce_shutdown)=>{},
-            _ = emby_scanner::watcher::run_debounce_loop(fs_event_rx,watcher_rx,debounced_tx,Duration::from_secs(debounce_secs),fs_event_buffer)=>{}
-        }
+        let duration = Duration::from_secs(debounce_secs);
+        emby_scanner::watcher::run_debounce_loop_until(
+            fs_event_rx,
+            watcher_rx,
+            debounced_tx,
+            duration,
+            duration.saturating_mul(4),
+            fs_event_buffer,
+            async {
+                tokio::select! {
+                    _ = wait_for_shutdown(&mut debounce_shutdown) => (),
+                    _ = wait_for_shutdown(&mut jobs_shutdown) => (),
+                }
+            },
+        )
+        .await;
     });
 
     // Keep receiving while scans run. Pending requests are coalesced per library,
@@ -176,7 +190,10 @@ pub async fn start_fs_watcher(
     let pending_for_events = Arc::clone(&pending_scans);
     let notify_for_events = Arc::clone(&scan_notify);
     let state_for_events = app_state.clone();
+    let (events_done, events_drained) = oneshot::channel();
+    let events_shutdown = shutdown_rx.clone();
     let events = tokio::spawn(async move {
+        let mut interrupted = InterruptedScans::new();
         let mut delete_retry_interval = tokio::time::interval(DELETE_RETRY_INTERVAL);
         delete_retry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         delete_retry_interval.tick().await;
@@ -202,6 +219,13 @@ pub async fn start_fs_watcher(
             let Some(event) = maybe_event else {
                 break;
             };
+            // A shutdown scan cannot start. Drain accepted events by library
+            // instead of doing filesystem I/O or racing a closed scan queue.
+            if *events_shutdown.borrow() || *events_jobs_shutdown.borrow() {
+                let paths = interrupted.entry(event.library_id).or_default();
+                record_changed_sidecar_bounded(paths, &event.path);
+                continue;
+            }
             debug!("FS event: {:?} at {}", event.kind, event.path.display());
 
             if let FsEventKind::Renamed { from } = &event.kind
@@ -301,6 +325,10 @@ pub async fn start_fs_watcher(
             }
             notify_for_events.notify_one();
         }
+        for retry in delete_retries {
+            interrupted.entry(retry.library_id).or_default();
+        }
+        let _ = events_done.send(interrupted);
     });
 
     let scan_handle = ServerScanHandle {
@@ -313,6 +341,7 @@ pub async fn start_fs_watcher(
         pending_scans,
         scan_notify,
         mount_protection,
+        events_drained,
         shutdown_rx.clone(),
     ));
 
@@ -451,53 +480,40 @@ pub async fn reconcile_library_watchers(
 pub const MAX_INCREMENTAL_SCAN_PATHS: usize = 64;
 const MAX_TRACKED_CHANGED_SIDECARS: usize = 16_384;
 
-struct FinishedScanSlotGuard {
-    tx: mpsc::UnboundedSender<Option<i64>>,
-    library_id: Option<i64>,
-}
+type InterruptedScans = HashMap<Option<i64>, HashSet<PathBuf>>;
 
-impl Drop for FinishedScanSlotGuard {
-    fn drop(&mut self) {
-        let _ = self.tx.send(self.library_id);
-    }
-}
-
-fn release_finished_scan_slot(
-    finished_lib: Option<i64>,
-    active_libraries: &mut HashSet<i64>,
-    global_scan_active: &mut bool,
-) {
-    match finished_lib {
-        Some(lib_id) => {
-            active_libraries.remove(&lib_id);
-        }
-        None => {
-            *global_scan_active = false;
-        }
+fn merge_interrupted(target: &mut InterruptedScans, incoming: InterruptedScans) {
+    for (id, paths) in incoming {
+        extend_changed_sidecars_bounded(target.entry(id).or_default(), paths);
     }
 }
 
 const SHUTDOWN_SCAN_WORKER_STOPPED_ERR: &str = "Library scan worker stopped during server shutdown";
 
-async fn fail_unstarted_scans_on_shutdown(
-    pending_scans: &Arc<tokio::sync::Mutex<PendingScanQueue>>,
-) {
+async fn close_scan_queue(
+    pending_scans: &tokio::sync::Mutex<PendingScanQueue>,
+) -> InterruptedScans {
+    let mut interrupted = InterruptedScans::new();
     let drained = {
         let mut queue = pending_scans.lock().await;
         queue.close();
         queue.drain_all_ordered()
     };
-    for (_, requests) in drained {
+    for (library_id, requests) in drained {
         for unstarted in requests {
+            if unstarted.has_non_scheduled_work {
+                extend_changed_sidecars_bounded(
+                    interrupted.entry(library_id).or_default(),
+                    unstarted.changed_sidecars,
+                );
+            }
             let err = Err(SHUTDOWN_SCAN_WORKER_STOPPED_ERR.to_string());
             if let Some(refresh) = unstarted.refresh {
-                let _ = refresh.completion.send(err.clone());
-            }
-            for completion in unstarted.completions {
-                let _ = completion.send(err.clone());
+                let _ = refresh.completion.send(err);
             }
         }
     }
+    interrupted
 }
 
 async fn run_scan_dispatcher(
@@ -505,78 +521,93 @@ async fn run_scan_dispatcher(
     pending_scans: Arc<tokio::sync::Mutex<PendingScanQueue>>,
     scan_notify: Arc<tokio::sync::Notify>,
     mount_protection: SharedMountProtection,
+    events_drained: oneshot::Receiver<InterruptedScans>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut active_libraries = HashSet::<i64>::new();
-    let mut global_scan_active = false;
-    let mut active_tasks = tokio::task::JoinSet::<()>::new();
-    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Option<i64>>();
-
+    let mut active = HashMap::new();
+    let mut jobs_shutdown = state.jobs.subscribe_job_shutdown();
+    recovery::restore_interrupted(&state.db, &pending_scans).await;
+    let mut active_tasks = tokio::task::JoinSet::new();
     loop {
-        while let Ok(finished_lib) = done_rx.try_recv() {
-            release_finished_scan_slot(
-                finished_lib,
-                &mut active_libraries,
-                &mut global_scan_active,
-            );
-        }
-        if *shutdown_rx.borrow() {
+        if *shutdown_rx.borrow() || *jobs_shutdown.borrow() {
             break;
         }
         let notified = scan_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        while let Some(request) =
-            take_next_runnable_scan_request(&pending_scans, &active_libraries, global_scan_active)
-                .await
+        while let Some(mut request) = take_next_runnable_scan_request(&pending_scans, &active).await
         {
-            let target_lib = request.library_id;
-            match target_lib {
-                Some(lib_id) => {
-                    active_libraries.insert(lib_id);
-                }
-                None => {
-                    global_scan_active = true;
-                }
-            }
+            let target = request.library_id;
             let task_state = state.clone();
             let task_protection = Arc::clone(&mount_protection);
-            let guard = FinishedScanSlotGuard {
-                tx: done_tx.clone(),
-                library_id: target_lib,
-            };
-            active_tasks.spawn(async move {
-                let _guard = guard;
-                process_scan_request(&task_state, request, &task_protection).await;
+            let task = active_tasks.spawn(async move {
+                process_scan_request(&task_state, &mut request, &task_protection).await;
+                request
             });
+            active.insert(target, task.id());
         }
 
         tokio::select! {
             biased;
             _ = wait_for_shutdown(&mut shutdown_rx) => break,
-            Some(finished_lib) = done_rx.recv() => {
-                release_finished_scan_slot(
-                    finished_lib,
-                    &mut active_libraries,
-                    &mut global_scan_active,
-                );
-            }
+            _ = wait_for_shutdown(&mut jobs_shutdown) => break,
             Some(joined) = active_tasks.join_next(), if !active_tasks.is_empty() => {
-                if let Err(error) = joined {
-                    error!(%error, "Library scan task panicked or was cancelled");
+                match joined {
+                    Ok(request) => { active.remove(&request.library_id); }
+                    Err(error) => {
+                        active.retain(|_, task| *task != error.id());
+                        error!(%error, "Library scan task panicked or was cancelled");
+                    }
                 }
             }
             _ = &mut notified => {}
         }
     }
+    finish_scan_dispatcher(&state.db, &pending_scans, events_drained, active_tasks).await;
+}
 
-    fail_unstarted_scans_on_shutdown(&pending_scans).await;
+// Job cancellation precedes worker shutdown. Account for both debounce
+// inputs before closing the queue and settling pending scheduled work.
+async fn finish_scan_dispatcher(
+    db: &emby_db::PgPool,
+    pending_scans: &tokio::sync::Mutex<PendingScanQueue>,
+    events_drained: oneshot::Receiver<InterruptedScans>,
+    mut active_tasks: tokio::task::JoinSet<ScanRequest>,
+) {
+    let mut interrupted = close_after_events(pending_scans, events_drained).await;
+    // Reclaim the original request after cooperative cancellation. The
+    // discovery pass may already have finished while artwork is still pending.
     while let Some(joined) = active_tasks.join_next().await {
-        if let Err(error) = joined {
-            warn!(%error, "Active library scan task ended with error during shutdown");
+        match joined {
+            Ok(request) if request.has_non_scheduled_work => {
+                extend_changed_sidecars_bounded(
+                    interrupted.entry(request.library_id).or_default(),
+                    request.changed_sidecars,
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                warn!(%error, "Active library scan task ended with error during shutdown")
+            }
         }
     }
+    if let Err(error) = recovery::record_interrupted(db, interrupted).await {
+        error!(%error, "Cannot save interrupted scans");
+    }
+}
+
+async fn close_after_events(
+    pending_scans: &tokio::sync::Mutex<PendingScanQueue>,
+    events_drained: oneshot::Receiver<InterruptedScans>,
+) -> InterruptedScans {
+    let drained = events_drained.await;
+    let mut interrupted = close_scan_queue(pending_scans).await;
+    match drained {
+        Ok(libraries) => merge_interrupted(&mut interrupted, libraries),
+        Err(error) => error!(%error, "Library event worker ended before draining"),
+    }
+    interrupted
 }
 
 pub struct ScheduledRefresh {
@@ -586,19 +617,17 @@ pub struct ScheduledRefresh {
 
 async fn process_scan_request(
     state: &IndexingService,
-    request: ScanRequest,
+    request: &mut ScanRequest,
     mount_protection: &SharedMountProtection,
 ) {
-    let include_active_imports = !request.completions.is_empty();
-    let outcome = if !include_active_imports
-        && request
-            .library_id
-            .is_some_and(|id| state.indexing.is_library_import_active(id))
+    let outcome = if request
+        .library_id
+        .is_some_and(|id| state.indexing.is_library_import_active(id))
     {
         Err("Library scan rejected because an Emby import is in progress".to_string())
     } else {
         dispatch_scan(
-            request.refresh,
+            request.refresh.take(),
             request.has_non_scheduled_work,
             |cancel_rx| {
                 run_library_scan_with_sidecars(
@@ -612,8 +641,8 @@ async fn process_scan_request(
                             collapsed: request.collapsed,
                         }),
                     Some(&request.changed_sidecars),
-                    request.skip_enrichment,
-                    include_active_imports,
+                    false,
+                    false,
                     cancel_rx,
                     Some(mount_protection),
                 )
@@ -623,9 +652,6 @@ async fn process_scan_request(
     };
     if let Err(error) = &outcome {
         warn!("Library scan failed: {error}");
-    }
-    for completion in request.completions {
-        let _ = completion.send(outcome.clone());
     }
 }
 
@@ -670,8 +696,6 @@ pub struct PendingScan {
     pub incremental_paths: Vec<PathBuf>,
     pub changed_sidecars: std::collections::HashSet<PathBuf>,
     pub full_scan: bool,
-    pub skip_enrichment: bool,
-    pub completions: Vec<tokio::sync::oneshot::Sender<Result<(), String>>>,
 }
 
 impl PendingScan {
@@ -732,7 +756,10 @@ impl PendingScanQueue {
         drained
     }
 
-    fn pop_next_runnable_library(&mut self, active_libraries: &HashSet<i64>) -> Option<i64> {
+    fn pop_next_runnable_library(
+        &mut self,
+        active_libraries: &HashMap<Option<i64>, tokio::task::Id>,
+    ) -> Option<i64> {
         let mut idx = 0;
         while idx < self.fifo_order.len() {
             let candidate = self.fifo_order[idx];
@@ -740,7 +767,7 @@ impl PendingScanQueue {
                 self.fifo_order.remove(idx);
                 continue;
             }
-            if !active_libraries.contains(&candidate) {
+            if !active_libraries.contains_key(&Some(candidate)) {
                 return self.fifo_order.remove(idx);
             }
             idx += 1;
@@ -756,8 +783,6 @@ pub struct ScanRequest {
     collapsed: bool,
     pub incremental_paths: Option<std::collections::HashSet<PathBuf>>,
     pub changed_sidecars: std::collections::HashSet<PathBuf>,
-    pub skip_enrichment: bool,
-    pub completions: Vec<tokio::sync::oneshot::Sender<Result<(), String>>>,
 }
 
 fn is_trackable_changed_sidecar(path: &Path) -> bool {
@@ -816,45 +841,6 @@ fn partition_sidecars_for_chunk(
         .collect()
 }
 
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Debug)]
-pub struct LibraryScanRequest {
-    pub library_id: i64,
-    pub skip_enrichment: bool,
-    pub completion: tokio::sync::oneshot::Sender<Result<(), String>>,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub async fn queue_synchronous_scan_request(
-    pending: &tokio::sync::Mutex<PendingScanQueue>,
-    request: LibraryScanRequest,
-) {
-    let mut pending = pending.lock().await;
-    if pending.is_closed() {
-        let _ = request
-            .completion
-            .send(Err(SHUTDOWN_SCAN_WORKER_STOPPED_ERR.to_string()));
-        return;
-    }
-    let scans = pending.queue_for(Some(request.library_id));
-    if let Some(scan) = scans.iter_mut().find(|scan| !scan.completions.is_empty()) {
-        scan.skip_enrichment &= request.skip_enrichment;
-        scan.completions.push(request.completion);
-        return;
-    }
-
-    // Import scans are synchronous and intentionally index-only. Keep them
-    // separate from watcher/manual scans so coalescing cannot unexpectedly
-    // enable remote media probing, marker detection, or metadata enrichment.
-    scans.push_front(PendingScan {
-        full_scan: true,
-        has_non_scheduled_work: true,
-        skip_enrichment: request.skip_enrichment,
-        completions: vec![request.completion],
-        ..PendingScan::default()
-    });
-}
-
 pub async fn queue_scan_request(
     pending: &tokio::sync::Mutex<PendingScanQueue>,
     library_id: Option<i64>,
@@ -871,40 +857,21 @@ pub async fn queue_incremental_scan_request(
     queue_scan_request_with_path(pending, Some(library_id), None, Some(path)).await;
 }
 
-fn coalesce_global_scan_request(
-    pending: &mut PendingScanQueue,
+fn coalesce_full_scan(
+    requests: impl IntoIterator<Item = PendingScan>,
     refresh: Option<ScheduledRefresh>,
-    incremental_path: Option<&Path>,
-) {
-    let mut synchronous = Vec::<(Option<i64>, std::collections::VecDeque<PendingScan>)>::new();
-    let mut global = PendingScan::default();
-    for (queued_lib_id, requests) in pending.drain_all_ordered() {
-        let mut kept_sync = std::collections::VecDeque::new();
-        for request in requests {
-            if request.completions.is_empty() {
-                global.has_non_scheduled_work |= request.has_non_scheduled_work;
-                global.refresh = global.refresh.or(request.refresh);
-                extend_changed_sidecars_bounded(
-                    &mut global.changed_sidecars,
-                    request.changed_sidecars,
-                );
-            } else {
-                kept_sync.push_back(request);
-            }
-        }
-        if !kept_sync.is_empty() {
-            synchronous.push((queued_lib_id, kept_sync));
-        }
+) -> PendingScan {
+    let mut merged = PendingScan {
+        full_scan: true,
+        ..PendingScan::default()
+    };
+    for request in requests {
+        merged.has_non_scheduled_work |= request.has_non_scheduled_work;
+        merged.refresh = merged.refresh.or(request.refresh);
+        extend_changed_sidecars_bounded(&mut merged.changed_sidecars, request.changed_sidecars);
     }
-    global.merge_work(refresh);
-    global.full_scan = true;
-    if let Some(path) = incremental_path {
-        record_changed_sidecar_bounded(&mut global.changed_sidecars, path);
-    }
-    pending.queue_for(None).push_back(global);
-    for (queued_lib_id, kept_sync) in synchronous {
-        *pending.queue_for(queued_lib_id) = kept_sync;
-    }
+    merged.merge_work(refresh);
+    merged
 }
 
 fn enqueue_library_incremental_path(
@@ -912,29 +879,17 @@ fn enqueue_library_incremental_path(
     refresh: Option<ScheduledRefresh>,
     path: PathBuf,
 ) {
-    if let Some(full_request) = requests
-        .iter_mut()
-        .find(|request| request.completions.is_empty() && request.full_scan)
-    {
-        full_request.merge_work(refresh);
-        record_changed_sidecar_bounded(&mut full_request.changed_sidecars, &path);
-        return;
+    if requests.is_empty() {
+        requests.push_back(PendingScan::default());
     }
-    let regular_index = match requests
-        .iter()
-        .rposition(|request| request.completions.is_empty())
-    {
-        Some(idx) => idx,
-        None => {
-            requests.push_back(PendingScan {
-                ..PendingScan::default()
-            });
-            requests.len() - 1
-        }
+    let Some(request) = requests.back_mut() else {
+        return;
     };
-    let request = &mut requests[regular_index];
     request.merge_work(refresh);
     record_changed_sidecar_bounded(&mut request.changed_sidecars, &path);
+    if request.full_scan {
+        return;
+    }
     let already_covered = request.incremental_paths.iter().any(|existing| {
         existing == &path
             || path
@@ -987,45 +942,6 @@ fn enqueue_library_incremental_path(
     requests.extend(extra_batches);
 }
 
-fn coalesce_library_full_scan(
-    requests: &mut std::collections::VecDeque<PendingScan>,
-    refresh: Option<ScheduledRefresh>,
-) {
-    // Coalesce all pending non-completion incremental batches for this
-    // library into one full library scan while preserving changed sidecars.
-    let mut merged = PendingScan {
-        full_scan: true,
-        ..PendingScan::default()
-    };
-    let mut kept = std::collections::VecDeque::with_capacity(requests.len() + 1);
-    let mut inserted_full = false;
-    for existing in requests.drain(..) {
-        if existing.completions.is_empty() {
-            merged.has_non_scheduled_work |= existing.has_non_scheduled_work;
-            merged.refresh = merged.refresh.or(existing.refresh);
-            extend_changed_sidecars_bounded(
-                &mut merged.changed_sidecars,
-                existing.changed_sidecars,
-            );
-            if !inserted_full {
-                kept.push_back(PendingScan::default());
-                inserted_full = true;
-            }
-        } else {
-            kept.push_back(existing);
-        }
-    }
-    merged.merge_work(refresh);
-    if inserted_full {
-        if let Some(slot) = kept.iter_mut().find(|r| r.completions.is_empty()) {
-            *slot = merged;
-        }
-    } else {
-        kept.push_back(merged);
-    }
-    *requests = kept;
-}
-
 pub async fn queue_scan_request_with_path(
     pending: &tokio::sync::Mutex<PendingScanQueue>,
     library_id: Option<i64>,
@@ -1045,7 +961,17 @@ pub async fn queue_scan_request_with_path(
         return;
     }
     if library_id.is_none() {
-        coalesce_global_scan_request(&mut pending, refresh, incremental_path.as_deref());
+        let mut merged = coalesce_full_scan(
+            pending
+                .drain_all_ordered()
+                .into_iter()
+                .flat_map(|(_, requests)| requests),
+            refresh,
+        );
+        if let Some(path) = incremental_path.as_deref() {
+            record_changed_sidecar_bounded(&mut merged.changed_sidecars, path);
+        }
+        pending.queue_for(None).push_back(merged);
         return;
     }
     if let Some(global) = pending
@@ -1062,7 +988,10 @@ pub async fn queue_scan_request_with_path(
     let requests = pending.queue_for(library_id);
     match incremental_path {
         Some(path) => enqueue_library_incremental_path(requests, refresh, path),
-        None => coalesce_library_full_scan(requests, refresh),
+        None => {
+            let merged = coalesce_full_scan(requests.drain(..), refresh);
+            requests.push_back(merged);
+        }
     }
 }
 
@@ -1070,15 +999,14 @@ pub async fn queue_scan_request_with_path(
 pub async fn take_scan_request(
     pending: &tokio::sync::Mutex<PendingScanQueue>,
 ) -> Option<ScanRequest> {
-    take_next_runnable_scan_request(pending, &HashSet::new(), false).await
+    take_next_runnable_scan_request(pending, &HashMap::new()).await
 }
 
 pub async fn take_next_runnable_scan_request(
     pending: &tokio::sync::Mutex<PendingScanQueue>,
-    active_libraries: &HashSet<i64>,
-    global_scan_active: bool,
+    active_libraries: &HashMap<Option<i64>, tokio::task::Id>,
 ) -> Option<ScanRequest> {
-    if global_scan_active {
+    if active_libraries.contains_key(&None) {
         return None;
     }
     let mut pending = pending.lock().await;
@@ -1112,8 +1040,6 @@ pub async fn take_next_runnable_scan_request(
         incremental_paths,
         collapsed: request.collapsed,
         changed_sidecars: request.changed_sidecars,
-        skip_enrichment: request.skip_enrichment,
-        completions: request.completions,
     })
 }
 
@@ -1150,18 +1076,24 @@ pub struct PendingDeleteRetry {
 }
 
 fn enqueue_delete_retry(
+    error: emby_db::DbError,
     retries: &mut std::collections::VecDeque<PendingDeleteRetry>,
     library_id: Option<i64>,
     path: PathBuf,
     next_attempt: u8,
 ) {
+    if !error.is_retryable_db_error() {
+        warn!(library_id, path=%path.display(), %error, "Realtime deletion failed permanently");
+        return;
+    }
     if next_attempt > MAX_DELETE_RETRY_ATTEMPTS {
         warn!(
             path = %path.display(),
-            "Dropping realtime deletion event after {MAX_DELETE_RETRY_ATTEMPTS} failed DB retries"
+            %error, "Dropping realtime deletion event after {MAX_DELETE_RETRY_ATTEMPTS} failed DB retries"
         );
         return;
     }
+    warn!(library_id, path=%path.display(), next_attempt, %error, "Retrying realtime deletion after transient database error");
     if retries.len() >= MAX_FAILED_DELETE_RETRIES {
         retries.pop_front();
     }
@@ -1389,13 +1321,8 @@ pub async fn handle_deleted_fs_event(
             return;
         }
         DeletedMediaRemovalOutcome::Failed(error) => {
-            warn!(
-                path = %path.display(),
-                attempt,
-                %error,
-                "Realtime media deletion hit a database error; scheduling bounded retry"
-            );
             enqueue_delete_retry(
+                error,
                 delete_retries,
                 library_id,
                 path.to_path_buf(),
@@ -1456,11 +1383,8 @@ pub async fn handle_deleted_directory_event(
     )
     .await
     {
-        warn!(
-            library_id, path = %dir_path.display(), %error,
-            "Directory deletion failed, scheduling retry"
-        );
         enqueue_delete_retry(
+            error,
             delete_retries,
             Some(library_id),
             dir_path.to_path_buf(),
@@ -1475,7 +1399,7 @@ async fn delete_directory_descendants(
     dir_path: &Path,
     deleted_media_tx: &mpsc::Sender<DeletedMediaEvent>,
     mount_protection: &SharedMountProtection,
-) -> anyhow::Result<()> {
+) -> emby_db::DbResult<()> {
     // Descendants borrow this approval and must not reacquire the scan lock.
     let scan_lock = state.indexing.library_scan_lock(library_id);
     let _mutation = scan_lock.lock().await;
@@ -1546,7 +1470,7 @@ async fn delete_directory_descendants(
                 Some(library_id),
                 path,
                 mount_protection,
-                Some(&mut budget),
+                Some((&library, &mut budget)),
             )
             .await
             {
@@ -1554,7 +1478,7 @@ async fn delete_directory_descendants(
                     made_progress = true;
                     emit_deleted_media_event(state, deleted_media_tx, removed).await;
                 }
-                DeletedMediaRemovalOutcome::Failed(error) => anyhow::bail!(error),
+                DeletedMediaRemovalOutcome::Failed(error) => return Err(error),
                 DeletedMediaRemovalOutcome::AmbiguousPath
                 | DeletedMediaRemovalOutcome::BlockedByMountProtection => return Ok(()),
                 DeletedMediaRemovalOutcome::NotIndexed
@@ -1581,7 +1505,7 @@ pub enum DeletedMediaRemovalOutcome {
     NotIndexed,
     AmbiguousPath,
     BlockedByMountProtection,
-    Failed(String),
+    Failed(emby_db::DbError),
 }
 
 async fn lookup_deleted_media_row(
@@ -1596,11 +1520,11 @@ async fn lookup_deleted_media_row(
         None => emby_db::repo::items::get_by_path(&state.db, path_str).await,
     };
     row.map_err(|error| {
-        warn!("Failed to look up deleted media item {path_str}: {error}");
         if matches!(error, emby_db::DbError::Conflict(_)) {
+            warn!(path_str, %error, "Ambiguous deleted media path");
             DeletedMediaRemovalOutcome::AmbiguousPath
         } else {
-            DeletedMediaRemovalOutcome::Failed(error.to_string())
+            DeletedMediaRemovalOutcome::Failed(error)
         }
     })
 }
@@ -1610,7 +1534,7 @@ async fn remove_deleted_media_item(
     library_id: Option<i64>,
     path: &Path,
     mount_protection: &SharedMountProtection,
-    directory_budget: Option<&mut DeleteBudgetGuard>,
+    directory_budget: Option<(&LibraryRow, &mut DeleteBudgetGuard)>,
 ) -> DeletedMediaRemovalOutcome {
     let path_str = path.to_string_lossy().to_string();
     let Some(row) = (match lookup_deleted_media_row(state, library_id, &path_str).await {
@@ -1637,21 +1561,23 @@ async fn remove_deleted_media_item(
         ),
         Some(_) => None,
     };
-    let library = match emby_db::repo::libraries::get_by_id(&state.db, row.library_id).await {
-        Ok(Some(library)) if !library.is_virtual() => library,
-        Ok(Some(_) | None) => return DeletedMediaRemovalOutcome::BlockedByMountProtection,
-        Err(error) => {
-            warn!(
-                library_id = %row.library_id,
-                path = %path_str,
-                %error,
-                "Blocking realtime media deletion because library metadata could not be loaded for mount protection"
-            );
-            return DeletedMediaRemovalOutcome::BlockedByMountProtection;
+    // Directory children must use the policy snapshot that authorized the
+    // original reservation. A fresh snapshot would make an old budget appear
+    // valid even after a tighter policy was saved between two children.
+    let owned;
+    let (library, directory_budget) = match directory_budget {
+        Some((library, budget)) => (library, Some(budget)),
+        None => {
+            owned = match libraries::get_by_id(&state.db, row.library_id).await {
+                Ok(Some(library)) if !library.is_virtual() => library,
+                Ok(_) => return DeletedMediaRemovalOutcome::BlockedByMountProtection,
+                Err(error) => return DeletedMediaRemovalOutcome::Failed(error),
+            };
+            (&owned, None)
         }
     };
     let Some(protection) =
-        RealtimeDeleteProtection::for_path(mount_protection, &library, path).await
+        RealtimeDeleteProtection::for_path(mount_protection, library, path).await
     else {
         return DeletedMediaRemovalOutcome::BlockedByMountProtection;
     };
@@ -1666,15 +1592,14 @@ async fn remove_deleted_media_item(
     {
         Ok(Some(budget)) => budget,
         Ok(None) => return DeletedMediaRemovalOutcome::BlockedByMountProtection,
-        Err(error) => return DeletedMediaRemovalOutcome::Failed(error.to_string()),
+        Err(error) => return DeletedMediaRemovalOutcome::Failed(error),
     };
 
     let candidate = [(row.id, path_str.clone())];
-    let cleanup = match items::delete_many_matching_paths(&state.db, &candidate).await {
+    let cleanup = match items::delete_many_matching_paths(&state.db, library, &candidate).await {
         Ok(cleanup) => cleanup,
         Err(error) => {
-            warn!("Failed to remove deleted item {path_str}: {error}");
-            return DeletedMediaRemovalOutcome::Failed(error.to_string());
+            return DeletedMediaRemovalOutcome::Failed(error);
         }
     };
 
@@ -1890,37 +1815,25 @@ async fn run_library_scan_with_sidecars(
         }
     }
 
-    // 获取要扫描的媒体库列表
-    let libs = libraries::get_all(&state.db).await?;
-    let targets: Vec<_> = if let Some(lid) = library_id {
-        libs.into_iter().filter(|l| l.id == lid).collect()
-    } else {
-        libs
-    }
-    .into_iter()
-    .filter(|library| !library.is_virtual())
-    .filter(|library| {
-        include_active_imports || !state.indexing.is_library_import_active(library.id)
-    })
-    .collect();
+    let targets = match library_id {
+        Some(id) => vec![id],
+        None => libraries::physical_ids(&state.db).await?,
+    };
 
     // 读取运行时配置
     let rt = state.runtime_config.read().await.clone();
     let protection = mount_protection
         .cloned()
         .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(MountProtectionState::new())));
-    for lib in targets {
+    for library_id in targets {
         if scan_is_cancelled(&cancel_rx) {
-            info!(
-                "Library scan cancelled before starting library {}",
-                lib.name
-            );
+            info!(library_id, "Library scan cancelled before starting library");
             break;
         }
-        let library_id = lib.id;
         let missing = scan_single_library(
             state,
-            lib,
+            library_id,
+            include_active_imports,
             incremental,
             &changed_sidecars,
             skip_enrichment,
@@ -1939,7 +1852,8 @@ async fn run_library_scan_with_sidecars(
 #[allow(clippy::too_many_arguments)]
 async fn scan_single_library(
     state: &IndexingService,
-    lib: LibraryRow,
+    library_id: i64,
+    include_active_imports: bool,
     incremental: Option<IncrementalScan<'_>>,
     changed_sidecars: &HashSet<PathBuf>,
     skip_enrichment: bool,
@@ -1947,13 +1861,17 @@ async fn scan_single_library(
     protection: &SharedMountProtection,
     rt: &RuntimeConfig,
 ) -> anyhow::Result<HashSet<PathBuf>> {
-    if lib.is_virtual() {
-        debug!(library = %lib.name, library_id = lib.id, "Skipping virtual library during scan");
+    let library_scan_lock = state.indexing.library_scan_lock(library_id);
+    let library_scan_guard = library_scan_lock.lock().await;
+    // Other libraries may have spent hours scanning since this request was queued.
+    let Some(lib) = libraries::get_by_id(&state.db, library_id).await? else {
+        return Ok(HashSet::new());
+    };
+    if lib.is_virtual()
+        || (!include_active_imports && state.indexing.is_library_import_active(library_id))
+    {
         return Ok(HashSet::new());
     }
-    let library_scan_lock = state.indexing.library_scan_lock(lib.id);
-    let library_scan_guard = library_scan_lock.lock().await;
-
     let is_incremental_scan = incremental.is_some();
     let incremental_paths = incremental.map(|input| input.paths);
     // Keep the entire configuration through reconciliation. Only recursive
@@ -2000,7 +1918,8 @@ async fn scan_single_library(
     if !is_incremental_scan && !scan.indexer().mounts_healthy().await {
         return Ok(HashSet::new());
     }
-    scan.run(scan_targets, library_scan_guard).await
+    scan.run(scan_targets, library_scan_guard, changed_sidecars)
+        .await
 }
 
 impl LibraryScan {
@@ -2110,6 +2029,7 @@ impl LibraryScan {
         self,
         scan_targets: Vec<ScanTarget>,
         mutation: tokio::sync::MutexGuard<'_, ()>,
+        original_sidecars: &HashSet<PathBuf>,
     ) -> anyhow::Result<HashSet<PathBuf>> {
         let lib = &self.lib;
         let ScanIngestion {
@@ -2143,16 +2063,23 @@ impl LibraryScan {
             "Library {}: inserted {} new items",
             lib.name, changes.inserted
         );
-        self.finish_catalog(&scanned_paths, &mut changes, scan_had_errors)
+        let complete = self
+            .finish_catalog(&scanned_paths, &mut changes, scan_had_errors)
             .await?;
         drop(scanned_paths);
         self.broadcast_changes(&mut changes);
         // Long-running provider and preview work does not use the discovery snapshot.
         drop(mutation);
         if !scan_is_cancelled(&self.cancel_rx) {
+            let state = self.state.clone();
+            let id = lib.id;
+            let cancel = self.cancel_rx.clone();
             let missing = self
                 .enrich(changes, has_metadata_work.then_some(metadata_work))
                 .await?;
+            if complete && !scan_is_cancelled(&cancel) {
+                recovery::acknowledge_scan(&state, id, original_sidecars).await?;
+            }
             if !scan_had_errors {
                 return Ok(missing);
             }
@@ -2165,7 +2092,7 @@ impl LibraryScan {
         scanned_paths: &[String],
         changes: &mut ScanChanges,
         scan_had_errors: bool,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let state = &self.state;
         let lib = &self.lib;
         let reconciliation_blocked = if scan_is_cancelled(&self.cancel_rx) || scan_had_errors {
@@ -2214,19 +2141,18 @@ impl LibraryScan {
 
         emby_db::repo::libraries::touch_scan(&state.db, lib.id).await?;
         state.media_cache.invalidate_media_read_cache().await;
-        if !self.is_incremental_scan
+        let complete = !self.is_incremental_scan
             && !reconciliation_blocked
             && !scan_had_errors
-            && changes.removed_count == 0
-            && !scan_is_cancelled(&self.cancel_rx)
-        {
+            && !scan_is_cancelled(&self.cancel_rx);
+        if complete && changes.removed_count == 0 {
             with_mount_protection(&self.protection, |guard| {
                 guard
                     .delete_breaker
                     .reset_library_if_generation(lib.id, self.scan_start_generation);
             });
         }
-        Ok(())
+        Ok(complete)
     }
 
     fn broadcast_changes(&self, changes: &mut ScanChanges) {
@@ -2346,6 +2272,45 @@ impl RemovalSink for ScanEffects<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn realtime_deletion_retries_only_transient_failures() {
+        let mut retries = std::collections::VecDeque::new();
+        let path = Path::new("/lib/gone.mkv");
+        for code in ["23505", "42501", "57014", "08P01"] {
+            enqueue_delete_retry(
+                emby_db::DbError::test_sqlstate(code),
+                &mut retries,
+                Some(1),
+                path.into(),
+                1,
+            );
+        }
+        enqueue_delete_retry(
+            emby_db::DbError::Conflict("stale permission".into()),
+            &mut retries,
+            Some(1),
+            path.into(),
+            1,
+        );
+        assert!(retries.is_empty());
+        enqueue_delete_retry(
+            emby_db::DbError::test_sqlstate("40001"),
+            &mut retries,
+            Some(1),
+            path.into(),
+            1,
+        );
+        enqueue_delete_retry(
+            emby_db::DbError::test_sqlstate("40001"),
+            &mut retries,
+            Some(1),
+            path.into(),
+            MAX_DELETE_RETRY_ATTEMPTS + 1,
+        );
+        assert_eq!(retries.len(), 1);
+        assert_eq!(retries[0].path, path);
+    }
 
     #[test]
     fn dropping_a_pending_rename_removes_only_its_own_registration() {
@@ -2628,33 +2593,33 @@ mod tests {
         }
 
         // Library 30 is first in FIFO order. Mark 30 active and enqueue a follow-up event on 30.
-        let mut active = HashSet::new();
-        let first = take_next_runnable_scan_request(&pending, &active, false)
+        let mut active = HashMap::new();
+        let first = take_next_runnable_scan_request(&pending, &active)
             .await
             .unwrap();
         assert_eq!(first.library_id, Some(30));
-        active.insert(30);
+        active.insert(Some(30), tokio::spawn(async {}).id());
 
         queue_incremental_scan_request(&pending, 30, PathBuf::from("/media/lib30/new.mkv")).await;
 
         // While library 30 is active, libraries 10, 50, 20, 40 dequeue in exact FIFO order
         // without blocking behind library 30!
         let mut concurrent_order = Vec::new();
-        while let Some(req) = take_next_runnable_scan_request(&pending, &active, false).await {
+        while let Some(req) = take_next_runnable_scan_request(&pending, &active).await {
             let id = req.library_id.unwrap();
             concurrent_order.push(id);
-            active.insert(id);
+            active.insert(Some(id), tokio::spawn(async {}).id());
         }
         assert_eq!(concurrent_order, vec![10, 50, 20, 40]);
 
         // Once library 30 finishes, its queued follow-up incremental scan becomes runnable.
         assert!(
-            take_next_runnable_scan_request(&pending, &active, false)
+            take_next_runnable_scan_request(&pending, &active)
                 .await
                 .is_none()
         );
-        active.remove(&30);
-        let follow_up = take_next_runnable_scan_request(&pending, &active, false)
+        active.remove(&Some(30));
+        let follow_up = take_next_runnable_scan_request(&pending, &active)
             .await
             .expect("follow-up scan for library 30 must run after initial scan completes");
         assert_eq!(follow_up.library_id, Some(30));
@@ -2786,7 +2751,7 @@ mod tests {
         // An incremental sidecar arriving while the full scan is queued must also be retained.
         queue_incremental_scan_request(&pending, library_id, nfo_after.clone()).await;
 
-        let full_req = take_next_runnable_scan_request(&pending, &HashSet::new(), false)
+        let full_req = take_next_runnable_scan_request(&pending, &HashMap::new())
             .await
             .expect("full scan request must be runnable");
         assert_eq!(full_req.library_id, Some(library_id));
@@ -2824,33 +2789,22 @@ mod tests {
 
         // Shutdown closes the queue and fails both queued and late completion requests.
         let (queued_tx, queued_rx) = oneshot::channel();
-        queue_synchronous_scan_request(
+        queue_scan_request(
             &pending,
-            LibraryScanRequest {
-                library_id,
-                skip_enrichment: true,
+            Some(library_id),
+            Some(ScheduledRefresh {
+                cancel_rx: watch::channel(false).1,
                 completion: queued_tx,
-            },
+            }),
         )
         .await;
-        fail_unstarted_scans_on_shutdown(&pending).await;
+        queue_scan_request(&pending, Some(library_id + 1), None).await;
+        assert_eq!(
+            close_scan_queue(&pending).await,
+            HashMap::from([(Some(library_id + 1), HashSet::new())])
+        );
         assert_eq!(
             queued_rx.await.unwrap(),
-            Err(SHUTDOWN_SCAN_WORKER_STOPPED_ERR.to_string())
-        );
-
-        let (late_sync_tx, late_sync_rx) = oneshot::channel();
-        queue_synchronous_scan_request(
-            &pending,
-            LibraryScanRequest {
-                library_id,
-                skip_enrichment: true,
-                completion: late_sync_tx,
-            },
-        )
-        .await;
-        assert_eq!(
-            late_sync_rx.await.unwrap(),
             Err(SHUTDOWN_SCAN_WORKER_STOPPED_ERR.to_string())
         );
 

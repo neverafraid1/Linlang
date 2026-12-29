@@ -78,6 +78,20 @@ pub fn is_system_boxsets_library(lib: &LibraryRow) -> bool {
         && lib.paths.as_array().is_some_and(Vec::is_empty)
 }
 
+/// Select only the work list. The indexer loads the current roots and policy
+/// after it acquires the per-library scan slot.
+pub async fn physical_ids(pool: &PgPool) -> DbResult<Vec<i64>> {
+    Libraries::find()
+        .select_only()
+        .column(Column::Id)
+        .filter(Column::Kind.eq("physical"))
+        .order_by_asc(Column::Name)
+        .into_tuple::<i64>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
 pub async fn get_all(pool: &PgPool) -> DbResult<Vec<LibraryRow>> {
     let rows = library_query()
         .order_by_asc(Column::Name)

@@ -545,31 +545,40 @@ pub async fn run_debounce_loop(
     debounce_duration: Duration,
     max_pending_events: usize,
 ) {
-    run_debounce_loop_with_max_wait(
+    run_debounce_loop_until(
         raw_rx,
         watcher_rx,
         debounced_tx,
         debounce_duration,
         debounce_duration.saturating_mul(4),
         max_pending_events,
+        std::future::pending(),
     )
     .await;
 }
 
-pub async fn run_debounce_loop_with_max_wait(
+pub async fn run_debounce_loop_until(
     mut raw_rx: mpsc::Receiver<FsEvent>,
     mut watcher_rx: mpsc::Receiver<WatcherEvent>,
     debounced_tx: mpsc::Sender<FsEvent>,
     debounce_duration: Duration,
     max_wait: Duration,
     max_pending_events: usize,
+    shutdown: impl Future<Output = ()>,
 ) {
+    tokio::pin!(shutdown);
+    let mut closing = false;
     let mut state = DebounceState::new(debounce_duration, max_wait, max_pending_events);
     let mut raw_open = true;
     let mut watcher_open = true;
     while raw_open || watcher_open {
         let due = state.next_due();
         tokio::select! {
+            _ = &mut shutdown, if !closing => {
+                closing = true;
+                raw_rx.close();
+                watcher_rx.close();
+            }
             event = raw_rx.recv(), if raw_open => match event {
                 Some(event) => state.push(event.into(), Instant::now()),
                 None => raw_open = false,
@@ -817,6 +826,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_drains_both_inputs_even_with_live_senders() {
+        let (raw_tx, raw_rx) = mpsc::channel(2);
+        let (native_tx, native_rx) = mpsc::channel(2);
+        let (tx, mut rx) = mpsc::channel(2);
+        let event = |id| FsEvent {
+            library_id: Some(id),
+            path: PathBuf::from("/media/movie.mkv"),
+            kind: FsEventKind::Created,
+        };
+        raw_tx.send(event(1)).await.unwrap();
+        native_tx.send(WatcherEvent::from(event(2))).await.unwrap();
+        run_debounce_loop_until(
+            raw_rx,
+            native_rx,
+            tx,
+            Duration::from_secs(30),
+            Duration::from_secs(120),
+            2,
+            std::future::ready(()),
+        )
+        .await;
+        assert!(raw_tx.is_closed() && native_tx.is_closed());
+        let mut ids = Vec::new();
+        while let Some(event) = rx.recv().await {
+            ids.push(event.library_id);
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, vec![Some(1), Some(2)]);
+    }
+
+    #[tokio::test]
     async fn debounce_waits_for_the_latest_event_for_a_path() {
         let (raw_tx, raw_rx) = mpsc::channel(4);
         let (debounced_tx, mut debounced_rx) = mpsc::channel(4);
@@ -976,13 +1016,14 @@ mod tests {
         let library_id = 10_i64;
         let dir = PathBuf::from("/media/TV/ShowA/Season 01");
 
-        let task = tokio::spawn(run_debounce_loop_with_max_wait(
+        let task = tokio::spawn(run_debounce_loop_until(
             raw_rx,
             closed_watcher_rx(),
             debounced_tx,
             Duration::from_millis(60),
             Duration::from_millis(140),
             32,
+            std::future::pending(),
         ));
 
         let sender_task = tokio::spawn({
@@ -1038,13 +1079,14 @@ mod tests {
                 .unwrap();
             drop(raw_tx);
 
-            run_debounce_loop_with_max_wait(
+            run_debounce_loop_until(
                 raw_rx,
                 closed_watcher_rx(),
                 debounced_tx,
                 Duration::from_millis(20),
                 Duration::from_millis(100),
                 16,
+                std::future::pending(),
             )
             .await;
 
@@ -1086,13 +1128,14 @@ mod tests {
             .unwrap();
         drop(raw_tx);
 
-        run_debounce_loop_with_max_wait(
+        run_debounce_loop_until(
             raw_rx,
             closed_watcher_rx(),
             debounced_tx,
             Duration::from_millis(20),
             Duration::from_millis(100),
             16,
+            std::future::pending(),
         )
         .await;
 
@@ -1128,13 +1171,14 @@ mod tests {
             .unwrap();
         drop(raw_tx);
 
-        run_debounce_loop_with_max_wait(
+        run_debounce_loop_until(
             raw_rx,
             closed_watcher_rx(),
             debounced_tx,
             Duration::from_millis(20),
             Duration::from_millis(100),
             16,
+            std::future::pending(),
         )
         .await;
 

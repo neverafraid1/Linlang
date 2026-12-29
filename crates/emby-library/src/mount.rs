@@ -622,12 +622,7 @@ pub async fn probe_symlink_metadata_with_timeout(
     .await
 }
 
-pub async fn count_library_physical_versions(
-    pool: &emby_db::PgPool,
-    library_id: i64,
-) -> anyhow::Result<usize> {
-    Ok(emby_db::repo::items::count_library_physical_versions(pool, library_id).await?)
-}
+pub use emby_db::repo::items::count_library_physical_versions;
 
 /// Evaluates whether a full-library deletion pass should be blocked to guard
 /// against detached FUSE/CD2/network mounts that appear as empty or truncated

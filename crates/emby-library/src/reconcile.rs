@@ -320,7 +320,7 @@ impl LibraryIndexer<'_> {
                 return Ok(false);
             }
             let eligible = self.eligible_deletions(batch);
-            let cleanup = items::delete_many_matching_paths(self.db, &eligible).await?;
+            let cleanup = items::delete_many_matching_paths(self.db, self.lib, &eligible).await?;
             budget.commit(batch.len(), &cleanup, self.library_paths);
             changes.removed_count += cleanup.version_ids.len();
             let remaining =

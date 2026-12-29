@@ -1,6 +1,107 @@
 //! A recursive walk triggered by a single file is only a discovery hint.
 //! Deletion requires an explicit, fully enumerated non-root directory.
 use super::*;
+use emby_db::repo::settings;
+use std::collections::BTreeMap;
+
+// A full scan alone cannot replace an existing image or refresh an edited
+// NFO. Retain only the bounded sidecar hints, never replay destructive events.
+const INTERRUPTED: &str = "indexing.interrupted_libraries";
+type RecoveryPlan = BTreeMap<i64, HashSet<PathBuf>>;
+
+fn recovery_plan(raw: Option<&str>) -> anyhow::Result<RecoveryPlan> {
+    let Some(raw) = raw else {
+        return Ok(RecoveryPlan::new());
+    };
+    let plan: RecoveryPlan = serde_json::from_str(raw)?;
+    for (id, paths) in &plan {
+        anyhow::ensure!(
+            *id > 0
+                && paths.len() <= MAX_TRACKED_CHANGED_SIDECARS
+                && paths.iter().all(|path| is_trackable_changed_sidecar(path)
+                    && !path.as_os_str().as_encoded_bytes().contains(&0)),
+            "Invalid interrupted scan for library {id}"
+        );
+    }
+    Ok(plan)
+}
+
+pub(super) async fn restore_interrupted(
+    db: &emby_db::PgPool,
+    pending: &tokio::sync::Mutex<PendingScanQueue>,
+) {
+    let plan = settings::get(db, INTERRUPTED)
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|raw| recovery_plan(raw.as_deref()));
+    match plan {
+        Ok(plan) => {
+            for (id, paths) in plan {
+                queue_scan_request(pending, Some(id), None).await;
+                for path in paths {
+                    queue_incremental_scan_request(pending, id, path).await;
+                }
+            }
+        }
+        Err(error) => error!(%error, "Cannot restore interrupted scans"),
+    }
+}
+
+pub(super) async fn record_interrupted(
+    db: &emby_db::PgPool,
+    mut interrupted: InterruptedScans,
+) -> anyhow::Result<()> {
+    if interrupted.is_empty() {
+        return Ok(());
+    }
+    let physical = libraries::physical_ids(db).await?;
+    let global = interrupted.remove(&None);
+    settings::update_locked(db, INTERRUPTED, |raw| {
+        let mut previous = recovery_plan(raw)?;
+        let mut plan = RecoveryPlan::new();
+        for id in physical {
+            if global.is_none()
+                && !previous.contains_key(&id)
+                && !interrupted.contains_key(&Some(id))
+            {
+                continue;
+            }
+            let mut paths = previous.remove(&id).unwrap_or_default();
+            if let Some(local) = interrupted.remove(&Some(id)) {
+                extend_changed_sidecars_bounded(&mut paths, local);
+            }
+            if let Some(global) = &global {
+                extend_changed_sidecars_bounded(&mut paths, global.iter().cloned());
+            }
+            plan.insert(id, paths);
+        }
+        Ok((Some(serde_json::to_string(&plan)?), ()))
+    })
+    .await
+}
+
+pub(super) async fn acknowledge_scan(
+    state: &IndexingService,
+    id: i64,
+    original_sidecars: &HashSet<PathBuf>,
+) -> anyhow::Result<()> {
+    let shutdown = state.jobs.subscribe_job_shutdown();
+    settings::update_locked(&state.db, INTERRUPTED, |raw| {
+        let mut plan = recovery_plan(raw)?;
+        let update = if !*shutdown.borrow()
+            && plan
+                .get(&id)
+                .is_some_and(|paths| paths.is_subset(original_sidecars))
+        {
+            plan.remove(&id);
+            Some(serde_json::to_string(&plan)?)
+        } else {
+            None
+        };
+        Ok((update, ()))
+    })
+    .await
+}
 
 pub(super) const MAX_RECOVERY_DIRS: usize = 16;
 const MAX_COOLDOWNS: usize = 1024;
@@ -114,7 +215,8 @@ pub(super) async fn rescan_missing(
         let rt = state.runtime_config.read().await.clone();
         scan_single_library(
             state,
-            lib,
+            library_id,
+            false,
             Some(IncrementalScan {
                 paths: &paths,
                 collapsed: false,
@@ -133,6 +235,23 @@ pub(super) async fn rescan_missing(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_libraries_require_valid_ids_and_sidecars() {
+        let plan = recovery_plan(Some(r#"{"2":["/a/movie.nfo","/a/poster.jpg"]}"#)).unwrap();
+        assert_eq!(plan[&2].len(), 2);
+        assert!(recovery_plan(None).unwrap().is_empty());
+        for raw in [
+            "null",
+            "[]",
+            r#"{"0":[]}"#,
+            r#"{"-1":[]}"#,
+            r#"{"1":["film.mkv"]}"#,
+            r#"{"1":[true]}"#,
+        ] {
+            assert!(recovery_plan(Some(raw)).is_err());
+        }
+    }
 
     #[test]
     fn only_explicit_subdirectories_can_authorize_deletions() {

@@ -125,73 +125,30 @@ async fn global_scan_request_coalesces_pending_library_scans() {
 }
 
 #[tokio::test]
-async fn synchronous_import_scan_survives_a_global_refresh() {
-    let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
-    let library_id = 10_i64;
-    let (completion, receiver) = tokio::sync::oneshot::channel();
-
-    queue_synchronous_scan_request(
-        &pending,
-        LibraryScanRequest {
-            library_id,
-            skip_enrichment: true,
-            completion,
-        },
-    )
-    .await;
-    let (refresh, _receiver) = scheduled_refresh();
-    queue_scan_request(&pending, None, Some(refresh)).await;
-
-    let global = take_scan_request(&pending).await.unwrap();
-    assert_eq!(global.library_id, None);
-    assert!(!global.skip_enrichment);
-    assert!(global.completions.is_empty());
-    assert!(global.refresh.is_some());
-
-    let import = take_scan_request(&pending).await.unwrap();
-    assert_eq!(import.library_id, Some(library_id));
-    assert!(import.refresh.is_none());
-    assert!(import.skip_enrichment);
-    assert_eq!(import.completions.len(), 1);
-    import
-        .completions
-        .into_iter()
-        .next()
-        .unwrap()
-        .send(Ok(()))
-        .unwrap();
-    assert_eq!(receiver.await.unwrap(), Ok(()));
-}
-
-#[tokio::test]
-async fn normal_scan_stays_separate_from_index_only_import_scan() {
-    for import_first in [true, false] {
+async fn global_and_library_scans_keep_the_same_sidecars_in_either_order() {
+    for global_first in [true, false] {
         let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
-        let library_id = 10_i64;
-        let (completion, _receiver) = tokio::sync::oneshot::channel();
-        let import = LibraryScanRequest {
-            library_id,
-            skip_enrichment: true,
-            completion,
-        };
-
-        if import_first {
-            queue_synchronous_scan_request(&pending, import).await;
-            queue_scan_request(&pending, Some(library_id), None).await;
-        } else {
-            queue_scan_request(&pending, Some(library_id), None).await;
-            queue_synchronous_scan_request(&pending, import).await;
+        let (refresh, _receiver) = scheduled_refresh();
+        let mut refresh = Some(refresh);
+        if global_first {
+            queue_scan_request(&pending, None, refresh.take()).await;
         }
-
-        let import = take_scan_request(&pending).await.unwrap();
-        assert_eq!(import.library_id, Some(library_id));
-        assert!(import.skip_enrichment);
-        assert_eq!(import.completions.len(), 1);
-
-        let regular = take_scan_request(&pending).await.unwrap();
-        assert_eq!(regular.library_id, Some(library_id));
-        assert!(!regular.skip_enrichment);
-        assert!(regular.completions.is_empty());
+        let changed = [
+            PathBuf::from("/movies/Film/movie.nfo"),
+            PathBuf::from("/series/Show/poster.jpg"),
+        ];
+        for (id, path) in [10, 11].into_iter().zip(&changed) {
+            queue_incremental_scan_request(&pending, id, path.clone()).await;
+            queue_scan_request(&pending, Some(id), None).await;
+        }
+        if !global_first {
+            queue_scan_request(&pending, None, refresh).await;
+        }
+        let request = take_scan_request(&pending).await.unwrap();
+        assert_eq!(request.library_id, None);
+        assert!(request.refresh.is_some());
+        assert!(request.incremental_paths.is_none());
+        assert_eq!(request.changed_sidecars, HashSet::from(changed));
         assert!(take_scan_request(&pending).await.is_none());
     }
 }
@@ -1361,7 +1318,8 @@ async fn mount_loss_during_full_scan_preserves_existing_library_items() {
     }
 
     let config = server_test_config(&temp_dir.path().join("data"), database_url);
-    let (fs_event_tx, _fs_event_rx) = mpsc::channel(64);
+    let (fs_event_tx, fs_event_rx) = mpsc::channel(64);
+    let watcher_input = fs_event_tx.clone();
     let (state, _activity_rx, _progress_rx) =
         ServiceFactory::new(pool.clone(), config, fs_event_tx, None);
 
@@ -1374,6 +1332,38 @@ async fn mount_loss_during_full_scan_preserves_existing_library_items() {
     )
     .await
     .unwrap();
+
+    // An accepted event must survive shutdown even with both senders alive.
+    watcher_input
+        .send(emby_core::state::FsEvent {
+            library_id: Some(library_id),
+            path: media_root.clone(),
+            kind: emby_core::state::FsEventKind::Created,
+        })
+        .await
+        .unwrap();
+    let (_stopping, shutdown) = watch::channel(true);
+    let (workers, _) = start_fs_watcher(
+        fs_event_rx,
+        state.indexer(),
+        Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
+        shutdown,
+    )
+    .await;
+    for (_, worker) in workers {
+        worker.await.unwrap();
+    }
+    assert!(watcher_input.is_closed());
+    let interrupted = || async {
+        let raw = emby_db::repo::settings::get(&pool, "indexing.interrupted_libraries")
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_str::<std::collections::HashMap<i64, HashSet<PathBuf>>>(&raw)
+            .unwrap()
+            .contains_key(&library_id)
+    };
+    assert!(interrupted().await);
 
     // 1. Initial scan indexes all 55 movies.
     run_library_scan(
@@ -1400,6 +1390,7 @@ async fn mount_loss_during_full_scan_preserves_existing_library_items() {
     .unwrap()
     .total_count;
     assert_eq!(initial_count, 55);
+    assert!(!interrupted().await);
 
     // 2. Simulate detached/empty cloud mount: remove all files from the root.
     for entry in std::fs::read_dir(&media_root).unwrap() {
@@ -3515,6 +3506,68 @@ async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only(
     assert_eq!(after_nfo.studios, seeded_studios);
     assert_eq!(after_nfo.tags, seeded_tags);
 
+    // Drain accepted edits during shutdown, then run the restored full scan
+    // through the real dispatcher. A plain full scan skips these occupied slots.
+    std::fs::write(&poster, b"poster-v3-restart").unwrap();
+    std::fs::write(
+        &nfo,
+        "<movie><title>Blade Runner</title><plot>Recovered plot</plot><tmdbid>78</tmdbid></movie>",
+    )
+    .unwrap();
+    let (tx, rx) = mpsc::channel(2);
+    for path in [&poster, &nfo] {
+        tx.send(emby_core::state::FsEvent {
+            library_id: Some(library_id),
+            path: path.clone(),
+            kind: emby_core::state::FsEventKind::Modified,
+        })
+        .await
+        .unwrap();
+    }
+    let (_stop, shutdown) = watch::channel(true);
+    let (workers, _) = start_fs_watcher(
+        rx,
+        state.indexer(),
+        Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
+        shutdown,
+    )
+    .await;
+    for (_, worker) in workers {
+        worker.await.unwrap();
+    }
+    let pending = emby_db::repo::settings::get(&pool, "indexing.interrupted_libraries")
+        .await
+        .unwrap()
+        .unwrap();
+    let plan: std::collections::HashMap<i64, HashSet<PathBuf>> =
+        serde_json::from_str(&pending).unwrap();
+    assert_eq!(
+        plan[&library_id],
+        HashSet::from([poster.clone(), nfo.clone()])
+    );
+
+    let (_tx, rx) = mpsc::channel(2);
+    let (stop, shutdown) = watch::channel(false);
+    let (workers, handle) = start_fs_watcher(
+        rx,
+        state.indexer(),
+        Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
+        shutdown,
+    )
+    .await;
+    let (_cancel, cancel_rx) = watch::channel(false);
+    emby_app::tasks::ScanHandle::refresh_library(&handle, cancel_rx)
+        .await
+        .unwrap();
+    stop.send(true).unwrap();
+    for (_, worker) in workers {
+        worker.await.unwrap();
+    }
+    let restored = items::get_by_id(&pool, item.id).await.unwrap().unwrap();
+    assert_eq!(restored.overview.as_deref(), Some("Recovered plot"));
+    assert_ne!(restored.image_tags["Primary"], primary_v2);
+    assert_eq!(restored.image_tags["Logo"], logo_v1);
+
     // 6. Locked item ignores Watcher sidecar NFO and image changes.
     emby_db::repo::items::update_metadata(
         &pool,
@@ -3548,8 +3601,11 @@ async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only(
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(after_locked.image_tags["Primary"], primary_v2);
-    assert_eq!(after_locked.overview.as_deref(), Some("Updated local plot"));
+    assert_eq!(
+        after_locked.image_tags["Primary"],
+        restored.image_tags["Primary"]
+    );
+    assert_eq!(after_locked.overview.as_deref(), Some("Recovered plot"));
 
     emby_db::repo::libraries::delete(&pool, library_id)
         .await
@@ -3638,6 +3694,7 @@ async fn jemalloc_process_probes_real_media_clip_via_libavformat_without_crash()
             media_path: Some(&clip_path),
             data_dir: &dir,
             prefer_sidecar: false,
+            content: (1, 0),
             persist_mode: emby_core::settings::MediaInfoPersistMode::Off,
             allow_live_probe: true,
             allow_remote_strm_probe: false,

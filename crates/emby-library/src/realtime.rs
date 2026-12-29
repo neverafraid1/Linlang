@@ -119,7 +119,7 @@ impl<'a> RealtimeDeleteProtection<'a> {
         path: &Path,
         requested: usize,
         library_count: usize,
-    ) -> anyhow::Result<Option<Vec<RootInventory>>> {
+    ) -> emby_db::DbResult<Option<Vec<RootInventory>>> {
         if self.allow_mass_delete {
             return Ok(Some(Vec::new()));
         }
@@ -164,7 +164,7 @@ impl<'a> RealtimeDeleteProtection<'a> {
         path: &Path,
         requested: usize,
         limits: impl Future<Output = Option<DeleteLimits>>,
-    ) -> anyhow::Result<Option<DeleteBudgetGuard>> {
+    ) -> emby_db::DbResult<Option<DeleteBudgetGuard>> {
         let existing = count_library_physical_versions(db, self.library_id).await?;
         let Some(roots) = self.root_inventory(db, path, requested, existing).await? else {
             return Ok(None);
@@ -196,7 +196,7 @@ impl<'a> RealtimeDeleteProtection<'a> {
         path: &Path,
         directory_budget: Option<&mut DeleteBudgetGuard>,
         limits: impl Future<Output = Option<DeleteLimits>>,
-    ) -> anyhow::Result<Option<DeleteBudgetGuard>> {
+    ) -> emby_db::DbResult<Option<DeleteBudgetGuard>> {
         if !self.path_is_missing(path).await {
             return Ok(None);
         }

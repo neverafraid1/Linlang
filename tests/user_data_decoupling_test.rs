@@ -6245,6 +6245,25 @@ async fn scanner_skips_renamed_versions_and_replaces_paths_atomically() {
     );
     assert!(matches!(result, Err(emby_db::DbError::Conflict(_))));
     assert!(items::get_by_id(&pool, second).await.unwrap().is_some());
+    // A scan that started before the administrator enabled the sentinel must
+    // not use its earlier approval, even when every file path still matches.
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query("UPDATE libraries SET options=jsonb_set(options,'{LinlangMountSentinelFile}',to_jsonb('.mounted'::text)) WHERE id=$1")
+        .bind(lib)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let candidates = [(second, missing.clone())];
+    let ((), rejected) = tokio::join!(
+        commit_after_peer_blocks(writer),
+        items::delete_many_matching_paths(&pool, &pinned, &candidates)
+    );
+    assert!(matches!(rejected, Err(emby_db::DbError::Conflict(_))));
+    assert!(items::get_by_id(&pool, second).await.unwrap().is_some());
+    let pinned = emby_db::repo::libraries::get_by_id(&pool, lib)
+        .await
+        .unwrap()
+        .unwrap();
     let mut writer = pool.begin().await.unwrap();
     sqlx::query("UPDATE media_versions SET path = $2 WHERE id = $1")
         .bind(first)
@@ -6259,7 +6278,7 @@ async fn scanner_skips_renamed_versions_and_replaces_paths_atomically() {
     ];
     let ((), removed) = tokio::join!(
         commit_after_peer_blocks(writer),
-        items::delete_many_matching_paths(&pool, &candidates)
+        items::delete_many_matching_paths(&pool, &pinned, &candidates)
     );
     let removed = removed.unwrap();
     assert_eq!(removed.version_ids, vec![second]);

@@ -21,6 +21,11 @@ import sys
 import urllib.parse
 from typing import Any
 
+try:
+    from perf import catalog_queries
+except ModuleNotFoundError:  # Loaded from the repository root by unittest.
+    from scripts.perf import catalog_queries
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 TARGET_TABLES = ("media_entities", "media_versions", "people", "person_credits")
 PROTECTED_DB_NAMES = frozenset(
@@ -259,15 +264,7 @@ CORPUS: list[CorpusEntry] = [
         name="catalog_browse_date_created",
         source_file="crates/emby-db/src/repo/items/query/filters.rs",
         sql_anchor="item_query_is_catalog_only",
-        sql="""
-            SELECT version.id, media_items.name
-            FROM media_entities media_items
-            JOIN media_versions version ON version.id = media_items.primary_version_id
-            WHERE media_items.type IN ('Movie', 'Series')
-              AND media_items.primary_version_id IS NOT NULL
-            ORDER BY media_items.date_created DESC, media_items.id DESC
-            LIMIT 50
-        """,
+        sql=catalog_queries.CATALOG_BROWSE_CREATED,
     ),
     CorpusEntry(
         name="catalog_browse_type_created",
@@ -601,45 +598,14 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="next_up_global",
         source_file="crates/emby-db/src/repo/items/hierarchy.rs",
-        sql_anchor="pub async fn get_next_up_global(",
-        sql="""
-            WITH played_series AS (
-                SELECT DISTINCT m.series_id, MAX(ud.last_played_date) AS last_played
-                FROM user_item_data ud
-                JOIN catalog_entries m ON m.content_id = ud.content_id
-                WHERE ud.user_id = '{user_id}'::uuid
-                  AND ud.played = TRUE
-                  AND m.type = 'Episode'
-                  AND m.series_id IS NOT NULL
-                  AND m.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
-                GROUP BY m.series_id
-            )
-            SELECT DISTINCT ON (m.series_id) m.primary_version_id, m.name, ps.last_played
-            FROM played_series ps
-            JOIN catalog_entries m ON m.series_id = ps.series_id
-            LEFT JOIN user_item_data ud ON ud.user_id = '{user_id}'::uuid AND ud.content_id = m.content_id
-            WHERE m.type = 'Episode'
-              AND m.primary_version_id IS NOT NULL
-              AND COALESCE(ud.played, FALSE) = FALSE
-            ORDER BY m.series_id, m.parent_index_number ASC NULLS LAST, m.index_number ASC NULLS LAST, m.id ASC
-            LIMIT 20
-        """,
+        sql_anchor='include_str!("next_up_candidates.sql")',
+        sql=catalog_queries.NEXT_UP_GLOBAL,
     ),
     CorpusEntry(
         name="next_up_series",
         source_file="crates/emby-db/src/repo/items/hierarchy.rs",
-        sql_anchor="pub async fn get_next_up_for_series(",
-        sql="""
-            SELECT m.primary_version_id, m.name
-            FROM catalog_entries m
-            LEFT JOIN user_item_data ud ON ud.user_id = '{user_id}'::uuid AND ud.content_id = m.content_id
-            WHERE m.series_id = {series_ver}
-              AND m.type = 'Episode'
-              AND m.primary_version_id IS NOT NULL
-              AND COALESCE(ud.played, FALSE) = FALSE
-            ORDER BY m.parent_index_number ASC NULLS LAST, m.index_number ASC NULLS LAST, m.id ASC
-            LIMIT 1
-        """,
+        sql_anchor='include_str!("next_up_series.sql")',
+        sql=catalog_queries.NEXT_UP_SERIES,
     ),
     CorpusEntry(
         name="resume_page",
@@ -780,16 +746,8 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="people_search_chinese",
         source_file="crates/emby-db/src/repo/people.rs",
-        sql_anchor="linlang_search_bigrams(person.search_text)",
-        sql="""
-            SELECT person.id, person.name
-            FROM people AS person
-            WHERE person.search_text <> ''
-              AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams('周星驰')
-              AND person.search_text LIKE '%周星驰%' ESCAPE '\\'
-            ORDER BY lower(person.name), person.identity_key
-            LIMIT 30
-        """,
+        sql_anchor='page.expr_as(Expr::cust("COUNT(*) OVER ()"), "total")',
+        sql=catalog_queries.PEOPLE_SEARCH,
     ),
     CorpusEntry(
         name="people_by_name_ci",

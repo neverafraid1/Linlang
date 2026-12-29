@@ -108,8 +108,30 @@ class Pg19BenchTests(unittest.TestCase):
         self.assertIn("search_entity.search_text <> ''", after["search_traditional_chinese_off"])
         self.assertIn("media_items.genres <> '[]'::jsonb", after["get_similar_items"])
         self.assertIn("media_items.tags <> '[]'::jsonb", after["tags_filter"])
-        self.assertIn("next_up_global", after)
-        self.assertIn("next_up_series", after)
+        self.assertIn(
+            "ORDER BY media_items.date_created DESC, media_items.id DESC", after["movies_browse_created"]
+        )
+        for scope in ("global", "series"):
+            self.assertIn(f"legacy_first_unplayed_{scope}", before)
+            self.assertNotIn(f"next_up_{scope}", before)
+            self.assertNotIn(f"legacy_first_unplayed_{scope}", after)
+            sql = after[f"next_up_{scope}"]
+            self.assertIn("tv_folder_scope", sql)
+            self.assertIn("uid.last_played_date DESC", sql)
+            self.assertIn("watched_episode)", sql)
+            self.assertIn("COUNT(*) OVER ()", sql)
+            self.assertIn("LIMIT 20", sql)
+            self.assertNotIn("COALESCE(ud.played", sql)
+            self.assertNotRegex(sql, r"\$\d|\{")
+        self.assertIn("folder_id = 200", after["next_up_series"])
+        self.assertIn("DISTINCT ON (matched_series.series_key)", after["next_up_global"])
+
+        self.assertIn("legacy_people_search_chinese", before)
+        people = after["people_search_chinese"]
+        self.assertIn("person_profiles", people)
+        self.assertIn("COUNT(*) OVER ()", people)
+        self.assertIn("entity.primary_version_id IS NOT NULL", people)
+        self.assertIn("entity.library_id = ANY(ARRAY[10, 11]", people)
 
     def test_compute_write_bench_total_items_matches_sql_ctes(self) -> None:
         # write_sql inserts bench_movies (500) + bench_series (100) + bench_episodes (5000) = 5600

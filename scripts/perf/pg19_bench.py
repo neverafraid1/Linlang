@@ -21,6 +21,11 @@ import time
 import urllib.parse
 from typing import Any
 
+if __package__:
+    from . import catalog_queries
+else:
+    import catalog_queries
+
 PROTECTED_DB_NAMES = frozenset(
     {"linlang", "linlang_test", "linlang_ci_test", "linger", "linger_test", "linger_live_test", "postgres"}
 )
@@ -813,21 +818,7 @@ def build_bench_queries(
             ORDER BY media_items.date_created DESC, media_items.id DESC
             LIMIT 30
         """
-        people_search = f"""
-            SELECT person.id, person.name
-            FROM people AS person
-            WHERE EXISTS (
-                SELECT 1 FROM person_credits credit
-                JOIN media_entities entity ON entity.id = credit.entity_id
-                WHERE credit.person_id = person.id
-                  AND entity.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
-            )
-              AND person.search_text <> ''
-              AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams('周星驰')
-              AND person.search_text LIKE '%周星驰%' ESCAPE '\\'
-            ORDER BY lower(person.name), person.identity_key
-            LIMIT 30
-        """
+        people_search = catalog_queries.PEOPLE_SEARCH.format(movie_lib=movie_lib, tv_lib=tv_lib)
         similar_sql = f"""
             SELECT DISTINCT ON (media_items.id) version.id, media_items.name, media_items.community_rating, media_items.date_created
             FROM media_versions version
@@ -890,8 +881,7 @@ def build_bench_queries(
         """
     )
 
-    # Keep the historical probes comparable across schema versions. Only
-    # databases with 016 can execute the live TV folder scope query.
+    # Only 016+ supports the repository's watched-position queries.
     scope_queries = []
     if sample_ids.get("has_tv_scope"):
         scope_queries.append(("series_episodes", f"""
@@ -902,6 +892,54 @@ def build_bench_queries(
               AND m.type = 'Episode' AND m.primary_version_id IS NOT NULL
             ORDER BY m.parent_index_number, m.index_number, m.sort_name, m.id
         """))
+
+        samples = dict(movie_lib=movie_lib, tv_lib=tv_lib, series_ver=series_ver, user_id=user_id)
+        scope_queries.extend([
+            ("next_up_global", catalog_queries.NEXT_UP_GLOBAL.format(**samples)),
+            ("next_up_series", catalog_queries.NEXT_UP_SERIES.format(**samples)),
+        ])
+    else:
+        scope_queries.extend([
+            (
+                "legacy_first_unplayed_global",
+                f"""
+                    WITH played_series AS (
+                        SELECT DISTINCT m.series_id, MAX(ud.last_played_date) AS last_played
+                        FROM user_item_data ud
+                        JOIN catalog_entries m ON m.content_id = ud.content_id
+                        WHERE ud.user_id = '{user_id}'::uuid
+                          AND ud.played = TRUE
+                          AND m.type = 'Episode'
+                          AND m.series_id IS NOT NULL
+                          AND m.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
+                        GROUP BY m.series_id
+                    )
+                    SELECT DISTINCT ON (m.series_id) m.primary_version_id, m.name, ps.last_played
+                    FROM played_series ps
+                    JOIN catalog_entries m ON m.series_id = ps.series_id
+                    LEFT JOIN user_item_data ud ON ud.user_id = '{user_id}'::uuid AND ud.content_id = m.content_id
+                    WHERE m.type = 'Episode'
+                      AND m.primary_version_id IS NOT NULL
+                      AND COALESCE(ud.played, FALSE) = FALSE
+                    ORDER BY m.series_id, m.parent_index_number ASC NULLS LAST, m.index_number ASC NULLS LAST, m.id ASC
+                    LIMIT 20
+                """,
+            ),
+            (
+                "legacy_first_unplayed_series",
+                f"""
+                    SELECT m.primary_version_id, m.name
+                    FROM catalog_entries m
+                    LEFT JOIN user_item_data ud ON ud.user_id = '{user_id}'::uuid AND ud.content_id = m.content_id
+                    WHERE m.series_id = {series_ver}
+                      AND m.type = 'Episode'
+                      AND m.primary_version_id IS NOT NULL
+                      AND COALESCE(ud.played, FALSE) = FALSE
+                    ORDER BY m.parent_index_number ASC NULLS LAST, m.index_number ASC NULLS LAST, m.id ASC
+                    LIMIT 1
+                """,
+            ),
+        ])
 
     return [
         *scope_queries,
@@ -950,45 +988,6 @@ def build_bench_queries(
             """,
         ),
         (
-            "next_up_global",
-            f"""
-                WITH played_series AS (
-                    SELECT DISTINCT m.series_id, MAX(ud.last_played_date) AS last_played
-                    FROM user_item_data ud
-                    JOIN catalog_entries m ON m.content_id = ud.content_id
-                    WHERE ud.user_id = '{user_id}'::uuid
-                      AND ud.played = TRUE
-                      AND m.type = 'Episode'
-                      AND m.series_id IS NOT NULL
-                      AND m.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
-                    GROUP BY m.series_id
-                )
-                SELECT DISTINCT ON (m.series_id) m.primary_version_id, m.name, ps.last_played
-                FROM played_series ps
-                JOIN catalog_entries m ON m.series_id = ps.series_id
-                LEFT JOIN user_item_data ud ON ud.user_id = '{user_id}'::uuid AND ud.content_id = m.content_id
-                WHERE m.type = 'Episode'
-                  AND m.primary_version_id IS NOT NULL
-                  AND COALESCE(ud.played, FALSE) = FALSE
-                ORDER BY m.series_id, m.parent_index_number ASC NULLS LAST, m.index_number ASC NULLS LAST, m.id ASC
-                LIMIT 20
-            """,
-        ),
-        (
-            "next_up_series",
-            f"""
-                SELECT m.primary_version_id, m.name
-                FROM catalog_entries m
-                LEFT JOIN user_item_data ud ON ud.user_id = '{user_id}'::uuid AND ud.content_id = m.content_id
-                WHERE m.series_id = {series_ver}
-                  AND m.type = 'Episode'
-                  AND m.primary_version_id IS NOT NULL
-                  AND COALESCE(ud.played, FALSE) = FALSE
-                ORDER BY m.parent_index_number ASC NULLS LAST, m.index_number ASC NULLS LAST, m.id ASC
-                LIMIT 1
-            """,
-        ),
-        (
             "series_seasons",
             f"""
                 SELECT version.id, media_items.name
@@ -1016,18 +1015,7 @@ def build_bench_queries(
                 ORDER BY media_items.index_number ASC NULLS LAST, media_items.id ASC
             """,
         ),
-        (
-            "movies_browse_created",
-            f"""
-                SELECT version.id, media_items.name
-                FROM media_entities media_items
-                JOIN media_versions version ON version.id = media_items.primary_version_id
-                WHERE media_items.type IN ('Movie', 'Series')
-                  AND media_items.primary_version_id IS NOT NULL
-                ORDER BY media_items.date_created DESC NULLS LAST, media_items.id DESC
-                LIMIT 50
-            """,
-        ),
+        ("movies_browse_created", catalog_queries.CATALOG_BROWSE_CREATED),
         (
             "movies_browse_pinyin",
             f"""
@@ -1048,7 +1036,7 @@ def build_bench_queries(
         ("has_subtitles_true", has_subtitles_sql),
         ("get_similar_items", similar_sql),
         ("tags_filter", tags_sql),
-        ("people_search_chinese", people_search),
+        ("legacy_people_search_chinese" if has_legacy_raw_search_idx else "people_search_chinese", people_search),
         (
             "emby_import_lookup",
             f"""

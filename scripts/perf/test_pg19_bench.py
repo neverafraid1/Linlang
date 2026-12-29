@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import unittest
 
-import pg19_bench
+if __package__:
+    from . import pg19_bench
+else:
+    import pg19_bench
 
 
 class Pg19BenchTests(unittest.TestCase):

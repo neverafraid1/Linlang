@@ -21,10 +21,10 @@ import sys
 import urllib.parse
 from typing import Any
 
-try:
+if __package__:
+    from .perf import catalog_queries
+else:
     from perf import catalog_queries
-except ModuleNotFoundError:  # Loaded from the repository root by unittest.
-    from scripts.perf import catalog_queries
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 TARGET_TABLES = ("media_entities", "media_versions", "people", "person_credits")

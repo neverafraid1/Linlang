@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-import importlib.util
+import importlib
+import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -14,17 +16,28 @@ REPO_ROOT = SCRIPTS_DIR.parent
 
 
 def load_audit_module():
-    if not AUDIT_SCRIPT.exists():
-        raise ModuleNotFoundError(f"Missing module file: {AUDIT_SCRIPT}")
-    spec = importlib.util.spec_from_file_location("audit_pg_indexes", AUDIT_SCRIPT)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    if __package__:
+        return importlib.import_module(".audit-pg-indexes", __package__)
+    return importlib.import_module("audit-pg-indexes")
 
 
 class AuditPgIndexesTests(unittest.TestCase):
+    def test_cli_uses_local_queries_with_system_perf_installed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            perf = pathlib.Path(tmp) / "perf"
+            perf.mkdir()
+            (perf / "__init__.py").write_text(
+                'raise AssertionError("system perf was imported")\n', encoding="utf-8"
+            )
+            result = subprocess.run(
+                [sys.executable, str(AUDIT_SCRIPT), "--help"],
+                cwd=tmp,
+                env={**os.environ, "PYTHONPATH": tmp},
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_verify_anchors_detects_missing_anchor(self) -> None:
         mod = load_audit_module()
         with tempfile.TemporaryDirectory() as tmp:

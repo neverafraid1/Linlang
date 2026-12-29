@@ -98,7 +98,7 @@ async fn rebuild_search_index(
     require_admin(&auth)?;
     Ok(Json(emby_app::enhancements::trigger_search_index_rebuild(
         &state.service,
-    )))
+    )?))
 }
 
 async fn trigger_catch_up_refresh(

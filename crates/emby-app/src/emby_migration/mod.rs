@@ -65,10 +65,9 @@ impl MigrationService {
             .map_err(|_| AppError::ValidationError("An Emby migration is already running".into()))
     }
     async fn invalidate_all_visible_library_ids(&self) {
-        self.authorization
-            .invalidate_all_visible_library_ids()
+        self.media_cache
+            .invalidate_library_membership(&self.authorization)
             .await;
-        self.media_cache.invalidate_media_read_cache().await;
     }
     fn broadcast_admin_ws(&self, msg: crate::runtime::WsMessage) {
         if let Ok(json) = serde_json::to_string(&msg) {

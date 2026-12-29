@@ -239,10 +239,10 @@ impl Drop for BackupOperationGuard {
 pub fn spawn_backup_job(context: BackupContext) -> AppResult<BackupStatus> {
     let (response, guard) =
         BackupOperationGuard::begin(&context.status, "backup", None, "Preparing full backup")?;
-    tokio::spawn(async move {
+    context.jobs.clone().spawn_owned(async move {
         let result = create_backup(&context).await;
         guard.finish(result, "Backup completed");
-    });
+    })?;
     Ok(response)
 }
 
@@ -260,12 +260,9 @@ pub async fn spawn_restore_job(context: BackupContext, name: String) -> AppResul
         Some(name.clone()),
         "Validating backup before restore",
     )?;
-    // Register before spawning so a simultaneous shutdown waits for the worker.
-    let active = context.jobs.track_active_job();
-    tokio::spawn(async move {
-        let _active = active;
+    context.jobs.clone().spawn_owned(async move {
         run_restore(context, name, guard).await;
-    });
+    })?;
     Ok(response)
 }
 

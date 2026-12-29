@@ -181,6 +181,12 @@ struct ActivePlaybackInstance {
     next_hint: NextHint,
 }
 
+impl ActivePlaybackInstance {
+    fn expired_at(&self, at: Instant) -> bool {
+        at.saturating_duration_since(self.last_seen) > STALE_SESSION_TTL
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct StartedPlaybackToken {
     pub(crate) key: PlaybackInstanceKey,
@@ -376,15 +382,23 @@ impl PrefetchState {
         self.release_keys(std::iter::once(key).chain(fallback.as_ref()))
     }
 
-    fn sweep_stale(&mut self, now: Instant) -> Vec<String> {
+    // Keep the only record of each reader until its cleanup has run. If the
+    // sweep is cancelled, unfinished readers are still visible on the next pass.
+    fn stale_paths(&mut self, now: Instant) -> HashSet<String> {
         self.sweep_direct(now);
-        let expired_keys: Vec<PlaybackInstanceKey> = self
-            .instances
-            .iter()
-            .filter(|&(_k, inst)| now.saturating_duration_since(inst.last_seen) > STALE_SESSION_TTL)
-            .map(|(k, _inst)| k.clone())
-            .collect();
-        self.release_keys(&expired_keys)
+        let mut paths = HashSet::new();
+        self.instances.retain(|_, instance| {
+            if !instance.expired_at(now) {
+                return true;
+            }
+            if let Some(path) = &instance.cloud_path {
+                paths.insert(path.clone());
+                true
+            } else {
+                false
+            }
+        });
+        paths
     }
 
     fn drain_all_cloud_paths(&mut self) -> Vec<String> {
@@ -536,7 +550,8 @@ impl PlaybackPrefetchService {
         token: StartedPlaybackToken,
     ) {
         if let Some(prev_cloud) = token.released_previous_cloud {
-            self.cancel_and_close_if_unused(client, &prev_cloud).await;
+            self.cancel_and_close_if_unused(client, &prev_cloud, None)
+                .await;
         }
 
         let resolved = client.resolve_path(&token.canon_path).await;
@@ -683,7 +698,8 @@ impl PlaybackPrefetchService {
         action: ProgressAction,
     ) {
         if let Some(prev_cloud) = action.released_previous_cloud {
-            self.cancel_and_close_if_unused(client, &prev_cloud).await;
+            self.cancel_and_close_if_unused(client, &prev_cloud, None)
+                .await;
         }
 
         let cloud_path = match action.cached_cloud_path {
@@ -859,7 +875,8 @@ impl PlaybackPrefetchService {
         released_clouds: Vec<String>,
     ) {
         for cloud_path in released_clouds {
-            self.cancel_and_close_if_unused(client, &cloud_path).await;
+            self.cancel_and_close_if_unused(client, &cloud_path, None)
+                .await;
         }
     }
 
@@ -877,13 +894,25 @@ impl PlaybackPrefetchService {
     }
 
     pub async fn sweep_stale_sessions(&self, client: Option<&CloudDriveClient>) {
-        let released_clouds = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.sweep_stale(Instant::now())
-        };
-
-        if let Some(client) = client {
-            self.complete_stopped(client, released_clouds).await;
+        let at = Instant::now();
+        let paths = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stale_paths(at);
+        for path in paths {
+            if let Some(client) = client {
+                self.cancel_and_close_if_unused(client, &path, Some(at))
+                    .await;
+            }
+            // Playback may have restarted or reported progress during either RPC.
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .instances
+                .retain(|_, inst| {
+                    inst.cloud_path.as_deref() != Some(path.as_str()) || !inst.expired_at(at)
+                });
         }
         self.prune_unused_path_locks();
     }
@@ -893,13 +922,29 @@ impl PlaybackPrefetchService {
         guard.drain_all_cloud_paths()
     }
 
-    async fn cancel_and_close_if_unused(&self, client: &CloudDriveClient, cloud_path: &str) {
+    async fn cancel_and_close_if_unused(
+        &self,
+        client: &CloudDriveClient,
+        cloud_path: &str,
+        sweep_at: Option<Instant>,
+    ) {
         let path_lock = self.lock_for_cloud_path(cloud_path);
         let _path_guard = path_lock.lock().await;
 
         let is_in_use = |this: &Self| {
             let guard = this.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.has_active_cloud_ref(cloud_path)
+            let mut instances = guard
+                .instances
+                .values()
+                .filter(|instance| instance.cloud_path.as_deref() == Some(cloud_path))
+                .peekable();
+            // A concurrent explicit stop owns cleanup if it already removed
+            // the last stale reference while this sweep waited for the path.
+            if let Some(at) = sweep_at {
+                instances.peek().is_none() || instances.any(|instance| !instance.expired_at(at))
+            } else {
+                instances.peek().is_some()
+            }
         };
 
         if is_in_use(self) {
@@ -1100,6 +1145,51 @@ mod tests {
         assert!(state.instances.contains_key(&other));
         assert!(state.release_stopped(&fallback, Some("/old")).is_empty());
         assert_eq!(state.release_stopped(&fallback, None), ["/c"]);
+    }
+
+    #[tokio::test]
+    async fn interrupted_sweep_keeps_unfinished_readers_and_rechecks_live_instances() {
+        let state = base_state();
+        let server = MockServer::start(state.clone()).await;
+        let client = CloudDriveClient::new(CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            api_token: "valid-api-token".into(),
+            enable_playback_prefetch: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let svc = PlaybackPrefetchService::new();
+        let old = Instant::now() - STALE_SESSION_TTL - Duration::from_secs(1);
+        let live = PlaybackInstanceKey::new("session", Some("live"));
+        let gone = PlaybackInstanceKey::new("session", Some("gone"));
+        {
+            let mut guard = svc.state.lock().unwrap();
+            for (key, path) in [(&live, "/live"), (&gone, "/gone")] {
+                guard.insert_or_replace_instance(key.clone(), path.into(), old);
+                guard.instances.get_mut(key).unwrap().cloud_path = Some(path.into());
+            }
+        }
+        let live_lock = svc.lock_for_cloud_path("/live");
+        let gone_lock = svc.lock_for_cloud_path("/gone");
+        let live_guard = live_lock.lock().await;
+        let gone_guard = gone_lock.lock().await;
+        tokio::select! {
+            biased;
+            _ = svc.sweep_stale_sessions(Some(&client)) => panic!("sweep should wait for path ownership"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(live_guard);
+        drop(gone_guard);
+        svc.state
+            .lock()
+            .unwrap()
+            .instances
+            .get_mut(&live)
+            .unwrap()
+            .last_seen = Instant::now();
+        svc.sweep_stale_sessions(Some(&client)).await;
+        assert_eq!(state.closed_readers.lock().unwrap().as_slice(), ["/gone"]);
+        assert_eq!(svc.state.lock().unwrap().instances.len(), 1);
     }
 
     #[tokio::test]

@@ -672,6 +672,12 @@ impl MediaReadCache {
             .await;
     }
 
+    /// Library membership changes affect both visible roots and derived item responses.
+    pub async fn invalidate_library_membership(&self, authorization: &crate::AuthorizationCache) {
+        authorization.invalidate_all_visible_library_ids().await;
+        self.invalidate_media_read_cache().await;
+    }
+
     pub async fn invalidate_media_read_cache(&self) {
         self.clear_local_media_read_cache();
         let Some(store) = &self.store else { return };

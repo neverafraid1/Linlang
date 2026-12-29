@@ -153,124 +153,136 @@ pub async fn apply_enhancements_update(
     global_patch: Option<Value>,
     resolved_patches: Vec<(i64, LibraryEnhancementPatch)>,
 ) -> AppResult<EnhancementsPayload> {
-    let _config_guard = state.runtime_config.lock_updates().await;
-    let tx = emby_db::begin_tx(&state.db).await?;
-    let raw = emby_db::repo::settings::get_locked_tx(&tx, ENHANCEMENTS_SETTING_KEY).await?;
-    let current_global = parse_global(raw.as_deref())?;
-    let global_update = match global_patch {
-        Some(patch) => {
-            let sanitized = merge_enhancement_global_patch(&current_global, patch)?;
-            let serialized = serde_json::to_string(&sanitized).map_err(|e| {
-                AppError::InternalError(format!("Failed to serialize enhancements: {e}"))
-            })?;
-            Some((sanitized, serialized))
-        }
-        None => None,
-    };
+    let owner = state.clone();
+    let tasks = tasks.clone();
+    state
+        .jobs
+        .run_owned(async move {
+            let state = &owner;
+            let _config_guard = state.runtime_config.lock_updates().await;
+            let tx = emby_db::begin_tx(&state.db).await?;
+            let raw = emby_db::repo::settings::get_locked_tx(&tx, ENHANCEMENTS_SETTING_KEY).await?;
+            let current_global = parse_global(raw.as_deref())?;
+            let global_update = match global_patch {
+                Some(patch) => {
+                    let sanitized = merge_enhancement_global_patch(&current_global, patch)?;
+                    let serialized = serde_json::to_string(&sanitized).map_err(|e| {
+                        AppError::InternalError(format!("Failed to serialize enhancements: {e}"))
+                    })?;
+                    Some((sanitized, serialized))
+                }
+                None => None,
+            };
 
-    if let Some((ref sanitized, ref serialized)) = global_update {
-        emby_db::repo::settings::set_tx(&tx, ENHANCEMENTS_SETTING_KEY, serialized).await?;
-        crate::tasks::sync_catch_up_default_trigger_tx(&tx, sanitized.enable_episode_catch_up)
-            .await?;
-    }
-
-    let mut libraries_changed = false;
-    for (lib_id, patch) in resolved_patches {
-        let updated = emby_db::repo::libraries::update_locked_with_tx(&tx, lib_id, |row| {
-            if row.is_virtual() {
-                return Err(AppError::ValidationError(
-                    "虚拟媒体库不支持媒体增强扫描配置".into(),
-                ));
+            if let Some((ref sanitized, ref serialized)) = global_update {
+                emby_db::repo::settings::set_tx(&tx, ENHANCEMENTS_SETTING_KEY, serialized).await?;
+                crate::tasks::sync_catch_up_default_trigger_tx(
+                    &tx,
+                    sanitized.enable_episode_catch_up,
+                )
+                .await?;
             }
-            // Read effective defaults only for dependent-flag checks, and write
-            // back ONLY `row.options` + explicitly patched keys so libraries
-            // that inherit global defaults do not get unrelated defaults baked in.
-            let effective = effective_library_options(&row.options, &row.r#type);
-            let mut opts = if row.options.is_object() {
-                row.options.clone()
+
+            let mut libraries_changed = false;
+            for (lib_id, patch) in resolved_patches {
+                let updated = emby_db::repo::libraries::update_locked_with_tx(&tx, lib_id, |row| {
+                    if row.is_virtual() {
+                        return Err(AppError::ValidationError(
+                            "虚拟媒体库不支持媒体增强扫描配置".into(),
+                        ));
+                    }
+                    // Read effective defaults only for dependent-flag checks, and write
+                    // back ONLY `row.options` + explicitly patched keys so libraries
+                    // that inherit global defaults do not get unrelated defaults baked in.
+                    let effective = effective_library_options(&row.options, &row.r#type);
+                    let mut opts = row.options.clone();
+                    let obj = opts.as_object_mut().ok_or_else(|| {
+                        AppError::InternalError(format!(
+                            "Invalid stored options for library {lib_id}"
+                        ))
+                    })?;
+                    if let Some(v) = patch.extract_media_info {
+                        obj.insert("LinlangExtractMediaInfoDuringLibraryScan".into(), json!(v));
+                    }
+                    if let Some(v) = patch.refresh_metadata {
+                        obj.insert("LinlangRefreshMetadataDuringLibraryScan".into(), json!(v));
+                    }
+                    if let Some(v) = patch.marker_detection {
+                        obj.insert("EnableMarkerDetection".into(), json!(v));
+                        if !v {
+                            obj.insert(
+                                "EnableMarkerDetectionDuringLibraryScan".into(),
+                                json!(false),
+                            );
+                        }
+                    }
+                    if let Some(v) = patch.marker_detection_on_scan {
+                        let marker_enabled = obj
+                            .get("EnableMarkerDetection")
+                            .or_else(|| effective.get("EnableMarkerDetection"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        obj.insert(
+                            "EnableMarkerDetectionDuringLibraryScan".into(),
+                            json!(marker_enabled && v),
+                        );
+                    }
+                    if let Some(v) = patch.chapter_image_extraction {
+                        obj.insert("EnableChapterImageExtraction".into(), json!(v));
+                        if !v {
+                            obj.insert(
+                                "ExtractChapterImagesDuringLibraryScan".into(),
+                                json!(false),
+                            );
+                        }
+                    }
+                    if let Some(v) = patch.chapter_image_extraction_on_scan {
+                        let chapter_enabled = obj
+                            .get("EnableChapterImageExtraction")
+                            .or_else(|| effective.get("EnableChapterImageExtraction"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        obj.insert(
+                            "ExtractChapterImagesDuringLibraryScan".into(),
+                            json!(chapter_enabled && v),
+                        );
+                    }
+                    if let Some(interval) = patch.thumbnail_interval_seconds {
+                        let normalized = if interval == 10 { 10 } else { -1 };
+                        obj.insert("ThumbnailImagesIntervalSeconds".into(), json!(normalized));
+                    }
+                    Ok(Some((None, Some(opts))))
+                })
+                .await?;
+                match updated {
+                    Some(true) => libraries_changed = true,
+                    Some(false) => {}
+                    None => {
+                        return Err(AppError::NotFound(format!("Library {lib_id} not found")));
+                    }
+                }
+            }
+            tx.commit().await?;
+
+            let global_changed = if let Some((sanitized, _)) = global_update {
+                state.budget.sync_enhancement_gates(&sanitized);
+                state.runtime_config.write().await.enhancements = sanitized;
+                tasks.notify();
+                true
             } else {
-                json!({})
+                false
             };
-            let Some(obj) = opts.as_object_mut() else {
-                return Ok(None);
-            };
-            if let Some(v) = patch.extract_media_info {
-                obj.insert("LinlangExtractMediaInfoDuringLibraryScan".into(), json!(v));
+
+            if libraries_changed {
+                state.indexing.library_watchers_notify.notify_one();
             }
-            if let Some(v) = patch.refresh_metadata {
-                obj.insert("LinlangRefreshMetadataDuringLibraryScan".into(), json!(v));
+            if libraries_changed || global_changed {
+                state.media_cache.invalidate_media_read_cache().await;
             }
-            if let Some(v) = patch.marker_detection {
-                obj.insert("EnableMarkerDetection".into(), json!(v));
-                if !v {
-                    obj.insert(
-                        "EnableMarkerDetectionDuringLibraryScan".into(),
-                        json!(false),
-                    );
-                }
-            }
-            if let Some(v) = patch.marker_detection_on_scan {
-                let marker_enabled = obj
-                    .get("EnableMarkerDetection")
-                    .or_else(|| effective.get("EnableMarkerDetection"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                obj.insert(
-                    "EnableMarkerDetectionDuringLibraryScan".into(),
-                    json!(marker_enabled && v),
-                );
-            }
-            if let Some(v) = patch.chapter_image_extraction {
-                obj.insert("EnableChapterImageExtraction".into(), json!(v));
-                if !v {
-                    obj.insert("ExtractChapterImagesDuringLibraryScan".into(), json!(false));
-                }
-            }
-            if let Some(v) = patch.chapter_image_extraction_on_scan {
-                let chapter_enabled = obj
-                    .get("EnableChapterImageExtraction")
-                    .or_else(|| effective.get("EnableChapterImageExtraction"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                obj.insert(
-                    "ExtractChapterImagesDuringLibraryScan".into(),
-                    json!(chapter_enabled && v),
-                );
-            }
-            if let Some(interval) = patch.thumbnail_interval_seconds {
-                let normalized = if interval == 10 { 10 } else { -1 };
-                obj.insert("ThumbnailImagesIntervalSeconds".into(), json!(normalized));
-            }
-            Ok(Some((None, Some(opts))))
+
+            load_enhancements_payload(state).await
         })
-        .await?;
-        match updated {
-            Some(true) => libraries_changed = true,
-            Some(false) => {}
-            None => {
-                return Err(AppError::NotFound(format!("Library {lib_id} not found")));
-            }
-        }
-    }
-    tx.commit().await?;
-
-    let global_changed = if let Some((sanitized, _)) = global_update {
-        state.budget.sync_enhancement_gates(&sanitized);
-        state.runtime_config.write().await.enhancements = sanitized;
-        tasks.notify();
-        true
-    } else {
-        false
-    };
-
-    if libraries_changed {
-        state.indexing.library_watchers_notify.notify_one();
-    }
-    if libraries_changed || global_changed {
-        state.media_cache.invalidate_media_read_cache().await;
-    }
-
-    load_enhancements_payload(state).await
+        .await
 }
 
 struct AtomicFlagResetGuard(Arc<AtomicBool>);
@@ -283,25 +295,24 @@ impl Drop for AtomicFlagResetGuard {
 
 /// Spawns a non-blocking background full rebuild of Chinese search & pinyin
 /// sort keys protected by `state.search_index_rebuild_running`.
-pub fn trigger_search_index_rebuild(state: &Enhancements) -> BackgroundTriggerResponse {
+pub fn trigger_search_index_rebuild(state: &Enhancements) -> AppResult<BackgroundTriggerResponse> {
     let running_flag = &state.search_index_rebuild_running;
     if running_flag
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        return BackgroundTriggerResponse {
+        return Ok(BackgroundTriggerResponse {
             started: false,
             reason: Some("AlreadyRunning".into()),
-        };
+        });
     }
 
     let flag = Arc::clone(running_flag);
     let db = state.db.clone();
     let cache = state.media_cache.clone();
-    let active = state.jobs.track_active_job();
-    tokio::spawn(async move {
-        let _guard = AtomicFlagResetGuard(flag);
-        let _active = active;
+    let guard = AtomicFlagResetGuard(flag);
+    state.jobs.spawn_owned(async move {
+        let _guard = guard;
         match emby_db::repo::search_index::backfill_search_indexes(&db, true).await {
             Ok(stats) => {
                 if stats.entities_updated > 0
@@ -321,12 +332,12 @@ pub fn trigger_search_index_rebuild(state: &Enhancements) -> BackgroundTriggerRe
                 tracing::warn!(%error, "Manual Chinese search index rebuild failed");
             }
         }
-    });
+    })?;
 
-    BackgroundTriggerResponse {
+    Ok(BackgroundTriggerResponse {
         started: true,
         reason: None,
-    }
+    })
 }
 
 pub async fn trigger_catch_up_refresh(

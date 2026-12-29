@@ -7,6 +7,7 @@ pub mod virtual_libraries;
 
 #[derive(Clone)]
 pub struct LibraryAdmin {
+    pub(crate) jobs: crate::runtime::JobRuntime,
     pub(crate) db: emby_db::PgPool,
     pub(crate) authorization: emby_catalog::AuthorizationCache,
     pub(crate) media_cache: emby_catalog::MediaReadCache,
@@ -24,10 +25,9 @@ impl LibraryAdmin {
         }
     }
     pub(crate) async fn invalidate_all_visible_library_ids(&self) {
-        self.authorization
-            .invalidate_all_visible_library_ids()
+        self.media_cache
+            .invalidate_library_membership(&self.authorization)
             .await;
-        self.media_cache.invalidate_media_read_cache().await;
     }
     /// Publish deletion only after the catalog transaction has committed.
     pub async fn library_removed(&self, removed: emby_catalog::library_admin::DeletedLibrary) {

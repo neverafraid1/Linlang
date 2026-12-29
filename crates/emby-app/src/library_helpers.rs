@@ -184,7 +184,15 @@ pub fn options_with_path_infos(options: &Value, path_infos: Vec<Value>) -> Value
     updated
 }
 
+pub(crate) fn duplicate_locations(paths: &[String]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    paths.iter().any(|path| !seen.insert(path))
+}
+
 pub async fn validate_library_paths(paths: &[String]) -> AppResult<()> {
+    if duplicate_locations(paths) {
+        return Err(AppError::ValidationError("Duplicate library path".into()));
+    }
     for path in paths {
         validate_library_directory(path, create_path_error).await?;
     }

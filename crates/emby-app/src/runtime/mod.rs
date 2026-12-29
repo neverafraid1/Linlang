@@ -289,6 +289,7 @@ impl ServiceFactory {
 
     pub fn library_admin(&self) -> crate::library_admin::LibraryAdmin {
         crate::library_admin::LibraryAdmin {
+            jobs: self.jobs.clone(),
             db: self.db.clone(),
             authorization: self.authorization.clone(),
             media_cache: self.media_cache.clone(),

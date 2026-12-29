@@ -10,6 +10,7 @@ use emby_dto::admin::clouddrive::CloudDrivePathMapping;
 use emby_dto::admin::{CloudDriveConfigView, CloudDriveTestResult, UpdateCloudDriveConfigPayload};
 #[derive(Clone)]
 pub struct CloudDriveAdmin {
+    jobs: crate::runtime::JobRuntime,
     pool: emby_db::PgPool,
     service: std::sync::Arc<emby_clouddrive::CloudDriveService>,
 }
@@ -18,6 +19,7 @@ const EMBY_SERVER_KIND: &str = "Emby";
 impl crate::runtime::ServiceFactory {
     pub fn cloud_admin(&self, service: std::sync::Arc<CloudDriveService>) -> CloudDriveAdmin {
         CloudDriveAdmin {
+            jobs: self.jobs.clone(),
             pool: self.db.clone(),
             service,
         }
@@ -205,23 +207,32 @@ async fn update_config(
         let raw = emby_db::repo::settings::get(pool, CLOUDDRIVE_SETTING_KEY).await?;
         return persisted_config(raw.as_deref());
     };
-    let service = &state.service;
-    let _update_guard = service.config_update_lock().lock().await;
-    let next = emby_db::repo::settings::update_locked(
-        pool,
-        CLOUDDRIVE_SETTING_KEY,
-        |raw| -> AppResult<_> {
-            let current = persisted_config(raw)?;
-            let next = merge_config_update(&current, patch).map_err(AppError::ValidationError)?;
-            let serialized = serde_json::to_string(&next).map_err(|error| {
-                AppError::InternalError(format!("Failed to serialize CloudDrive config: {error}"))
-            })?;
-            Ok((Some(serialized), next))
-        },
-    )
-    .await?;
-    service.reconfigure(next.clone());
-    Ok(next)
+    let service = state.service.clone();
+    let pool = pool.clone();
+    state
+        .jobs
+        .run_owned(async move {
+            let _update_guard = service.config_update_lock().lock().await;
+            let next = emby_db::repo::settings::update_locked(
+                &pool,
+                CLOUDDRIVE_SETTING_KEY,
+                |raw| -> AppResult<_> {
+                    let current = persisted_config(raw)?;
+                    let next =
+                        merge_config_update(&current, patch).map_err(AppError::ValidationError)?;
+                    let serialized = serde_json::to_string(&next).map_err(|error| {
+                        AppError::InternalError(format!(
+                            "Failed to serialize CloudDrive config: {error}"
+                        ))
+                    })?;
+                    Ok((Some(serialized), next))
+                },
+            )
+            .await?;
+            service.reconfigure(next.clone());
+            Ok(next)
+        })
+        .await
 }
 
 fn test_config_draft(current: CloudDriveConfig, body: &[u8]) -> AppResult<CloudDriveConfig> {

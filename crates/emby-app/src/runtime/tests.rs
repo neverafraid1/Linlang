@@ -53,6 +53,27 @@ fn local_session_cache_prunes_expired_entries_at_its_limit() {
 }
 
 #[tokio::test]
+async fn shutdown_rejects_background_work_and_releases_its_admission_flags() {
+    let state = test_state();
+    state
+        .jobs
+        .cancel_all_jobs(super::CancelReason::ServerShutdown);
+    let enhancements = state.enhancements();
+    for _ in 0..2 {
+        assert!(matches!(
+            crate::enhancements::trigger_search_index_rebuild(&enhancements),
+            Err(crate::AppError::ServiceUnavailable(_))
+        ));
+        let backup = state.backups(Default::default(), None);
+        assert!(matches!(
+            crate::backup::spawn_backup_job(backup.clone()),
+            Err(crate::AppError::ServiceUnavailable(_))
+        ));
+        assert!(!backup.status_snapshot().running);
+    }
+}
+
+#[tokio::test]
 async fn task_cancellation_guard_signals_and_cleans_up_channel() {
     let state = test_state();
     let (mut rx, guard) = state.jobs.register_task_cancellation("markers");

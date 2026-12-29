@@ -31,44 +31,77 @@ pub(super) fn managed_catch_up_triggers() -> Value {
 }
 
 pub fn validate_triggers(triggers: &Value) -> Result<(), String> {
-    let Some(entries) = triggers.as_array() else {
-        return Err("Task triggers must be a JSON array.".into());
-    };
+    next_run_after(triggers, Utc::now()).map(|_| ())
+}
+
+/// A disabled or startup-only schedule has no recurring run. One invalid
+/// trigger invalidates the entire schedule, even alongside a valid trigger.
+pub fn next_run_after(
+    triggers: &Value,
+    from: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, String> {
+    let entries = triggers
+        .as_array()
+        .ok_or("Task triggers must be a JSON array.")?;
+    let mut next: Option<DateTime<Utc>> = None;
     for trigger in entries {
-        let Some(kind) = trigger.get("Type").and_then(Value::as_str) else {
-            return Err("Each task trigger must provide Type.".into());
-        };
-        validate_max_runtime(trigger)?;
-        match kind {
-            "IntervalTrigger" => {
-                let Some(ticks) = trigger.get("IntervalTicks").and_then(Value::as_i64) else {
-                    return Err("IntervalTrigger requires a positive IntervalTicks value.".into());
-                };
-                if ticks <= 0 || ticks.checked_mul(100).is_none() {
-                    return Err("IntervalTicks is outside Linlang's supported range.".into());
-                }
-            }
-            "DailyTrigger" => validate_time_of_day(trigger)?,
-            "WeeklyTrigger" => {
-                validate_time_of_day(trigger)?;
-                if trigger
-                    .get("DayOfWeek")
-                    .and_then(Value::as_str)
-                    .and_then(day_of_week)
-                    .is_none()
-                {
-                    return Err("WeeklyTrigger requires a valid DayOfWeek value.".into());
-                }
-            }
-            "StartupTrigger" => {}
-            _ => {
-                return Err(format!(
-                    "Task trigger type {kind} is not supported by Linlang."
-                ));
-            }
+        if let Some(candidate) = next_trigger(trigger, from)? {
+            next = Some(next.map_or(candidate, |previous| previous.min(candidate)));
         }
     }
-    Ok(())
+    Ok(next)
+}
+
+fn next_trigger(trigger: &Value, from: DateTime<Utc>) -> Result<Option<DateTime<Utc>>, String> {
+    let fields = trigger
+        .as_object()
+        .ok_or("Each task trigger must be an object.")?;
+    for field in fields.keys() {
+        if !matches!(
+            field.as_str(),
+            "Type"
+                | "TimeOfDayTicks"
+                | "IntervalTicks"
+                | "SystemEvent"
+                | "DayOfWeek"
+                | "MaxRuntimeTicks"
+        ) {
+            return Err(format!("Unknown task trigger field {field}."));
+        }
+    }
+    let kind = trigger
+        .get("Type")
+        .and_then(Value::as_str)
+        .ok_or("Each task trigger must provide Type.")?;
+    validate_max_runtime(trigger)?;
+    let next = match kind {
+        "IntervalTrigger" => {
+            let duration = trigger
+                .get("IntervalTicks")
+                .and_then(Value::as_i64)
+                .filter(|ticks| *ticks > 0)
+                .and_then(ticks_to_duration)
+                .ok_or("IntervalTrigger requires a positive IntervalTicks value in range.")?;
+            from.checked_add_signed(duration)
+        }
+        "DailyTrigger" => next_time_of_day(from, time_of_day(trigger)?),
+        "WeeklyTrigger" => {
+            let day = trigger
+                .get("DayOfWeek")
+                .and_then(Value::as_str)
+                .and_then(day_of_week)
+                .ok_or("WeeklyTrigger requires a valid DayOfWeek value.")?;
+            next_weekly_time(from, time_of_day(trigger)?, day)
+        }
+        "StartupTrigger" => return Ok(None),
+        _ => {
+            return Err(format!(
+                "Task trigger type {kind} is not supported by Linlang."
+            ));
+        }
+    };
+    next.map(Some)
+        .ok_or_else(|| format!("{kind} exceeds the supported date range."))
 }
 
 fn validate_max_runtime(trigger: &Value) -> Result<(), String> {
@@ -87,14 +120,14 @@ fn validate_max_runtime(trigger: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_time_of_day(trigger: &Value) -> Result<(), String> {
+fn time_of_day(trigger: &Value) -> Result<i64, String> {
     let Some(ticks) = trigger.get("TimeOfDayTicks").and_then(Value::as_i64) else {
         return Err("DailyTrigger requires a TimeOfDayTicks value.".into());
     };
     if !(0..TICKS_PER_DAY).contains(&ticks) {
         return Err("TimeOfDayTicks must be within a single day.".into());
     }
-    Ok(())
+    Ok(ticks)
 }
 
 fn day_of_week(value: &str) -> Option<u32> {
@@ -121,7 +154,7 @@ fn next_time_of_day(from: DateTime<Utc>, ticks: i64) -> Option<DateTime<Utc>> {
     if candidate > from {
         Some(candidate)
     } else {
-        Some(candidate + Duration::days(1))
+        candidate.checked_add_signed(Duration::days(1))
     }
 }
 
@@ -137,7 +170,7 @@ fn next_weekly_time(from: DateTime<Utc>, ticks: i64, target_day: u32) -> Option<
     if candidate > from {
         Some(candidate)
     } else {
-        Some(candidate + Duration::days(7))
+        candidate.checked_add_signed(Duration::days(7))
     }
 }
 
@@ -149,47 +182,20 @@ pub(super) fn has_startup_trigger(triggers: &Value) -> bool {
     })
 }
 
-pub fn next_run_after(triggers: &Value, from: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    triggers
-        .as_array()?
-        .iter()
-        .filter_map(
-            |trigger| match trigger.get("Type").and_then(Value::as_str) {
-                Some("IntervalTrigger") => trigger
-                    .get("IntervalTicks")
-                    .and_then(Value::as_i64)
-                    .and_then(ticks_to_duration)
-                    .and_then(|duration| from.checked_add_signed(duration)),
-                Some("DailyTrigger") => trigger
-                    .get("TimeOfDayTicks")
-                    .and_then(Value::as_i64)
-                    .and_then(|ticks| next_time_of_day(from, ticks)),
-                Some("WeeklyTrigger") => trigger
-                    .get("TimeOfDayTicks")
-                    .and_then(Value::as_i64)
-                    .zip(
-                        trigger
-                            .get("DayOfWeek")
-                            .and_then(Value::as_str)
-                            .and_then(day_of_week),
-                    )
-                    .and_then(|(ticks, day)| next_weekly_time(from, ticks, day)),
-                _ => None,
-            },
-        )
-        .min()
-}
-
-pub(super) fn initial_run(task: &ScheduledTaskRow, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+pub(super) fn initial_run(
+    task: &ScheduledTaskRow,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, String> {
     if task.state != "Idle" {
-        return None;
+        return Ok(None);
     }
+    let next = next_run_after(&task.triggers, now)?;
     if has_startup_trigger(&task.triggers) {
-        Some(now)
+        Ok(Some(now))
     } else if task.next_run_at.is_none() {
-        next_run_after(&task.triggers, now)
+        Ok(next)
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -257,6 +263,20 @@ mod tests {
     }
 
     #[test]
+    fn rejects_partial_schedules_and_unknown_fields_instead_of_skipping_them() {
+        let now = Utc::now();
+        for bad in [
+            json!({"Type": "IntervalTrigger", "IntervalTicks": -1}),
+            json!({"Type": "UnknownTrigger"}),
+            json!({"Type": "StartupTrigger", "MaxRunTime": 100}),
+        ] {
+            let mixed = json!([{"Type": "DailyTrigger", "TimeOfDayTicks": 0}, bad]);
+            assert!(next_run_after(&mixed, now).is_err(), "{mixed}");
+        }
+        assert!(next_run_after(&hourly_triggers(), DateTime::<Utc>::MAX_UTC).is_err());
+    }
+
+    #[test]
     fn accepts_emby_task_time_limits() {
         let limited = json!([{
             "Type": "DailyTrigger",
@@ -277,7 +297,7 @@ mod tests {
         let from = "2026-07-29T01:30:00Z".parse::<DateTime<Utc>>()?;
         let daily = json!([{"Type": "DailyTrigger", "TimeOfDayTicks": 72_000_000_000i64}]);
         assert_eq!(
-            next_run_after(&daily, from),
+            next_run_after(&daily, from).map_err(anyhow::Error::msg)?,
             Some("2026-07-29T02:00:00Z".parse::<DateTime<Utc>>()?)
         );
 
@@ -287,19 +307,22 @@ mod tests {
             "DayOfWeek": "Sunday"
         }]);
         assert_eq!(
-            next_run_after(&weekly, from),
+            next_run_after(&weekly, from).map_err(anyhow::Error::msg)?,
             Some("2026-08-02T03:00:00Z".parse::<DateTime<Utc>>()?)
         );
 
         let interval = json!([{"Type": "IntervalTrigger", "IntervalTicks": 36_000_000_000i64}]);
         assert_eq!(
-            next_run_after(&interval, from),
+            next_run_after(&interval, from).map_err(anyhow::Error::msg)?,
             Some(from + Duration::hours(1))
         );
 
         let startup_only = json!([{"Type": "StartupTrigger"}]);
         assert!(has_startup_trigger(&startup_only));
-        assert_eq!(next_run_after(&startup_only, from), None);
+        assert_eq!(
+            next_run_after(&startup_only, from).map_err(anyhow::Error::msg)?,
+            None
+        );
         Ok(())
     }
 
@@ -320,28 +343,42 @@ mod tests {
             started_at: None,
             next_run_at: None,
         };
-        assert_eq!(initial_run(&task, now), Some(now));
         assert_eq!(
-            next_run_after(&task.triggers, now + Duration::minutes(5)),
+            initial_run(&task, now).map_err(anyhow::Error::msg)?,
+            Some(now)
+        );
+        assert_eq!(
+            next_run_after(&task.triggers, now + Duration::minutes(5))
+                .map_err(anyhow::Error::msg)?,
             None
         );
 
         for state in ["Running", "Cancelling"] {
             task.state = state.into();
-            assert_eq!(initial_run(&task, now), None, "{state}");
+            assert_eq!(
+                initial_run(&task, now).map_err(anyhow::Error::msg)?,
+                None,
+                "{state}"
+            );
         }
 
         task.state = "Idle".into();
         task.next_run_at = Some(now + Duration::hours(3));
-        assert_eq!(initial_run(&task, now), Some(now));
+        assert_eq!(
+            initial_run(&task, now).map_err(anyhow::Error::msg)?,
+            Some(now)
+        );
+
+        task.triggers = json!([{"Type": "StartupTrigger"}, {"Type": "DailyTrigger"}]);
+        assert!(initial_run(&task, now).is_err());
 
         task.triggers = interval_triggers(TICKS_PER_HOUR);
         // InitialRun returns None to keep the stored next_run_at unchanged.
-        assert_eq!(initial_run(&task, now), None);
+        assert_eq!(initial_run(&task, now).map_err(anyhow::Error::msg)?, None);
         task.next_run_at = None;
-        let next = next_run_after(&task.triggers, now);
+        let next = next_run_after(&task.triggers, now).map_err(anyhow::Error::msg)?;
         assert_eq!(next, Some(now + Duration::hours(1)));
-        assert_eq!(initial_run(&task, now), next);
+        assert_eq!(initial_run(&task, now).map_err(anyhow::Error::msg)?, next);
         Ok(())
     }
 
@@ -356,7 +393,7 @@ mod tests {
         assert_eq!(validate_triggers(&managed), Ok(()));
         let from = "2026-07-29T01:30:00Z".parse::<DateTime<Utc>>()?;
         assert_eq!(
-            next_run_after(&managed, from),
+            next_run_after(&managed, from).map_err(anyhow::Error::msg)?,
             Some(from + Duration::hours(12))
         );
 

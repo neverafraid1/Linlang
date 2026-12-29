@@ -1065,19 +1065,24 @@ impl TaskService {
         if !is_enabled_filter_includes_builtin_tasks(enabled) {
             return Ok(Vec::new());
         }
-        tasks::list(self.db(), hidden).await.map_err(Into::into)
+        super::list_scheduled_tasks(self.db(), hidden).await
     }
 
     pub async fn get(&self, id: &str) -> AppResult<Option<tasks::ScheduledTaskRow>> {
-        tasks::get_by_id(self.db(), id).await.map_err(Into::into)
+        let row = tasks::get_by_id(self.db(), id).await?;
+        if let Some(task) = &row {
+            super::validate_triggers(&task.triggers).map_err(AppError::InternalError)?;
+        }
+        Ok(row)
     }
 
     pub async fn update_triggers(&self, id: &str, body: Value) -> AppResult<bool> {
-        if self.get(id).await?.is_none() {
-            return Ok(false);
-        }
-        super::validate_triggers(&body).map_err(AppError::ValidationError)?;
-        let next_run_at = super::next_run_after(&body, Utc::now());
+        let next_run_at = match super::next_run_after(&body, Utc::now()) {
+            Ok(next) => next,
+            // Keep Emby's missing-task response even for a malformed schedule.
+            Err(_) if tasks::get_by_id(self.db(), id).await?.is_none() => return Ok(false),
+            Err(message) => return Err(AppError::ValidationError(message)),
+        };
         let updated = tasks::set_schedule(self.db(), id, body, next_run_at).await?;
         if updated {
             self.notify();

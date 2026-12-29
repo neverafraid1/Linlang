@@ -173,7 +173,7 @@ pub(super) fn build_pg_restore_command(params: &PgConnectionParams<'_>, input: &
 
 pub(super) fn build_pg_restore_list_command(input: &Path) -> Command {
     let mut command = Command::new("pg_restore");
-    command.arg("--list").arg(input).stdout(Stdio::null());
+    command.arg("--list").arg(input).stdout(Stdio::piped());
     command
 }
 
@@ -182,15 +182,69 @@ pub(super) fn build_pg_restore_list_command(input: &Path) -> Command {
 pub(super) struct VerifiedDump(PathBuf);
 
 pub(super) async fn verify_database_dump(input: &Path) -> AppResult<VerifiedDump> {
-    let mut command = build_pg_restore_list_command(input);
-    let list = run_command(&mut command, "pg_restore --list");
-    tokio::time::timeout(DUMP_LIST_TIMEOUT, list)
+    tokio::time::timeout(DUMP_LIST_TIMEOUT, check_dump_contents(input))
         .await
-        .map_err(|_| AppError::ValidationError("PostgreSQL dump verification timed out".into()))?
-        .map_err(|error| {
-            AppError::ValidationError(format!("Backup database dump is invalid: {error}"))
-        })?;
+        .map_err(|_| {
+            AppError::ValidationError("PostgreSQL dump verification timed out".into())
+        })??;
     Ok(VerifiedDump(input.to_owned()))
+}
+
+/// A readable pg_restore catalog alone also accepts empty, partial and
+/// schema-only dumps. The PG19 schema owns all application tables.
+/// Require their definitions and data sections *before* closing the live pool.
+async fn check_dump_contents(input: &Path) -> AppResult<()> {
+    use std::collections::BTreeSet;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let mut child = build_pg_restore_list_command(input)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| AppError::InternalError(format!("Cannot start pg_restore: {error}")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| AppError::InternalError("Missing pg_restore catalog output".into()))?;
+    let mut definitions: BTreeSet<String> =
+        emby_db::covered_seaorm_table_names().into_iter().collect();
+    definitions.insert("_sqlx_migrations".to_owned());
+    let mut data = definitions.clone();
+    let mut lines = BufReader::new(stdout).lines();
+    while let Some(line) = lines.next_line().await? {
+        let Some((id, rest)) = line.split_once(';') else {
+            continue;
+        };
+        if id.parse::<u32>().is_err() {
+            continue;
+        }
+        // TOC records start with two object identifiers, then descriptor,
+        // namespace, object name and owner. Only public tables are restored.
+        let mut fields = rest.split_ascii_whitespace().skip(2);
+        if fields.next() != Some("TABLE") {
+            continue;
+        }
+        match (fields.next(), fields.next(), fields.next()) {
+            (Some("public"), Some(name), _) => {
+                definitions.remove(name);
+            }
+            (Some("DATA"), Some("public"), Some(name)) => {
+                data.remove(name);
+            }
+            _ => {}
+        }
+    }
+    if !child.wait().await?.success() {
+        return Err(AppError::ValidationError(
+            "Backup database dump is invalid".into(),
+        ));
+    }
+    if let Some(table) = definitions.first().or_else(|| data.first()) {
+        return Err(AppError::ValidationError(format!(
+            "Backup database dump is incomplete: missing definition or data for {table}"
+        )));
+    }
+    Ok(())
 }
 
 pub(super) async fn create_database_dump(
@@ -206,8 +260,7 @@ pub(super) async fn run_database_restore(
     input: &VerifiedDump,
 ) -> AppResult<()> {
     let mut command = build_pg_restore_command(params, &input.0);
-    // A clean schema avoids foreign-key conflicts with newer tables when
-    // restoring a backup from an older version.
+    // The full dump recreates all tables and their foreign keys together.
     emby_db::pool::reset_public_schema(params.database_url)
         .await
         .map_err(|error| {
@@ -225,11 +278,20 @@ pub(super) async fn run_database_restore(
                 "Cannot open restored database for schema verification: {error}"
             ))
         })?;
-    let migrate_result = emby_db::pool::run_migrations(&verify_pool).await;
+    let result = async {
+        emby_db::pool::run_migrations(&verify_pool)
+            .await
+            .map_err(|error| {
+                AppError::ValidationError(format!(
+                    "Restored backup schema is incompatible with this server version: {error}"
+                ))
+            })?;
+        // Startup rejects malformed schedules. Check them while the previous
+        // database can still be recovered, before replacing any live files.
+        crate::tasks::list_scheduled_tasks(&verify_pool, None).await?;
+        Ok(())
+    }
+    .await;
     verify_pool.close().await;
-    migrate_result.map_err(|error| {
-        AppError::ValidationError(format!(
-            "Restored backup schema is incompatible with this server version: {error}"
-        ))
-    })
+    result
 }

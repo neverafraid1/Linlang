@@ -13,6 +13,8 @@ use sqlx::{Connection, PgConnection};
 
 const CLOUD: &str = "/Linlang/CloudDrive/Config";
 const PLAYBACK: &str = "/Linlang/PlaybackStats/Settings";
+mod cover_generator;
+mod media_options;
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL test database"]
@@ -30,7 +32,10 @@ async fn admin_settings_reject_corrupt_rows_and_merge_only_persisted_values() ->
         let (_, token, _) = app
             .create_and_login_user(&app.state.db, "settings-admin", true)
             .await;
+        check_server_partial_settings(&app, &token).await?;
         check_enhancement_save_with_unrelated_task_locked(&app, &token).await?;
+        media_options::check_library_enhancements(&app, &token).await?;
+        media_options::check_encoding_patches(&app, &token).await?;
         check_cloud_merge(&app, &token).await?;
         check_rejected_setting(
             &app,
@@ -41,6 +46,7 @@ async fn admin_settings_reject_corrupt_rows_and_merge_only_persisted_values() ->
             json!({"Preset":"fast"}),
         )
         .await?;
+        cover_generator::check_publication(&app, &token).await?;
         check_corrupt_settings(&app, &token).await
     })
     .await;
@@ -50,6 +56,117 @@ async fn admin_settings_reject_corrupt_rows_and_merge_only_persisted_values() ->
     .execute(&mut admin)
     .await?;
     result?
+}
+
+async fn check_server_partial_settings(app: &TestApp, token: &str) -> Result<()> {
+    const ROUTE: &str = "/System/Configuration";
+    let pool = &app.state.db;
+    let save = async |body: Value| app.post_auth(ROUTE, token).json(&body).send().await;
+    let css = async || {
+        app.get("/Branding/Css")
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await
+    };
+    let initial = css().await?;
+    assert_eq!(save(json!([])).await?.status(), 400);
+    assert_eq!(
+        save(json!({"RemoteIPFilter":["127.0.0.1", 3], "CustomCss":"wrong"}))
+            .await?
+            .status(),
+        400
+    );
+    assert_eq!(css().await?, initial);
+    settings::set(pool, "private_other_setting", "kept").await?;
+    save(json!({
+        "ServerName": "local", "CustomCss": "saved", "TmdbApiKey": "stored",
+        "OpenSubtitlesPassword": " secret***literal ", "RemoteIPFilter": []
+    }))
+    .await?
+    .error_for_status()?;
+    assert_eq!(css().await?, "saved");
+    assert_eq!(
+        settings::get(pool, "opensubtitles_password")
+            .await?
+            .as_deref(),
+        Some(" secret***literal ")
+    );
+    assert_eq!(
+        settings::get(pool, "remote_ip_filter").await?.as_deref(),
+        Some("")
+    );
+
+    sqlx::query("ALTER TABLE server_settings ADD CONSTRAINT reject_name CHECK (key <> 'server_name' OR value <> 'reject') NOT VALID")
+        .execute(pool).await?;
+    let invalid =
+        save(json!({"ServerName": "reject", "CustomCss": "rejected", "TmdbApiKey": ""})).await?;
+    assert_eq!(invalid.status(), 500);
+    assert_eq!(
+        settings::get(pool, "tmdb_api_key").await?.as_deref(),
+        Some("stored")
+    );
+    assert_eq!(
+        settings::get(pool, "custom_css").await?.as_deref(),
+        Some("saved")
+    );
+    assert_eq!(css().await?, "saved");
+    assert_eq!(
+        app.state.runtime_config.read().await.server_name.as_deref(),
+        Some("local")
+    );
+    sqlx::query("ALTER TABLE server_settings DROP CONSTRAINT reject_name")
+        .execute(pool)
+        .await?;
+
+    save(json!({"CustomCss": "", "TmdbApiKey": "", "OpenSubtitlesPassword": "********"}))
+        .await?
+        .error_for_status()?;
+    assert_eq!(css().await?, "");
+    assert!(settings::get(pool, "tmdb_api_key").await?.is_none());
+    assert_eq!(
+        settings::get(pool, "opensubtitles_password")
+            .await?
+            .as_deref(),
+        Some(" secret***literal ")
+    );
+    assert_eq!(
+        settings::get(pool, "private_other_setting")
+            .await?
+            .as_deref(),
+        Some("kept")
+    );
+
+    // Simulate a committed save while its runtime publication is still pending.
+    settings::apply_batch(
+        pool,
+        &[
+            ("server_name", Some("committed")),
+            ("preferred_metadata_language", Some("de-DE")),
+            ("metadata_country_code", Some("DE")),
+        ],
+    )
+    .await?;
+    let config: Value = app
+        .get_auth(ROUTE, token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(config["ServerName"], "committed");
+    assert_eq!(config["PreferredMetadataLanguage"], "de-DE");
+    assert_eq!(config["MetadataCountryCode"], "DE");
+    for (key, invalid) in [
+        ("image_render_concurrency", "0"),
+        ("log_file_retention_days", "91"),
+    ] {
+        settings::set(pool, key, invalid).await?;
+        assert_eq!(app.get_auth(ROUTE, token).send().await?.status(), 500);
+        settings::apply_batch(pool, &[(key, None)]).await?;
+    }
+    Ok(())
 }
 
 async fn check_enhancement_save_with_unrelated_task_locked(

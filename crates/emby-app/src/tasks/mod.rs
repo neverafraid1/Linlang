@@ -46,6 +46,23 @@ pub use service::{DEFAULT_TASK_QUEUE_CAPACITY, StartTaskResult, TaskCommand, Tas
 pub use supervisor::TaskSupervisor;
 pub use triggers::{next_run_after, validate_triggers};
 
+/// Validate persisted schedules without registering tasks or changing run state.
+pub(crate) async fn list_scheduled_tasks(
+    pool: &emby_db::PgPool,
+    hidden: Option<bool>,
+) -> crate::error::AppResult<Vec<ScheduledTaskRow>> {
+    let rows = emby_db::repo::tasks::list(pool, hidden).await?;
+    for task in &rows {
+        validate_triggers(&task.triggers).map_err(|error| {
+            crate::error::AppError::InternalError(format!(
+                "Invalid triggers for scheduled task {} ({}): {error}",
+                task.id, task.key
+            ))
+        })?;
+    }
+    Ok(rows)
+}
+
 pub async fn initialize_scheduled_tasks(pool: &emby_db::PgPool) -> crate::error::AppResult<()> {
     catalog::ensure_builtin_tasks(pool).await?;
     emby_db::repo::tasks::recover_interrupted_tasks_with(pool, triggers::next_run_after).await?;

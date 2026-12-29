@@ -17,22 +17,47 @@ pub(super) async fn run_tar_create(staging: &Path, archive: &Path) -> AppResult<
     .await
 }
 
-pub async fn inspect_archive(archive: &Path) -> AppResult<()> {
-    let archive = archive.to_owned();
-    tokio::task::spawn_blocking(move || process_archive(&archive, None))
+pub(super) async fn open_archive_file(path: &Path) -> AppResult<tokio::fs::File> {
+    fn not_found() -> AppError {
+        AppError::NotFound("Backup not found".into())
+    }
+    let map_error = |err: std::io::Error| match err.kind() {
+        std::io::ErrorKind::NotFound => not_found(),
+        _ => AppError::IoError(err),
+    };
+    if !tokio::fs::symlink_metadata(path)
+        .await
+        .map_err(map_error)?
+        .is_file()
+    {
+        return Err(not_found());
+    }
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options.open(path).await.map_err(map_error)?;
+    if !file.metadata().await?.is_file() {
+        return Err(not_found());
+    }
+    Ok(file)
+}
+
+pub(super) async fn inspect_archive(path: &Path) -> AppResult<()> {
+    let file = open_archive_file(path).await?.into_std().await;
+    tokio::task::spawn_blocking(move || process_archive(file, None))
         .await
         .map_err(|error| {
             AppError::InternalError(format!("Backup archive inspection stopped: {error}"))
         })?
 }
 
-/// Extract a backup archive in-process using the exact same `MultiGzDecoder` +
-/// `tar::Archive` parser and entry/size validator as `inspect_archive`,
-/// eliminating any parser differential or TOCTOU gap with an external `tar` CLI.
-pub async fn extract_archive(archive: &Path, target: &Path) -> AppResult<()> {
-    let archive = archive.to_owned();
+/// Restore validates while extracting into a private staging directory. No
+/// second decompression or second path lookup is needed before maintenance.
+pub(super) async fn extract_archive(archive: tokio::fs::File, target: &Path) -> AppResult<()> {
+    let file = archive.into_std().await;
     let target = target.to_owned();
-    tokio::task::spawn_blocking(move || process_archive(&archive, Some(&target)))
+    tokio::task::spawn_blocking(move || process_archive(file, Some(&target)))
         .await
         .map_err(|error| {
             AppError::InternalError(format!("Backup archive extraction stopped: {error}"))
@@ -44,17 +69,8 @@ pub async fn extract_archive(archive: &Path, target: &Path) -> AppResult<()> {
 /// file name from owner and timestamp columns. Bounds protect the persistent
 /// volume from compressed bombs before the archive is extracted.
 // runtime-guard: allow-blocking(spawn_blocking-archive-validation-and-extraction)
-fn process_archive(archive_path: &Path, extract_to: Option<&Path>) -> AppResult<()> {
+fn process_archive(file: std::fs::File, extract_to: Option<&Path>) -> AppResult<()> {
     use std::io::Read;
-
-    let open_verb = if extract_to.is_some() {
-        "open"
-    } else {
-        "inspect"
-    };
-    let file = std::fs::File::open(archive_path).map_err(|error| {
-        AppError::ValidationError(format!("Cannot {open_verb} backup archive: {error}"))
-    })?;
     let decoder = MultiGzDecoder::new(file);
     let mut archive = tar::Archive::new(decoder);
     let mut contents = ArchiveContents::default();
@@ -79,6 +95,16 @@ fn process_archive(archive_path: &Path, extract_to: Option<&Path>) -> AppResult<
         })?;
         let size = entry.size();
         contents.validate_path(path_str, entry_type.is_file(), size)?;
+        if path_str == "manifest.json" {
+            let manifest: BackupManifest = serde_json::from_reader(entry.take(size + 1))
+                .map_err(|_| AppError::ValidationError("Backup manifest is invalid".into()))?;
+            if manifest.format != BACKUP_FORMAT || manifest.version != BACKUP_VERSION {
+                return Err(AppError::ValidationError(
+                    "Backup format or version is unsupported".into(),
+                ));
+            }
+            continue;
+        }
 
         let Some(target) = extract_to else {
             continue;
@@ -92,7 +118,13 @@ fn process_archive(archive_path: &Path, extract_to: Option<&Path>) -> AppResult<
             std::fs::create_dir_all(parent)?;
         }
         // Only write the bytes already charged against the archive limit.
-        let mut out = std::fs::File::create(&dest)?;
+        let mut out = std::fs::File::create_new(&dest).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                AppError::ValidationError("Backup archive contains a duplicate path".into())
+            } else {
+                AppError::IoError(error)
+            }
+        })?;
         if std::io::copy(&mut entry.take(size + 1), &mut out)? != size {
             return Err(AppError::ValidationError(
                 "Backup entry size does not match its header".into(),
@@ -220,33 +252,4 @@ pub(super) fn ensure_no_trailing_archive_data<R: std::io::Read>(mut reader: R) -
             ));
         }
     }
-}
-
-pub(super) async fn validate_extracted_backup(staging: &Path) -> AppResult<()> {
-    let manifest_path = staging.join("manifest.json");
-    let manifest_metadata = tokio::fs::metadata(&manifest_path)
-        .await
-        .map_err(|_| AppError::ValidationError("Backup manifest is missing".into()))?;
-    if !manifest_metadata.is_file() || manifest_metadata.len() > MAX_MANIFEST_BYTES {
-        return Err(AppError::ValidationError(
-            "Backup manifest is invalid or too large".into(),
-        ));
-    }
-    let manifest_bytes = tokio::fs::read(&manifest_path)
-        .await
-        .map_err(|_| AppError::ValidationError("Backup manifest is missing".into()))?;
-    let manifest: BackupManifest = serde_json::from_slice(&manifest_bytes)
-        .map_err(|_| AppError::ValidationError("Backup manifest is invalid".into()))?;
-    if manifest.format != BACKUP_FORMAT || manifest.version != BACKUP_VERSION {
-        return Err(AppError::ValidationError(
-            "Backup format or version is unsupported".into(),
-        ));
-    }
-    let database = tokio::fs::metadata(staging.join("database.dump"))
-        .await
-        .map_err(|_| AppError::ValidationError("Database dump is missing".into()))?;
-    if !database.is_file() || database.len() == 0 {
-        return Err(AppError::ValidationError("Database dump is invalid".into()));
-    }
-    ensure_no_symlinks(staging).await
 }

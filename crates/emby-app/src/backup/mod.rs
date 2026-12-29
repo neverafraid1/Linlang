@@ -9,7 +9,7 @@
 mod pg_tools;
 use pg_tools::*;
 mod archive;
-pub use archive::*;
+use archive::*;
 mod filesystem;
 use filesystem::*;
 mod rollback;
@@ -31,7 +31,7 @@ use uuid::Uuid;
 use crate::error::{AppError, AppResult};
 use crate::runtime::ServiceFactory;
 use emby_core::config::AppConfig;
-use emby_dto::admin::BackupFile;
+use emby_dto::admin::{BackupFile, UploadedBackup};
 
 use crate::{
     temp_file::TempFileGuard,
@@ -49,12 +49,12 @@ const DUMP_LIST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Names are relative to the archive's data/ directory and to the recovery point.
 struct BackupDirectorySpec {
     name: &'static str,
-    // An omitted v1 subtitle tree does not establish that subtitles were empty.
+    // Older v1 archives omit some trees. Absence does not mean they were empty.
     preserve_if_missing: bool,
     live_path: fn(&AppConfig) -> PathBuf,
 }
 
-const BACKUP_DIRECTORIES: [BackupDirectorySpec; 4] = [
+const BACKUP_DIRECTORIES: [BackupDirectorySpec; 5] = [
     BackupDirectorySpec {
         name: "config",
         preserve_if_missing: false,
@@ -74,6 +74,11 @@ const BACKUP_DIRECTORIES: [BackupDirectorySpec; 4] = [
         name: "subtitles",
         preserve_if_missing: true,
         live_path: |config| config.data_dir.join("subtitles"),
+    },
+    BackupDirectorySpec {
+        name: "fonts",
+        preserve_if_missing: true,
+        live_path: |config| config.data_dir.join("fonts"),
     },
 ];
 
@@ -105,7 +110,9 @@ impl ServiceFactory {
 }
 impl BackupContext {
     pub fn can_control_server(&self) -> bool {
-        self.server_control_tx.is_some()
+        self.server_control_tx
+            .as_ref()
+            .is_some_and(|tx| !tx.is_closed())
     }
 
     pub fn status_snapshot(&self) -> BackupStatus {
@@ -133,6 +140,7 @@ fn lock_status(status: &StdMutex<BackupStatus>) -> MutexGuard<'_, BackupStatus> 
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BackupManifest {
     format: String,
     version: u32,
@@ -151,7 +159,9 @@ struct ReplacedDirectory {
 
 pub async fn list_backups(app: &BackupContext) -> AppResult<Vec<BackupFile>> {
     let backup_dir = backups_dir(app);
-    tokio::fs::create_dir_all(&backup_dir).await?;
+    if !directory_exists(&backup_dir).await? {
+        return Ok(Vec::new());
+    }
     let mut entries = tokio::fs::read_dir(&backup_dir).await?;
     let mut backups = Vec::new();
     while let Some(entry) = entries.next_entry().await? {
@@ -167,7 +177,11 @@ pub async fn list_backups(app: &BackupContext) -> AppResult<Vec<BackupFile>> {
             modified_at: metadata.modified().ok().map(chrono::DateTime::<Utc>::from),
         });
     }
-    backups.sort_by_key(|backup| std::cmp::Reverse(backup.modified_at));
+    backups.sort_by(|a, b| {
+        b.modified_at
+            .cmp(&a.modified_at)
+            .then_with(|| a.name.cmp(&b.name))
+    });
     Ok(backups)
 }
 
@@ -209,13 +223,13 @@ impl BackupOperationGuard {
         ))
     }
 
-    pub fn finish(mut self, result: AppResult<()>, success_message: &str) {
+    pub fn finish<T>(mut self, result: &AppResult<T>, success_message: &str) {
         self.finished = true;
         let mut status = lock_status(&self.status);
         status.running = false;
         status.completed_at = Some(Utc::now());
         status.message = match result {
-            Ok(()) => Some(success_message.into()),
+            Ok(_) => Some(success_message.into()),
             Err(error) => {
                 warn!(%error, "Backup operation failed");
                 Some(format!("Backup operation failed: {error}"))
@@ -241,27 +255,21 @@ pub fn spawn_backup_job(context: BackupContext) -> AppResult<BackupStatus> {
         BackupOperationGuard::begin(&context.status, "backup", None, "Preparing full backup")?;
     context.jobs.clone().spawn_owned(async move {
         let result = create_backup(&context).await;
-        guard.finish(result, "Backup completed");
+        guard.finish(&result, "Backup completed");
     })?;
     Ok(response)
 }
 
 pub async fn spawn_restore_job(context: BackupContext, name: String) -> AppResult<BackupStatus> {
-    let archive = backup_path(&context, &name)?;
-    tokio::fs::metadata(&archive)
-        .await
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => AppError::NotFound("Backup not found".into()),
-            _ => AppError::IoError(error),
-        })?;
+    let archive = open_backup(&context, &name).await?;
     let (response, guard) = BackupOperationGuard::begin(
         &context.status,
         "restore",
-        Some(name.clone()),
+        Some(name),
         "Validating backup before restore",
     )?;
     context.jobs.clone().spawn_owned(async move {
-        run_restore(context, name, guard).await;
+        run_restore(context, archive, guard).await;
     })?;
     Ok(response)
 }
@@ -312,8 +320,7 @@ async fn remove_staging(path: &Path) {
 pub async fn create_backup(state: &BackupContext) -> AppResult<()> {
     let config = &state.config;
     let params = PgConnectionParams::parse(&config.database_url)?;
-    let backups = backups_dir(state);
-    tokio::fs::create_dir_all(&backups).await?;
+    let backups = ensure_backup_directory(state).await?;
     let name = new_backup_name("linlang");
     let archive = backups.join(&name);
     let temporary_archive = backups.join(format!(".{name}.part"));
@@ -370,15 +377,15 @@ async fn create_archive(config: &AppConfig, staging: &Path, archive: &Path) -> A
     inspect_archive(archive).await
 }
 
-async fn run_restore(state: BackupContext, name: String, guard: BackupOperationGuard) {
+async fn run_restore(state: BackupContext, archive: tokio::fs::File, guard: BackupOperationGuard) {
     let mut restart = false;
-    let result = restore_backup(&state, &name, &mut restart).await;
+    let result = restore_backup(&state, archive, &mut restart).await;
     let success = if state.server_control_tx.is_some() {
         "Restore completed. Server is restarting"
     } else {
         "Restore completed. Restart the server before serving requests"
     };
-    guard.finish(result, success);
+    guard.finish(&result, success);
     if restart && let Some(tx) = &state.server_control_tx {
         tx.send_replace(ServerControl::Restart);
     }
@@ -386,21 +393,19 @@ async fn run_restore(state: BackupContext, name: String, guard: BackupOperationG
 
 /// Restores under the operation guard. The caller must honor `restart` even on
 /// error if the database pool closed and rollback succeeded.
-pub async fn restore_backup(
+async fn restore_backup(
     state: &BackupContext,
-    name: &str,
+    archive: tokio::fs::File,
     restart: &mut bool,
 ) -> AppResult<()> {
     *restart = false;
-    let archive = backup_path(state, name)?;
     let params = PgConnectionParams::parse(&state.config.database_url)?;
     state.set_message("Validating backup archive");
-    inspect_archive(&archive).await?;
     let backups = backups_dir(state);
     let staging = StagingDirectory::create(&backups, "restore").await?;
     let result = async {
-        extract_archive(&archive, &staging.path).await?;
-        validate_extracted_backup(&staging.path).await?;
+        extract_archive(archive, &staging.path).await?;
+        ensure_no_symlinks(&staging.path).await?;
         state.set_message("Verifying PostgreSQL backup dump");
         let incoming = verify_database_dump(&staging.path.join("database.dump")).await?;
         restore_verified_backup(state, &params, &incoming, &staging.path, restart).await
@@ -433,7 +438,7 @@ async fn restore_verified_backup(
     let result = async {
         state.set_message("Restoring PostgreSQL database");
         run_database_restore(params, incoming).await?;
-        state.set_message("Replacing configuration, artwork and managed subtitles");
+        state.set_message("Replacing configuration, cache, artwork, managed subtitles and fonts");
         point
             .replace_directories(&state.config, &staging.join("data"))
             .await
@@ -473,9 +478,77 @@ pub fn new_upload_name() -> String {
     new_backup_name("uploaded")
 }
 
-pub fn backup_path(app: &BackupContext, name: &str) -> AppResult<PathBuf> {
+/// List, download and restore use the same archive namespace. Keep the open
+/// handle through validation and extraction if a file is renamed concurrently.
+pub async fn open_backup(app: &BackupContext, name: &str) -> AppResult<tokio::fs::File> {
     validate_backup_name(name)?;
-    Ok(backups_dir(app).join(name))
+    let dir = backups_dir(app);
+    if !directory_exists(&dir).await? {
+        return Err(AppError::NotFound("Backup not found".into()));
+    }
+    open_archive_file(&dir.join(name)).await
+}
+
+async fn ensure_backup_directory(state: &BackupContext) -> AppResult<PathBuf> {
+    let dir = backups_dir(state);
+    if !directory_exists(&dir).await? {
+        tokio::fs::create_dir_all(&dir).await?;
+    }
+    Ok(dir)
+}
+
+/// The upload owns its unique temporary path through validation and publication,
+/// even when the HTTP request stops waiting for its response.
+pub async fn upload<Fut>(
+    state: BackupContext,
+    receive: impl FnOnce(tokio::fs::File) -> Fut + Send + 'static,
+) -> AppResult<UploadedBackup>
+where
+    Fut: Future<Output = AppResult<u64>> + Send + 'static,
+{
+    let name = new_upload_name();
+    let (_, guard) = BackupOperationGuard::begin(
+        &state.status,
+        "upload",
+        Some(name.clone()),
+        "Receiving backup archive",
+    )?;
+    state
+        .jobs
+        .clone()
+        .run_owned(async move {
+            let result = async {
+                let dir = ensure_backup_directory(&state).await?;
+                let temp = dir.join(format!(".{name}.part"));
+                let file = tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&temp)
+                    .await?;
+                let mut partial = TempFileGuard::new(temp.clone());
+                let saved = async {
+                    let size = receive(file).await?;
+                    inspect_archive(&temp).await?;
+                    tokio::fs::rename(&temp, dir.join(&name)).await?;
+                    Ok(size)
+                }
+                .await;
+                match saved {
+                    Ok(size) => {
+                        partial.disarm();
+                        Ok(UploadedBackup { name, size })
+                    }
+                    Err(error) => {
+                        partial.remove_now().await;
+                        Err(error)
+                    }
+                }
+            }
+            .await;
+            guard.finish(&result, "Backup uploaded");
+            result
+        })
+        .await
 }
 
 pub fn validate_backup_name(name: &str) -> AppResult<()> {

@@ -48,11 +48,25 @@ pub struct ScheduledTaskRow {
     pub next_run_at: Option<DateTime<Utc>>,
 }
 
+impl ScheduledTaskRow {
+    fn run_start(&self) -> DbResult<DateTime<Utc>> {
+        self.started_at
+            .ok_or_else(|| missing_run_identity(&self.id, &self.key, &self.state))
+    }
+
+    fn invalid_schedule(&self, message: String) -> DbError {
+        DbError::InternalError(format!(
+            "Invalid triggers for scheduled task {} ({}): {message}",
+            self.id, self.key
+        ))
+    }
+}
+
 /// Compute the next run from the stored triggers and execution end time.
-pub type NextRun = fn(&Value, DateTime<Utc>) -> Option<DateTime<Utc>>;
+pub type NextRun = fn(&Value, DateTime<Utc>) -> Result<Option<DateTime<Utc>>, String>;
 
 /// Return a startup schedule for an idle task, or leave it unchanged with `None`.
-pub type InitialRun = fn(&ScheduledTaskRow, DateTime<Utc>) -> Option<DateTime<Utc>>;
+pub type InitialRun = fn(&ScheduledTaskRow, DateTime<Utc>) -> Result<Option<DateTime<Utc>>, String>;
 
 fn model_to_row(m: Model) -> ScheduledTaskRow {
     ScheduledTaskRow {
@@ -477,7 +491,9 @@ pub async fn initialize_next_runs_with(pool: &PgPool, initial: InitialRun) -> Db
         if task.state != "Idle" {
             continue;
         }
-        let Some(next_run_at) = initial(&task, Utc::now()) else {
+        let Some(next_run_at) =
+            initial(&task, Utc::now()).map_err(|message| task.invalid_schedule(message))?
+        else {
             continue;
         };
         ScheduledTasks::update_many()
@@ -486,6 +502,7 @@ pub async fn initialize_next_runs_with(pool: &PgPool, initial: InitialRun) -> Db
                 Expr::val(Some(next_run_at.fixed_offset())),
             )
             .filter(Column::Id.eq(task.id))
+            .filter(Column::Triggers.eq(task.triggers))
             .filter(idle_task())
             .exec(&db)
             .await
@@ -500,9 +517,10 @@ pub async fn recover_interrupted_tasks_with(pool: &PgPool, next: NextRun) -> DbR
         if task.state != "Running" && task.state != "Cancelling" {
             continue;
         }
+        let started_at = task.run_start()?;
         let end_time = Utc::now();
         let result = json!({
-            "StartTimeUtc": task.started_at.unwrap_or(end_time),
+            "StartTimeUtc": started_at,
             "EndTimeUtc": end_time,
             "Status": "Cancelled",
             "Name": task.name,
@@ -510,7 +528,9 @@ pub async fn recover_interrupted_tasks_with(pool: &PgPool, next: NextRun) -> DbR
             "Id": task.id,
             "ErrorMessage": "SERVER_SHUTDOWN: The server restarted before this task completed.",
         });
-        let next_run_at = next(&task.triggers, end_time).map(|dt| dt.fixed_offset());
+        let next_run_at = next(&task.triggers, end_time)
+            .map_err(|message| task.invalid_schedule(message))?
+            .map(|dt| dt.fixed_offset());
         ScheduledTasks::update_many()
             .col_expr(Column::State, Expr::val("Idle"))
             .col_expr(Column::CurrentProgress, Expr::val(Option::<f32>::None))
@@ -521,6 +541,7 @@ pub async fn recover_interrupted_tasks_with(pool: &PgPool, next: NextRun) -> DbR
             .col_expr(Column::LastExecutionResult, Expr::val(Some(result)))
             .col_expr(Column::NextRunAt, Expr::val(next_run_at))
             .filter(Column::Id.eq(task.id))
+            .filter(Column::StartedAt.eq(started_at.fixed_offset()))
             .filter(Column::State.is_in(["Running", "Cancelling"]))
             .exec(&db)
             .await
@@ -848,8 +869,9 @@ async fn finish_task_for_run(
         tx.rollback().await?;
         return Ok(None);
     }
+    let started_at = task.run_start()?;
     if let Some(expected) = expected_started_at
-        && task.started_at != Some(expected)
+        && started_at != expected
     {
         tx.rollback().await?;
         return Ok(None);
@@ -872,7 +894,7 @@ async fn finish_task_for_run(
     }
     .map(str::to_string);
     let mut result = json!({
-        "StartTimeUtc": task.started_at.unwrap_or(end_time),
+        "StartTimeUtc": started_at,
         "EndTimeUtc": end_time,
         "Status": status,
         "Name": task.name,
@@ -882,7 +904,9 @@ async fn finish_task_for_run(
     if let Some(error_message) = effective_error.as_deref() {
         result["ErrorMessage"] = json!(error_message);
     }
-    let next_run_at = next(&task.triggers, end_time).map(|dt| dt.fixed_offset());
+    let next_run_at = next(&task.triggers, end_time)
+        .map_err(|message| task.invalid_schedule(message))?
+        .map(|dt| dt.fixed_offset());
     ScheduledTasks::update_many()
         .col_expr(Column::State, Expr::val("Idle"))
         .col_expr(Column::CurrentProgress, Expr::val(Option::<f32>::None))
@@ -947,9 +971,14 @@ mod tests {
         json!([{"hours": hours}])
     }
 
-    fn test_next_run(schedule: &Value, end: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let hours = schedule.get(0)?.get("hours")?.as_i64()?;
-        end.checked_add_signed(Duration::try_hours(hours)?)
+    fn test_next_run(
+        schedule: &Value,
+        end: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>, String> {
+        let Some(hours) = schedule[0]["hours"].as_i64() else {
+            return Ok(None);
+        };
+        Ok(end.checked_add_signed(Duration::try_hours(hours).ok_or("invalid test interval")?))
     }
 
     async fn insert_task(
@@ -1017,9 +1046,35 @@ mod tests {
         let result = row.last_execution_result.as_ref().ok_or("missing result")?;
         assert_eq!(result["Status"], status);
         let end_time: DateTime<Utc> = serde_json::from_value(result["EndTimeUtc"].clone())?;
-        let expected = next(&row.triggers, end_time).ok_or("missing next run")?;
+        let expected = next(&row.triggers, end_time)?.ok_or("missing next run")?;
         assert_eq!(row.next_run_at, Some(truncate_to_micros(expected)));
         Ok(result)
+    }
+
+    async fn assert_task_identity_constraints(
+        pool: &PgPool,
+        existing: &TaskDefinition,
+    ) -> TestResult {
+        for (key, triggers, constraint) in [
+            (existing.key, empty_schedule(), "scheduled_tasks_key_unique"),
+            ("  ", empty_schedule(), "scheduled_tasks_key_not_blank"),
+            (unique("key"), json!({}), "scheduled_tasks_triggers_array"),
+        ] {
+            let other = TaskDefinition {
+                id: unique("task"),
+                key,
+                triggers,
+                ..existing.clone()
+            };
+            let tx = crate::begin_tx(pool).await?;
+            let rejected = upsert_definitions_tx(&tx, &[other]).await;
+            tx.rollback().await?;
+            let Err(error) = rejected else {
+                return Err(format!("{constraint} accepted invalid task definition").into());
+            };
+            assert_eq!(error.constraint_name(), Some(constraint));
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1064,6 +1119,7 @@ mod tests {
         upsert_definitions_tx(&tx, std::slice::from_ref(&updated)).await?;
         tx.commit().await?;
 
+        assert_task_identity_constraints(&pool, &updated).await?;
         let row = task_row(&pool, id).await?;
         assert_eq!(row.key, updated.key);
         assert_eq!(row.name, updated.name);
@@ -1631,12 +1687,22 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires disposable PostgreSQL"]
     async fn task_startup_recovery_and_initial_run_callbacks() -> TestResult {
-        fn custom_next(triggers: &Value, end: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        fn custom_next(
+            triggers: &Value,
+            end: DateTime<Utc>,
+        ) -> Result<Option<DateTime<Utc>>, String> {
             test_next_run(triggers, end + Duration::minutes(17))
         }
 
-        fn custom_initial(task: &ScheduledTaskRow, _now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-            task.triggers[0]["TestInitialRunUtc"].as_str()?.parse().ok()
+        fn custom_initial(
+            task: &ScheduledTaskRow,
+            _now: DateTime<Utc>,
+        ) -> Result<Option<DateTime<Utc>>, String> {
+            task.triggers[0]["TestInitialRunUtc"]
+                .as_str()
+                .map(str::parse)
+                .transpose()
+                .map_err(|_| "invalid initial run".to_string())
         }
 
         let _guard = TASK_TESTS.write().await;

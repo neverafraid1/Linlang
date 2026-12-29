@@ -1186,7 +1186,7 @@ async fn test_p0_data_safety_refresh_chapters_strm_and_task_triggers() {
         "Type": "IntervalTrigger",
         "IntervalTicks": 432_000_000_000i64
     }]);
-    let next = emby_app::tasks::next_run_after(&custom_triggers, chrono::Utc::now());
+    let next = emby_app::tasks::next_run_after(&custom_triggers, chrono::Utc::now()).unwrap();
     emby_db::repo::tasks::set_schedule(&pool, &refresh_task.id, custom_triggers.clone(), next)
         .await
         .unwrap();

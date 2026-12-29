@@ -459,6 +459,87 @@ async fn builtin_reinitialization_never_overwrites_custom_schedule() -> anyhow::
         assert_eq!(task.triggers, triggers, "{key}");
         assert_eq!(task.next_run_at, next, "{key}");
     }
+    assert_corrupt_schedule_rejected_and_repairable(&service, &reloaded[0].id).await?;
+    Ok(())
+}
+
+async fn assert_corrupt_schedule_rejected_and_repairable(
+    service: &TaskService,
+    id: &str,
+) -> anyhow::Result<()> {
+    let broken =
+        json!([{"Type": "StartupTrigger"}, {"Type": "IntervalTrigger", "IntervalTicks": -10}]);
+    let previous = service.get(id).await?.context("missing task")?;
+    assert!(matches!(
+        service.update_triggers(id, broken.clone()).await,
+        Err(AppError::ValidationError(_))
+    ));
+    assert!(
+        !service
+            .update_triggers("missing-task", broken.clone())
+            .await?
+    );
+    let row = service
+        .get(id)
+        .await?
+        .context("missing task after invalid update")?;
+    assert_eq!(row.triggers, previous.triggers);
+    assert_eq!(row.next_run_at, previous.next_run_at);
+
+    let due = Utc::now().trunc_subsecs(6);
+    assert!(tasks::set_schedule(service.db(), id, broken.clone(), Some(due)).await?);
+    assert!(service.get(id).await.is_err());
+    assert!(service.list(None, None).await.is_err());
+    assert!(
+        super::initialize_scheduled_tasks(service.db())
+            .await
+            .is_err()
+    );
+    let stored = tasks::get_by_id(service.db(), id)
+        .await?
+        .context("missing corrupted task")?;
+    assert_eq!(stored.triggers, broken);
+    assert_eq!(stored.next_run_at, Some(due));
+    assert!(service.update_triggers(id, json!([])).await?);
+    let repaired = service.get(id).await?.context("missing repaired task")?;
+    assert_eq!(repaired.triggers, json!([]));
+    assert_eq!(repaired.next_run_at, None);
+
+    assert_active_schedule_can_be_repaired(service, id, broken).await
+}
+
+async fn assert_active_schedule_can_be_repaired(
+    service: &TaskService,
+    id: &str,
+    broken: serde_json::Value,
+) -> anyhow::Result<()> {
+    let previous = service.get(id).await?.context("missing repaired task")?;
+    let tasks::StartTaskRunResult::Started(run) =
+        tasks::start_returning_run(service.db(), id).await?
+    else {
+        anyhow::bail!("repaired task did not start");
+    };
+    assert!(tasks::set_schedule(service.db(), id, broken, None).await?);
+    assert!(
+        super::finish_by_key(service.db(), &run.key, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        super::initialize_scheduled_tasks(service.db())
+            .await
+            .is_err()
+    );
+    let active = tasks::get_by_id(service.db(), id)
+        .await?
+        .context("missing active task")?;
+    assert_eq!(active.state, "Running");
+    assert_eq!(active.started_at, Some(run.started_at));
+    assert_eq!(active.last_execution_result, previous.last_execution_result);
+    assert!(service.update_triggers(id, json!([])).await?);
+    super::finish_by_key(service.db(), &run.key, None)
+        .await?
+        .context("repaired run did not finish")?;
     Ok(())
 }
 
@@ -2390,6 +2471,7 @@ async fn completion_recomputes_next_run_from_trigger_changed_while_running() -> 
         assert_eq!(result["StartTimeUtc"], json!(started));
         let end: DateTime<Utc> = serde_json::from_value(result["EndTimeUtc"].clone())?;
         let expected = super::next_run_after(&updated, end)
+            .map_err(anyhow::Error::msg)?
             .context("missing next run for the updated schedule")?
             .trunc_subsecs(6);
         let row = idle_task(&service, &id).await?;
@@ -2742,7 +2824,7 @@ async fn lost_terminal_commit_ack_still_wakes_scheduler_without_duplicate_webhoo
     for exhaust_immediate in [false, true] {
         let (state, service, commands, events) = supervisor_test_state().await?;
         let hourly = json!([{"Type": "IntervalTrigger", "IntervalTicks": 36_000_000_000_i64}]);
-        let next = super::next_run_after(&hourly, Utc::now());
+        let next = super::next_run_after(&hourly, Utc::now()).map_err(anyhow::Error::msg)?;
         assert!(tasks::set_schedule(service.db(), id, hourly, next).await?);
 
         let retry_gate = if exhaust_immediate {

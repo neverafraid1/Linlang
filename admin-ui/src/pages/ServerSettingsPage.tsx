@@ -496,7 +496,7 @@ export default function ServerSettingsPage() {
   async function restoreBackup(name: string) {
     const ok = await confirm({
       title: '恢复备份',
-      description: '将覆盖数据库、配置和图片，媒体文件不受影响，完成后自动重启。',
+      description: '将覆盖数据库、配置、缓存和图片。备份中如有托管字幕或自定义字体，也会覆盖对应目录。媒体文件不受影响，完成后自动重启。',
       confirmLabel: '开始恢复',
       danger: true,
     })
@@ -977,7 +977,7 @@ export default function ServerSettingsPage() {
                 }
               >
                 <p className="mb-4 text-xs text-ink-muted">
-                  备份包含数据库、配置和持久化图片，不含媒体文件与缓存。
+                  备份包含数据库、配置、缓存、图片、托管字幕和自定义字体，不含媒体库中的视频文件。
                 </p>
                 <div className="flex flex-wrap gap-2">
                   <Button

@@ -177,7 +177,8 @@ pub async fn sync_catch_up_default_trigger_tx(
     } else {
         (managed, no_triggers())
     };
-    let next_run_at = triggers::next_run_after(&replacement, Utc::now());
+    let next_run_at =
+        triggers::next_run_after(&replacement, Utc::now()).map_err(AppError::InternalError)?;
     emby_db::repo::tasks::replace_matching_schedule_tx(
         tx,
         REFRESH_RECENT_EPISODES_TASK_ID,

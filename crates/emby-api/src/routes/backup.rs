@@ -16,8 +16,8 @@ use tokio_util::io::ReaderStream;
 
 use crate::error::{ApiError, ApiResult};
 use emby_app::{
+    AppError, AppResult,
     backup::{self, BackupContext},
-    temp_file::TempFileGuard,
 };
 use emby_dto::admin::{BackupListResponse, BackupStatus, UploadedBackup};
 
@@ -63,29 +63,22 @@ async fn upload_backup(
     request: Request,
 ) -> ApiResult<(StatusCode, Json<UploadedBackup>)> {
     require_admin(&auth)?;
-    let dir = backup::backups_dir(&state);
-    tokio::fs::create_dir_all(&dir).await?;
-    let name = backup::new_upload_name();
-    let final_path = dir.join(&name);
-    let temporary_path = dir.join(format!(".{name}.part"));
-    let mut temp_guard = TempFileGuard::new(temporary_path.clone());
-    let mut file = tokio::fs::File::create(&temporary_path).await?;
-    let size = receive_upload(request, &mut file).await?;
-    file.flush().await?;
-    drop(file);
-    backup::inspect_archive(&temporary_path).await?;
-    tokio::fs::rename(&temporary_path, &final_path).await?;
-    temp_guard.disarm();
-    Ok((StatusCode::CREATED, Json(UploadedBackup { name, size })))
+    let uploaded = backup::upload(state, move |mut file| async move {
+        let size = receive_upload(request, &mut file).await;
+        file.flush().await?;
+        size
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(uploaded)))
 }
 
-fn upload_error(error: impl std::fmt::Display) -> ApiError {
-    ApiError::ValidationError(format!("Cannot receive backup upload: {error}"))
+fn upload_error(error: impl std::fmt::Display) -> AppError {
+    AppError::ValidationError(format!("Cannot receive backup upload: {error}"))
 }
 
 // The admin client posts raw gzip. Multipart clients send the same bytes in
 // a single field. Both share the streaming size limit and server-generated name.
-async fn receive_upload(request: Request, file: &mut (impl AsyncWrite + Unpin)) -> ApiResult<u64> {
+async fn receive_upload(request: Request, file: &mut (impl AsyncWrite + Unpin)) -> AppResult<u64> {
     let multipart = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -114,13 +107,13 @@ async fn receive_upload(request: Request, file: &mut (impl AsyncWrite + Unpin)) 
 async fn write_upload<E: std::fmt::Display>(
     file: &mut (impl AsyncWrite + Unpin),
     mut stream: impl Stream<Item = Result<Bytes, E>> + Unpin,
-) -> ApiResult<u64> {
+) -> AppResult<u64> {
     let mut size = 0_u64;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(upload_error)?;
         size = size.saturating_add(chunk.len() as u64);
         if size > MAX_UPLOAD_BYTES {
-            return Err(ApiError::ValidationError(
+            return Err(AppError::ValidationError(
                 "Backup upload exceeds the 100 GiB limit".into(),
             ));
         }
@@ -135,13 +128,7 @@ async fn download_backup(
     AxumPath(name): AxumPath<String>,
 ) -> ApiResult<Response> {
     require_admin(&auth)?;
-    let path = backup::backup_path(&state, &name)?;
-    let file = tokio::fs::File::open(&path)
-        .await
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => ApiError::NotFound("Backup not found".into()),
-            _ => ApiError::IoError(error),
-        })?;
+    let file = backup::open_backup(&state, &name).await?;
     let size = file.metadata().await?.len();
     let mut response = Response::new(Body::from_stream(ReaderStream::with_capacity(
         file,
@@ -229,9 +216,14 @@ mod tests {
             "Database pool must not close when supervision is absent"
         );
 
-        let (ctrl_tx, _ctrl_rx) = watch::channel(ServerControl::None);
+        let (ctrl_tx, ctrl_rx) = watch::channel(ServerControl::None);
         let supervised_state = app.backups(Default::default(), Some(ctrl_tx));
         assert!(ensure_restore_control_available(&supervised_state).is_ok());
+        drop(ctrl_rx);
+        assert!(matches!(
+            ensure_restore_control_available(&supervised_state),
+            Err(ApiError::ServiceUnavailable(_))
+        ));
         pool.close().await;
     }
 }

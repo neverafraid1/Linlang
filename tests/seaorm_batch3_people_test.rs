@@ -412,6 +412,33 @@ async fn check_reads(pool: PgPool) -> Result<()> {
     assert_eq!(keys(&page), ["alice-1", "alice-2", "beta"]);
     check_count_plan(&pool, libraries).await?;
 
+    // Both identities with the same name count, including beyond the last page.
+    for (start, limit, counted, expected) in [
+        (0, 1, true, vec!["alice-1"]),
+        (1, 1, true, vec!["alice-2"]),
+        (2, 1, true, vec![]),
+        (0, 0, true, vec![]),
+        (0, 1, false, vec!["alice-1"]),
+    ] {
+        let (page, total) = people::people_page(
+            &pool,
+            libraries,
+            unrestricted,
+            None,
+            Some("Alice"),
+            false,
+            false,
+            false,
+            false,
+            start,
+            limit,
+            counted,
+        )
+        .await?;
+        assert_eq!(keys(&page), expected);
+        assert_eq!(total, if counted { 2 } else { 0 });
+    }
+
     let mut adult = empty_media_insert("Restricted".into(), "Movie", b);
     adult.path = Some("/media/c.mkv".into());
     adult.official_rating = Some("R".into());

@@ -320,6 +320,15 @@ pub async fn get_library_root_entity_counts(
         .collect())
 }
 
+// Both direct episodes and season children use media_entities_tv_idx. Filtering
+// the view's computed series_id instead requires resolving every episode first.
+const EPISODE_PARENTS: &str = "
+    SELECT series.id AS id
+    UNION ALL
+    SELECT season.id FROM media_entities season
+    WHERE season.tv_parent_id = series.id AND season.type = 'Season'
+";
+
 /// Emby's Next Up feed for a single explicitly selected series: returns every
 /// regular episode after the most recently played regular episode.
 #[allow(clippy::too_many_arguments)]
@@ -385,7 +394,14 @@ pub async fn get_next_up_for_series_projected(
     );
     let series_cte = format!(
         r#"
-        WITH latest_watched AS (
+        WITH episode_parents AS (
+            SELECT parent.id
+            FROM media_versions selected
+            JOIN media_entities series ON series.id = selected.entity_id
+            CROSS JOIN LATERAL ({EPISODE_PARENTS}) parent
+            WHERE selected.id = $2 AND series.primary_version_id = selected.id
+              AND series.type = 'Series'
+        ), latest_watched AS (
             SELECT
                 COALESCE(media_items.parent_index_number, 0) AS watched_season,
                 COALESCE(media_items.index_number, 0) AS watched_episode
@@ -394,7 +410,7 @@ pub async fn get_next_up_for_series_projected(
               ON uid.content_id = media_items.content_id
              AND uid.user_id = $1
             WHERE media_items.type = 'Episode'
-              AND media_items.series_id = $2
+              AND media_items.tv_parent_id IN (SELECT id FROM episode_parents)
               AND media_items.primary_version_id IS NOT NULL
               AND media_items.library_id = ANY($3)
               AND {watched_tag_filter}
@@ -415,7 +431,7 @@ pub async fn get_next_up_for_series_projected(
         JOIN media_versions version ON version.id = media_items.primary_version_id
         CROSS JOIN latest_watched watched
         WHERE media_items.type = 'Episode'
-          AND media_items.series_id = $2
+          AND media_items.tv_parent_id IN (SELECT id FROM episode_parents)
           AND media_items.primary_version_id IS NOT NULL
           AND version.library_id = ANY($3)
           AND media_items.parent_index_number > 0
@@ -556,15 +572,12 @@ pub async fn get_next_up_global_scoped_projected(
         WITH latest_watched AS (
             SELECT DISTINCT ON (series_entity.content_id)
                 series_entity.content_id AS series_key,
-                series_entity.content_id AS series_udk,
-                m.series_id AS watched_series_id,
                 COALESCE(m.parent_index_number, 0) AS watched_season,
                 COALESCE(m.index_number, 0) AS watched_episode,
                 uid.last_played_date
             FROM user_item_data uid
             JOIN catalog_entries m ON m.content_id = uid.content_id
-            LEFT JOIN media_versions series_version ON series_version.id = m.series_id
-            LEFT JOIN catalog_entries series_entity ON series_entity.id = series_version.entity_id
+            JOIN media_entities series_entity ON series_entity.id = m.series_entity_id
             WHERE uid.user_id = $1
               AND uid.played = TRUE
               AND uid.last_played_date IS NOT NULL
@@ -582,28 +595,14 @@ pub async fn get_next_up_global_scoped_projected(
                      m.primary_version_id ASC
         ),
         matched_series AS (
-            SELECT
-                latest_watched.series_key,
-                sv.id AS series_id,
-                latest_watched.watched_season,
-                latest_watched.watched_episode,
-                latest_watched.last_played_date
+            SELECT latest_watched.*, parent.id AS episode_parent_id
             FROM latest_watched
-            JOIN catalog_entries se
-              ON se.content_id = latest_watched.series_udk
-             AND se.type = 'Series'
-            JOIN media_versions sv ON sv.entity_id = se.id
-            WHERE latest_watched.series_udk IS NOT NULL
-              AND ($3::bigint[] IS NULL OR sv.id = ANY($3))
-            UNION
-            SELECT
-                latest_watched.series_key,
-                latest_watched.watched_series_id AS series_id,
-                latest_watched.watched_season,
-                latest_watched.watched_episode,
-                latest_watched.last_played_date
-            FROM latest_watched
-            WHERE ($3::bigint[] IS NULL OR latest_watched.watched_series_id = ANY($3))
+            JOIN media_entities series ON series.content_id = latest_watched.series_key
+            CROSS JOIN LATERAL ({EPISODE_PARENTS}) parent
+            WHERE series.type = 'Series'
+              AND series.primary_version_id IS NOT NULL
+              AND series.library_id = ANY($2)
+              AND ($3::bigint[] IS NULL OR series.primary_version_id = ANY($3))
         ),
         candidates AS (
             SELECT DISTINCT ON (matched_series.series_key)
@@ -612,7 +611,7 @@ pub async fn get_next_up_global_scoped_projected(
                 matched_series.last_played_date
             FROM matched_series
             JOIN catalog_entries m
-              ON m.series_id = matched_series.series_id
+              ON m.tv_parent_id = matched_series.episode_parent_id
              AND m.type = 'Episode'
             WHERE m.primary_version_id IS NOT NULL
               AND m.library_id = ANY($2)

@@ -350,7 +350,29 @@ pub async fn people_page(
             mixed && favorite.is_none(),
         );
         page.limit(limit as u64).offset(start as u64);
-        person_rows(&db, page).await?
+        // A search count would repeat both text matching and the per-person
+        // visibility check. Count the same snapshot before applying pagination.
+        if include_total_count && term.is_some() {
+            #[derive(FromQueryResult)]
+            struct CountedPerson {
+                #[sea_orm(nested)]
+                person: PersonQueryRow,
+                total: i64,
+            }
+            apply_person_projection(&mut page, Alias::new("person"));
+            page.expr_as(Expr::cust("COUNT(*) OVER ()"), "total");
+            let rows = fetch_rows::<CountedPerson>(&db, &page).await?;
+            if let Some(total) = rows.first().map(|row| row.total) {
+                return Ok((
+                    rows.into_iter().map(|row| row.person.into()).collect(),
+                    total,
+                ));
+            }
+            // An empty offset has no window row. Reuse the same scoped count below.
+            Vec::new()
+        } else {
+            person_rows(&db, page).await?
+        }
     };
     let total = if !include_total_count {
         0

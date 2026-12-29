@@ -580,6 +580,18 @@ async fn hierarchy_tv_folder_counts_policy_isolation_and_next_up_lite_projection
         }
         if lite {
             assert_lite_next_up_sql(&pool).await?;
+            // Keep the watched episode under its season, but attach the next
+            // one directly to the series for the full-projection iteration.
+            let moved = sqlx::query(
+                "UPDATE media_entities SET tv_parent_type = 'Series',
+                 tv_parent_id = (SELECT entity_id FROM media_versions WHERE id = $1),
+                 observed_season_number = 1 WHERE primary_version_id = $2",
+            )
+            .bind(a.series)
+            .bind(a.episodes[1])
+            .execute(&pool)
+            .await?;
+            assert_eq!(moved.rows_affected(), 1);
         }
     }
     Ok(())

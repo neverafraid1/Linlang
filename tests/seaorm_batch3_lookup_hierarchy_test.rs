@@ -528,7 +528,8 @@ async fn hierarchy_tv_folder_counts_policy_isolation_and_next_up_lite_projection
     let b = insert_show(&pool, library).await?;
     let series = [a.series, b.series];
     let seasons = [a.season, b.season];
-    playstate::mark_played(&pool, user, a.episodes[0], Utc::now()).await?;
+    let watched_at = Utc::now();
+    playstate::mark_played(&pool, user, a.episodes[0], watched_at).await?;
     let tags = [" BLOCKEDTAGS ".to_owned()];
     assert_visible_series_rules(&pool, library, &tags).await?;
     let policy = VisibilityPolicy {
@@ -697,6 +698,36 @@ async fn hierarchy_tv_folder_counts_policy_isolation_and_next_up_lite_projection
             assert_eq!(visible[&a.series].series_episode_count, 3);
         }
     }
+    // After the viewer's rating limit changes, the newer R-rated episode
+    // must not move the cursor past the still-visible second episode.
+    playstate::mark_played(
+        &pool,
+        user,
+        a.episodes[2],
+        watched_at + chrono::Duration::hours(1),
+    )
+    .await?;
+    for (rating, expected) in [(None, None), (Some(5), Some(a.episodes[1]))] {
+        let single = items::get_next_up_for_series(
+            &pool,
+            user,
+            a.series,
+            &[library],
+            None,
+            false,
+            rating,
+            0,
+            10,
+            true,
+        )
+        .await?;
+        let global =
+            items::get_next_up_global(&pool, user, &[library], None, false, rating, 0, 10).await?;
+        for (page, total) in [single, global] {
+            assert_eq!(page.first().map(|row| row.id), expected);
+            assert_eq!(total, i32::from(expected.is_some()));
+        }
+    }
     Ok(())
 }
 
@@ -708,7 +739,20 @@ async fn assert_lite_next_up_sql(pool: &PgPool) -> Result<()> {
     .fetch_all(pool)
     .await?;
     assert_eq!(statements.len(), 4);
+    let mut global_plans = 0;
     for statement in statements {
+        if statement.contains("paged_candidates") {
+            let plan = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN (GENERIC_PLAN, COSTS OFF) {statement}"
+            )))
+            .fetch_all(pool)
+            .await?;
+            assert!(
+                plan.iter()
+                    .any(|row| row.get::<&str, _>(0).contains("CTE Scan on matched_series"))
+            );
+            global_plans += 1;
+        }
         // Policy predicates still need tags. Inspect only the outer SELECT list.
         let sql = statement.replace('"', "");
         let projection = sql
@@ -734,5 +778,6 @@ async fn assert_lite_next_up_sql(pool: &PgPool) -> Result<()> {
             assert!(!projection.contains(&format!(".{column}")), "{projection}");
         }
     }
+    assert_eq!(global_plans, 2);
     Ok(())
 }

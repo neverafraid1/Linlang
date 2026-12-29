@@ -133,7 +133,7 @@ pub(crate) fn excluded_tags_sql(alias: &str, tags_param: &str) -> String {
 /// PostgreSQL generic prepared plans can statically prove the partial GIN
 /// predicate (`jsonb_typeof(tags) = 'array' AND tags <> '[]'::jsonb`) for
 /// inclusive policies while keeping positional parameter bindings unchanged.
-pub(crate) fn tag_policy_filter_sql(
+fn tag_policy_filter_sql(
     alias: &str,
     tags_param: &str,
     inclusive_param: &str,

@@ -17,10 +17,7 @@ use crate::{
     projections::media_item::{
         fetch_counted_media_items_from_statement, media_item_select_list_sql,
     },
-    repo::{
-        VisibilityPolicy, positional_policy_filter, seaorm_visibility_condition,
-        tag_policy_filter_sql,
-    },
+    repo::{VisibilityPolicy, positional_policy_filter, seaorm_visibility_condition},
 };
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, FromQueryResult, Statement, Value,
@@ -393,67 +390,18 @@ pub async fn get_next_up_for_series_projected(
     } else {
         "0::bigint"
     };
-    let (normalized_tags, candidate_policy_filter) =
+    let (normalized_tags, policy_filter) =
         positional_policy_filter("media_items", 4, policy_tags, policy_inclusive);
-    let watched_tag_filter = tag_policy_filter_sql(
-        "media_items",
-        "$5",
-        "$6",
-        normalized_tags.is_some(),
-        policy_inclusive,
-    );
-    let series_cte = format!(
-        r#"
-        WITH episode_parents AS (
-            SELECT parent_entity_id AS id FROM tv_folder_scope
-            WHERE folder_id = $2 AND folder_type = 'Series'
-        ), latest_watched AS (
-            SELECT
-                COALESCE(media_items.parent_index_number, 0) AS watched_season,
-                COALESCE(media_items.index_number, 0) AS watched_episode
-            FROM catalog_entries media_items
-            JOIN user_item_data uid
-              ON uid.content_id = media_items.content_id
-             AND uid.user_id = $1
-            WHERE media_items.type = 'Episode'
-              AND media_items.tv_parent_id IN (SELECT id FROM episode_parents)
-              AND media_items.primary_version_id IS NOT NULL
-              AND media_items.library_id = ANY($3)
-              AND {watched_tag_filter}
-              AND uid.played = TRUE
-              AND uid.last_played_date IS NOT NULL
-              AND media_items.parent_index_number > 0
-            ORDER BY uid.last_played_date DESC,
-                     COALESCE(media_items.parent_index_number, 0) ASC,
-                     COALESCE(media_items.index_number, 0) ASC,
-                     media_items.primary_version_id ASC
-            LIMIT 1
+    let series_query = |projection: &str| {
+        format!(
+            include_str!("next_up_series.sql"),
+            projection = projection,
+            policy_filter = policy_filter,
         )
-        "#
-    );
-    let series_from_where = format!(
-        r#"
-        FROM catalog_entries media_items
-        JOIN media_versions version ON version.id = media_items.primary_version_id
-        CROSS JOIN latest_watched watched
-        WHERE media_items.type = 'Episode'
-          AND media_items.tv_parent_id IN (SELECT id FROM episode_parents)
-          AND media_items.primary_version_id IS NOT NULL
-          AND version.library_id = ANY($3)
-          AND media_items.parent_index_number > 0
-          AND media_items.parent_index_number >= watched.watched_season
-          AND (
-              COALESCE(media_items.parent_index_number, 0),
-              COALESCE(media_items.index_number, 0)
-          ) > (watched.watched_season, watched.watched_episode)
-          AND {candidate_policy_filter}
-        "#
-    );
+    };
+    let rows = series_query(&format!("{count_sql} AS __total_count, {select_cols}"));
     let rows_sql = format!(
-        r#"
-        {series_cte}
-        SELECT {count_sql} AS __total_count, {select_cols}
-        {series_from_where}
+        r#"{rows}
         ORDER BY COALESCE(media_items.parent_index_number, 0) ASC,
                  COALESCE(media_items.index_number, 0) ASC,
                  media_items.sort_name ASC,
@@ -478,7 +426,7 @@ pub async fn get_next_up_for_series_projected(
         lite_projection,
     };
     page.fetch(&orm_db(pool), rows_sql, || {
-        format!("{series_cte} SELECT COUNT(*) AS total {series_from_where}")
+        series_query("COUNT(*) AS total")
     })
     .await
 }
@@ -569,70 +517,11 @@ pub async fn get_next_up_global_scoped_projected(
     if visible_library_ids.is_empty() || allowed_series_ids.is_some_and(|ids| ids.is_empty()) {
         return Ok((Vec::new(), 0));
     }
-    let (normalized_tags, candidate_policy_filter) =
+    let (normalized_tags, policy_filter) =
         positional_policy_filter("m", 4, policy_tags, policy_inclusive);
-    let watched_tag_filter =
-        tag_policy_filter_sql("m", "$5", "$6", normalized_tags.is_some(), policy_inclusive);
     let candidates_cte = format!(
-        r#"
-        WITH latest_watched AS (
-            SELECT DISTINCT ON (series_entity.content_id)
-                series_entity.content_id AS series_key,
-                COALESCE(m.parent_index_number, 0) AS watched_season,
-                COALESCE(m.index_number, 0) AS watched_episode,
-                uid.last_played_date
-            FROM user_item_data uid
-            JOIN catalog_entries m ON m.content_id = uid.content_id
-            JOIN media_entities series_entity ON series_entity.id = m.series_entity_id
-            WHERE uid.user_id = $1
-              AND uid.played = TRUE
-              AND uid.last_played_date IS NOT NULL
-              AND m.type = 'Episode'
-              AND m.series_id IS NOT NULL
-              AND ($3::bigint[] IS NULL OR m.series_id = ANY($3))
-              AND m.primary_version_id IS NOT NULL
-              AND m.library_id = ANY($2)
-              AND {watched_tag_filter}
-              AND m.parent_index_number > 0
-            ORDER BY series_entity.content_id,
-                     uid.last_played_date DESC,
-                     COALESCE(m.parent_index_number, 0) ASC,
-                     COALESCE(m.index_number, 0) ASC,
-                     m.primary_version_id ASC
-        ),
-        matched_series AS (
-            SELECT latest_watched.*, scope.parent_entity_id AS episode_parent_id
-            FROM latest_watched
-            JOIN tv_folder_scope scope ON scope.content_id = latest_watched.series_key
-            WHERE scope.folder_type = 'Series' AND scope.library_id = ANY($2)
-              AND ($3::bigint[] IS NULL OR scope.folder_id = ANY($3))
-        ),
-        candidates AS (
-            SELECT DISTINCT ON (matched_series.series_key)
-                m.primary_version_id AS item_id,
-                m.sort_name,
-                matched_series.last_played_date
-            FROM matched_series
-            JOIN catalog_entries m
-              ON m.tv_parent_id = matched_series.episode_parent_id
-             AND m.type = 'Episode'
-            WHERE m.primary_version_id IS NOT NULL
-              AND m.library_id = ANY($2)
-              AND m.parent_index_number > 0
-              AND m.parent_index_number >= matched_series.watched_season
-              AND (
-                  COALESCE(m.parent_index_number, 0),
-                  COALESCE(m.index_number, 0)
-              ) > (matched_series.watched_season, matched_series.watched_episode)
-              AND {candidate_policy_filter}
-            ORDER BY matched_series.series_key,
-                     COALESCE(m.parent_index_number, 0) ASC,
-                     COALESCE(m.index_number, 0) ASC,
-                     m.date_created ASC,
-                     m.sort_name ASC,
-                     m.primary_version_id ASC
-        )
-        "#,
+        include_str!("next_up_candidates.sql"),
+        policy_filter = policy_filter,
     );
     let safe_limit = limit.max(0);
     let safe_start = start_index.max(0);

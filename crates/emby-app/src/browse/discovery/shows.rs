@@ -86,10 +86,8 @@ pub async fn get_next_up(
     }
     let rating_limit = access.parental_rating_limit;
     let tag_policy = access.tag_visibility_policy.as_ref();
-    // Next Up performs a per-user watched-history aggregation twice (for the
-    // page and its total). The result is invalidated with that user's media
-    // cache whenever play state or visibility changes, so short shared Redis
-    // caching removes repeated home-screen polls without serving stale state.
+    // Cache repeated home-screen polls per user and scope. Play state and
+    // visibility changes invalidate the user's media cache.
     let cache_key = if state.media_cache.has_store() {
         let cache_key_data = serde_json::to_vec(&json!({
             "Query": &q,

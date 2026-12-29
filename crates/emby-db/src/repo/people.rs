@@ -36,11 +36,11 @@ use crate::{
         alias_col_eq_any, col_eq_any, fetch_all, fetch_optional_row, fetch_optional_value,
         fetch_rows, orm_db, orm_err,
     },
-    projections::person::{apply_person_projection, person_select_list_sql},
+    projections::person::apply_person_projection,
     repo::{
         PagedResult, SortKey, SortSpec, VisibilityPolicy, can_use_bigram_index,
         escape_like_substring, items::ItemQuery, normalize_policy_tags,
-        pagination::derived_total_from_page, positional_policy_filter, seaorm_visibility_condition,
+        pagination::derived_total_from_page, seaorm_visibility_condition,
         search_index::person_search_text, search_patterns,
     },
 };
@@ -67,6 +67,14 @@ query_result! {
 
     #[derive(FromQueryResult)]
     struct PersonQueryRow;
+}
+
+impl PersonRow {
+    pub(super) fn decode(row: &sea_orm::QueryResult) -> DbResult<Self> {
+        PersonQueryRow::from_query_result(row, "")
+            .map(Into::into)
+            .map_err(orm_err)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -166,7 +174,7 @@ fn visible_credit(
     Expr::exists(credit)
 }
 
-fn person_search(term: &str, chinese: bool) -> Condition {
+pub(super) fn person_search(term: &str, chinese: bool) -> Condition {
     let patterns: Vec<_> = search_patterns(term, chinese, escape_like_substring).collect();
     let use_bigrams = can_use_bigram_index(&patterns);
     let mut matches = Condition::any();
@@ -487,82 +495,6 @@ pub async fn get_by_name_in_libraries(
         Func::lower(person_col(Col::Name)).eq(Func::lower(Expr::val(name))),
     )
     .await
-}
-
-fn dedup_lower_person_names(names: &[String]) -> Vec<String> {
-    let mut seen = HashSet::with_capacity(names.len());
-    let mut lower_names = Vec::with_capacity(names.len());
-    for name in names {
-        let lowered = name.to_lowercase();
-        if !lowered.is_empty() && seen.insert(lowered.clone()) {
-            lower_names.push(lowered);
-        }
-    }
-    lower_names
-}
-
-/// Fetch one visible stored person for each requested display name. The
-/// identity-key tie break matches [`get_by_name_in_libraries`] while driving
-/// `people_name_ci_idx` + `credits_by_person` via
-/// `UNNEST` + `CROSS JOIN LATERAL` so PostgreSQL 19 probes one B-tree entry per
-/// name instead of overestimating `LOWER(name) = ANY($1)` into a parallel full
-/// scan of `person_credits` and `media_entities`.
-pub async fn get_by_names_in_libraries(
-    pool: &PgPool,
-    names: &[String],
-    library_ids: &[i64],
-    policy: VisibilityPolicy<'_>,
-) -> DbResult<Vec<PersonRow>> {
-    if names.is_empty() || library_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let lower_names = dedup_lower_person_names(names);
-    if lower_names.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let person_cols = person_select_list_sql("person");
-    let inner_cols = person_select_list_sql("p");
-    let mut params = vec![lower_names.into(), library_ids.to_vec().into()];
-    let filter = if has_entity_policy(policy) {
-        let (tags, predicate) = positional_policy_filter(
-            "entity",
-            3,
-            policy.blocked_tags,
-            policy.tag_blocking_mode_inclusive,
-        );
-        params.extend([
-            sea_orm::Value::from(policy.parental_rating_limit),
-            tags.into(),
-            policy.tag_blocking_mode_inclusive.into(),
-        ]);
-        format!("AND {predicate}")
-    } else {
-        String::new()
-    };
-    let sql = format!(
-        r#"SELECT {person_cols}
-             FROM UNNEST($1::text[]) WITH ORDINALITY AS req(lower_name, ord)
-             CROSS JOIN LATERAL (
-                 SELECT {inner_cols}
-                   FROM person_profiles AS p
-                  WHERE LOWER(p.name) = req.lower_name
-                    AND EXISTS (
-                        SELECT 1
-                          FROM person_credits AS credit
-                          JOIN media_entities AS entity ON entity.id=credit.entity_id
-                         WHERE credit.person_id = p.id AND entity.primary_version_id IS NOT NULL
-                           AND entity.library_id = ANY($2)
-                           {filter}
-                    )
-                  ORDER BY p.identity_key ASC
-                  LIMIT 1
-             ) AS person
-            ORDER BY req.ord"#
-    );
-    // arch-guard: allow-raw-sql(PG19 UNNEST WITH ORDINALITY and LATERAL top-one indexed name probes)
-    let stmt = Statement::from_sql_and_values(DbBackend::Postgres, sql, params);
-    fetch_person_rows_from_statement(&orm_db(pool), stmt).await
 }
 
 query_result! {
@@ -1064,28 +996,6 @@ pub async fn set_local_image_by_id(
 /// returning any previously stored local file path for post-commit cleanup.
 pub async fn clear_local_image_by_id(pool: &PgPool, person_id: i64) -> DbResult<Option<String>> {
     set_local_image_by_column(&orm_db(pool), Col::Id.eq(person_id), None).await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::dedup_lower_person_names;
-
-    #[test]
-    fn dedup_lower_person_names_preserves_order_and_drops_duplicates() {
-        let names = vec![
-            "Tom Cruise".to_string(),
-            "Alice".to_string(),
-            "tom cruise".to_string(),
-            String::new(),
-            "Édith Piaf".to_string(),
-            "édith piaf".to_string(),
-            "ALICE".to_string(),
-        ];
-        assert_eq!(
-            dedup_lower_person_names(&names),
-            vec!["tom cruise", "alice", "édith piaf"]
-        );
-    }
 }
 
 #[cfg(test)]

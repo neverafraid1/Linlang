@@ -41,7 +41,7 @@ pub async fn get_movie_recommendations(
             AppError::InternalError(format!("Cannot encode recommendations cache key: {error}"))
         })?;
         format!(
-            "movie-recommendations:{user_id}:rating={rating_limit:?}:query={}:libraries={}",
+            "movie-recommendations:v2:{user_id}:rating={rating_limit:?}:query={}:libraries={}",
             hex::encode(sha2::Sha256::digest(query_bytes)),
             crate::browse::hash_sorted_id_list(&access.visible_library_ids),
         )
@@ -61,18 +61,11 @@ pub async fn get_movie_recommendations(
                 }
 
                 const MAX_CANDIDATE_PEOPLE: usize = 60;
-                let mut candidate_people: Vec<(RecommendationPerson, i64)> = Vec::new();
+                let mut candidate_people = Vec::new();
                 let mut seen_people = std::collections::HashSet::new();
                 'collect_people: for source in &source_rows {
-                    for person in recommendation_people(source) {
-                        let dedupe_key = person
-                            .id
-                            .as_deref()
-                            .map(|id| format!("id:{id}"))
-                            .unwrap_or_else(|| {
-                                format!("name:{}", person.name.to_ascii_lowercase())
-                            });
-                        if !seen_people.insert(dedupe_key) {
+                    for person in recommendation_people(&source.people)? {
+                        if !seen_people.insert(person.id) {
                             continue;
                         }
                         candidate_people.push((person, source.id));
@@ -84,21 +77,15 @@ pub async fn get_movie_recommendations(
 
                 let mut categories = Vec::new();
                 if !candidate_people.is_empty() {
-                    let mut batch_ids = Vec::new();
-                    let mut batch_names = Vec::new();
-                    for (person, _) in &candidate_people {
-                        if let Some(id) = person.id.as_deref() {
-                            batch_ids.push(id.to_string());
-                        } else {
-                            batch_names.push(person.name.clone());
-                        }
-                    }
+                    let batch_ids = candidate_people
+                        .iter()
+                        .map(|(person, _)| person.id.to_string())
+                        .collect();
                     let batch_limit = (i64::from(category_limit) * item_limit * 4).clamp(100, 600);
                     let mut batch_query = ItemQuery {
                         item_type: Some("Movie".into()),
                         collapse_media_versions: true,
-                        person_ids: (!batch_ids.is_empty()).then_some(batch_ids),
-                        person_names: (!batch_names.is_empty()).then_some(batch_names),
+                        person_ids: Some(batch_ids),
                         person_types: Some(vec!["Actor".into(), "Director".into()]),
                         sort_by: Some("CommunityRating".into()),
                         sort_order: Some("Descending".into()),
@@ -112,15 +99,21 @@ pub async fn get_movie_recommendations(
                             .await?
                             .items;
 
+                    let movies = candidate_movies
+                        .iter()
+                        .map(|movie| Ok((movie, recommendation_people(&movie.people)?)))
+                        .collect::<AppResult<Vec<_>>>()?;
                     for (person, source_id) in candidate_people {
-                        let rows: Vec<MediaItemRow> = candidate_movies
+                        let rows: Vec<MediaItemRow> = movies
                             .iter()
-                            .filter(|row| {
-                                row.id != source_id
-                                    && row_matches_recommendation_person(row, &person)
+                            .filter(|(movie, cast)| {
+                                movie.id != source_id
+                                    && cast.iter().any(|credit| {
+                                        credit.id == person.id && credit.kind == person.kind
+                                    })
                             })
                             .take(item_limit as usize)
-                            .cloned()
+                            .map(|(movie, _)| (*movie).clone())
                             .collect();
                         if rows.is_empty() {
                             continue;
@@ -131,7 +124,7 @@ pub async fn get_movie_recommendations(
                         }
                         .finalize_rows(&state, rows, user_id, None, &access, None)
                         .await?;
-                        let recommendation_type = if person.kind.eq_ignore_ascii_case("Director") {
+                        let recommendation_type = if person.kind == "Director" {
                             "HasDirectorFromRecentlyPlayed"
                         } else {
                             "HasActorFromRecentlyPlayed"
@@ -139,7 +132,7 @@ pub async fn get_movie_recommendations(
                         categories.push(json!({
                             "RecommendationType": recommendation_type,
                             "BaselineItemName": person.name,
-                            "CategoryId": recommendation_category_id(&person),
+                            "CategoryId": person.id,
                             "Items": items,
                         }));
                         if categories.len() >= category_limit as usize {
@@ -154,11 +147,10 @@ pub async fn get_movie_recommendations(
     Ok(value)
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct RecommendationPerson {
-    pub(super) id: Option<String>,
-    pub(super) name: String,
-    pub(super) kind: String,
+struct RecommendationPerson<'a> {
+    id: i64,
+    name: &'a str,
+    kind: &'static str,
 }
 
 // Enough recent source titles to form several actor/director categories while
@@ -246,58 +238,54 @@ async fn recommendation_fallback_rows(
         .items)
 }
 
-fn recommendation_people(row: &emby_db::models::MediaItemRow) -> Vec<RecommendationPerson> {
-    row.people
+// catalog_entries exposes people.id as PublicId. Id is an opaque identity key
+// and may itself look numeric. The credited name is only a display label.
+fn recommendation_people(people: &Value) -> AppResult<Vec<RecommendationPerson<'_>>> {
+    let credits = people
         .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|value| {
-            let name = value.get("Name")?.as_str()?.trim();
-            let kind = value.get("Type").and_then(Value::as_str).unwrap_or("Actor");
-            (kind.eq_ignore_ascii_case("Actor") || kind.eq_ignore_ascii_case("Director")).then(
-                || RecommendationPerson {
-                    id: value
-                        .get("Id")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                    name: name.to_owned(),
-                    kind: kind.to_owned(),
-                },
-            )
-        })
-        .collect()
+        .ok_or_else(|| AppError::InternalError("Invalid movie credits".into()))?;
+    let mut people = Vec::new();
+    for credit in credits {
+        let kind = match credit["Type"].as_str() {
+            Some(kind) if kind.eq_ignore_ascii_case("Actor") => "Actor",
+            Some(kind) if kind.eq_ignore_ascii_case("Director") => "Director",
+            _ => continue,
+        };
+        let id = credit["PublicId"]
+            .as_str()
+            .and_then(parse_media_id)
+            .ok_or_else(|| {
+                AppError::InternalError("Missing or invalid movie credit PublicId".into())
+            })?;
+        let name = credit["Name"]
+            .as_str()
+            .ok_or_else(|| AppError::InternalError("Missing movie credit name".into()))?;
+        people.push(RecommendationPerson {
+            id,
+            name: name.trim(),
+            kind,
+        });
+    }
+    Ok(people)
 }
 
-fn row_matches_recommendation_person(
-    row: &emby_db::models::MediaItemRow,
-    person: &RecommendationPerson,
-) -> bool {
-    row.people.as_array().into_iter().flatten().any(|value| {
-        let kind = value.get("Type").and_then(Value::as_str).unwrap_or("Actor");
-        if !kind.eq_ignore_ascii_case(&person.kind) {
-            return false;
-        }
-        if let Some(expected_id) = person.id.as_deref()
-            && value
-                .get("Id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| id == expected_id)
-        {
-            return true;
-        }
-        value
-            .get("Name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .is_some_and(|name| name.eq_ignore_ascii_case(&person.name))
-    })
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub(super) fn recommendation_category_id(person: &RecommendationPerson) -> i64 {
-    person
-        .id
-        .as_deref()
-        .and_then(|id| id.parse::<i64>().ok())
-        .filter(|id| *id > 0)
-        .unwrap_or_else(|| stable_numeric_id(&person.name))
+    #[test]
+    fn same_name_and_numeric_identity_keys_do_not_override_public_ids() {
+        let credits = json!([
+            {"Id":"42","PublicId":"17","Name":"Alex","Type":"Actor"},
+            {"Id":"tmdb:17","PublicId":"42","Name":"Alex","Type":"Actor"},
+        ]);
+        let people = recommendation_people(&credits).unwrap();
+        assert_eq!(people.iter().map(|p| p.id).collect::<Vec<_>>(), [17, 42]);
+    }
+
+    #[test]
+    fn missing_public_id_cannot_turn_into_a_name_match() {
+        let credits = json!([{"Id":"42","Name":"Alex","Type":"Director"}]);
+        assert!(recommendation_people(&credits).is_err());
+    }
 }

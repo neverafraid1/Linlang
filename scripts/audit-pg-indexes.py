@@ -628,23 +628,35 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="taxonomy_people_search",
         source_file="crates/emby-db/src/repo/taxonomy.rs",
-        sql_anchor="linlang_search_bigrams(person.search_text)",
-        sql="""
-            WITH matched_people AS (
-                SELECT person.id,person.name
+        sql_anchor="WITH distinct_people AS MATERIALIZED",
+        sql=r"""
+            WITH distinct_people AS MATERIALIZED (
+                SELECT DISTINCT ON (LOWER(BTRIM(person.name)) COLLATE "C")
+                       person.id, BTRIM(person.name) AS taxonomy_name, person.identity_key
                 FROM people person
-                WHERE person.search_text <> ''
+                WHERE EXISTS (
+                    SELECT 1 FROM person_credits credit
+                    JOIN catalog_entries e ON e.id = credit.entity_id
+                    WHERE credit.person_id = person.id AND e.primary_version_id IS NOT NULL
+                      AND e.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
+                      AND e.type IN ('Movie', 'Series', 'Season', 'Episode', 'Video', 'Trailer')
+                )
+                  AND person.search_text <> ''
                   AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams('周星驰')
-                  AND person.search_text LIKE '%周星驰%' ESCAPE '\\'
+                  AND person.search_text LIKE '%周星驰%' ESCAPE '\'
+                ORDER BY LOWER(BTRIM(person.name)) COLLATE "C", person.identity_key
+            ), page AS MATERIALIZED (
+                SELECT id, identity_key,
+                       translate(taxonomy_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C" AS sort_key
+                FROM distinct_people
+                ORDER BY sort_key, identity_key
+                LIMIT 30
             )
-            SELECT BTRIM(mp.name)
-            FROM matched_people mp
-            JOIN person_credits credit
-              ON credit.person_id=mp.id
-            JOIN media_entities media_items ON media_items.id=credit.entity_id
-             AND media_items.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
-            WHERE media_items.type = ANY(ARRAY['Movie', 'Series']::text[])
-            LIMIT 30
+            SELECT totals.total, person.id, person.name, person.provider_ids
+            FROM (SELECT COUNT(*) AS total FROM distinct_people) totals
+            LEFT JOIN page ON TRUE
+            LEFT JOIN person_profiles person ON person.id = page.id
+            ORDER BY page.sort_key, page.identity_key
         """,
     ),
     CorpusEntry(
@@ -775,14 +787,17 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="person_credits_by_identity_and_library",
         source_file="crates/emby-db/src/repo/people.rs",
-        sql_anchor="WHERE credit.person_id = p.id",
+        sql_anchor="person_col(Col::IdentityKey).eq(identity_key)",
         sql="""
-            SELECT credit.entity_id
-            FROM person_credits AS credit
-            JOIN media_entities e ON e.id=credit.entity_id
-            WHERE credit.person_id=(SELECT id FROM people WHERE identity_key='{person_key}')
-              AND e.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
-            LIMIT 50
+            SELECT person.id, person.name
+            FROM person_profiles person
+            WHERE person.identity_key = '{person_key}' AND EXISTS (
+                SELECT 1 FROM person_credits credit
+                JOIN catalog_entries e ON e.id=credit.entity_id
+                WHERE credit.person_id=person.id AND e.primary_version_id IS NOT NULL
+                  AND e.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
+            )
+            LIMIT 1
         """,
     ),
     CorpusEntry(

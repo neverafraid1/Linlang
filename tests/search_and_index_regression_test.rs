@@ -402,8 +402,8 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
         "people search (chinese=false) must not cross-match Simplified onto Traditional"
     );
 
-    // Taxonomy `list_person_page` parity (verifies taxonomy.rs matched_people CTE)
-    let tax_on = emby_db::repo::taxonomy::list_person_page(
+    // Taxonomy search returns the matching profile and the scoped count together.
+    let tax_on = emby_db::repo::taxonomy::list_person_page_scoped(
         &pool,
         &["Movie"],
         &[lib_id],
@@ -413,6 +413,7 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
         None,
         None,
         false,
+        None,
         Some("zxc"),
         true,
         false,
@@ -423,11 +424,12 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
     .unwrap();
     assert!(
         tax_on
+            .items
             .iter()
-            .any(|(name, _)| name.as_deref() == Some(trad_actor_name.as_str())),
+            .any(|person| person.name == trad_actor_name),
         "taxonomy people search (chinese=true) should match pinyin zxc: {tax_on:?}"
     );
-    let tax_off = emby_db::repo::taxonomy::list_person_page(
+    let tax_off = emby_db::repo::taxonomy::list_person_page_scoped(
         &pool,
         &["Movie"],
         &[lib_id],
@@ -437,6 +439,7 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
         None,
         None,
         false,
+        None,
         Some("zxc"),
         false,
         false,
@@ -446,7 +449,7 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
     .await
     .unwrap();
     assert!(
-        tax_off.iter().all(|(name, _)| name.is_none()),
+        tax_off.items.is_empty() && tax_off.total_count == 0,
         "taxonomy people search (chinese=false) must not leak pinyin zxc: {tax_off:?}"
     );
 
@@ -594,7 +597,7 @@ async fn test_pg19_short_search_across_repositories() {
     }
 
     // list_values supplies the unfiltered, library-scoped names. The searchable
-    // people taxonomy uses list_person_page and its matched_people CTE.
+    // people taxonomy applies the same search before grouping display names.
     let mut values = taxonomy::list_values(
         &pool,
         taxonomy::TaxonomyKind::People,
@@ -663,7 +666,7 @@ async fn test_pg19_short_search_across_repositories() {
             })
             .collect();
         assert_eq!(filtered_values, expected, "taxonomy list_values {case}");
-        let rows = taxonomy::list_person_page(
+        let rows = taxonomy::list_person_page_scoped(
             &pool,
             &["Movie"],
             &[library_id],
@@ -673,6 +676,7 @@ async fn test_pg19_short_search_across_repositories() {
             None,
             None,
             false,
+            None,
             Some(term),
             chinese,
             false,
@@ -681,10 +685,8 @@ async fn test_pg19_short_search_across_repositories() {
         )
         .await
         .unwrap();
-        let names = sorted_names(rows.into_iter().filter_map(|(name, total)| {
-            assert_eq!(total, expected.len() as i64, "taxonomy {case}");
-            name
-        }));
+        assert_eq!(rows.total_count, expected.len() as i64, "taxonomy {case}");
+        let names = sorted_names(rows.items.into_iter().map(|row| row.name));
         assert_eq!(names, expected, "taxonomy {case}");
 
         let rows = collections::list_filtered(&pool, Some(term), chinese)
@@ -1594,14 +1596,13 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
         credit_index,
     );
 
-    // /Persons searches names via matched_people, then hydrates the visible
-    // records for that page. The unfiltered taxonomy has no identity predicate.
+    // /Persons resolves the page by scoped person IDs in one statement.
     let actor = "actor 1024";
     let pattern = format!("%{actor}%");
     let video_types: &[&str] = &["Movie", "Series", "Season", "Episode", "Video", "Trailer"];
     let person = check_page!(
         "/Persons search",
-        taxonomy::list_person_page(
+        taxonomy::list_person_page_scoped(
             &capture,
             video_types,
             &visible,
@@ -1611,6 +1612,7 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
             None,
             None,
             false,
+            None,
             Some(actor),
             false,
             false,
@@ -1618,15 +1620,8 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
             20,
         ),
         [
-            video_types,
             &visible,
-            None::<Vec<String>>,
-            None::<i64>,
-            true,
-            None::<i32>,
-            None::<Vec<String>>,
-            false,
-            None::<Vec<i64>>,
+            video_types,
             actor,
             &pattern,
             0_i64,
@@ -1638,31 +1633,27 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
     );
     // The totals CTE emits one row even when the page is empty.
     assert_eq!(person.get::<i64, _>("total"), 1);
-    assert_eq!(person.get::<String, _>("taxonomy_name"), "Actor 1024");
-    let names = vec![actor.to_string()];
-    let lower_names = vec![actor.to_lowercase()];
+    assert_eq!(person.get::<String, _>("name"), "Actor 1024");
+    let page_ids = vec![person.get::<i64, _>("id")];
     check_page!(
-        "/Persons visible records (unrestricted fast LATERAL)",
-        people::get_by_names_in_libraries(&capture, &names, &visible, VisibilityPolicy::default()),
-        [&lower_names, &visible],
+        "Visible records by person ID",
+        people::get_by_ids_in_libraries(&capture, &page_ids, &visible, VisibilityPolicy::default()),
+        [&visible, &page_ids],
         1,
         credit_index,
     );
-    check_page!(
-        "/Persons visible records (policy-filtered LATERAL)",
-        people::get_by_names_in_libraries(
-            &capture,
-            &names,
-            &visible,
-            VisibilityPolicy {
-                parental_rating_limit: Some(100),
-                ..VisibilityPolicy::default()
-            },
+    let restricted = check_page!(
+        "/Persons search with rating limit",
+        taxonomy::list_person_page_scoped(
+            &capture, video_types, &visible, None, None, true, Some(100), None, false,
+            None, Some(actor), false, false, 0, 20,
         ),
-        [&lower_names, &visible, Some(100_i32), None::<Vec<String>>, false],
+        [&visible, 100_i32, video_types, actor, &pattern, 0_i64, 20_i64],
         1,
         credit_index,
+        fetch_one,
     );
+    assert_eq!(restricted.get::<i64, _>("id"), page_ids[0]);
     let visible_people = check_page!(
         "Visible people page",
         people::list_page_in_libraries(

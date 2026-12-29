@@ -50,11 +50,6 @@ fn invalid_browse_user_id_matches_emby_plain_text_error() {
 }
 
 #[test]
-fn stable_numeric_id_uses_nonzero_fallback_for_zero_guid() {
-    assert_eq!(stable_numeric_id("00000000-0000-0000-0000-000000000000"), 1);
-}
-
-#[test]
 fn recommendation_limits_preserve_emby_parse_failures() {
     assert_eq!(parse_recommendation_limit(None).unwrap(), None);
     assert_eq!(parse_recommendation_limit(Some("0")).unwrap(), Some(0));
@@ -73,25 +68,6 @@ fn recommendation_parent_validation_accepts_emby_resource_id_forms() {
     assert!(validate_recommendation_parent_id("0").is_ok());
     let error = validate_recommendation_parent_id("not-an-item").unwrap_err();
     assert_eq!(error.to_string(), "Unrecognized Guid format.");
-}
-
-#[test]
-fn recommendation_category_id_prefers_numeric_person_id() {
-    let numeric = RecommendationPerson {
-        id: Some("1234".into()),
-        name: "Example Actor".into(),
-        kind: "Actor".into(),
-    };
-    let opaque = RecommendationPerson {
-        id: Some("tmdb:1234".into()),
-        name: "Example Actor".into(),
-        kind: "Actor".into(),
-    };
-    assert_eq!(recommendation_category_id(&numeric), 1234);
-    assert_eq!(
-        recommendation_category_id(&opaque),
-        stable_numeric_id("Example Actor")
-    );
 }
 
 #[test]

@@ -230,11 +230,22 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
     let mut series_1 = empty_media_insert(format!("SeriesOne_{suffix}"), "Series", lib_b);
     series_1.is_folder = true;
     series_1.path = Some(format!("/media/pf_{suffix}/series_one"));
+    // This Alice has no movie credit. Resolving the page by display name
+    // against both libraries would pick alice-1 and its unrelated user data.
+    let series_key = format!("pf-{suffix}-alice-series");
     series_1.people = json!([
         {"Id": key_delta, "Name": "Delta", "Type": "Actor"},
-        {"Id": key_alice_1, "Name": "Alice", "Type": "Actor"}
+        {"Id": series_key, "Name": "Alice", "Type": "Actor"}
     ]);
     items::insert(&pool, &series_1).await.unwrap();
+
+    let series_alice = people::get_by_identity(&pool, &series_key)
+        .await
+        .unwrap()
+        .unwrap();
+    people::set_favorite(&pool, user_id, series_alice.id, true)
+        .await
+        .unwrap();
 
     // Hidden library actor (sorts before Alice) must stay invisible and uncounted.
     let mut hidden_movie = empty_media_insert(format!("HiddenMovie_{suffix}"), "Movie", lib_hidden);
@@ -354,7 +365,45 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
     assert_eq!(series_only["TotalRecordCount"], 2);
     assert_eq!(response_names(&series_only), vec!["Alice", "Delta"]);
 
-    // 5. Direct repository fast-path and backwards-compatible list_person_page_scoped parity.
+    let alice_id = series_alice.id.to_string();
+    let searched_b = fetch_persons(&format!("&ParentId={lib_b}&SearchTerm=Alice&Limit=1")).await;
+    assert_eq!(searched_b["TotalRecordCount"], 1);
+    for page in [&parent_b, &series_only, &searched_b] {
+        assert_eq!(page["Items"][0]["Id"], alice_id, "{page}");
+        assert_eq!(page["Items"][0]["UserData"]["IsFavorite"], true);
+    }
+    for page in [&asc, &parent_a, &movies_only] {
+        assert_ne!(page["Items"][0]["Id"], alice_id);
+        assert_eq!(page["Items"][0]["UserData"]["IsFavorite"], false);
+    }
+    let detail = app
+        .client
+        .get(format!(
+            "{}/Persons/Alice?UserId={user_id}&ParentId={lib_b}",
+            app.base_url
+        ))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(detail["Id"], alice_id);
+    assert_eq!(detail["UserData"]["IsFavorite"], true);
+
+    for args in ["&Limit=0", "&StartIndex=1&Limit=1"] {
+        let empty = fetch_persons(&format!("&ParentId={lib_b}&SearchTerm=Alice{args}")).await;
+        assert_eq!(empty["TotalRecordCount"], 1);
+        assert!(response_names(&empty).is_empty());
+    }
+    let uncounted = fetch_persons("&IncludeItemTypes=Series&EnableTotalRecordCount=false").await;
+    assert_eq!(uncounted["TotalRecordCount"], 0);
+    assert_eq!(uncounted["Items"], series_only["Items"]);
+
+    // 5. Fast and scoped pages agree on the number of distinct names.
     let visible = [lib_a, lib_b];
     let fast_total = taxonomy::count_person_taxonomy_fast(&pool, &visible)
         .await
@@ -384,7 +433,8 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
     )
     .await
     .unwrap();
-    assert_eq!(scoped_empty_page, vec![(None, 5)]);
+    assert!(scoped_empty_page.items.is_empty());
+    assert_eq!(scoped_empty_page.total_count, 5);
 
     // 6. Refreshed localized people.name differing from person_credits.name must stay
     //    aligned across TotalRecordCount, Items, and GET /Persons/{name}.
@@ -434,6 +484,25 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
     );
     let detail_body: Value = detail_resp.json().await.unwrap();
     assert_eq!(detail_body["Name"], "Tom Cruise");
+
+    // A credit can still carry the old name after a profile refresh. It
+    // resolves to the same person even if the old name is no longer canonical.
+    let alias: Value = app
+        .client
+        .get(format!(
+            "{}/Persons/Charlie?UserId={user_id_2}&ParentId={lib_a}",
+            app.base_url
+        ))
+        .header("X-Emby-Token", &token_2)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alias["Id"], detail_body["Id"]);
 
     // Cleanup test fixtures.
     users::delete(&pool, user_id_2).await.unwrap();

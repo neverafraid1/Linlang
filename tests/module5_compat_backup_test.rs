@@ -285,16 +285,26 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
         }
     };
 
-    let movie_a1 = emby_db::repo::items::insert(
-        &pool,
-        &insert_movie(
-            lib_a,
-            format!("Movie A1 {suffix}"),
-            local_file.to_string_lossy().to_string(),
-        ),
-    )
-    .await
-    .unwrap();
+    // Two people with identical credited names share the source film.
+    // Their other films must stay in separate categories.
+    let other_key = format!("zz-other-{suffix}");
+    let mut source = insert_movie(
+        lib_a,
+        format!("Movie A1 {suffix}"),
+        local_file.to_string_lossy().to_string(),
+    );
+    source.people = json!([
+        {"Name":shared_actor, "Id": actor_id_str, "Type":"Actor"},
+        {"Name":shared_actor, "Id": other_key, "Type":"Actor"}
+    ]);
+    let movie_a1 = emby_db::repo::items::insert(&pool, &source).await.unwrap();
+    let mut other = insert_movie(
+        lib_a,
+        format!("Other {suffix}"),
+        format!("/tmp/m5-lib-a/other-{suffix}.mkv"),
+    );
+    other.people = json!([{"Name":shared_actor, "Id": other_key, "Type":"Actor"}]);
+    let other_movie = emby_db::repo::items::insert(&pool, &other).await.unwrap();
     let movie_a2 = emby_db::repo::items::insert(
         &pool,
         &insert_movie(
@@ -354,6 +364,21 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
         .unwrap();
     assert_eq!(rec_resp.status(), 200);
     let rec_body: Value = rec_resp.json().await.unwrap();
+    assert_eq!(rec_body.as_array().unwrap().len(), 2);
+    for (key, film) in [(&actor_id_str, movie_a2), (&other_key, other_movie)] {
+        let actor = emby_db::repo::people::get_by_identity(&pool, key)
+            .await
+            .unwrap()
+            .unwrap();
+        let category = rec_body
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|category| category["CategoryId"] == actor.id)
+            .unwrap_or_else(|| panic!("Missing person {} in {rec_body}", actor.id));
+        assert_eq!(category["Items"].as_array().unwrap().len(), 1);
+        assert_eq!(category["Items"][0]["Id"], film.to_string());
+    }
     let all_rec_ids: Vec<String> = rec_body
         .as_array()
         .unwrap()

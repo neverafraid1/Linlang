@@ -16,14 +16,16 @@ use crate::{
     entities::{
         media_entities::{Column as EntCol, Entity as MediaEntities},
         media_versions::{Column as VerCol, Entity as MediaVersions},
+        people::{Column as PersonCol, Entity as People},
+        person_credits::{Column as CreditCol, Entity as Credits},
         taxonomy_items::{Column as GenreCol, Entity as TaxonomyItems, Model as TaxonomyItem},
     },
     orm::{col_eq_any, orm_db, orm_err},
     projections::person::person_select_list_sql,
     repo::{
-        VisibilityPolicy, can_use_bigram_index, escape_like_substring, normalize_policy_tags,
-        parent_scope_sql, people::fetch_person_rows_from_statement, positional_policy_filter,
-        seaorm_visibility_condition, search_patterns,
+        PagedResult, VisibilityPolicy, normalize_policy_tags, parent_scope_sql,
+        people::{PersonRow, fetch_person_rows_from_statement, person_search},
+        positional_policy_filter, seaorm_visibility_condition,
     },
 };
 
@@ -249,6 +251,12 @@ pub async fn list_values_scoped(
     fetch_values(pool, stmt).await
 }
 
+pub struct VisibleTaxonomyValue {
+    pub name: String,
+    pub date_created: DateTime<Utc>,
+    pub person: Option<PersonRow>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn find_visible_value_scoped(
     pool: &PgPool,
@@ -263,7 +271,7 @@ pub async fn find_visible_value_scoped(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
     scoped_entity_ids: Option<&[i64]>,
-) -> DbResult<Option<(String, DateTime<Utc>)>> {
+) -> DbResult<Option<VisibleTaxonomyValue>> {
     let facets = FacetScope {
         visible_library_ids,
         include_item_types,
@@ -280,37 +288,36 @@ pub async fn find_visible_value_scoped(
     let (scope, mut values) = facets.video_sql(video_item_types);
     values.push(requested_name.into());
     let source_sql = match kind {
-        TaxonomyKind::People => format!(
-            r#"SELECT taxonomy_name, date_created
-              FROM (
-                  (SELECT BTRIM(credit.credited_name) AS taxonomy_name,
-                          media_items.date_created,
-                          media_items.sort_name,
-                          media_items.name,
-                          credit.sort_order
-                     FROM person_credits credit
-                     JOIN catalog_entries media_items ON media_items.id = credit.entity_id
-                    WHERE {scope}
-                      AND LOWER(credit.credited_name) = LOWER(BTRIM($10))
-                    ORDER BY media_items.date_created ASC, media_items.sort_name, media_items.name, credit.sort_order
-                    LIMIT 1)
-                  UNION ALL
-                  (SELECT BTRIM(matched_person.name) AS taxonomy_name,
-                          media_items.date_created,
-                          media_items.sort_name,
-                          media_items.name,
-                          credit.sort_order
-                     FROM people matched_person
-                     JOIN person_credits credit ON credit.person_id = matched_person.id
-                     JOIN catalog_entries media_items ON media_items.id = credit.entity_id
-                    WHERE LOWER(matched_person.name) = LOWER(BTRIM($10))
-                      AND {scope}
-                    ORDER BY media_items.date_created ASC, media_items.sort_name, media_items.name, credit.sort_order
-                    LIMIT 1)
-              ) AS matches
-             ORDER BY date_created ASC, sort_name, name, sort_order
-             LIMIT 1"#
-        ),
+        TaxonomyKind::People => {
+            // A canonical profile name wins over another person's credit alias.
+            // Break ties by the same identity key as the list, then take that
+            // person's earliest visible credit for the taxonomy date.
+            let person_cols = person_select_list_sql("person");
+            format!(
+                r#"WITH winner AS (
+                     (SELECT p.id, BTRIM(p.name) AS taxonomy_name,
+                             media_items.date_created AS source_created, false AS is_alias
+                        FROM people p
+                        JOIN person_credits credit ON credit.person_id = p.id
+                        JOIN catalog_entries media_items ON media_items.id = credit.entity_id
+                       WHERE LOWER(p.name) = LOWER(BTRIM($10)) AND {scope}
+                       ORDER BY p.identity_key, media_items.date_created
+                       LIMIT 1)
+                     UNION ALL
+                     (SELECT p.id, BTRIM(credit.credited_name) AS taxonomy_name,
+                             media_items.date_created AS source_created, true AS is_alias
+                        FROM person_credits credit
+                        JOIN people p ON p.id = credit.person_id
+                        JOIN catalog_entries media_items ON media_items.id = credit.entity_id
+                       WHERE LOWER(credit.credited_name) = LOWER(BTRIM($10)) AND {scope}
+                       ORDER BY p.identity_key, media_items.date_created
+                       LIMIT 1)
+                     ORDER BY is_alias LIMIT 1
+                   )
+                   SELECT winner.taxonomy_name, winner.source_created, {person_cols}
+                     FROM winner JOIN person_profiles person ON person.id = winner.id"#
+            )
+        }
         TaxonomyKind::Genres | TaxonomyKind::Studios => {
             let column = if matches!(kind, TaxonomyKind::Genres) {
                 "genres"
@@ -319,7 +326,7 @@ pub async fn find_visible_value_scoped(
             };
             let source = json_facet_source(column, &scope);
             format!(
-                r#"SELECT taxonomy_name, date_created
+                r#"SELECT taxonomy_name, date_created AS source_created
                      FROM ({source}) AS matches
                     WHERE LOWER(taxonomy_name) = LOWER($10)
                     ORDER BY date_created ASC, sort_name, name, ordinality
@@ -329,13 +336,16 @@ pub async fn find_visible_value_scoped(
     };
     // arch-guard: allow-raw-sql(Top-one UNION ALL probes for credit aliases or LATERAL JSONB with ordinality)
     let stmt = Statement::from_sql_and_values(DbBackend::Postgres, source_sql, values);
-    orm_db(pool)
-        .query_one_raw(stmt)
-        .await
-        .map_err(orm_err)?
-        .map(|row| row.try_get_many_by_index())
-        .transpose()
-        .map_err(orm_err)
+    let Some(row) = orm_db(pool).query_one_raw(stmt).await.map_err(orm_err)? else {
+        return Ok(None);
+    };
+    Ok(Some(VisibleTaxonomyValue {
+        name: row.try_get("", "taxonomy_name").map_err(orm_err)?,
+        date_created: row.try_get("", "source_created").map_err(orm_err)?,
+        person: matches!(kind, TaxonomyKind::People)
+            .then(|| PersonRow::decode(&row))
+            .transpose()?,
+    }))
 }
 
 pub async fn ensure_genre_rows(pool: &PgPool, names: &[String]) -> DbResult<Vec<GenreRow>> {
@@ -446,6 +456,28 @@ pub fn can_use_fast_person_taxonomy(
         && covers_all_video_item_types(video_item_types)
 }
 
+// Collapse display names only after filtering identities. The same winner
+// must supply the page's name, public ID, profile and user data in both directions.
+fn distinct_people_sql(candidates: &str) -> String {
+    format!(
+        r#"SELECT DISTINCT ON (LOWER(BTRIM(p.name)) COLLATE "C")
+                  p.id, BTRIM(p.name) AS taxonomy_name, p.identity_key
+             FROM ({candidates}) p
+            ORDER BY LOWER(BTRIM(p.name)) COLLATE "C", p.identity_key"#
+    )
+}
+
+fn person_page_sql(dir: &str, offset: usize) -> String {
+    let limit = offset + 1;
+    format!(
+        r#"SELECT id, taxonomy_name, identity_key,
+                  translate(taxonomy_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C" AS sort_key
+             FROM distinct_people
+            ORDER BY sort_key {dir}, identity_key {dir}
+            OFFSET ${offset} LIMIT ${limit}"#
+    )
+}
+
 enum PersonPageProjection {
     Names,
     Rows,
@@ -454,27 +486,18 @@ enum PersonPageProjection {
 impl PersonPageProjection {
     fn statement(self, library_ids: &[i64], descending: bool, start: i64, limit: i64) -> Statement {
         let dir = if descending { "DESC" } else { "ASC" };
-        let page = format!(
-            r#"SELECT id, taxonomy_name, identity_key,
-                      translate(taxonomy_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C" AS sort_key
-                 FROM (
-                    SELECT DISTINCT ON (LOWER(BTRIM(p.name)) COLLATE "C")
-                           p.id, BTRIM(p.name) AS taxonomy_name, p.identity_key
-                      FROM people p
-                     WHERE {VISIBLE_CREDIT}
-                     ORDER BY LOWER(BTRIM(p.name)) COLLATE "C", p.identity_key
-                 ) names
-                ORDER BY sort_key {dir}, identity_key {dir}
-                OFFSET $2 LIMIT $3"#
-        );
+        let distinct = distinct_people_sql(&format!(
+            "SELECT p.id, p.name, p.identity_key FROM people p WHERE {VISIBLE_CREDIT}"
+        ));
+        let page = person_page_sql(dir, 2);
         let sql = match self {
             Self::Names => format!(
-                "SELECT taxonomy_name FROM ({page}) page ORDER BY sort_key {dir}, identity_key {dir}"
+                "WITH distinct_people AS ({distinct}) SELECT taxonomy_name FROM ({page}) page ORDER BY sort_key {dir}, identity_key {dir}"
             ),
             Self::Rows => {
                 let person_cols = person_select_list_sql("person");
                 format!(
-                    r#"WITH page AS MATERIALIZED ({page})
+                    r#"WITH distinct_people AS ({distinct}), page AS MATERIALIZED ({page})
                        SELECT {person_cols}
                          FROM page JOIN person_profiles person ON person.id = page.id
                         ORDER BY page.sort_key {dir}, page.identity_key {dir}"#
@@ -502,7 +525,7 @@ pub async fn list_person_rows_page_fast(
     descending: bool,
     start: i64,
     limit: i64,
-) -> DbResult<Vec<crate::repo::people::PersonRow>> {
+) -> DbResult<Vec<PersonRow>> {
     if visible_library_ids.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
@@ -557,43 +580,6 @@ pub async fn count_person_taxonomy_fast(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn list_person_page(
-    pool: &PgPool,
-    video_item_types: &[&str],
-    visible_library_ids: &[i64],
-    include_item_types: Option<&[String]>,
-    parent_id: Option<i64>,
-    recursive: bool,
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-    search: Option<&str>,
-    enable_chinese_search: bool,
-    descending: bool,
-    start: i64,
-    limit: i64,
-) -> DbResult<Vec<(Option<String>, i64)>> {
-    list_person_page_scoped(
-        pool,
-        video_item_types,
-        visible_library_ids,
-        include_item_types,
-        parent_id,
-        recursive,
-        parental_rating_limit,
-        policy_tags,
-        policy_inclusive,
-        None,
-        search,
-        enable_chinese_search,
-        descending,
-        start,
-        limit,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
 pub async fn list_person_page_scoped(
     pool: &PgPool,
     video_item_types: &[&str],
@@ -610,7 +596,7 @@ pub async fn list_person_page_scoped(
     descending: bool,
     start: i64,
     limit: i64,
-) -> DbResult<Vec<(Option<String>, i64)>> {
+) -> DbResult<PagedResult<PersonRow>> {
     let facets = FacetScope {
         visible_library_ids,
         include_item_types,
@@ -622,98 +608,69 @@ pub async fn list_person_page_scoped(
         scoped_entity_ids,
     };
     if facets.is_empty() {
-        return Ok(Vec::new());
+        return Ok(PagedResult {
+            items: Vec::new(),
+            total_count: 0,
+        });
     }
-    if can_use_fast_person_taxonomy(
-        video_item_types,
-        include_item_types,
-        parent_id,
-        parental_rating_limit,
-        policy_tags,
-        scoped_entity_ids,
-        search,
-    ) {
-        let names =
-            list_person_page_fast(pool, visible_library_ids, descending, start, limit).await?;
-        let total = count_person_taxonomy_fast(pool, visible_library_ids).await?;
-        if names.is_empty() {
-            return Ok(vec![(None, total)]);
-        }
-        return Ok(names.into_iter().map(|name| (Some(name), total)).collect());
-    }
-    let (scope, mut binds) = facets.video_sql(video_item_types);
-    let order_dir = if descending { "DESC" } else { "ASC" };
-    let search = search.map(str::trim).filter(|value| !value.is_empty());
-    let (matched_people_cte, credit_source) = if let Some(term) = search {
-        let patterns: Vec<_> =
-            search_patterns(term, enable_chinese_search, escape_like_substring).collect();
-        let use_bigram_index = can_use_bigram_index(&patterns);
-        let mut predicates = Vec::new();
-        for search in patterns {
-            let bigram = if use_bigram_index {
-                let param = binds.len() + 1;
-                binds.push(search.term.into());
-                format!(
-                    "linlang_search_bigrams(person.search_text) \
-                     @> linlang_search_bigrams(${param}) AND "
-                )
-            } else {
-                String::new()
-            };
-            let comparison = if search.raw {
-                "person.name ILIKE"
-            } else {
-                "person.search_text LIKE"
-            };
-            let param = binds.len() + 1;
-            predicates.push(format!(
-                "(person.search_text <> '' AND {bigram}{comparison} ${param} ESCAPE '\\')"
-            ));
-            binds.push(search.pattern.into());
-        }
-        (
-            format!(
-                "matched_people AS (SELECT person.id FROM people person WHERE {}),",
-                predicates.join(" OR ")
-            ),
-            "matched_people mp JOIN person_credits credit \
-             ON credit.person_id = mp.id",
+    let mut credit = facets.entities();
+    credit
+        .expr(Expr::Constant(1.into()))
+        .inner_join(
+            Credits,
+            Expr::col((Credits, CreditCol::EntityId)).equals((MediaEntities, EntCol::Id)),
         )
-    } else {
-        (String::new(), "person_credits credit")
-    };
-    let offset_param = binds.len() + 1;
-    let limit_param = offset_param + 1;
+        .and_where(
+            Expr::col((MediaEntities, EntCol::Type)).eq(PgFunc::any(video_types(video_item_types))),
+        )
+        .and_where(
+            Expr::col((Credits, CreditCol::PersonId)).equals((Alias::new("person"), PersonCol::Id)),
+        );
+    let mut candidates = Query::select();
+    candidates
+        .columns([PersonCol::Id, PersonCol::Name, PersonCol::IdentityKey])
+        .from_as(People, "person")
+        .and_where(Expr::exists(credit));
+    if let Some(term) = search.map(str::trim).filter(|term| !term.is_empty()) {
+        candidates.cond_where(person_search(term, enable_chinese_search));
+    }
+
+    let (source, values) = candidates.build(PostgresQueryBuilder);
+    let mut binds: Vec<Value> = values.into_iter().collect();
+    let dir = if descending { "DESC" } else { "ASC" };
+    let distinct = distinct_people_sql(&source);
+    let page = person_page_sql(dir, binds.len() + 1);
+    binds.extend([Value::from(Ord::max(start, 0)), Ord::max(limit, 0).into()]);
+    let person_cols = person_select_list_sql("person");
     let sql = format!(
-        r#"WITH {matched_people_cte} values_with_source AS (
-               SELECT BTRIM(profile.name) AS taxonomy_name,
-                      media_items.sort_name, media_items.name, credit.sort_order + 1 AS ordinality
-                 FROM {credit_source}
-                 JOIN people profile ON profile.id=credit.person_id
-                 JOIN catalog_entries media_items ON media_items.id = credit.entity_id
-                WHERE {scope}
-                  AND BTRIM(profile.name) <> ''
-           ), distinct_values AS MATERIALIZED (
-               SELECT DISTINCT ON (LOWER(taxonomy_name)) taxonomy_name
-                 FROM values_with_source
-                ORDER BY LOWER(taxonomy_name), sort_name, name, ordinality
-           ), totals AS (
-               SELECT COUNT(*)::BIGINT AS total FROM distinct_values
-           )
-           SELECT value.taxonomy_name, totals.total
-             FROM totals
-             LEFT JOIN LATERAL (
-                 SELECT taxonomy_name
-                   FROM distinct_values
-                  ORDER BY translate(taxonomy_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C" {order_dir}
-                  OFFSET ${offset_param} LIMIT ${limit_param}
-             ) value ON TRUE"#
+        r#"WITH distinct_people AS MATERIALIZED ({distinct}),
+                page AS MATERIALIZED ({page})
+           SELECT totals.total, {person_cols}
+             FROM (SELECT COUNT(*) AS total FROM distinct_people) totals
+             LEFT JOIN page ON TRUE
+             LEFT JOIN person_profiles person ON person.id = page.id
+            ORDER BY page.sort_key {dir}, page.identity_key {dir}"#
     );
-    binds.push(start.into());
-    binds.push(limit.into());
-    // arch-guard: allow-raw-sql(MATERIALIZED distinct credit names feed both the total and the LATERAL search page)
+    // arch-guard: allow-raw-sql(PostgreSQL DISTINCT ON identity winners feed the total and the paged profile join)
     let stmt = Statement::from_sql_and_values(DbBackend::Postgres, sql, binds);
-    fetch_values(pool, stmt).await
+    let rows = orm_db(pool).query_all_raw(stmt).await.map_err(orm_err)?;
+    // The count always yields one row, including Limit=0 or an out-of-range page.
+    let total_count = rows
+        .first()
+        .ok_or_else(|| orm_err(DbErr::RecordNotFound("missing taxonomy count".into())))?
+        .try_get("", "total")
+        .map_err(orm_err)?;
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row
+            .try_get::<Option<i64>>("", "id")
+            .map_err(orm_err)?
+            .is_some()
+        {
+            items.push(PersonRow::decode(&row)?);
+        }
+    }
+    Ok(PagedResult { items, total_count })
 }
 
 #[allow(clippy::too_many_arguments)]

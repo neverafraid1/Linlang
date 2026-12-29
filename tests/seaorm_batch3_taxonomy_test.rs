@@ -184,7 +184,7 @@ async fn check_facets(pool: PgPool) -> Result<()> {
                     Some(&scope),
                 )
                 .await?;
-                assert_eq!(found.as_ref().map(|(name, _)| name.as_str()), visible);
+                assert_eq!(found.as_ref().map(|value| value.name.as_str()), visible);
             }
         }
     }
@@ -203,7 +203,9 @@ async fn check_facets(pool: PgPool) -> Result<()> {
         Some(&scope),
     )
     .await?;
-    assert_eq!(canonical.unwrap().0, "Canonical Actor");
+    let canonical = canonical.unwrap();
+    assert_eq!(canonical.name, "Canonical Actor");
+    assert_eq!(canonical.person.unwrap().identity_key, "Alpha");
     for (offset, expected) in [(0, Some("Canonical Actor")), (1, None)] {
         let page = taxonomy::list_person_page_scoped(
             &pool,
@@ -223,7 +225,9 @@ async fn check_facets(pool: PgPool) -> Result<()> {
             1,
         )
         .await?;
-        assert_eq!(page, [(expected.map(str::to_owned), 1)]);
+        assert_eq!(page.total_count, 1);
+        assert_eq!(page.items.len(), usize::from(expected.is_some()));
+        assert_eq!(page.items.first().map(|row| row.name.as_str()), expected);
     }
 
     for (inclusive, rating) in [(true, "PG"), (false, "G")] {
@@ -462,7 +466,7 @@ async fn check_person_row_plans(pool: &PgPool, library: i64, entity: i64) -> Res
         .await?;
     let pages: Vec<String> = sqlx::query_scalar(
         "SELECT statement FROM pg_prepared_statements
-          WHERE statement LIKE 'WITH page AS MATERIALIZED%JOIN person_profiles person%'",
+          WHERE statement LIKE 'WITH %page AS MATERIALIZED%JOIN person_profiles person%'",
     )
     .fetch_all(pool)
     .await?;

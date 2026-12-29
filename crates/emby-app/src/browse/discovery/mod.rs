@@ -520,18 +520,5 @@ async fn theme_owner_id(state: &Browse, id: &str, inherit_from_parent: bool) -> 
     Ok(1)
 }
 
-fn stable_numeric_id(value: &str) -> i64 {
-    let digits: String = value.chars().filter(|ch| ch.is_ascii_digit()).collect();
-    if let Ok(parsed) = digits.parse::<i64>() {
-        return parsed.max(1);
-    }
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in value.as_bytes() {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    (hash % 2_147_483_647) as i64
-}
-
 #[cfg(test)]
 mod tests;

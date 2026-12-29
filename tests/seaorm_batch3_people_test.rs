@@ -2,7 +2,7 @@
 
 use crate::common::{empty_media_insert, insert_test_library, test_database_url};
 use anyhow::Result;
-use emby_db::repo::{VisibilityPolicy, items, people, search_index, users};
+use emby_db::repo::{VisibilityPolicy, items, people, search_index, taxonomy, users};
 use people::{
     ConditionalLocalImageUpdate, PeopleFavoriteFilter, PersonMetadataRefresh, PersonStub,
 };
@@ -465,26 +465,33 @@ async fn check_reads(pool: PgPool) -> Result<()> {
     assert_eq!((rows.len(), total), (6, 6));
     check_count_plan(&pool, libraries).await?;
 
-    let names = [
-        "Beta",
-        "missing",
-        "aLiCe",
-        "BETA",
-        "李小明",
-        "Rated",
-        "张小明",
-        "alice",
-    ]
-    .map(String::from);
-    let fast = people::get_by_names_in_libraries(&pool, &names, libraries, unrestricted).await?;
-    assert_eq!(keys(&fast), ["beta", "alice-1", "li", "rated", "zhang"]);
+    let fast = taxonomy::list_person_rows_page_fast(&pool, libraries, false, 0, 10).await?;
+    assert_eq!(keys(&fast), ["alice-1", "beta", "rated", "zhang", "li"]);
     let policy = VisibilityPolicy {
         parental_rating_limit: Some(5),
         blocked_tags: Some(&[" HIDDEN ".into()]),
         tag_blocking_mode_inclusive: false,
     };
-    let filtered = people::get_by_names_in_libraries(&pool, &names, libraries, policy).await?;
-    assert_eq!(keys(&filtered), ["beta", "alice-2", "zhang"]);
+    let filtered = taxonomy::list_person_page_scoped(
+        &pool,
+        &["Movie"],
+        libraries,
+        None,
+        None,
+        true,
+        policy.parental_rating_limit,
+        policy.blocked_tags,
+        policy.tag_blocking_mode_inclusive,
+        None,
+        None,
+        false,
+        false,
+        0,
+        10,
+    )
+    .await?
+    .items;
+    assert_eq!(keys(&filtered), ["alice-2", "beta", "zhang"]);
     let inclusive = VisibilityPolicy {
         tag_blocking_mode_inclusive: true,
         ..policy
@@ -492,7 +499,7 @@ async fn check_reads(pool: PgPool) -> Result<()> {
     let included = people::list_in_libraries(&pool, None, inclusive).await?;
     assert_eq!(keys(&included), ["alice-1", "beta", "li"]);
     assert!(
-        people::get_by_id_in_libraries(&pool, fast[1].id, &[a], unrestricted)
+        people::get_by_id_in_libraries(&pool, fast[0].id, &[a], unrestricted)
             .await?
             .is_none()
     );
@@ -501,7 +508,7 @@ async fn check_reads(pool: PgPool) -> Result<()> {
             .await?
             .unwrap()
             .id,
-        filtered[1].id
+        filtered[0].id
     );
     assert!(
         people::get_by_identity_in_libraries(&pool, "li", libraries, policy)

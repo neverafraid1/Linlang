@@ -1134,6 +1134,7 @@ mod decoupling_unit_tests {
             has_image_providers: true,
             tvdb_available: false,
             allow_dedup_reuse: false,
+            catalog_written: AtomicBool::new(false),
             provider_guard: None,
         }
     }
@@ -1463,6 +1464,7 @@ mod decoupling_unit_tests {
             has_image_providers: false,
             tvdb_available: true,
             allow_dedup_reuse: true,
+            catalog_written: AtomicBool::new(false),
             provider_guard: None,
         };
         let tvdb = ScrapeSource {
@@ -2040,4 +2042,12 @@ impl crate::artwork::ArtworkPort for NoArtwork {
     ) -> emby_db::DbResult<u64> {
         panic!("unexpected artwork mutation")
     }
+}
+
+#[test]
+fn refresh_and_replay_only_invalidate_after_catalog_changes() {
+    assert!(ScrapeOutcome::locked(true).catalog_changed());
+    assert!(ScrapeOutcome::ReusedExisting.catalog_changed());
+    assert!(!ScrapeOutcome::locked(false).catalog_changed());
+    assert!(!ScrapeOutcome::NoMatch.catalog_changed());
 }

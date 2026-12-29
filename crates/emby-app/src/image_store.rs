@@ -130,7 +130,8 @@ fn validate_image_payload(body: &[u8]) -> AppResult<()> {
     Ok(())
 }
 
-enum ImageInput<'a> {
+pub(crate) enum ImageInput<'a> {
+    Scraped(Bytes),
     Imported(&'a [u8]),
     Upload(Bytes),
 }
@@ -139,7 +140,7 @@ impl ImageInput<'_> {
     fn bytes(&self) -> &[u8] {
         match self {
             Self::Imported(bytes) => bytes,
-            Self::Upload(bytes) => bytes,
+            Self::Upload(bytes) | Self::Scraped(bytes) => bytes,
         }
     }
 }
@@ -170,7 +171,9 @@ async fn store_changed_image(
     // produce orphaned files or invalid database image rows.
     let dimensions = match &input {
         ImageInput::Imported(bytes) => measure_imported_image_header(bytes)?,
-        ImageInput::Upload(bytes) => context.validate_image(bytes.clone()).await?,
+        ImageInput::Upload(bytes) | ImageInput::Scraped(bytes) => {
+            context.validate_image(bytes.clone()).await?
+        }
     };
     let format = content_type
         .and_then(format_from_content_type)
@@ -269,7 +272,7 @@ pub async fn save_imported_image_with_tag(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn save_image_bytes_inner(
+pub(crate) async fn save_image_bytes_inner(
     context: &impl ImageStoreContext,
     owner_type: &'static str,
     owner_id: i64,
@@ -279,6 +282,7 @@ async fn save_image_bytes_inner(
     content_type: Option<&str>,
 ) -> AppResult<String> {
     validate_image_payload(input.bytes())?;
+    let scraped = matches!(input, ImageInput::Scraped(_));
     let header_only = matches!(input, ImageInput::Imported(_));
     let state = &context.store();
     let image_type = canonical_image_type(image_type);
@@ -312,7 +316,27 @@ async fn save_image_bytes_inner(
         StoredImage::Updated(blob, dimensions) => (blob, dimensions),
     };
     let image_path_string = stored.path.to_string_lossy().into_owned();
-    let old_path = if owner_type == "Person" {
+    let old_path = if scraped {
+        let image = emby_db::repo::images::StagedImage {
+            image_type: image_type.to_owned(),
+            image_index: index.unwrap_or(0),
+            path: image_path_string.clone(),
+            tag: stored.tag.clone(),
+            width,
+            height,
+            size: Some(stored.size),
+            format: stored.format.clone(),
+        };
+        if !emby_db::repo::images::publish_scraped_image(
+            &state.db, owner_type, owner_id, index, &image,
+        )
+        .await?
+        {
+            remove_unreferenced_image_paths(state, &[image_path_string]).await;
+            return Ok(stored.tag);
+        }
+        existing.map(|(path, _)| path)
+    } else if owner_type == "Person" {
         emby_db::repo::people::set_local_image_by_id(
             &state.db,
             owner_id,

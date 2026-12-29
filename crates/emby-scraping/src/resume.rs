@@ -362,7 +362,7 @@ async fn resume_library(
             options: &opts,
         };
         match service.run(request, ScrapeMode::Queued, Some(cancel)).await {
-            Ok(Some(outcome @ (ScrapeOutcome::Updated { .. } | ScrapeOutcome::ReusedExisting))) => {
+            Ok(Some(outcome)) if outcome.catalog_changed() => {
                 changed = true;
                 if matches!(outcome, ScrapeOutcome::Updated { .. })
                     && matches!(item.item_type.as_str(), "Movie" | "Episode")

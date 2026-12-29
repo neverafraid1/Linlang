@@ -6,7 +6,10 @@ use emby_scraping::search::{item_library_options, media_type_from_item_type};
 
 use crate::{
     AppError, AppResult,
-    artwork::remote::{RemoteImages, save_remote_image},
+    artwork::{
+        assets::ImageOwner,
+        remote::{ImageChange, RemoteImages},
+    },
     runtime::{JobRuntime, RuntimeConfigStore},
 };
 use emby_catalog::{SearchSortFlags, metadata::MetadataReadResource, resource_ids::parse_media_id};
@@ -57,6 +60,36 @@ impl crate::runtime::ServiceFactory {
     }
 }
 impl Metadata {
+    /// Admit the owner before any identity reset. HTTP waits for the commit,
+    /// while the same tracked task retains the claim through remote enrichment.
+    async fn start_refresh<T: Send + 'static, F: Future<Output = ()> + Send + 'static>(
+        self,
+        claim: InflightGuard<i64>,
+        prepare: impl Future<Output = AppResult<Option<T>>> + Send + 'static,
+        complete: impl FnOnce(Self, T) -> F + Send + 'static,
+    ) -> AppResult<()> {
+        let (accepted, result) = tokio::sync::oneshot::channel();
+        self.jobs.clone().spawn_owned(async move {
+            let _claim = claim;
+            match prepare.await {
+                Ok(job) => {
+                    let _ = accepted.send(Ok(()));
+                    if let Some(job) = job {
+                        complete(self, job).await;
+                    }
+                }
+                Err(error) => {
+                    let _ = accepted.send(Err(error));
+                }
+            }
+        })?;
+        result.await.map_err(|error| {
+            AppError::InternalError(format!(
+                "Refresh owner stopped before acknowledgement: {error}"
+            ))
+        })?
+    }
+
     pub async fn find(
         &self,
         user: Uuid,

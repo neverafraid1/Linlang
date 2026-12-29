@@ -199,7 +199,7 @@ async fn refresh_collection_images(
         let image = stage_image(image_type, 0, &stored, Some(remote));
         let slot = (image_type != "Backdrop").then_some(0);
         if let Err(error) =
-            upsert_owned_image(pool, "Collection", collection_id, slot, &image).await
+            publish_scraped_image(pool, "Collection", collection_id, slot, &image).await
         {
             warn!(%collection_id, image_type, %error, "Failed to store TMDB collection image");
         }

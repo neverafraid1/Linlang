@@ -229,44 +229,34 @@ pub async fn apply(
         Some(collection) if collection.is_locked => return Ok(true),
         Some(mut collection) => {
             collection.provider_ids = json!(provider_ids);
-            emby_db::repo::collections::update_manual_metadata(
-                &state.db,
-                item_id,
-                None,
-                None,
-                false,
-                Some(&collection.provider_ids),
-                None,
-            )
-            .await?;
-            state.media_cache.invalidate_media_read_cache().await;
-            refresh_collection(state, collection, replace_images, refresh_claim).await?;
+            refresh_collection(state, collection, replace_images, refresh_claim, true).await?;
             return Ok(true);
         }
         None => {}
     }
 
-    // Acquire the refresh semaphore permit strictly before `VERSION_LOCKS` to
-    // match recursive Series refresh lock ordering, then hold the per-version
-    // scrape lock across DB re-identification + remote scrape so an in-flight
-    // background auto-scrape cannot overwrite manual user Identify.
-    let refresh_permit = state.acquire_metadata_refresh_permit().await?;
-
+    // Acquire the same refresh budget before the per-version guard as in a
+    // recursive refresh. No identity change has happened while waiting.
+    let permit = state.acquire_metadata_refresh_permit().await?;
     let service = state.service.clone();
-    let Some(job) = service
-        .identify(item_id, &body, provider_ids, replace_images)
-        .await?
-    else {
-        return Ok(true);
-    };
-    state.jobs.clone().spawn_owned(async move {
-        let _refresh_claim = refresh_claim;
-        let _refresh_permit = refresh_permit;
-        let id = job.item_id();
-        match job.complete(&service).await {
-            Ok(updated) => broadcast_refresh_success(&state, id, &updated),
-            Err(error) => broadcast_refresh_failure(&state, id, &error),
-        }
-    })?;
+    state
+        .start_refresh(
+            refresh_claim,
+            async move {
+                let job = service
+                    .identify(item_id, &body, provider_ids, replace_images)
+                    .await?;
+                Ok(job.map(|job| (permit, job)))
+            },
+            |state, (permit, job)| async move {
+                let _permit = permit;
+                let id = job.item_id();
+                match job.complete(&state.service).await {
+                    Ok(updated) => broadcast_refresh_success(&state, id, &updated),
+                    Err(error) => broadcast_refresh_failure(&state, id, &error),
+                }
+            },
+        )
+        .await?;
     Ok(true)
 }

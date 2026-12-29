@@ -64,9 +64,13 @@ pub(super) async fn apply_local_images(
                 .to_lowercase(),
         };
         let slot = (!backdrop || replace_slot).then_some(0);
-        if let Err(error) = upsert_owned_image(pool, "Entity", entity_id, slot, &image).await {
-            warn!("Failed to store local {image_type} image for item {item_id}: {error}");
-            continue;
+        match publish_scraped_image(pool, "Entity", entity_id, slot, &image).await {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => {
+                warn!("Failed to store local {image_type} image for item {item_id}: {error}");
+                continue;
+            }
         }
         if backdrop {
             if backdrop_tags.is_empty() {

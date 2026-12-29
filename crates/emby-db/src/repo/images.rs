@@ -798,25 +798,9 @@ pub async fn upsert_owner_image(
     format: &str,
 ) -> DbResult<i32> {
     let requested_index = image_index.into();
-    if matches!(requested_index, Some(index) if index < 0) {
-        return Err(DbError::ValidationError("Invalid image index".into()));
-    }
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    lock_image_owner(&tx, owner_type, owner_id).await?;
-    let index = match requested_index {
-        Some(index) => index,
-        None => {
-            next_image_index(
-                &tx,
-                owner_images(owner_type, owner_id, image_type)?,
-                Col::ImageIndex,
-            )
-            .await?
-        }
-    };
     let image = StagedImage {
         image_type: image_type.to_owned(),
-        image_index: index,
+        image_index: requested_index.unwrap_or(0),
         path: path.to_owned(),
         tag: tag.to_owned(),
         width,
@@ -824,8 +808,89 @@ pub async fn upsert_owner_image(
         size: size.into(),
         format: format.to_owned(),
     };
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    lock_image_owner(&tx, owner_type, owner_id).await?;
+    let index = insert_image_at(&tx, owner_type, owner_id, &image, requested_index).await?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok(index)
+}
+
+/// Only automatic imports obey LockData. Read this under the same owner lock
+/// that protects the slot write, after any network download has completed.
+async fn accepts_scraped_images(
+    tx: &DatabaseTransaction,
+    owner_type: &str,
+    owner_id: i64,
+) -> DbResult<bool> {
+    match owner_type {
+        "Entity" => {
+            let (locked, fields) = MediaEntities::find_by_id(owner_id)
+                .select_only()
+                .columns([EntCol::IsLocked, EntCol::LockedFields])
+                .into_tuple::<(bool, JsonValue)>()
+                .one(tx)
+                .await
+                .map_err(orm_err)?
+                .ok_or_else(|| DbError::NotFound(format!("Entity {owner_id} not found")))?;
+            let fields: Vec<String> = serde_json::from_value(fields).map_err(|error| {
+                DbError::ValidationError(format!("Invalid locked fields: {error}"))
+            })?;
+            Ok(!locked && !emby_core::metadata_fields::field_locked(&fields, "Images"))
+        }
+        "Collection" => Ok(collections::Entity::find_by_id(owner_id)
+            .filter(collections::Column::IsLocked.eq(false))
+            .one(tx)
+            .await
+            .map_err(orm_err)?
+            .is_some()),
+        _ => Err(DbError::ValidationError(format!(
+            "Invalid scraped image owner: {owner_type}"
+        ))),
+    }
+}
+
+pub async fn publish_scraped_image(
+    pool: &PgPool,
+    owner_type: &str,
+    owner_id: i64,
+    index: Option<i32>,
+    image: &StagedImage,
+) -> DbResult<bool> {
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    lock_image_owner(&tx, owner_type, owner_id).await?;
+    let allowed = accepts_scraped_images(&tx, owner_type, owner_id).await?;
+    if allowed {
+        insert_image_at(&tx, owner_type, owner_id, image, index).await?;
+    }
+    tx.commit().await.map_err(orm_err)?;
+    Ok(allowed)
+}
+
+async fn insert_image_at(
+    tx: &DatabaseTransaction,
+    owner_type: &str,
+    owner_id: i64,
+    image: &StagedImage,
+    requested_index: Option<i32>,
+) -> DbResult<i32> {
+    if matches!(requested_index, Some(index) if index < 0) {
+        return Err(DbError::ValidationError("Invalid image index".into()));
+    }
+    let index = match requested_index {
+        Some(index) => index,
+        None => {
+            next_image_index(
+                tx,
+                owner_images(owner_type, owner_id, &image.image_type)?,
+                Col::ImageIndex,
+            )
+            .await?
+        }
+    };
     let owner = owner_column(owner_type)?;
-    Images::insert(image.active_model(owner, owner_id))
+    let mut model = image.active_model(owner, owner_id);
+    model.image_index = Set(index);
+    Images::insert(model)
         .on_conflict(
             OnConflict::columns([owner, Col::ImageType, Col::ImageIndex])
                 .target_and_where(Expr::col(owner).is_not_null())
@@ -839,10 +904,9 @@ pub async fn upsert_owner_image(
                 ])
                 .to_owned(),
         )
-        .exec_without_returning(&tx)
+        .exec_without_returning(tx)
         .await
         .map_err(orm_err)?;
-    tx.commit().await.map_err(orm_err)?;
     Ok(index)
 }
 
@@ -880,7 +944,7 @@ pub async fn replace_entity_images(
     pool: &PgPool,
     entity_id: i64,
     images: &[StagedImage],
-) -> DbResult<Vec<String>> {
+) -> DbResult<Option<Vec<String>>> {
     // Sequential upserts kept the last download for each slot.
     let mut slots = BTreeMap::new();
     for image in images {
@@ -895,9 +959,13 @@ pub async fn replace_entity_images(
             "image owner".into(),
         )));
     }
+    if !accepts_scraped_images(&tx, "Entity", entity_id).await? {
+        tx.commit().await.map_err(orm_err)?;
+        return Ok(None);
+    }
     if images.is_empty() {
         tx.commit().await.map_err(orm_err)?;
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     let paths = delete_returning(
         &tx,
@@ -913,7 +981,7 @@ pub async fn replace_entity_images(
         .await
         .map_err(orm_err)?;
     tx.commit().await.map_err(orm_err)?;
-    Ok(paths)
+    Ok(Some(paths))
 }
 
 // ============================================================

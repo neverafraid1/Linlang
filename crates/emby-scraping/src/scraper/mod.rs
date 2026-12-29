@@ -12,6 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use emby_core::concurrency::KeyedAsyncLocks;
 use emby_metadata::error::{MetadataError, ProviderResult};
@@ -24,12 +25,12 @@ use emby_core::metadata_fields::field_locked;
 use emby_db::models::MediaItemRow;
 use emby_db::repo::{
     episode_catalog::{RemoteEpisodeCatalogEntry, replace_series_catalog},
-    images::StagedImage,
+    images::{StagedImage, publish_scraped_image},
     items::{
         AttachCanonicalOutcome, MediaItemUpdate, attach_version_to_existing_entity,
         canonical_hierarchy_version_id, entity_id_for_version,
         find_canonical_entity_row_by_provider, find_scraped_episode_by_hierarchy,
-        propagate_season_name, propagate_series_name, update_metadata,
+        propagate_season_name, propagate_series_name,
     },
     people::{PersonMetadataRefresh, PortraitSnapshot, complete_claimed_metadata_refresh},
     scrape_tracking::{ScrapeResult, finish_scrape_attempt, sanitize_scrape_error},
@@ -118,7 +119,27 @@ pub enum ScrapeOutcome {
     },
     ReusedExisting,
     SkippedLocked,
+    /// The work is locked, but this attempt already changed a version binding
+    /// or published artwork before discovering that fact.
+    LockedAfterChange,
     NoMatch,
+}
+
+impl ScrapeOutcome {
+    fn locked(changed: bool) -> Self {
+        if changed {
+            Self::LockedAfterChange
+        } else {
+            Self::SkippedLocked
+        }
+    }
+
+    pub fn catalog_changed(&self) -> bool {
+        matches!(
+            self,
+            Self::Updated { .. } | Self::ReusedExisting | Self::LockedAfterChange
+        )
+    }
 }
 
 struct ScrapeSession<'a> {
@@ -139,6 +160,9 @@ struct ScrapeSession<'a> {
     has_image_providers: bool,
     tvdb_available: bool,
     allow_dedup_reuse: bool,
+    // Artwork helpers share &self across awaits. A later failure must not
+    // hide catalog writes that already committed.
+    catalog_written: AtomicBool,
     // Held until persistence completes, strictly after the entity lock.
     provider_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
@@ -173,15 +197,35 @@ pub async fn scrape_item_full(
     artwork: &dyn crate::artwork::ArtworkPort,
     request: ScrapeRequest<'_>,
 ) -> anyhow::Result<ScrapeOutcome> {
+    scrape_tracked(pool, cache_dir, artwork, request, &mut false).await
+}
+
+pub(crate) async fn scrape_tracked(
+    pool: &PgPool,
+    cache_dir: &Path,
+    artwork: &dyn crate::artwork::ArtworkPort,
+    request: ScrapeRequest<'_>,
+    catalog_written: &mut bool,
+) -> anyhow::Result<ScrapeOutcome> {
     let mut version_id = request.item_id;
     let options = request.options;
-    let result = scrape_version(pool, &mut version_id, cache_dir, artwork, request).await;
+    let result = scrape_version(
+        pool,
+        &mut version_id,
+        cache_dir,
+        artwork,
+        request,
+        catalog_written,
+    )
+    .await;
     if !options.local_sidecar_only {
         let error;
         let status = match &result {
             Ok(ScrapeOutcome::Updated { .. } | ScrapeOutcome::ReusedExisting) => ScrapeResult::Ok,
             Ok(ScrapeOutcome::NoMatch) => ScrapeResult::NoMatch,
-            Ok(ScrapeOutcome::SkippedLocked) => ScrapeResult::Locked,
+            Ok(ScrapeOutcome::SkippedLocked | ScrapeOutcome::LockedAfterChange) => {
+                ScrapeResult::Locked
+            }
             Err(err) => {
                 // A cancelled request leaves the durable job and its budget intact.
                 if err
@@ -198,6 +242,7 @@ pub async fn scrape_item_full(
                 }
             }
         };
+        *catalog_written |= result.as_ref().is_ok_and(ScrapeOutcome::catalog_changed);
         finish_scrape_attempt(pool, version_id, status).await?;
     }
     result
@@ -209,6 +254,7 @@ async fn scrape_version(
     cache_dir: &Path,
     artwork: &dyn crate::artwork::ArtworkPort,
     request: ScrapeRequest<'_>,
+    catalog_written: &mut bool,
 ) -> anyhow::Result<ScrapeOutcome> {
     let ScrapeRequest {
         name,
@@ -307,6 +353,7 @@ async fn scrape_version(
         has_image_providers,
         tvdb_available,
         allow_dedup_reuse,
+        catalog_written: AtomicBool::new(false),
         provider_guard: None,
     };
     let mut identity = IdentityResolution::new(
@@ -354,6 +401,7 @@ async fn scrape_version(
         .await
     }
     .await;
+    *catalog_written = session.catalog_written.into_inner();
     *version_id = session.item_id;
     result
 }
@@ -379,17 +427,20 @@ async fn persist_scrape(
     // This makes two parallel version scrapes share one entity, normalized
     // identity mapping, image records, and cache filename prefix.
     let provider_ids_json = serde_json::to_value(&merged.provider_ids)?;
-    let item_id = update_metadata(
-        pool,
-        session.item_id,
-        &MediaItemUpdate {
-            provider_ids: Some(provider_ids_json.clone()),
-            replace_provider_ids,
-            ..Default::default()
-        },
-    )
+    let binding = MediaItemUpdate {
+        provider_ids: Some(provider_ids_json.clone()),
+        replace_provider_ids,
+        ..Default::default()
+    }
+    .apply_unlocked(pool, session.item_id)
     .await?;
+    let item_id = binding.version_id;
     session.item_id = item_id;
+    let rebound = binding.entity_id != session.row.entity_id || item_id != session.row.id;
+    if binding.preserved_locked_target {
+        return Ok(ScrapeOutcome::locked(rebound));
+    }
+    session.catalog_written.store(true, Ordering::Relaxed);
     let existing_row = emby_db::repo::items::get_by_id(pool, item_id)
         .await?
         .ok_or_else(|| {
@@ -398,6 +449,7 @@ async fn persist_scrape(
     // Re-check `is_locked` AFTER binding to the canonical entity: a newly
     // discovered second version can bind onto an already-locked work, or a user
     // could enable LockData while upstream HTTP requests were in flight.
+    let binding_changed = rebound || existing_row.provider_ids != session.row.provider_ids;
     if existing_row.is_locked() {
         info!(
             item_id = %item_id,
@@ -405,11 +457,11 @@ async fn persist_scrape(
             name = %name,
             "Canonical entity has LockData enabled; keeping version binding without overwriting locked metadata or artwork"
         );
-        return Ok(ScrapeOutcome::SkippedLocked);
+        return Ok(ScrapeOutcome::locked(binding_changed));
     }
-    let dispatch = refresh_artwork(session, &existing_row, image_providers, image_lang, merged)
-        .await?
-        .dispatch;
+    let artwork =
+        refresh_artwork(session, &existing_row, image_providers, image_lang, merged).await?;
+    let dispatch = artwork.dispatch;
     let update = metadata_update(
         session,
         &existing_row,
@@ -417,8 +469,18 @@ async fn persist_scrape(
         provider_ids_json,
         replace_provider_ids,
     );
-    let metadata_item_id = update_metadata(pool, item_id, &update).await?;
+    // The artwork fetch may have overlapped a user's full or per-field lock.
+    let write = update.apply_scraped(pool, &existing_row).await?;
+    let metadata_item_id = write.version_id;
     session.item_id = metadata_item_id;
+    if write.preserved_locked_target {
+        return Ok(ScrapeOutcome::locked(
+            binding_changed
+                || artwork.changed
+                || write.entity_id != binding.entity_id
+                || metadata_item_id != item_id,
+        ));
+    }
     let hierarchy_item_id = canonical_hierarchy_version_id(pool, metadata_item_id)
         .await?
         .unwrap_or(metadata_item_id);

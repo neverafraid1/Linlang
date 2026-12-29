@@ -592,6 +592,7 @@ impl ScrapeSession<'_> {
                 return Ok(None);
             }
         };
+        self.catalog_written.store(true, Ordering::Relaxed);
         self.item_id = bound_id;
         if target_row.is_locked() {
             info!(
@@ -601,7 +602,7 @@ impl ScrapeSession<'_> {
                 reason = %reason,
                 "Attached to locked canonical entity"
             );
-            return Ok(Some(ScrapeOutcome::SkippedLocked));
+            return Ok(Some(ScrapeOutcome::LockedAfterChange));
         }
         if !self.local_image_paths.is_empty() && !row_has_locked_field(target_row, "Images") {
             self.load_local_artwork(bound_id).await?;

@@ -1,5 +1,5 @@
 //! Per-version serialization and intake policy for all scrape entry points.
-use crate::scraper::{ScrapeOutcome, ScrapeRequest, scrape_item_full};
+use crate::scraper::{ScrapeOutcome, ScrapeRequest, scrape_tracked};
 use emby_core::concurrency::{DynamicGate, KeyedAsyncLocks, until_cancelled};
 use emby_db::{
     PgPool,
@@ -175,7 +175,14 @@ impl ScrapeService {
             request.options
         };
         let item_id = request.item_id;
-        let attempt = scrape_item_full(
+        // Only admission and provider reads are cancellable. Once started, the
+        // scrape retains its version guard until every DB write and acknowledgement
+        // completes. Dropping this future could discard a commit acknowledgement.
+        if cancel.is_some_and(|rx| *rx.borrow()) {
+            return Ok(None);
+        }
+        let mut catalog_written = false;
+        let result = scrape_tracked(
             &self.db,
             &self.cache_dir,
             self.artwork,
@@ -183,11 +190,21 @@ impl ScrapeService {
                 options: effective_options,
                 ..request
             },
-        );
-        // Cancellation leaves durable work pending, without consuming a retry.
-        let Some(result) = until_cancelled(cancel, attempt).await else {
+            &mut catalog_written,
+        )
+        .await;
+        if result.is_err() && catalog_written {
+            self.hooks.invalidate().await;
+        }
+        if cancel.is_some_and(|rx| *rx.borrow())
+            && result.as_ref().is_err_and(|error| {
+                error
+                    .downcast_ref::<emby_metadata::MetadataError>()
+                    .is_some_and(emby_metadata::MetadataError::is_cancelled)
+            })
+        {
             return Ok(None);
-        };
+        }
         let outcome = result.map_err(|error| {
             ScrapeError::Failed(scrape_tracking::sanitize_scrape_error(&error.to_string()))
         })?;

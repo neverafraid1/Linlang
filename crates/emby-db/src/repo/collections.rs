@@ -637,6 +637,16 @@ pub(crate) async fn update_manual_metadata_orm(
     Ok(())
 }
 
+/// Manual search results are allowed to rebind only an unlocked collection.
+pub async fn identify_unlocked(pool: &PgPool, id: i64, provider_ids: &Value) -> DbResult<bool> {
+    let result = metadata_update(id, None, None, false, Some(provider_ids), None)
+        .filter(Col::IsLocked.eq(false))
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(result.rows_affected == 1)
+}
+
 pub async fn update_manual_metadata(
     pool: &PgPool,
     id: i64,

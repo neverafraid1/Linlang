@@ -134,9 +134,7 @@ pub(in crate::emby_migration) async fn import_source_item(
         extra_data: Some(Value::Object(extra_data)),
         ..metadata_fields(source_item)
     };
-    let write = update
-        .apply_migration(&state.db, target.id, target.hierarchy)
-        .await?;
+    let write = update.apply_unlocked(&state.db, target.id).await?;
     if write.preserved_locked_target && target.hierarchy {
         return Ok(write);
     }

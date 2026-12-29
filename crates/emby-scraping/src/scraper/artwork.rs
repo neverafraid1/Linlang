@@ -28,6 +28,9 @@ impl ScrapeSession<'_> {
             &mut backdrops,
         )
         .await;
+        if changed {
+            self.catalog_written.store(true, Ordering::Relaxed);
+        }
         Ok(LocalArtwork {
             added: changed,
             tags,
@@ -217,10 +220,7 @@ pub(super) async fn refresh_artwork(
         artwork.fill(session, &images, image_lang).await;
     }
 
-    result.changed |= artwork.changed;
-    artwork
-        .commit(pool, session.cache_dir, session.artwork)
-        .await?;
+    result.changed |= artwork.commit(session).await?;
     Ok(result)
 }
 
@@ -352,25 +352,31 @@ impl ArtworkRefresh {
         self.record(session, kind, stored, None).await;
     }
 
-    async fn commit(
-        self,
-        pool: &PgPool,
-        cache_dir: &Path,
-        store: &dyn crate::artwork::ArtworkPort,
-    ) -> anyhow::Result<()> {
+    async fn commit(self, session: &ScrapeSession<'_>) -> anyhow::Result<bool> {
         if self.staged.is_empty() {
-            return Ok(());
+            return Ok(self.changed);
         }
-        let removed_paths =
-            emby_db::repo::images::replace_entity_images(pool, self.entity_id, &self.staged)
-                .await?;
-        if let Err(error) = store
-            .remove_unreferenced(pool, cache_dir, &removed_paths)
+        let Some(removed_paths) = emby_db::repo::images::replace_entity_images(
+            session.pool,
+            self.entity_id,
+            &self.staged,
+        )
+        .await?
+        else {
+            return Ok(false);
+        };
+        session.catalog_written.store(true, Ordering::Relaxed);
+        for image in &self.staged {
+            save_published_copy(session, image).await;
+        }
+        if let Err(error) = session
+            .artwork
+            .remove_unreferenced(session.pool, session.cache_dir, &removed_paths)
             .await
         {
             warn!(%error, "Cannot remove replaced item artwork after commit");
         }
-        Ok(())
+        Ok(self.changed)
     }
 
     // TMDB episode artwork consists of stills. Try the season payload first
@@ -504,31 +510,39 @@ impl ArtworkRefresh {
         remote: Option<&RemoteImageResult>,
     ) -> bool {
         let options = session.options;
-        if options.save_artwork_into_media_folders {
-            save_local_artwork_copy(
-                session.media_path,
-                session.item_type,
-                kind,
-                index,
-                &stored.path,
-                &stored.format,
-                options.replace_images,
-            )
-            .await;
-        }
         let image = stage_image(kind, index, stored, remote);
         if options.replace_images {
             self.staged.push(image);
             return true;
         }
         let slot = (kind != "Backdrop").then_some(index);
-        if let Err(error) =
-            upsert_owned_image(session.pool, "Entity", self.entity_id, slot, &image).await
-        {
-            warn!("Failed to store {kind} for '{}': {error}", session.name);
-            return false;
+        match publish_scraped_image(session.pool, "Entity", self.entity_id, slot, &image).await {
+            Ok(true) => {
+                session.catalog_written.store(true, Ordering::Relaxed);
+                save_published_copy(session, &image).await;
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                warn!("Failed to store {kind} for '{}': {error}", session.name);
+                false
+            }
         }
-        true
+    }
+}
+
+async fn save_published_copy(session: &ScrapeSession<'_>, image: &StagedImage) {
+    if session.options.save_artwork_into_media_folders {
+        save_local_artwork_copy(
+            session.media_path,
+            session.item_type,
+            &image.image_type,
+            image.image_index,
+            Path::new(&image.path),
+            &image.format,
+            session.options.replace_images,
+        )
+        .await;
     }
 }
 
@@ -711,28 +725,4 @@ pub(super) fn stage_image(
         format: stored.format.clone(),
         size: Some(stored.size),
     }
-}
-
-pub(super) async fn upsert_owned_image(
-    pool: &PgPool,
-    owner_type: &str,
-    owner_id: i64,
-    index: Option<i32>,
-    image: &StagedImage,
-) -> emby_db::DbResult<()> {
-    emby_db::repo::images::upsert_owner_image(
-        pool,
-        owner_type,
-        owner_id,
-        &image.image_type,
-        index,
-        &image.path,
-        &image.tag,
-        image.width,
-        image.height,
-        image.size,
-        &image.format,
-    )
-    .await?;
-    Ok(())
 }

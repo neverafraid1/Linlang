@@ -1,11 +1,12 @@
 //! Remote image fetch, verification and storage share one process-wide budget.
+use super::assets::ImageOwner;
 use super::scheduler::{ImageRenderPermit, ImageRenderScheduler};
 use crate::{
     AppError, AppResult,
     http_client::ProxyHttpClientCache,
     image_store::{
-        ImageDimensions, ImageStore, ImageStoreContext, canonical_image_type,
-        save_uploaded_image_bytes,
+        ImageDimensions, ImageInput, ImageStore, ImageStoreContext, canonical_image_type,
+        save_image_bytes_inner, save_uploaded_image_bytes,
     },
     runtime::RuntimeConfigStore,
 };
@@ -103,32 +104,107 @@ impl RemoteImages {
             .map_err(crate::AppError::from)
     }
 }
-fn remote_image_lock_key(
-    owner_type: &str,
-    owner_id: i64,
-    canonical_image_type: &str,
-    index: Option<i32>,
-) -> String {
-    let effective_index = index.or_else(|| (canonical_image_type != "Backdrop").then_some(0));
-    format!("remote-image:{owner_type}:{owner_id}:{canonical_image_type}:{effective_index:?}")
+pub enum ImageChange {
+    Upload {
+        index: Option<i32>,
+        body: bytes::Bytes,
+    },
+    Refresh {
+        url: String,
+    },
+    Download {
+        index: Option<i32>,
+        url: String,
+    },
+    Delete {
+        index: Option<i32>,
+    },
+    Reorder {
+        from: i32,
+        to: i32,
+    },
 }
 
-pub async fn save_remote_image(
+// Append, deletion with compaction, and reorder can all affect more than one
+// slot. Serialize just one owner's image kind, never unrelated kinds or owners.
+fn image_change_key(owner: ImageOwner, kind: &str) -> String {
+    format!("image:{}:{}:{kind}", owner.storage_type, owner.storage_id)
+}
+
+impl RemoteImages {
+    /// Called inside the mutation owner, including detached metadata downloads.
+    pub(crate) async fn change(
+        &self,
+        owner: ImageOwner,
+        kind: &str,
+        action: ImageChange,
+        public_id: Option<i64>,
+    ) -> AppResult<()> {
+        let kind = canonical_image_type(kind);
+        let lock = self.remote_image_download_lock(image_change_key(owner, &kind));
+        let _guard = lock.lock().await;
+        let ImageOwner {
+            storage_type,
+            storage_id,
+        } = owner;
+        match action {
+            ImageChange::Upload { index, body } => {
+                save_uploaded_image_bytes(self, storage_type, storage_id, &kind, index, body, None)
+                    .await?;
+            }
+            ImageChange::Download { index, url } => {
+                save_remote_image(self, storage_type, storage_id, &kind, index, &url, false)
+                    .await?;
+            }
+            ImageChange::Refresh { url } => {
+                save_remote_image(self, storage_type, storage_id, &kind, Some(0), &url, true)
+                    .await?;
+            }
+            ImageChange::Delete { index } => {
+                crate::image_store::delete_image_rows(
+                    &self.store,
+                    storage_type,
+                    storage_id,
+                    &kind,
+                    index,
+                )
+                .await?;
+            }
+            ImageChange::Reorder { from, to } => {
+                if !emby_db::repo::images::swap_owner_image_index(
+                    &self.store.db,
+                    storage_type,
+                    storage_id,
+                    &kind,
+                    from,
+                    to,
+                )
+                .await?
+                {
+                    return Err(AppError::NotFound("Image not found".into()));
+                }
+                self.store.media_cache.invalidate_media_read_cache().await;
+            }
+        }
+        if storage_type == "Genre" && kind == "Primary" {
+            emby_catalog::taxonomy::clear_genre_auto_primary(&self.store.db, storage_id).await?;
+        }
+        if let Some(id) = public_id {
+            self.store.broadcast_image_change(id);
+        }
+        Ok(())
+    }
+}
+
+async fn save_remote_image(
     state: &RemoteImages,
     owner_type: &'static str,
     owner_id: i64,
-    image_type: &str,
+    canonical_type: &str,
     index: Option<i32>,
     url: &str,
+    scraped: bool,
 ) -> AppResult<()> {
-    let canonical_type = canonical_image_type(image_type);
-    let lock = state.remote_image_download_lock(remote_image_lock_key(
-        owner_type,
-        owner_id,
-        &canonical_type,
-        index,
-    ));
-    let _guard = lock.lock().await;
     let _permit = state.acquire_remote_image_download_permit().await?;
     let response = send_remote_image_request(state, reqwest::Method::GET, url).await?;
     if !response.status().is_success() {
@@ -142,17 +218,23 @@ pub async fn save_remote_image(
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let bytes = read_remote_image_bytes(response).await?;
-    save_uploaded_image_bytes(
+    let bytes = read_remote_image_bytes(response).await?.into();
+    let input = if scraped {
+        ImageInput::Scraped(bytes)
+    } else {
+        ImageInput::Upload(bytes)
+    };
+    save_image_bytes_inner(
         state,
         owner_type,
         owner_id,
-        &canonical_type,
+        canonical_type,
         index,
-        bytes.into(),
+        input,
         content_type.as_deref(),
     )
     .await
+    .map(|_| ())
 }
 
 fn remote_image_request_error(error: reqwest::Error) -> AppError {
@@ -357,26 +439,69 @@ mod remote_tests {
     use super::*;
 
     #[test]
-    fn remote_image_lock_key_serializes_same_slot_across_urls_and_separates_indices() {
-        let primary_a =
-            remote_image_lock_key("Entity", 42, &canonical_image_type("primary"), Some(0));
-        let primary_b =
-            remote_image_lock_key("Entity", 42, &canonical_image_type("PRIMARY"), Some(0));
-        let primary_none =
-            remote_image_lock_key("Entity", 42, &canonical_image_type("Primary"), None);
-        assert_eq!(primary_a, "remote-image:Entity:42:Primary:Some(0)");
-        assert_eq!(primary_a, primary_b);
-        assert_eq!(primary_a, primary_none);
-
-        let backdrop_0 =
-            remote_image_lock_key("Entity", 42, &canonical_image_type("backdrop"), Some(0));
-        let backdrop_1 =
-            remote_image_lock_key("Entity", 42, &canonical_image_type("backdrop"), Some(1));
-        let backdrop_append =
-            remote_image_lock_key("Entity", 42, &canonical_image_type("backdrop"), None);
-        assert_ne!(backdrop_0, backdrop_1);
-        assert_ne!(backdrop_0, backdrop_append);
+    fn image_change_key_tracks_the_owner_and_canonical_type_across_actions() {
+        let owner = ImageOwner {
+            storage_type: "Entity",
+            storage_id: 42,
+        };
+        let key = |owner, kind| image_change_key(owner, &canonical_image_type(kind));
+        assert_eq!(key(owner, "primary"), key(owner, "PRIMARY"));
+        assert_ne!(key(owner, "Primary"), key(owner, "Backdrop"));
+        assert_ne!(
+            key(owner, "Primary"),
+            key(
+                ImageOwner {
+                    storage_id: 43,
+                    ..owner
+                },
+                "Primary"
+            )
+        );
+        assert_ne!(
+            key(owner, "Primary"),
+            key(
+                ImageOwner {
+                    storage_type: "Collection",
+                    ..owner
+                },
+                "Primary"
+            )
+        );
     }
+
+    #[tokio::test]
+    async fn pending_download_owns_the_same_slots_as_upload_delete_and_reorder() {
+        let app = crate::runtime::tests::test_state();
+        let images = app.remote_images();
+        let owner = ImageOwner {
+            storage_type: "Entity",
+            storage_id: 42,
+        };
+        let lock = images.remote_image_download_lock(image_change_key(owner, "Backdrop"));
+        let _pending = lock.lock().await;
+        for action in [
+            ImageChange::Download {
+                index: None,
+                url: String::new(),
+            },
+            ImageChange::Upload {
+                index: Some(1),
+                body: bytes::Bytes::new(),
+            },
+            ImageChange::Delete { index: None },
+            ImageChange::Reorder { from: 0, to: 1 },
+        ] {
+            let mut request = std::pin::pin!(images.change(owner, "backdrop", action, None));
+            assert!(futures_util::poll!(&mut request).is_pending());
+        }
+        assert!(
+            images
+                .remote_image_download_lock(image_change_key(owner, "Primary"))
+                .try_lock()
+                .is_ok()
+        );
+    }
+
     #[test]
     fn remote_image_ip_filter_blocks_local_and_reserved_networks()
     -> Result<(), Box<dyn std::error::Error>> {

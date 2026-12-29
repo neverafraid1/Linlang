@@ -1,6 +1,6 @@
 use crate::execution::{ScrapeError, ScrapeService};
 use crate::scraper::{ScrapeOptions, ScrapeRequest, ScrapeSources};
-use emby_scanner::scanner::CompanionIndex;
+use emby_scanner::scanner::{CompanionIndex, ScanOptions, discovery_options};
 use futures_util::{StreamExt, stream};
 use serde_json::Value;
 use std::{
@@ -50,7 +50,7 @@ pub async fn refresh(service: &ScrapeService, plan: RefreshPlan) -> ScrapeResult
         vec![(item_id, item_type)]
     };
     let mut error_message = None;
-    let dir_cache = DirCompanionCache::default();
+    let dir_cache = DirCompanionCache::new(&lib_opts);
     let mut stages = [Vec::new(), Vec::new(), Vec::new()];
     for (id, item_type) in targets {
         let stage = match item_type.as_str() {
@@ -235,82 +235,21 @@ pub async fn metadata_provider_config(
     })
 }
 
-pub type DirCompanionCache =
-    Arc<tokio::sync::Mutex<std::collections::HashMap<PathBuf, Arc<CompanionIndex>>>>;
+#[derive(Default)]
+pub struct DirCompanionCache {
+    options: ScanOptions,
+    entries: tokio::sync::Mutex<
+        std::collections::HashMap<PathBuf, Arc<tokio::sync::OnceCell<CompanionIndex>>>,
+    >,
+}
 
-async fn load_dir_companions(
-    dir: &FsPath,
-    cache: &DirCompanionCache,
-) -> ScrapeResult<Arc<CompanionIndex>> {
-    if let Some(existing) = cache.lock().await.get(dir).cloned() {
-        return Ok(existing);
-    }
-
-    let mut paths = Vec::new();
-    let mut media = Vec::new();
-
-    let mut entries = match tokio::fs::read_dir(dir).await {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let empty = Arc::new(CompanionIndex::for_directory(&media, paths));
-            cache
-                .lock()
-                .await
-                .insert(dir.to_path_buf(), Arc::clone(&empty));
-            return Ok(empty);
-        }
-        Err(error) => {
-            return Err(ScrapeError::IoError(std::io::Error::new(
-                error.kind(),
-                format!("Cannot read metadata directory {}: {error}", dir.display()),
-            )));
-        }
-    };
-    while let Some(entry) = entries.next_entry().await.map_err(|error| {
-        ScrapeError::IoError(std::io::Error::new(
-            error.kind(),
-            format!(
-                "Cannot enumerate metadata directory {}: {error}",
-                dir.display()
-            ),
-        ))
-    })? {
-        let path = entry.path();
-        let is_file = match entry.file_type().await {
-            Ok(ft) if ft.is_file() => true,
-            Ok(ft) if ft.is_symlink() => match tokio::fs::metadata(&path).await {
-                Ok(metadata) => metadata.is_file(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(ScrapeError::IoError(error)),
-            },
-            Ok(_) => false,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(ScrapeError::IoError(std::io::Error::new(
-                    error.kind(),
-                    format!("Cannot inspect metadata file {}: {error}", path.display()),
-                )));
-            }
-        };
-        if !is_file {
-            continue;
-        }
-        if emby_scanner::formats::is_media_file(&path) {
-            media.push(path);
-            continue;
-        }
-        if emby_scanner::formats::is_nfo_file(&path) || emby_scanner::formats::is_image_file(&path)
-        {
-            paths.push(path);
+impl DirCompanionCache {
+    pub fn new(options: &Value) -> Self {
+        Self {
+            options: discovery_options(options),
+            ..Self::default()
         }
     }
-
-    let listing = Arc::new(CompanionIndex::for_directory(&media, paths));
-    cache
-        .lock()
-        .await
-        .insert(dir.to_path_buf(), Arc::clone(&listing));
-    Ok(listing)
 }
 
 /// Strictly item-type-aware companion metadata lookup with per-directory
@@ -326,16 +265,11 @@ pub async fn companion_metadata_files_cached(
     };
     let is_folder_item = matches!(item_type, "Series" | "Season");
     let (dir, media_stem) = if is_folder_item {
-        let dir = if tokio::fs::metadata(media_path)
+        let Some(dir) = CompanionIndex::folder_for(media_path)
             .await
-            .is_ok_and(|meta| meta.is_dir())
-        {
-            media_path
-        } else {
-            let Some(parent) = media_path.parent() else {
-                return Ok((None, Vec::new()));
-            };
-            parent
+            .map_err(ScrapeError::IoError)?
+        else {
+            return Ok((None, Vec::new()));
         };
         (dir, String::new())
     } else {
@@ -350,6 +284,16 @@ pub async fn companion_metadata_files_cached(
         (parent, stem)
     };
 
-    let listing = load_dir_companions(dir, cache).await?;
+    let slot = cache
+        .entries
+        .lock()
+        .await
+        .entry(dir.to_owned())
+        .or_default()
+        .clone();
+    let listing = slot
+        .get_or_try_init(|| CompanionIndex::read(dir, &cache.options))
+        .await
+        .map_err(ScrapeError::IoError)?;
     Ok(listing.refresh_metadata(&media_stem, item_type))
 }

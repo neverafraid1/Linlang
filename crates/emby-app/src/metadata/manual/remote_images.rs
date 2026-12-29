@@ -472,16 +472,18 @@ pub async fn download(
     let jobs = state.jobs.clone();
     let download = async move {
         let _download_claim = download_claim;
-        save_remote_image(
-            &state.remote,
-            storage_type,
-            storage_id,
-            &image_type,
-            None,
-            &url,
-        )
-        .await?;
-        state.remote.store.broadcast_image_change(item_id);
+        state
+            .remote
+            .change(
+                ImageOwner {
+                    storage_type,
+                    storage_id,
+                },
+                &image_type,
+                ImageChange::Download { index: None, url },
+                Some(item_id),
+            )
+            .await?;
         Ok::<(), AppError>(())
     };
 

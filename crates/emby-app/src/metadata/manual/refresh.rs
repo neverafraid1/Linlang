@@ -6,7 +6,7 @@ pub async fn refresh(state: Metadata, item_id: i64, q: RefreshQuery) -> AppResul
         return Ok(());
     };
     if let Some(collection) = emby_db::repo::collections::get_by_id(&state.db, item_id).await? {
-        refresh_collection(state, collection, replace_images, refresh_claim).await?;
+        refresh_collection(state, collection, replace_images, refresh_claim, false).await?;
         return Ok(());
     }
 
@@ -128,6 +128,7 @@ pub(super) async fn refresh_collection(
     collection: emby_db::models::CollectionRow,
     replace_images: bool,
     refresh_claim: emby_core::concurrency::InflightGuard<i64>,
+    identify: bool,
 ) -> AppResult<()> {
     if collection.is_locked {
         return Ok(());
@@ -143,13 +144,20 @@ pub(super) async fn refresh_collection(
         return Ok(());
     };
     let cfg = metadata_provider_config(&state.service, &Value::Null).await?;
-    let Some(provider) = cfg.providers.tmdb else {
-        return Ok(());
-    };
     let collection_id = collection.id;
-
-    state.jobs.clone().spawn_owned(async move {
-        let _refresh_claim = refresh_claim;
+    let db = state.db.clone();
+    let cache = state.media_cache.clone();
+    state.start_refresh(refresh_claim, async move {
+        if identify {
+            if !emby_db::repo::collections::identify_unlocked(
+                &db, collection_id, &collection.provider_ids,
+            ).await? {
+                return Ok(None);
+            }
+            cache.invalidate_media_read_cache().await;
+        }
+        Ok(cfg.providers.tmdb)
+    }, move |state, provider| async move {
         let result = async {
             let _permit = state.acquire_metadata_refresh_permit().await?;
             let metadata = provider.get_collection_metadata(&tmdb_id, Some(&cfg.language)).await?;
@@ -179,8 +187,9 @@ pub(super) async fn refresh_collection(
             state.media_cache.invalidate_media_read_cache().await;
             for kind in wanted {
                 if let Some(image) = images.iter().find(|image| image.image_type == kind)
-                    && let Err(error) = save_remote_image(
-                        &state.remote, "Collection", collection_id, kind, Some(0), &image.url,
+                    && let Err(error) = state.remote.change(
+                        ImageOwner {storage_type: "Collection", storage_id: collection_id}, kind,
+                        ImageChange::Refresh { url: image.url.clone() }, None,
                     ).await
                 {
                     tracing::warn!(%collection_id, kind, %error, "Keeping existing collection artwork");
@@ -199,6 +208,5 @@ pub(super) async fn refresh_collection(
                 broadcast_refresh_success(&state, collection_id, &[collection_id.to_string()]);
             }
         }
-    })?;
-    Ok(())
+    }).await
 }

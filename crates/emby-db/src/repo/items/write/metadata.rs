@@ -35,20 +35,25 @@ async fn sync_canonical_keys_in_tx_orm(
 /// identity resolution. For normal files this is `id`; a duplicate synthetic
 /// Series/Season is collapsed into the canonical hierarchy version.
 pub async fn update_metadata(pool: &PgPool, id: i64, row: &MediaItemUpdate) -> DbResult<i64> {
-    let write = update_metadata_with_status(&orm_db(pool), id, row, false).await?;
+    let write = update_metadata_with_status(&orm_db(pool), id, row, false, None).await?;
     Ok(write.version_id)
 }
 
 impl MediaItemUpdate {
-    /// Finalizing imported items must honor locks on both a direct target
+    /// Background writes must honor locks on both a direct target
     /// and a survivor selected under canonical provider locks.
-    pub async fn apply_migration(
+    pub async fn apply_unlocked(&self, pool: &PgPool, id: i64) -> DbResult<MigrationWrite> {
+        update_metadata_with_status(&orm_db(pool), id, self, true, None).await
+    }
+
+    /// The final scrape patch was computed from this entity's field locks.
+    /// Discard it if a concurrent edit changed the entity or its lock set.
+    pub async fn apply_scraped(
         &self,
         pool: &PgPool,
-        id: i64,
-        _hierarchy: bool,
+        observed: &crate::models::MediaItemRow,
     ) -> DbResult<MigrationWrite> {
-        update_metadata_with_status(&orm_db(pool), id, self, true).await
+        update_metadata_with_status(&orm_db(pool), observed.id, self, true, Some(observed)).await
     }
 }
 
@@ -57,6 +62,7 @@ async fn update_metadata_with_status(
     id: i64,
     row: &MediaItemUpdate,
     abort_if_source_locked: bool,
+    observed: Option<&crate::models::MediaItemRow>,
 ) -> DbResult<MigrationWrite> {
     let provider_ids_obj = row.provider_ids.as_ref();
     let replace_provider_ids = row.replace_provider_ids && provider_ids_obj.is_some();
@@ -93,8 +99,12 @@ async fn update_metadata_with_status(
         let entity_id = canonical.entity_id;
         let preserved_locked_target =
             canonical.redirected_to_existing_entity && canonical.target_is_locked;
-        if !preserved_locked_target {
-            write_entity_metadata(&transaction, entity_id, row).await?;
+        if !preserved_locked_target
+            && !write_current_metadata(&transaction, entity_id, row, observed).await?
+        {
+            // Canonical resolution may have changed bindings in this transaction.
+            transaction.rollback().await.map_err(orm_err)?;
+            return Ok(MigrationWrite::preserved(id, entity_id));
         }
 
         if will_sync_key || canonical.key_sync_extra.has_pending_work() {
@@ -205,7 +215,25 @@ pub(super) async fn write_entity_metadata(
     entity_id: i64,
     row: &MediaItemUpdate,
 ) -> DbResult<()> {
-    let current = MediaEntities::find_by_id(entity_id)
+    write_current_metadata(tx, entity_id, row, None)
+        .await
+        .map(|_| ())
+}
+
+async fn write_current_metadata(
+    tx: &DatabaseTransaction,
+    entity_id: i64,
+    row: &MediaItemUpdate,
+    observed: Option<&crate::models::MediaItemRow>,
+) -> DbResult<bool> {
+    let mut query = MediaEntities::find_by_id(entity_id);
+    if let Some(snapshot) = observed {
+        if snapshot.entity_id != entity_id {
+            return Ok(false);
+        }
+        query = query.filter(EntCol::LockedFields.eq(snapshot.locked_fields.clone()));
+    }
+    let current = query
         .select_only()
         .columns([
             EntCol::Name,
@@ -218,7 +246,7 @@ pub(super) async fn write_entity_metadata(
         .await
         .map_err(orm_err)?;
     let Some((name, original_title, sort_name, extra_data)) = current else {
-        return Ok(());
+        return Ok(false);
     };
 
     let (mut update, patch) = metadata_fields(row);
@@ -243,7 +271,7 @@ pub(super) async fn write_entity_metadata(
         .value(EntCol::DateModified, Expr::current_timestamp())
         .and_where(EntCol::Id.eq(entity_id));
     tx.execute(&update).await.map_err(orm_err)?;
-    Ok(())
+    Ok(true)
 }
 
 /// Atomically apply manual remote-search identification in ONE transaction:

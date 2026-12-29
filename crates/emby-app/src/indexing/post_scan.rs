@@ -725,14 +725,7 @@ impl PostScan {
                         .or_insert(tmdb_collection_name);
                 }
             }
-            // A newly bound version can reuse or join an
-            // existing complete/locked entity without
-            // writing new metadata; invalidate read cache
-            // so the new MediaSource is immediately visible.
-            Ok(Some(ScrapeOutcome::ReusedExisting)) => {
-                self.metadata_updated.store(true, Ordering::Relaxed);
-            }
-            Ok(Some(ScrapeOutcome::SkippedLocked)) if !stored_row.is_locked() => {
+            Ok(Some(outcome)) if outcome.catalog_changed() => {
                 self.metadata_updated.store(true, Ordering::Relaxed);
             }
             Ok(_) => {}

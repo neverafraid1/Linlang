@@ -1034,7 +1034,7 @@ pub async fn attach_version_to_existing_entity(
             write_provider_bindings: false,
             will_sync_key: true,
             expected_target: Some((expected_target_entity_id, expected_episode_coords)),
-            abort_if_source_locked: false,
+            abort_if_source_locked: true,
             reset_before_identify: false,
         },
     )

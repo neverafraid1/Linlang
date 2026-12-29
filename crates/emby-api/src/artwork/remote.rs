@@ -1,14 +1,6 @@
 use super::*;
 use crate::access::require_admin;
 
-fn broadcast_owner_image_change(state: &ArtworkRoutes, id: &str, owner: ImageOwner) {
-    if let Some(public_id) = parse_media_id(id).or_else(|| {
-        (owner.storage_type != "Entity" && owner.storage_id > 3).then_some(owner.storage_id)
-    }) {
-        state.assets.store.broadcast_image_change(public_id);
-    }
-}
-
 async fn save_uploaded_image(
     state: &ArtworkRoutes,
     auth: &AuthenticatedUser,
@@ -18,20 +10,15 @@ async fn save_uploaded_image(
     body: axum::body::Bytes,
 ) -> ApiResult<StatusCode> {
     require_admin(auth)?;
-    let owner = resolve_image_owner_from_str(&state.assets, id).await?;
     let body = decode_uploaded_image_body(body)?;
-    save_uploaded_image_bytes(
-        &state.assets,
-        owner.storage_type,
-        owner.storage_id,
-        image_type,
-        index,
-        body,
-        None,
-    )
-    .await?;
-    clear_taxonomy_auto_image(state, owner.storage_type, owner.storage_id, image_type).await?;
-    broadcast_owner_image_change(state, id, owner);
+    state
+        .assets
+        .change(
+            id,
+            image_type.to_owned(),
+            ImageChange::Upload { index, body },
+        )
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -43,17 +30,10 @@ async fn delete_owned_image(
     index: Option<i32>,
 ) -> ApiResult<StatusCode> {
     require_admin(auth)?;
-    let owner = resolve_image_owner_from_str(&state.assets, id).await?;
-    delete_image_rows(
-        &state.assets.store,
-        owner.storage_type,
-        owner.storage_id,
-        image_type,
-        index,
-    )
-    .await?;
-    clear_taxonomy_auto_image(state, owner.storage_type, owner.storage_id, image_type).await?;
-    broadcast_owner_image_change(state, id, owner);
+    state
+        .assets
+        .change(id, image_type.to_owned(), ImageChange::Delete { index })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -107,14 +87,17 @@ pub(crate) async fn update_image_index(
     Query(q): Query<ImageIndexQuery>,
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
-    let request_id = parse_image_owner_id(&id)?;
-    let owner = resolve_image_owner_result(&state.assets, request_id).await?;
-    let image_type = canonical_image_type(&image_type);
     state
         .assets
-        .reorder(owner, &image_type, index, q.new_index)
+        .change(
+            &id,
+            image_type,
+            ImageChange::Reorder {
+                from: index,
+                to: q.new_index,
+            },
+        )
         .await?;
-    broadcast_owner_image_change(&state, &id, owner);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -125,31 +108,18 @@ pub(crate) async fn update_image_from_url(
     Query(q): Query<ImageUrlQuery>,
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
-    let owner = resolve_image_owner_from_str(&state.assets, &id).await?;
-    save_remote_image(
-        &state.images.remote,
-        owner.storage_type,
-        owner.storage_id,
-        &image_type,
-        Some(index),
-        &q.url,
-    )
-    .await?;
-    clear_taxonomy_auto_image(&state, owner.storage_type, owner.storage_id, &image_type).await?;
-    broadcast_owner_image_change(&state, &id, owner);
+    state
+        .assets
+        .change(
+            &id,
+            image_type,
+            ImageChange::Download {
+                index: Some(index),
+                url: q.url,
+            },
+        )
+        .await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-pub(super) async fn clear_taxonomy_auto_image(
-    state: &ArtworkRoutes,
-    owner_type: &str,
-    owner_id: i64,
-    image_type: &str,
-) -> ApiResult<()> {
-    if owner_type == "Genre" && image_type.eq_ignore_ascii_case("Primary") {
-        state.assets.clear_auto_primary(owner_id).await?;
-    }
-    Ok(())
 }
 
 #[derive(Deserialize, Default)]

@@ -17,7 +17,6 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 use uuid::Uuid;
 
 fn random_numeric_id(prefix: u32) -> String {
@@ -991,7 +990,7 @@ async fn seaorm_manual_reidentify_isolates_history_while_version_merge_absorbs_s
         provider_ids: Some(enriched),
         ..Default::default()
     }
-    .apply_migration(&pool, imported, true)
+    .apply_unlocked(&pool, imported)
     .await?;
     assert!(write.preserved_locked_target);
     assert_eq!(write.version_id, target);
@@ -1017,7 +1016,7 @@ struct CountingMockTmdb {
     metadata_calls: AtomicUsize,
     image_calls: AtomicUsize,
     poster_url: String,
-    metadata_delay: Duration,
+    lock_during_images: Option<(emby_db::PgPool, i64, tokio::sync::watch::Sender<bool>, bool)>,
     /// Map lowercase query title -> TMDB external ID
     search_map: HashMap<String, String>,
 }
@@ -1055,6 +1054,11 @@ impl MetadataProvider for CountingMockTmdb {
     ) -> emby_metadata::ProviderResult<Vec<MetadataSearchResult>> {
         self.search_calls.fetch_add(1, Ordering::SeqCst);
         let key = query.name.trim().to_ascii_lowercase();
+        if key == "failed lookup" {
+            return Err(emby_metadata::MetadataError::BadGateway(
+                "fixture lookup failed".into(),
+            ));
+        }
         let Some(ext_id) = self.search_map.get(&key).cloned() else {
             return Ok(Vec::new());
         };
@@ -1079,9 +1083,6 @@ impl MetadataProvider for CountingMockTmdb {
         _language: Option<&str>,
     ) -> emby_metadata::ProviderResult<MetadataResult> {
         self.metadata_calls.fetch_add(1, Ordering::SeqCst);
-        if !self.metadata_delay.is_zero() {
-            tokio::time::sleep(self.metadata_delay).await;
-        }
         let mut provider_ids = HashMap::new();
         let mut season_number = None;
         let mut episode_number = None;
@@ -1115,6 +1116,24 @@ impl MetadataProvider for CountingMockTmdb {
         _media_type: MediaType,
     ) -> emby_metadata::ProviderResult<Vec<RemoteImageResult>> {
         self.image_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some((pool, item_id, cancel, lock_all)) = &self.lock_during_images {
+            emby_db::repo::items::update_metadata(
+                pool,
+                *item_id,
+                &emby_db::repo::items::MediaItemUpdate {
+                    name: Some("Protected title".into()),
+                    is_locked: Some(*lock_all),
+                    locked_fields: (!*lock_all).then(|| json!(["Name"])),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            cancel.send_replace(true);
+            if !*lock_all {
+                return Ok(Vec::new());
+            }
+        }
         Ok(vec![RemoteImageResult {
             url: self.poster_url.clone(),
             thumbnail_url: None,
@@ -1129,15 +1148,15 @@ impl MetadataProvider for CountingMockTmdb {
     }
 }
 
+// Valid 1x1 transparent PNG
+const PNG_1X1: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+    0x42, 0x60, 0x82,
+];
 async fn spawn_tiny_png_server() -> (String, tokio::task::JoinHandle<()>) {
-    // Valid 1x1 transparent PNG
-    const PNG_1X1: &[u8] = &[
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
-        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
-        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00,
-        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
-        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-    ];
     let app = axum::Router::new().route(
         "/poster.png",
         axum::routing::get(|| async { ([("content-type", "image/png")], PNG_1X1) }),
@@ -1172,7 +1191,7 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
         metadata_calls: AtomicUsize::new(0),
         image_calls: AtomicUsize::new(0),
         poster_url,
-        metadata_delay: Duration::from_millis(60),
+        lock_during_images: None,
         search_map: HashMap::from([
             ("inception".into(), tmdb_inception.clone()),
             ("parallel film".into(), tmdb_parallel.clone()),
@@ -1594,6 +1613,136 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
         .unwrap()
         .entity_id;
     assert_eq!(p1_entity, p2_entity);
+
+    // The provider callback runs after the identity bind but before the image
+    // write. A concurrent edit and cancellation must neither leak a replacement
+    // poster nor drop the in-flight attempt before it can report the lock.
+    let mut input = empty_media_insert("Protected".into(), "Movie", movie_lib);
+    let external = random_numeric_id(68);
+    input.path = Some(format!(
+        "/movies/{suffix}/Protected (2010) [tmdbid-{external}]/Protected.mkv"
+    ));
+    let id = emby_db::repo::items::insert(&pool, &input).await.unwrap();
+    let new_provider = |cancel, lock_all| CountingMockTmdb {
+        search_calls: AtomicUsize::new(0),
+        metadata_calls: AtomicUsize::new(0),
+        image_calls: AtomicUsize::new(0),
+        poster_url: provider.poster_url.clone(),
+        lock_during_images: Some((pool.clone(), id, cancel, lock_all)),
+        search_map: HashMap::from([("protected".into(), external.clone())]),
+    };
+    let app = crate::common::TestApp::spawn().await;
+    let mut service = app.state.scraping();
+    service.cache_dir = cache_dir.path().to_owned();
+    // A failed lookup can still import an on-disk poster. Only that attempt
+    // should invalidate the catalog, and both attempts must report the error.
+    let mut failed = empty_media_insert("Failed lookup".into(), "Movie", movie_lib);
+    let media = media_dir.path().join("Failed lookup.mkv");
+    failed.path = Some(media.display().to_string());
+    let failed_id = emby_db::repo::items::insert(&pool, &failed).await.unwrap();
+    let poster = media_dir.path().join("poster.png");
+    tokio::fs::write(&poster, PNG_1X1).await.unwrap();
+    for with_poster in [false, true] {
+        let epoch = app.state.media_cache.media_read_cache_epoch();
+        let images = if with_poster {
+            std::slice::from_ref(&poster)
+        } else {
+            &[]
+        };
+        let result = service
+            .manual(
+                emby_scraping::scraper::ScrapeRequest {
+                    item_id: failed_id,
+                    name: "Failed lookup",
+                    year: None,
+                    item_type: "Movie",
+                    sources: &sources,
+                    media_path: Some(&media),
+                    nfo_path: None,
+                    image_paths: images,
+                    language: "zh-CN",
+                    proxy_url: None,
+                    options: &scrape_opts,
+                },
+                None,
+            )
+            .await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("fixture lookup failed")
+        );
+        assert_eq!(
+            epoch != app.state.media_cache.media_read_cache_epoch(),
+            with_poster
+        );
+    }
+    for (replace_images, lock_all) in [(false, true), (true, true), (true, false)] {
+        emby_db::repo::items::update_metadata(
+            &pool,
+            id,
+            &emby_db::repo::items::MediaItemUpdate {
+                is_locked: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (cancel, rx) = tokio::sync::watch::channel(false);
+        let provider = new_provider(cancel, lock_all);
+        let outcome = service
+            .run(
+                emby_scraping::scraper::ScrapeRequest {
+                    item_id: id,
+                    name: "Protected",
+                    year: Some(2010),
+                    item_type: "Movie",
+                    sources: &[ScrapeSource {
+                        name: "TheMovieDb",
+                        priority: 1,
+                        provider: &provider,
+                    }],
+                    media_path: input.path.as_deref().map(Path::new),
+                    nfo_path: None,
+                    image_paths: &[],
+                    language: "zh-CN",
+                    proxy_url: None,
+                    options: &ScrapeOptions {
+                        replace_images,
+                        replace_metadata: true,
+                        ..Default::default()
+                    },
+                },
+                emby_scraping::execution::ScrapeMode::Manual,
+                Some(&rx),
+            )
+            .await
+            .unwrap();
+        assert!(*rx.borrow());
+        let expected = if replace_images {
+            ScrapeOutcome::SkippedLocked
+        } else {
+            // The first attempt bound TMDB before the image provider locked it.
+            ScrapeOutcome::LockedAfterChange
+        };
+        assert_eq!(outcome, Some(expected));
+        let row = emby_db::repo::items::get_by_id(&pool, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.name, "Protected title");
+        assert_eq!(row.is_locked(), lock_all);
+        if !lock_all {
+            assert_eq!(row.locked_fields, json!(["Name"]));
+        }
+        assert!(
+            emby_db::repo::images::list_owner_images_ordered(&pool, "Entity", row.entity_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     // Cleanup
     server_handle.abort();
@@ -2391,7 +2540,7 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
         metadata_calls: AtomicUsize::new(0),
         image_calls: AtomicUsize::new(0),
         poster_url,
-        metadata_delay: Duration::ZERO,
+        lock_during_images: None,
         search_map: HashMap::from([("bruce almighty".into(), tmdb_bruce.clone())]),
     });
     let sources = vec![ScrapeSource {
@@ -3260,7 +3409,7 @@ async fn round2_identity_absorption_protection_series_reset_and_single_episode_r
         metadata_calls: AtomicUsize::new(0),
         image_calls: AtomicUsize::new(0),
         poster_url,
-        metadata_delay: Duration::ZERO,
+        lock_during_images: None,
         search_map: HashMap::new(),
     });
     let sources = vec![ScrapeSource {
@@ -4901,7 +5050,7 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
             metadata_calls: AtomicUsize::new(0),
             image_calls: AtomicUsize::new(0),
             poster_url,
-            metadata_delay: Duration::ZERO,
+            lock_during_images: None,
             search_map: HashMap::new(),
         });
         let sources = vec![ScrapeSource {

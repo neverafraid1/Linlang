@@ -11,7 +11,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose};
 use emby_app::artwork::assets::*;
 use emby_app::artwork::remote::{
-    RemoteImages, read_remote_image_bytes, save_remote_image, send_remote_image_request,
+    ImageChange, RemoteImages, read_remote_image_bytes, send_remote_image_request,
 };
 use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::{Value, json};
@@ -50,9 +50,7 @@ use remote::build_proxied_image_response;
 use render::*;
 use serve::*;
 
-use emby_app::image_store::{
-    canonical_image_type, delete_image_rows, infer_image_format, save_uploaded_image_bytes,
-};
+use emby_app::image_store::{canonical_image_type, infer_image_format};
 use emby_catalog::libraries::library_fallback_primary_image_tag;
 pub(crate) use person::serve_person_image;
 pub(crate) use remote::proxy_remote_image_response;

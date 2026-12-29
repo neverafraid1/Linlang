@@ -20,7 +20,12 @@ async fn manual_refresh_shares_movie_companions_only_across_versions() -> AppRes
     ] {
         tokio::fs::write(file(name), []).await?;
     }
-    let cache = DirCompanionCache::default();
+    for extra in [".hidden.mkv", "ignored.iso", "sample.mp4"] {
+        tokio::fs::write(file(extra), []).await?;
+    }
+    let cache = DirCompanionCache::new(&serde_json::json!({
+        "IgnoreHiddenFiles":true,"IgnoreFileExtensions":[".iso"],"SampleIgnoreSize":1024
+    }));
     for (name, nfo) in [
         ("Film.1080p.mkv", "Film.1080p.nfo"),
         ("Film.2160p.mkv", "movie.nfo"),
@@ -28,8 +33,10 @@ async fn manual_refresh_shares_movie_companions_only_across_versions() -> AppRes
         let result = companion_metadata_files_cached(Some(&file(name)), "Movie", &cache).await?;
         assert_eq!(result, (Some(file(nfo)), vec![file("poster.jpg")]));
     }
-    assert_eq!(cache.lock().await.len(), 1);
     tokio::fs::write(file("Other.mkv"), []).await?;
+    let cached =
+        companion_metadata_files_cached(Some(&file("Film.2160p.mkv")), "Movie", &cache).await?;
+    assert_eq!(cached.0, Some(file("movie.nfo")));
     let result = companion_metadata_files_cached(
         Some(&file("Film.2160p.mkv")),
         "Movie",
@@ -669,4 +676,51 @@ fn remote_search_source_selection_scopes_bangumi_and_allows_explicit_filter() {
         pick(&mixed, MediaType::Series, Some("Bangumi")),
         ["Bangumi"]
     );
+}
+
+#[tokio::test]
+async fn shutdown_rejects_identification_before_resetting_any_identity() {
+    let app = crate::runtime::tests::test_state();
+    let state = app.metadata(app.remote_images());
+    let claim = state.try_claim_metadata_refresh(42).unwrap();
+    app.jobs
+        .cancel_all_jobs(emby_core::jobs::CancelReason::ServerShutdown);
+    let result = state
+        .clone()
+        .start_refresh(
+            claim,
+            async { panic!("rejected owner must never run preparation") },
+            |_, (): ()| async {},
+        )
+        .await;
+    assert!(matches!(result, Err(AppError::ServiceUnavailable(_))));
+    assert!(state.try_claim_metadata_refresh(42).is_some());
+}
+
+#[tokio::test]
+async fn identification_retains_claim_and_publishes_after_http_disconnect() {
+    let app = crate::runtime::tests::test_state();
+    let state = app.metadata(app.remote_images());
+    let claim = state.try_claim_metadata_refresh(42).unwrap();
+    let (committed, release) = tokio::sync::oneshot::channel();
+    let (published, completion) = tokio::sync::oneshot::channel();
+    {
+        let mut request = std::pin::pin!(state.clone().start_refresh(
+            claim,
+            async move { Ok(Some(release.await.unwrap())) },
+            move |_, value| async move {
+                published.send(value).unwrap();
+            },
+        ));
+        assert!(futures_util::poll!(&mut request).is_pending());
+    }
+    assert!(state.try_claim_metadata_refresh(42).is_none());
+    committed.send(42).unwrap();
+    assert_eq!(completion.await.unwrap(), 42);
+    assert!(
+        app.jobs
+            .wait_for_active_jobs(std::time::Duration::from_secs(3))
+            .await
+    );
+    assert!(state.try_claim_metadata_refresh(42).is_some());
 }

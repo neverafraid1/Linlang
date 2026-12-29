@@ -11,7 +11,7 @@ use crate::scraper::ScrapeSources;
 use std::path::PathBuf;
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use crate::execution::ScrapeMode;
@@ -100,12 +100,6 @@ pub async fn refresh_recent_episodes(
     let refresh_non_chinese = enhancements.episode_catch_up_refresh_non_chinese_titles;
     let concurrency = enhancements.metadata_scrape_concurrency.clamp(1, 16);
     let proxy_url = rt.http_proxy.clone();
-    let default_lang = rt
-        .preferred_metadata_language
-        .clone()
-        .unwrap_or_else(|| "zh-CN".into());
-    let default_country = rt.country.clone();
-
     let all_libraries = libraries::get_all(&service.db).await?;
     let mut work: Vec<CatchUpWorkItem> = Vec::new();
     let mut inspected = 0usize;
@@ -117,26 +111,15 @@ pub async fn refresh_recent_episodes(
         if lib.is_virtual() || !lib.r#type.eq_ignore_ascii_case("tvshows") {
             continue;
         }
-        let options = &lib.options;
+        let effective =
+            emby_core::library_options::effective_library_options(&lib.options, &lib.r#type);
+        let options = &effective;
         if !library_option_bool(options, "LinlangRefreshMetadataDuringLibraryScan", true) {
             continue;
         }
 
-        let lang = options
-            .get("PreferredMetadataLanguage")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| default_lang.clone());
-        let country = options
-            .get("MetadataCountryCode")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(|v| v.to_ascii_uppercase())
-            .unwrap_or_else(|| default_country.clone());
-
+        let (lang, providers) = crate::resume::scan_providers(&rt, options, cancel_rx.clone())?;
+        let providers = providers.without_response_cache();
         let mut scrape_opts = ScrapeOptions::from_library_options(options, "Episode");
         scrape_opts.library_name = Some(lib.name.clone());
         // Ignore stale local placeholder NFOs so newly published remote translations
@@ -148,10 +131,6 @@ pub async fn refresh_recent_episodes(
         scrape_opts.refresh_non_chinese_title =
             refresh_non_chinese && lang.to_ascii_lowercase().starts_with("zh");
 
-        let providers = rt
-            .provider_bundle(&lang, &country)?
-            .with_cancellation(cancel_rx.clone())
-            .without_response_cache();
         if !providers.has_effective_sources_for_options(&scrape_opts) {
             debug!(
                 library = %lib.name,
@@ -278,6 +257,7 @@ async fn refresh_queued_episodes(
     }
     let total = work.len();
     let completed = Arc::new(AtomicUsize::new(0));
+    let changed = Arc::new(AtomicBool::new(false));
     let updated = Arc::new(AtomicUsize::new(0));
     let no_match = Arc::new(AtomicUsize::new(0));
     let skipped_locked = Arc::new(AtomicUsize::new(0));
@@ -291,6 +271,7 @@ async fn refresh_queued_episodes(
             let proxy_url = proxy_url.clone();
             let cancel_rx = cancel_rx.clone();
             let completed = Arc::clone(&completed);
+            let changed = Arc::clone(&changed);
             let updated = Arc::clone(&updated);
             let no_match = Arc::clone(&no_match);
             let skipped_locked = Arc::clone(&skipped_locked);
@@ -326,14 +307,20 @@ async fn refresh_queued_episodes(
                     .run(request, ScrapeMode::CatchUp, Some(&cancel_rx))
                     .await
                 {
-                    Ok(Some(ScrapeOutcome::Updated { .. })) => {
-                        updated.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Ok(Some(ScrapeOutcome::NoMatch)) => {
-                        no_match.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Ok(Some(ScrapeOutcome::ReusedExisting | ScrapeOutcome::SkippedLocked)) => {
-                        skipped_locked.fetch_add(1, Ordering::Relaxed);
+                    Ok(Some(outcome)) => {
+                        if outcome.catalog_changed() {
+                            changed.store(true, Ordering::Relaxed);
+                        }
+                        let counter = match outcome {
+                            ScrapeOutcome::Updated { .. } | ScrapeOutcome::ReusedExisting => {
+                                &updated
+                            }
+                            ScrapeOutcome::NoMatch => &no_match,
+                            ScrapeOutcome::SkippedLocked | ScrapeOutcome::LockedAfterChange => {
+                                &skipped_locked
+                            }
+                        };
+                        counter.fetch_add(1, Ordering::Relaxed);
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -363,7 +350,7 @@ async fn refresh_queued_episodes(
     let no_match_count = no_match.load(Ordering::Relaxed);
     let skipped_locked_count = skipped_locked.load(Ordering::Relaxed);
     let failed_count = failed.load(Ordering::Relaxed);
-    if updated_count > 0 {
+    if changed.load(Ordering::Relaxed) {
         service.hooks.invalidate().await;
     }
     info!(

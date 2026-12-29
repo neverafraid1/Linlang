@@ -600,31 +600,20 @@ impl Artwork {
             self.media_cache.invalidate_media_read_cache().await;
         }
     }
-    pub async fn reorder(
+    pub async fn change(
         &self,
-        owner: ImageOwner,
-        kind: &str,
-        index: i32,
-        new_index: i32,
+        id: &str,
+        kind: String,
+        action: super::remote::ImageChange,
     ) -> AppResult<()> {
-        if !images::swap_owner_image_index(
-            &self.db,
-            owner.storage_type,
-            owner.storage_id,
-            kind,
-            index,
-            new_index,
-        )
-        .await?
-        {
-            return Err(AppError::NotFound("Image not found".into()));
-        }
-        self.media_cache.invalidate_media_read_cache().await;
-        Ok(())
-    }
-    pub async fn clear_auto_primary(&self, id: i64) -> AppResult<()> {
-        emby_catalog::taxonomy::clear_genre_auto_primary(&self.db, id).await?;
-        Ok(())
+        let owner = resolve_image_owner_from_str(self, id).await?;
+        let public_id = parse_media_id(id).or_else(|| {
+            (owner.storage_type != "Entity" && owner.storage_id > 3).then_some(owner.storage_id)
+        });
+        let remote = self.remote.clone();
+        self.jobs
+            .run_owned(async move { remote.change(owner, &kind, action, public_id).await })
+            .await
     }
 }
 pub async fn read_dimensions(path: PathBuf) -> Result<(u32, u32), image::ImageError> {

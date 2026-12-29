@@ -1,6 +1,6 @@
 # 目标数据字典
 
-从 [014_media_catalog.sql](../../migrations/pg19/014_media_catalog.sql) 和 [015_media_content_revision.sql](../../migrations/pg19/015_media_content_revision.sql) 在 PostgreSQL 19.0 空库建成后的系统目录提取。共 45 张表、439 列。[016](../../migrations/pg19/016_tv_folder_scope.sql) 仅添加普通视图和部分索引，表字段保持不变。参见[设计说明](README.md)了解每张表的取舍。
+[PG19 建库 SQL](../../migrations/pg19/001_initial_schema.sql) 定义 45 张业务表、441 列和 3 个普通视图。参见[设计说明](README.md)了解每张表的取舍。
 
 “必填”指数据库列声明 NOT NULL。有默认值或由数据库生成的列可省略。破折号表示没有默认表达式。外键未写删除动作时为 NO ACTION，未写延迟属性时不可延迟。表达式和条件唯一索引另列，普通索引、序列和触发器见 SQL。
 
@@ -136,6 +136,7 @@
 
 - `PRIMARY KEY (job_id, source_library_id)`
 - `FOREIGN KEY (job_id) REFERENCES emby_import_jobs(id) ON DELETE CASCADE`
+- `CHECK (state IN ('Pending', 'Running', 'Completed', 'Failed', 'Cancelled'))`
 
 | 字段 | 类型 | 必填 | 默认值或生成规则 |
 |---|---|---|---|
@@ -149,6 +150,11 @@
 ## emby_import_jobs
 
 - `PRIMARY KEY (id)`
+- `CHECK (scope IN ('Full', 'LibrariesAndUsers', 'Libraries', 'UsersAndData', 'Users'))`
+- `CHECK (state IN ('Queued', 'Running', 'Completed', 'Failed', 'Cancelled'))`
+- `CHECK (CASE WHEN state = 'Queued' THEN started_at IS NULL WHEN state IN ('Running', 'Completed') THEN started_at IS NOT NULL ELSE true END)`
+- `CHECK ((state IN ('Completed', 'Failed', 'Cancelled')) = (completed_at IS NOT NULL))`
+- `CHECK (jsonb_typeof(summary_json) = 'object')`
 - `CHECK (processed >= 0 AND total >= 0 AND imported >= 0 AND skipped >= 0 AND failed >= 0)`
 
 | 字段 | 类型 | 必填 | 默认值或生成规则 |
@@ -310,6 +316,10 @@
 
 ## media_entities
 
+- `locked_fields` 仅允许 JSON 字符串数组。
+- `CREATE INDEX media_entities_tv_folder_idx ON public.media_entities USING btree (primary_version_id) WHERE ((type = ANY (ARRAY['Series'::text, 'Season'::text])) AND (primary_version_id IS NOT NULL))`
+- `CREATE INDEX media_entities_root_idx ON public.media_entities USING btree (library_id, type) INCLUDE (browse_parent_id) WHERE ((tv_parent_id IS NULL) AND (primary_version_id IS NOT NULL))`
+
 - `UNIQUE (guid)`
 - `UNIQUE (id, library_id, type)`
 - `UNIQUE (id, library_id)`
@@ -405,7 +415,7 @@
 
 ## media_versions
 
-原地替换媒体内容或切换 STRM 资源时，事务递增 `content_revision`，旧探测结果不得回写。字幕编辑和同一资源刷新签名不改变内容代际。
+写入播放源或更新时长时，`run_time_ticks` 保留实际媒体的有效时长。原地替换媒体内容或切换 STRM 资源时，事务递增 `content_revision`，旧探测结果不得回写。字幕编辑和同一资源刷新签名不改变内容代际。
 
 - `UNIQUE (entity_id, id)`
 - `PRIMARY KEY (id)`
@@ -444,10 +454,11 @@
 | `intro_end_ticks` | `bigint` | 否 | — |
 | `credits_start_ticks` | `bigint` | 否 | — |
 | `has_subtitles` | `boolean` | 是 | `GENERATED (media_streams @> '[{"Type": "Subtitle"}]'::jsonb)` |
-| `media_source_run_time_ticks` | `bigint` | 否 | `GENERATED linlang_extract_media_source_run_time_ticks(media_sources)` |
 | `content_revision` | `bigint` | 是 | `0` |
 
 ## metadata_scrape_queue
+
+- `image_paths` 仅允许 JSON 字符串数组。
 
 - `PRIMARY KEY (version_id)`
 - `FOREIGN KEY (version_id) REFERENCES media_versions(id) ON DELETE CASCADE`
@@ -580,7 +591,7 @@
 | `playlist_id` | `bigint` | 是 | — |
 | `content_id` | `bigint` | 是 | — |
 | `sort_order` | `integer` | 是 | `0` |
-| `entry_id` | `bigint` | 是 | — |
+| `entry_id` | `bigint` | 是 | `IDENTITY BY DEFAULT` |
 
 ## playlists
 
@@ -598,6 +609,7 @@
 | `created_at` | `timestamp with time zone` | 是 | `now()` |
 | `source_server_id` | `text` | 否 | — |
 | `source_item_id` | `text` | 否 | — |
+| `date_modified` | `timestamp with time zone` | 是 | `now()` |
 
 ## remote_episode_catalog
 
@@ -620,6 +632,10 @@
 
 ## scheduled_tasks
 
+- `UNIQUE (key)`
+- `CHECK (btrim(key) <> '')`
+- `CHECK (jsonb_typeof(triggers) = 'array')`
+
 - `PRIMARY KEY (id)`
 - `CHECK ((state = 'Idle'::text) = (started_at IS NULL))`
 - `CHECK (current_progress >= 0::double precision AND current_progress <= 100::double precision)`
@@ -635,7 +651,7 @@
 | `current_progress` | `real` | 否 | — |
 | `last_execution_result` | `jsonb` | 否 | — |
 | `triggers` | `jsonb` | 是 | `'[]'::jsonb` |
-| `key` | `text` | 是 | `''::text` |
+| `key` | `text` | 是 | — |
 | `is_hidden` | `boolean` | 是 | `false` |
 | `started_at` | `timestamp with time zone` | 否 | — |
 | `next_run_at` | `timestamp with time zone` | 否 | — |
@@ -676,6 +692,7 @@
 ## sessions
 
 - `PRIMARY KEY (id)`
+- `FOREIGN KEY (api_key_id) REFERENCES api_keys(id) ON DELETE CASCADE`
 - `FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE`
 
 | 字段 | 类型 | 必填 | 默认值或生成规则 |
@@ -694,6 +711,7 @@
 | `is_active` | `boolean` | 是 | `true` |
 | `capabilities` | `jsonb` | 是 | `'{}'::jsonb` |
 | `created_at` | `timestamp with time zone` | 是 | `now()` |
+| `api_key_id` | `bigint` | 否 | — |
 
 ## smart_collections
 
@@ -765,6 +783,8 @@
 - `FOREIGN KEY (content_id) REFERENCES content_identities(id) ON DELETE RESTRICT`
 - `FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE`
 - `CHECK (play_count >= 0 AND playback_position_ticks >= 0)`
+- `FOREIGN KEY (resume_version_id) REFERENCES media_versions(id) ON DELETE SET NULL`
+- `CHECK (resume_version_id IS NULL OR (playback_position_ticks > 0 AND NOT played))`
 
 | 字段 | 类型 | 必填 | 默认值或生成规则 |
 |---|---|---|---|
@@ -778,6 +798,7 @@
 | `rating` | `real` | 否 | — |
 | `hide_from_resume` | `boolean` | 是 | `false` |
 | `playback_position_updated_at` | `timestamp with time zone` | 否 | — |
+| `resume_version_id` | `bigint` | 否 | — |
 
 ## user_notifications
 
@@ -880,6 +901,10 @@
 
 ## users
 
+- `configuration` 必须是对象。可选的 `TypedSettings` 和 `DisplayPreferences` 分别由对应的专用接口维护，存在时也必须是对象。
+
+- `policy` 必须是对象。管理员、禁用、隐藏、全设备和全库开关只接受布尔值，`EnabledDevices` 只接受字符串数组。
+
 - `UNIQUE (name)`
 - `PRIMARY KEY (id)`
 - `CHECK ((source_server_id IS NULL) = (source_user_id IS NULL))`
@@ -893,9 +918,9 @@
 | `password_hash` | `text` | 是 | — |
 | `policy` | `jsonb` | 是 | `'{}'::jsonb` |
 | `configuration` | `jsonb` | 是 | `'{}'::jsonb` |
-| `is_disabled` | `boolean` | 是 | `false` |
 | `created_at` | `timestamp with time zone` | 是 | `now()` |
 | `last_login_at` | `timestamp with time zone` | 否 | — |
 | `last_activity_at` | `timestamp with time zone` | 否 | — |
 | `source_server_id` | `text` | 否 | — |
 | `source_user_id` | `text` | 否 | — |
+| `is_disabled` | `boolean` | 是 | `GENERATED ALWAYS AS (COALESCE(policy->'IsDisabled' = 'true'::jsonb, false)) STORED` |

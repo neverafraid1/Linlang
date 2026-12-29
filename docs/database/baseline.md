@@ -45,7 +45,7 @@ entity_id 决定 library_id，存在传递依赖。保留库号用于验证版�
 
 ### 4. media_versions · 重构
 
-presentation_id 决定 entity_id、library_id。保留受约束副本，去掉分组文本、类型副本。字幕标记和片源时长由媒体 JSON 生成。
+presentation_id 决定 entity_id、library_id。保留受约束副本，去掉分组文本、类型副本。字幕标记由媒体 JSON 生成。版本时长在写入时按实测优先确定，查询统一取同一列。
 
 - 原字段包括 `id`、`entity_id`、`library_id`、`path`、`is_synthetic`、`date_created`、`date_modified`、`run_time_ticks`、`video_codec`、`audio_codec`、`width`、`height`、`average_frame_rate`、`container`、`size`、`media_sources`、`media_streams`、`chapters`、`extra_data`、`source_group`、`presentation_id`、`entity_type`、`strm_target`、`intro_start_ticks`、`intro_end_ticks`、`credits_start_ticks`、`has_subtitles`、`media_source_run_time_ticks`
 - `UNIQUE (entity_id, id)`
@@ -57,8 +57,8 @@ presentation_id 决定 entity_id、library_id。保留受约束副本，去掉�
 - `CREATE UNIQUE INDEX media_versions_library_path_unique ON public.media_versions USING btree (library_id, path) WHERE (path IS NOT NULL)`
 - `CREATE UNIQUE INDEX media_versions_singleton_presentation_unique ON public.media_versions USING btree (presentation_id) WHERE (source_group IS NULL)`
 - `CREATE UNIQUE INDEX media_versions_synthetic_entity_unique ON public.media_versions USING btree (entity_id) WHERE is_synthetic`
-- 去掉或更名 `entity_type`、`source_group`
-- 同名列定义变化 `has_subtitles`、`media_source_run_time_ticks`
+- 去掉或更名 `entity_type`、`source_group`、`media_source_run_time_ticks`
+- 同名列定义变化 `has_subtitles`
 - [查看目标字段、主外键和检查条件](fields.md#media_versions)
 
 ### 5. media_entity_provider_ids · 调整
@@ -180,7 +180,7 @@ id 与类型加折叠名称都是定位方式。Genre 字典为图片与公开 I
 - `PRIMARY KEY (user_id, data_key)`
 - `FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE`
 - 去掉或更名 `data_key`
-- 新增或改名后 `content_id`
+- 新增或改名后 `content_id`、`resume_version_id`
 - [查看目标字段、主外键和检查条件](fields.md#user_item_data)
 
 ### 17. user_person_data · 保留
@@ -323,13 +323,14 @@ key 和数字 id 均可定位记录。用户归属可空，设备名与地址为
 - `CREATE UNIQUE INDEX idx_api_keys_id ON public.api_keys USING btree (id)`
 - [查看目标字段、主外键和检查条件](fields.md#api_keys)
 
-### 30. sessions · 保留
+### 30. sessions · 调整
 
 会话决定当前设备、客户端和播放观察值。断开或目标下架不抹掉会话。使用播放 ID 时重查目标与权限。
 
 - 原字段包括 `id`、`user_id`、`device_id`、`device_name`、`client_name`、`client_version`、`app_version`、`remote_end_point`、`last_activity_date`、`now_playing_item_id`、`now_playing_position_ticks`、`is_active`、`capabilities`、`created_at`
 - `PRIMARY KEY (id)`
 - `FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE`
+- 新增 `api_key_id`。密钥撤销只清除对应会话。
 - [查看目标字段、主外键和检查条件](fields.md#sessions)
 
 ### 31. session_access_tokens · 保留

@@ -1,6 +1,6 @@
 # PostgreSQL 19 建库边界
 
-新部署请使用[部署模板](deployment.md)提供的独立数据卷。应用首次启动时在空库内执行 [PG19 基线](../../migrations/pg19/014_media_catalog.sql) 及其后续迁移，建立 [45 张业务表](../database/fields.md)。数据库角色需要在目标库中创建表、函数、视图和索引的权限。
+新部署请使用[部署模板](deployment.md)提供的独立数据卷。服务内嵌一份 [PG19 建库 SQL](../../migrations/pg19/001_initial_schema.sql)，首次启动在空库中建成 [45 张业务表](../database/fields.md) 和 3 个普通视图。再次启动会校验已执行脚本的校验和，无需挂载 SQL 目录。数据库角色需要在目标库中创建表、函数、视图和索引的权限。
 
 ## 已有旧库的部署
 

@@ -5,7 +5,7 @@
 ## 架构与目录
 
 Linlang 使用 Rust 2024。工作区包含 15 个生产 crate，另有一个集成测试包 `tests/`。
-数据库迁移位于 `migrations/pg19/`。
+PG19 的建库脚本是 [001_initial_schema.sql](../migrations/pg19/001_initial_schema.sql)。
 
 [W4 和 W5 复审记录](b15-wave4-5-review.md)列出了关键调用流、回归入口和 PG19 隔离测试结果。
 
@@ -22,7 +22,7 @@ Linlang 使用 Rust 2024。工作区包含 15 个生产 crate，另有一个集�
 管理端使用 React、TypeScript 和 Vite，源码位于 `admin-ui/src/`。Docker 定义在 `docker/`，
 使用与运维专题文档位于 `docs/`。
 
-[数据库设计评审](database/README.md)包含 42 张基线表的逐表分析、目标数据字典和独立空库验证脚本。应用只加载 [PG19 空库基线](../migrations/pg19/014_media_catalog.sql)及其后续迁移。旧库处理见[建库边界](guide/postgresql-19.md)。
+[数据库设计评审](database/README.md)包含 42 张基线表的逐表分析、目标数据字典和独立空库验证脚本。服务通过 SQLx 内嵌建库脚本，修改脚本后需重新编译并使用新的空库验证。旧库处理见[建库边界](guide/postgresql-19.md)。
 
 启动时，`linlang-server` 创建共享资源，通过 `ServiceWiring` 装配服务。路由只持有各自需要的服务。
 新增跨域流程时，由 `emby-app` 协调，四个业务域之间不直接依赖。生产、测试和构建依赖都受架构守卫检查。
